@@ -367,8 +367,27 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden CLI PAM wiring, non-UTF-8 PAM uninstall safety, `doctor` diagnostics,
+  and Machine API rollback/error handling: replace UTF-8-only PAM reference
+  scans with bounded `O_PATH`/`O_NONBLOCK` raw-byte inspection
+  (`read_pam_bytes_bounded`) that joins backslash continuations and enforces
+  exact `pam_irlume.so` filename boundaries so `irlume uninstall` refuses to
+  delete `pam_irlume.so` while any non-UTF-8 or wrapped `/etc/pam.d/*` stack
+  still loads it; verify `pam_irlume.so` across `/usr/local/lib*/security` and
+  Debian/Fedora multiarch security paths via `O_PATH` before reopening; keep
+  `irlume doctor` ONNX Runtime probing fail-closed by walking root-owned
+  non-writable directories with `O_NOFOLLOW` and `dlopen("/proc/self/fd/<fd>")`;
+  pin `LC_ALL=C` on `systemctl` probes and use observed `privileged_face_consent`
+  in Polkit doctor output; guard `busctl --user` directly on `is_root()` and
+  pin `skipped_tree_keyring` / `linked_root_store` symlink resolution with
+  `openat(..., O_PATH | O_NOFOLLOW)` + `readlinkat`; stop `login rollback --json`
+  from emitting trailing NUL bytes, validate `sidecar.path` before snapshotting,
+  keep `restore_login_recipes_at` non-destructive on untouched invalid recipe
+  files, preflight Omarchy unwire targets/backups under `lock_pam`, and fix
+  `--json` error routing after value-taking flags.
+
 - Harden `irlume tui` config/launch security and fix visual, interaction, and
-  `--high-contrast` bugs: fail closed on `IRLUME_TUI_CONFIG` /
+  `--high-contrast` bugs (`#1711`): fail closed on `IRLUME_TUI_CONFIG` /
   `XDG_CONFIG_HOME` / non-`/root` `HOME` when running as `euid 0` and enforce
   `openat`/`O_NOFOLLOW` ancestor walks on both `ui_prefs::load` and `save`;
   restrict root `XDG_RUNTIME_DIR` to `/run/user/0`, move single-instance

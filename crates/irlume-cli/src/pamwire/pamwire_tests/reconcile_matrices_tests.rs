@@ -983,11 +983,12 @@ fn wired_marker_round_trips_flags_and_clears_on_disable() {
     std::env::set_var("IRLUME_STATE_DIR", &dir.0);
     // No marker → reconcile has nothing to maintain.
     assert_eq!(read_wired_marker(), None);
-    // Enable with only --with-polkit is recorded (sudo=false, polkit=true,
-    // lock=false).
+    // Enable with only --with-polkit is recorded (login=true, sudo=false,
+    // polkit=true, lock=false).
     write_wired_marker(
         true,
         &WiredMarker {
+            login: true,
             sudo: false,
             polkit: true,
             lock: false,
@@ -997,6 +998,7 @@ fn wired_marker_round_trips_flags_and_clears_on_disable() {
     assert_eq!(
         read_wired_marker(),
         Some(WiredMarker {
+            login: true,
             sudo: false,
             polkit: true,
             lock: false,
@@ -1007,6 +1009,7 @@ fn wired_marker_round_trips_flags_and_clears_on_disable() {
     write_wired_marker(
         true,
         &WiredMarker {
+            login: true,
             sudo: true,
             polkit: true,
             lock: true,
@@ -1016,19 +1019,42 @@ fn wired_marker_round_trips_flags_and_clears_on_disable() {
     assert_eq!(
         read_wired_marker(),
         Some(WiredMarker {
+            login: true,
             sudo: true,
             polkit: true,
             lock: true,
             face_lock_intent: false,
         })
     );
-    // A marker written before with_lock existed (only the two flags) reads
-    // back with lock=false, so it never triggers a false lock regression.
+    // Decoupled opt-in marker (login=false, sudo=true) round-trips cleanly.
+    write_wired_marker(
+        true,
+        &WiredMarker {
+            login: false,
+            sudo: true,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        },
+    );
+    assert_eq!(
+        read_wired_marker(),
+        Some(WiredMarker {
+            login: false,
+            sudo: true,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        })
+    );
+    // A marker written before with_login / with_lock existed reads back with
+    // login=true and lock=false.
     irlume_common::write_0600(&wired_marker_path(), b"with_sudo=true\nwith_polkit=false\n")
         .unwrap();
     assert_eq!(
         read_wired_marker(),
         Some(WiredMarker {
+            login: true,
             sudo: true,
             polkit: false,
             lock: false,
@@ -1064,6 +1090,7 @@ fn reconcile_is_never_needed_on_nixos() {
     write_wired_marker(
         true,
         &WiredMarker {
+            login: true,
             sudo: true,
             polkit: true,
             lock: true,
@@ -1132,6 +1159,7 @@ fn wired_marker_round_trips_face_lock_intent_and_defaults_false() {
     write_wired_marker(
         true,
         &WiredMarker {
+            login: true,
             sudo: false,
             polkit: false,
             lock: false,
@@ -1141,6 +1169,7 @@ fn wired_marker_round_trips_face_lock_intent_and_defaults_false() {
     assert_eq!(
         read_wired_marker(),
         Some(WiredMarker {
+            login: true,
             sudo: false,
             polkit: false,
             lock: false,
@@ -1157,6 +1186,7 @@ fn wired_marker_round_trips_face_lock_intent_and_defaults_false() {
     assert_eq!(
         read_wired_marker(),
         Some(WiredMarker {
+            login: true,
             sudo: true,
             polkit: false,
             lock: true,

@@ -105,6 +105,12 @@ pub(crate) struct SidecarRecord {
     /// `None` when it did not exist, so a rollback removes it rather than
     /// leaving one behind for a later enable to trust.
     pub(crate) before: Option<String>,
+    /// Expected SHA-256 of the backup this transaction would publish when
+    /// `before` is `None` (recorded in `Prepared` transactions so recovering an
+    /// interrupted apply removes a backup created by this transaction without
+    /// deleting an unrelated later backup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_by_tx_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +128,10 @@ pub(crate) fn file_metadata(path: &Path) -> Option<(u32, u32, u32)> {
     Some((meta.mode() & 0o7777, meta.uid(), meta.gid()))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// What `login.wired` held before a transaction ran.
 ///
 /// Recorded so rollback restores the self-heal marker under the PAM lock
@@ -133,6 +143,11 @@ pub(crate) fn file_metadata(path: &Path) -> Option<(u32, u32, u32)> {
 pub(crate) enum WiredMarkerBefore {
     Absent,
     Present {
+        /// Whether login greeters are maintained by `reconcile`. Defaults to
+        /// `true` for markers and records written before greeter maintenance
+        /// was tracked independently from opt-in `sudo`/`polkit` scopes.
+        #[serde(default = "default_true")]
+        login: bool,
         sudo: bool,
         polkit: bool,
         lock: bool,
@@ -141,11 +156,12 @@ pub(crate) enum WiredMarkerBefore {
     },
 }
 
-/// What `/etc/irlume/login-recipes.json` held before a transaction ran.
+/// What `/etc/irlume/login-recipes.json` held before or after a transaction ran.
 ///
-/// Recorded so rollback restores the LiteRT admission recipe file alongside
-/// the PAM stacks. `Option::None` on [`Transaction`] means the record predates
-/// this field.
+/// Recorded so rollback restores only transaction-owned recipe changes when
+/// later independent entries exist, and never mistakes an unreadable or invalid
+/// file for an absent one. `Option::None` on [`Transaction`] means the record
+/// predates this field.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub(crate) enum LoginRecipesBefore {
@@ -153,6 +169,10 @@ pub(crate) enum LoginRecipesBefore {
     Present {
         entries: Vec<crate::pamwire::RecordedRecipe>,
     },
+    /// The file existed and was readable, but its JSON could not be parsed.
+    Invalid,
+    /// The file could not be read due to an I/O or permission error.
+    Unreadable,
 }
 
 /// What one `login apply` did.
@@ -203,6 +223,12 @@ pub(crate) struct Transaction {
     /// Absent on records written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) login_recipes_before: Option<LoginRecipesBefore>,
+    /// `login-recipes.json` state immediately after this transaction finished
+    /// updating it. Rollback compares current recipes against this so newer
+    /// independent recipe entries are preserved. Absent on `Prepared` or older
+    /// records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_recipes_after: Option<LoginRecipesBefore>,
 }
 
 /// How far a transaction got before the process stopped writing.
@@ -232,10 +258,12 @@ pub(crate) enum TransactionStatus {
 }
 
 /// The record format this build writes and is willing to act on.
-/// 2 since the sidecar carries an after-digest a rollback must honour: an engine
-/// that ignored it would overwrite a backup somebody replaced, which is the
-/// behaviour the field exists to stop.
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+/// - 2: sidecar carries an after-digest a rollback must honour.
+/// - 3: carries self-heal marker (`wired_marker_before`, `wired_marker_after`),
+///   login recipe snapshots (`login_recipes_before`, `login_recipes_after`),
+///   and prepared pre-transaction sidecar absence tracking
+///   (`created_by_tx_sha256`).
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 
 fn schema_version_1() -> u32 {
     1
@@ -442,6 +470,37 @@ impl RollbackProgress {
     pub(crate) fn finished(&self, key: &str) -> bool {
         self.done.iter().any(|k| k == key)
     }
+
+    /// Public surface IDs completed so far, stripping internal NUL-delimited
+    /// sidecar step keys and deduplicating while preserving order.
+    pub(crate) fn public_done(&self) -> Vec<String> {
+        project_public_progress_keys(&self.done)
+    }
+
+    /// Public view of rollback progress suitable for Machine API JSON output,
+    /// containing only clean deduplicated surface IDs with zero control bytes.
+    pub(crate) fn public_view(&self) -> Self {
+        Self {
+            started: project_public_progress_keys(&self.started),
+            done: project_public_progress_keys(&self.done),
+        }
+    }
+}
+
+/// Project internal `.progress` keys (which may carry `\u{0}sidecar` suffixes)
+/// to deduplicated public surface identifiers free of ASCII control characters.
+fn project_public_progress_keys(keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in keys {
+        let surface = raw.split('\u{0}').next().unwrap_or(raw.as_str());
+        if surface.is_empty() || surface.bytes().any(|b| b < 0x20) {
+            continue;
+        }
+        if !out.iter().any(|seen: &String| seen == surface) {
+            out.push(surface.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn rollback_progress(id: &str) -> RollbackProgress {
@@ -780,30 +839,43 @@ mod tests {
             )],
             wired_marker_before: Some(WiredMarkerBefore::Absent),
             wired_marker_after: Some(WiredMarkerBefore::Present {
+                login: true,
                 sudo: false,
                 polkit: false,
                 lock: false,
                 face_lock_intent: false,
             }),
             login_recipes_before: Some(LoginRecipesBefore::Absent),
+            login_recipes_after: Some(LoginRecipesBefore::Absent),
         };
         let path = tx.save().expect("save");
         assert!(path.exists());
         assert_eq!(Transaction::load(&tx.id).expect("load"), tx);
 
-        // Existing transaction JSON files written without wired_marker_before,
-        // wired_marker_after, or login_recipes_before still load cleanly with
-        // all three defaulted to None.
-        let legacy_id = "fedcba9876543210fedcba9876543210";
-        let legacy_json = format!(
-            r#"{{"id":"{legacy_id}","schema_version":{SCHEMA_VERSION},"status":"applied","action":"enable","plan_id":"{}","engine_version":"0.20.0","surfaces":[]}}"#,
+        // Existing v2 transaction JSON files (without login_recipes_after or
+        // login flag in wired_marker_after) still load cleanly with backward-
+        // compatible defaults.
+        let v2_id = "fedcba9876543210fedcba9876543210";
+        let v2_json = format!(
+            r#"{{"id":"{v2_id}","schema_version":2,"status":"applied","action":"enable","plan_id":"{}","engine_version":"0.20.0","surfaces":[],"wired_marker_after":{{"state":"present","sudo":true,"polkit":false,"lock":false,"face_lock_intent":false}}}}"#,
             "a".repeat(32)
         );
-        std::fs::write(store_dir().join(format!("{legacy_id}.json")), legacy_json).unwrap();
-        let loaded = Transaction::load(legacy_id).expect("legacy load");
+        std::fs::write(store_dir().join(format!("{v2_id}.json")), v2_json).unwrap();
+        let loaded = Transaction::load(v2_id).expect("v2 load");
+        assert_eq!(loaded.schema_version, 2);
         assert_eq!(loaded.wired_marker_before, None);
-        assert_eq!(loaded.wired_marker_after, None);
+        assert_eq!(
+            loaded.wired_marker_after,
+            Some(WiredMarkerBefore::Present {
+                login: true,
+                sudo: true,
+                polkit: false,
+                lock: false,
+                face_lock_intent: false,
+            })
+        );
         assert_eq!(loaded.login_recipes_before, None);
+        assert_eq!(loaded.login_recipes_after, None);
     }
 
     /// Confirming a transaction must never be able to destroy the record that
@@ -847,10 +919,12 @@ mod tests {
             wired_marker_before: None,
             wired_marker_after: None,
             login_recipes_before: None,
+            login_recipes_after: None,
         };
         tx.surfaces[0].sidecar = Some(SidecarRecord {
             path: sidecar.display().to_string(),
             after_sha256: None,
+            created_by_tx_sha256: None,
             before: None,
             mode: None,
             uid: None,
@@ -939,6 +1013,7 @@ mod tests {
         with_backup.sidecar = Some(SidecarRecord {
             path: sidecar.display().to_string(),
             after_sha256: Some("a digest the backup does not have".into()),
+            created_by_tx_sha256: None,
             before: None,
             mode: None,
             uid: None,
@@ -990,6 +1065,7 @@ mod tests {
             wired_marker_before: None,
             wired_marker_after: None,
             login_recipes_before: None,
+            login_recipes_after: None,
         };
 
         let dir = snapshot_before_rollback(&tx).expect("first snapshot");
@@ -1089,6 +1165,7 @@ mod tests {
             wired_marker_before: None,
             wired_marker_after: None,
             login_recipes_before: None,
+            login_recipes_after: None,
         };
         let path = tx.save().expect("save prepared");
         let prepared_inode = std::fs::metadata(&path).expect("stat").ino();
@@ -1137,6 +1214,7 @@ mod tests {
             wired_marker_before: None,
             wired_marker_after: None,
             login_recipes_before: None,
+            login_recipes_after: None,
         };
         let path = tx.save().expect("save");
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
@@ -1203,5 +1281,62 @@ mod tests {
             Err(RollbackRefusal::Unreadable(_))
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_progress_projects_public_keys_without_nul_sidecars() {
+        let progress = RollbackProgress {
+            started: vec![
+                "sddm".into(),
+                "sddm\u{0}sidecar".into(),
+                "kde\u{0}sidecar".into(),
+                "sudo".into(),
+                "sudo\u{0}sidecar".into(),
+            ],
+            done: vec![
+                "sddm\u{0}sidecar".into(),
+                "sddm".into(),
+                "kde\u{0}sidecar".into(),
+            ],
+        };
+        assert_eq!(progress.public_done(), vec!["sddm", "kde"]);
+        let view = progress.public_view();
+        assert_eq!(view.started, vec!["sddm", "kde", "sudo"]);
+        assert_eq!(view.done, vec!["sddm", "kde"]);
+        for key in view.started.iter().chain(view.done.iter()) {
+            assert!(!key.chars().any(char::is_control), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn schema_version_3_loads_v1_v2_and_refuses_v4() {
+        let _env = StateDirGuard::new("schema-v3");
+        assert_eq!(SCHEMA_VERSION, 3);
+        let dir = store_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan_id = "b".repeat(32);
+        for (ver, id) in [
+            (1u32, "11111111111111111111111111111111"),
+            (2u32, "22222222222222222222222222222222"),
+        ] {
+            let json = format!(
+                r#"{{"id":"{id}","schema_version":{ver},"status":"applied","action":"enable","plan_id":"{plan_id}","engine_version":"0.19.0","surfaces":[]}}"#
+            );
+            std::fs::write(dir.join(format!("{id}.json")), json).unwrap();
+            let loaded = Transaction::load(id).expect("v1/v2 must still load");
+            assert_eq!(loaded.schema_version, ver);
+        }
+        let v4_id = "44444444444444444444444444444444";
+        let v4_json = format!(
+            r#"{{"id":"{v4_id}","schema_version":4,"status":"applied","action":"enable","plan_id":"{plan_id}","engine_version":"0.21.0","surfaces":[]}}"#
+        );
+        std::fs::write(dir.join(format!("{v4_id}.json")), v4_json).unwrap();
+        assert_eq!(
+            Transaction::load(v4_id),
+            Err(LoadFailure::TooNew {
+                found: 4,
+                supported: SCHEMA_VERSION,
+            })
+        );
     }
 }

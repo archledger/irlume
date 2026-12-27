@@ -168,22 +168,27 @@ fn is_stray_name(name: &str, prefix: &str, managed: &[&str]) -> bool {
 /// manager we know how to ask (then the stray wording drops the ownership
 /// claim rather than asserting something unverified).
 fn package_owns(path: &str) -> Option<bool> {
-    use irlume_common::platform::{distro_family, DistroFamily};
-    // Each of these exits non-zero when no package owns the path.
-    let (prog, args): (&str, &[&str]) = match distro_family() {
-        DistroFamily::Fedora => ("rpm", &["-qf", path]),
-        DistroFamily::Debian => ("dpkg", &["-S", path]),
-        DistroFamily::Arch => ("pacman", &["-Qo", path]),
+    use irlume_common::platform::{distro_family, DistroFamily, SystemCommand};
+    // Each of these exits non-zero when no package owns the path. Resolved
+    // through SystemCommand fixed prefixes rather than PATH.
+    let (cmd, args): (SystemCommand, &[&str]) = match distro_family() {
+        DistroFamily::Fedora => (SystemCommand::Rpm, &["-qf", path]),
+        DistroFamily::Debian => (SystemCommand::Dpkg, &["-S", path]),
+        DistroFamily::Arch => (SystemCommand::Pacman, &["-Qo", path]),
         DistroFamily::Other => return None,
     };
     Some(
-        std::process::Command::new(prog)
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false),
+        cmd.command()
+            .ok()
+            .and_then(|mut command| {
+                command
+                    .args(args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .ok()
+            })
+            .is_some_and(|s| s.success()),
     )
 }
 
@@ -199,24 +204,33 @@ fn package_query_available() -> bool {
 /// drift is ignored: it is what a `touch` or a backup-restore does and the
 /// binary is still the packaged one.
 fn report_overlay(report: &mut crate::doctor_report::Report, origin: &InstallOrigin) -> bool {
-    let (verify, reinstall): (&[&str], &str) = match origin {
-        InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => {
-            (&["rpm", "-V", "irlume"], "sudo dnf reinstall irlume")
-        }
+    use irlume_common::platform::SystemCommand;
+    let (cmd, args, reinstall): (SystemCommand, &[&str], &str) = match origin {
+        InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => (
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo dnf reinstall irlume",
+        ),
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => (
-            &["dpkg", "--verify", "irlume"],
+            SystemCommand::Dpkg,
+            &["--verify", "irlume"],
             "sudo apt install --reinstall irlume",
         ),
-        InstallOrigin::ArchPkg => (&["pacman", "-Qkk", "irlume"], "sudo pacman -S irlume"),
+        InstallOrigin::ArchPkg => (
+            SystemCommand::Pacman,
+            &["-Qkk", "irlume"],
+            "sudo pacman -S irlume",
+        ),
         // `-Qkk` resolves what irlume-git provides (ADR-0037).
         InstallOrigin::ArchGit => (
-            &["pacman", "-Qkk", "irlume"],
+            SystemCommand::Pacman,
+            &["-Qkk", "irlume"],
             "rebuild irlume-git (yay -S irlume-git)",
         ),
         // No package to verify against; a source install IS the hand-install.
         InstallOrigin::Source => return false,
     };
-    let Some(out) = cmd_output_lossy(verify[0], &verify[1..]) else {
+    let Some(out) = cmd_output_lossy(cmd, args) else {
         return false; // verify clean (no output) or tool failed: nothing to report
     };
     let modified = overlaid_paths(&out);
@@ -286,14 +300,16 @@ fn overlaid_paths(verify_output: &str) -> Vec<String> {
 /// clean (no output) or unrunnable. Exit codes are useless here: dpkg
 /// --verify exits 0 even with failing files, so presence of parseable lines
 /// is the only signal.
-fn cmd_output_lossy(prog: &str, args: &[&str]) -> Option<String> {
+fn cmd_output_lossy(cmd: irlume_common::platform::SystemCommand, args: &[&str]) -> Option<String> {
     // Force the C locale: pacman runs its `warning:` prefix and the
     // `(Size mismatch)` kind strings through gettext, so on a German or French
     // host the overlay parser (which matches the English tokens) would miss
     // every drift. rpm/dpkg use a fixed ASCII flag column, but pinning the
     // locale for all three keeps the parsing language-independent. Matches the
     // LC_ALL=C convention already used for keyring queries in secrets.rs.
-    let out = std::process::Command::new(prog)
+    let out = cmd
+        .command()
+        .ok()?
         .args(args)
         .env("LC_ALL", "C")
         .env("LANG", "C")

@@ -64,7 +64,7 @@ enum Contract {
 /// Skipping these flag/value pairs during contract negotiation prevents a
 /// malformed flag sequence like `--rgb-format --contract 1 mjpg` from splicing
 /// out `--contract 1` and feeding `mjpg` to `--rgb-format`.
-fn takes_separate_value(flag: &str) -> bool {
+pub(crate) fn takes_separate_value(flag: &str) -> bool {
     matches!(
         flag,
         "--user"
@@ -1001,6 +1001,15 @@ pub fn login_status(args: &[String]) -> ExitCode {
             if let Some(mode) = s.mode {
                 entry["mode"] = json!(mode);
             }
+            match s.read_state {
+                crate::pamwire::SurfaceReadState::Readable => {}
+                crate::pamwire::SurfaceReadState::NonUtf8 => {
+                    entry["read_error"] = json!("non-utf8");
+                }
+                crate::pamwire::SurfaceReadState::Unreadable => {
+                    entry["read_error"] = json!("unreadable");
+                }
+            }
             entry
         })
         .collect();
@@ -1384,40 +1393,84 @@ struct RollbackOps<'a> {
         Option<(u32, u32, u32)>,
         Option<&str>,
     ) -> Result<(), String>,
-    restore_recipes: &'a mut dyn FnMut(&crate::logintx::LoginRecipesBefore) -> Result<(), String>,
+    restore_recipes: &'a mut dyn FnMut(
+        &crate::logintx::LoginRecipesBefore,
+        Option<&crate::logintx::LoginRecipesBefore>,
+        bool,
+        &[&str],
+    ) -> Result<(), String>,
     current_marker: &'a dyn Fn() -> crate::logintx::WiredMarkerBefore,
     any_stack_wired: &'a dyn Fn() -> bool,
+    login_greeters_wired: &'a dyn Fn() -> bool,
     restore_marker: &'a mut dyn FnMut(&crate::logintx::WiredMarkerBefore) -> Result<(), String>,
 }
 
-/// Whether rollback should restore `login.wired` to `before`.
+/// Compute the target `login.wired` state after rolling back a machine login
+/// transaction, or `None` when the current marker already has the right state.
 ///
-/// Restoring is skipped when:
-/// - `current` already matches `before`,
-/// - a confirmed rollback observes that `login.wired` changed after this
-///   transaction finished (`current != expected_after`), e.g. a later
-///   `login enable --with-sudo --apply` added opt-in scopes outside this
-///   transaction, or
-/// - restoring `Absent` would delete `login.wired` while another PAM stack
-///   outside this transaction (such as `sudo` or `polkit-1`) is still wired,
-///   which would cause `reconcile` to exit early and stop maintaining it.
-fn should_restore_wired_marker(
+/// Decouples login greeter maintenance (`login`) from opt-in `sudo`/`polkit`
+/// scopes so:
+/// - rolling back a machine enable after a later `login enable --with-sudo`
+///   updates `login.wired` to `login: false` while preserving `sudo`/`polkit`,
+///   so `reconcile` continues repairing `sudo`/`polkit` WITHOUT re-wiring the
+///   rolled-back greeter,
+/// - rolling back when an external stack remains wired never deletes
+///   `login.wired`, but clears `login`/`lock`/`face_lock_intent` when no login
+///   greeter remains wired, and
+/// - normal rollbacks without drift restore `before` verbatim.
+fn reconciled_wired_marker(
     before: crate::logintx::WiredMarkerBefore,
     expected_after: Option<crate::logintx::WiredMarkerBefore>,
     current: crate::logintx::WiredMarkerBefore,
     unconfirmed: bool,
     any_stack_wired: bool,
-) -> bool {
+    login_greeters_wired: bool,
+) -> Option<crate::logintx::WiredMarkerBefore> {
+    use crate::logintx::WiredMarkerBefore as M;
     if current == before {
-        return false;
+        return None;
     }
+    let before_login_scopes = match before {
+        M::Absent => (false, false, false),
+        M::Present {
+            login,
+            lock,
+            face_lock_intent,
+            ..
+        } => (login, lock, face_lock_intent),
+    };
     if !unconfirmed && expected_after.is_some_and(|after| current != after) {
-        return false;
+        return match current {
+            M::Absent => None,
+            M::Present { sudo, polkit, .. } => {
+                let merged = M::Present {
+                    login: before_login_scopes.0 || login_greeters_wired,
+                    sudo,
+                    polkit,
+                    lock: before_login_scopes.1,
+                    face_lock_intent: before_login_scopes.2,
+                };
+                (merged != current).then_some(merged)
+            }
+        };
     }
-    if matches!(before, crate::logintx::WiredMarkerBefore::Absent) && any_stack_wired {
-        return false;
+    if matches!(before, M::Absent) && any_stack_wired {
+        return match current {
+            M::Absent => None,
+            M::Present { sudo, polkit, .. } if !login_greeters_wired => {
+                let merged = M::Present {
+                    login: false,
+                    sudo,
+                    polkit,
+                    lock: false,
+                    face_lock_intent: false,
+                };
+                (merged != current).then_some(merged)
+            }
+            M::Present { .. } => None,
+        };
     }
-    true
+    Some(before)
 }
 
 fn surface_rollback_done(
@@ -1456,7 +1509,7 @@ fn rollback_restore(
     let mut note_progress = crate::logintx::note_rollback_progress;
     let mut clear_progress = crate::logintx::clear_rollback_progress;
     let mut restore_surface = crate::pamwire::restore_surface;
-    let mut restore_recipes = crate::pamwire::restore_login_recipes;
+    let mut restore_recipes = crate::pamwire::restore_login_recipes_with_drift;
     let mut restore_marker = crate::pamwire::restore_wired_marker;
     let mut ops = RollbackOps {
         is_managed_path: &crate::pamwire::is_managed_path,
@@ -1471,6 +1524,7 @@ fn rollback_restore(
         restore_recipes: &mut restore_recipes,
         current_marker: &crate::pamwire::snapshot_wired_marker,
         any_stack_wired: &crate::pamwire::any_stack_wired,
+        login_greeters_wired: &crate::pamwire::login_greeters_wired,
         restore_marker: &mut restore_marker,
     };
     let (doc, extra, exit) =
@@ -1519,15 +1573,17 @@ fn rollback_restore_with(
     // Refuse the whole record if it names anything irlume does not manage,
     // BEFORE restoring any of it. Checked here rather than at load so a record
     // can still be read and reported by verify; it is writing that is gated.
-    if let Some(stray) = record
-        .surfaces
-        .iter()
-        .find(|s| !(ops.is_managed_path)(&s.path))
-    {
-        irlume_common::dlog!(
-            "{command}: refusing, record names an unmanaged path: {}",
-            stray.path
-        );
+    if let Some(stray_path) = record.surfaces.iter().find_map(|s| {
+        if !(ops.is_managed_path)(&s.path) {
+            Some(s.path.as_str())
+        } else {
+            s.sidecar
+                .as_ref()
+                .filter(|sc| !(ops.is_managed_path)(&sc.path))
+                .map(|sc| sc.path.as_str())
+        }
+    }) {
+        irlume_common::dlog!("{command}: refusing, record names an unmanaged path: {stray_path}");
         return (
             failure(command, "unmanaged-path", false, contract),
             None,
@@ -1583,7 +1639,7 @@ fn rollback_restore_with(
                     failure(command, "changed-since-apply", false, contract),
                     Some(json!({
                         "transaction_id": record.id,
-                        "restored": progress.done,
+                        "restored": progress.public_done(),
                         "stopped_at": surface.id,
                         // Where the pre-rollback copies are, so a caller that
                         // stopped partway can still find what was overwritten.
@@ -1631,7 +1687,7 @@ fn rollback_restore_with(
                             failure(command, "operation-failed", false, contract),
                             Some(json!({
                                 "transaction_id": record.id,
-                                "restored": progress.done,
+                                "restored": progress.public_done(),
                                 "stopped_at": surface.id,
                                 "snapshot": snapshot,
                             })),
@@ -1652,6 +1708,20 @@ fn rollback_restore_with(
                         (Some(mode), Some(uid), Some(gid)) => Some((mode, uid, gid)),
                         _ => None,
                     };
+                    // On an unconfirmed rollback of a prepared record whose
+                    // backup was absent beforehand, remove the sidecar ONLY if
+                    // its bytes match the pre-apply live stack digest recorded
+                    // in `created_by_tx_sha256`, preserving any unrelated later
+                    // backup untouched.
+                    let sidecar_expected = if unconfirmed {
+                        if sidecar.before.is_none() && sidecar.after_sha256.is_none() {
+                            sidecar.created_by_tx_sha256.as_deref()
+                        } else {
+                            None
+                        }
+                    } else {
+                        sidecar.after_sha256.as_deref()
+                    };
                     // Announced before modifying the backup so a stop between
                     // restoring the sidecar and persisting `done` stays
                     // resumable on retry instead of tripping drift detection.
@@ -1666,7 +1736,7 @@ fn rollback_restore_with(
                             std::path::Path::new(&sidecar.path),
                             sidecar.before.as_deref(),
                             sidecar_metadata,
-                            confirmed_after(sidecar.after_sha256.as_deref(), unconfirmed),
+                            sidecar_expected,
                         )
                     });
                     if let Err(message) = sidecar_result {
@@ -1675,7 +1745,7 @@ fn rollback_restore_with(
                             failure(command, "operation-failed", false, contract),
                             Some(json!({
                                 "transaction_id": record.id,
-                                "restored": progress.done,
+                                "restored": progress.public_done(),
                                 "stopped_at": surface.id,
                                 "snapshot": snapshot,
                             })),
@@ -1694,7 +1764,7 @@ fn rollback_restore_with(
                             failure(command, "operation-failed", false, contract),
                             Some(json!({
                                 "transaction_id": record.id,
-                                "restored": progress.done,
+                                "restored": progress.public_done(),
                                 "stopped_at": surface.id,
                                 "snapshot": snapshot,
                             })),
@@ -1712,7 +1782,7 @@ fn rollback_restore_with(
                     failure(command, "operation-failed", false, contract),
                     Some(json!({
                         "transaction_id": record.id,
-                        "restored": progress.done,
+                        "restored": progress.public_done(),
                         "stopped_at": surface.id,
                         // Where the pre-rollback copies are, so a caller that
                         // stopped partway can still find what was overwritten.
@@ -1730,7 +1800,23 @@ fn rollback_restore_with(
     // rolling back an enable would make `irlume-reconcile.path` immediately
     // re-wire the stacks that were just undone.
     if let Some(before) = &record.login_recipes_before {
-        if let Err(message) = (ops.restore_recipes)(before) {
+        let touched: Vec<&str> = record
+            .surfaces
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.change.as_str(),
+                    "not-installed" | "not-wired" | "already-correct" | "no-anchor"
+                )
+            })
+            .map(|s| s.id.as_str())
+            .collect();
+        if let Err(message) = (ops.restore_recipes)(
+            before,
+            record.login_recipes_after.as_ref(),
+            unconfirmed,
+            &touched,
+        ) {
             irlume_common::dlog!(
                 "{command}: restored PAM stacks but could not restore login recipes: {message}"
             );
@@ -1738,7 +1824,7 @@ fn rollback_restore_with(
                 failure(command, "operation-failed", true, contract),
                 Some(json!({
                     "transaction_id": record.id,
-                    "restored": progress.done,
+                    "restored": progress.public_done(),
                     "snapshot": snapshot,
                 })),
                 ExitCode::FAILURE,
@@ -1748,14 +1834,16 @@ fn rollback_restore_with(
     if let Some(before) = record.wired_marker_before {
         let current = (ops.current_marker)();
         let still_wired = (ops.any_stack_wired)();
-        if should_restore_wired_marker(
+        let greeters_wired = (ops.login_greeters_wired)();
+        if let Some(target) = reconciled_wired_marker(
             before,
             record.wired_marker_after,
             current,
             unconfirmed,
             still_wired,
+            greeters_wired,
         ) {
-            if let Err(message) = (ops.restore_marker)(&before) {
+            if let Err(message) = (ops.restore_marker)(&target) {
                 irlume_common::dlog!(
                     "{command}: restored PAM stacks but could not restore self-heal marker: {message}"
                 );
@@ -1763,7 +1851,7 @@ fn rollback_restore_with(
                     failure(command, "operation-failed", true, contract),
                     Some(json!({
                         "transaction_id": record.id,
-                        "restored": progress.done,
+                        "restored": progress.public_done(),
                         "snapshot": snapshot,
                     })),
                     ExitCode::FAILURE,
@@ -1789,7 +1877,7 @@ fn rollback_restore_with(
             failure(command, "operation-failed", true, contract),
             Some(json!({
                 "transaction_id": record.id,
-                "restored": progress.done,
+                "restored": progress.public_done(),
                 "applied": true,
                 "snapshot": snapshot,
             })),
@@ -1803,7 +1891,7 @@ fn rollback_restore_with(
                 "transaction_id": record.id,
                 "action": record.action,
                 "unconfirmed": unconfirmed,
-                "restored": progress.done,
+                "restored": progress.public_done(),
                 "applied": true,
                 "snapshot": snapshot,
             }),
@@ -1904,26 +1992,52 @@ pub(crate) fn surface_records(
                     Some(crate::logintx::SidecarRecord {
                         path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
                         after_sha256: surface.sidecar_after_sha256.clone(),
+                        created_by_tx_sha256: None,
                         before: Some(before.clone()),
                         mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
                         uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
                         gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
                     })
                 }
-                crate::pamwire::SidecarBefore::Absent => surface
+                crate::pamwire::SidecarBefore::Absent => match surface
                     .sidecar_after_sha256
                     .as_deref()
-                    .is_some_and(|digest| {
-                        digest != crate::logintx::ABSENT && digest != crate::pamwire::UNREADABLE
-                    })
-                    .then(|| crate::logintx::SidecarRecord {
-                        path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
-                        after_sha256: surface.sidecar_after_sha256.clone(),
-                        before: None,
-                        mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
-                        uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
-                        gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
-                    }),
+                {
+                    Some(digest)
+                        if digest != crate::logintx::ABSENT
+                            && digest != crate::pamwire::UNREADABLE =>
+                    {
+                        Some(crate::logintx::SidecarRecord {
+                            path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
+                            after_sha256: surface.sidecar_after_sha256.clone(),
+                            created_by_tx_sha256: None,
+                            before: None,
+                            mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
+                            uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
+                            gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
+                        })
+                    }
+                    // Prepared record (before apply writes anything): if a live
+                    // stack existed, record its digest so an unconfirmed
+                    // rollback after an interrupted apply can remove a backup
+                    // this transaction created while preserving any unrelated
+                    // later backup.
+                    None => surface
+                        .before
+                        .as_deref()
+                        .map(|before| crate::logintx::SidecarRecord {
+                            path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
+                            after_sha256: None,
+                            created_by_tx_sha256: Some(crate::logintx::sha256_hex(
+                                before.as_bytes(),
+                            )),
+                            before: None,
+                            mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
+                            uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
+                            gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
+                        }),
+                    Some(_) => None,
+                },
                 crate::pamwire::SidecarBefore::Unreadable => None,
             },
         })
@@ -1991,6 +2105,15 @@ pub fn login_apply(args: &[String]) -> ExitCode {
             ExitCode::FAILURE,
         );
     }
+    if enable && !crate::pamwire::pam_module_installed() {
+        irlume_common::dlog!(
+            "login.apply: refusing enable, pam_irlume.so is not installed in any host PAM security directory"
+        );
+        return emit(
+            &failure(COMMAND, "operation-failed", false, contract),
+            ExitCode::FAILURE,
+        );
+    }
     // A run that removes the session line delivering a GNOME keyring token
     // (a disable, or an enable the configuration no longer wants on a login
     // stack) leaves that keyring locked at every login. `irlume login`
@@ -2052,6 +2175,7 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         wired_marker_before: Some(crate::pamwire::snapshot_wired_marker()),
         wired_marker_after: None,
         login_recipes_before: Some(crate::pamwire::snapshot_login_recipes()),
+        login_recipes_after: None,
     };
     if let Err(message) = record.save() {
         irlume_common::dlog!("login.apply: refusing, cannot record beforehand: {message}");
@@ -2105,6 +2229,7 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         if let Err(message) = crate::pamwire::write_wired_marker_checked(
             enable,
             &crate::pamwire::WiredMarker {
+                login: enable,
                 sudo: marker.sudo,
                 polkit: marker.polkit,
                 lock: enable && crate::pamwire::lock_wired(),
@@ -2118,10 +2243,12 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         }
     }
 
-    // Confirm the record AFTER updating `login.wired` so `wired_marker_after`
-    // records the exact marker state this transaction left on disk.
+    // Confirm the record AFTER updating `login.wired` and `login-recipes.json`
+    // so `wired_marker_after` and `login_recipes_after` record the exact
+    // metadata state this transaction left on disk.
     record.surfaces = surface_records(&applied);
     record.wired_marker_after = Some(crate::pamwire::snapshot_wired_marker());
+    record.login_recipes_after = Some(crate::pamwire::snapshot_login_recipes());
     record.status = crate::logintx::TransactionStatus::Applied;
     // Rewriting this can fail, and by now the files HAVE changed. The prepared
     // record is already on disk with the before-states, so a rollback remains
@@ -2261,11 +2388,14 @@ pub fn login_verify(args: &[String]) -> ExitCode {
                 // states it may not recognise.
                 // An unconfirmed record can still be rolled back, but only on
                 // request: see login rollback --accept-unconfirmed.
-                "rollback_available": !unconfirmed && !blocking.any(),
+                "rollback_available": !unconfirmed
+                    && !blocking.any()
+                    && !crate::nixos::host_is_nixos(),
                 // Present only when a previous rollback stopped partway. A
                 // consumer seeing it knows the drift below is irlume's own
-                // work, not somebody's edit.
-                "already_restored": restored,
+                // work, not somebody's edit. Internal sidecar progress keys are
+                // projected to clean public surface IDs.
+                "already_restored": restored.public_view(),
             }),
             contract,
         ),
@@ -2548,13 +2678,44 @@ pub(crate) const SESSION_LOCK_NAME: &str = "machine-session.lock";
 /// (`pamwire::lock_pam`) lives here too.
 pub(crate) const ROOT_SESSION_DIR: &str = "/run/irlume";
 
+/// Emit a Contract 1 JSON error envelope for an invocation targeting a machine
+/// command that carried non-UTF-8 OS arguments (honoring `--contract` when
+/// present so unsupported contracts still return `unsupported-contract`).
+pub fn emit_non_utf8_usage_error(command: &'static str, lossy_args: &[String]) -> ExitCode {
+    let contract = match negotiate(lossy_args) {
+        Contract::Agreed(v) => v,
+        Contract::Malformed => {
+            return emit(
+                &failure(command, "usage-error", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+        Contract::Unsupported => {
+            return emit(
+                &failure(command, "unsupported-contract", false, CONTRACT_DEFAULT),
+                ExitCode::from(2),
+            )
+        }
+    };
+    emit(
+        &failure(command, "usage-error", false, contract),
+        ExitCode::from(2),
+    )
+}
+
 impl SessionGuard {
     pub(crate) fn acquire() -> std::result::Result<Self, SessionRefusal> {
         // The effective uid owns what this process creates, so it is the one
         // the directory and the lock are checked against.
         // SAFETY: geteuid cannot fail and touches no memory.
         let uid = unsafe { libc::geteuid() };
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        // Root must never trust inherited caller environment variables such as
+        // `XDG_RUNTIME_DIR` (e.g. under `sudo -E`); always use `ROOT_SESSION_DIR`.
+        let runtime_dir = if uid == 0 {
+            None
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
+        };
         Self::acquire_in(runtime_dir.as_deref(), uid, root_session_dir(uid))
     }
 
@@ -2582,47 +2743,126 @@ fn root_session_dir(uid: u32) -> Option<&'static std::path::Path> {
     (uid == 0).then(|| std::path::Path::new(ROOT_SESSION_DIR))
 }
 
+/// Validate a canonical absolute directory path (no empty segments, no trailing
+/// slash, no `.` or `..`, no interior NULs) and return its C-string components.
+fn strict_abs_components(path: &std::path::Path) -> Option<Vec<std::ffi::CString>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || bytes.ends_with(b"/") || bytes.contains(&0) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in bytes[1..].split(|&b| b == b'/') {
+        if segment.is_empty() || segment == b"." || segment == b".." {
+            return None;
+        }
+        parts.push(std::ffi::CString::new(segment).ok()?);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Walk `components` strictly from `/` using `openat(..., O_NOFOLLOW |
+/// O_DIRECTORY | O_CLOEXEC)` so no ancestor or leaf symlink can redirect the
+/// session directory.
+fn open_dir_nofollow_walk(components: &[std::ffi::CString]) -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let root_c = std::ffi::CString::new("/").ok()?;
+    // SAFETY: root_c is NUL-terminated and valid for the syscall duration.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return None;
+    }
+    // SAFETY: root_fd was freshly opened and checked non-negative.
+    let mut cur = unsafe { std::fs::File::from_raw_fd(root_fd) };
+    for part in components {
+        // SAFETY: cur is an open directory fd and part is NUL-terminated.
+        let next = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return None;
+        }
+        // SAFETY: next was freshly opened and checked non-negative.
+        cur = unsafe { std::fs::File::from_raw_fd(next) };
+    }
+    Some(cur)
+}
+
 /// Opens the directory that holds the session lock, or `None` when there is
 /// no usable one.
 ///
-/// The runtime directory is used when it is an absolute path to a directory
-/// (not a symlink) owned by `uid` that no other account can write, as systemd
-/// creates `/run/user/<uid>`. Otherwise `fallback` is created at 0700 if it is
-/// missing and held to the same rule.
+/// For non-root callers, the runtime directory is used when it is a canonical
+/// absolute path with no symlink ancestors, owned by `uid`, and private
+/// (`mode & 0o077 == 0`), as systemd creates `/run/user/<uid>`. For `uid == 0`,
+/// `XDG_RUNTIME_DIR` is ignored and `fallback` (`/run/irlume`) is always used
+/// (created at `0o700` via `mkdirat` after walking ancestors with `O_NOFOLLOW`).
 fn session_dir(
     runtime_dir: Option<&std::path::Path>,
     uid: u32,
     fallback: Option<&std::path::Path>,
 ) -> Option<std::fs::File> {
-    use std::os::unix::fs::DirBuilderExt;
-    // The XDG base directory rules make a relative (or empty) value invalid.
-    let runtime = runtime_dir
-        .filter(|dir| dir.is_absolute())
-        .and_then(|dir| owned_dir(dir, uid));
-    if runtime.is_some() {
-        return runtime;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    // Root always ignores XDG_RUNTIME_DIR and uses its dedicated fallback.
+    if uid != 0 {
+        let runtime = runtime_dir
+            .filter(|dir| dir.is_absolute())
+            .and_then(|dir| owned_dir(dir, uid));
+        if runtime.is_some() {
+            return runtime;
+        }
     }
     let fallback = fallback?;
-    match std::fs::DirBuilder::new().mode(0o700).create(fallback) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
+    let parts = strict_abs_components(fallback)?;
+    let (leaf, parents) = parts.split_last()?;
+    let parent = open_dir_nofollow_walk(parents)?;
+    // SAFETY: parent is an open directory fd and leaf is a single NUL-terminated
+    // path component validated not to contain '/' or NUL.
+    let mk_rc = unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o700) };
+    if mk_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return None;
+        }
     }
-    owned_dir(fallback, uid)
+    // SAFETY: parent is an open directory fd and leaf is NUL-terminated.
+    let dir_fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return None;
+    }
+    // SAFETY: dir_fd was freshly opened and checked non-negative.
+    let dir = unsafe {
+        use std::os::fd::FromRawFd as _;
+        std::fs::File::from_raw_fd(dir_fd)
+    };
+    let meta = dir.metadata().ok()?;
+    (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(dir)
 }
 
-/// `path` opened as a directory, provided the final component is not a
-/// symlink, it is owned by `uid` and it grants no write permission to group or
-/// others.
+/// `path` opened as a directory after walking every ancestor from `/` with
+/// `O_NOFOLLOW`, rejecting trailing slashes, `.`, `..`, and symlink ancestors,
+/// and requiring ownership by `uid` with private permissions (`mode & 0o077 == 0`).
 fn owned_dir(path: &std::path::Path, uid: u32) -> Option<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
+    use std::os::unix::fs::MetadataExt as _;
+    let parts = strict_abs_components(path)?;
+    let dir = open_dir_nofollow_walk(&parts)?;
     let meta = dir.metadata().ok()?;
-    (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0).then_some(dir)
+    (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(dir)
 }
 
 /// Opens the session lock inside `dir`, creating it at 0600 if it is missing,
@@ -2909,15 +3149,32 @@ pub fn auth_test(args: &[String]) -> ExitCode {
             declined_by_gesture,
             refused_by_policy,
             tier,
+            cause,
             ..
-        }) => stream.finish(
-            "result",
-            auth_test_result_data(granted, live, declined_by_gesture, refused_by_policy, tier),
-            // A refusal is a successful test that answered "no". The command
-            // failing and the face not matching are different things, and a
-            // consumer must be able to tell them apart.
-            ExitCode::SUCCESS,
-        ),
+        }) => {
+            if !granted {
+                if let Some((code, retryable)) = auth_operational_error(cause) {
+                    return stream.fail(code, retryable);
+                }
+            }
+            let effective_policy = refused_by_policy
+                || matches!(
+                    cause,
+                    Some(
+                        irlume_common::OutcomeCause::Policy
+                            | irlume_common::OutcomeCause::MethodNotAvailable
+                            | irlume_common::OutcomeCause::RetryThrottled
+                    )
+                );
+            stream.finish(
+                "result",
+                auth_test_result_data(granted, live, declined_by_gesture, effective_policy, tier),
+                // A refusal is a successful test that answered "no". The command
+                // failing and the face not matching are different things, and a
+                // consumer must be able to tell them apart.
+                ExitCode::SUCCESS,
+            )
+        }
         Ok(Response::OperationError {
             code, retryable, ..
         }) => stream.fail(error_code(code), retryable),
@@ -2925,6 +3182,39 @@ pub fn auth_test(args: &[String]) -> ExitCode {
         Ok(Response::Error(_)) => stream.fail("operation-failed", false),
         Ok(_) => stream.fail("protocol-error", false),
         Err(_) => stream.fail("daemon-unavailable", true),
+    }
+}
+
+/// Map non-verdict operational `OutcomeCause` values returned inside a denied
+/// `Response::AuthResult` to a Contract 1 stream failure `(code, retryable)`
+/// instead of misreporting a missing camera or setup failure as `"not-live"`.
+fn auth_operational_error(
+    cause: Option<irlume_common::OutcomeCause>,
+) -> Option<(&'static str, bool)> {
+    use irlume_common::OutcomeCause as C;
+    match cause? {
+        C::CameraInUse => Some(("camera-busy", true)),
+        C::StartupTimedOut => Some(("startup-timed-out", true)),
+        C::TimedOut => Some(("deadline-expired", true)),
+        C::DaemonStarting => Some(("daemon-unavailable", true)),
+        C::CameraUnavailable
+        | C::SetupUnavailable
+        | C::NotEnrolledOnThisCamera
+        | C::PrivacyShutter
+        | C::LidClosed
+        | C::CaptureBlocked
+        | C::Cancelled
+        | C::Configuration
+        | C::Other => Some(("operation-failed", false)),
+        // Face verdicts, policy refusals, and unknown causes stay on the result
+        // path handled by `auth_test_result_data`.
+        C::NoFace
+        | C::LivenessRefused
+        | C::BelowThreshold
+        | C::Policy
+        | C::MethodNotAvailable
+        | C::RetryThrottled
+        | C::Unknown => None,
     }
 }
 
@@ -3465,10 +3755,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path = std::env::temp_dir().join(format!(
-            "irlume-auth-test-fallback-{}.sock",
-            std::process::id()
-        ));
+        let path = std::path::PathBuf::from(format!("/tmp/irlume-atf-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let prev = std::env::var_os("IRLUME_SOCKET");
@@ -3539,10 +3826,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path = std::env::temp_dir().join(format!(
-            "irlume-auth-test-deadline-{}.sock",
-            std::process::id()
-        ));
+        let path = std::path::PathBuf::from(format!("/tmp/irlume-atd-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let prev = std::env::var_os("IRLUME_SOCKET");
@@ -4052,6 +4336,7 @@ mod tests {
             wired_marker_before: None,
             wired_marker_after: None,
             login_recipes_before: None,
+            login_recipes_after: None,
         }
     }
 
@@ -5110,23 +5395,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&private);
     }
 
-    /// `acquire` takes the runtime directory from `XDG_RUNTIME_DIR`.
+    /// `acquire` takes the runtime directory from `XDG_RUNTIME_DIR` for
+    /// non-root accounts, while root ignores `XDG_RUNTIME_DIR` and uses its
+    /// dedicated fallback directory.
     #[test]
     fn session_lock_reads_the_runtime_directory_from_the_environment() {
         let _guard = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = runtime_sandbox("env");
-        let saved = std::env::var_os("XDG_RUNTIME_DIR");
-        std::env::set_var("XDG_RUNTIME_DIR", &dir);
-        let result = SessionGuard::acquire();
-        match saved {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        if crate::is_root() {
+            // Root always ignores XDG_RUNTIME_DIR; exercise the dedicated
+            // fallback path inside a temp root rather than host `/run/irlume`.
+            let fallback_parent = runtime_sandbox("env-root-parent");
+            let fallback = fallback_parent.join("irlume");
+            let session = acquired(SessionGuard::acquire_in(Some(&dir), 0, Some(&fallback)));
+            assert!(
+                !dir.join(SESSION_LOCK_NAME).exists(),
+                "root must ignore XDG_RUNTIME_DIR"
+            );
+            assert!(fallback.join(SESSION_LOCK_NAME).is_file());
+            drop(session);
+            let _ = std::fs::remove_dir_all(&fallback_parent);
+        } else {
+            let saved = std::env::var_os("XDG_RUNTIME_DIR");
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            let result = SessionGuard::acquire();
+            match saved {
+                Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            let session = acquired(result);
+            assert!(dir.join(SESSION_LOCK_NAME).is_file());
+            drop(session);
         }
-        let session = acquired(result);
-        assert!(dir.join(SESSION_LOCK_NAME).is_file());
-        drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5170,12 +5472,14 @@ mod tests {
             path: sidecar.display().to_string(),
             before: None,
             after_sha256: Some(crate::logintx::sha256_hex(b"applied-backup\n")),
+            created_by_tx_sha256: None,
             mode: None,
             uid: None,
             gid: None,
         });
         record.wired_marker_before = Some(crate::logintx::WiredMarkerBefore::Absent);
         let applied_marker = crate::logintx::WiredMarkerBefore::Present {
+            login: true,
             sudo: false,
             polkit: false,
             lock: false,
@@ -5183,6 +5487,7 @@ mod tests {
         };
         record.wired_marker_after = Some(applied_marker);
         record.login_recipes_before = Some(crate::logintx::LoginRecipesBefore::Absent);
+        record.login_recipes_after = Some(crate::logintx::LoginRecipesBefore::Absent);
 
         let sidecar_key = crate::logintx::sidecar_progress_id("sddm");
         let persisted = std::cell::RefCell::new(crate::logintx::RollbackProgress::default());
@@ -5212,7 +5517,10 @@ mod tests {
                                    expected: Option<&str>| {
             crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
         };
-        let mut restore_recipes = |before: &crate::logintx::LoginRecipesBefore| {
+        let mut restore_recipes = |before: &crate::logintx::LoginRecipesBefore,
+                                   _after: Option<&crate::logintx::LoginRecipesBefore>,
+                                   _unconfirmed: bool,
+                                   _touched: &[&str]| {
             assert_eq!(*before, crate::logintx::LoginRecipesBefore::Absent);
             recipes_restored.set(true);
             Ok(())
@@ -5225,6 +5533,7 @@ mod tests {
         let load_progress = |_id: &str| persisted.borrow().clone();
         let current_marker = || applied_marker;
         let any_stack_wired = || false;
+        let login_greeters_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/tmp/snap".into()),
@@ -5236,6 +5545,7 @@ mod tests {
             restore_recipes: &mut restore_recipes,
             current_marker: &current_marker,
             any_stack_wired: &any_stack_wired,
+            login_greeters_wired: &login_greeters_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5325,6 +5635,7 @@ mod tests {
             path: second_bak.display().to_string(),
             before: None,
             after_sha256: Some(crate::logintx::sha256_hex(b"bak\n")),
+            created_by_tx_sha256: None,
             mode: None,
             uid: None,
             gid: None,
@@ -5350,10 +5661,14 @@ mod tests {
             }
             crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
         };
-        let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore| Ok(());
+        let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore,
+                                   _: Option<&crate::logintx::LoginRecipesBefore>,
+                                   _: bool,
+                                   _: &[&str]| Ok(());
         let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
         let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
         let any_stack_wired = || false;
+        let login_greeters_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
@@ -5365,6 +5680,7 @@ mod tests {
             restore_recipes: &mut restore_recipes,
             current_marker: &current_marker,
             any_stack_wired: &any_stack_wired,
+            login_greeters_wired: &login_greeters_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5391,95 +5707,331 @@ mod tests {
     fn rollback_preserves_wired_marker_on_post_apply_drift_or_external_wired_stacks() {
         use crate::logintx::WiredMarkerBefore as M;
         let base = M::Present {
+            login: true,
             sudo: false,
             polkit: false,
             lock: false,
             face_lock_intent: false,
         };
         let with_sudo = M::Present {
+            login: true,
+            sudo: true,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let sudo_only = M::Present {
+            login: false,
             sudo: true,
             polkit: false,
             lock: false,
             face_lock_intent: false,
         };
         let with_lock = M::Present {
+            login: true,
             sudo: true,
             polkit: false,
             lock: true,
             face_lock_intent: false,
         };
         let with_polkit = M::Present {
+            login: true,
             sudo: true,
             polkit: true,
             lock: true,
             face_lock_intent: false,
         };
+        let sudo_and_polkit_no_lock = M::Present {
+            login: true,
+            sudo: true,
+            polkit: true,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let no_login_empty = M::Present {
+            login: false,
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
 
         // Normal enable -> rollback with no external wired stacks removes login.wired.
-        assert!(should_restore_wired_marker(
-            M::Absent,
-            Some(base),
-            base,
-            false,
-            false
-        ));
-        // Later `login enable --with-sudo --apply` updated login.wired -> preserve.
-        assert!(!should_restore_wired_marker(
-            M::Absent,
-            Some(base),
-            with_sudo,
-            false,
-            true
-        ));
+        assert_eq!(
+            reconciled_wired_marker(M::Absent, Some(base), base, false, false, false),
+            Some(M::Absent)
+        );
+        // Later `login enable --with-sudo --apply` updated login.wired -> clear
+        // `login` while preserving `sudo` so reconcile repairs sudo without
+        // re-wiring rolled-back greeters.
+        assert_eq!(
+            reconciled_wired_marker(M::Absent, Some(base), with_sudo, false, true, false),
+            Some(sudo_only)
+        );
         // Marker matches `expected_after` but an external stack (e.g. sudo) is
-        // still wired -> do not delete `login.wired`.
-        assert!(!should_restore_wired_marker(
-            M::Absent,
-            Some(base),
-            base,
-            false,
-            true
-        ));
+        // still wired while no greeter is wired -> keep marker with login=false.
+        assert_eq!(
+            reconciled_wired_marker(M::Absent, Some(base), base, false, true, false),
+            Some(no_login_empty)
+        );
         // Existing sudo marker + later polkit opt-in drifted from `expected_after`
-        // -> preserve instead of clobbering polkit.
-        assert!(!should_restore_wired_marker(
-            with_sudo,
-            Some(with_lock),
-            with_polkit,
-            false,
-            true
-        ));
+        // -> preserve both sudo and polkit while reverting lock to before.
+        assert_eq!(
+            reconciled_wired_marker(with_sudo, Some(with_lock), with_polkit, false, true, true),
+            Some(sudo_and_polkit_no_lock)
+        );
         // Existing sudo marker with unchanged `expected_after` restores prior scope.
-        assert!(should_restore_wired_marker(
-            with_sudo,
-            Some(with_lock),
-            with_lock,
-            false,
-            true
-        ));
+        assert_eq!(
+            reconciled_wired_marker(with_sudo, Some(with_lock), with_lock, false, true, true),
+            Some(with_sudo)
+        );
         // Normal disable -> rollback re-arms prior marker.
-        assert!(should_restore_wired_marker(
-            with_sudo,
-            Some(M::Absent),
-            M::Absent,
-            false,
-            true
-        ));
-        // Unconfirmed rollback still refuses to delete login.wired while another
-        // stack remains wired, but deletes it when no stacks remain wired.
-        assert!(!should_restore_wired_marker(
-            M::Absent,
-            None,
-            with_sudo,
-            true,
-            true
-        ));
-        assert!(should_restore_wired_marker(
-            M::Absent,
-            None,
-            base,
-            true,
-            false
-        ));
+        assert_eq!(
+            reconciled_wired_marker(with_sudo, Some(M::Absent), M::Absent, false, true, true),
+            Some(with_sudo)
+        );
+        // Unconfirmed rollback refuses to delete login.wired while another
+        // stack remains wired (clearing login=false), and deletes it when no
+        // stacks remain wired.
+        assert_eq!(
+            reconciled_wired_marker(M::Absent, None, with_sudo, true, true, false),
+            Some(sudo_only)
+        );
+        assert_eq!(
+            reconciled_wired_marker(M::Absent, None, base, true, false, false),
+            Some(M::Absent)
+        );
+    }
+
+    #[test]
+    fn session_dir_ignores_xdg_runtime_for_root_and_owned_dir_enforces_strict_mode() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let (base, _guard) = crate::testenv::scratch("session-guard-c4-04");
+        let uid = std::fs::metadata(&base).unwrap().uid();
+
+        let runtime = base.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // For root (uid == 0), XDG_RUNTIME_DIR is ignored even if passed.
+        let root_fallback = base.join("root-fallback");
+        let _ = std::fs::remove_dir_all(&root_fallback);
+        if uid != 0 {
+            assert!(
+                session_dir(Some(&runtime), 0, Some(&root_fallback)).is_none(),
+                "uid 0 must ignore runtime_dir and require root ownership on fallback"
+            );
+        }
+
+        // owned_dir accepts clean absolute 0o700 path owned by uid.
+        assert!(owned_dir(&runtime, uid).is_some());
+
+        // owned_dir rejects 0o750 / 0o755 permissions (mode & 0o077 != 0).
+        for bad_mode in [0o750, 0o755, 0o770] {
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                owned_dir(&runtime, uid).is_none(),
+                "mode {bad_mode:o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // owned_dir rejects trailing slashes, `.`, `..`, and `//`.
+        let with_slash = std::path::PathBuf::from(format!("{}/", runtime.display()));
+        let with_dot = runtime.join(".");
+        let with_dotdot = runtime.join("..").join("runtime");
+        let with_double = std::path::PathBuf::from(format!("{}//", base.display())).join("runtime");
+        for bad in [&with_slash, &with_dot, &with_dotdot, &with_double] {
+            assert!(
+                owned_dir(bad, uid).is_none(),
+                "non-canonical path must be rejected: {}",
+                bad.display()
+            );
+        }
+
+        // owned_dir rejects symlinked ancestors (O_NOFOLLOW walk).
+        let link_parent = base.join("link-parent");
+        std::os::unix::fs::symlink(&base, &link_parent).unwrap();
+        assert!(
+            owned_dir(&link_parent.join("runtime"), uid).is_none(),
+            "symlinked ancestor must be rejected by O_NOFOLLOW walk"
+        );
+    }
+
+    #[test]
+    fn interrupted_prepared_rollback_cleans_tx_created_sidecar_and_preserves_foreign_backup() {
+        let (dir, _guard) = crate::testenv::scratch("prepared-sidecar-a2");
+        let live = dir.join("sddm");
+        let sidecar = dir.join("sddm.pre-irlume");
+        let before = "auth required pam_unix.so\n";
+        let bak_sha = crate::logintx::sha256_hex(before.as_bytes());
+        std::fs::write(&live, before).unwrap();
+        std::fs::write(&sidecar, before).unwrap();
+
+        let make_record = || {
+            let mut rec = record_over(&[("sddm", live.as_path(), &bak_sha)]);
+            rec.status = crate::logintx::TransactionStatus::Prepared;
+            rec.surfaces[0].before = Some(before.into());
+            rec.surfaces[0].sidecar = Some(crate::logintx::SidecarRecord {
+                path: sidecar.display().to_string(),
+                before: None,
+                after_sha256: None,
+                created_by_tx_sha256: Some(bak_sha.clone()),
+                mode: None,
+                uid: None,
+                gid: None,
+            });
+            rec
+        };
+
+        let run_rb = |record: &crate::logintx::Transaction| {
+            let persisted = std::cell::RefCell::new(crate::logintx::RollbackProgress::default());
+            let load_progress = |_id: &str| persisted.borrow().clone();
+            let mut note_progress = |_id: &str, prog: &crate::logintx::RollbackProgress| {
+                *persisted.borrow_mut() = prog.clone();
+                Ok(())
+            };
+            let mut clear_progress = |_id: &str| Ok(());
+            let mut restore_surface =
+                |path: &std::path::Path,
+                 b: Option<&str>,
+                 meta: Option<(u32, u32, u32)>,
+                 expected: Option<&str>| {
+                    crate::pamwire::restore_surface_with(path, b, meta, expected, &|_| false)
+                };
+            let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore,
+                                       _: Option<&crate::logintx::LoginRecipesBefore>,
+                                       _: bool,
+                                       _: &[&str]| Ok(());
+            let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+            let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+            let any_stack_wired = || false;
+            let login_greeters_wired = || false;
+            let mut ops = RollbackOps {
+                is_managed_path: &|_| true,
+                snapshot: &|_| Ok("/tmp/snap".into()),
+                load_progress: &load_progress,
+                note_progress: &mut note_progress,
+                clear_progress: &mut clear_progress,
+                unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+                restore_surface: &mut restore_surface,
+                restore_recipes: &mut restore_recipes,
+                current_marker: &current_marker,
+                any_stack_wired: &any_stack_wired,
+                login_greeters_wired: &login_greeters_wired,
+                restore_marker: &mut restore_marker,
+            };
+            rollback_restore_with("login.rollback", record, true, 1, true, &mut ops)
+        };
+
+        // Case 1: sidecar bytes match `created_by_tx_sha256` -> removed cleanly.
+        let rec = make_record();
+        let (_doc, _extra, exit) = run_rb(&rec);
+        assert_eq!(exit, ExitCode::SUCCESS);
+        assert!(
+            !sidecar.exists(),
+            "tx-created sidecar matching created_by_tx_sha256 must be removed on interrupted-apply rollback"
+        );
+
+        // Case 2: an unrelated later `.pre-irlume` has different bytes -> preserved, fails safely.
+        let foreign = "auth required pam_other.so\n";
+        std::fs::write(&sidecar, foreign).unwrap();
+        let (doc, extra, exit) = run_rb(&rec);
+        assert_eq!(exit, ExitCode::FAILURE);
+        let val = merge_doc(doc, extra);
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["error"]["code"], "operation-failed");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            foreign,
+            "unrelated later .pre-irlume backup must NOT be deleted"
+        );
+    }
+
+    #[test]
+    fn auth_operational_error_distinguishes_camera_faults_from_policy_and_liveness() {
+        use irlume_common::OutcomeCause;
+        assert_eq!(
+            auth_operational_error(Some(OutcomeCause::CameraUnavailable)),
+            Some(("operation-failed", false))
+        );
+        assert_eq!(
+            auth_operational_error(Some(OutcomeCause::CameraInUse)),
+            Some(("camera-busy", true))
+        );
+        assert_eq!(
+            auth_operational_error(Some(OutcomeCause::SetupUnavailable)),
+            Some(("operation-failed", false))
+        );
+        assert_eq!(
+            auth_operational_error(Some(OutcomeCause::LivenessRefused)),
+            None
+        );
+        assert_eq!(auth_operational_error(Some(OutcomeCause::Policy)), None);
+        assert_eq!(
+            auth_operational_error(Some(OutcomeCause::BelowThreshold)),
+            None
+        );
+        assert_eq!(auth_operational_error(None), None);
+    }
+
+    #[test]
+    fn rollback_refuses_unmanaged_sidecar_path_before_snapshotting() {
+        let mut record = record_over(&[("sddm", std::path::Path::new("/etc/pam.d/sddm"), "abc")]);
+        record.surfaces[0].sidecar = Some(crate::logintx::SidecarRecord {
+            path: "/etc/shadow".into(),
+            before: None,
+            after_sha256: None,
+            created_by_tx_sha256: None,
+            mode: None,
+            uid: None,
+            gid: None,
+        });
+        let snap_calls = std::cell::Cell::new(0usize);
+        let load_progress = |_id: &str| crate::logintx::RollbackProgress::default();
+        let mut note_progress = |_id: &str, _prog: &crate::logintx::RollbackProgress| Ok(());
+        let mut clear_progress = |_id: &str| Ok(());
+        let mut restore_surface = |_: &std::path::Path,
+                                   _: Option<&str>,
+                                   _: Option<(u32, u32, u32)>,
+                                   _: Option<&str>| Ok(());
+        let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore,
+                                   _: Option<&crate::logintx::LoginRecipesBefore>,
+                                   _: bool,
+                                   _: &[&str]| Ok(());
+        let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+        let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+        let any_stack_wired = || false;
+        let login_greeters_wired = || false;
+        let snapshot = |_rec: &crate::logintx::Transaction| {
+            snap_calls.set(snap_calls.get() + 1);
+            Ok("/tmp/snap".into())
+        };
+        let is_managed = |p: &str| p.starts_with("/etc/pam.d/");
+        let mut ops = RollbackOps {
+            is_managed_path: &is_managed,
+            snapshot: &snapshot,
+            load_progress: &load_progress,
+            note_progress: &mut note_progress,
+            clear_progress: &mut clear_progress,
+            unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+            restore_surface: &mut restore_surface,
+            restore_recipes: &mut restore_recipes,
+            current_marker: &current_marker,
+            any_stack_wired: &any_stack_wired,
+            login_greeters_wired: &login_greeters_wired,
+            restore_marker: &mut restore_marker,
+        };
+        let (doc, extra, exit) =
+            rollback_restore_with("login.rollback", &record, true, 1, true, &mut ops);
+        assert_eq!(exit, ExitCode::FAILURE);
+        let val = merge_doc(doc, extra);
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["error"]["code"], "unmanaged-path");
+        assert_eq!(
+            snap_calls.get(),
+            0,
+            "snapshot must not run when sidecar path is unmanaged"
+        );
     }
 }

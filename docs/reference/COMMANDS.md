@@ -20,7 +20,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 | `irlume setup` | Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring. |
 | `irlume status [--json]` | Health dashboard covering daemon, enrollment, keyring, preferences, and cameras (`--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume detect` | Script-friendly probe: exit `0` ready, `10` partial, `20` absent. |
-| `irlume doctor [--check] [--json]` | Full platform audit: TPM endorsement/firmware/DA-lockout/key-retirement, Secure Boot PCR 7 & 2023 certs, cameras, models, polkit app prompts, login keyring lock/provider (`ksecretd`/`kwalletd`/`gnome-keyring`/`oo7-daemon`) and Fedora 43/44 token-upgrade notice, PAM reconcile guard, `pam_faillock` tally (root-only), dm-crypt + PCR 4 sealed-storage posture, camera groups, and install hygiene. Warnings/failures print where to report problems; `--json` uses [Machine API](MACHINE-API.md). |
+| `irlume doctor [--check]` / `irlume doctor --json` | Full platform audit: TPM endorsement/firmware/DA-lockout/key-retirement, Secure Boot PCR 7 & 2023 certs, cameras, models, polkit app prompts, login keyring lock/provider (`ksecretd`/`kwalletd`/`gnome-keyring`/`oo7-daemon`) and Fedora 43/44 token-upgrade notice, PAM reconcile guard, `pam_faillock` tally (root-only), dm-crypt + PCR 4 sealed-storage posture, camera groups, and install hygiene. Warnings/failures print where to report problems; `--check` sets scriptable exit codes (`1` warnings, `2` failures) on the human report; `--json` uses [Machine API](MACHINE-API.md) and does not combine with `--check`. |
 | `irlume deps` | Verify runtime dependencies (`onnxruntime`, models, TPM). |
 | `irlume version [--json]` | Print installed version (`--version` / `-V` also work; `--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | Inspect or set the face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores default. `preflight` is camera-free and checks prerequisites only ([EXPERIMENTAL-MODES.md](EXPERIMENTAL-MODES.md)). |
@@ -251,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 2c60d28ba211619d468fb25bf21ee0e47ba63637a95b3d9340b0a6a0aef5455d -->
+<!-- parser option inventory sha256: b0a759051d23ed6039b42761cdbe4283ebeba8c43dfe6a8cd8fa869c9c655116 -->
 
 ```text
 irlume - local face authentication

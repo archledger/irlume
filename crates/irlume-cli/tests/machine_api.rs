@@ -2881,9 +2881,13 @@ struct MachineLoginFixture {
     etc_pam: std::path::PathBuf,
     vendor_pam: std::path::PathBuf,
     etc_irlume: std::path::PathBuf,
+    pam_security: std::path::PathBuf,
+    with_pam_module: bool,
     sock: std::path::PathBuf,
     os_release: std::path::PathBuf,
     tools: Vec<&'static str>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MachineLoginFixture {
@@ -2913,32 +2917,31 @@ impl MachineLoginFixture {
         ] {
             std::fs::create_dir_all(&dir).expect("create sandbox dir");
         }
+        let pam_security = support::stub_pam_security_dir(&root);
         let os_release = root.join("os-release");
         std::fs::write(&os_release, "NAME=\"Arch Linux\"\nID=arch\n").expect("os-release");
         std::fs::write(etc_pam.join("system-auth"), Self::SYSTEM_AUTH).expect("system-auth");
         std::fs::write(etc_pam.join("sddm"), Self::SDDM_STOCK).expect("sddm");
 
-        let mut fixture = Self {
-            root: root.clone(),
-            etc_pam,
-            vendor_pam,
-            etc_irlume,
-            sock: root.join("daemon.sock"),
-            os_release,
-            tools: Vec::new(),
-        };
-        fixture.fake_tool("semodule", "exit 0");
-        fixture.fake_tool("systemctl", "exit 0");
-        fixture.fake_tool("restorecon", "exit 0");
-        fixture.fake_tool("fprintd-list", "exit 0");
-        fixture.fake_tool("fprintd-verify", "exit 0");
-        fixture.fake_tool("busctl", "exit 1");
+        // Bind under `/tmp` with a short unique filename so deep `TMPDIR`
+        // prefixes never overflow the 108-byte `sockaddr_un.sun_path` limit.
+        let sock_nonce: u32 = rand::random();
+        let sock = std::path::PathBuf::from(format!(
+            "/tmp/irlume-m-{}-{sock_nonce:08x}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
 
         // Serve a healthy secure-tier IR+RGB daemon on the fixture socket so
         // `wants().face_login` is true and `reconcile` can run cleanly.
-        let listener = std::os::unix::net::UnixListener::bind(&fixture.sock).expect("bind sock");
-        std::thread::spawn(move || {
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind sock");
+        let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let Ok(stream) = stream else { break };
                 let mut line = String::new();
                 if std::io::BufReader::new(&stream)
@@ -2972,7 +2975,32 @@ impl MachineLoginFixture {
                 let _ = (&stream).write_all(reply.as_bytes());
             }
         });
+
+        let mut fixture = Self {
+            root,
+            etc_pam,
+            vendor_pam,
+            etc_irlume,
+            pam_security,
+            with_pam_module: true,
+            sock,
+            os_release,
+            tools: Vec::new(),
+            stop,
+            server: Some(server),
+        };
+        fixture.fake_tool("semodule", "exit 0");
+        fixture.fake_tool("systemctl", "exit 0");
+        fixture.fake_tool("restorecon", "exit 0");
+        fixture.fake_tool("fprintd-list", "exit 0");
+        fixture.fake_tool("fprintd-verify", "exit 0");
+        fixture.fake_tool("busctl", "exit 1");
         fixture
+    }
+
+    fn without_pam_module(mut self) -> Self {
+        self.with_pam_module = false;
+        self
     }
 
     fn fake_tool(&mut self, name: &'static str, body: &str) {
@@ -2986,27 +3014,32 @@ impl MachineLoginFixture {
     }
 
     fn run(&self, args: &[&str], extra_binds: &[(&std::path::Path, &str)]) -> std::process::Output {
+        let mut hidden = vec![
+            "/etc/pam.d",
+            "/usr/lib/pam.d",
+            "/etc/systemd/system.control",
+            "/etc/systemd/system",
+            "/etc/systemd/system.attached",
+            "/usr/local/lib/systemd/system",
+            "/usr/lib/systemd/system",
+            "/usr/share/omarchy",
+        ];
+        hidden.extend_from_slice(&support::PAM_SECURITY_DIRS);
         let mut binds = vec![
             (self.etc_pam.as_path(), "/etc/pam.d"),
             (self.vendor_pam.as_path(), "/usr/lib/pam.d"),
             (self.etc_irlume.as_path(), "/etc/irlume"),
         ];
+        if self.with_pam_module {
+            binds.push((self.pam_security.as_path(), "/usr/lib/security"));
+        }
         binds.extend_from_slice(extra_binds);
         support::isolated_root_command(
             &self.root,
             env!("CARGO_BIN_EXE_irlume"),
             args,
             &self.tools,
-            &[
-                "/etc/pam.d",
-                "/usr/lib/pam.d",
-                "/etc/systemd/system.control",
-                "/etc/systemd/system",
-                "/etc/systemd/system.attached",
-                "/usr/local/lib/systemd/system",
-                "/usr/lib/systemd/system",
-                "/usr/share/omarchy",
-            ],
+            &hidden,
             &binds,
         )
         .env("IRLUME_SOCKET", &self.sock)
@@ -3019,6 +3052,12 @@ impl MachineLoginFixture {
 
 impl Drop for MachineLoginFixture {
     fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock);
+        if let Some(handle) = self.server.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.sock);
         support::cleanup_sandbox(&self.root);
     }
 }
@@ -3491,9 +3530,13 @@ fn login_machine_rollback_preserves_marker_when_later_sudo_scope_was_wired() {
         marker_after_rb.contains("with_sudo=true"),
         "preserved login.wired must retain with_sudo=true: {marker_after_rb}"
     );
+    assert!(
+        marker_after_rb.contains("with_login=false"),
+        "preserved login.wired must decouple rolled-back greeter intent (with_login=false): {marker_after_rb}"
+    );
 
     // 4. Simulate a distro update stripping `/etc/pam.d/sudo`; reconcile must
-    // still run and repair `sudo` instead of exiting early at `!login_wired()`.
+    // still run and repair `sudo` WITHOUT re-wiring the rolled-back `sddm` greeter.
     std::fs::write(fixture.etc_pam.join("sudo"), sudo_stock).expect("strip sudo");
     let rec_out = fixture.run(&["login", "reconcile"], &[]);
     assert!(rec_out.status.success(), "{rec_out:?}");
@@ -3502,6 +3545,11 @@ fn login_machine_rollback_preserves_marker_when_later_sudo_scope_was_wired() {
             .unwrap()
             .contains("pam_irlume.so"),
         "reconcile must still maintain sudo after tx1 rollback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "reconcile must NOT re-wire the rolled-back sddm greeter"
     );
 }
 
@@ -3667,4 +3715,393 @@ fn published_schema_allows_open_guidance_and_defines_verify_and_rollback() {
     assert!(schema["$defs"]["loginRollbackData"]["if"].is_object());
     assert!(schema["$defs"]["loginRollbackData"]["then"].is_object());
     assert!(schema["$defs"]["loginRollbackData"]["else"].is_object());
+}
+
+/// `[C4-01 / R2-VM1-01]`: A non-UTF-8 PAM stack containing `pam_irlume.so` must
+/// still report as wired (with `read_error: "non-utf8"`) in `login status` and
+/// must prevent `uninstall` from deleting `pam_irlume.so`.
+#[test]
+fn login_status_and_uninstall_fail_closed_on_non_utf8_pam_stack() {
+    let fixture = MachineLoginFixture::new("non-utf8-pam-lockout");
+    let latin1_sudo = b"# \xe4\xf6\xfc\nauth required pam_irlume.so\nauth required pam_unix.so\n";
+    std::fs::write(fixture.etc_pam.join("sudo"), latin1_sudo).expect("write non-utf8 sudo");
+
+    let status_json = fixture.run(&["login", "status", "--json"], &[]);
+    assert!(status_json.status.success(), "{status_json:?}");
+    assert!(status_json.stderr.is_empty(), "{status_json:?}");
+    let doc: Value = serde_json::from_slice(&status_json.stdout).expect("status json");
+    let sudo = doc["data"]["surfaces"]
+        .as_array()
+        .expect("surfaces")
+        .iter()
+        .find(|s| s["id"] == "sudo")
+        .expect("sudo surface");
+    assert_eq!(sudo["present"], true, "{sudo}");
+    assert_eq!(
+        sudo["wired"], true,
+        "non-UTF-8 sudo must report wired: {sudo}"
+    );
+    assert_eq!(sudo["read_error"], "non-utf8", "{sudo}");
+
+    let status_human = fixture.run(&["login", "status"], &[]);
+    assert!(status_human.status.success(), "{status_human:?}");
+    let human_stdout = String::from_utf8_lossy(&status_human.stdout);
+    let sudo_line = human_stdout
+        .lines()
+        .find(|l| l.contains("/etc/pam.d/sudo"))
+        .expect("sudo line in human login status");
+    assert!(
+        !sudo_line.contains("not wired"),
+        "non-UTF-8 wired stack must not report 'not wired': {sudo_line}"
+    );
+    assert!(
+        sudo_line.contains("non-UTF-8"),
+        "non-UTF-8 stack should be labeled distinctly: {sudo_line}"
+    );
+
+    // Uninstall attempts to unwire PAM first, fails on the non-UTF-8 stack,
+    // and MUST refuse to remove `/usr/lib/security/pam_irlume.so`.
+    let uninstall = fixture.run(&["uninstall", "--yes"], &[]);
+    assert!(
+        !uninstall.status.success(),
+        "uninstall must not succeed when non-UTF-8 sudo remains wired: {uninstall:?}"
+    );
+    assert!(
+        fixture.pam_security.join("pam_irlume.so").is_file(),
+        "pam_irlume.so MUST NOT be deleted while a non-UTF-8 PAM stack still references it"
+    );
+    assert_eq!(
+        std::fs::read(fixture.etc_pam.join("sudo")).unwrap(),
+        latin1_sudo,
+        "non-UTF-8 sudo stack must remain intact"
+    );
+}
+
+/// `[C4-05 / R2-VM1-04]`: `login rollback --json` and `login verify --json`
+/// never emit internal `\u{0}sidecar` progress keys in `restored` or
+/// `already_restored`.
+#[test]
+fn login_rollback_and_verify_never_emit_nul_sidecar_keys() {
+    let fixture = MachineLoginFixture::new("no-nul-sidecar-keys");
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    let tx_id = apply_doc["data"]["transaction_id"]
+        .as_str()
+        .expect("transaction_id");
+
+    // Simulate a persisted interrupted-rollback journal holding the internal
+    // `\u{0}sidecar` key alongside `sddm` and check `login verify --json`.
+    let progress_path = fixture
+        .root
+        .join("state/login-transactions")
+        .join(format!("{tx_id}.progress"));
+    std::fs::write(
+        &progress_path,
+        r#"{"started":["sddm","sddm\u0000sidecar"],"done":["sddm","sddm\u0000sidecar"]}"#,
+    )
+    .expect("write progress journal");
+
+    let verify_out = fixture.run(
+        &["login", "verify", "--transaction-id", tx_id, "--json"],
+        &[],
+    );
+    assert!(verify_out.status.success(), "{verify_out:?}");
+    assert!(verify_out.stderr.is_empty(), "{verify_out:?}");
+    let verify_text = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(!verify_out.stdout.contains(&0), "{verify_text}");
+    assert!(!verify_text.contains("\\u0000"), "{verify_text}");
+    let verify_doc: Value = serde_json::from_slice(&verify_out.stdout).expect("verify json");
+    assert_eq!(
+        verify_doc["data"]["already_restored"]["started"],
+        serde_json::json!(["sddm"]),
+        "{verify_doc}"
+    );
+    assert_eq!(
+        verify_doc["data"]["already_restored"]["done"],
+        serde_json::json!(["sddm"]),
+        "{verify_doc}"
+    );
+
+    // Clear the synthetic progress file and perform a real rollback, asserting
+    // zero NULs and clean public surface IDs in `restored`.
+    std::fs::remove_file(&progress_path).expect("remove progress");
+    let rb_out = fixture.run(
+        &[
+            "login",
+            "rollback",
+            "--transaction-id",
+            tx_id,
+            "--apply",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(rb_out.status.success(), "{rb_out:?}");
+    assert!(rb_out.stderr.is_empty(), "{rb_out:?}");
+    let rb_text = String::from_utf8_lossy(&rb_out.stdout);
+    assert!(!rb_out.stdout.contains(&0), "{rb_text}");
+    assert!(!rb_text.contains("\\u0000"), "{rb_text}");
+    let rb_doc: Value = serde_json::from_slice(&rb_out.stdout).expect("rb json");
+    let restored: Vec<&str> = rb_doc["data"]["restored"]
+        .as_array()
+        .expect("restored array")
+        .iter()
+        .map(|v| v.as_str().expect("string id"))
+        .collect();
+    assert_eq!(
+        restored.iter().filter(|&&id| id == "sddm").count(),
+        1,
+        "sddm must appear once with no sidecar duplicate: {restored:?}"
+    );
+    let unique: std::collections::BTreeSet<&str> = restored.iter().copied().collect();
+    assert_eq!(unique.len(), restored.len(), "no duplicates: {restored:?}");
+    for id in &restored {
+        assert!(!id.chars().any(char::is_control), "control char in {id:?}");
+    }
+}
+
+/// `[C4-07 / R2-VM1-06]`: Both human `login enable --apply` and Machine API
+/// `login apply --action enable` refuse to modify `/etc/pam.d/*` when
+/// `pam_irlume.so` is absent from all host PAM security directories.
+#[test]
+fn login_enable_refuses_when_pam_module_is_not_installed() {
+    let fixture = MachineLoginFixture::new("missing-pam-so").without_pam_module();
+
+    let human = fixture.run(&["login", "enable", "--apply"], &[]);
+    assert!(
+        !human.status.success(),
+        "human login enable --apply must refuse without pam_irlume.so: {human:?}"
+    );
+    let human_err = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human_err.contains("pam_irlume.so"),
+        "stderr must name missing pam_irlume.so: {human_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "PAM stack must remain untouched"
+    );
+
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(apply_out.status.code(), Some(1), "{apply_out:?}");
+    assert!(apply_out.stderr.is_empty(), "{apply_out:?}");
+    let doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(doc["ok"], false, "{doc}");
+    assert_eq!(doc["error"]["code"], "operation-failed", "{doc}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK
+    );
+}
+
+/// `[C4-08 A3]`: Rollback preserves independent newer entries added to
+/// `/etc/irlume/login-recipes.json` after the rolled-back transaction while
+/// reverting the transaction's own recipe entry.
+#[test]
+fn login_rollback_preserves_independent_newer_login_recipes_entry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = MachineLoginFixture::new("rollback-recipe-drift");
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    let tx_id = apply_doc["data"]["transaction_id"]
+        .as_str()
+        .expect("transaction_id");
+
+    // Append an independent newer `plasmalogin` recipe entry after tx1.
+    let recipes_path = fixture.etc_irlume.join("login-recipes.json");
+    let mut entries: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(&recipes_path).expect("recipes")).unwrap();
+    assert!(
+        entries.iter().any(|e| e["service"] == "sddm"),
+        "{entries:?}"
+    );
+    entries.push(serde_json::json!({
+        "service": "plasmalogin",
+        "face": true,
+        "keyring": false,
+        "ondemand": true
+    }));
+    std::fs::write(
+        &recipes_path,
+        serde_json::to_string_pretty(&entries).unwrap() + "\n",
+    )
+    .expect("write drifted recipes");
+    std::fs::set_permissions(&recipes_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let rb_out = fixture.run(
+        &[
+            "login",
+            "rollback",
+            "--transaction-id",
+            tx_id,
+            "--apply",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(rb_out.status.success(), "{rb_out:?}");
+    assert!(rb_out.stderr.is_empty(), "{rb_out:?}");
+    let remaining: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(&recipes_path).expect("recipes after rb"))
+            .unwrap();
+    assert!(
+        !remaining.iter().any(|e| e["service"] == "sddm"),
+        "tx1's sddm recipe entry must be reverted: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|e| e["service"] == "plasmalogin"),
+        "independent newer plasmalogin entry must be preserved: {remaining:?}"
+    );
+}
+
+/// `[C4-08 A4 + A5]`: `login disable --apply` unwires all installed lock
+/// services (not only the currently detected desktop's lock service) and exits
+/// nonzero when removing `login.wired` fails.
+#[test]
+fn login_disable_unwires_all_installed_lock_services_and_reports_marker_failure() {
+    let fixture = MachineLoginFixture::new("disable-all-locks-and-marker");
+    // Wire `/etc/pam.d/kde`, while `/etc/pam.d/cinnamon-screensaver` is also
+    // present (so desktop detection selects Cinnamon as the primary lock).
+    std::fs::write(
+        fixture.etc_pam.join("kde"),
+        "auth sufficient pam_irlume.so unseal ondemand\nauth include system-auth\n",
+    )
+    .expect("write kde");
+    std::fs::write(
+        fixture.etc_pam.join("cinnamon-screensaver"),
+        "auth include system-auth\n",
+    )
+    .expect("write cinnamon-screensaver");
+
+    let disable = fixture.run(&["login", "disable", "--apply"], &[]);
+    assert!(disable.status.success(), "{disable:?}");
+    let kde_after = std::fs::read_to_string(fixture.etc_pam.join("kde")).unwrap();
+    assert!(
+        !kde_after.contains("pam_irlume.so"),
+        "secondary installed lock service kde must also be unwired: {kde_after}"
+    );
+
+    // Plant a directory at `state/login.wired` so marker removal fails even as
+    // root; human `login disable --apply` must exit nonzero and report the error.
+    let marker = fixture.root.join("state/login.wired");
+    let _ = std::fs::remove_file(&marker);
+    std::fs::create_dir_all(&marker).expect("blocker dir at login.wired");
+    let failed = fixture.run(&["login", "disable", "--apply"], &[]);
+    assert!(
+        !failed.status.success(),
+        "marker removal failure must fail login disable --apply: {failed:?}"
+    );
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        err.contains("login.wired"),
+        "stderr must report login.wired failure: {err}"
+    );
+}
+
+/// `[C4-10 OC3-A7 + OC3-A9]`: `login verify --json` reports
+/// `rollback_available: false` on NixOS, and option values matching subcommand
+/// names (`--transaction-id plan`) route to `login.verify`, not `login.plan`.
+#[test]
+fn login_verify_gates_rollback_available_on_nixos_and_routes_option_values_cleanly() {
+    let fixture = MachineLoginFixture::new("verify-nixos-and-routing");
+
+    // Routing check: `--transaction-id plan` must stay on `login.verify`.
+    let bad_id = fixture.run(
+        &["login", "verify", "--transaction-id", "plan", "--json"],
+        &[],
+    );
+    assert_eq!(bad_id.status.code(), Some(2), "{bad_id:?}");
+    assert!(bad_id.stderr.is_empty(), "{bad_id:?}");
+    let bad_doc: Value = serde_json::from_slice(&bad_id.stdout).expect("bad id json");
+    assert_eq!(bad_doc["command"], "login.verify", "{bad_doc}");
+    assert_eq!(bad_doc["error"]["code"], "usage-error", "{bad_doc}");
+
+    // Apply on Arch, then switch `os-release` to NixOS and verify that
+    // `rollback_available` is gated to `false`.
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    let tx_id = apply_doc["data"]["transaction_id"]
+        .as_str()
+        .expect("transaction_id");
+
+    std::fs::write(&fixture.os_release, "NAME=\"NixOS\"\nID=nixos\n").expect("nixos os-release");
+    let verify_out = fixture.run(
+        &["login", "verify", "--transaction-id", tx_id, "--json"],
+        &[],
+    );
+    assert!(verify_out.status.success(), "{verify_out:?}");
+    assert!(verify_out.stderr.is_empty(), "{verify_out:?}");
+    let verify_doc: Value = serde_json::from_slice(&verify_out.stdout).expect("verify json");
+    assert_eq!(verify_doc["ok"], true, "{verify_doc}");
+    assert_eq!(
+        verify_doc["data"]["rollback_available"], false,
+        "NixOS must gate rollback_available to false: {verify_doc}"
+    );
 }

@@ -98,7 +98,7 @@ impl Sandbox {
         self.fake_tool(
             "getent",
             &format!(
-                "[ \"$*\" = \"passwd tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
+                "[ \"$*\" = \"passwd -- tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
                 home.display()
             ),
         );

@@ -83,6 +83,7 @@ pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes, RecordedRe
 pub(crate) use report::{
     active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
     login_manager_fact, login_wired_by_mode, status_report, surface_facts, HandoffWarning,
+    SurfaceReadState,
 };
 pub(crate) use stanzas::BACKUP;
 pub(crate) use token::{
@@ -178,6 +179,16 @@ const CINNAMON_LOCKSCREEN: Svc = Svc {
     etc: "/etc/pam.d/cinnamon-screensaver",
     vendor: None,
 };
+
+/// Every supported desktop lock surface. `enable` wires the active desktop's
+/// chosen surface via [`lock_surface`]; `disable`, rollback path validation,
+/// and uninstall verification inspect every supported lock surface so a
+/// desktop transition never leaves an earlier lock stack wired.
+const ALL_LOCK_SURFACES: &[LockSurface] = &[
+    (&LOCKSCREEN, wire_lock),
+    (&CINNAMON_LOCKSCREEN, wire_lock),
+    (&OMARCHY_LOCKSCREEN, wire_omarchy_lock),
+];
 
 fn lock_surface_for(omarchy: bool, cinnamon: bool) -> LockSurface {
     if omarchy {
@@ -281,6 +292,110 @@ const POLKIT: Svc = Svc {
 const LOGIN_USAGE: &str = "usage: irlume login <status|enable|disable|reconcile> [--with-sudo] \
      [--with-polkit] [--apply] [--force] [--adjust-jumps]";
 
+/// Parsed human `irlume login` subcommand and validated options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginCommand {
+    Status,
+    Enable {
+        apply: bool,
+        with_sudo: bool,
+        with_polkit: bool,
+        flags: RunFlags,
+    },
+    Disable {
+        apply: bool,
+        with_sudo: bool,
+        with_polkit: bool,
+        flags: RunFlags,
+    },
+    Reconcile,
+}
+
+/// Parse and validate the complete human `irlume login` argument list before
+/// dispatch. Rejects unknown, positional, or out-of-scope flags with a usage
+/// hint so contradictory invocations never silently apply changes.
+fn parse_login_args(action: Option<&str>, args: &[String]) -> Result<LoginCommand, String> {
+    let mut rest = args;
+    if rest.first().is_some_and(|a| a == "login") {
+        rest = &rest[1..];
+    }
+    if let Some(act) = action {
+        if rest.first().is_some_and(|a| a == act) {
+            rest = &rest[1..];
+        }
+    }
+    match action {
+        Some("--force") => Err("  (--force applies to login enable and disable only)".into()),
+        Some("--adjust-jumps") => {
+            Err("  (--adjust-jumps applies to login enable and disable only)".into())
+        }
+        None | Some("status") => {
+            if let Some(arg) = rest.first() {
+                if arg == "--force" {
+                    return Err("  (--force applies to login enable and disable only)".into());
+                }
+                if arg == "--adjust-jumps" {
+                    return Err(
+                        "  (--adjust-jumps applies to login enable and disable only)".into(),
+                    );
+                }
+                return Err(format!("  (unexpected option for login status: {arg})"));
+            }
+            Ok(LoginCommand::Status)
+        }
+        Some("reconcile") => {
+            if let Some(arg) = rest.first() {
+                if arg == "--force" {
+                    return Err("  (--force applies to login enable and disable only)".into());
+                }
+                if arg == "--adjust-jumps" {
+                    return Err(
+                        "  (--adjust-jumps applies to login enable and disable only)".into(),
+                    );
+                }
+                return Err(format!("  (unexpected option for login reconcile: {arg})"));
+            }
+            Ok(LoginCommand::Reconcile)
+        }
+        Some(act @ ("enable" | "disable")) => {
+            let (mut apply, mut with_sudo, mut with_polkit, mut force, mut adjust_jumps) =
+                (false, false, false, false, false);
+            for arg in rest {
+                match arg.as_str() {
+                    "--apply" => apply = true,
+                    "--with-sudo" => with_sudo = true,
+                    "--with-polkit" => with_polkit = true,
+                    "--force" => force = true,
+                    "--adjust-jumps" => adjust_jumps = true,
+                    other => {
+                        return Err(format!("  (unknown option for login {act}: {other})"));
+                    }
+                }
+            }
+            let flags = RunFlags {
+                force,
+                adjust_jumps,
+            };
+            if act == "enable" {
+                Ok(LoginCommand::Enable {
+                    apply,
+                    with_sudo,
+                    with_polkit,
+                    flags,
+                })
+            } else {
+                Ok(LoginCommand::Disable {
+                    apply,
+                    with_sudo,
+                    with_polkit,
+                    flags,
+                })
+            }
+        }
+        Some(_) => Err("  (without --apply, prints what it WOULD change: a dry run)".into()),
+    }
+}
+
 pub fn run(action: Option<&str>, args: &[String]) -> ExitCode {
     if let Some(action @ ("lightdm-prestart" | "lightdm-refresh" | "lightdm-view-check")) = action {
         return lightdm_view::run(action, args);
@@ -288,54 +403,41 @@ pub fn run(action: Option<&str>, args: &[String]) -> ExitCode {
     if let Some(action @ ("lightdm-managed-prepare" | "lightdm-managed-commit")) = action {
         return remote_seats::run_managed_start(action, args);
     }
-    let apply = args.iter().any(|a| a == "--apply");
-    let with_sudo = args.iter().any(|a| a == "--with-sudo");
-    let with_polkit = args.iter().any(|a| a == "--with-polkit");
-    let force = args.iter().any(|a| a == "--force");
-    let adjust_jumps = args.iter().any(|a| a == "--adjust-jumps");
-    // `--force` is a person overriding a refusal: an enable rebuilds
-    // overrides an administrator edited, and a disable goes ahead although a
-    // GNOME keyring token depends on the line it removes. Reconcile runs
-    // unattended, and a status must never be mistaken for a way to apply it.
-    if force && !matches!(action, Some("enable" | "disable")) {
-        eprintln!("{LOGIN_USAGE}");
-        eprintln!("  (--force applies to login enable and disable only)");
-        return ExitCode::from(2);
-    }
-    // `--adjust-jumps` is a person agreeing to a change of a line irlume did
-    // not write, for the same two commands.
-    if adjust_jumps && !matches!(action, Some("enable" | "disable")) {
-        eprintln!("{LOGIN_USAGE}");
-        eprintln!("  (--adjust-jumps applies to login enable and disable only)");
-        return ExitCode::from(2);
-    }
-    let flags = RunFlags {
-        force,
-        adjust_jumps,
+    let command = match parse_login_args(action, args) {
+        Ok(command) => command,
+        Err(detail) => {
+            eprintln!("{LOGIN_USAGE}");
+            eprintln!("{detail}");
+            return ExitCode::from(2);
+        }
     };
     // On NixOS the system configuration generates the stacks, and the flake
     // module writes irlume's rules. Refused ahead of the root check, the PAM
     // lock and the capability reading, so nothing is asked for or touched.
-    let nixos =
-        matches!(action, Some("enable" | "disable" | "reconcile")) && crate::nixos::host_is_nixos();
-    match action {
-        None | Some("status") => status(),
-        Some("reconcile") if nixos => {
+    let nixos = !matches!(command, LoginCommand::Status) && crate::nixos::host_is_nixos();
+    match command {
+        LoginCommand::Status => status(),
+        LoginCommand::Reconcile if nixos => {
             eprintln!("{}", crate::nixos::RECONCILE_NOTICE);
             ExitCode::SUCCESS
         }
-        Some("enable" | "disable") if nixos => {
+        LoginCommand::Enable { .. } | LoginCommand::Disable { .. } if nixos => {
             eprintln!("{}", crate::nixos::LOGIN_REFUSAL);
             ExitCode::FAILURE
         }
-        Some("enable") => act(true, apply, with_sudo, with_polkit, flags),
-        Some("disable") => act(false, apply, with_sudo, with_polkit, flags),
-        Some("reconcile") => reconcile(),
-        _ => {
-            eprintln!("{LOGIN_USAGE}");
-            eprintln!("  (without --apply, prints what it WOULD change: a dry run)");
-            ExitCode::from(2)
-        }
+        LoginCommand::Enable {
+            apply,
+            with_sudo,
+            with_polkit,
+            flags,
+        } => act(true, apply, with_sudo, with_polkit, flags),
+        LoginCommand::Disable {
+            apply,
+            with_sudo,
+            with_polkit,
+            flags,
+        } => act(false, apply, with_sudo, with_polkit, flags),
+        LoginCommand::Reconcile => reconcile(),
     }
 }
 
@@ -349,9 +451,113 @@ fn wired_marker_path() -> std::path::PathBuf {
     irlume_common::state_dir().join("login.wired")
 }
 
-/// The facts the self-heal marker records (#607 grew `face_lock_intent`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Standard PAM security directories where Linux distributions install
+/// `pam_irlume.so`. Checked before enabling PAM wiring so a source build or
+/// broken package install without the shared object cannot write dangling
+/// `pam_irlume.so` lines into `/etc/pam.d/*`.
+const PAM_SECURITY_DIRS: &[&str] = &[
+    "usr/lib/security",
+    "usr/lib64/security",
+    "lib/security",
+    "lib64/security",
+    "usr/lib/x86_64-linux-gnu/security",
+    "lib/x86_64-linux-gnu/security",
+    "usr/lib/aarch64-linux-gnu/security",
+    "lib/aarch64-linux-gnu/security",
+    "usr/lib/i386-linux-gnu/security",
+    "lib/i386-linux-gnu/security",
+    "usr/local/lib/security",
+    "usr/local/lib64/security",
+    "run/current-system/sw/lib/security",
+];
+
+fn regular_readable_file(path: &Path, expected_uid: Option<u32>) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is NUL-terminated. `O_PATH | O_CLOEXEC` resolves the
+    // candidate path (preserving NixOS `/nix/store` symlinks) without opening
+    // FIFOs or device nodes.
+    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a newly opened non-negative file descriptor.
+    let pinned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let pinned_file = std::fs::File::from(pinned);
+    let Ok(meta) = pinned_file.metadata() else {
+        return false;
+    };
+    if !(meta.is_file()
+        && meta.len() > 0
+        && (meta.mode() & 0o002) == 0
+        && expected_uid.is_none_or(|uid| meta.uid() == uid))
+    {
+        return false;
+    }
+    let reopen = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", pinned_file.as_raw_fd()));
+    let Ok(file) = reopen else {
+        return false;
+    };
+    let Ok(reopen_meta) = file.metadata() else {
+        return false;
+    };
+    reopen_meta.is_file() && reopen_meta.dev() == meta.dev() && reopen_meta.ino() == meta.ino()
+}
+
+/// Whether `pam_irlume.so` is installed as a non-empty, non-world-writable
+/// regular file (and owned by `expected_uid` when specified) in any PAM
+/// security directory under `root`. Follows symlinks to preserve NixOS
+/// `/nix/store` links.
+pub(crate) fn pam_module_installed_in_for_uid(root: &Path, expected_uid: Option<u32>) -> bool {
+    for rel in PAM_SECURITY_DIRS {
+        if regular_readable_file(&root.join(rel).join(MODULE), expected_uid) {
+            return true;
+        }
+    }
+    for parent in ["usr/lib", "lib", "usr/local/lib"] {
+        let Ok(entries) = std::fs::read_dir(root.join(parent)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("security").join(MODULE);
+            if regular_readable_file(&candidate, expected_uid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `pam_irlume.so` is installed as a valid regular file in any PAM
+/// security directory under `root` (owner check omitted for non-root fixtures).
+#[cfg(test)]
+pub(crate) fn pam_module_installed_in(root: &Path) -> bool {
+    pam_module_installed_in_for_uid(root, None)
+}
+
+/// Whether `pam_irlume.so` is installed on the host in a PAM security directory
+/// as a root-owned, non-world-writable, non-empty regular file.
+pub(crate) fn pam_module_installed() -> bool {
+    pam_module_installed_in_for_uid(Path::new("/"), Some(0))
+}
+
+/// The facts the self-heal marker records (#607 grew `face_lock_intent`;
+/// `login` decouples greeter maintenance from opt-in `sudo`/`polkit` scopes so
+/// rolling back a greeter enable never causes `reconcile` to re-wire it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WiredMarker {
+    /// Whether login greeters (`GREETERS`/`FP_GREETERS`) are under reconcile
+    /// maintenance. Defaults to `true` when absent from legacy markers.
+    pub(crate) login: bool,
     pub(crate) sudo: bool,
     pub(crate) polkit: bool,
     /// Whether the lock surface is OBSERVED wired. Stays an observation: the
@@ -365,9 +571,21 @@ pub(crate) struct WiredMarker {
     pub(crate) face_lock_intent: bool,
 }
 
+impl Default for WiredMarker {
+    fn default() -> Self {
+        Self {
+            login: true,
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        }
+    }
+}
+
 /// Persist (on enable) or remove (on disable) the wiring marker. The body is a
-/// tiny stable key=value record of the extra scopes so reconcile re-applies the
-/// same `--with-sudo` / `--with-polkit` choice, not a bare login wiring.
+/// tiny stable key=value record of the scopes so reconcile re-applies the
+/// recorded maintenance choices.
 pub(crate) fn write_wired_marker(enable: bool, marker: &WiredMarker) {
     if let Err(e) = write_wired_marker_checked(enable, marker) {
         if enable {
@@ -404,6 +622,7 @@ pub(crate) fn write_wired_marker_checked(enable: bool, marker: &WiredMarker) -> 
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
     let WiredMarker {
+        login: with_login,
         sudo: with_sudo,
         polkit: with_polkit,
         lock: with_lock,
@@ -414,7 +633,7 @@ pub(crate) fn write_wired_marker_checked(enable: bool, marker: &WiredMarker) -> 
     // (a Plasma package's vendor /usr/lib/pam.d/kde on a GNOME box must not read
     // as a regression and loop reconcile forever).
     let body = format!(
-        "with_sudo={with_sudo}\nwith_polkit={with_polkit}\nwith_lock={with_lock}\nface_lock_intent={face_lock_intent}\n"
+        "with_login={with_login}\nwith_sudo={with_sudo}\nwith_polkit={with_polkit}\nwith_lock={with_lock}\nface_lock_intent={face_lock_intent}\n"
     );
     // 0600, root-owned (enable/reconcile run as root): the marker must not be
     // plantable by a non-root user, since reconcile trusts its with_sudo flag.
@@ -458,22 +677,22 @@ fn read_wired_marker_with(warn: bool) -> Option<WiredMarker> {
         }
     }
     let body = std::fs::read_to_string(&path).ok()?;
-    let flag = |key: &str| {
+    let flag_or = |key: &str, default: bool| {
         body.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
             .map(|v| v.trim() == "true")
-            .unwrap_or(false)
+            .unwrap_or(default)
     };
-    // with_lock absent in a marker written before this field existed: default
-    // false, so an old marker never triggers a false lock-screen regression; the
-    // next `login enable` / adopt rewrites it with the real value. Same default
-    // for face_lock_intent (#607): an old marker records no yield, so it can
-    // never drive a reclaim on its own.
+    // with_login absent in legacy markers defaults to true (all pre-decoupling
+    // markers implied greeter maintenance). with_lock and face_lock_intent
+    // default to false so legacy markers never trigger false lock regressions
+    // or reclaims.
     Some(WiredMarker {
-        sudo: flag("with_sudo"),
-        polkit: flag("with_polkit"),
-        lock: flag("with_lock"),
-        face_lock_intent: flag("face_lock_intent"),
+        login: flag_or("with_login", true),
+        sudo: flag_or("with_sudo", false),
+        polkit: flag_or("with_polkit", false),
+        lock: flag_or("with_lock", false),
+        face_lock_intent: flag_or("face_lock_intent", false),
     })
 }
 
@@ -482,6 +701,7 @@ fn read_wired_marker_with(warn: bool) -> Option<WiredMarker> {
 pub(crate) fn snapshot_wired_marker() -> crate::logintx::WiredMarkerBefore {
     match read_wired_marker_silent() {
         Some(marker) => crate::logintx::WiredMarkerBefore::Present {
+            login: marker.login,
             sudo: marker.sudo,
             polkit: marker.polkit,
             lock: marker.lock,
@@ -503,6 +723,7 @@ pub(crate) fn restore_wired_marker(
             write_wired_marker_checked(false, &WiredMarker::default())
         }
         crate::logintx::WiredMarkerBefore::Present {
+            login,
             sudo,
             polkit,
             lock,
@@ -510,6 +731,7 @@ pub(crate) fn restore_wired_marker(
         } => write_wired_marker_checked(
             true,
             &WiredMarker {
+                login,
                 sudo,
                 polkit,
                 lock,
@@ -536,6 +758,7 @@ fn reconcile() -> ExitCode {
         }
     };
     let Some(WiredMarker {
+        login: with_login,
         sudo: with_sudo,
         polkit: with_polkit,
         lock: with_lock,
@@ -568,6 +791,7 @@ fn reconcile() -> ExitCode {
         write_wired_marker(
             true,
             &WiredMarker {
+                login: true,
                 sudo: with_sudo,
                 polkit: with_polkit,
                 lock: with_lock,
@@ -586,13 +810,13 @@ fn reconcile() -> ExitCode {
         if !prepare_reconcile() {
             return ExitCode::FAILURE;
         }
-        let maintained = maintain_overrides();
+        let maintained = maintain_overrides(true, with_sudo, with_polkit, with_lock);
         // Package upgrades start this run, so the face lines of a LightDM
         // that serves remote login screens come out here, not on a later one.
         // Safety removal can erase the last module before the remote-seat
         // classifier runs. Still perform normal regression detection so a
         // legacy adopted stack receives its reseal-only recipe when possible.
-        let code = reconcile_wiring(with_sudo, with_polkit, with_lock, false);
+        let code = reconcile_wiring(true, with_sudo, with_polkit, with_lock, false);
         return if maintained { code } else { ExitCode::FAILURE };
     };
     // The marker records what `login enable` wired, and it can drift: a real
@@ -611,6 +835,7 @@ fn reconcile() -> ExitCode {
         write_wired_marker(
             true,
             &WiredMarker {
+                login: with_login,
                 sudo: with_sudo,
                 polkit: with_polkit,
                 lock: with_lock,
@@ -631,8 +856,15 @@ fn reconcile() -> ExitCode {
     if !prepare_reconcile() {
         return ExitCode::FAILURE;
     }
-    let maintained = effective_uid() != 0 || maintain_overrides();
-    let code = reconcile_wiring(with_sudo, with_polkit, with_lock, face_lock_intent);
+    let maintained =
+        effective_uid() != 0 || maintain_overrides(with_login, with_sudo, with_polkit, with_lock);
+    let code = reconcile_wiring(
+        with_login,
+        with_sudo,
+        with_polkit,
+        with_lock,
+        face_lock_intent,
+    );
     if maintained {
         code
     } else {
@@ -810,11 +1042,25 @@ fn override_surfaces() -> Vec<(&'static Svc, overrides::Recipe)> {
         .collect()
 }
 
-/// Reconcile's maintenance step over every override on this machine. Returns
-/// false when a write failed, which fails the run.
-fn maintain_overrides() -> bool {
+/// Reconcile's maintenance step over overrides in the marker's maintained
+/// scopes. Returns false when a write failed, which fails the run.
+fn maintain_overrides(
+    with_login: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    with_lock: bool,
+) -> bool {
     let mut ok = true;
     for (svc, recipe) in override_surfaces() {
+        let in_scope = match recipe {
+            overrides::Recipe::Greeter => with_login,
+            overrides::Recipe::Lock => with_login || with_lock,
+            overrides::Recipe::Verify => with_sudo,
+            overrides::Recipe::Polkit => with_polkit,
+        };
+        if !in_scope {
+            continue;
+        }
         match maintain_override(svc, recipe) {
             Ok(Some(line)) => eprintln!("{line}"),
             Ok(None) => {}
@@ -1177,11 +1423,18 @@ fn anchor_gone_counts(
 /// every surface this configuration wants wired, the active login greeter
 /// among them, the opt-in surfaces as [`wired_surface_regressed`] scopes
 /// them.
-fn anchor_gone_regression(with_sudo: bool, with_polkit: bool) -> bool {
+fn anchor_gone_regression(
+    with_login: bool,
+    with_sudo: bool,
+    with_polkit: bool,
+    with_lock: bool,
+) -> bool {
     // `(unknown)` and no display manager at all name no greeter, so the
     // greeter leg of the walk never counts; the lock, fingerprint and
     // opt-in surfaces do not depend on the active display manager and are
-    // probed as ever.
+    // probed as ever. When `with_login` is false (greeter rollback preserved
+    // only opt-in sudo/polkit scopes), greeter and unmaintained lock anchors
+    // are excluded.
     let primary = active_display_manager()
         .map(|dm| dm_pam_services(&dm).0)
         .filter(|primary| *primary != "(unknown)");
@@ -1191,7 +1444,16 @@ fn anchor_gone_regression(with_sudo: bool, with_polkit: bool) -> bool {
         with_sudo,
         with_polkit,
         &mut |svc, role, wire, want, blocked, _| {
-            if gone || !anchor_gone_counts(role, want, blocked, primary, service_name(svc.etc)) {
+            let role_in_scope = match role {
+                ROLE_LOGIN | ROLE_LOGIN_FP => with_login,
+                ROLE_LOCK => with_login || with_lock,
+                ROLE_SUDO | ROLE_POLKIT => true,
+                _ => false,
+            };
+            if gone
+                || !role_in_scope
+                || !anchor_gone_counts(role, want, blocked, primary, service_name(svc.etc))
+            {
                 return;
             }
             gone = wire_service_probe(svc, true, wire)
@@ -1202,6 +1464,7 @@ fn anchor_gone_regression(with_sudo: bool, with_polkit: bool) -> bool {
 }
 
 fn reconcile_wiring(
+    with_login: bool,
     with_sudo: bool,
     with_polkit: bool,
     with_lock: bool,
@@ -1221,15 +1484,19 @@ fn reconcile_wiring(
     });
     // A greeter `remote_seats` governs can need its face lines stripped or
     // put back while the module stays in its stack.
-    let remote_seat = remote_seat_change();
-    let login_regressed = active_login_regressed();
-    let recipe_stale = login_recipe_stale();
+    let remote_seat = if with_login {
+        remote_seat_change()
+    } else {
+        None
+    };
+    let login_regressed = with_login && active_login_regressed();
+    let recipe_stale = with_login && login_recipe_stale();
     if !login_regressed
         && !recipe_stale
         && remote_seat.is_none()
         && !lockscreen_regressed(with_lock)
-        && !wired_surface_regressed(with_sudo, with_polkit)
-        && !anchor_gone_regression(with_sudo, with_polkit)
+        && !wired_surface_regressed(with_login, with_sudo, with_polkit)
+        && !anchor_gone_regression(with_login, with_sudo, with_polkit, with_lock)
         && !reclaim
         && !lane_yield
     {
@@ -1259,8 +1526,10 @@ fn reconcile_wiring(
         eprintln!(
             "[login] a login stack holds an earlier irlume recipe; re-applying irlume wiring"
         );
-    } else {
+    } else if with_login {
         eprintln!("[login] greeter PAM configuration changed; re-applying irlume wiring");
+    } else {
+        eprintln!("[login] maintained PAM scope changed; re-applying irlume wiring");
     }
     // The lock is already held above; taking it again would deadlock.
     act_holding_lock(
@@ -1268,6 +1537,8 @@ fn reconcile_wiring(
         true,
         with_sudo,
         with_polkit,
+        with_login,
+        with_login || with_lock || face_lock_intent,
         ScopeOrigin::Marker,
         RunFlags::default(),
     )
@@ -1451,8 +1722,12 @@ fn login_recipe_stale() -> bool {
     })
 }
 
-fn wired_surface_regressed(with_sudo: bool, with_polkit: bool) -> bool {
-    let fp: Vec<&Path> = FP_GREETERS.iter().map(|s| Path::new(s.etc)).collect();
+fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool) -> bool {
+    let fp: Vec<&Path> = if with_login {
+        FP_GREETERS.iter().map(|s| Path::new(s.etc)).collect()
+    } else {
+        Vec::new()
+    };
     surfaces_regressed(
         with_sudo.then(|| (Path::new(SUDO.etc), SUDO.vendor.map(Path::new))),
         with_polkit.then(|| (Path::new(POLKIT.etc), POLKIT.vendor.map(Path::new))),
@@ -1506,6 +1781,7 @@ pub(crate) fn reconcile_needed() -> bool {
         return false;
     }
     let Some(WiredMarker {
+        login: with_login,
         sudo: with_sudo,
         polkit: with_polkit,
         lock: with_lock,
@@ -1519,16 +1795,50 @@ pub(crate) fn reconcile_needed() -> bool {
     let omarchy = irlume_common::platform::omarchy_present();
     let face_lane_present = Path::new(OMARCHY_FACE_LANE).exists();
     let stock_wired = lock_wired();
-    active_login_regressed()
-        || login_recipe_stale()
-        || remote_seat_change().is_some()
+    (with_login
+        && (active_login_regressed() || login_recipe_stale() || remote_seat_change().is_some()))
         || lockscreen_regressed(with_lock)
-        || wired_surface_regressed(with_sudo, with_polkit)
-        || anchor_gone_regression(with_sudo, with_polkit)
+        || wired_surface_regressed(with_login, with_sudo, with_polkit)
+        || anchor_gone_regression(with_login, with_sudo, with_polkit, with_lock)
         || lane_reclaim_for(face_lock_intent, omarchy, face_lane_present, stock_wired)
         || lane_yield_for(omarchy, face_lane_present, stock_wired, with_lock, || {
             wants().face_lock
         })
+}
+
+/// Whether any login greeter (`GREETERS` or `FP_GREETERS`) still carries
+/// `pam_irlume`. Used during rollback marker reconciliation to determine
+/// whether greeter maintenance (`with_login`) can be cleared safely while
+/// retaining opt-in `sudo`/`polkit` maintenance.
+pub(crate) fn login_greeters_wired() -> bool {
+    GREETERS
+        .iter()
+        .chain(FP_GREETERS.iter())
+        .any(svc_has_module_fail_closed)
+}
+
+/// Fail-closed module presence check for one PAM service: inspects `/etc` when
+/// present according to `lstat` (treating unreadable or dangling entries as
+/// wired so `uninstall` never removes `pam_irlume.so` blindly), falling back to
+/// `vendor` only when `/etc` is genuinely `NotFound`.
+fn svc_has_module_fail_closed(s: &Svc) -> bool {
+    path_has_module_fail_closed(Path::new(s.etc)).unwrap_or_else(|| {
+        s.vendor
+            .is_some_and(|v| path_has_module_fail_closed(Path::new(v)).unwrap_or(false))
+    })
+}
+
+/// Returns `None` only when `lstat` reports `NotFound`; otherwise returns
+/// `Some(true)` if `pam_irlume.so` is referenced (using bounded `O_PATH` /
+/// `O_NONBLOCK` raw-byte reads) or if reading fails (dangling symlink, FIFO,
+/// oversized stack, or I/O error -> fail-closed), and `Some(false)` only when
+/// cleanly read with no reference.
+fn path_has_module_fail_closed(path: &Path) -> Option<bool> {
+    match files::read_pam_bytes_bounded(path) {
+        Ok(None) => None,
+        Ok(Some(bytes)) => Some(bytes_have_module(&bytes)),
+        Err(_) => Some(true),
+    }
 }
 
 /// Whether any login surface's stack (a greeter, the fingerprint-keyring
@@ -1552,12 +1862,21 @@ pub(crate) fn login_wired() -> bool {
     false
 }
 
-/// Whether any stack `login disable` unwires still carries irlume's module: a
-/// login surface ([`login_wired`]), sudo or polkit-1. Uninstall reports by it
-/// after its disable, which leaves some stacks as they are (one with a line
-/// that ends in `\`, say), sudo and polkit-1 among them.
+/// Whether any stack `login disable` unwires still carries irlume's module (or
+/// cannot be read to verify it is free of `pam_irlume`): every greeter, every
+/// supported desktop lock service (`kde`, `cinnamon-screensaver`,
+/// `omarchy-lock-password`), `sudo`, and `polkit-1`.
+///
+/// Fails closed on unreadable or dangling entries and inspects raw bytes so
+/// non-UTF-8 PAM comments can never mask a `pam_irlume.so` reference and cause
+/// `uninstall` to delete the shared object out from under PAM.
 pub(crate) fn any_stack_wired() -> bool {
-    login_wired() || sudo_wired() || polkit_wired() == Some(true)
+    GREETERS
+        .iter()
+        .chain(FP_GREETERS.iter())
+        .chain(ALL_LOCK_SURFACES.iter().map(|(svc, _)| *svc))
+        .chain([&SUDO, &POLKIT])
+        .any(svc_has_module_fail_closed)
 }
 
 /// polkit-1 wiring state for doctor: `None` when the service file is absent
@@ -2139,6 +2458,16 @@ fn walk_surfaces_with_wants(
         false,
         None,
     );
+    if !enable {
+        for &(other_svc, other_wire) in ALL_LOCK_SURFACES {
+            if other_svc.etc == lock_svc.etc {
+                continue;
+            }
+            if secondary_lock_needs_disable(other_svc) {
+                visit(other_svc, ROLE_LOCK, &other_wire, false, false, None);
+            }
+        }
+    }
     if sudo_in_scope(enable, with_sudo) {
         visit(&SUDO, ROLE_SUDO, &wire_verify_service, true, false, None);
     }
@@ -2495,29 +2824,193 @@ pub(crate) fn record_applied_recipes(applied: &[AppliedSurface]) -> Result<(), S
     recipe::record_recipes(Path::new(recipe::LOGIN_RECIPES), &updates)
 }
 
-/// Capture the currently recorded greeter recipes before a machine apply.
-pub(crate) fn snapshot_login_recipes() -> crate::logintx::LoginRecipesBefore {
-    match recipe::snapshot_recipes(Path::new(recipe::LOGIN_RECIPES)) {
-        Some(entries) if !entries.is_empty() => {
-            crate::logintx::LoginRecipesBefore::Present { entries }
-        }
-        _ => crate::logintx::LoginRecipesBefore::Absent,
-    }
+/// Whether a non-active desktop lock service still holds irlume lines, a
+/// `.pre-irlume` backup, or an unreadable/non-UTF-8 stack that `login disable`
+/// must unwire or report.
+fn secondary_lock_needs_disable(svc: &Svc) -> bool {
+    let etc = Path::new(svc.etc);
+    let bak = PathBuf::from(format!("{}{BACKUP}", svc.etc));
+    svc_has_module_fail_closed(svc)
+        || read_optional(etc)
+            .ok()
+            .flatten()
+            .is_some_and(|text| holds_irlume_line(&text))
+        || std::fs::symlink_metadata(&bak).is_ok()
 }
 
-/// Restore the recorded greeter recipes to the state captured before apply.
+/// Capture the currently recorded greeter recipes before a machine apply,
+/// distinguishing absent, valid, malformed (`Invalid`), and unreadable I/O
+/// states.
+pub(crate) fn snapshot_login_recipes() -> crate::logintx::LoginRecipesBefore {
+    recipe::snapshot_recipes_state(Path::new(recipe::LOGIN_RECIPES))
+}
+
+/// Restore the recorded greeter recipes with drift awareness so independent
+/// newer entries added after apply are preserved while transaction-owned
+/// changes are undone.
 ///
 /// # Errors
-/// The recipe file could not be written or removed.
-pub(crate) fn restore_login_recipes(
+/// The current recipe file is unreadable or modified to invalid JSON after
+/// apply, the pre-transaction state was unreadable, or the file could not be
+/// written or removed.
+pub(crate) fn restore_login_recipes_with_drift(
     before: &crate::logintx::LoginRecipesBefore,
+    expected_after: Option<&crate::logintx::LoginRecipesBefore>,
+    unconfirmed: bool,
+    touched_surfaces: &[&str],
 ) -> Result<(), String> {
-    match before {
-        crate::logintx::LoginRecipesBefore::Absent => {
-            recipe::restore_recipes(Path::new(recipe::LOGIN_RECIPES), None)
+    restore_login_recipes_at(
+        Path::new(recipe::LOGIN_RECIPES),
+        before,
+        expected_after,
+        unconfirmed,
+        touched_surfaces,
+    )
+}
+
+/// Restore `/etc/irlume/login-recipes.json` at `path` from a transaction's
+/// pre-apply snapshot while preserving independent newer entries written after
+/// `expected_after`.
+///
+/// # Errors
+/// Returns an error if `path` is unreadable, was unreadable before the
+/// transaction, drifted to invalid JSON after the transaction, or cannot be
+/// written or removed cleanly.
+pub(crate) fn restore_login_recipes_at(
+    path: &Path,
+    before: &crate::logintx::LoginRecipesBefore,
+    expected_after: Option<&crate::logintx::LoginRecipesBefore>,
+    unconfirmed: bool,
+    touched_surfaces: &[&str],
+) -> Result<(), String> {
+    use crate::logintx::LoginRecipesBefore;
+    let current = recipe::snapshot_recipes_state(path);
+    if current == LoginRecipesBefore::Unreadable {
+        return Err(format!(
+            "cannot read {}: file is unreadable",
+            path.display()
+        ));
+    }
+    if &current == before {
+        return Ok(());
+    }
+    let before_entries: Option<&[recipe::RecordedRecipe]> = match before {
+        LoginRecipesBefore::Absent => Some(&[]),
+        LoginRecipesBefore::Present { entries } => Some(entries.as_slice()),
+        LoginRecipesBefore::Invalid => None,
+        LoginRecipesBefore::Unreadable => {
+            return Err(format!(
+                "{} was unreadable before the transaction; leaving current recipes untouched",
+                path.display()
+            ));
         }
-        crate::logintx::LoginRecipesBefore::Present { entries } => {
-            recipe::restore_recipes(Path::new(recipe::LOGIN_RECIPES), Some(entries))
+    };
+    let drifted = !unconfirmed && expected_after.is_some_and(|after| &current != after);
+    if drifted {
+        let current_entries = match &current {
+            LoginRecipesBefore::Absent => &[][..],
+            LoginRecipesBefore::Present { entries } => entries.as_slice(),
+            LoginRecipesBefore::Invalid => {
+                return Err(format!(
+                    "{} was modified to invalid JSON after the transaction; leaving untouched",
+                    path.display()
+                ));
+            }
+            LoginRecipesBefore::Unreadable => unreachable!("handled above"),
+        };
+        let after_entries = match expected_after {
+            Some(LoginRecipesBefore::Present { entries }) => entries.as_slice(),
+            _ => &[][..],
+        };
+        let mut merged: std::collections::BTreeMap<String, recipe::RecordedRecipe> =
+            current_entries
+                .iter()
+                .map(|entry| (entry.service.clone(), entry.clone()))
+                .collect();
+        let before_slice = before_entries.unwrap_or(&[]);
+        let mut candidates: std::collections::BTreeSet<&str> = touched_surfaces
+            .iter()
+            .copied()
+            .chain(before_slice.iter().map(|e| e.service.as_str()))
+            .chain(after_entries.iter().map(|e| e.service.as_str()))
+            .collect();
+        if before_entries.is_none() {
+            // Pre-transaction file was malformed; only undo entries for
+            // surfaces this transaction actually touched, never wiping valid
+            // entries when no surfaces were touched.
+            if touched_surfaces.is_empty() {
+                return Ok(());
+            }
+            candidates = after_entries
+                .iter()
+                .map(|e| e.service.as_str())
+                .filter(|svc| touched_surfaces.contains(svc))
+                .collect();
+        }
+        for svc in candidates {
+            let prev = before_slice.iter().find(|e| e.service == svc);
+            let after = after_entries.iter().find(|e| e.service == svc);
+            if prev == after {
+                continue;
+            }
+            if merged.get(svc) == after {
+                match prev {
+                    Some(entry) => {
+                        merged.insert(entry.service.clone(), entry.clone());
+                    }
+                    None => {
+                        merged.remove(svc);
+                    }
+                }
+            }
+        }
+        let next: Vec<recipe::RecordedRecipe> = merged.into_values().collect();
+        return recipe::restore_recipes(path, Some(&next));
+    }
+    match before_entries {
+        Some(entries) if unconfirmed && !touched_surfaces.is_empty() => {
+            if let LoginRecipesBefore::Present {
+                entries: current_entries,
+            } = &current
+            {
+                let mut merged: std::collections::BTreeMap<String, recipe::RecordedRecipe> =
+                    current_entries
+                        .iter()
+                        .map(|entry| (entry.service.clone(), entry.clone()))
+                        .collect();
+                for svc in touched_surfaces {
+                    match entries.iter().find(|e| e.service == *svc) {
+                        Some(entry) => {
+                            merged.insert(entry.service.clone(), entry.clone());
+                        }
+                        None => {
+                            merged.remove(*svc);
+                        }
+                    }
+                }
+                let next: Vec<recipe::RecordedRecipe> = merged.into_values().collect();
+                return recipe::restore_recipes(path, Some(&next));
+            }
+            recipe::restore_recipes(path, Some(entries))
+        }
+        Some(entries) => recipe::restore_recipes(path, Some(entries)),
+        None => {
+            // `before` was Invalid and no post-apply drift occurred; remove
+            // entries created by this transaction without fabricating invalid
+            // JSON or wiping valid entries when no surfaces were touched.
+            if touched_surfaces.is_empty() {
+                return Ok(());
+            }
+            let current_entries = match &current {
+                LoginRecipesBefore::Present { entries } => entries.as_slice(),
+                _ => return Ok(()),
+            };
+            let next: Vec<recipe::RecordedRecipe> = current_entries
+                .iter()
+                .filter(|entry| !touched_surfaces.contains(&entry.service.as_str()))
+                .cloned()
+                .collect();
+            recipe::restore_recipes(path, Some(&next))
         }
     }
 }
@@ -2988,6 +3481,8 @@ fn act(enable: bool, apply: bool, with_sudo: bool, with_polkit: bool, flags: Run
         apply,
         with_sudo,
         with_polkit,
+        true,
+        true,
         ScopeOrigin::Command,
         flags,
     )
@@ -3094,11 +3589,17 @@ fn kept_unmet(origin: ScopeOrigin, outcome: &WireOutcome) -> bool {
     origin == ScopeOrigin::Command && outcome.unmet
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal lock-held wiring entrypoint preserving explicit login/lock maintenance flags"
+)]
 fn act_holding_lock(
     enable: bool,
     apply: bool,
     with_sudo: bool,
     with_polkit: bool,
+    maintain_login: bool,
+    maintain_lock: bool,
     origin: ScopeOrigin,
     flags: RunFlags,
 ) -> ExitCode {
@@ -3148,6 +3649,23 @@ fn act_holding_lock(
         );
         return ExitCode::FAILURE;
     }
+    // Preflight: never write `pam_irlume.so` into `/etc/pam.d/*` unless the
+    // shared object is actually installed as a readable regular file in a host
+    // PAM security directory.
+    if enable && !pam_module_installed() {
+        if apply {
+            eprintln!(
+                "[login] refusing: {MODULE} was not found in any host PAM security directory; \
+                 wiring /etc/pam.d without the installed module would leave broken PAM \
+                 references. Install {MODULE} first, then re-run."
+            );
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "  ⚠ {MODULE} was not found in any host PAM security directory; \
+             `--apply` will refuse until it is installed"
+        );
+    }
     // A run that leaves a login stack without the session line delivering a
     // GNOME keyring token (every disable, and an enable whose configuration
     // no longer wants that stack wired) leaves that keyring locked at every
@@ -3189,9 +3707,10 @@ fn act_holding_lock(
     let method = irlume_core::policy::method();
     let Wants {
         face_login: want_face_login,
-        face_lock: want_face_lock,
+        face_lock: raw_face_lock,
         fp_keyring: want_fp_keyring,
     } = wants();
+    let want_face_lock = enable && maintain_lock && raw_face_lock;
     if enable {
         match active_display_manager() {
             Some(dm) => println!(
@@ -3276,76 +3795,93 @@ fn act_holding_lock(
     // that kept its earlier lines, or whose file cannot be read afterwards
     // is not listed: its entry stays, and admission re-verifies it.
     let mut recipes: Vec<(&'static str, Option<recipe::Flags>)> = Vec::new();
-    for s in GREETERS {
-        // DM-aware: apply the wiring this login manager's greeter + locker want.
-        // cosmic-greeter and gdm-password each drive BOTH the cold login and the
-        // live lock screen through ONE service, so they carry the face line
-        // whenever face login OR face lock is wanted; an RGB (convenience) box
-        // still gets a face line there. Credential release alone cannot enforce
-        // cold-login policy because PAM can fall back to identity verification.
-        // The daemon separately admits only request-bound RGB unlock contexts;
-        // ambiguous shared-greeter requests use the password.
-        let face = greeter_face(s, all_wants);
-        // A login screen remote users reach keeps only irlume's `reseal`
-        // lines, the keyring hand-off, which never reaches the camera
-        // (`remote_seats`); said wherever the service exists.
-        let blocked = remote_seats::face_blocked(service_name(s.etc));
-        if let Some(why) = &blocked {
-            if enable && service_present(s).is_some() {
-                println!("  {}: face and fingerprint left out: {why}", s.etc);
+    if !enable || maintain_login {
+        for s in GREETERS {
+            // DM-aware: apply the wiring this login manager's greeter + locker want.
+            // cosmic-greeter and gdm-password each drive BOTH the cold login and the
+            // live lock screen through ONE service, so they carry the face line
+            // whenever face login OR face lock is wanted; an RGB (convenience) box
+            // still gets a face line there. Credential release alone cannot enforce
+            // cold-login policy because PAM can fall back to identity verification.
+            // The daemon separately admits only request-bound RGB unlock contexts;
+            // ambiguous shared-greeter requests use the password.
+            let face = greeter_face(s, all_wants);
+            // A login screen remote users reach keeps only irlume's `reseal`
+            // lines, the keyring hand-off, which never reaches the camera
+            // (`remote_seats`); said wherever the service exists.
+            let blocked = remote_seats::face_blocked(service_name(s.etc));
+            if let Some(why) = &blocked {
+                if enable && service_present(s).is_some() {
+                    println!("  {}: face and fingerprint left out: {why}", s.etc);
+                }
+            }
+            let flags = greeter_recipe_for(s, all_wants, gnome, blocked.is_some());
+            let (face_line, keyring_line, ondemand) = flags;
+            let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, ondemand);
+            let wanted = greeter_wanted(s, face || want_fp_keyring, blocked.is_some());
+            let want = greeter_want(s, wanted, blocked.is_some(), &greeter_wire);
+            if enable && blocked.is_some() && wanted && !want {
+                println!(
+                    "  {}: irlume's reseal lines cannot be placed here, so every irlume line \
+                     comes out; a GNOME keyring token armed for an account is no longer \
+                     delivered at this login screen. Retain its envelope; token disarm \
+                     is unavailable",
+                    s.etc
+                );
+            }
+            let outcome = do_svc(s, &greeter_wire, want);
+            let update = recipe::recipe_update(
+                enable && want,
+                outcome.as_ref(),
+                // Unreadable is unknown, not unwired (`read_optional`).
+                || {
+                    read_optional(Path::new(s.etc))
+                        .ok()
+                        .map(|text| text.is_some_and(|text| grammar::content_has_module(&text)))
+                },
+                flags,
+            );
+            if let Some(entry) = update {
+                recipes.push((service_name(s.etc), entry));
             }
         }
-        let flags = greeter_recipe_for(s, all_wants, gnome, blocked.is_some());
-        let (face_line, keyring_line, ondemand) = flags;
-        let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, ondemand);
-        let wanted = greeter_wanted(s, face || want_fp_keyring, blocked.is_some());
-        let want = greeter_want(s, wanted, blocked.is_some(), &greeter_wire);
-        if enable && blocked.is_some() && wanted && !want {
-            println!(
-                "  {}: irlume's reseal lines cannot be placed here, so every irlume line \
-                 comes out; a GNOME keyring token armed for an account is no longer \
-                 delivered at this login screen. Retain its envelope; token disarm \
-                 is unavailable",
-                s.etc
-            );
+        for s in FP_GREETERS {
+            let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
+            do_svc(s, &fp_wire, want_fp_keyring);
         }
-        let outcome = do_svc(s, &greeter_wire, want);
-        let update = recipe::recipe_update(
-            enable && want,
-            outcome.as_ref(),
-            // Unreadable is unknown, not unwired (`read_optional`).
-            || {
-                read_optional(Path::new(s.etc))
-                    .ok()
-                    .map(|text| text.is_some_and(|text| grammar::content_has_module(&text)))
-            },
-            flags,
-        );
-        if let Some(entry) = update {
-            recipes.push((service_name(s.etc), entry));
-        }
-    }
-    for s in FP_GREETERS {
-        let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
-        do_svc(s, &fp_wire, want_fp_keyring);
     }
     // A separate lock service (KDE `kde`) is a WARM screen unlock: the module
     // short-circuits (no `kr`), so the keyring (already open) isn't re-touched.
-    let (lock_svc, lock_wire) = lock_surface();
-    // #607: with Omarchy's dedicated face lane present, the stock password lane
-    // yields: want=false means unwire, which also removes our line if an older
-    // enable had put it there.
-    let lock_lane_yielded = want_face_lock && stock_lane_yielded();
-    do_svc(
-        lock_svc,
-        &lock_wire,
-        want_face_lock && !stock_lane_yielded(),
-    );
-    if lock_lane_yielded {
-        println!(
-            "  omarchy: the dedicated face lane ({OMARCHY_FACE_LANE}) owns the lock screen;\n  \
-             leaving the stock password lane untouched; removing the dedicated lane restores it"
+    if !enable || maintain_lock {
+        let (lock_svc, lock_wire) = lock_surface();
+        // #607: with Omarchy's dedicated face lane present, the stock password lane
+        // yields: want=false means unwire, which also removes our line if an older
+        // enable had put it there.
+        let lock_lane_yielded = want_face_lock && stock_lane_yielded();
+        do_svc(
+            lock_svc,
+            &lock_wire,
+            want_face_lock && !stock_lane_yielded(),
         );
+        if lock_lane_yielded {
+            println!(
+                "  omarchy: the dedicated face lane ({OMARCHY_FACE_LANE}) owns the lock screen;\n  \
+                 leaving the stock password lane untouched; removing the dedicated lane restores it"
+            );
+        }
+        // On disable, also unwire any other supported desktop lock service that
+        // was wired before a desktop switch (e.g. KDE lock left wired after
+        // installing cinnamon-screensaver).
+        if !enable {
+            for &(other_svc, other_wire) in ALL_LOCK_SURFACES {
+                if other_svc.etc == lock_svc.etc {
+                    continue;
+                }
+                if secondary_lock_needs_disable(other_svc) {
+                    do_svc(other_svc, &other_wire, false);
+                }
+            }
+        }
     }
     // The opt-in scopes the command line asked for that came to nothing. They
     // fail the run, but unlike an error they still let the marker be written:
@@ -3409,6 +3945,7 @@ fn act_holding_lock(
     } else {
         None
     };
+    let mut marker_error: Option<String> = None;
     if !apply {
         println!("[login] re-run with --apply (as root) to perform these changes.");
     } else if errs == 0 {
@@ -3434,25 +3971,30 @@ fn act_holding_lock(
             // this apply wanted face-on-lock and the dedicated Omarchy lane
             // suppressed it, so a later lane removal can reclaim. Everywhere
             // else the marker stays purely observational.
-            write_wired_marker(
+            if let Err(e) = write_wired_marker_checked(
                 true,
                 &WiredMarker {
+                    login: maintain_login || login_greeters_wired(),
                     sudo: obs_sudo,
                     polkit: obs_polkit,
                     lock: obs_lock,
                     face_lock_intent: marker_face_lock_intent(want_face_lock),
                 },
+            ) {
+                eprintln!(
+                    "[login] ✗ could not write the self-heal marker {}: {e}\n\
+                     [login] automatic re-wiring after a distro PAM update will not run.",
+                    wired_marker_path().display()
+                );
+                marker_error = Some(e);
+            }
+        } else if let Err(e) = write_wired_marker_checked(false, &WiredMarker::default()) {
+            eprintln!(
+                "[login] ✗ could not remove the self-heal marker {}: {e}\n\
+                 [login] automatic re-wiring may restore the PAM stacks you just disabled.",
+                wired_marker_path().display()
             );
-        } else {
-            write_wired_marker(
-                false,
-                &WiredMarker {
-                    sudo: with_sudo,
-                    polkit: with_polkit,
-                    lock: want_face_lock,
-                    face_lock_intent: false,
-                },
-            );
+            marker_error = Some(e);
         }
         // Say it at the moment the user wired it, not only when they next run
         // `login status`: a wallet that still prompts after `enable --apply`
@@ -3460,7 +4002,7 @@ fn act_holding_lock(
         if enable {
             report_keyring_handoff();
         }
-        if recipe_error.is_some() {
+        if recipe_error.is_some() || marker_error.is_some() {
             eprintln!("[login] Password remains the fallback everywhere.");
         } else if unmet.is_empty() && kept.is_empty() {
             println!("[login] done. Password remains the fallback everywhere.");
@@ -3485,7 +4027,12 @@ fn act_holding_lock(
              LiteRT admission may refuse shared login stacks until the recipe record is fixed."
         );
     }
-    if errs == 0 && recipe_error.is_none() && unmet.is_empty() && kept.is_empty() {
+    if errs == 0
+        && recipe_error.is_none()
+        && marker_error.is_none()
+        && unmet.is_empty()
+        && kept.is_empty()
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -3724,9 +4271,21 @@ fn wire_override(
     let etc = Path::new(s.etc);
     let current = read_optional(etc)?;
     if current.is_none() && !enable {
+        let vendor_missing = matches!(
+            std::fs::symlink_metadata(vendor_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        let (change, message) = if vendor_missing {
+            (
+                PlannedChange::NotInstalled,
+                format!("· {}: not installed (skipped)", s.etc),
+            )
+        } else {
+            (PlannedChange::NotWired, format!("· {}: not wired", s.etc))
+        };
         return Ok(WireOutcome {
-            change: PlannedChange::NotWired,
-            message: format!("· {}: not wired", s.etc),
+            change,
+            message,
             detail: None,
             unmet: false,
             adjustable: false,
@@ -4195,7 +4754,10 @@ fn wire_service_with(
                 out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
             }
         } else {
-            out(PlannedChange::NotWired, format!("· {}: not wired", s.etc))
+            out(
+                PlannedChange::NotInstalled,
+                format!("· {}: not installed (skipped)", s.etc),
+            )
         }
     }
 }
@@ -4542,6 +5104,40 @@ fn keep_places(etc: &str, current: &str, wired: &str) -> Option<KeptPlaces> {
             )))
         }
         _ => None,
+    }
+}
+
+/// Host-aware SELinux module status for human `login status` reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelinuxModuleState {
+    NotPresent,
+    Loaded,
+    NotLoaded,
+    NeedsRoot,
+    Unknown,
+}
+
+pub(super) fn selinux_module_state() -> SelinuxModuleState {
+    selinux_module_state_for(
+        crate::commands::selinux_present(),
+        effective_uid() == 0,
+        selinux_loaded(),
+    )
+}
+
+fn selinux_module_state_for(
+    selinux_present: bool,
+    is_root: bool,
+    loaded: Option<bool>,
+) -> SelinuxModuleState {
+    if !selinux_present {
+        return SelinuxModuleState::NotPresent;
+    }
+    match loaded {
+        Some(true) => SelinuxModuleState::Loaded,
+        Some(false) => SelinuxModuleState::NotLoaded,
+        None if !is_root => SelinuxModuleState::NeedsRoot,
+        None => SelinuxModuleState::Unknown,
     }
 }
 

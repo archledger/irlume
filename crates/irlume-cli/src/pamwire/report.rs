@@ -16,6 +16,19 @@ pub(super) fn label_of(etc: &str) -> String {
     service_name(etc).to_string()
 }
 
+/// Whether a present PAM surface could be read cleanly as UTF-8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceReadState {
+    /// Cleanly read as UTF-8, or observed absent.
+    Readable,
+    /// Present and readable as raw bytes, but contains invalid UTF-8 (for
+    /// example Latin-1 comments). Inspected lossily and byte-scanned so
+    /// `pam_irlume` references are never masked.
+    NonUtf8,
+    /// Present on disk (or dangling override symlink) but could not be read.
+    Unreadable,
+}
+
 /// One PAM surface irlume knows how to wire, as facts rather than a rendered
 /// row. The human report prints these and `login status --json` serializes
 /// them, so a single pass feeds both and the two cannot disagree about what is
@@ -30,8 +43,10 @@ pub(crate) struct SurfaceFact {
     /// Whether this service exists here at all: a real /etc file, or a vendor
     /// copy an /etc override would be materialized from.
     pub(crate) present: bool,
-    /// The contents were read, or the surface was observed absent.
+    /// The contents were read cleanly as UTF-8, or the surface was observed absent.
     readable: bool,
+    /// Detailed read outcome for human and machine status reporting.
+    pub(crate) read_state: SurfaceReadState,
     pub(crate) wired: bool,
     /// How face fires here when wired: `face-first`, `on-demand`, `keyring`
     /// (the fingerprint keyring-unlock line, which is not a face factor) or
@@ -57,21 +72,48 @@ fn surface_fact_from_sources(
     // service_present names the /etc write destination even for vendor-only
     // services. Reporting must instead read the effective source. An existing
     // but unreadable override must not fall through to the vendor's contents.
-    let content = read_surface_source(source).or_else(|| vendor.and_then(read_surface_source));
-    let present = content.is_some();
-    let readable = content.as_ref().is_none_or(Result::is_ok);
-    let content = content.and_then(Result::ok).unwrap_or_default();
-    let mut fact = surface_fact_from(etc, role, present, &content);
-    fact.readable = readable;
-    fact
+    let raw = read_surface_source(source).or_else(|| vendor.and_then(read_surface_source));
+    match raw {
+        None => surface_fact_from(etc, role, false, ""),
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => surface_fact_from(etc, role, true, &text),
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let lossy = String::from_utf8_lossy(&bytes);
+                let mode = wiring_mode(role, &lossy);
+                let wired = mode.is_some() || bytes_have_module(&bytes);
+                SurfaceFact {
+                    id: service_name(etc),
+                    role,
+                    path: etc,
+                    present: true,
+                    readable: false,
+                    read_state: SurfaceReadState::NonUtf8,
+                    wired,
+                    mode,
+                }
+            }
+        },
+        Some(Err(_)) => SurfaceFact {
+            id: service_name(etc),
+            role,
+            path: etc,
+            present: true,
+            readable: false,
+            read_state: SurfaceReadState::Unreadable,
+            wired: false,
+            mode: None,
+        },
+    }
 }
 
-fn read_surface_source(path: &str) -> Option<std::io::Result<String>> {
-    // lstat preserves a dangling override as an unreadable entry rather than
-    // treating it as absent and advertising the vendor's different policy.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Some(std::fs::read_to_string(path)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+fn read_surface_source(path: &str) -> Option<std::io::Result<Vec<u8>>> {
+    // Bounded O_PATH / O_NONBLOCK read preserves dangling overrides, FIFOs, and
+    // oversized files as unreadable entries rather than hanging or advertising
+    // a vendor file's different policy.
+    match files::read_pam_bytes_bounded(Path::new(path)) {
+        Ok(Some(bytes)) => Some(Ok(bytes)),
+        Ok(None) => None,
         Err(error) => Some(Err(error)),
     }
 }
@@ -94,6 +136,7 @@ fn surface_fact_from(
         path: etc,
         present,
         readable: true,
+        read_state: SurfaceReadState::Readable,
         wired,
         mode,
     }
@@ -156,8 +199,10 @@ pub(crate) fn active_login_wired_by_mode() -> bool {
     if primary == "(unknown)" {
         return login_wired_by_mode();
     }
-    std::fs::read_to_string(format!("/etc/pam.d/{primary}"))
-        .is_ok_and(|content| wiring_mode(ROLE_LOGIN, &content).is_some())
+    matches!(
+        files::read_pam_bytes_bounded(Path::new(&format!("/etc/pam.d/{primary}"))),
+        Ok(Some(bytes)) if wiring_mode(ROLE_LOGIN, &String::from_utf8_lossy(&bytes)).is_some()
+    )
 }
 
 /// Name HOW face fires on a wired service, from its content. Pure: the same
@@ -179,11 +224,11 @@ pub(super) fn wiring_mode(role: &str, content: &str) -> Option<&'static str> {
             continue;
         } else if rule.args.contains(&"unseal") {
             unseal = true;
-            // Report on-demand only if every unseal rule waits for input.
-            // The auth handler lets facefirst and wait bypass that probe.
-            on_demand_only &= rule.args.contains(&"ondemand")
-                && !rule.args.contains(&"facefirst")
-                && !rule.args.contains(&"wait");
+            // Match pam_irlume's active_probe predicate (`unseal && !wait &&
+            // !facefirst`): every unseal rule without `facefirst` or `wait`
+            // runs the interactive on-demand probe (even without an explicit
+            // `ondemand` token, e.g. `unseal defer_wallet`).
+            on_demand_only &= !rule.args.contains(&"facefirst") && !rule.args.contains(&"wait");
         } else {
             verify = true;
         }
@@ -406,19 +451,31 @@ pub(super) fn status() -> ExitCode {
         if !f.present {
             continue;
         }
-        let label = match (f.role, f.mode) {
-            (ROLE_SUDO, Some(_)) => "● wired (sudo)",
-            (ROLE_SUDO, None) => "○ not wired (sudo)",
-            (ROLE_POLKIT, Some(_)) => "● wired (polkit app prompts)",
-            (ROLE_POLKIT, None) => "○ not wired (polkit app prompts)",
-            (_, None) => "○ not wired",
-            (_, Some("on-demand")) => {
-                ondemand_hints.insert(ondemand_hint(f.path));
-                "● wired (face on-demand)"
-            }
-            (_, Some("face-first")) => "● wired (face-first)",
-            // keyring-only line
-            (_, Some(_)) => "● wired",
+        let label = match f.read_state {
+            SurfaceReadState::Unreadable => "⚠ unreadable (cannot verify wiring)",
+            SurfaceReadState::NonUtf8 => match (f.wired, f.mode) {
+                (true, Some("on-demand")) => {
+                    ondemand_hints.insert(ondemand_hint(f.path));
+                    "⚠ wired (non-UTF-8; face on-demand)"
+                }
+                (true, Some("face-first")) => "⚠ wired (non-UTF-8; face-first)",
+                (true, _) => "⚠ wired (non-UTF-8)",
+                (false, _) => "⚠ unreadable (non-UTF-8; cannot verify cleanly)",
+            },
+            SurfaceReadState::Readable => match (f.role, f.mode) {
+                (ROLE_SUDO, Some(_)) => "● wired (sudo)",
+                (ROLE_SUDO, None) => "○ not wired (sudo)",
+                (ROLE_POLKIT, Some(_)) => "● wired (polkit app prompts)",
+                (ROLE_POLKIT, None) => "○ not wired (polkit app prompts)",
+                (_, None) => "○ not wired",
+                (_, Some("on-demand")) => {
+                    ondemand_hints.insert(ondemand_hint(f.path));
+                    "● wired (face on-demand)"
+                }
+                (_, Some("face-first")) => "● wired (face-first)",
+                // keyring-only line
+                (_, Some(_)) => "● wired",
+            },
         };
         println!("  {:<34} {}", f.path, label);
     }
@@ -446,10 +503,12 @@ pub(super) fn status() -> ExitCode {
     report_keyring_handoff();
     println!(
         "[login] SELinux module: {}",
-        match selinux_loaded() {
-            Some(true) => "loaded",
-            Some(false) => "not loaded",
-            None => "unknown (run as root to check)",
+        match selinux_module_state() {
+            SelinuxModuleState::NotPresent => "not applicable (SELinux not enabled)",
+            SelinuxModuleState::Loaded => "loaded",
+            SelinuxModuleState::NotLoaded => "not loaded",
+            SelinuxModuleState::NeedsRoot => "unknown (run as root to check)",
+            SelinuxModuleState::Unknown => "unknown (semodule query failed)",
         }
     );
     // face-sudo alone does not make the login screen work, so it does not
@@ -902,5 +961,162 @@ mod tests {
             "kde",
             "KDE remains the default lock row"
         );
+    }
+
+    #[test]
+    fn non_utf8_and_unreadable_pam_stacks_are_detected_and_reported_distinctly() {
+        let (dir, _guard) = crate::testenv::scratch("non-utf8-pam");
+        let stack = dir.join("sudo");
+        let raw = b"# \xe4\xf6\xfc\nauth required pam_irlume.so\nauth required pam_unix.so\n";
+        std::fs::write(&stack, raw).unwrap();
+
+        assert!(files::bytes_have_module(raw));
+        assert!(files::file_has_module_checked(&stack).unwrap());
+        assert_eq!(path_has_module_fail_closed(&stack), Some(true));
+
+        let stack_s: &'static str =
+            Box::leak(stack.to_string_lossy().into_owned().into_boxed_str());
+        let fact = surface_fact(stack_s, None, ROLE_SUDO);
+        assert!(fact.present);
+        assert!(!fact.readable);
+        assert!(fact.wired, "non-UTF-8 wired PAM stack must report wired");
+        assert_eq!(fact.read_state, SurfaceReadState::NonUtf8);
+
+        // Unreadable (directory in place of file) reports Unreadable and fails closed.
+        let as_dir = dir.join("polkit-1");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert_eq!(path_has_module_fail_closed(&as_dir), Some(true));
+        let as_dir_s: &'static str =
+            Box::leak(as_dir.to_string_lossy().into_owned().into_boxed_str());
+        let dir_fact = surface_fact(as_dir_s, None, ROLE_POLKIT);
+        assert!(dir_fact.present);
+        assert!(!dir_fact.readable);
+        assert_eq!(dir_fact.read_state, SurfaceReadState::Unreadable);
+
+        // Dangling symlink fails closed (returns Some(true)) in path_has_module_fail_closed.
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("missing-target"), &dangling).unwrap();
+        assert_eq!(path_has_module_fail_closed(&dangling), Some(true));
+    }
+
+    #[test]
+    fn wiring_mode_classifies_unseal_defer_wallet_and_bare_unseal_as_on_demand() {
+        for stack in [
+            "auth sufficient pam_irlume.so unseal\n",
+            "auth [success=1 default=ignore] pam_irlume.so unseal defer_wallet\n",
+            "auth [success=1 default=ignore] pam_irlume.so unseal ondemand defer_wallet\n",
+        ] {
+            assert_eq!(
+                wiring_mode(ROLE_LOGIN, stack),
+                Some("on-demand"),
+                "PAM only probes immediately with `facefirst` or `wait`: {stack}"
+            );
+        }
+        for stack in [
+            "auth sufficient pam_irlume.so unseal facefirst\n",
+            "auth sufficient pam_irlume.so unseal wait\n",
+            "auth sufficient pam_irlume.so unseal wait defer_wallet\n",
+        ] {
+            assert_eq!(
+                wiring_mode(ROLE_LOGIN, stack),
+                Some("face-first"),
+                "{stack}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_pam_reader_fails_closed_on_dangling_symlink_fifo_and_oversized_stack() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (dir, _guard) = crate::testenv::scratch("bounded-pam-reader");
+
+        // Truly absent path returns Ok(None) and None from path_has_module_fail_closed.
+        let absent = dir.join("absent-stack");
+        assert!(files::read_pam_bytes_bounded(&absent).unwrap().is_none());
+        assert_eq!(path_has_module_fail_closed(&absent), None);
+
+        // Dangling symlink fails closed instead of pretending the stack is absent.
+        let dangling = dir.join("dangling-stack");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+        assert!(files::read_pam_bytes_bounded(&dangling).is_err());
+        assert_eq!(path_has_module_fail_closed(&dangling), Some(true));
+        let dangling_s: &'static str =
+            Box::leak(dangling.to_string_lossy().into_owned().into_boxed_str());
+        let dangling_fact = surface_fact(dangling_s, None, ROLE_SUDO);
+        assert!(dangling_fact.present);
+        assert!(!dangling_fact.readable);
+        assert_eq!(dangling_fact.read_state, SurfaceReadState::Unreadable);
+
+        // FIFO must fail closed immediately without blocking.
+        let fifo = dir.join("fifo-stack");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our scratch directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(files::read_pam_bytes_bounded(&fifo).is_err());
+        assert_eq!(path_has_module_fail_closed(&fifo), Some(true));
+        let fifo_s: &'static str = Box::leak(fifo.to_string_lossy().into_owned().into_boxed_str());
+        let fifo_fact = surface_fact(fifo_s, None, ROLE_SUDO);
+        assert!(fifo_fact.present);
+        assert!(!fifo_fact.readable);
+        assert_eq!(fifo_fact.read_state, SurfaceReadState::Unreadable);
+
+        // Oversized (> 64 KiB) PAM file fails closed instead of exhausting memory.
+        let huge = dir.join("oversized-stack");
+        let mut payload = vec![b'#'; files::PAM_STACK_MAX_BYTES + 16];
+        payload.push(b'\n');
+        std::fs::write(&huge, &payload).unwrap();
+        assert!(files::read_pam_bytes_bounded(&huge).is_err());
+        assert_eq!(path_has_module_fail_closed(&huge), Some(true));
+        let huge_s: &'static str = Box::leak(huge.to_string_lossy().into_owned().into_boxed_str());
+        let huge_fact = surface_fact(huge_s, None, ROLE_SUDO);
+        assert!(huge_fact.present);
+        assert!(!huge_fact.readable);
+        assert_eq!(huge_fact.read_state, SurfaceReadState::Unreadable);
+    }
+
+    #[test]
+    fn bytes_have_module_handles_continuations_and_exact_module_boundaries() {
+        // Must match: standard, backslash-continued (with optional spaces/CR),
+        // non-UTF-8 + continuation, bracketed module path, non-UTF-8 rule args,
+        // absolute path, and non-UTF-8 unclosed bracket fail-closed fallback.
+        for positive in [
+            b"auth sufficient pam_irlume.so\n".as_slice(),
+            b"auth sufficient pam_\\\nirlume.so\n".as_slice(),
+            b"auth sufficient pam_\\  \nirlume.so\n".as_slice(),
+            b"auth sufficient pam_\\\r\nirlume.so unseal\n".as_slice(),
+            b"auth \\\nsufficient \\\n/usr/lib/security/pam_irlume.so\n".as_slice(),
+            b"auth sufficient [pam_irlume.so]\n".as_slice(),
+            b"# \xe4\xf6\xfc\nauth sufficient pam_\\\nirlume.so\n".as_slice(),
+            b"auth sufficient pam_irlume.so arg=\xe4\n".as_slice(),
+            b"auth [success=\xe4 pam_irlume.so\n".as_slice(),
+            b"auth required /usr/local/lib/security/pam_irlume.so\n".as_slice(),
+        ] {
+            assert!(
+                files::bytes_have_module(positive),
+                "expected match for {:?}",
+                String::from_utf8_lossy(positive)
+            );
+        }
+
+        // Must NOT match: different modules sharing the prefix, disabled suffix,
+        // commented lines, unrelated module arguments mentioning pam_irlume, or
+        // valid UTF-8 unclosed bracket control (which libpam consumes to EOL).
+        for negative in [
+            b"auth sufficient pam_irlume_view.so\n".as_slice(),
+            b"auth sufficient pam_irlume.so.disabled\n".as_slice(),
+            b"auth optional pam_exec.so /usr/local/bin/audit-pam_irlume\n".as_slice(),
+            b"auth optional pam_exec.so /usr/lib/security/pam_irlume.so\n".as_slice(),
+            b"# auth sufficient pam_irlume.so\n".as_slice(),
+            b"# \xe4\xf6\xfc auth sufficient pam_irlume.so\n".as_slice(),
+            b"auth [success=1 pam_irlume.so\n".as_slice(),
+            b"auth [success=\xe4 pam_irlume_view.so\n".as_slice(),
+            b"auth [success=\xe4 pam_irlume.so.bak\n".as_slice(),
+        ] {
+            assert!(
+                !files::bytes_have_module(negative),
+                "unexpected false positive for {:?}",
+                String::from_utf8_lossy(negative)
+            );
+        }
     }
 }

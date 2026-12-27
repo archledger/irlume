@@ -252,15 +252,18 @@ pub(super) fn under_root(root: &Path, declared: &Svc) -> Svc {
 /// Lay out a service the way a vendor-only distribution ships it: the file
 /// under `root/usr/lib/pam.d`, and nothing for it under `root/etc/pam.d`.
 pub(super) fn ship_vendor_only(root: &Path, service: &str, content: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
     let vendor = root.join("usr/lib/pam.d").join(service);
     std::fs::create_dir_all(vendor.parent().unwrap()).unwrap();
     std::fs::create_dir_all(root.join("etc/pam.d")).unwrap();
-    std::fs::write(vendor, content).unwrap();
+    std::fs::write(&vendor, content).unwrap();
+    std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// Supply the shared Fedora PAM files a service fixture refers to. Their
 /// auth and jump behavior is part of a file-level wiring test's setup.
 pub(super) fn ship_fedora_stacks(pam_d: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(pam_d).unwrap();
     for (name, text) in [
         ("password-auth", FEDORA_PASSWORD_AUTH),
@@ -268,17 +271,18 @@ pub(super) fn ship_fedora_stacks(pam_d: &Path) {
         ("gdm-password-auth-substack", FEDORA_PASSWORD_AUTH),
         ("postlogin", FEDORA_POSTLOGIN),
     ] {
-        std::fs::write(pam_d.join(name), text).unwrap();
+        let path = pam_d.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
 
 pub(super) fn ship_opensuse_stacks(pam_d: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(pam_d).unwrap();
-    std::fs::write(
-        pam_d.join("common-auth"),
-        fixture("opensuse", "common-auth"),
-    )
-    .unwrap();
+    let path = pam_d.join("common-auth");
+    std::fs::write(&path, fixture("opensuse", "common-auth")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 pub(super) fn greeter(etc: &str) -> &'static Svc {

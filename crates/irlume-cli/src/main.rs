@@ -121,77 +121,123 @@ const DEV_CMDS: &[&str] = &[
     "backendcapture",
 ];
 
-/// Select the machine handler once, for both dispatch and startup diagnostics.
-/// Handlers retain responsibility for validating their complete argument list.
-fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::ExitCode> {
-    let handler: fn(&[String]) -> std::process::ExitCode = match (
-        args.first().map(String::as_str),
-        args.get(1).map(String::as_str),
-    ) {
-        // Preserve the existing presence-based routing: a contract flag before
-        // a subcommand must still reach that command's structured refusal.
-        (Some("profiles"), _)
-            if args.iter().any(|a| a == "list") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::profiles_list
+/// Inspect `args[1..]` for the first positional subcommand and whether `--json`
+/// appears at a flag position, skipping option values (such as
+/// `--transaction-id plan` or `--contract 99`) so an option value that happens
+/// to spell another subcommand can never hijack Machine API routing.
+fn machine_subcommand(args: &[String]) -> (Option<&str>, bool) {
+    let mut sub: Option<&str> = None;
+    let mut saw_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--" {
+            break;
         }
-        (Some("login"), _)
-            if args.iter().any(|a| a == "status") && args.iter().any(|a| a == "--json") =>
+        if token == "--json" {
+            saw_json = true;
+            i += 1;
+        } else if token == "--contract"
+            || token == "--output"
+            || machine::takes_separate_value(token)
         {
-            machine::login_status
+            // Do not swallow a following `--json` flag as a missing option
+            // value (for example `profiles list --user --json`), so Machine
+            // API validation still reports the missing value in JSON.
+            if args.get(i + 1).is_some_and(|next| next == "--json") {
+                i += 1;
+            } else {
+                i += 2;
+            }
+        } else if token.starts_with('-') {
+            i += 1;
+        } else {
+            if sub.is_none() {
+                sub = Some(token);
+            }
+            i += 1;
         }
+    }
+    (sub, saw_json)
+}
+
+type MachineHandler = fn(&[String]) -> std::process::ExitCode;
+
+/// Select the machine command name and handler once, for dispatch, non-UTF-8
+/// structured error routing, and startup diagnostics. Handlers retain
+/// responsibility for validating their complete argument list.
+fn machine_route(args: &[String]) -> Option<(&'static str, MachineHandler)> {
+    let cmd = args.first().map(String::as_str)?;
+    let (sub, saw_json) = machine_subcommand(args);
+    let route: (&'static str, MachineHandler) = match (cmd, sub) {
+        // Preserve contract-before-subcommand routing while skipping option
+        // values so `--transaction-id plan` routes to `verify`, not `plan`.
+        ("profiles", Some("list")) if saw_json => ("profiles.list", machine::profiles_list),
+        ("login", Some("status")) if saw_json => ("login.status", machine::login_status),
         // These commands always answer in machine form, even when their
         // invocation is missing --json or --events and must be refused.
-        (Some("login"), _) if args.iter().any(|a| a == "plan") => machine::login_plan,
-        (Some("login"), _) if args.iter().any(|a| a == "apply") => machine::login_apply,
-        (Some("login"), _) if args.iter().any(|a| a == "verify") => machine::login_verify,
-        (Some("login"), _) if args.iter().any(|a| a == "rollback") => machine::login_rollback,
-        // Human auth subcommands precede the presence-based auth-test route.
-        (Some("auth"), Some("backend" | "consent" | "sensor")) => return None,
-        (Some("auth"), _) if args.iter().any(|a| a == "test") => machine::auth_test,
+        ("login", Some("plan")) => ("login.plan", machine::login_plan),
+        ("login", Some("apply")) => ("login.apply", machine::login_apply),
+        ("login", Some("verify")) => ("login.verify", machine::login_verify),
+        ("login", Some("rollback")) => ("login.rollback", machine::login_rollback),
+        // Human auth subcommands never route to auth.test.
+        ("auth", Some("backend" | "consent" | "sensor")) => return None,
+        ("auth", Some("test")) => ("auth.test", machine::auth_test),
         // The capability survives removal of the third-party model lane.
-        (Some("models"), _)
-            if args.iter().any(|a| a == "list") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::models_list
+        ("models", Some("list")) if saw_json => ("models.list", machine::models_list),
+        ("doctor", _) if saw_json => ("doctor", machine::doctor),
+        ("support-report", _) if saw_json => ("support-report", machine::support_report),
+        ("camera", Some("diagnostics")) if saw_json => {
+            ("camera.diagnostics", machine::camera_diagnostics)
         }
-        (Some("doctor"), _) if args.iter().any(|a| a == "--json") => machine::doctor,
-        (Some("support-report"), _) if args.iter().any(|a| a == "--json") => {
-            machine::support_report
-        }
-        (Some("camera"), _)
-            if args.iter().any(|a| a == "diagnostics") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::camera_diagnostics
-        }
-        (Some("camera"), _)
-            if args.iter().any(|a| a == "census") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::camera_census
-        }
-        // Human write subcommands (`set`/`reset`) never use Contract 1 `--json`;
-        // presence-based routing for `list`/`get` ensures `--contract N` before
-        // the subcommand still reaches the structured refusal.
-        (Some("config"), Some("set" | "reset")) => return None,
-        (Some("config"), Some("get")) if args.iter().any(|a| a == "--json") => machine::config_get,
-        (Some("config"), Some("list")) if args.iter().any(|a| a == "--json") => {
-            machine::config_list
-        }
-        (Some("config"), _)
-            if args.iter().any(|a| a == "list") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::config_list
-        }
-        (Some("config"), _)
-            if args.iter().any(|a| a == "get") && args.iter().any(|a| a == "--json") =>
-        {
-            machine::config_get
-        }
-        (Some("status"), _) if args.iter().any(|a| a == "--json") => machine::status,
-        (Some("version"), _) if args.iter().any(|a| a == "--json") => machine::version,
+        ("camera", Some("census")) if saw_json => ("camera.census", machine::camera_census),
+        // Human write subcommands (`set`/`reset`) never use Contract 1 `--json`.
+        ("config", Some("set" | "reset")) => return None,
+        ("config", Some("list")) if saw_json => ("config.list", machine::config_list),
+        ("config", Some("get")) if saw_json => ("config.get", machine::config_get),
+        ("status", _) if saw_json => ("status", machine::status),
+        ("version", _) if saw_json => ("version", machine::version),
         _ => return None,
     };
-    Some(handler)
+    Some(route)
+}
+
+fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::ExitCode> {
+    machine_route(args).map(|(_, handler)| handler)
+}
+
+/// Convert raw OS arguments to UTF-8 strings without panicking. When any
+/// argument is not valid UTF-8, returns `Err((machine_cmd, lossy_args))` where
+/// `machine_cmd` is `Some` if the valid UTF-8 tokens target a Machine API
+/// command so the caller can emit a structured Contract 1 `usage-error`
+/// instead of stderr prose.
+fn decode_os_args(
+    raw: Vec<std::ffi::OsString>,
+) -> Result<Vec<String>, (Option<&'static str>, Vec<String>)> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut invalid = false;
+    let mut lossy = Vec::with_capacity(raw.len());
+    for arg in raw {
+        match arg.into_string() {
+            Ok(s) => {
+                lossy.push(s.clone());
+                if !invalid {
+                    out.push(s);
+                }
+            }
+            Err(_) => {
+                invalid = true;
+                // Sentinel that cannot match any command or flag name.
+                lossy.push("\u{FFFD}".to_string());
+            }
+        }
+    }
+    if invalid {
+        let cmd = machine_route(&lossy).map(|(name, _)| name);
+        Err((cmd, lossy))
+    } else {
+        Ok(out)
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -205,7 +251,16 @@ fn main() -> std::process::ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match decode_os_args(std::env::args_os().skip(1).collect()) {
+        Ok(args) => args,
+        Err((Some(command), lossy)) => {
+            return machine::emit_non_utf8_usage_error(command, &lossy);
+        }
+        Err((None, _)) => {
+            eprintln!("irlume: invalid non-UTF-8 command-line argument");
+            return std::process::ExitCode::from(2);
+        }
+    };
     if args.first().map(String::as_str) == Some("--internal-token-delivery-lock-v1") {
         return if args.len() == 1 {
             pamwire::token_lock_helper()

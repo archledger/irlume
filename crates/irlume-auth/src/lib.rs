@@ -2195,8 +2195,18 @@ fn eligible_pair_evidence<T>(
 /// carry IR identity thresholds (IR fallback, calibrated centroid).
 /// Concurrent pairs (skew <= `MAX_CROSS_SPECTRUM_SKEW`) interleave the two
 /// spectra and keep the RGB-primary arm.
+#[cfg(test)]
 fn rgb_primary_grant_admissible(score: f32, threshold: f32, sequential_pair: bool) -> bool {
     score >= threshold && !sequential_pair
+}
+
+fn rgb_primary_grant_admissible_q30(
+    score_q30: Option<i64>,
+    threshold_q30: i64,
+    sequential_pair: bool,
+) -> bool {
+    score_q30.is_some_and(|score| bool::from(irlume_vision::align::ct_ge_i64(score, threshold_q30)))
+        && !sequential_pair
 }
 
 /// Whether a PAIRED assessment's frames were admitted only under the
@@ -2939,11 +2949,17 @@ mod adapter_match_tests {
 
     #[test]
     fn adapter_match_historical_scaling_cannot_inflate_similarity() {
+        let mut baseline_q30 = None;
         for template_scale in [1.0, 10.0] {
             for probe_scale in [1.0, 10.0] {
                 let enr = enrollment(direction(0.2, template_scale));
                 let result = match_adapted(&enr, &direction(1.0, probe_scale));
-                assert!((result.best - 0.2).abs() < 1e-6);
+                assert!((result.best - 0.2).abs() < 5e-5);
+                if let Some(expected_q30) = baseline_q30 {
+                    assert_eq!(result.best_q30, expected_q30);
+                } else {
+                    baseline_q30 = Some(result.best_q30);
+                }
                 assert_eq!(result.n_templates, 1);
                 assert!(result.centroid.is_none());
             }
@@ -2975,10 +2991,17 @@ mod adapter_match_tests {
     #[test]
     fn adapter_match_unit_vectors_preserve_threshold_neighborhood() {
         // Numerical compatibility near the policy boundary, not qualification.
+        // Q15 quantization step is 1 / 32767 (~3.05e-5); verify both the Q30
+        // integer result and the threshold side are preserved.
         let threshold = irlume_core::IR_ADAPTED_MATCH_THRESHOLD;
+        let qprobe = align::quantize_q15(&direction(1.0, 1.0)).expect("finite probe");
         for expected in [threshold - 2e-5, threshold + 2e-5] {
-            let result = match_adapted(&enrollment(direction(expected, 1.0)), &direction(1.0, 1.0));
-            assert!((result.best - expected).abs() < 1e-6);
+            let tmpl = direction(expected, 1.0);
+            let qtmpl = align::quantize_q15(&tmpl).expect("finite template");
+            let expected_q30 = align::dot_q30(&qprobe.0, &qtmpl.0);
+            let result = match_adapted(&enrollment(tmpl), &direction(1.0, 1.0));
+            assert_eq!(result.best_q30, Some(expected_q30));
+            assert!((result.best - expected).abs() < 5e-5);
             assert_eq!(result.best >= threshold, expected >= threshold);
         }
     }
@@ -6919,16 +6942,17 @@ impl Engine {
         // by whichever model happened to be loaded at refit, which silently
         // replaced the calibration of the model the user switched away from
         // (#288).
-        let fitted = irlume_core::calib::fit(&ir_rows, &rgb_rows);
+        let fitted = irlume_core::calib::fit_isometric(&ir_rows, &rgb_rows);
         if let Some(c) = &fitted {
             irlume_common::dlog!(
                 "calib: fitted '{}' from {} scan pairs (space {})",
                 prof.name,
-                c.fitted_pairs,
+                c.fitted_pairs(),
                 self.embed_space
             );
         }
-        prof.set_calib_for(&self.embed_space, fitted);
+        prof.set_calib_v2_for(&self.embed_space, fitted);
+        prof.set_calib_for(&self.embed_space, None);
     }
 
     fn decision_context(&self) -> identity_arms::DecisionContext<'_> {
@@ -12469,7 +12493,7 @@ impl Engine {
                 irlume_common::diagnostics::TraceMetric::MatchCosine,
                 score,
                 thr,
-                score >= thr,
+                verdict.rgb.grants || verdict.rgb.deferred,
             );
             if let Some(identity_arms::LitGrant::Rgb { score, who }) = selected {
                 return Ok(Outcome::grant(score, format!("match: {who} (rgb)")));
@@ -12498,8 +12522,8 @@ impl Engine {
             if let Some(ir) = &verdict.ir {
                 let m = &ir.matched;
                 let ir_score = m.best;
-                // (a) brightness-weighted score fusion, (b) pure IR
-                // fallback, (c) calibrated centroid (ADR-0004).
+                // (a) brightness-weighted score fusion, (b) pure IR fallback,
+                // (c) raw IR centroid (ADR-0004), (d) SO(d) cross-spectral rescue.
                 let arms = &ir.arms;
                 let f = arms.fusion;
                 irlume_common::dlog!("match(fusion): p={:.3} grant={} (rgb {score:.3} bright {:.0} / ir {ir_score:.3} bright {:.0})",
@@ -12541,7 +12565,7 @@ impl Engine {
                     irlume_common::diagnostics::TraceMetric::MatchCosine,
                     ir_score,
                     ir_thr,
-                    ir_score >= ir_thr,
+                    arms.fallback_passes,
                 );
                 if let Some(identity_arms::LitGrant::Fallback {
                     score: grant_score,
@@ -12553,23 +12577,82 @@ impl Engine {
                         format!("match: {who} (ir-fallback, dim light; rgb {score:.2}<{thr:.2})"),
                     ));
                 }
-                if let (Some((cs, _)), Some(cthr)) = (&m.centroid, arms.centroid_threshold) {
-                    irlume_common::dlog!("match(ir-centroid): {cs:.3} vs thr {cthr:.3}");
+                if let (Some(c), Some(cthr)) = (&m.centroid, arms.centroid_threshold) {
+                    irlume_common::dlog!("match(ir-centroid): {:.3} vs thr {cthr:.3}", c.score);
                     emit_trace_match(
                         diagnostics,
                         irlume_common::diagnostics::TraceMetric::MatchCosine,
-                        *cs,
+                        c.score,
                         cthr,
-                        *cs >= cthr,
+                        arms.centroid_passes,
                     );
                     if let Some(identity_arms::LitGrant::Centroid {
                         score: grant_score,
                         who,
                     }) = selected
                     {
-                        return Ok(
-                    Outcome::grant(grant_score,
-                                format!("match: {who} (calibrated centroid, dim light; rgb {score:.2}<{thr:.2})")));
+                        return Ok(Outcome::grant(
+                            grant_score,
+                            format!(
+                                "match: {who} (calibrated centroid, dim light; rgb {score:.2}<{thr:.2})"
+                            ),
+                        ));
+                    }
+                }
+                if let (Some(cs), Some(csthr)) =
+                    (&m.cross_spectral_best, arms.cross_spectral_best_threshold)
+                {
+                    irlume_common::dlog!(
+                        "match(cross-spectral): {:.3} vs thr {csthr:.3} ({} rgb scans)",
+                        cs.score,
+                        m.n_rgb_templates
+                    );
+                    emit_trace_match(
+                        diagnostics,
+                        irlume_common::diagnostics::TraceMetric::MatchCosine,
+                        cs.score,
+                        csthr,
+                        arms.cross_spectral_best_passes,
+                    );
+                    if let Some(identity_arms::LitGrant::CrossSpectralBest {
+                        score: grant_score,
+                        who,
+                    }) = selected
+                    {
+                        return Ok(Outcome::grant(
+                            grant_score,
+                            format!(
+                                "match: {who} (cross-spectral ir-to-rgb, dim light; rgb {score:.2}<{thr:.2})"
+                            ),
+                        ));
+                    }
+                }
+                if let (Some(csc), Some(cscthr)) = (
+                    &m.cross_spectral_centroid,
+                    arms.cross_spectral_centroid_threshold,
+                ) {
+                    irlume_common::dlog!(
+                        "match(cross-spectral centroid): {:.3} vs thr {cscthr:.3}",
+                        csc.score
+                    );
+                    emit_trace_match(
+                        diagnostics,
+                        irlume_common::diagnostics::TraceMetric::MatchCosine,
+                        csc.score,
+                        cscthr,
+                        arms.cross_spectral_centroid_passes,
+                    );
+                    if let Some(identity_arms::LitGrant::CrossSpectralCentroid {
+                        score: grant_score,
+                        who,
+                    }) = selected
+                    {
+                        return Ok(Outcome::grant(
+                            grant_score,
+                            format!(
+                                "match: {who} (cross-spectral ir-to-rgb centroid, dim light; rgb {score:.2}<{thr:.2})"
+                            ),
+                        ));
                     }
                 }
             }
@@ -12672,7 +12755,7 @@ impl Engine {
                 "match(ir/dark): best {score:.3} vs thr {ir_thr:.3} ({} scans, adapter={}, calib_centroid={:?})",
                 m.n_templates,
                 self.ir_adapter.is_some(),
-                m.centroid.as_ref().map(|(s, _)| *s)
+                m.centroid.as_ref().map(|c| c.score)
             );
             emit_trace_match(
                 diagnostics,
@@ -12681,19 +12764,18 @@ impl Engine {
                 ir_thr,
                 verdict.best,
             );
-            // Grant on best-of-N at the scaled threshold, or on the
-            // calibrated centroid at the base threshold (no best-of-N FAR
-            // inflation; the prototype-validated mean-template protocol).
+            // Grant on best-of-N at the scaled threshold, on the raw IR
+            // centroid at the base threshold, or via SO(d) cross-spectral rescue.
             if let Some(identity_arms::DarkGrant::Best { score, who }) = verdict.grant {
                 return Ok(Outcome::grant(score, format!("match: {who} (ir/dark)")));
             }
-            if let Some((cs, _)) = &m.centroid {
+            if let Some(c) = &m.centroid {
                 let cthr = verdict.thresholds.centroid;
-                irlume_common::dlog!("match(ir/dark centroid): {cs:.3} vs thr {cthr:.3}");
+                irlume_common::dlog!("match(ir/dark centroid): {:.3} vs thr {cthr:.3}", c.score);
                 emit_trace_match(
                     diagnostics,
                     irlume_common::diagnostics::TraceMetric::MatchCosine,
-                    *cs,
+                    c.score,
                     cthr,
                     verdict.centroid,
                 );
@@ -12701,6 +12783,55 @@ impl Engine {
                     return Ok(Outcome::grant(
                         score,
                         format!("match: {who} (ir/dark, calibrated centroid)"),
+                    ));
+                }
+            }
+            if let (Some(cs), Some(csthr)) = (
+                &m.cross_spectral_best,
+                verdict.thresholds.cross_spectral_best,
+            ) {
+                irlume_common::dlog!(
+                    "match(ir/dark cross-spectral): {:.3} vs thr {csthr:.3} ({} rgb scans)",
+                    cs.score,
+                    m.n_rgb_templates
+                );
+                emit_trace_match(
+                    diagnostics,
+                    irlume_common::diagnostics::TraceMetric::MatchCosine,
+                    cs.score,
+                    csthr,
+                    verdict.cross_spectral_best,
+                );
+                if let Some(identity_arms::DarkGrant::CrossSpectralBest { score, who }) =
+                    verdict.grant
+                {
+                    return Ok(Outcome::grant(
+                        score,
+                        format!("match: {who} (ir/dark, cross-spectral ir-to-rgb)"),
+                    ));
+                }
+            }
+            if let (Some(csc), Some(cscthr)) = (
+                &m.cross_spectral_centroid,
+                verdict.thresholds.cross_spectral_centroid,
+            ) {
+                irlume_common::dlog!(
+                    "match(ir/dark cross-spectral centroid): {:.3} vs thr {cscthr:.3}",
+                    csc.score
+                );
+                emit_trace_match(
+                    diagnostics,
+                    irlume_common::diagnostics::TraceMetric::MatchCosine,
+                    csc.score,
+                    cscthr,
+                    verdict.cross_spectral_centroid,
+                );
+                if let Some(identity_arms::DarkGrant::CrossSpectralCentroid { score, who }) =
+                    verdict.grant
+                {
+                    return Ok(Outcome::grant(
+                        score,
+                        format!("match: {who} (ir/dark, cross-spectral ir-to-rgb centroid)"),
                     ));
                 }
             }
@@ -16876,7 +17007,7 @@ mod tests {
     /// Profile whose scans carry paired RGB/IR embeddings shaped like real
     /// enrollment data: one identity base pattern, small per-scan noise, and
     /// a consistent spectral-shift direction between the two domains. The
-    /// fitted calibration's job is to remove that shift.
+    /// fitted isometric calibration's job is to remove that shift.
     fn calibrated_profile(dim: usize) -> (FaceProfile, Vec<f32>) {
         let mk = |i: usize, spectral: f32| -> Vec<f32> {
             unit(
@@ -16892,7 +17023,7 @@ mod tests {
         };
         let ir_rows: Vec<Vec<f32>> = (0..5).map(|i| mk(i, 0.4)).collect();
         let rgb_rows: Vec<Vec<f32>> = (0..5).map(|i| mk(i, -0.4)).collect();
-        let calib = irlume_core::calib::fit(&ir_rows, &rgb_rows);
+        let calib = irlume_core::calib::fit_isometric(&ir_rows, &rgb_rows);
         assert!(calib.is_some());
         let scans = ir_rows
             .iter()
@@ -16915,16 +17046,15 @@ mod tests {
             .collect();
         // an unseen genuine IR probe: same identity base, fresh noise
         let probe = mk(6, 0.4);
-        (
-            FaceProfile {
-                name: "p".into(),
-                scans,
-                ir_calib: calib,
-                ir_calibs: Default::default(),
-                ir_calibs_v2: Default::default(),
-            },
-            probe,
-        )
+        let mut prof = FaceProfile {
+            name: "p".into(),
+            scans,
+            ir_calib: None,
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+        prof.set_calib_v2_for(LEGACY_RECOGNIZER_SPACE, calib);
+        (prof, probe)
     }
 
     #[test]
@@ -16934,18 +17064,21 @@ mod tests {
         enr.profiles.push(prof);
         let raw = ir_match_in("raw", LEGACY_RECOGNIZER_SPACE, false, &enr, &probe);
         assert_eq!(raw.n_templates, 5);
-        let (cs, who) = raw.centroid.as_ref().expect("centroid expected");
-        assert_eq!(who, "p");
-        assert!(cs.is_finite() && raw.best.is_finite());
-        // Calibrated genuine matching must stay strong (efficacy across
-        // conditions is proven in calib.rs and the offline prototype; here
-        // probe and templates share a condition, so raw is already high and
-        // the wiring must not degrade it).
-        assert!(raw.best > 0.8, "calibrated best degraded: {}", raw.best);
-        assert!(*cs > 0.8, "centroid degraded: {cs}");
+        let centroid = raw.centroid.as_ref().expect("centroid expected");
+        assert_eq!(centroid.who, "p");
+        assert!(centroid.score.is_finite() && raw.best.is_finite());
+        assert!(raw.best > 0.8, "raw IR best degraded: {}", raw.best);
+        assert!(
+            centroid.score > 0.8,
+            "centroid degraded: {}",
+            centroid.score
+        );
+        assert!(raw.cross_spectral_best.is_some());
         // With the adapter loaded the calibration must be ignored entirely.
         let with_adapter = ir_match_in("raw", LEGACY_RECOGNIZER_SPACE, true, &enr, &probe);
         assert!(with_adapter.centroid.is_none());
+        assert!(with_adapter.cross_spectral_best.is_none());
+        assert!(with_adapter.cross_spectral_centroid.is_none());
         assert!(with_adapter.best.is_finite());
     }
 
@@ -17736,7 +17869,9 @@ mod tests {
             ir_arms_call.contains("probe.sequential"),
             "both fusion gates must read the posture"
         );
-        assert!(arms.contains("rgb_primary_grant_admissible(score, threshold, sequential)"));
+        assert!(
+            arms.contains("rgb_primary_grant_admissible_q30(score_q30, threshold_q30, sequential)")
+        );
         assert!(arms.contains("fusion.grant && !sequential"));
     }
 
@@ -17778,33 +17913,39 @@ mod tests {
     fn the_matcher_picks_the_calibration_by_recognizer_space() {
         // #288: a profile can hold calibrations for several recognizers, and
         // ir_match_in must apply the LOADED one. Discriminated by presence:
-        // with the calibration filed under a different space, the loaded
-        // recognizer has none, so the calibrated-centroid protocol does not
-        // run at all. Reaching for any available calibration instead of the
-        // keyed one puts another model's transform on these templates.
+        // with only a foreign recognizer's calibration stored (and fewer than
+        // MIN_FIT_PAIRS scans so no in-memory derivation runs), the loaded
+        // recognizer has no calibration at all.
         let (mut prof, probe) = calibrated_profile(16);
-        // Control: the calibration is in the legacy slot and the scans are
-        // recognizer-untagged but IR-tagged raw, so the shipped recognizer
-        // finds it and scores a centroid.
+        prof.scans.truncate(2);
         let mut enr = Enrollment::new("u");
         enr.profiles.push(prof.clone());
         let m = ir_match_in("raw", LEGACY_RECOGNIZER_SPACE, false, &enr, &probe);
         assert!(
             m.centroid.is_some(),
-            "control: the shipped recognizer's own calibration must apply"
+            "control: the shipped recognizer's own v2 calibration must apply"
+        );
+        assert!(
+            m.cross_spectral_best.is_some(),
+            "control: the shipped recognizer's own v2 calibration must enable cross-spectral"
         );
 
-        // Same scans, but the only calibration on file belongs to another
-        // recognizer: the loaded one must score raw.
-        let calib = prof.ir_calib.take().expect("fixture calibration");
-        prof.ir_calibs.insert("embed:model-b".into(), calib);
+        let calib = prof
+            .ir_calibs_v2
+            .remove(LEGACY_RECOGNIZER_SPACE)
+            .expect("fixture v2 calibration");
+        prof.ir_calibs_v2.insert("embed:model-b".into(), calib);
         let mut enr = Enrollment::new("u");
         enr.profiles.push(prof);
         let m = ir_match_in("raw", LEGACY_RECOGNIZER_SPACE, false, &enr, &probe);
-        assert_eq!(m.n_templates, 5, "the templates still score");
+        assert_eq!(m.n_templates, 2, "the templates still score");
         assert!(
             m.centroid.is_none(),
             "another recognizer's calibration must not be applied"
+        );
+        assert!(
+            m.cross_spectral_best.is_none(),
+            "another recognizer's calibration must not enable cross-spectral"
         );
     }
 
@@ -19070,13 +19211,24 @@ mod tests {
             m.centroid.is_none(),
             "unattributable calibration must not create a centroid"
         );
-        let expected = enr.profiles[0].scans[1..]
+        let qprobe = align::quantize_q15(&probe).expect("finite probe");
+        let expected_q30 = enr.profiles[0].scans[1..]
             .iter()
-            .map(|s| align::cosine(&probe, s.ir.as_ref().unwrap()))
-            .fold(f32::NEG_INFINITY, f32::max);
+            .map(|s| {
+                let qt = align::quantize_q15(s.ir.as_ref().unwrap()).expect("finite template");
+                align::dot_q30(&qprobe.0, &qt.0)
+            })
+            .max()
+            .expect("tagged templates");
         assert_eq!(
-            m.best, expected,
-            "tagged templates still score in raw space"
+            m.best_q30,
+            Some(expected_q30),
+            "tagged templates still score in raw Q30 space"
+        );
+        assert_eq!(
+            m.best,
+            identity_arms::q30_to_f32(expected_q30),
+            "tagged templates still project their raw Q30 score"
         );
         assert_eq!(serde_json::to_value(&enr).unwrap(), before);
         // A different profile's fully tagged calibration remains available.
@@ -22262,7 +22414,9 @@ mod engine_tests {
     fn refit_profile_calib_fits_skips_and_defers_to_the_adapter() {
         let _g = env_guard();
         let mut s = shared();
-        // Healthy paired 512-D scans in the current space: calibration fits.
+        let space = s.engine.embed_space().to_string();
+        // Healthy paired 512-D scans in the current space: v2 calibration fits
+        // and legacy ridge slots are cleared.
         let mut prof = FaceProfile {
             name: "p".into(),
             ir_calib: None,
@@ -22270,9 +22424,18 @@ mod engine_tests {
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
             ir_calibs_v2: Default::default(),
         };
+        let legacy_dummy = irlume_core::calib::IrCalibration {
+            m: vec![vec![0.0; 1]; EMBED_DIM],
+            n_rows: vec![vec![0.0; EMBED_DIM]; 1],
+            lambda: 0.5,
+            fitted_pairs: 3,
+        };
+        prof.set_calib_for(&space, Some(legacy_dummy));
         s.engine.refit_profile_calib(&mut prof);
-        let calib = prof.ir_calib.as_ref().expect("calibration fitted");
-        assert_eq!(calib.fitted_pairs, 5);
+        let calib = prof.calib_v2_for(&space).expect("v2 calibration fitted");
+        assert_eq!(calib.fitted_pairs(), 5);
+        assert!(prof.ir_calib.is_none());
+        assert!(!prof.ir_calibs.contains_key(&space));
         // Wrong-dimension IR templates are quarantined: nothing to fit.
         let mut bad = FaceProfile {
             name: "bad".into(),
@@ -22287,6 +22450,7 @@ mod engine_tests {
             ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut bad);
+        assert!(bad.ir_calibs_v2.is_empty());
         assert!(bad.ir_calib.is_none());
         // Foreign-space templates (stranded by an adapter change) are skipped.
         let mut foreign = FaceProfile {
@@ -22299,9 +22463,8 @@ mod engine_tests {
             ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign);
-        assert!(foreign.ir_calib.is_none());
-        // Templates from another RECOGNIZER are skipped too: fitting across
-        // embedding spaces would produce a calibration describing neither.
+        assert!(foreign.ir_calibs_v2.is_empty());
+        // Templates from another RECOGNIZER are skipped too.
         let mut foreign_rec = FaceProfile {
             name: "foreign-rec".into(),
             ir_calib: None,
@@ -22315,13 +22478,14 @@ mod engine_tests {
             ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign_rec);
-        assert!(foreign_rec.ir_calib.is_none());
+        assert!(foreign_rec.ir_calibs_v2.is_empty());
         // Unknown IR cannot be used to fit or refresh either cached slot.
         let mut unknown = prof.clone();
         for scan in &mut unknown.scans {
             scan.ir_space = None;
         }
         s.engine.refit_profile_calib(&mut unknown);
+        assert!(!unknown.ir_calibs_v2.contains_key(&space));
         assert!(unknown.ir_calib.is_none());
         assert!(!unknown
             .ir_calibs
@@ -22331,19 +22495,18 @@ mod engine_tests {
         let mut mixed = prof.clone();
         mixed.scans.push(scan512(5, true, None));
         s.engine.refit_profile_calib(&mut mixed);
-        assert_eq!(mixed.ir_calib.as_ref().unwrap().fitted_pairs, 5);
-        assert!(mixed
-            .calib_for(irlume_core::storage::LEGACY_RECOGNIZER_SPACE)
-            .is_none());
+        assert_eq!(mixed.ir_calibs_v2.get(&space).unwrap().fitted_pairs(), 5);
+        assert!(mixed.calib_v2_for(&space).is_none());
+        assert!(mixed.ir_calib.is_none());
         // With a global adapter loaded, refit is a no-op: an existing
         // calibration is left untouched and none is fitted.
         let adapter = Adapter::load_from_file(&model_path("blaze_face_short_range.onnx")).unwrap();
         s.engine.ir_adapter = Some(adapter);
-        let before = prof.ir_calib.clone().unwrap();
+        let before = prof.calib_v2_for(&space).cloned().unwrap();
         s.engine.refit_profile_calib(&mut prof);
         assert_eq!(
-            prof.ir_calib.as_ref().map(|c| c.fitted_pairs),
-            Some(before.fitted_pairs),
+            prof.calib_v2_for(&space).map(|c| c.fitted_pairs()),
+            Some(before.fitted_pairs()),
             "adapter mode must not refit"
         );
         let mut fresh = FaceProfile {
@@ -22354,8 +22517,147 @@ mod engine_tests {
             ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut fresh);
-        assert!(fresh.ir_calib.is_none(), "adapter mode must not fit anew");
+        assert!(
+            fresh.ir_calibs_v2.is_empty(),
+            "adapter mode must not fit anew"
+        );
         s.engine.ir_adapter = None; // restore the shared baseline
+    }
+
+    #[test]
+    fn procrustes_subspace_v1_rescues_eight_pair_cross_spectral_auth_in_lit_and_dark() {
+        let _g = env_guard();
+        let s = shared();
+        let space = s.engine.embed_space().to_string();
+        let angle = std::f64::consts::FRAC_PI_3;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let rotate_01 = |v: &[f32]| -> Vec<f32> {
+            let mut out = v.to_vec();
+            let x = f64::from(v[0]);
+            let y = f64::from(v[1]);
+            out[0] = (cos_a * x - sin_a * y) as f32;
+            out[1] = (sin_a * x + cos_a * y) as f32;
+            out
+        };
+        let mut scans: Vec<FaceScan> = (0..10)
+            .map(|i| {
+                let mut ir = vec![0.0f32; EMBED_DIM];
+                let phi = -0.25 + 0.05 * i as f64;
+                ir[0] = phi.cos() as f32;
+                ir[1] = phi.sin() as f32;
+                if i % 2 == 1 {
+                    ir[2] = 0.08;
+                    ir = crate::tests::unit(ir);
+                }
+                let rgb = rotate_01(&ir);
+                FaceScan {
+                    name: format!("p{i}"),
+                    rgb,
+                    ir: Some(ir),
+                    ir_space: Some("raw".into()),
+                    embed_space: Some(space.clone()),
+                    ir_center_edge_ratio: 1.4,
+                    ir_brightness: 95.0,
+                    pitch: 0.0,
+                    captured_at: None,
+                    yaw: None,
+                    rgb_brightness: None,
+                    ambient_lit: None,
+                    generation: None,
+                }
+            })
+            .collect();
+        // Probe is far from the paired IR cluster (~72 deg away, raw IR < 0.50),
+        // while an RGB-only enrollment scan sits near the rotated probe direction.
+        let probe_angle = 1.25f64;
+        let mut probe_ir = vec![0.0f32; EMBED_DIM];
+        probe_ir[0] = probe_angle.cos() as f32;
+        probe_ir[1] = probe_angle.sin() as f32;
+        let rgb_only_target = rotate_01(&probe_ir);
+        scans.push(FaceScan {
+            name: "rgb-only".into(),
+            rgb: rgb_only_target,
+            ir: None,
+            ir_space: None,
+            embed_space: Some(space.clone()),
+            ir_center_edge_ratio: 1.4,
+            ir_brightness: 95.0,
+            pitch: 0.0,
+            captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
+            generation: None,
+        });
+        let legacy_dummy = irlume_core::calib::IrCalibration {
+            m: vec![vec![0.0; 1]; EMBED_DIM],
+            n_rows: vec![vec![0.0; EMBED_DIM]; 1],
+            lambda: 0.5,
+            fitted_pairs: 3,
+        };
+        let mut prof = FaceProfile {
+            name: "proc-user".into(),
+            scans,
+            ir_calib: None,
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+        prof.set_calib_for(&space, Some(legacy_dummy));
+        s.engine.refit_profile_calib(&mut prof);
+        assert!(prof.ir_calib.is_none());
+        assert!(prof.ir_calibs.is_empty());
+        assert!(matches!(
+            prof.calib_v2_for(&space),
+            Some(
+                irlume_core::calib::IsometricCalibration::ProcrustesSubspaceV1 {
+                    fitted_pairs: 10,
+                    ..
+                }
+            )
+        ));
+        let mut enr = Enrollment::new("u");
+        enr.profiles.push(prof);
+        let matched = ir_match_in("raw", &space, false, &enr, &probe_ir);
+        assert!(matched.best < 0.50, "raw IR must miss: {}", matched.best);
+        let cs = matched
+            .cross_spectral_best
+            .as_ref()
+            .expect("ProcrustesSubspaceV1 cross-spectral match expected");
+        assert!(cs.score > 0.90, "expected rescue > 0.90, got {}", cs.score);
+
+        let mut orth_rgb = vec![0.0f32; EMBED_DIM];
+        orth_rgb[5] = 1.0;
+        let lit = identity_arms::lit_verdict(
+            &identity_arms::DecisionContext {
+                embed_space: &space,
+                ir_space: "raw",
+                adapter: false,
+                rgb_base: irlume_core::RGB_MATCH_THRESHOLD,
+            },
+            &enr,
+            &identity_arms::LitProbe {
+                rgb: &orth_rgb,
+                ir: Some(&probe_ir),
+                rgb_brightness: 120.0,
+                ir_brightness: 100.0,
+                sequential: true,
+            },
+        );
+        assert!(matches!(
+            lit.grant(),
+            Some(identity_arms::LitGrant::CrossSpectralBest {
+                who: "proc-user",
+                ..
+            })
+        ));
+        let dark = identity_arms::dark_verdict(&matched, enr.profiles.len(), false);
+        assert!(matches!(
+            dark.grant,
+            Some(identity_arms::DarkGrant::CrossSpectralBest {
+                who: "proc-user",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -22382,9 +22684,7 @@ mod engine_tests {
     fn a_refit_under_one_recognizer_leaves_another_models_calibration_alone() {
         // #288, the switching scenario end to end through the engine: a
         // profile calibrated under the shipped recognizer, then refitted
-        // while a different recognizer is loaded, must keep BOTH. The single
-        // slot made the second refit destroy the first, so switching back
-        // applied the wrong model's calibration inside ir_match_in.
+        // while a different recognizer is loaded, must keep BOTH.
         let _g = env_guard();
         let mut s = shared();
         let shipped = s.engine.embed_space().to_string();
@@ -22397,12 +22697,10 @@ mod engine_tests {
         };
         s.engine.refit_profile_calib(&mut prof);
         let shipped_pairs = prof
-            .calib_for(&shipped)
-            .expect("shipped calibration fitted")
-            .fitted_pairs;
+            .calib_v2_for(&shipped)
+            .expect("shipped v2 calibration fitted")
+            .fitted_pairs();
 
-        // Now the same profile gains scans from another recognizer, and a
-        // refit runs with that recognizer loaded.
         let other = "embed:model-b";
         prof.scans.extend((10..15).map(|i| FaceScan {
             embed_space: Some(other.to_string()),
@@ -22413,13 +22711,13 @@ mod engine_tests {
         s.engine.embed_space = shipped.clone(); // restore the shared baseline
 
         assert!(
-            prof.calib_for(other).is_some(),
-            "the loaded recognizer must get its own calibration"
+            prof.calib_v2_for(other).is_some(),
+            "the loaded recognizer must get its own v2 calibration"
         );
         assert_eq!(
-            prof.calib_for(&shipped).map(|c| c.fitted_pairs),
+            prof.calib_v2_for(&shipped).map(|c| c.fitted_pairs()),
             Some(shipped_pairs),
-            "the other recognizer's calibration must survive the refit"
+            "the other recognizer's v2 calibration must survive the refit"
         );
         // Both recognizers must remain fully usable: their own templates
         // score AND their own calibration runs. n_templates alone proves
@@ -28632,7 +28930,7 @@ mod engine_tests {
             ir_calibs: Default::default(),
             ir_calibs_v2: Default::default(),
         });
-        assert!(enr.profiles[0].calib_for(&space).is_none());
+        assert!(enr.profiles[0].calib_v2_for(&space).is_none());
 
         let plan = plan_add_scan(&enr, 0, 5, true, &space).expect("gen-1 plan");
         assert_eq!(
@@ -28719,14 +29017,15 @@ mod engine_tests {
             .filter(|sc| sc.generation == Some(1))
             .count();
         assert_eq!(gen1_count, 5);
-        // IR calibration was refitted over the updated scan set.
+        // IR calibration was refitted into ir_calibs_v2 and legacy ridge cleared.
         assert_eq!(
             enr.profiles[0]
-                .calib_for(&space)
-                .expect("calibration refitted after generational refresh")
-                .fitted_pairs,
+                .calib_v2_for(&space)
+                .expect("v2 calibration refitted after generational refresh")
+                .fitted_pairs(),
             MAX_SCANS_PER_PROFILE
         );
+        assert!(enr.profiles[0].calib_for(&space).is_none());
     }
 
     #[test]

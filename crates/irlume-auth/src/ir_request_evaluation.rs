@@ -132,12 +132,7 @@ impl super::Engine {
             let acceptance = run.result.as_ref().ok().and_then(|assessment| {
                 let verdict =
                     super::identity_arms::dark_verdict(&assessment.matched, profiles, adapter);
-                match (verdict.best, verdict.centroid) {
-                    (true, true) => Some(IdentityAcceptance::Both),
-                    (true, false) => Some(IdentityAcceptance::BestTemplate),
-                    (false, true) => Some(IdentityAcceptance::Centroid),
-                    (false, false) => None,
-                }
+                super::ir_only_evaluation::acceptance_from_dark_verdict(&verdict)
             });
             context
                 .lock()
@@ -418,16 +413,14 @@ impl Report {
         let result = match self.result {
             ResultKind::Ready => json!({"kind":"ready"}),
             ResultKind::WouldGrant(acceptance) => {
-                json!({"kind":"would_grant", "identity_acceptance": match acceptance {
-                    IdentityAcceptance::BestTemplate => "best_template", IdentityAcceptance::Centroid => "centroid", IdentityAcceptance::Both => "both",
-                }})
+                json!({"kind":"would_grant", "identity_acceptance": acceptance.as_str()})
             }
             ResultKind::Refused(cause) => json!({"kind":"refused", "cause":cause.label()}),
             ResultKind::Incomplete(cause) => json!({"kind":"incomplete", "cause":match cause {
                 MeasurementFailure::MissingEvidence => "missing_evidence", MeasurementFailure::Overflow => "measurement_overflow",
             }}),
         };
-        json!({"schema":1, "operation":"ir_request_evaluation", "authentication_granted":false,
+        json!({"schema":2, "operation":"ir_request_evaluation", "authentication_granted":false,
             "phase": match self.phase { Phase::Preflight => "preflight", Phase::Evaluation => "evaluation" },
             "result":result, "scope":self.scope.and_then(|s| match s { irlume_common::IrScope::Primary => Some("primary"), irlume_common::IrScope::Secondary => Some("secondary"), irlume_common::IrScope::Unknown => None }),
             "window_ms":self.window_ms, "elapsed_ms":self.elapsed_ms, "initialization_ms":self.initialization_ms,

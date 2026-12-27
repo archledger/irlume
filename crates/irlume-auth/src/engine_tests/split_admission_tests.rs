@@ -47,7 +47,8 @@ fn assert_compatible_but_insufficient_ir(engine: &Engine, enrollment: &Enrollmen
         matched.n_templates, 1,
         "the IR template must actually be compared"
     );
-    assert!((matched.best - 0.4).abs() < 1e-6);
+    assert!((matched.best - 0.4).abs() < 5e-5);
+    assert!(matched.best_q30.is_some());
     assert!(matched.centroid.is_none());
     assert!(matched.best < irlume_core::IR_MATCH_THRESHOLD + irlume_core::IR_FALLBACK_MARGIN);
 }

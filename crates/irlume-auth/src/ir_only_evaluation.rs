@@ -94,15 +94,37 @@ pub enum IdentityAcceptance {
     BestTemplate,
     Centroid,
     Both,
+    CrossSpectralBest,
+    CrossSpectralCentroid,
 }
 
 impl IdentityAcceptance {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::BestTemplate => "best_template",
             Self::Centroid => "centroid",
             Self::Both => "both",
+            Self::CrossSpectralBest => "cross_spectral_best",
+            Self::CrossSpectralCentroid => "cross_spectral_centroid",
         }
+    }
+}
+
+pub(crate) fn acceptance_from_dark_verdict(
+    verdict: &identity_arms::DarkVerdict<'_>,
+) -> Option<IdentityAcceptance> {
+    match (
+        verdict.best,
+        verdict.centroid,
+        verdict.cross_spectral_best,
+        verdict.cross_spectral_centroid,
+    ) {
+        (true, true, _, _) => Some(IdentityAcceptance::Both),
+        (true, false, _, _) => Some(IdentityAcceptance::BestTemplate),
+        (false, true, _, _) => Some(IdentityAcceptance::Centroid),
+        (false, false, true, _) => Some(IdentityAcceptance::CrossSpectralBest),
+        (false, false, false, true) => Some(IdentityAcceptance::CrossSpectralCentroid),
+        (false, false, false, false) => None,
     }
 }
 
@@ -142,7 +164,7 @@ impl Report {
 
     /// Serialize the fixed, non-granting diagnostic record.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "schema": 4, "operation": "ir_only_evaluation",
+        serde_json::json!({ "schema": 5, "operation": "ir_only_evaluation",
             "authentication_granted": false, "category": self.category.as_str(),
             "identity_acceptance": self.identity_acceptance.map(IdentityAcceptance::as_str),
             "elapsed_ms": self.elapsed_ms, "capture_ms": self.capture_ms,
@@ -175,7 +197,7 @@ impl From<IrFailure> for Category {
             IrFailure::CameraLeaseRefused => Self::CameraLeaseRefused,
             IrFailure::CameraIoFailed => Self::CameraIoFailed,
             IrFailure::CameraHardwareFailed => Self::CameraHardwareFailed,
-            // Schema 4 has no privacy or startup-timeout category; both keep
+            // Schema 5 has no privacy or startup-timeout category; both keep
             // the hardware class they always had in evaluation records.
             IrFailure::PrivacyShutter | IrFailure::StartupTimedOut => Self::CameraHardwareFailed,
             IrFailure::CameraAuthorizationRefused => Self::CameraAuthorizationRefused,
@@ -245,12 +267,7 @@ fn identity_category(matched: IrMatch, profiles: usize, adapter: bool) -> Identi
         };
     }
     let verdict = identity_arms::dark_verdict(&matched, profiles, adapter);
-    let acceptance = match (verdict.best, verdict.centroid) {
-        (true, true) => Some(IdentityAcceptance::Both),
-        (true, false) => Some(IdentityAcceptance::BestTemplate),
-        (false, true) => Some(IdentityAcceptance::Centroid),
-        (false, false) => None,
-    };
+    let acceptance = acceptance_from_dark_verdict(&verdict);
     IdentityResult {
         category: if acceptance.is_some() {
             Category::CandidateMatch
@@ -484,7 +501,7 @@ mod tests {
     #[test]
     fn ir_only_evaluation_teardown_schema_has_exact_unreached_fields() {
         let record = super::Report::new(super::Category::InvalidRequest).to_json();
-        assert_eq!(record["schema"], 4);
+        assert_eq!(record["schema"], 5);
         assert!(record["identity_acceptance"].is_null());
         for label in [
             "image_stop",
@@ -528,7 +545,7 @@ mod tests {
     #[test]
     fn ir_only_evaluation_stage_schema_preserves_unreached_stages() {
         let record = super::Report::new(super::Category::InvalidRequest).to_json();
-        assert_eq!(record["schema"], 4);
+        assert_eq!(record["schema"], 5);
         assert!(record["identity_acceptance"].is_null());
         let stages = record["capture_stages_ms"]
             .as_object()
@@ -782,11 +799,19 @@ mod tests {
 
     #[test]
     fn ir_only_evaluation_centroid_arm_uses_profile_count_and_finite_scores() {
-        let matched = |score| IrMatch {
+        let matched = |score: f32| IrMatch {
             best: 0.0,
+            best_q30: Some(0),
             best_who: "private".into(),
             n_templates: 30,
-            centroid: Some((score, "private".into())),
+            centroid: score.is_finite().then(|| identity_arms::Q30Candidate {
+                score,
+                score_q30: irlume_vision::align::threshold_q30(score),
+                who: "private".into(),
+            }),
+            n_rgb_templates: 0,
+            cross_spectral_best: None,
+            cross_spectral_centroid: None,
         };
         assert_eq!(
             identity_category(matched(0.65), 1, false).category,
@@ -809,11 +834,19 @@ mod tests {
         let profiles = 2;
         let best_threshold = irlume_core::scaled_threshold(base, templates);
         let centroid_threshold = irlume_core::scaled_threshold(base, profiles);
-        let matched = |best, centroid| IrMatch {
+        let matched = |best: f32, centroid: f32| IrMatch {
             best,
+            best_q30: Some(irlume_vision::align::threshold_q30(best)),
             best_who: "private".into(),
             n_templates: templates,
-            centroid: Some((centroid, "private".into())),
+            centroid: Some(identity_arms::Q30Candidate {
+                score: centroid,
+                score_q30: irlume_vision::align::threshold_q30(centroid),
+                who: "private".into(),
+            }),
+            n_rgb_templates: 0,
+            cross_spectral_best: None,
+            cross_spectral_centroid: None,
         };
         for (best, centroid, category, acceptance, serialized) in [
             (
@@ -852,6 +885,52 @@ mod tests {
             report.identity_acceptance = result.acceptance;
             assert_eq!(report.to_json()["identity_acceptance"], serialized);
         }
+        // Cross-spectral arms map to their own acceptance labels when raw IR arms miss.
+        let cs_base = irlume_core::DARK_CROSS_SPECTRAL_BASE;
+        let cs_best_thr = irlume_core::scaled_threshold(cs_base, 4);
+        let cs_cent_thr = irlume_core::scaled_threshold(cs_base, profiles);
+        for (cs_b, cs_c, expected, label) in [
+            (
+                cs_best_thr + 0.01,
+                cs_cent_thr + 0.01,
+                IdentityAcceptance::CrossSpectralBest,
+                "cross_spectral_best",
+            ),
+            (
+                cs_best_thr - 0.01,
+                cs_cent_thr + 0.01,
+                IdentityAcceptance::CrossSpectralCentroid,
+                "cross_spectral_centroid",
+            ),
+        ] {
+            let res = identity_category(
+                IrMatch {
+                    best: 0.2,
+                    best_q30: Some(irlume_vision::align::threshold_q30(0.2)),
+                    best_who: "private".into(),
+                    n_templates: templates,
+                    centroid: None,
+                    n_rgb_templates: 4,
+                    cross_spectral_best: Some(identity_arms::Q30Candidate {
+                        score: cs_b,
+                        score_q30: irlume_vision::align::threshold_q30(cs_b),
+                        who: "private".into(),
+                    }),
+                    cross_spectral_centroid: Some(identity_arms::Q30Candidate {
+                        score: cs_c,
+                        score_q30: irlume_vision::align::threshold_q30(cs_c),
+                        who: "private".into(),
+                    }),
+                },
+                profiles,
+                false,
+            );
+            assert_eq!(res.category, Category::CandidateMatch);
+            assert_eq!(res.acceptance, Some(expected));
+            let mut report = Report::new(res.category);
+            report.identity_acceptance = res.acceptance;
+            assert_eq!(report.to_json()["identity_acceptance"], label);
+        }
     }
 
     #[test]
@@ -862,12 +941,21 @@ mod tests {
         let result = identity_category(
             IrMatch {
                 best: irlume_core::scaled_threshold(base, templates),
+                best_q30: Some(irlume_vision::align::threshold_q30(
+                    irlume_core::scaled_threshold(base, templates),
+                )),
                 best_who: "private".into(),
                 n_templates: templates,
-                centroid: Some((
-                    irlume_core::scaled_threshold(base, profiles),
-                    "private".into(),
-                )),
+                centroid: Some(identity_arms::Q30Candidate {
+                    score: irlume_core::scaled_threshold(base, profiles),
+                    score_q30: irlume_vision::align::threshold_q30(irlume_core::scaled_threshold(
+                        base, profiles,
+                    )),
+                    who: "private".into(),
+                }),
+                n_rgb_templates: 0,
+                cross_spectral_best: None,
+                cross_spectral_centroid: None,
             },
             profiles,
             true,
@@ -876,9 +964,13 @@ mod tests {
         let incompatible = identity_category(
             IrMatch {
                 best: f32::INFINITY,
+                best_q30: None,
                 best_who: "private".into(),
                 n_templates: 0,
-                centroid: Some((f32::NAN, "private".into())),
+                centroid: None,
+                n_rgb_templates: 0,
+                cross_spectral_best: None,
+                cross_spectral_centroid: None,
             },
             profiles,
             true,
@@ -924,7 +1016,7 @@ mod tests {
         let report = Report::new(Category::InvalidRequest);
         assert_eq!(
             report.to_json(),
-            serde_json::json!({ "schema": 4, "operation": "ir_only_evaluation",
+            serde_json::json!({ "schema": 5, "operation": "ir_only_evaluation",
             "authentication_granted": false, "category": "invalid_request", "elapsed_ms": 0,
             "identity_acceptance": null,
             "capture_ms": null, "detection_ms": null, "pad_ms": null, "identity_ms": null,
@@ -938,9 +1030,13 @@ mod tests {
             let best = identity_category(
                 IrMatch {
                     best: score,
+                    best_q30: None,
                     best_who: "private".into(),
                     n_templates: 1,
                     centroid: None,
+                    n_rgb_templates: 0,
+                    cross_spectral_best: None,
+                    cross_spectral_centroid: None,
                 },
                 1,
                 false,
@@ -950,9 +1046,13 @@ mod tests {
             let centroid = identity_category(
                 IrMatch {
                     best: 0.0,
+                    best_q30: Some(0),
                     best_who: "private".into(),
                     n_templates: 1,
-                    centroid: Some((score, "private".into())),
+                    centroid: None,
+                    n_rgb_templates: 0,
+                    cross_spectral_best: None,
+                    cross_spectral_centroid: None,
                 },
                 1,
                 false,
@@ -1001,7 +1101,7 @@ mod tests {
             assert_eq!(
                 json,
                 serde_json::json!({
-                    "schema": 4, "operation": "ir_only_evaluation",
+                    "schema": 5, "operation": "ir_only_evaluation",
                     "authentication_granted": false, "category": want,
                     "identity_acceptance": null,
                     "elapsed_ms": 0, "capture_ms": null, "detection_ms": null,
@@ -1203,9 +1303,13 @@ mod tests {
             self.step("identify");
             IrMatch {
                 best: 1.0,
+                best_q30: Some(irlume_vision::align::Q30_SCALE),
                 best_who: "synthetic".into(),
                 n_templates: 1,
                 centroid: None,
+                n_rgb_templates: 0,
+                cross_spectral_best: None,
+                cross_spectral_centroid: None,
             }
         }
     }

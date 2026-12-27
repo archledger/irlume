@@ -573,30 +573,22 @@ fn group_calibrations_reach_ir_matching_through_the_bridge() {
     });
     let bytes = sandbox.write_primary("pad-contract", &enr);
 
-    // A desk group with a paired raw-IR scan and a FITTED calibration for
-    // the running recognizer: the bridge must carry the group's own
-    // calibration into the profile map so ir_match_in runs the calibrated
-    // protocol on the group's templates.
-    let mut scan = enr.profiles[0].scans[0].clone();
-    scan.ir = Some(scan.rgb.clone());
-    scan.ir_space = Some("raw".into());
-    // Fit on 512-D pairs aligned with the shipped embedding width (MIN_FIT_PAIRS = 3)
-    // so the calibration is dimensionally valid for `apply` and small on disk.
-    let base = scan.rgb.clone();
-    let mut ir_set = Vec::new();
-    let mut rgb_set = Vec::new();
+    // A desk group with 3 paired raw-IR scans and empty legacy ir_calibs:
+    // ir_match_in must derive the isometric calibration in memory from the
+    // group's scans through resolve_attempt_enrollment.
+    let mut scans = Vec::new();
     for k in 0..3 {
-        let mut v = base.clone();
+        let mut scan = enr.profiles[0].scans[0].clone();
+        let mut v = scan.rgb.clone();
         v[0] += 0.01 * k as f32;
-        ir_set.push(unit(v.clone()));
+        scan.ir = Some(unit(v.clone()));
         v[1] += 0.02 * k as f32;
-        rgb_set.push(unit(v));
+        scan.rgb = unit(v);
+        scan.ir_space = Some("raw".into());
+        scans.push(scan);
     }
-    let calib = irlume_core::calib::fit(&ir_set, &rgb_set).expect("fit needs >= MIN_FIT_PAIRS");
-    let mut store = desk_store("pad-contract", &bytes, "046d:desk", "fixture", vec![scan]);
-    store.groups[0].profiles[0]
-        .ir_calibs
-        .insert(s.engine.embed_space.clone(), calib);
+    let store = desk_store("pad-contract", &bytes, "046d:desk", "fixture", scans);
+    assert!(store.groups[0].profiles[0].ir_calibs.is_empty());
     save_secondary(&secondary_store_path("pad-contract"), &store).expect("save");
 
     // Attempt entry, as production does before resolving.
@@ -607,10 +599,14 @@ fn group_calibrations_reach_ir_matching_through_the_bridge() {
         .expect("pin");
     let probe = resolved.profiles[0].scans[0].rgb.clone();
     let matched = ir_match_in("raw", &s.engine.embed_space, false, &resolved, &probe);
-    assert_eq!(matched.n_templates, 1, "the group's IR template scores");
+    assert_eq!(matched.n_templates, 3, "the group's IR templates score");
     assert!(
         matched.centroid.is_some(),
-        "the group's own calibration must drive the calibrated protocol"
+        "the group's own calibration must drive the raw IR centroid"
+    );
+    assert!(
+        matched.cross_spectral_best.is_some(),
+        "the group's own calibration must enable cross-spectral matching"
     );
     // Shared-engine hygiene: clear the pin this test created.
     s.engine.begin_attempt();

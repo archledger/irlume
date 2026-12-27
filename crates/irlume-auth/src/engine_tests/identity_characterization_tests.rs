@@ -87,6 +87,73 @@ fn probe(cosine: f32) -> [f32; EMBED_DIM] {
     probe
 }
 
+fn q30_probe() -> [f32; EMBED_DIM] {
+    let mut p = [0.0f32; EMBED_DIM];
+    p[0] = 32_760.0 / align::Q15_SCALE as f32;
+    for slot in &mut p[1..5] {
+        *slot = 1.0 / align::Q15_SCALE as f32;
+    }
+    let sum_sq: f64 = p[0..5].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    p[5] = (1.0 - sum_sq).max(0.0).sqrt() as f32;
+    p
+}
+
+fn q30_template(target_q30: i64) -> Vec<f32> {
+    let q = (target_q30 + 16_380) / 32_760;
+    let r = target_q30 - q * 32_760;
+    let r1 = r / 4;
+    let r2 = (r - r1) / 3;
+    let r3 = (r - r1 - r2) / 2;
+    let r4 = r - r1 - r2 - r3;
+
+    let mut t = vec![0.0f32; EMBED_DIM];
+    t[0] = q as f32 / align::Q15_SCALE as f32;
+    t[1] = r1 as f32 / align::Q15_SCALE as f32;
+    t[2] = r2 as f32 / align::Q15_SCALE as f32;
+    t[3] = r3 as f32 / align::Q15_SCALE as f32;
+    t[4] = r4 as f32 / align::Q15_SCALE as f32;
+    let sum_sq: f64 = t[0..5].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    t[6] = (1.0 - sum_sq).max(0.0).sqrt() as f32;
+    t
+}
+
+fn q30_centroid_pair(target_q30: i64) -> (Vec<f32>, Vec<f32>) {
+    let base = q30_template(target_q30);
+    let mut pos = vec![0.0f32; EMBED_DIM];
+    for i in 0..7 {
+        pos[i] = 0.5 * base[i];
+    }
+    pos[7] = (1.0f64 - 0.25).sqrt() as f32;
+    let mut neg = pos.clone();
+    neg[7] = -pos[7];
+    (pos, neg)
+}
+
+fn orth_e5() -> [f32; EMBED_DIM] {
+    let mut v = [0.0f32; EMBED_DIM];
+    v[5] = 1.0;
+    v
+}
+
+fn orth_e7() -> Vec<f32> {
+    let mut v = vec![0.0f32; EMBED_DIM];
+    v[7] = 1.0;
+    v
+}
+
+fn identity_v2(fitted_pairs: usize) -> irlume_core::calib::IsometricCalibration {
+    let mut u1 = vec![0.0f32; EMBED_DIM];
+    u1[0] = 1.0;
+    irlume_core::calib::IsometricCalibration::GeodesicTransportV1 {
+        u1,
+        u2: vec![0.0; EMBED_DIM],
+        cos_theta: 1.0,
+        sin_theta: 0.0,
+        theta_rad: 0.0,
+        fitted_pairs,
+    }
+}
+
 fn fixture(
     engine: &Engine,
     profiles: usize,
@@ -101,17 +168,9 @@ fn fixture(
     scan.ir = Some(scan.rgb.clone());
     profile.scans = vec![scan; scans];
     if calibrated {
-        // A valid identity map exercises calibration and centroid composition
-        // without fitting a model or reading any recorded enrollment.
-        profile.set_calib_for(
-            engine.embed_space(),
-            Some(irlume_core::calib::IrCalibration {
-                m: vec![vec![0.0; 3]; EMBED_DIM],
-                n_rows: vec![vec![0.0; EMBED_DIM]; 3],
-                lambda: irlume_core::calib::RIDGE_LAMBDA as f32,
-                fitted_pairs: 3,
-            }),
-        );
+        // A valid identity SO(d) rotation exercises calibration and centroid
+        // composition without fitting a model or reading any recorded enrollment.
+        profile.set_calib_v2_for(engine.embed_space(), Some(identity_v2(3)));
     }
     enrollment.profiles = (0..profiles)
         .map(|i| {
@@ -187,55 +246,51 @@ fn lit_cases(engine: &mut Engine) -> Vec<String> {
     for profiles in [1, 2, 3] {
         for scans in [1, 5, 10] {
             for calibrated in [false, true] {
-                let (enrollment, _) = fixture(engine, profiles, scans, calibrated);
                 let rgb_threshold = engine.rgb_grant_threshold(profiles * scans);
                 let ir_threshold = irlume_core::scaled_threshold(
                     irlume_core::IR_MATCH_THRESHOLD,
                     profiles * scans,
                 ) + irlume_core::IR_FALLBACK_MARGIN;
+                let rgb_thr_q30 = align::threshold_q30(rgb_threshold);
+                let ir_thr_q30 = align::threshold_q30(ir_threshold);
                 for posture in 0..3 {
                     for (rgb_bright, ir_bright) in
                         [(60.0, 35.0), (60.0, 110.0), (130.0, 35.0), (130.0, 110.0)]
                     {
-                        for rgb in [
-                            0.2,
-                            rgb_threshold.next_down(),
-                            rgb_threshold,
-                            rgb_threshold.next_up(),
+                        for rgb_q30 in [
+                            align::threshold_q30(0.2),
+                            rgb_thr_q30 - 1,
+                            rgb_thr_q30,
+                            rgb_thr_q30 + 1,
                         ] {
-                            for ir in [
-                                0.2,
-                                ir_threshold.next_down(),
-                                ir_threshold,
-                                ir_threshold.next_up(),
-                                0.9,
+                            for ir_q30 in [
+                                align::threshold_q30(0.2),
+                                ir_thr_q30 - 1,
+                                ir_thr_q30,
+                                ir_thr_q30 + 1,
+                                align::threshold_q30(0.9),
                             ] {
-                                let (_, mut a) = fixture(engine, 1, 1, false);
-                                a.embedding = Some(probe(rgb));
-                                a.ir_embedding = Some(probe(ir).to_vec());
+                                let (mut enr, mut a) = fixture(engine, profiles, scans, calibrated);
+                                let rgb_tmpl = q30_template(rgb_q30);
+                                let ir_tmpl = q30_template(ir_q30);
+                                for prof in &mut enr.profiles {
+                                    for scan in &mut prof.scans {
+                                        scan.rgb = rgb_tmpl.clone();
+                                        scan.ir = Some(ir_tmpl.clone());
+                                    }
+                                }
+                                let p = q30_probe();
+                                a.embedding = Some(p);
+                                a.ir_embedding = Some(p.to_vec());
                                 a.sequential_pair = posture == 1;
                                 a.split_pair = posture == 2;
                                 a.signals.rgb_face_brightness = rgb_bright;
                                 a.ir_brightness = ir_bright;
-                                assert_eq!(
-                                    align::cosine(
-                                        &probe(rgb),
-                                        &enrollment.profiles[0].scans[0].rgb
-                                    )
-                                    .to_bits(),
-                                    rgb.to_bits()
-                                );
-                                if !calibrated {
-                                    assert_eq!(
-                                        engine.ir_match(&enrollment, &probe(ir)).best.to_bits(),
-                                        ir.to_bits()
-                                    );
-                                }
+                                assert_eq!(engine.ir_match(&enr, &p).best_q30, Some(ir_q30));
                                 let name = format!(
-                                    "lit/{profiles}/{scans}/{calibrated}/{posture}/{rgb_bright}/{ir_bright}/{:08x}/{:08x}",
-                                    rgb.to_bits(), ir.to_bits()
+                                    "lit/{profiles}/{scans}/{calibrated}/{posture}/{rgb_bright}/{ir_bright}/{rgb_q30}/{ir_q30}"
                                 );
-                                records.push(record(engine, &name, &enrollment, a));
+                                records.push(record(engine, &name, &enr, a));
                             }
                         }
                     }
@@ -251,23 +306,30 @@ fn dark_cases(engine: &mut Engine) -> Vec<String> {
     for profiles in [1, 2, 3] {
         for scans in [1, 5, 10] {
             for calibrated in [false, true] {
-                let (enrollment, _) = fixture(engine, profiles, scans, calibrated);
                 let thresholds =
-                    ir_assessment::IdentityThresholds::new(profiles * scans, profiles, false);
-                for ir in [
-                    0.2,
-                    thresholds.best.next_down(),
-                    thresholds.best,
-                    thresholds.best.next_up(),
-                    0.95,
+                    ir_assessment::IdentityThresholds::new(profiles * scans, 0, profiles, false);
+                let best_thr_q30 = align::threshold_q30(thresholds.best);
+                for ir_q30 in [
+                    align::threshold_q30(0.2),
+                    best_thr_q30 - 1,
+                    best_thr_q30,
+                    best_thr_q30 + 1,
+                    align::threshold_q30(0.95),
                 ] {
-                    let (_, mut a) = fixture(engine, 1, 1, false);
+                    let (mut enrollment, mut a) = fixture(engine, profiles, scans, calibrated);
+                    let ir_tmpl = q30_template(ir_q30);
+                    for prof in &mut enrollment.profiles {
+                        for scan in &mut prof.scans {
+                            scan.rgb = orth_e7();
+                            scan.ir = Some(ir_tmpl.clone());
+                        }
+                    }
                     a.embedding = None;
                     a.signals.rgb_face = None;
                     a.rgb_frame_mean = 0.0;
                     a.verdict = Verdict::Uncertain;
-                    a.ir_embedding = Some(probe(ir).to_vec());
-                    let name = format!("dark/{profiles}/{scans}/{calibrated}/{:08x}", ir.to_bits());
+                    a.ir_embedding = Some(q30_probe().to_vec());
+                    let name = format!("dark/{profiles}/{scans}/{calibrated}/{ir_q30}");
                     records.push(record(engine, &name, &enrollment, a));
                 }
             }
@@ -294,6 +356,7 @@ fn dark_cases(engine: &mut Engine) -> Vec<String> {
             if i % 2 == 0 {
                 ir[1] = -ir[1];
             }
+            scan.rgb = orth_e7();
             scan.ir = Some(ir.to_vec());
         }
         a.embedding = (!dark).then(|| probe(0.2));
@@ -301,7 +364,7 @@ fn dark_cases(engine: &mut Engine) -> Vec<String> {
         a.signals.rgb_face = if dark { None } else { a.signals.rgb_face };
         let matched = engine.ir_match(&enrollment, &probe(1.0));
         assert!(matched.best < 0.5);
-        assert!(matched.centroid.unwrap().0 > 0.9);
+        assert!(matched.centroid.unwrap().score > 0.9);
         records.push(record(
             engine,
             &format!("centroid-only/{dark}"),
@@ -464,38 +527,96 @@ fn centroid_boundary_cases(engine: &mut Engine) -> Vec<String> {
                 } else {
                     irlume_core::IR_FALLBACK_MARGIN
                 };
-            for cosine in [threshold.next_down(), threshold, threshold.next_up()] {
+            let thr_q30 = align::threshold_q30(threshold);
+            for target_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
                 let (mut enrollment, mut a) = fixture(engine, profiles, 10, true);
+                let (pos, neg) = q30_centroid_pair(target_q30);
                 for profile in &mut enrollment.profiles {
                     for (i, scan) in profile.scans.iter_mut().enumerate() {
-                        let mut ir = [0.0; EMBED_DIM];
-                        ir[0] = 0.25;
-                        ir[3] = (1.0f32 - 0.25 * 0.25).sqrt() * if i % 2 == 0 { -1.0 } else { 1.0 };
-                        scan.ir = Some(ir.to_vec());
+                        scan.rgb = orth_e7();
+                        scan.ir = Some(if i % 2 == 0 { pos.clone() } else { neg.clone() });
                     }
                 }
-                // Keep normalization from moving the requested first coordinate:
-                // a third component fills the rounding gap below unit length.
-                let mut p = probe(cosine);
-                let x = f64::from(p[0]);
-                while x * x + f64::from(p[1]).powi(2) > 1.0 {
-                    p[1] = p[1].next_down();
-                }
-                p[2] = (1.0 - x * x - f64::from(p[1]).powi(2)).sqrt() as f32;
+                let p = q30_probe();
                 a.ir_embedding = Some(p.to_vec());
-                a.embedding = (!dark).then(|| probe(0.2));
+                a.embedding = (!dark).then_some(p);
                 a.rgb_frame_mean = if dark { 0.0 } else { 120.0 };
                 a.signals.rgb_face = if dark { None } else { a.signals.rgb_face };
                 let matched = engine.ir_match(&enrollment, &p);
-                assert!(matched.best < 0.3);
-                assert_eq!(matched.centroid.unwrap().0.to_bits(), cosine.to_bits());
-                let name = format!(
-                    "centroid-boundary/{profiles}/{dark}/{:08x}",
-                    cosine.to_bits()
-                );
+                assert!(matched.best < 0.4);
+                assert_eq!(matched.centroid.unwrap().score_q30, target_q30);
+                let name = format!("centroid-boundary/{profiles}/{dark}/{target_q30}");
                 let line = record(engine, &name, &enrollment, a);
                 let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(parsed["granted"], cosine >= threshold, "{line}");
+                assert_eq!(parsed["granted"], target_q30 >= thr_q30, "{line}");
+                records.push(line);
+            }
+        }
+    }
+    records
+}
+
+fn cross_spectral_cases(engine: &mut Engine) -> Vec<String> {
+    let mut records = Vec::new();
+    let p = q30_probe();
+    for dark in [false, true] {
+        let base = if dark {
+            irlume_core::DARK_CROSS_SPECTRAL_BASE
+        } else {
+            irlume_core::LIT_CROSS_SPECTRAL_BASE
+        };
+        for profiles in [1, 2, 3] {
+            for scans in [1, 5, 10] {
+                let threshold = irlume_core::scaled_threshold(base, profiles * scans);
+                let thr_q30 = align::threshold_q30(threshold);
+                for target_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
+                    let (mut enrollment, mut a) = fixture(engine, profiles, scans, true);
+                    let t = q30_template(target_q30);
+                    let neg_t: Vec<f32> = t.iter().map(|v| -v).collect();
+                    for prof in &mut enrollment.profiles {
+                        for (i, scan) in prof.scans.iter_mut().enumerate() {
+                            scan.ir = Some(orth_e7());
+                            scan.rgb = if i == 0 {
+                                t.clone()
+                            } else if i == 1 {
+                                neg_t.clone()
+                            } else {
+                                orth_e7()
+                            };
+                        }
+                    }
+                    a.ir_embedding = Some(p.to_vec());
+                    a.embedding = (!dark).then_some(orth_e5());
+                    a.rgb_frame_mean = if dark { 0.0 } else { 120.0 };
+                    a.signals.rgb_face = if dark { None } else { a.signals.rgb_face };
+                    a.sequential_pair = !dark;
+                    let name = format!("cs-best/{dark}/{profiles}/{scans}/{target_q30}");
+                    let line = record(engine, &name, &enrollment, a);
+                    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(parsed["granted"], target_q30 >= thr_q30, "{line}");
+                    records.push(line);
+                }
+            }
+            let threshold = irlume_core::scaled_threshold(base, profiles);
+            let thr_q30 = align::threshold_q30(threshold);
+            for target_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
+                let (mut enrollment, mut a) = fixture(engine, profiles, 2, true);
+                let (pos, neg) = q30_centroid_pair(target_q30);
+                for prof in &mut enrollment.profiles {
+                    prof.scans[0].ir = Some(orth_e7());
+                    prof.scans[1].ir = Some(orth_e7());
+                    prof.scans[0].rgb = pos.clone();
+                    prof.scans[1].rgb = neg.clone();
+                }
+                a.ir_embedding = Some(p.to_vec());
+                a.embedding = (!dark).then_some(orth_e5());
+                a.rgb_frame_mean = if dark { 0.0 } else { 120.0 };
+                a.signals.rgb_face = if dark { None } else { a.signals.rgb_face };
+                a.sequential_pair = !dark;
+                let name = format!("cs-cent/{dark}/{profiles}/{target_q30}");
+                let line = record(engine, &name, &enrollment, a);
+                let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(parsed["granted"], target_q30 >= thr_q30, "{line}");
                 records.push(line);
             }
         }
@@ -523,7 +644,7 @@ fn high_count_and_precedence_cases(engine: &mut Engine) -> Vec<String> {
                 }
             }
         }
-        let threshold = ir_assessment::IdentityThresholds::new(90, 3, false).best;
+        let threshold = ir_assessment::IdentityThresholds::new(90, 0, 3, false).best;
         for ir in [threshold.next_down(), threshold, threshold.next_up()] {
             let (_, mut a) = fixture(engine, 1, 1, false);
             a.embedding = None;
@@ -582,10 +703,11 @@ fn authentication_outcomes_match_the_recorded_characterization() {
     lines.extend(gate_and_selection_cases(scope.engine));
     lines.extend(brightness_and_winner_cases(scope.engine));
     lines.extend(centroid_boundary_cases(scope.engine));
+    lines.extend(cross_spectral_cases(scope.engine));
     lines.extend(high_count_and_precedence_cases(scope.engine));
     assert_eq!(
         lines.len(),
-        4610,
+        4682,
         "the characterization matrix must not shrink"
     );
     for arm in [
@@ -593,12 +715,16 @@ fn authentication_outcomes_match_the_recorded_characterization() {
         "rgb+ir fusion",
         "ir-fallback,",
         "(calibrated centroid,",
+        "(cross-spectral ir-to-rgb,",
+        "(cross-spectral ir-to-rgb centroid,",
         "ir/dark, calibrated centroid)",
+        "(ir/dark, cross-spectral ir-to-rgb)",
+        "(ir/dark, cross-spectral ir-to-rgb centroid)",
         "(ir/dark)",
     ] {
         assert!(lines.iter().any(|line| line.contains(arm)), "missing {arm}");
     }
-    let mut actual = format!("identity-characterization-v1\ncases {}\n", lines.len());
+    let mut actual = format!("identity-characterization-v2\ncases {}\n", lines.len());
     for (i, chunk) in lines.chunks(64).enumerate() {
         actual.push_str(&format!("chunk {i} {}\n", digest(chunk)));
     }

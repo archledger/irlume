@@ -48,9 +48,9 @@ mod centroid {
                 scan
             })
             .collect();
-        // Use the real fitter: identical IR/RGB rows give N=B-A=0, so the
-        // stored ridge transform is identity followed by normalization.
-        let calibration = irlume_core::calib::fit(&directions, &directions)
+        // Use the real isometric fitter: identical IR/RGB rows yield an
+        // identity rotation stored in ir_calibs_v2.
+        let calibration = irlume_core::calib::fit_isometric(&directions, &directions)
             .expect("four compatible real fit pairs");
         let scored_probe = calibration.apply(&probe(1.0)).unwrap();
         let mut best = f32::NEG_INFINITY;
@@ -82,7 +82,7 @@ mod centroid {
                     + irlume_core::IR_FALLBACK_MARGIN,
             "centroid arm must clear its real profile-count bar"
         );
-        profile.set_calib_for(engine.embed_space(), Some(calibration));
+        profile.set_calib_v2_for(engine.embed_space(), Some(calibration));
         enrollment
     }
 

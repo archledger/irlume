@@ -430,7 +430,7 @@ impl DoctorSheet {
         {
             return Self::from_failure(
                 user,
-                format!("Diagnostics worker could not start ({err}). Press r to retry."),
+                format!("Diagnostics worker could not start ({err}). Re-run to retry."),
             );
         }
         Self::from_in_flight(user, rx)
@@ -514,7 +514,7 @@ impl DoctorSheet {
                 self.loading = false;
                 self.rx = None;
                 self.error = Some(
-                    "Diagnostics collection ended without returning results. Press r to retry."
+                    "Diagnostics collection ended without returning results. Re-run to retry."
                         .into(),
                 );
                 true

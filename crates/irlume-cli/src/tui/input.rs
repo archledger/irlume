@@ -1051,6 +1051,7 @@ impl App {
         self.filter_bar_scroll.set(0);
         self.active_drag = None;
         self.inspector_scroll = 0;
+        self.camera_refresh_requested = false;
         self.screen = screen;
         self.sel = 0;
         // Fast diagnostics on entering Repair/Fingerprint (no slow profile

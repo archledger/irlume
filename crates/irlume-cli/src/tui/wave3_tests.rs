@@ -4319,8 +4319,16 @@ fn wave3_doctor_sheet_failed_worker_shows_explicit_failure_with_retry_under_all_
         "summary must report collection failure instead of zero counts:\n{rendered}"
     );
     assert!(
-        rendered.contains("Press r to retry"),
-        "list area must show retry hint:\n{rendered}"
+        rendered.contains("Diagnostics collection ended without returning results."),
+        "list area must show failure prose:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("r re-run"),
+        "footer must show re-run action:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Press r to retry"),
+        "failure prose must not embed key names:\n{rendered}"
     );
     assert!(
         !rendered.contains("No checks match this filter."),

@@ -180,6 +180,9 @@ fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
         .iter()
         .copied()
         .find(|command| command.basename() == basename)?;
+    // On NixOS, `/run/current-system/sw/bin/sudo` is non-setuid; the setuid
+    // wrapper lives at `/run/wrappers/bin/sudo` and must take precedence.
+    const NIXOS_WRAPPER_PREFIXES: [&str; 1] = ["run/wrappers/bin"];
     const STANDARD_PREFIXES: [&str; 7] = [
         "usr/bin",
         "usr/sbin",
@@ -194,13 +197,18 @@ fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
         "lib/systemd",
         "run/current-system/sw/lib/systemd",
     ];
-    let extra: &[&str] = match command {
+    let leading: &[&str] = match command {
+        SystemCommand::Sudo => &NIXOS_WRAPPER_PREFIXES,
+        _ => &[],
+    };
+    let trailing: &[&str] = match command {
         SystemCommand::SystemdPcrlock => &SYSTEMD_LIB_PREFIXES,
         _ => &[],
     };
-    STANDARD_PREFIXES
+    leading
         .iter()
-        .chain(extra.iter())
+        .chain(STANDARD_PREFIXES.iter())
+        .chain(trailing.iter())
         .find_map(|prefix| {
             let path = root.join(prefix).join(basename);
             let metadata = std::fs::metadata(&path).ok()?;
@@ -779,6 +787,51 @@ mod tests {
         symlink(&store, &profile).unwrap();
 
         assert_eq!(SystemCommand::Systemctl.path_in(&root), Some(profile));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sudo_prefers_nixos_wrapper_prefix_and_other_commands_ignore_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-system-command-nixos-sudo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let wrapper_sudo = root.join("run/wrappers/bin/sudo");
+        let sw_sudo = root.join("run/current-system/sw/bin/sudo");
+        let usr_sudo = root.join("usr/bin/sudo");
+        for path in [&wrapper_sudo, &sw_sudo, &usr_sudo] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            SystemCommand::Sudo.path_in(&root),
+            Some(wrapper_sudo.clone()),
+            "NixOS setuid wrapper /run/wrappers/bin/sudo must beat standard prefixes"
+        );
+
+        // A non-executable wrapper entry is ignored and falls through to standard prefixes.
+        std::fs::set_permissions(&wrapper_sudo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(SystemCommand::Sudo.path_in(&root), Some(usr_sudo));
+
+        // Non-sudo commands must never resolve from /run/wrappers/bin.
+        for command in [SystemCommand::Systemctl, SystemCommand::Pkill] {
+            let wrapper_tool = root.join("run/wrappers/bin").join(command.basename());
+            std::fs::write(&wrapper_tool, b"fixture").unwrap();
+            std::fs::set_permissions(&wrapper_tool, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                command.path_in(&root),
+                None,
+                "{} must not search run/wrappers/bin",
+                command.basename()
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

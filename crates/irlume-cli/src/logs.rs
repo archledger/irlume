@@ -231,6 +231,10 @@ fn debug(action: Option<&str>) -> ExitCode {
                 eprintln!("[logs] needs root: sudo irlume logs debug on");
                 return ExitCode::FAILURE;
             }
+            if let Err(error) = trusted_systemctl() {
+                eprintln!("[logs] {error}");
+                return ExitCode::FAILURE;
+            }
             if let Err(e) = std::fs::create_dir_all(DROPIN_DIR).and_then(|()| std::fs::write(DROPIN,
                 "# irlume: created by `irlume logs debug on`; remove with `irlume logs debug off`\n[Service]\nEnvironment=IRLUME_LOG=debug\n"))
             {
@@ -258,17 +262,14 @@ fn debug(action: Option<&str>) -> ExitCode {
                 eprintln!("[logs] needs root: sudo irlume logs debug off");
                 return ExitCode::FAILURE;
             }
-            match std::fs::remove_file(DROPIN) {
-                Ok(()) => {}
-                // A previous attempt may have removed the file but failed to
-                // apply that change. An explicit retry must reconcile it too.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    eprintln!("[logs] could not remove {DROPIN}: {e}");
-                    return ExitCode::FAILURE;
-                }
+            if let Err(error) = remove_dropin_if_systemctl_present(
+                Path::new(DROPIN),
+                Path::new(DROPIN_DIR),
+                trusted_systemctl(),
+            ) {
+                eprintln!("[logs] {error}");
+                return ExitCode::FAILURE;
             }
-            let _ = std::fs::remove_dir(DROPIN_DIR); // only if now empty
             match restart_daemon_and_wait() {
                 Ok(DebugDaemonState::Active) => {}
                 Ok(DebugDaemonState::Inactive) => {
@@ -364,10 +365,31 @@ fn restart_daemon_and_wait_with(
     Ok(DebugDaemonState::Active)
 }
 
+fn trusted_systemctl() -> Result<std::path::PathBuf, String> {
+    SystemCommand::Systemctl
+        .path()
+        .ok_or_else(|| "could not run systemctl: trusted systemctl executable not found".to_owned())
+}
+
+fn remove_dropin_if_systemctl_present(
+    dropin: &Path,
+    dropin_dir: &Path,
+    systemctl: Result<std::path::PathBuf, String>,
+) -> Result<(), String> {
+    systemctl?;
+    match std::fs::remove_file(dropin) {
+        Ok(()) => {}
+        // A previous attempt may have removed the file but failed to
+        // apply that change. An explicit retry must reconcile it too.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not remove {}: {e}", dropin.display())),
+    }
+    let _ = std::fs::remove_dir(dropin_dir); // only if now empty
+    Ok(())
+}
+
 fn restart_daemon() -> Result<DebugDaemonState, String> {
-    let systemctl = SystemCommand::Systemctl.path().ok_or_else(|| {
-        "could not run systemctl: trusted systemctl executable not found".to_owned()
-    })?;
+    let systemctl = trusted_systemctl()?;
     for args in [
         &["daemon-reload"][..],
         &["try-restart", "irlumed.service"][..],
@@ -700,5 +722,44 @@ mod tests {
             "exactly the two toggle paths (on and off) use the announcing wrapper"
         );
         assert!(flat.contains("restart_daemon_and_wait_with(restart_daemon, wait_for_serving)"));
+    }
+
+    #[test]
+    fn debug_off_preserves_dropin_when_trusted_systemctl_is_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("irlume-debug-off-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dropin = dir.join("50-irlume-debug.conf");
+        std::fs::write(&dropin, "[Service]\nEnvironment=IRLUME_LOG=debug\n").unwrap();
+
+        let err = remove_dropin_if_systemctl_present(
+            &dropin,
+            &dir,
+            Err("could not run systemctl: trusted systemctl executable not found".into()),
+        )
+        .expect_err("missing trusted systemctl must abort before deleting drop-in");
+        assert!(err.contains("systemctl"), "{err}");
+        assert!(
+            dropin.exists(),
+            "drop-in must remain intact when trusted systemctl is absent"
+        );
+
+        remove_dropin_if_systemctl_present(
+            &dropin,
+            &dir,
+            Ok(std::path::PathBuf::from("/usr/bin/systemctl")),
+        )
+        .expect("present trusted systemctl permits drop-in removal");
+        assert!(!dropin.exists());
+        assert!(!dir.exists(), "now-empty drop-in directory is pruned");
+
+        // Idempotent retry when the drop-in is already absent.
+        remove_dropin_if_systemctl_present(
+            &dropin,
+            &dir,
+            Ok(std::path::PathBuf::from("/usr/bin/systemctl")),
+        )
+        .expect("already-absent drop-in remains idempotent");
     }
 }

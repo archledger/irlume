@@ -46,6 +46,7 @@ impl App {
         if let Some(result) = receive_finished(&self.camera_load) {
             self.camera_load = None;
             if self.freshness.cycle_mut(Worker::Cameras).finish(now) {
+                self.camera_refresh_requested = false;
                 let pairs = result
                     .as_ref()
                     .ok()

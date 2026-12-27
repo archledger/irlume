@@ -1304,7 +1304,8 @@ impl App {
         daemon_idle
             && !self.capture_blocked()
             && self.background_idle()
-            && self.screen == SC_CAMERAS
+            && (self.screen == SC_CAMERAS
+                || (self.screen == SC_REPAIR && self.camera_refresh_requested))
             && self.current_inventory().is_some()
             && self.camera_epoch.is_some()
             && (self.classified_epoch != self.camera_epoch
@@ -1434,12 +1435,17 @@ impl App {
     /// remains the authority for attachment, independently of classification.
     pub(super) fn refresh_camera_listing(&mut self) {
         // The enumeration opens nodes, which a capture fault forbids.
-        if self.current_inventory().is_none() || self.capture_blocked() {
+        if self.capture_blocked() {
+            self.camera_refresh_requested = false;
             return;
         }
-        if self.camera_load.is_some() {
+        if self.current_inventory().is_none() || self.camera_load.is_some() {
+            if self.screen == SC_REPAIR {
+                self.camera_refresh_requested = true;
+            }
             return;
         }
+        self.camera_refresh_requested = false;
         self.classified_epoch = self.camera_epoch.clone();
         self.freshness.cycle_mut(Worker::Cameras).begin();
         let (tx, rx) = mpsc::channel();

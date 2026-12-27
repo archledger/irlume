@@ -2230,3 +2230,67 @@ fn drain_loads_waits_for_live_and_qualification_workers() {
     assert!(app.live_load.is_none());
     assert!(app.qualification_load.is_none());
 }
+
+#[test]
+fn diagnostics_refresh_dispatches_camera_listing_after_live_snapshot_arrives() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.screen = SC_REPAIR;
+    app.classified_epoch = app.camera_epoch.clone();
+    assert!(!app.camera_refresh_requested);
+
+    // Pressing `r` on Diagnostics invalidates Source::Live (clearing
+    // current_inventory()) and Worker::Cameras, so refresh_camera_listing()
+    // defers until the replacement live snapshot arrives.
+    app.on_key(KeyCode::Char('r'));
+    assert!(app.current_inventory().is_none());
+    assert!(
+        app.camera_load.is_none(),
+        "camera listing waits until fresh live inventory arrives"
+    );
+    assert!(
+        app.camera_refresh_requested,
+        "Diagnostics refresh must remember the deferred camera listing"
+    );
+    // Drain the background loads started by `r` against the dead socket.
+    drain_loads(&mut app);
+    assert!(app.camera_load.is_none());
+    assert!(
+        app.camera_refresh_requested,
+        "deferred camera refresh must survive dead-socket poll until live arrives"
+    );
+
+    // Once Source::Live arrives with an idle Ready daemon, refresh_due()
+    // dispatches the deferred camera listing on SC_REPAIR and clears the flag.
+    let now = app.now();
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    assert!(
+        app.cameras_refresh_due(true),
+        "Diagnostics camera listing must become due once live inventory arrives"
+    );
+    app.refresh_due(now);
+    assert!(
+        app.camera_load.is_some(),
+        "refresh_due() must dispatch the deferred camera listing on Diagnostics"
+    );
+    assert!(
+        !app.camera_refresh_requested,
+        "spawning camera_load must clear camera_refresh_requested"
+    );
+    drain_loads(&mut app);
+
+    // Leaving Diagnostics before Source::Live arrives must cancel a pending
+    // Diagnostics camera refresh rather than listing cameras on another screen.
+    app.on_key(KeyCode::Char('r'));
+    assert!(app.camera_refresh_requested);
+    drain_loads(&mut app);
+    app.enter_screen(SC_WELCOME);
+    assert!(!app.camera_refresh_requested);
+    let later = app.now();
+    app.apply_live_snapshot(live_test_snapshot(), later);
+    assert!(
+        !app.cameras_refresh_due(true),
+        "leaving Diagnostics cancels the deferred camera listing"
+    );
+    drain_loads(&mut app);
+}

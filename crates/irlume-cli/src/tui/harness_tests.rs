@@ -96,6 +96,7 @@ fn test_app() -> App {
         capture_mode: None,
         roles_epoch: None,
         camera_load: None,
+        camera_refresh_requested: false,
         activity: activity::Activity::default(),
         input: None,
         confirm: None,

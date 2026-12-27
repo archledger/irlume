@@ -283,7 +283,7 @@ impl SealedEnvelope {
     /// published.
     pub fn save_reporting(&self, path: &Path) -> Result<irlume_common::AtomicWrite> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+            irlume_common::create_dir_all_durable(parent).map_err(|e| Error::Io(e.to_string()))?;
         }
         let s = serde_json::to_string_pretty(self).map_err(|e| Error::Protocol(e.to_string()))?;
         // Every reader refuses an envelope above MAX_ENVELOPE_BYTES, so one
@@ -813,6 +813,37 @@ mod tests {
             "{outcome:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reporting_syncs_new_directory_parent_before_publishing() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-envelope-parent-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nested = dir.join("keyring").join("alice.json");
+        {
+            let _unreadable_parent = crate::testenv::WithoutReadPermission::set(&dir);
+            let err = largest_envelope()
+                .save_reporting(&nested)
+                .expect_err("parent dir fsync failure must stop publication");
+            assert!(
+                matches!(err, Error::Io(_)),
+                "expected Io error, got {err:?}"
+            );
+            assert!(
+                !nested.exists(),
+                "envelope must not be published when parent directory cannot be synced"
+            );
+        }
+        assert!(matches!(
+            largest_envelope().save_reporting(&nested).unwrap(),
+            irlume_common::AtomicWrite::Durable
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

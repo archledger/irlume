@@ -647,7 +647,7 @@ pub fn read_split() -> SplitReadState {
 #[must_use]
 pub fn read_camera_selection() -> CameraSelectionSnapshot {
     read_camera_selection_with(config::observe_camera_conf, |generation| {
-        config::read_regular_file_bytes(
+        config::read_config_file_bytes(
             &generation_dir().join(generation_name(generation)),
             split_schema::MAX_FILE_BYTES,
         )

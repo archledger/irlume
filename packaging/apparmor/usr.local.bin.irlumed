@@ -344,6 +344,10 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /proc/[0-9]*/ r,
   /proc/[0-9]*/stat r,
   /proc/[0-9]*/status r,
+  # Inspect open descriptor flags/metadata on the daemon's own descriptors.
+  owner @{PROC}/@{pid}/fdinfo/[0-9]* r,
+  # NETLINK_SOCK_DIAG listener verification at socket-activated startup.
+  network netlink raw,
   /run/dbus/system_bus_socket rw,
   dbus (send) bus=system path=/org/freedesktop/DBus
        interface=org.freedesktop.DBus member={Hello,StartServiceByName,GetNameOwner,AddMatch,RemoveMatch}

@@ -53,6 +53,7 @@ pub fn output_with_input_until(
         deadline,
         Arc::clone(BUDGET.get_or_init(Default::default)),
         None,
+        None,
     )
 }
 
@@ -61,7 +62,7 @@ fn output_with_budget(
     deadline: Instant,
     budget: Arc<AtomicUsize>,
 ) -> io::Result<Output> {
-    output_with_budget_and_input(command, &[], deadline, budget, None)
+    output_with_budget_and_input(command, &[], deadline, budget, None, None)
 }
 
 /// Observe a short helper with an explicitly supplied stdin descriptor.
@@ -83,6 +84,29 @@ pub fn output_with_stdin_until(
         deadline,
         Arc::clone(BUDGET.get_or_init(Default::default)),
         Some(stdin),
+        None,
+    )
+}
+
+/// Like [`output_with_stdin_until`], but polls `cancelled` and terminates the
+/// helper early (returning `ErrorKind::Interrupted`) if cancellation fires.
+///
+/// # Errors
+/// Returns the errors of [`output_with_stdin_until`], or `Interrupted` if
+/// `cancelled` returns `true` before the helper completes.
+pub fn output_with_stdin_until_or_cancel(
+    command: &mut Command,
+    stdin: Stdio,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    output_with_budget_and_input(
+        command,
+        &[],
+        deadline,
+        Arc::clone(BUDGET.get_or_init(Default::default)),
+        Some(stdin),
+        Some(cancelled),
     )
 }
 
@@ -92,6 +116,7 @@ fn output_with_budget_and_input(
     deadline: Instant,
     budget: Arc<AtomicUsize>,
     supplied_stdin: Option<Stdio>,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> io::Result<Output> {
     if input.len() > MAX_INPUT {
         return Err(io::Error::new(
@@ -99,9 +124,21 @@ fn output_with_budget_and_input(
             "helper input exceeded limit",
         ));
     }
+    if cancelled.is_some_and(|check| check()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "helper observation cancelled",
+        ));
+    }
     remaining(deadline)?;
     let permit = ChildPermit::acquire(budget)?;
     let reaper = Reaper::global()?;
+    if cancelled.is_some_and(|check| check()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "helper observation cancelled",
+        ));
+    }
     remaining(deadline)?;
     let child = command
         .stdin(supplied_stdin.unwrap_or_else(|| {
@@ -143,6 +180,12 @@ fn output_with_budget_and_input(
     let mut err_eof = false;
     let mut status = None;
     loop {
+        if cancelled.is_some_and(|check| check()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "helper observation cancelled",
+            ));
+        }
         remaining(deadline)?;
         let mut progress = false;
         if let Some(pipe) = &mut stdin {
@@ -571,5 +614,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn cancelled_helper_stops_promptly_and_is_reaped() {
+        use std::sync::atomic::AtomicBool;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let error = output_with_stdin_until_or_cancel(
+            Command::new("/bin/sleep").arg("20"),
+            Stdio::null(),
+            started + Duration::from_secs(10),
+            &|| stop.load(Ordering::Acquire),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation must abort the helper promptly instead of waiting out the deadline"
+        );
     }
 }

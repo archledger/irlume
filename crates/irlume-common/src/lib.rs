@@ -354,6 +354,77 @@ pub fn fsync_dir(dir: &std::path::Path) -> std::result::Result<(), String> {
         .map_err(|e| format!("fsync {}: {e}", dir.display()))
 }
 
+/// Create `dir` and any missing parent directories, then `fsync` every ancestor
+/// directory above `dir` (shallowest first) so each newly created directory
+/// entry survives power loss.
+///
+/// Unconditionally syncs the ancestor chain even when `dir` already exists,
+/// recovering durability after an earlier interrupted creation.
+///
+/// # Errors
+/// Returns any I/O error from creating `dir` or syncing an ancestor directory.
+pub fn create_dir_all_durable(dir: &std::path::Path) -> std::io::Result<()> {
+    create_dir_all_durable_inner(dir, None)
+}
+
+/// Create `dir` and any missing parent directories with Unix creation `mode`,
+/// then `fsync` every ancestor directory above `dir` (shallowest first).
+///
+/// # Errors
+/// Returns any I/O error from creating `dir` or syncing an ancestor directory.
+pub fn create_dir_all_durable_mode(dir: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    create_dir_all_durable_inner(dir, Some(mode))
+}
+
+fn create_dir_all_durable_inner(dir: &std::path::Path, mode: Option<u32>) -> std::io::Result<()> {
+    let target = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            if let Some(m) = mode {
+                builder.mode(m);
+            }
+            builder.create(dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            std::fs::create_dir_all(dir)?;
+        }
+        dir
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Verify `target` itself is a real non-symlink directory without
+        // requiring read permission on `target` (which may be mode 0300 during
+        // VisibleNotDurable tests; `target` itself is synced by the subsequent
+        // atomic write that populates it).
+        let _target_dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(target)?;
+        for parent in ancestor_chain(target) {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(&parent)
+                .and_then(|d| d.sync_all())?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for parent in ancestor_chain(target) {
+            std::fs::File::open(&parent).and_then(|d| d.sync_all())?;
+        }
+    }
+    Ok(())
+}
+
 /// Set `path`'s permission bits, naming the path when it fails.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn restrict(path: &std::path::Path, mode: u32) -> std::result::Result<(), String> {
@@ -5260,6 +5331,42 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_durable_syncs_parent_and_fails_on_unreadable_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base =
+            std::env::temp_dir().join(format!("irlume-durable-dir-sync-{}", std::process::id()));
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let nested = base.join("a/b");
+        super::create_dir_all_durable_mode(&nested, 0o700).unwrap();
+        assert!(nested.is_dir());
+        assert_eq!(
+            std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Mode 0300 on the parent lets mkdir/stat succeed on an existing or new
+        // child while failing the parent directory open for fsync (when unprivileged).
+        let parent = base.join("unreadable-parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let child = parent.join("child");
+        let _guard = WithoutReadPermission::set(&parent);
+        let err = super::create_dir_all_durable(&child)
+            .expect_err("parent dir fsync must fail when parent lacks read permission");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // Even on retry when `child` already exists, recovery must still sync the parent.
+        let retry_err = super::create_dir_all_durable(&child)
+            .expect_err("retry with existing child must still sync parent");
+        assert_eq!(retry_err.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(_guard);
+        super::create_dir_all_durable(&child).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     #[cfg(unix)]
     fn cancelled_after_staging_keeps_the_previous_file_and_removes_the_temp() {
@@ -7071,5 +7178,32 @@ mod live_status_request_tests {
                 .all(|c| c.is_ascii() && !c.is_ascii_control()),
             "sanitized summary must be single-line printable ASCII: {sanitized:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_durable_rejects_symlink_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root =
+            std::env::temp_dir().join(format!("irlume-durable-dir-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real");
+        crate::create_dir_all_durable_mode(&real_dir, 0o700).unwrap();
+        assert_eq!(
+            std::fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let link = root.join("link");
+        symlink(&real_dir, &link).unwrap();
+        let err = crate::create_dir_all_durable(&link)
+            .expect_err("create_dir_all_durable must reject a symlink target via O_NOFOLLOW");
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "expected ELOOP or ENOTDIR on symlink target, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1059,7 +1059,7 @@ impl FileSnapshot {
 
 fn read_settings_snapshot() -> FileSnapshot {
     let path = config::config_path(SETTINGS_CONF);
-    match config::read_regular_file(&path) {
+    match config::read_config_file(&path) {
         Ok(text) => FileSnapshot::Readable(text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if config::no_dangling_link_on(&path) {

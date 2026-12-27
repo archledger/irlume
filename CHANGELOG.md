@@ -411,6 +411,33 @@ All notable changes to irlume are documented here. This project adheres to
   emitter controls (`{52182091-...}` selector `0x02`, `{26B8105A-...}` selector
   `0x0E`) unaffected (`#159`, `#1669`).
 
+- Harden `irlumed`, `irlume-core`, `irlume-common`, `irlume-auth`, AppArmor,
+  systemd, tmpfiles, and NixOS daemon boundaries: sync parent directories
+  durably on new state/keyring/secondary/recovery directory creation; enforce
+  durable per-account secret-verification rate limiting with admin reset and
+  precondition-first checks across `SealPassword`, `ReleaseTokenForDisarm`, and
+  `RecoveryRestore`; decouple `NoCapture` `Class::Plain` work from cross-user
+  camera refusal and victim penalty-box attribution, add per-UID `Plain` rate
+  limiting, make `token_delivery::acquire_cancellable` preemptible by
+  `Class::Auth`, and pre-create `/run/lock/irlume-pam.lock` (`0600 root:root`)
+  in `tmpfiles.d` and `nix/module.nix`; verify socket-activated listeners via
+  `NETLINK_SOCK_DIAG` (`UNIX_DIAG_VFS`) with `RestartPreventExitStatus=75` in
+  `irlumed.service` and `nix/module.nix`; remove `/usr/local/{bin,sbin}` from
+  `SystemCommand::path_in` and enforce `O_PATH | O_NOFOLLOW` root-owned
+  ancestor checks (preserving NixOS `1775` `/nix/store` intermediates and
+  single-UID unprivileged user namespaces); add `owner @{PROC}/@{pid}/fdinfo/[0-9]* r,`
+  and `network netlink raw,` to AppArmor profiles and packaging parity checks;
+  address `"org.freedesktop.login1"` with reply-sender checks in
+  `shared_unlock.rs`; reject symlinks at `/etc/irlume/settings.conf`; replace
+  detached connect threads in `irlume-common::client` with deadline-bounded
+  nonblocking connect and nonblocking `request_before_deadline`; propagate
+  directory-read errors via `try_list_users_at`; complete `PendingScopedDeletion`
+  ordering, crash-recovery blocking, UID validation, and stale staging cleanup;
+  resolve pending secondary intent journals in `ListProfiles`; bound startup
+  sweep/key-migration locks under watchdog supervision; record post-selection
+  `attempt.camera` across normal and panic paths; guard `PenaltyBox` thread
+  spawn failure and byte-level `unit_key_hex` parsing in `attempt_record.rs`.
+
 ### Fixed
 
 - Harden runtime library loading, unlock helpers, camera qualification reads,

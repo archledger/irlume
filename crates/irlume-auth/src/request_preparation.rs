@@ -22,6 +22,8 @@ struct SpeculativeCameraState {
     engine_rgb: String,
     engine_ir: String,
     engine_ir_available: bool,
+    engine_last_request_camera: Option<Option<irlume_camera::CameraLocation>>,
+    engine_last_request_rgb_dev: Option<String>,
     engine_primary_attempt: Option<crate::ir_assessment::IrOnlyScope>,
     engine_secondary_attempt: Option<irlume_core::multi_camera::coordinator::SecondaryAuthContext>,
     selection_rgb: String,
@@ -1451,6 +1453,7 @@ impl Engine {
         self.rgb_dev = pair.rgb.clone();
         self.ir_dev = pair.ir.clone();
         self.ir_available = available;
+        self.record_selected_camera();
         self.camera_selection
             .as_mut()
             .ok_or_else(|| Error::Policy("account selection has no request scope".into()))?
@@ -1478,6 +1481,8 @@ impl Engine {
         let saved_engine_rgb = self.rgb_dev.clone();
         let saved_engine_ir = self.ir_dev.clone();
         let saved_engine_ir_available = self.ir_available;
+        let saved_engine_last_request_camera = self.last_request_camera.clone();
+        let saved_engine_last_request_rgb_dev = self.last_request_rgb_dev.clone();
         let saved_engine_primary_attempt = self.primary_attempt.take();
         let saved_engine_secondary_attempt = self.secondary_attempt.take();
         {
@@ -1495,6 +1500,8 @@ impl Engine {
                 engine_rgb: saved_engine_rgb,
                 engine_ir: saved_engine_ir,
                 engine_ir_available: saved_engine_ir_available,
+                engine_last_request_camera: saved_engine_last_request_camera,
+                engine_last_request_rgb_dev: saved_engine_last_request_rgb_dev,
                 engine_primary_attempt: saved_engine_primary_attempt,
                 engine_secondary_attempt: saved_engine_secondary_attempt,
                 selection_rgb: selection.rgb.clone(),
@@ -1515,6 +1522,7 @@ impl Engine {
         self.rgb_dev = pair.rgb;
         self.ir_dev = pair.ir;
         self.ir_available = available;
+        self.record_selected_camera();
         let guard = SpeculativeCandidateGuard { engine: self };
         guard.validate_camera_request()?;
         Ok(guard)
@@ -1560,6 +1568,8 @@ impl Engine {
         self.rgb_dev = saved.engine_rgb;
         self.ir_dev = saved.engine_ir;
         self.ir_available = saved.engine_ir_available;
+        self.last_request_camera = saved.engine_last_request_camera;
+        self.last_request_rgb_dev = saved.engine_last_request_rgb_dev;
         self.primary_attempt = saved.engine_primary_attempt;
         self.secondary_attempt = saved.engine_secondary_attempt;
         if let Some(selection) = self.camera_selection.as_mut() {
@@ -1609,6 +1619,7 @@ impl Engine {
         self.rgb_dev = choice.pair.rgb.path.clone();
         self.ir_dev = choice.pair.ir.path.clone();
         self.ir_available = true;
+        self.record_selected_camera();
         if let Some(selection) = self.camera_selection.as_mut() {
             selection.install_split(choice);
         }

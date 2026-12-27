@@ -379,6 +379,17 @@ impl<T> Inner<T> {
             }
         ) || !self.auth.is_empty()
     }
+
+    fn auth_held_by_other(&self, uid: u32) -> bool {
+        let active_other = matches!(
+            self.active,
+            ActiveWork::Job {
+                class: Class::Auth,
+                uid: active_uid,
+            } if active_uid != uid
+        );
+        active_other || self.auth.iter().any(|job| job.uid != uid)
+    }
 }
 
 /// The queue itself: submission decides admission, the worker takes what is next.
@@ -422,15 +433,29 @@ impl<T> Arbiter<T> {
     ///
     /// `Err(refusal)` means the caller should answer the client immediately; the
     /// job was not queued and holds nothing.
+    #[cfg(test)]
     pub fn submit(&self, class: Class, uid: u32, payload: T) -> Result<(), Refusal> {
+        self.submit_checked(class, uid, payload)
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    /// Offer a request to the queue, additionally reporting whether a
+    /// `Refusal::Busy` was caused by another account holding an authentication
+    /// slot so innocent peers are not penalized in the accept-loop throttle.
+    pub(crate) fn submit_checked(
+        &self,
+        class: Class,
+        uid: u32,
+        payload: T,
+    ) -> Result<(), (Refusal, bool)> {
         let mut inner = self.lock();
         if inner.closed {
-            return Err(Refusal::ShuttingDown);
+            return Err((Refusal::ShuttingDown, false));
         }
         match class {
             Class::Auth => {
                 if uid != 0 && inner.auth_slots.contains(&uid) {
-                    return Err(Refusal::AlreadyHoldsSlot);
+                    return Err((Refusal::AlreadyHoldsSlot, false));
                 }
                 if uid != 0 {
                     inner.auth_slots.push(uid);
@@ -450,10 +475,10 @@ impl<T> Arbiter<T> {
             }
             Class::Camera => {
                 if inner.auth_pending() {
-                    return Err(Refusal::Busy);
+                    return Err((Refusal::Busy, inner.auth_held_by_other(uid)));
                 }
                 if uid != 0 && inner.camera_slots.contains(&uid) {
-                    return Err(Refusal::AlreadyHoldsSlot);
+                    return Err((Refusal::AlreadyHoldsSlot, false));
                 }
                 if uid != 0 {
                     inner.camera_slots.push(uid);
@@ -471,7 +496,7 @@ impl<T> Arbiter<T> {
             // behind slow TPM/storage operations.
             Class::Plain | Class::Status => {
                 if uid != 0 && inner.plain_slots.contains(&uid) {
-                    return Err(Refusal::AlreadyHoldsPlainSlot);
+                    return Err((Refusal::AlreadyHoldsPlainSlot, false));
                 }
                 if uid != 0 {
                     inner.plain_slots.push(uid);
@@ -1159,5 +1184,21 @@ mod tests {
         a.finish(third.class, third.uid);
         // Once uid 1000's Plain job finishes, its slot is free again.
         assert_eq!(a.submit(Class::Plain, 1000, "u1000-p3"), Ok(()));
+    }
+
+    #[test]
+    fn cross_account_auth_busy_is_distinguished_from_same_account_busy() {
+        let a = arb();
+        assert_eq!(a.submit(Class::Auth, 1000, "u1000-auth"), Ok(()));
+        assert_eq!(
+            a.submit_checked(Class::Camera, 2000, "u2000-cam"),
+            Err((Refusal::Busy, true)),
+            "another uid's auth must flag cross_account=true"
+        );
+        assert_eq!(
+            a.submit_checked(Class::Camera, 1000, "u1000-cam"),
+            Err((Refusal::Busy, false)),
+            "same uid's own auth must flag cross_account=false"
+        );
     }
 }

@@ -587,12 +587,12 @@ fn record(uid: u32, user: &str, filed: Filed) -> io::Result<()> {
     let _lock = store.lock()?;
     let mut stored = store.read(uid, user)?;
     stored.account = user.to_owned();
-    if stored.unit_key_hex.len() != 64 {
+    if stored.unit_key_hex.is_empty() {
         let mut key = [0u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;
         stored.unit_key_hex = key.iter().map(|b| format!("{b:02x}")).collect();
     }
-    let key = key_bytes(&stored.unit_key_hex);
+    let key = parse_unit_key_hex(&stored.unit_key_hex)?;
     let now = unix_now();
     // Assigned here, under the lock, in the writer's FIFO order. A fresh
     // record (the derived Default) starts at one.
@@ -731,15 +731,26 @@ pub(crate) fn record_on_arrival(user: String, uid: Option<u32>, filed: Filed) {
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Queue a record for the background writer, or drop it when the queue is
-/// full.
+/// full or the writer stopped.
 fn enqueue(uid: u32, user: String, filed: Filed) {
-    if writer().try_send(Job::File(uid, user, filed)).is_err() {
-        // Journal the first drop and then every hundredth, not each one.
-        let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if dropped == 1 || dropped % 100 == 0 {
-            irlume_common::jout_warn!(
-                "irlumed: attempt record writer queue full; {dropped} records dropped so far"
-            );
+    match writer().try_send(Job::File(uid, user, filed)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            // Journal the first drop and then every hundredth, not each one.
+            let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped % 100 == 0 {
+                irlume_common::jout_warn!(
+                    "irlumed: attempt record writer queue full; {dropped} records dropped so far"
+                );
+            }
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped % 100 == 0 {
+                irlume_common::jout_warn!(
+                    "irlumed: attempt record writer unavailable; {dropped} records dropped so far"
+                );
+            }
         }
     }
 }
@@ -833,20 +844,39 @@ pub(crate) fn load(user: &str) -> Option<AttemptRecord> {
     // Read after write: a reply already delivered has its record queued.
     await_writer();
     let stored = store().ok()?.read(uid, user).ok()?;
-    let key = key_bytes(&stored.unit_key_hex);
+    let key_buf;
+    let key: &[u8] = if stored.unit_key_hex.is_empty() {
+        &[]
+    } else {
+        key_buf = parse_unit_key_hex(&stored.unit_key_hex).ok()?;
+        &key_buf
+    };
     let mut record = stored.record;
-    annotate_connected(
-        &mut record,
-        &key,
-        &irlume_auth::connected_camera_locations(),
-    );
+    annotate_connected(&mut record, key, &irlume_auth::connected_camera_locations());
     Some(record)
 }
 
-fn key_bytes(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-        .collect()
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_unit_key_hex(hex: &str) -> io::Result<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid());
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(pair[0]).ok_or_else(invalid)?;
+        let lo = hex_nibble(pair[1]).ok_or_else(invalid)?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
 /// Mark each bucket as attached or not against the cameras sysfs lists
@@ -1705,5 +1735,65 @@ mod tests {
             .undelivered(OutcomeCause::Cancelled)
             .0
             .is_none());
+    }
+
+    #[test]
+    fn non_ascii_unit_key_hex_returns_error_without_panicking_or_killing_writer() {
+        // 64 UTF-8 bytes with multi-byte boundaries at odd byte indices used to
+        // panic in `&hex[i * 2..i * 2 + 2]` and kill the OnceLock writer thread.
+        let non_ascii_odd = format!("a{}b", "é".repeat(31));
+        assert_eq!(non_ascii_odd.len(), 64);
+        assert!(parse_unit_key_hex(&non_ascii_odd).is_err());
+        assert!(parse_unit_key_hex(&"é".repeat(32)).is_err());
+        assert!(parse_unit_key_hex(&"z".repeat(64)).is_err());
+        assert!(parse_unit_key_hex("abcd").is_err());
+        let valid = "0123456789abcdefABCDEF0123456789abcdef0123456789abcdef0123456789";
+        let decoded = parse_unit_key_hex(valid).unwrap();
+        assert_eq!(decoded[0], 0x01);
+        assert_eq!(decoded[7], 0xef);
+        assert_eq!(decoded[8], 0xab);
+
+        let _env = crate::tests::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-attempt-nonascii-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let prev = std::env::var_os("IRLUME_STATE_DIR");
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = crate::users::name_for_uid(uid).expect("own account");
+        let st = store().unwrap();
+        let corrupt = Stored {
+            account: user.clone(),
+            unit_key_hex: non_ascii_odd,
+            next_seq: 1,
+            record: AttemptRecord::default(),
+        };
+        st.write(uid, &corrupt).unwrap();
+
+        // Both direct record() and load() must fail cleanly instead of panicking.
+        assert!(record(uid, &user, refusal(AttemptKind::Authenticate)).is_err());
+        assert!(load(&user).is_none());
+        // Background writer must survive filing the malformed record and keep
+        // serving subsequent valid records.
+        enqueue(uid, user.clone(), refusal(AttemptKind::Authenticate));
+        await_writer();
+        std::fs::remove_file(st.path(uid)).unwrap();
+        enqueue(uid, user.clone(), refusal(AttemptKind::Authenticate));
+        let loaded = load(&user).expect("writer must remain alive after malformed record");
+        assert!(loaded.latest_authenticate.is_some());
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_STATE_DIR", v),
+            None => std::env::remove_var("IRLUME_STATE_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

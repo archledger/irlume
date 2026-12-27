@@ -417,3 +417,136 @@ fn operation_copy_dropped_with_another_owner_pid_cannot_unlock_active_owner() {
     drop(operation);
     assert!(f.store().operation(&f.identity()).is_ok());
 }
+
+#[test]
+fn secret_verification_throttles_after_five_failures_and_isolates_scopes() {
+    let f = Fixture::new();
+    for _ in 0..5 {
+        let gate = SecretVerification::begin(
+            f.store(),
+            f.identity(),
+            SecretScope::Recovery,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+        gate.reserve_attempt().unwrap();
+        gate.record_failure();
+    }
+    // 6th attempt in the Recovery scope must be blocked by the 30s cooldown.
+    let gate = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Recovery,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    assert_eq!(gate.reserve_attempt(), Err(SECRET_BLOCKED));
+    drop(gate);
+
+    // Succeeding in the Seal scope must NOT clear the Recovery scope cooldown.
+    let seal = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Seal,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    seal.reserve_attempt().unwrap();
+    seal.record_success();
+    drop(seal);
+
+    let gate = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Recovery,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    assert_eq!(gate.reserve_attempt(), Err(SECRET_BLOCKED));
+}
+
+#[test]
+fn admin_reset_unblocks_exhausted_secret_verification_while_non_admin_does_not() {
+    let f = Fixture::new();
+    // Exhaust Recovery scope all the way to the hard LIMIT (50 failures).
+    for n in 1..=LIMIT {
+        let gate = SecretVerification::begin(
+            f.store(),
+            f.identity(),
+            SecretScope::Recovery,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+        gate.reserve_attempt().unwrap();
+        gate.record_failure();
+        if n >= 5 {
+            TICK.set(TICK.get() + 30);
+        }
+    }
+    // Also put Seal and Disarm into cooldown.
+    for scope in [SecretScope::Seal, SecretScope::Disarm] {
+        for _ in 0..5 {
+            let gate = SecretVerification::begin(
+                f.store(),
+                f.identity(),
+                scope,
+                now,
+                write_atomic_reporting,
+            )
+            .unwrap();
+            gate.reserve_attempt().unwrap();
+            gate.record_failure();
+        }
+    }
+    // Even well past any cooldown window, the LIMIT=50 ceiling stays blocked.
+    TICK.set(TICK.get() + 3600);
+    {
+        let gate = SecretVerification::begin(
+            f.store(),
+            f.identity(),
+            SecretScope::Recovery,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+        assert_eq!(gate.reserve_attempt(), Err(SECRET_BLOCKED));
+    }
+
+    // Non-admin Recovery::reset(false, ...) must NOT clear SecretVerification.
+    f.open().reset(false, || true, || Ok(())).unwrap();
+    {
+        let gate = SecretVerification::begin(
+            f.store(),
+            f.identity(),
+            SecretScope::Recovery,
+            now,
+            write_atomic_reporting,
+        )
+        .unwrap();
+        assert_eq!(
+            gate.reserve_attempt(),
+            Err(SECRET_BLOCKED),
+            "non-admin reset must not clear exhausted secret verification"
+        );
+    }
+
+    // Admin Recovery::reset(true, ...) clears all three SecretVerification scopes.
+    f.open()
+        .reset(true, || true, || panic!("admin override must not verify"))
+        .unwrap();
+    for scope in SecretScope::ALL {
+        let gate =
+            SecretVerification::begin(f.store(), f.identity(), scope, now, write_atomic_reporting)
+                .unwrap();
+        assert!(
+            gate.reserve_attempt().is_ok(),
+            "admin reset must unblock {scope:?}"
+        );
+        gate.record_success();
+    }
+}

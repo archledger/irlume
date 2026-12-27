@@ -71,7 +71,7 @@ impl FaceSensorPolicyObservation {
 pub fn observe_face_sensor_policy() -> FaceSensorPolicyObservation {
     use FaceSensorPolicyObservation::{DefaultDual, Explicit, Invalid, Unreadable};
     let path = config_path(SETTINGS_CONF);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return if no_dangling_link_on(&path) {
@@ -180,7 +180,7 @@ pub(crate) fn strict_setting<'a>(text: &'a str, key: &str) -> Result<Option<&'a 
 pub fn observe_split_camera_pairs() -> SplitCameraPairsObservation {
     use SplitCameraPairsObservation::{Default, Experimental, Invalid, Off, Unreadable};
     let path = config_path(SETTINGS_CONF);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return if no_dangling_link_on(&path) {
@@ -220,7 +220,7 @@ pub enum AllowExternalSplitCamerasObservation {
 pub fn observe_allow_external_split_cameras() -> AllowExternalSplitCamerasObservation {
     use AllowExternalSplitCamerasObservation::{Default, Disabled, Enabled, Invalid, Unreadable};
     let path = config_path(SETTINGS_CONF);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return if no_dangling_link_on(&path) {
@@ -347,7 +347,7 @@ pub enum KvObservation {
 /// want.
 pub fn observe_kv(file: &str, key: &str) -> KvObservation {
     let path = config_path(file);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return if no_dangling_link_on(&path) {
@@ -460,7 +460,7 @@ fn warn_unreadable(file: &str, ignored: &str, e: &std::io::Error) {
 pub fn read_kvs(file: &str, keys: &[&str]) -> Vec<Option<String>> {
     let mut out = vec![None; keys.len()];
     let path = config_path(file);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !no_dangling_link_on(&path) {
@@ -555,24 +555,8 @@ fn apply_kv_updates(existing: &str, updates: &[(&str, &str)]) -> String {
 /// in bytes (64 KiB). Matches `split_schema::MAX_FILE_BYTES`.
 pub(crate) const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 
-/// Read `path` as raw bytes only when it is a regular file of at most
-/// `max_bytes`.
-///
-/// Opened non-blocking so a FIFO without a writer answers at once instead of
-/// blocking the reader (irlumed at start, before any camera is chosen); a
-/// directory keeps `IsADirectory`, any other non-regular file is refused with
-/// `InvalidInput`, and a file larger than `max_bytes` is refused with
-/// `InvalidData` without allocating past `max_bytes + 1`.
-pub(crate) fn read_regular_file_bytes(
-    path: &std::path::Path,
-    max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
+fn read_open_regular_file(file: std::fs::File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
     let meta = file.metadata()?;
     if meta.is_dir() {
         return Err(std::io::Error::new(
@@ -605,11 +589,380 @@ pub(crate) fn read_regular_file_bytes(
     Ok(bytes)
 }
 
+/// Read `path` as raw bytes only when it is a regular file (never following a
+/// symlink at the leaf) of at most `max_bytes`.
+///
+/// Opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` so a FIFO without a writer
+/// answers at once instead of blocking and a symbolic link at `path` is refused
+/// instead of followed; a directory keeps `IsADirectory`, any other non-regular
+/// file or live symlink is refused with `InvalidInput`, a dangling symlink
+/// preserves `NotFound` for callers that pair it with [`no_dangling_link_on`],
+/// and a file larger than `max_bytes` is refused with `InvalidData` without
+/// allocating past `max_bytes + 1`.
+pub(crate) fn read_regular_file_bytes(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                if let Err(meta_err) = std::fs::metadata(path) {
+                    if meta_err.kind() == std::io::ErrorKind::NotFound {
+                        return meta_err;
+                    }
+                }
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a symbolic link, not followed",
+                )
+            } else {
+                e
+            }
+        })?;
+    read_open_regular_file(file, max_bytes)
+}
+
 /// Read `path` as UTF-8 text only when it is a regular file of at most
-/// [`MAX_CONFIG_FILE_BYTES`] bytes. See [`read_regular_file_bytes`].
+/// [`MAX_CONFIG_FILE_BYTES`] bytes. Never follows symlinks (used by imperative
+/// writers so declarative symlinks are never rewritten).
 pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<String> {
     let bytes = read_regular_file_bytes(path, MAX_CONFIG_FILE_BYTES)?;
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Read a configuration file as raw bytes, rejecting arbitrary symlinks while
+/// permitting verified NixOS declarative symlinks (root-owned chain resolving
+/// strictly into `/etc/static/` or `/nix/store/`).
+pub(crate) fn read_config_file_bytes(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    read_config_file_bytes_in(std::path::Path::new("/"), path, max_bytes, 0)
+}
+
+/// Read a configuration file as UTF-8 text, permitting verified NixOS
+/// declarative symlinks while refusing arbitrary symlinks.
+pub(crate) fn read_config_file(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = read_config_file_bytes(path, MAX_CONFIG_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_config_file_bytes_in(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    max_bytes: usize,
+    expected_uid: u32,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => read_open_regular_file(file, max_bytes),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            if let Err(meta_err) = std::fs::metadata(path) {
+                if meta_err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(meta_err);
+                }
+            }
+            let file = open_verified_nixos_declarative_symlink(root, path, expected_uid)?;
+            read_open_regular_file(file, max_bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolve a live symlink chain for a declarative NixOS configuration file
+/// (`environment.etc."irlume/settings.conf"`) using fd-anchored `openat` +
+/// `O_NOFOLLOW`.
+///
+/// Refuses every symlink whose resolved path does not live strictly beneath
+/// `<root>/etc/static/` or `<root>/nix/store/`, or where any ancestor
+/// directory, symlink hop, or final regular file is not owned by `expected_uid`
+/// or is writable by group/other (allowing sticky `1775` strictly on
+/// `<root>/nix/store`).
+fn open_verified_nixos_declarative_symlink(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::collections::VecDeque;
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Component, Path};
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    enum Step {
+        Root,
+        Parent,
+        Normal(OsString),
+    }
+
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a symbolic link, not followed",
+        )
+    };
+
+    fn trusted_strict(meta: &std::fs::Metadata, expected_uid: u32) -> bool {
+        meta.uid() == expected_uid && (meta.mode() & 0o022) == 0
+    }
+
+    fn trusted_dir(meta: &std::fs::Metadata, rel: &[OsString], expected_uid: u32) -> bool {
+        if meta.uid() != expected_uid || (meta.mode() & 0o002) != 0 {
+            return false;
+        }
+        if (meta.mode() & 0o020) == 0 {
+            return true;
+        }
+        // NixOS `/nix/store` is `root:nixbld` mode `1775` (sticky + group-writable).
+        rel.len() == 2 && rel[0] == "nix" && rel[1] == "store" && (meta.mode() & 0o1000) != 0
+    }
+
+    fn is_nixos_declarative_path(rel: &[OsString]) -> bool {
+        rel.len() >= 3
+            && ((rel[0] == "nix" && rel[1] == "store") || (rel[0] == "etc" && rel[1] == "static"))
+    }
+
+    fn is_allowed_chained_symlink(rel: &[OsString]) -> bool {
+        is_nixos_declarative_path(rel) || (rel.len() == 2 && rel[0] == "etc" && rel[1] == "static")
+    }
+
+    fn open_dir_opath(path: &Path) -> std::io::Result<std::fs::File> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        // SAFETY: `c_path` is NUL-terminated and no `O_CREAT` flag is set.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created descriptor returned by `open`.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn openat_fd(
+        dir: &std::fs::File,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> std::io::Result<std::fs::File> {
+        let c_name = CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid name"))?;
+        // SAFETY: `dir` is open, `c_name` is NUL-terminated, and no `O_CREAT` flag is set.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created descriptor returned by `openat`.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn readlink_pinned(link_fd: &std::fs::File) -> std::io::Result<OsString> {
+        const MAX_LINK_BYTES: usize = 65_536;
+        let mut cap = 256usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `link_fd` is an open `O_PATH | O_NOFOLLOW` symlink fd,
+            // `c""` is NUL-terminated, and `buf` has `buf.len()` writable bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    link_fd.as_raw_fd(),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let len = usize::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid symlink length")
+            })?;
+            if len < buf.len() {
+                buf.truncate(len);
+                return Ok(OsString::from_vec(buf));
+            }
+            if cap >= MAX_LINK_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "symlink target too long",
+                ));
+            }
+            cap = cap.saturating_mul(2).min(MAX_LINK_BYTES);
+        }
+    }
+
+    fn push_front_target(queue: &mut VecDeque<Step>, target: &Path, root: &Path) -> bool {
+        let mut steps = Vec::new();
+        if target.is_absolute() {
+            let Ok(stripped) = target.strip_prefix(root) else {
+                return false;
+            };
+            steps.push(Step::Root);
+            for comp in stripped.components() {
+                match comp {
+                    Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                    Component::ParentDir => steps.push(Step::Parent),
+                    Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
+                }
+            }
+        } else {
+            for comp in target.components() {
+                match comp {
+                    Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                    Component::ParentDir => steps.push(Step::Parent),
+                    Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
+                }
+            }
+        }
+        if steps.is_empty() {
+            return false;
+        }
+        for step in steps.into_iter().rev() {
+            queue.push_front(step);
+        }
+        true
+    }
+
+    let Ok(initial_rel) = path.strip_prefix(root) else {
+        return Err(invalid());
+    };
+    let root_fd = open_dir_opath(root).map_err(|_| invalid())?;
+    let root_meta = root_fd.metadata().map_err(|_| invalid())?;
+    if !root_meta.is_dir() || !trusted_strict(&root_meta, expected_uid) {
+        return Err(invalid());
+    }
+
+    let mut queue = VecDeque::new();
+    for comp in initial_rel.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => queue.push_back(Step::Parent),
+            Component::Normal(name) => queue.push_back(Step::Normal(name.to_os_string())),
+        }
+    }
+    if queue.is_empty() {
+        return Err(invalid());
+    }
+
+    let mut current = root_fd;
+    let mut current_rel: Vec<OsString> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Root => {
+                let next = open_dir_opath(root).map_err(|_| invalid())?;
+                let meta = next.metadata().map_err(|_| invalid())?;
+                if !meta.is_dir() || !trusted_strict(&meta, expected_uid) {
+                    return Err(invalid());
+                }
+                current = next;
+                current_rel.clear();
+            }
+            Step::Parent => {
+                if current_rel.pop().is_none() {
+                    return Err(invalid());
+                }
+                let next = openat_fd(
+                    &current,
+                    OsStr::new(".."),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+                .map_err(|_| invalid())?;
+                let meta = next.metadata().map_err(|_| invalid())?;
+                if !meta.is_dir() || !trusted_dir(&meta, &current_rel, expected_uid) {
+                    return Err(invalid());
+                }
+                current = next;
+            }
+            Step::Normal(name) => {
+                let mut candidate_rel = current_rel.clone();
+                candidate_rel.push(name.clone());
+
+                if queue.is_empty() {
+                    // Open the leaf atomically without following symlinks so there
+                    // is no TOCTOU gap between metadata validation and reading.
+                    match openat_fd(
+                        &current,
+                        &name,
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    ) {
+                        Ok(file) => {
+                            let meta = file.metadata()?;
+                            if meta.is_dir() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::IsADirectory,
+                                    "it is a directory",
+                                ));
+                            }
+                            if hops == 0
+                                || !meta.is_file()
+                                || !trusted_strict(&meta, expected_uid)
+                                || !is_nixos_declarative_path(&candidate_rel)
+                            {
+                                return Err(invalid());
+                            }
+                            return Ok(file);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                let next = match openat_fd(
+                    &current,
+                    &name,
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+                    Err(_) => return Err(invalid()),
+                };
+                let meta = next.metadata().map_err(|_| invalid())?;
+                if meta.file_type().is_symlink() {
+                    if meta.uid() != expected_uid {
+                        return Err(invalid());
+                    }
+                    if hops > 0 && !is_allowed_chained_symlink(&candidate_rel) {
+                        return Err(invalid());
+                    }
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(invalid());
+                    }
+                    let target = readlink_pinned(&next).map_err(|_| invalid())?;
+                    if target.is_empty() || !push_front_target(&mut queue, Path::new(&target), root)
+                    {
+                        return Err(invalid());
+                    }
+                } else if meta.is_dir() {
+                    if !trusted_dir(&meta, &candidate_rel, expected_uid) {
+                        return Err(invalid());
+                    }
+                    current = next;
+                    current_rel = candidate_rel;
+                } else {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Err(invalid())
 }
 
 /// Longest key a config writer accepts, in bytes.
@@ -1555,7 +1908,7 @@ pub fn observe_camera_conf() -> CameraConfObservation {
         split: SplitConfObservation::None,
         ignored: Vec::new(),
     };
-    match read_regular_file(&path) {
+    match read_config_file(&path) {
         Ok(text) => parse_camera_conf(&text),
         // The name itself exists and only its target is missing: a dangling
         // symlink, for example to a volume not mounted yet. A pinned host must
@@ -1617,7 +1970,7 @@ pub(crate) fn parse_strict_bool_setting(text: &str, key: &str) -> StrictBoolFile
 
 fn observe_strict_bool_setting(key: &str) -> StrictBoolFile {
     let path = config_path(SETTINGS_CONF);
-    let text = match read_regular_file(&path) {
+    let text = match read_config_file(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return if no_dangling_link_on(&path) {
@@ -1804,7 +2157,7 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
     // affirmative, and a name that exists without resolving is a policy that
     // cannot be read.
     let path = config_path(SETTINGS_CONF);
-    match read_regular_file(&path) {
+    match read_config_file(&path) {
         Ok(text) => match scan_kv(&text, "privileged_grouped_pad_evidence") {
             KvLine::Value(v) => truthy(v),
             KvLine::Empty => false,
@@ -3863,5 +4216,198 @@ mod split_conf_tests {
 
         std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_symlink_at_settings_conf_is_not_followed_and_reports_unreadable() {
+        let _g = crate::testenv::lock();
+        let base =
+            std::env::temp_dir().join(format!("irlume-cfg-live-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("outside-target.conf");
+        std::fs::write(
+            &target,
+            "privileged_face_consent=0\nface_sensor_policy=ir-only-experimental\n",
+        )
+        .unwrap();
+        let settings = base.join(super::SETTINGS_CONF);
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &base);
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        let read_err = super::read_regular_file(&settings)
+            .expect_err("read_regular_file must not follow a live symlink");
+        assert_eq!(read_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let snap = crate::SettingsSnapshot::observe();
+        assert_eq!(snap.file_state, crate::SettingsFileState::Unreadable);
+        assert_eq!(
+            super::observe_face_sensor_policy(),
+            super::FaceSensorPolicyObservation::Unreadable
+        );
+        assert!(
+            super::privileged_face_consent_required(),
+            "live symlink at settings.conf must fail closed to consent required"
+        );
+        assert!(
+            super::write_kv(super::SETTINGS_CONF, "rgb_blc", "0").is_err(),
+            "write_kv must refuse to rewrite a live symlink"
+        );
+        assert_eq!(std::fs::read_link(&settings).unwrap(), target);
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nixos_declarative_symlink_reads_cleanly_while_write_and_arbitrary_symlinks_refuse() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let _g = crate::testenv::lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-cfg-nixos-declarative-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mkdir_0755 = |p: &std::path::Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let mut cur = p.to_path_buf();
+            loop {
+                std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+                if cur == root {
+                    break;
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                cur = parent.to_path_buf();
+            }
+        };
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. NixOS declarative layout:
+        //    /etc/irlume/settings.conf -> /etc/static/irlume/settings.conf
+        //    -> /nix/store/<hash>-etc-irlume-settings.conf (inside 0o1775 /nix/store).
+        let etc_irlume = root.join("etc/irlume");
+        let etc_static_irlume = root.join("etc/static/irlume");
+        let nix_store = root.join("nix/store");
+        mkdir_0755(&etc_irlume);
+        mkdir_0755(&etc_static_irlume);
+        mkdir_0755(&nix_store);
+        let store_file = nix_store.join("aaaa1111-etc-irlume-settings.conf");
+        let body = b"face_sensor_policy=ir-only-experimental\n";
+        std::fs::write(&store_file, body).unwrap();
+        std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+
+        let static_link = etc_static_irlume.join(super::SETTINGS_CONF);
+        symlink(&store_file, &static_link).unwrap();
+        let settings = etc_irlume.join(super::SETTINGS_CONF);
+        symlink(&static_link, &settings).unwrap();
+
+        let read =
+            super::read_config_file_bytes_in(&root, &settings, super::MAX_CONFIG_FILE_BYTES, euid)
+                .expect("verified NixOS declarative symlink chain must read cleanly");
+        assert_eq!(read, body);
+
+        // Imperative write MUST still refuse to rewrite the declarative symlink.
+        std::env::set_var("IRLUME_CONFIG_DIR", &etc_irlume);
+        assert!(
+            super::write_kv(super::SETTINGS_CONF, "rgb_blc", "0").is_err(),
+            "write_kv must refuse to rewrite a NixOS declarative symlink"
+        );
+        assert_eq!(std::fs::read_link(&settings).unwrap(), static_link);
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+
+        // 2. Real NixOS `/etc/static` directory symlink layout:
+        //    /etc/irlume/settings.conf -> ../static/irlume/settings.conf
+        //    /etc/static -> /nix/store/<hash>-etc/etc
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::remove_dir_all(root.join("etc/static")).unwrap();
+        let etc_drv = nix_store.join("bbbb2222-etc/etc/irlume");
+        mkdir_0755(&etc_drv);
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        symlink(&store_file, etc_drv.join(super::SETTINGS_CONF)).unwrap();
+        symlink(nix_store.join("bbbb2222-etc/etc"), root.join("etc/static")).unwrap();
+        symlink("../static/irlume/settings.conf", &settings).unwrap();
+        let read =
+            super::read_config_file_bytes_in(&root, &settings, super::MAX_CONFIG_FILE_BYTES, euid)
+                .expect("relative NixOS /etc/static symlink chain must read cleanly");
+        assert_eq!(read, body);
+
+        // 3. Ownership and mode enforcement failures:
+        // Wrong expected UID must fail closed.
+        assert_eq!(
+            super::read_config_file_bytes_in(
+                &root,
+                &settings,
+                super::MAX_CONFIG_FILE_BYTES,
+                euid.wrapping_add(1),
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        // Non-sticky group-writable /nix/store (2775) and world-writable (1777) must fail.
+        for bad_store_mode in [0o2775, 0o1777] {
+            std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(bad_store_mode))
+                .unwrap();
+            assert_eq!(
+                super::read_config_file_bytes_in(
+                    &root,
+                    &settings,
+                    super::MAX_CONFIG_FILE_BYTES,
+                    euid,
+                )
+                .unwrap_err()
+                .kind(),
+                std::io::ErrorKind::InvalidInput,
+                "/nix/store mode {bad_store_mode:o} must fail closed"
+            );
+        }
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        // Group-writable final regular file (0o664) must fail closed.
+        std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(
+            super::read_config_file_bytes_in(&root, &settings, super::MAX_CONFIG_FILE_BYTES, euid)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 4. R3-VM1 #5: Root-owned non-declarative target (`/etc/passwd`) and
+        //    `..` traversal out of `/etc/static` MUST still fail closed even when
+        //    owner UID and modes match!
+        let fake_passwd = root.join("etc/passwd");
+        std::fs::write(&fake_passwd, b"root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_passwd, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&settings).unwrap();
+        symlink(&fake_passwd, &settings).unwrap();
+        assert_eq!(
+            super::read_config_file_bytes_in(&root, &settings, super::MAX_CONFIG_FILE_BYTES, euid)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+            "symlink to /etc/passwd must fail closed even when owned by expected_uid"
+        );
+        std::fs::remove_file(root.join("etc/static")).unwrap();
+        mkdir_0755(&root.join("etc/static"));
+        std::fs::remove_file(&settings).unwrap();
+        symlink("../static/../../etc/passwd", &settings).unwrap();
+        assert_eq!(
+            super::read_config_file_bytes_in(&root, &settings, super::MAX_CONFIG_FILE_BYTES, euid)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+            "traversal escaping /etc/static to /etc/passwd must fail closed"
+        );
+
+        let _ = std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

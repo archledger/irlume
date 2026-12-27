@@ -636,3 +636,37 @@ fn a_fifo_in_a_store_path_is_refused_without_blocking() {
         fs::remove_file(&path).unwrap();
     }
 }
+
+#[test]
+fn recovery_mutations_refuse_while_pending_scoped_deletion_exists() {
+    let sandbox = Sandbox::new();
+    sandbox.recovery(KEY_A);
+    let marker = crate::storage::scoped_deletion_record_path(EnrollmentStore::HYBRID, USER);
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let pending = crate::storage::PendingScopedDeletion {
+        enrollment: true,
+        camera_store: false,
+        profile: Some("default".into()),
+        uid: None,
+        user: Some(USER.into()),
+    };
+    fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+
+    for err in [
+        EnrollmentStore::HYBRID
+            .setup_recovery_guarded(USER, PASSPHRASE, || Ok(()))
+            .expect_err("setup_recovery must refuse while deletion is pending"),
+        EnrollmentStore::HYBRID
+            .restore_from_recovery_guarded(USER, PASSPHRASE, || Ok(()))
+            .expect_err("restore_from_recovery must refuse while deletion is pending"),
+        EnrollmentStore::HYBRID
+            .forget_recovery_guarded(USER, || Ok(()))
+            .expect_err("forget_recovery must refuse while deletion is pending"),
+    ] {
+        assert!(err.to_string().contains("still pending"), "{err}");
+    }
+    assert!(
+        EnrollmentStore::HYBRID.recovery_path(USER).is_file(),
+        "recovery envelope must remain intact when forget_recovery refuses"
+    );
+}

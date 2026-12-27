@@ -150,7 +150,7 @@ impl SystemCommand {
     /// Locate this tool under a fixed system prefix, never through `PATH`.
     #[must_use]
     pub fn path(self) -> Option<PathBuf> {
-        self.path_in(Path::new("/"))
+        self.path_in_with_owner(Path::new("/"), expected_owner_uid())
     }
 
     /// Build a [`std::process::Command`] targeting this tool at its fixed
@@ -170,12 +170,79 @@ impl SystemCommand {
         Ok(std::process::Command::new(path))
     }
 
+    #[cfg(test)]
     fn path_in(self, root: &Path) -> Option<PathBuf> {
-        system_command_path_in(root, self.basename())
+        self.path_in_with_owner(root, expected_owner_uid())
+    }
+
+    fn path_in_with_owner(self, root: &Path, expected_owner_uid: Option<u32>) -> Option<PathBuf> {
+        system_command_path_in_with_owner(root, self.basename(), expected_owner_uid)
     }
 }
 
+/// Parse `/proc/self/uid_map` and return `true` ONLY for a strict single-UID
+/// unprivileged user namespace mapping `0 <outside> 1` with `outside > 0`
+/// (such as `bwrap --unshare-user --uid 0 --gid 0`). Fails closed on host root
+/// (`outside == 0`), multi-UID userns (`len > 1`), multi-line maps, nested
+/// non-zero inside mappings (`1000 0 1`), or malformed input.
+fn is_single_uid_unprivileged_userns_in_map(uid_map: &str) -> bool {
+    let mut lines = uid_map
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let mut fields = first.split_ascii_whitespace();
+    let (Some(inside), Some(outside), Some(len), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let (Ok(inside), Ok(outside), Ok(len)) = (
+        inside.parse::<u32>(),
+        outside.parse::<u32>(),
+        len.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    inside == 0 && outside > 0 && len == 1
+}
+
+fn is_single_uid_unprivileged_userns() -> bool {
+    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    is_single_uid_unprivileged_userns_in_map(&uid_map)
+}
+
+fn expected_owner_uid() -> Option<u32> {
+    // SAFETY: `geteuid` takes no arguments and always succeeds.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    // In a strict single-UID unprivileged user namespace (e.g. `bwrap
+    // --unshare-user --uid 0 --gid 0`), the process holds zero host root
+    // privileges and host-owned `/usr/bin/*` appears as `overflowuid` (65534).
+    if is_single_uid_unprivileged_userns() {
+        return None;
+    }
+    Some(0)
+}
+
+#[cfg(test)]
 fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
+    system_command_path_in_with_owner(root, basename, expected_owner_uid())
+}
+
+fn system_command_path_in_with_owner(
+    root: &Path,
+    basename: &str,
+    expected_owner_uid: Option<u32>,
+) -> Option<PathBuf> {
     let command = SystemCommand::ALL
         .iter()
         .copied()
@@ -183,13 +250,13 @@ fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
     // On NixOS, `/run/current-system/sw/bin/sudo` is non-setuid; the setuid
     // wrapper lives at `/run/wrappers/bin/sudo` and must take precedence.
     const NIXOS_WRAPPER_PREFIXES: [&str; 1] = ["run/wrappers/bin"];
-    const STANDARD_PREFIXES: [&str; 7] = [
+    // Distro-managed prefixes only. `/usr/local/{bin,sbin}` are intentionally
+    // excluded because local admins/packages may delegate or loosen them.
+    const STANDARD_PREFIXES: [&str; 5] = [
         "usr/bin",
         "usr/sbin",
         "bin",
         "sbin",
-        "usr/local/bin",
-        "usr/local/sbin",
         "run/current-system/sw/bin",
     ];
     const SYSTEMD_LIB_PREFIXES: [&str; 3] = [
@@ -210,10 +277,251 @@ fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
         .chain(STANDARD_PREFIXES.iter())
         .chain(trailing.iter())
         .find_map(|prefix| {
-            let path = root.join(prefix).join(basename);
-            let metadata = std::fs::metadata(&path).ok()?;
-            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
+            let rel = Path::new(prefix).join(basename);
+            let path = root.join(&rel);
+            if let Some(uid) = expected_owner_uid {
+                verify_trusted_executable(root, &rel, uid).then_some(path)
+            } else {
+                let metadata = std::fs::metadata(&path).ok()?;
+                (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
+            }
         })
+}
+
+/// Walk `rel` beneath `root` using `O_PATH | O_NOFOLLOW | O_CLOEXEC`, checking
+/// that every non-symlink ancestor directory and the final executable target
+/// are owned by `expected_uid` and not group- or world-writable (`mode & 0o022 == 0`),
+/// and that every symlink along the path is owned by `expected_uid`.
+fn verify_trusted_executable(root: &Path, rel: &Path, expected_uid: u32) -> bool {
+    use std::collections::VecDeque;
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
+
+    enum Step {
+        Root,
+        FixtureRoot,
+        Parent,
+        Normal(OsString),
+    }
+
+    fn trusted_leaf_or_parent(meta: &std::fs::Metadata, expected_uid: u32) -> bool {
+        meta.uid() == expected_uid && (meta.mode() & 0o022) == 0
+    }
+
+    // NixOS ships `/nix/store` as `root:nixbld` mode `0o1775` (sticky +
+    // group-writable). Allow sticky group-writable directories ONLY for
+    // intermediate ancestors (`queue.len() > 1`), never for the direct parent
+    // of the executable, non-sticky group-writable dirs (e.g. `2775`), or
+    // world-writable dirs (e.g. `1777`).
+    fn trusted_intermediate_dir(meta: &std::fs::Metadata, expected_uid: u32) -> bool {
+        meta.uid() == expected_uid
+            && (meta.mode() & 0o002) == 0
+            && ((meta.mode() & 0o020) == 0 || (meta.mode() & 0o1000) != 0)
+    }
+
+    fn trusted_dir(meta: &std::fs::Metadata, expected_uid: u32, intermediate: bool) -> bool {
+        if intermediate {
+            trusted_intermediate_dir(meta, expected_uid)
+        } else {
+            trusted_leaf_or_parent(meta, expected_uid)
+        }
+    }
+
+    fn open_dir_opath(path: &Path) -> Option<std::fs::File> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_path` is NUL-terminated and no `O_CREAT` flag is set.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly created descriptor returned by `open`.
+        Some(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn openat_opath(
+        dir: &std::fs::File,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> Option<std::fs::File> {
+        let c_name = CString::new(name.as_bytes()).ok()?;
+        // SAFETY: `dir` is open, `c_name` is NUL-terminated, and no `O_CREAT` flag is set.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly created descriptor returned by `openat`.
+        Some(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn readlink_pinned(link_fd: &std::fs::File) -> Option<OsString> {
+        const MAX_LINK_BYTES: usize = 65_536;
+        let mut cap = 256usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `link_fd` is an open `O_PATH | O_NOFOLLOW` symlink fd,
+            // `c""` is NUL-terminated, and `buf` has `buf.len()` writable bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    link_fd.as_raw_fd(),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return None;
+            }
+            let len = usize::try_from(n).ok()?;
+            if len < buf.len() {
+                buf.truncate(len);
+                return Some(OsString::from_vec(buf));
+            }
+            if cap >= MAX_LINK_BYTES {
+                return None;
+            }
+            cap = cap.saturating_mul(2).min(MAX_LINK_BYTES);
+        }
+    }
+
+    fn push_front_components(queue: &mut VecDeque<Step>, path: &Path, root: &Path) {
+        let mut steps = Vec::new();
+        if root != Path::new("/") {
+            if let Ok(stripped) = path.strip_prefix(root) {
+                steps.push(Step::FixtureRoot);
+                for comp in stripped.components() {
+                    match comp {
+                        Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                        Component::ParentDir => steps.push(Step::Parent),
+                        Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
+                    }
+                }
+                for step in steps.into_iter().rev() {
+                    queue.push_front(step);
+                }
+                return;
+            }
+        }
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => steps.push(Step::Root),
+                Component::CurDir | Component::Prefix(_) => {}
+                Component::ParentDir => steps.push(Step::Parent),
+                Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
+            }
+        }
+        for step in steps.into_iter().rev() {
+            queue.push_front(step);
+        }
+    }
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let Some(root_fd) = open_dir_opath(root) else {
+        return false;
+    };
+    let Ok(root_meta) = root_fd.metadata() else {
+        return false;
+    };
+    if !root_meta.is_dir() || !trusted_leaf_or_parent(&root_meta, expected_uid) {
+        return false;
+    }
+
+    let mut queue = VecDeque::new();
+    push_front_components(&mut queue, rel, root);
+    let mut current = root_fd;
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Root => {
+                let Some(next) = open_dir_opath(Path::new("/")) else {
+                    return false;
+                };
+                let Ok(meta) = next.metadata() else {
+                    return false;
+                };
+                if !meta.is_dir() || !trusted_leaf_or_parent(&meta, expected_uid) {
+                    return false;
+                }
+                current = next;
+            }
+            Step::FixtureRoot => {
+                let Some(next) = open_dir_opath(root) else {
+                    return false;
+                };
+                let Ok(meta) = next.metadata() else {
+                    return false;
+                };
+                if !meta.is_dir() || !trusted_leaf_or_parent(&meta, expected_uid) {
+                    return false;
+                }
+                current = next;
+            }
+            Step::Parent => {
+                let Some(next) = openat_opath(
+                    &current,
+                    OsStr::new(".."),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                ) else {
+                    return false;
+                };
+                let Ok(meta) = next.metadata() else {
+                    return false;
+                };
+                if !meta.is_dir() || !trusted_dir(&meta, expected_uid, queue.len() > 1) {
+                    return false;
+                }
+                current = next;
+            }
+            Step::Normal(name) => {
+                let Some(next) = openat_opath(
+                    &current,
+                    &name,
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) else {
+                    return false;
+                };
+                let Ok(meta) = next.metadata() else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    if meta.uid() != expected_uid {
+                        return false;
+                    }
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return false;
+                    }
+                    let Some(target) = readlink_pinned(&next) else {
+                        return false;
+                    };
+                    if target.is_empty() {
+                        return false;
+                    }
+                    push_front_components(&mut queue, Path::new(&target), root);
+                } else if queue.is_empty() {
+                    return meta.is_file()
+                        && (meta.mode() & 0o111) != 0
+                        && trusted_leaf_or_parent(&meta, expected_uid);
+                } else if meta.is_dir() {
+                    if !trusted_dir(&meta, expected_uid, queue.len() > 1) {
+                        return false;
+                    }
+                    current = next;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Distro family, for choosing the PAM-wiring mechanism.
@@ -833,5 +1141,279 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_command_rejects_usr_local_and_enforces_owner_and_write_bits() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        // SAFETY: geteuid takes no arguments and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let root = std::env::temp_dir().join(format!(
+            "irlume-system-command-hardened-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mkdir_0755 = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let mut cur = p;
+            while cur.starts_with(&root) {
+                std::fs::set_permissions(cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let Some(parent) = cur.parent() else { break };
+                cur = parent;
+            }
+        };
+
+        // 1. /usr/local/bin and /usr/local/sbin are no longer searched at all.
+        for local_dir in ["usr/local/bin", "usr/local/sbin"] {
+            let p = root.join(local_dir).join("systemctl");
+            mkdir_0755(p.parent().unwrap());
+            std::fs::write(&p, b"local").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None
+        );
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, None),
+            None
+        );
+
+        // 2. Valid owner + 0755 ancestor dirs + 0755 target succeeds.
+        let bin = root.join("usr/bin/systemctl");
+        mkdir_0755(bin.parent().unwrap());
+        std::fs::write(&bin, b"ok").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            Some(bin.clone())
+        );
+
+        // 3. Wrong expected owner uid rejects the target.
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid.wrapping_add(1))),
+            None
+        );
+
+        // 4. Group-writable or world-writable target binary is rejected.
+        for bad_mode in [0o775, 0o757, 0o777] {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert_eq!(
+                SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+                None,
+                "mode {bad_mode:o} on binary must be rejected"
+            );
+        }
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 5. Group-writable or world-writable ancestor directory is rejected.
+        for bad_mode in [0o775, 0o777] {
+            std::fs::set_permissions(
+                root.join("usr/bin"),
+                std::fs::Permissions::from_mode(bad_mode),
+            )
+            .unwrap();
+            assert_eq!(
+                SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+                None,
+                "mode {bad_mode:o} on ancestor dir must be rejected"
+            );
+        }
+        std::fs::set_permissions(root.join("usr/bin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        // 6. NixOS symlink chain to a trusted target under root succeeds, while a
+        //    symlink to a writable store dir or escaping into /tmp fails.
+        std::fs::remove_file(&bin).unwrap();
+        let store_target = root.join("nix/store/test-pkg/bin/systemctl");
+        mkdir_0755(store_target.parent().unwrap());
+        std::fs::write(&store_target, b"nix").unwrap();
+        std::fs::set_permissions(&store_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let profile = root.join("run/current-system/sw/bin/systemctl");
+        mkdir_0755(profile.parent().unwrap());
+        symlink(&store_target, &profile).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            Some(profile.clone())
+        );
+
+        // Writable target directory along the symlink destination must fail.
+        std::fs::set_permissions(
+            store_target.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None
+        );
+
+        // Symlink escaping outside root into world-writable /tmp must fail.
+        std::fs::remove_file(&profile).unwrap();
+        let escaped =
+            std::env::temp_dir().join(format!("irlume-escaped-bin-{}", std::process::id()));
+        std::fs::write(&escaped, b"evil").unwrap();
+        std::fs::set_permissions(&escaped, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&escaped, &profile).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None
+        );
+
+        // Symlink loop fails cleanly without looping forever.
+        std::fs::remove_file(&profile).unwrap();
+        symlink(&profile, &profile).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None
+        );
+
+        let _ = std::fs::remove_file(&escaped);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_command_allows_sticky_nix_store_intermediate_and_merged_usr_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root =
+            std::env::temp_dir().join(format!("irlume-platform-nix-merged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mkdir_0755 = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let mut cur = p.to_path_buf();
+            loop {
+                std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+                if cur == root {
+                    break;
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                cur = parent.to_path_buf();
+            }
+        };
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. NixOS `0o1775` sticky intermediate `/nix/store` -> accepted.
+        let store_target = root.join("nix/store/pkg-hash/bin/systemctl");
+        mkdir_0755(store_target.parent().unwrap());
+        std::fs::write(&store_target, b"nix").unwrap();
+        std::fs::set_permissions(&store_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nix_store = root.join("nix/store");
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        let profile = root.join("run/current-system/sw/bin/systemctl");
+        mkdir_0755(profile.parent().unwrap());
+        symlink(&store_target, &profile).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            Some(profile.clone()),
+            "sticky 0o1775 intermediate /nix/store must be accepted"
+        );
+
+        // 2. Sticky `0o1775` on the DIRECT parent of the executable -> rejected.
+        std::fs::set_permissions(
+            store_target.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o1775),
+        )
+        .unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None,
+            "sticky 0o1775 direct parent must be rejected"
+        );
+        std::fs::set_permissions(
+            store_target.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // 3. Non-sticky group-writable `0o2775` intermediate -> rejected.
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None,
+            "non-sticky 0o2775 intermediate must be rejected"
+        );
+
+        // 4. Sticky world-writable `0o1777` intermediate -> rejected.
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            None,
+            "world-writable 0o1777 intermediate must be rejected"
+        );
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 5. Merged-usr relative symlinks: `/bin -> usr/bin`, `/sbin -> usr/sbin`,
+        //    `/usr/sbin -> bin` all resolve cleanly.
+        std::fs::remove_file(&profile).unwrap();
+        let usr_bin = root.join("usr/bin");
+        mkdir_0755(&usr_bin);
+        let real_bin = usr_bin.join("systemctl");
+        std::fs::write(&real_bin, b"ok").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("usr/bin", root.join("bin")).unwrap();
+        symlink("usr/sbin", root.join("sbin")).unwrap();
+        symlink("bin", root.join("usr/sbin")).unwrap();
+        assert_eq!(
+            SystemCommand::Systemctl.path_in_with_owner(&root, Some(euid)),
+            Some(real_bin.clone())
+        );
+        // Verify each relative merged-usr path directly via `verify_trusted_executable`.
+        assert!(verify_trusted_executable(
+            &root,
+            Path::new("bin/systemctl"),
+            euid
+        ));
+        assert!(verify_trusted_executable(
+            &root,
+            Path::new("sbin/systemctl"),
+            euid
+        ));
+        assert!(verify_trusted_executable(
+            &root,
+            Path::new("usr/sbin/systemctl"),
+            euid
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_uid_unprivileged_userns_map_parser_fails_closed() {
+        // Strict single-UID unprivileged userns (bwrap --unshare-user --uid 0).
+        assert!(is_single_uid_unprivileged_userns_in_map(
+            "         0       1001          1\n"
+        ));
+        assert!(is_single_uid_unprivileged_userns_in_map("0 1000 1\n"));
+
+        // Real host, root-mapped container, multi-UID userns, multi-line, nested,
+        // or malformed uid_map must ALL fail closed (returning false so root
+        // enforces `expected_owner_uid == Some(0)`).
+        for rejected in [
+            "0 0 4294967295\n",
+            "0 0 65536\n",
+            "0 0 1\n",
+            "0 100000 65536\n",
+            "0 1001 2\n",
+            "0 1001 1\n1 100000 1000\n",
+            "1000 0 1\n",
+            "1000 1000 1\n",
+            "0 1001 0\n",
+            "0 1001 1 extra\n",
+            "0 1001\n",
+            "",
+            "   \n",
+            "garbage\n",
+        ] {
+            assert!(
+                !is_single_uid_unprivileged_userns_in_map(rejected),
+                "uid_map {rejected:?} must fail closed"
+            );
+        }
     }
 }

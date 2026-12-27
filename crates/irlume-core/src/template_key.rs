@@ -54,9 +54,21 @@ pub(crate) fn recovery_dir() -> PathBuf {
         .unwrap_or_else(|_| irlume_common::state_dir().join("recovery"))
 }
 
-/// Cross-process serialization for one user's enrollment, sealed key, and
-/// recovery envelope. The lock pathname is stable and is never replaced or
-/// removed; every acquisition opens it independently so Linux `flock` also
+/// Outcome of a per-account operation bounded by a lock-acquisition deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedOutcome<T> {
+    /// The per-account state lock was acquired within the deadline and the
+    /// operation completed.
+    Completed(T),
+    /// Another thread or process held the per-account state lock for the full
+    /// deadline.
+    Contended,
+}
+
+/// Serializes one account's enrollment, template key, and recovery transitions
+/// across processes. The lock file is created once per account and never
+/// unlinked, so every process flocks the same inode; each call opens its own
+/// file description (Linux flock binds to the open file description), which also
 /// excludes sibling threads in this process.
 pub(crate) struct UserStateLock(std::fs::File);
 
@@ -100,6 +112,31 @@ impl UserStateLock {
         Ok(lock)
     }
 
+    /// Try to acquire the per-account lock within `timeout` using nonblocking
+    /// `flock(LOCK_EX | LOCK_NB)`. Returns `Ok(None)` if the lock remains
+    /// contended until the deadline expires.
+    pub(crate) fn try_acquire_in_bounded(
+        store: EnrollmentStore,
+        user: &str,
+        loading: bool,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Self>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let lock = loop {
+            if let Some(lock) = Self::try_acquire_with_options(user, true, true)? {
+                break lock;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+        };
+        store.require_available(user)?;
+        crate::replacement::settle_interrupted(store, user, loading)?;
+        Ok(Some(lock))
+    }
+
     pub(crate) fn acquire_raw(user: &str) -> Result<Self> {
         Self::acquire_with_creation(user, true)
     }
@@ -109,17 +146,39 @@ impl UserStateLock {
     }
 
     fn acquire_with_options(user: &str, create: bool, nonblocking: bool) -> Result<Self> {
+        Self::try_acquire_with_options(user, create, nonblocking)?.ok_or_else(|| {
+            Error::Io(format!(
+                "lock state transaction for '{user}': resource temporarily unavailable"
+            ))
+        })
+    }
+
+    fn try_acquire_with_options(
+        user: &str,
+        create: bool,
+        nonblocking: bool,
+    ) -> Result<Option<Self>> {
         let dir = key_dir().join(".locks");
         if create {
             let dir_existed = dir.try_exists().unwrap_or(false);
-            std::fs::create_dir_all(&dir).map_err(|error| Error::Io(error.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if !dir_existed {
-                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            if dir_existed {
+                // `.locks` only holds advisory flock files; verify the existing
+                // directory without following symlinks and without re-fsyncing
+                // ancestors (so callers with a mode-0300 state_dir can still
+                // acquire the lock before durable state writes run).
+                #[cfg(unix)]
+                {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(
+                            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                        .open(&dir)
                         .map_err(|error| Error::Io(error.to_string()))?;
                 }
+            } else {
+                irlume_common::create_dir_all_durable_mode(&dir, 0o700)
+                    .map_err(|error| Error::Io(error.to_string()))?;
             }
         }
         let path = dir.join(format!(
@@ -156,13 +215,16 @@ impl UserStateLock {
         // SAFETY: `file` owns this live descriptor and the returned guard keeps
         // it open for the whole state transaction.
         if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if nonblocking && err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
             return Err(Error::Io(format!(
-                "lock state transaction {}: {}",
+                "lock state transaction {}: {err}",
                 path.display(),
-                std::io::Error::last_os_error()
             )));
         }
-        Ok(Self(file))
+        Ok(Some(Self(file)))
     }
 }
 
@@ -1109,6 +1171,7 @@ impl EnrollmentStore {
             Err(e) => return Err(Error::Io(e.to_string())),
         }
         let _state = UserStateLock::acquire_in(self, user, false)?;
+        crate::storage::reject_if_pending_scoped_deletion(self, user)?;
         move_at(
             self.backend(),
             user,
@@ -1117,6 +1180,41 @@ impl EnrollmentStore {
             tpm::move_available,
             tpm::seal,
         )
+    }
+
+    /// Like [`Self::move_template_key`], but bounds waiting on the per-account
+    /// state lock by `timeout` so daemon startup maintenance cannot hang behind
+    /// a held lock.
+    ///
+    /// # Errors
+    /// As [`move_to_stronger_policy`].
+    pub fn try_move_template_key_bounded(
+        self,
+        user: &str,
+        timeout: std::time::Duration,
+    ) -> Result<BoundedOutcome<Option<tpm::MoveGain>>> {
+        self.require_available(user)?;
+        match std::fs::symlink_metadata(self.key_path(user)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BoundedOutcome::Completed(None));
+            }
+            Err(e) => return Err(Error::Io(e.to_string())),
+        }
+        let Some(_state) = UserStateLock::try_acquire_in_bounded(self, user, false, timeout)?
+        else {
+            return Ok(BoundedOutcome::Contended);
+        };
+        crate::storage::reject_if_pending_scoped_deletion(self, user)?;
+        move_at(
+            self.backend(),
+            user,
+            self.key_path(user),
+            tpm::unseal_for_move,
+            tpm::move_available,
+            tpm::seal,
+        )
+        .map(BoundedOutcome::Completed)
     }
 }
 
@@ -1394,7 +1492,8 @@ fn reseal_in(store: EnrollmentStore, user: &str, key: &[u8], uid: Option<u32>) -
         )));
     }
     let dir = store.key_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+    irlume_common::create_dir_all_durable_mode(&dir, 0o700)
+        .map_err(|e| Error::Io(e.to_string()))?;
     let mut env = tpm::seal(key)?;
     env.uid = uid;
     // Through the storage key record, which records a move off the original
@@ -1671,7 +1770,7 @@ fn save_recovery(user: &str, env: &RecoveryEnvelope) -> Result<()> {
 fn save_recovery_in(store: EnrollmentStore, user: &str, env: &RecoveryEnvelope) -> Result<()> {
     let path = store.recovery_path(user);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| Error::Io(e.to_string()))?;
+    irlume_common::create_dir_all_durable_mode(dir, 0o700).map_err(|e| Error::Io(e.to_string()))?;
     let json = serde_json::to_vec_pretty(env).map_err(|e| Error::Protocol(e.to_string()))?;
     // Atomic: replacing a recovery envelope must not corrupt the existing one on
     // a failed write; it is the last-resort backstop after a TPM seal breaks.
@@ -1766,6 +1865,7 @@ impl EnrollmentStore {
     ) -> Result<()> {
         crate::recovery::check_new_passphrase(passphrase)?;
         let _state = UserStateLock::acquire_in(self, user, false)?;
+        crate::storage::reject_if_pending_scoped_deletion(self, user)?;
         check()?;
         setup_recovery_in(
             self,
@@ -1795,6 +1895,7 @@ impl EnrollmentStore {
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let _state = UserStateLock::acquire_in(self, user, false)?;
+        crate::storage::reject_if_pending_scoped_deletion(self, user)?;
         restore_in(self, user, passphrase, |user, key, uid| {
             check()?;
             reseal_in(self, user, key, uid)
@@ -1819,6 +1920,7 @@ impl EnrollmentStore {
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let _state = UserStateLock::acquire_in(self, user, false)?;
+        crate::storage::reject_if_pending_scoped_deletion(self, user)?;
         if let Ok(Some(env)) = stored_recovery(self, user) {
             Account::new(user).require(Record::Recovery, env.uid)?;
         }

@@ -352,8 +352,9 @@ pub fn request_until(req: &Request, deadline: std::time::Instant) -> io::Result<
 /// Send one request within a shared `deadline`, using the standard 5-second
 /// connect cap (`CONNECT_TIMEOUT`).
 ///
-/// The same deadline covers connection, writing, and reading; an expired
-/// deadline fails with `TimedOut` without opening a connection.
+/// The same monotonic deadline covers connection, non-blocking write
+/// (`write_before_deadline`), and reading (`read_reply`); an expired deadline
+/// fails with `TimedOut` without opening a connection.
 ///
 /// # Errors
 /// Returns transport/decoding errors or `TimedOut` when the deadline expires.
@@ -361,14 +362,13 @@ pub fn request_before_deadline(
     req: &Request,
     deadline: std::time::Instant,
 ) -> io::Result<Response> {
+    let _ = observation_remaining(deadline)?;
+    let line = serialize_request(req)?;
     let remaining = observation_remaining(deadline)?;
-    request_with_timeouts_inner(
-        req,
-        remaining.min(CONNECT_TIMEOUT),
-        remaining,
-        None,
-        Some(deadline),
-    )
+    let stream = connect_with_timeout(&socket_path(), remaining.min(CONNECT_TIMEOUT))
+        .map_err(map_connect_failure)?;
+    write_before_deadline(&stream, &line, deadline)?;
+    read_reply(&stream, req, None, deadline)
 }
 
 /// Send `req` with the ordinary bounded connect, then give the write and the
@@ -931,20 +931,155 @@ fn read_response_line(mut src: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 
 /// `UnixStream::connect` has no timeout, so a stalled listener (backlog full /
-/// `accept()` stuck) would hang the caller. Connect on a detached helper thread
-/// and give up after `timeout`.
+/// `accept()` stuck) would hang the caller. Connect with a nonblocking socket
+/// bounded by `timeout` so timed-out probes never leak detached threads or
+/// descriptors.
 fn connect_with_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let p = path.to_path_buf();
-    std::thread::spawn(move || {
-        let _ = tx.send(UnixStream::connect(&p));
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(_) => Err(io::Error::new(
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: all-zero unused address bytes are valid for `sockaddr_un`.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in address.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+
+    // SAFETY: `socket` takes constants and returns a new owned descriptor on success.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is newly created above and exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let timed_out = || {
+        io::Error::new(
             io::ErrorKind::TimedOut,
             "timed out connecting to irlumed socket",
-        )),
+        )
+    };
+    let mut backoff = Duration::from_millis(2);
+
+    loop {
+        // SAFETY: `address` contains `len` initialized bytes and `fd` stays open.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                len as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EISCONN) => break,
+            Some(libc::EINTR) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+            }
+            Some(libc::EINPROGRESS | libc::EALREADY) => {
+                if wait_for_connect(&fd, deadline)? {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(remaining.min(backoff));
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+            // On Linux AF_UNIX, a full accept backlog returns EAGAIN immediately
+            // on O_NONBLOCK without queuing an async connect, leaving the client
+            // socket unconnected for retry until the deadline expires.
+            Some(libc::EAGAIN) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(remaining.min(backoff));
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+            _ => return Err(err),
+        }
+    }
+
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// Wait on `poll(POLLOUT)` + `SO_ERROR` after `EINPROGRESS`. Returns `Ok(true)`
+/// when connected, `Ok(false)` on transient `EAGAIN` retry, or an error.
+fn wait_for_connect(fd: &std::os::fd::OwnedFd, deadline: std::time::Instant) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out connecting to irlumed socket",
+            ));
+        }
+        let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for the duration of `poll`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out connecting to irlumed socket",
+            ));
+        }
+        let mut so_error: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is open and `so_error`/`opt_len` match `SO_ERROR`'s `c_int` ABI.
+        let gso = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                std::ptr::from_mut(&mut so_error).cast(),
+                &mut opt_len,
+            )
+        };
+        if gso != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return match so_error {
+            0 => Ok(true),
+            libc::EAGAIN => Ok(false),
+            code => Err(io::Error::from_raw_os_error(code)),
+        };
     }
 }
 
@@ -1997,6 +2132,176 @@ mod tests {
             libc::close(fd)
         };
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn repeated_connect_timeouts_do_not_leak_threads_or_fds() {
+        let _g = testenv::lock();
+        let path = sock("no-leak");
+        // SAFETY: creating an AF_UNIX stream socket with constant flags.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        // SAFETY: zeroed sockaddr_un is valid.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        assert!(bytes.len() < addr.sun_path.len());
+        for (i, b) in bytes.iter().enumerate() {
+            addr.sun_path[i] = *b as libc::c_char;
+        }
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        // SAFETY: addr is initialized for `len` bytes and fd is open.
+        let bind_rc =
+            unsafe { libc::bind(fd, std::ptr::from_ref(&addr).cast(), len as libc::socklen_t) };
+        assert_eq!(bind_rc, 0);
+        // SAFETY: fd is bound and open.
+        let listen_rc = unsafe { libc::listen(fd, 1) };
+        assert_eq!(listen_rc, 0);
+
+        // Fill the backlog synchronously with nonblocking sockets kept alive here.
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            match connect_with_timeout(&path, Duration::from_millis(5)) {
+                Ok(s) => fillers.push(s),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("unexpected filler connect error: {e}"),
+            }
+        }
+        assert!(
+            connect_with_timeout(&path, Duration::from_millis(5))
+                .expect_err("backlog should be saturated")
+                .kind()
+                == io::ErrorKind::TimedOut
+        );
+
+        // Count only socket descriptors and process threads across 64 timed-out connects
+        // so unrelated files opened concurrently by other unit tests or llvm-cov cannot
+        // flake the assertion, while a real per-timeout socket/thread leak adds +64.
+        let open_sockets = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    std::fs::read_link(entry.path())
+                        .ok()
+                        .and_then(|target| target.into_os_string().into_string().ok())
+                        .is_some_and(|s| s.starts_with("socket:["))
+                })
+                .count()
+        };
+        let thread_count = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|rest| rest.trim().parse().ok())
+                .unwrap()
+        };
+        let sockets_before = open_sockets();
+        let threads_before = thread_count();
+        for _ in 0..64 {
+            let err = connect_with_timeout(&path, Duration::from_millis(2)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+        let sockets_after = open_sockets();
+        let threads_after = thread_count();
+        assert!(
+            sockets_after < sockets_before + 32,
+            "timed-out connects leaked sockets: before={sockets_before}, after={sockets_after}"
+        );
+        assert!(
+            threads_after < threads_before + 32,
+            "timed-out connects leaked threads: before={threads_before}, after={threads_after}"
+        );
+
+        // Accepting one queued connection unblocks a subsequent connect before its deadline.
+        let path_for_accept = path.clone();
+        let accept_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            // SAFETY: fd stays open until accept_thread joins.
+            let accepted = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            let _ = path_for_accept;
+            if accepted >= 0 {
+                // SAFETY: accepted is a new fd returned by accept().
+                unsafe { libc::close(accepted) };
+            }
+        });
+        let connected = connect_with_timeout(&path, Duration::from_millis(400))
+            .expect("connect should succeed once backlog drains");
+        drop(connected);
+        accept_thread.join().unwrap();
+        drop(fillers);
+        // SAFETY: fd is owned exclusively by this test and no thread uses it anymore.
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn request_before_deadline_enforces_shared_deadline_across_connect_write_and_read() {
+        let _env = crate::testenv::lock();
+        let dir = crate::testenv::short_socket_dir("req-dl", "missing.sock".len());
+        let missing = dir.path().join("missing.sock");
+        let prev = std::env::var_os("IRLUME_SOCKET");
+        std::env::set_var("IRLUME_SOCKET", &missing);
+
+        // 1. An already-expired deadline must return TimedOut without attempting
+        // to connect (otherwise connecting to `missing` would return NotFound).
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let err = request_before_deadline(&Request::Ping, expired).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 2. A healthy listener replying before the deadline succeeds.
+        let sock = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &sock);
+        let fast_server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            let reply = serde_json::to_string(&Response::Pong).unwrap();
+            conn.write_all(reply.as_bytes()).unwrap();
+            conn.write_all(b"\n").unwrap();
+            listener
+        });
+        let resp = request_before_deadline(
+            &Request::Ping,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .expect("fast reply before deadline must succeed");
+        assert!(matches!(resp, Response::Pong));
+        let listener = fast_server.join().unwrap();
+
+        // 3. A slow-replying peer that drip-feeds partial bytes past the shared
+        // deadline must fail with TimedOut promptly near the deadline.
+        let slow_server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            // Send a partial JSON byte every 35ms without completing the newline.
+            for _ in 0..10 {
+                if conn.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = request_before_deadline(&Request::Ping, started + Duration::from_millis(120))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shared deadline must bound slow partial reads, elapsed={elapsed:?}"
+        );
+        slow_server.join().unwrap();
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+            None => std::env::remove_var("IRLUME_SOCKET"),
+        }
     }
 
     #[test]

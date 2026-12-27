@@ -146,6 +146,7 @@ fn optional_file_digest(path: &Path) -> Result<Option<String>, CommitError> {
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), CommitError> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    irlume_common::create_dir_all_durable(dir).map_err(|e| CommitError::Io(e.to_string()))?;
     let temp = super::staging_path(path, super::COMMIT_STAGING_TAG);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -235,6 +236,8 @@ pub fn prepare_in(
     store
         .require_available(&user)
         .map_err(|error| CommitError::Io(error.to_string()))?;
+    crate::storage::reject_if_pending_scoped_deletion(store, &user)
+        .map_err(|error| CommitError::Io(error.to_string()))?;
     let prepared = if crate::template_key::tpm_reachable() {
         crate::template_key::with_camera_store_key(
             store,
@@ -243,6 +246,7 @@ pub fn prepare_in(
                 crate::storage::key_is_another_accounts_in(store, user, key, account)
             },
             |key, state| {
+                crate::storage::reject_if_pending_scoped_deletion(store, &user)?;
                 Ok(prepare_with_key_context(
                     secondary_path,
                     new_store,
@@ -318,7 +322,8 @@ fn prepare_with_intent_key(
     // Writers create the store's directory before publication (the fixed
     // location sits in a `cameras/` subdirectory legacy code never made).
     if let Some(parent) = secondary_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CommitError::Io(e.to_string()))?;
+        irlume_common::create_dir_all_durable(parent)
+            .map_err(|e| CommitError::Io(e.to_string()))?;
     }
     use base64::Engine as _;
     let intent = CommitIntent {
@@ -424,6 +429,7 @@ impl PreparedSecondaryCommit {
             ));
         }
         let state = crate::template_key::UserStateLock::acquire_in(self.namespace, user, false)?;
+        crate::storage::reject_if_pending_scoped_deletion(self.namespace, user)?;
         if let Some((path, digest)) = &self.key_context {
             let unchanged = path == &self.namespace.key_path(user)
                 && std::fs::read(path)
@@ -604,6 +610,8 @@ pub fn resolve_in(
         Err(error) => Err(CommitError::Io(error.to_string())),
         Ok(_) => {
             let _state = crate::template_key::UserStateLock::acquire_in(store, user, true)
+                .map_err(|error| CommitError::Io(error.to_string()))?;
+            crate::storage::reject_if_pending_scoped_deletion(store, user)
                 .map_err(|error| CommitError::Io(error.to_string()))?;
             resolve_at(&path)
         }

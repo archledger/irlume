@@ -161,17 +161,17 @@ pub(crate) fn begin(store: EnrollmentStore, user: &str, key: Option<&[u8]>) -> R
             path.display()
         ))
     };
+    let dir = store.key_dir();
+    irlume_common::create_dir_all_durable_mode(&dir, 0o700)
+        .map_err(|error| refused(error.to_string()))?;
     match irlume_common::write_atomic_reporting(&path, &bytes, 0o600) {
         // The template-key directory may have just been created (the state
         // lock creates it on a host without a TPM): its own entry must last
         // too, or the record goes with it.
-        Ok(irlume_common::AtomicWrite::Durable) => {
-            let dir = store.key_dir();
-            sync_parent(&dir).map_err(|error| {
-                let _ = std::fs::remove_file(&path);
-                refused(error.to_string())
-            })
-        }
+        Ok(irlume_common::AtomicWrite::Durable) => sync_parent(&dir).map_err(|error| {
+            let _ = std::fs::remove_file(&path);
+            refused(error.to_string())
+        }),
         Ok(irlume_common::AtomicWrite::VisibleNotDurable(error)) => {
             // Nothing is replaced yet: a record that stays is settled as a
             // replacement that published nothing.

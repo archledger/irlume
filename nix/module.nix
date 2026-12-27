@@ -465,6 +465,7 @@ in
       # Private host-local prepacked ONNX model cache (ADR-0047).
       "d /var/cache/irlume ~0700 root root -"
       "d /run/lock/irlume 2751 root video -"
+      "f /run/lock/irlume-pam.lock 0600 root root -"
     ];
 
     # systemd owns the socket, so it exists from sockets.target onward rather
@@ -509,6 +510,7 @@ in
         ExecStart = "${cfg.package}/bin/irlumed";
         Restart = "on-failure";
         RestartSec = 2;
+        RestartPreventExitStatus = 75;
         # Cap the stop wait so a rebuild-switch restart cannot stall (the socket
         # loop exits promptly on SIGTERM; captures open and drop the device per
         # request, so no long-held camera handle).

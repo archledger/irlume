@@ -97,6 +97,15 @@ impl EnrollmentStore {
         storage::list_users_at(&self.primary_dir())
     }
 
+    /// Fallible immediate-root discovery for this backend only.
+    ///
+    /// # Errors
+    /// Returns any I/O error other than `NotFound` when opening this
+    /// backend's primary enrollment directory or reading its entries.
+    pub fn try_list_users(self) -> std::io::Result<Vec<String>> {
+        storage::try_list_users_at(&self.primary_dir())
+    }
+
     fn require_layout(self, user: &str) -> Result<()> {
         check_account_name(user)?;
         if self.0 == Backend::LiteRt {
@@ -363,7 +372,7 @@ impl EnrollmentStore {
             if bytes.len() > MAX_REMOVAL_RECORD {
                 return Err(marker_refusal(RemovalCause::Unreadable));
             }
-            fs::create_dir_all(irlume_common::state_dir())
+            irlume_common::create_dir_all_durable(&irlume_common::state_dir())
                 .map_err(|_| refusal(RemovalCause::Storage, Artifact::Layout))?;
             match irlume_common::write_atomic_reporting(&marker, &bytes, 0o600)
                 .map_err(|_| marker_refusal(RemovalCause::Storage))?
@@ -536,16 +545,40 @@ impl EnrollmentStore {
                     let Some(digest) = file_digest(&stage, Artifact::Stage)? else {
                         return Err(refusal(RemovalCause::Unreadable, Artifact::Stage));
                     };
-                    if !files.iter().any(|(path, hash)| {
-                        path.parent() == stage.parent()
-                            && *hash == digest
-                            && is_atomic_stage_of(path, &stage)
-                    }) {
+                    let verified_deleting_stage = is_atomic_stage_of(&paths[6], &stage)
+                        && is_verified_pending_deletion_stage(&stage, user, uid)?;
+                    if !verified_deleting_stage
+                        && !files.iter().any(|(path, hash)| {
+                            path.parent() == stage.parent()
+                                && *hash == digest
+                                && is_atomic_stage_of(path, &stage)
+                        })
+                    {
                         return Err(refusal(RemovalCause::Ownership, Artifact::Stage));
                     }
                     files.push((stage, digest));
                 }
                 return Ok(files);
+            }
+            if files.is_empty() && !stages.is_empty() {
+                let mut verified = Vec::with_capacity(stages.len());
+                let mut all_verified_deleting = true;
+                for stage in &stages {
+                    if !is_atomic_stage_of(&paths[6], stage) {
+                        all_verified_deleting = false;
+                        break;
+                    }
+                    if !is_verified_pending_deletion_stage(stage, user, uid)? {
+                        return Err(refusal(RemovalCause::Ownership, Artifact::Stage));
+                    }
+                    let Some(digest) = file_digest(stage, Artifact::Stage)? else {
+                        return Err(refusal(RemovalCause::Unreadable, Artifact::Stage));
+                    };
+                    verified.push((stage.clone(), digest));
+                }
+                if all_verified_deleting {
+                    return Ok(verified);
+                }
             }
             let artifact = REMOVAL_ARTIFACTS
                 .into_iter()
@@ -613,26 +646,40 @@ impl EnrollmentStore {
             }
         }
         // A staged byte-for-byte copy of a proved artifact is attributable.
+        // A verified same-UID pending-deletion staging file is also attributable.
         // A different staged file can be from another UID's interrupted write.
         for stage in stages {
             let Some(digest) = file_digest(&stage, Artifact::Stage)? else {
                 return Err(refusal(RemovalCause::Unreadable, Artifact::Stage));
             };
-            if !files.iter().any(|(path, hash)| {
-                path.parent() == stage.parent()
-                    && *hash == digest
-                    && (is_atomic_stage_of(path, &stage)
-                        || stage.file_name().is_some_and(|name| {
-                            crate::multi_camera::is_staging_file_of(&paths[1], name)
-                                && (path == &paths[0] || path == &paths[1])
-                        }))
-            }) {
+            let verified_deleting_stage = is_atomic_stage_of(&paths[6], &stage)
+                && is_verified_pending_deletion_stage(&stage, user, uid)?;
+            if !verified_deleting_stage
+                && !files.iter().any(|(path, hash)| {
+                    path.parent() == stage.parent()
+                        && *hash == digest
+                        && (is_atomic_stage_of(path, &stage)
+                            || stage.file_name().is_some_and(|name| {
+                                crate::multi_camera::is_staging_file_of(&paths[1], name)
+                                    && (path == &paths[0] || path == &paths[1])
+                            }))
+                })
+            {
                 return Err(refusal(RemovalCause::Ownership, Artifact::Stage));
             }
             files.push((stage, digest));
         }
         Ok(files)
     }
+}
+
+/// Confirm that a leftover `.<user>.deleting.tmp.<pid>.<seq>` staging file
+/// parses cleanly as a `PendingScopedDeletion` belonging to `(user, uid)`.
+fn is_verified_pending_deletion_stage(stage: &Path, user: &str, uid: u32) -> Result<bool> {
+    let staged = storage::read_pending_scoped_deletion(stage)
+        .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Stage))?
+        .ok_or_else(|| refusal(RemovalCause::Unreadable, Artifact::Stage))?;
+    Ok(staged.uid == Some(uid) && staged.user.as_deref().is_none_or(|u| u == user))
 }
 
 fn removal_stages(paths: &[PathBuf; 7]) -> Result<Vec<PathBuf>> {
@@ -657,7 +704,7 @@ fn removal_stages(paths: &[PathBuf; 7]) -> Result<Vec<PathBuf>> {
     Ok(stages)
 }
 
-fn is_atomic_stage_of(target: &Path, stage: &Path) -> bool {
+pub(crate) fn is_atomic_stage_of(target: &Path, stage: &Path) -> bool {
     if target.parent() != stage.parent() {
         return false;
     }
@@ -1287,5 +1334,79 @@ mod tests {
             .expect("owning UID cleans up interrupted scoped deletion");
         assert!(!marker.exists(), "pending scoped marker must be removed");
         assert!(!recovery.exists(), "remaining recovery must be removed");
+    }
+
+    #[test]
+    fn crashed_deleting_stage_does_not_block_delete_all_face_data_for_same_uid() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _fixture = Fixture::new("backend-deleting-stage-cleanup");
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+
+        // Simulate a crashed write_pending_scoped_deletion leaving a temp file
+        // behind after all authoritative files and `<user>.deleting` are gone.
+        let marker = storage::scoped_deletion_record_path(hybrid, USER);
+        let stage = marker
+            .parent()
+            .unwrap()
+            .join(format!(".{USER}.deleting.tmp.99999.0"));
+        let staged = storage::PendingScopedDeletion {
+            enrollment: true,
+            camera_store: false,
+            profile: Some("default".into()),
+            uid: Some(UID),
+            user: Some(USER.into()),
+        };
+        fs::write(&stage, serde_json::to_vec(&staged).unwrap()).unwrap();
+
+        // A different UID must still be refused before touching the staging file.
+        {
+            let _other = account::remember(USER, UID + 1);
+            hybrid
+                .delete_account_enrollments(USER)
+                .expect_err("foreign UID must not delete another UID's deleting stage");
+            assert!(stage.is_file());
+        }
+
+        // The owning UID cleans up the leftover staging file instead of failing Orphaned.
+        hybrid
+            .delete_account_enrollments(USER)
+            .expect("owning UID must clean up leftover deleting stage");
+        assert!(!stage.exists(), "leftover deleting stage must be removed");
+
+        // An unbound (missing uid) deleting stage must also be refused when
+        // the account has a known current UID.
+        let unbound_stage = marker
+            .parent()
+            .unwrap()
+            .join(format!(".{USER}.deleting.tmp.99999.2"));
+        let unbound = storage::PendingScopedDeletion {
+            enrollment: true,
+            camera_store: false,
+            profile: Some("default".into()),
+            uid: None,
+            user: Some(USER.into()),
+        };
+        fs::write(&unbound_stage, serde_json::to_vec(&unbound).unwrap()).unwrap();
+        hybrid
+            .delete_account_enrollments(USER)
+            .expect_err("unbound deleting stage must be refused when account uid is known");
+        assert!(unbound_stage.is_file());
+        fs::remove_file(&unbound_stage).unwrap();
+
+        // An unverifiable (corrupt) deleting stage must still be refused.
+        let corrupt_stage = marker
+            .parent()
+            .unwrap()
+            .join(format!(".{USER}.deleting.tmp.99999.1"));
+        fs::write(&corrupt_stage, b"{not valid json").unwrap();
+        hybrid
+            .delete_account_enrollments(USER)
+            .expect_err("corrupt deleting stage must remain refused");
+        assert!(corrupt_stage.is_file());
+        fs::remove_file(&corrupt_stage).unwrap();
     }
 }

@@ -1602,8 +1602,17 @@ fn main() {
     let socket_identity = match capture_socket_identity(&listener, &socket) {
         Ok(id) => id,
         Err(e) => {
-            jout_err!("irlumed: {e}; refusing to run without socket watchdog");
-            std::process::exit(1);
+            let code = socket_identity_error_exit_code(&e, socket_activated());
+            if code == EXIT_SOCKET_ACTIVATED_STALE {
+                jout_err!(
+                    "irlumed: inherited socket {socket} is unusable ({e}); exiting with status \
+                     {EXIT_SOCKET_ACTIVATED_STALE} to avoid a restart loop against a stale \
+                     socket unit fd (run `systemctl restart irlumed.socket irlumed.service`)"
+                );
+            } else {
+                jout_err!("irlumed: {e}; refusing to run without socket watchdog");
+            }
+            std::process::exit(code);
         }
     };
     // The mode goes on with the bind, not at the accept loop: a socket that
@@ -1706,13 +1715,16 @@ fn main() {
         let startup_handle = std::thread::Builder::new()
             .name("irlume-startup".into())
             .spawn(move || {
+            let _startup_watchdog = StartupProgress::begin();
             // ADR-0032 §4.1.5 daemon-start sweep: runs off the early socket
             // bind path and before any engine or split management request.
             sweep_split_artifacts_at_startup();
+            note_startup_progress();
             // Descriptor monitoring is independent of model readiness, but its
             // initialization must not delay the already-bound accept loop.
             // LiveStatus only copies an existing publication; it never starts it.
             irlume_auth::initialize_camera_monitor();
+            note_startup_progress();
             // Persistent systemd-logind monitor for LidClosed + PrepareForSleep
             // (skips D-Bus when IRLUME_IGNORE_LID_STATE=1 or IRLUME_LOGIND_MONITOR=0).
             lid_state::start_monitor(std::sync::Arc::new(|| {
@@ -1884,21 +1896,27 @@ fn main() {
                 rgb_dev,
                 ir_dev,
             };
-            let build_engine = move |models: Option<CoreModels>| {
-                let heartbeat: Option<&dyn Fn()> =
-                    models.is_none().then_some(&note_worker_progress as &dyn Fn());
-                let built =
-                    backend_payload::build_selected(&engine_config, selection, models, heartbeat)?;
-                if built.0.profile_selection() != selection {
-                    return Err(irlume_common::Error::Policy(
-                        "constructed inference engine does not match the applied selection".into(),
-                    ));
-                }
-                Ok(built)
-            };
+            let build_engine_with_heartbeat =
+                move |models: Option<CoreModels>, heartbeat: &dyn Fn()| {
+                    let built = backend_payload::build_selected(
+                        &engine_config,
+                        selection,
+                        models,
+                        Some(heartbeat),
+                    )?;
+                    if built.0.profile_selection() != selection {
+                        return Err(irlume_common::Error::Policy(
+                            "constructed inference engine does not match the applied selection"
+                                .into(),
+                        ));
+                    }
+                    Ok(built)
+                };
             // Bits are published before the socket binds (bind happens after the
             // models load), so no connection can observe the default EngineBits.
-            let engine = match verified_models.and_then(&build_engine) {
+            let engine = match verified_models
+                .and_then(|models| build_engine_with_heartbeat(models, &note_startup_progress))
+            {
                 Ok((e, rgb_pad_status, ir_pad_status)) => {
                     jout_info!(
                         "irlumed: IR adapter {}",
@@ -1949,34 +1967,12 @@ fn main() {
             // raw or adapted; the live pipeline cannot safely retag it. Keep
             // the existing sweep marker to avoid repeated TPM unseals (#249).
             // The marker only skips notices; matching always checks tags.
+            note_startup_progress();
             let ir_space = engine.ir_space();
             let store = engine.enrollment_store();
             let sweep_needed = !store.retag_done_for(ir_space);
             if sweep_needed {
-                let mut all_swept = true;
-                for user in store.list_users() {
-                    match store.load(&user) {
-                        Ok(Some(enr)) => {
-                            let stale = enr.stale_ir_scans(ir_space);
-                            if stale > 0 && enr.usable_ir_scans(ir_space) == 0 {
-                                jout_notice!(
-                                    "irlumed: NOTE for '{user}': {stale} IR template(s) have an \
-                                     unknown or different IR pipeline and cannot match. \
-                                     RGB templates are preserved; run `irlume enroll` to capture \
-                                     fresh scans into your existing profile for dark/dim login."
-                                );
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            jout_warn!(
-                                "irlumed: could not read '{user}' during the IR compatibility \
-                                 sweep ({e}); leaving the sweep owed"
-                            );
-                            all_swept = false;
-                        }
-                    }
-                }
+                let all_swept = run_startup_ir_sweep(store, ir_space, STARTUP_ACCOUNT_LOCK_TIMEOUT);
                 if all_swept {
                     store.mark_retag_done(ir_space);
                 } else {
@@ -2085,38 +2081,60 @@ fn main() {
             // policy files and the storage-key record are read, so an ordinary
             // start does no TPM work here.
             if startup_tpm_reachable() {
-                for user in store.list_users() {
-                    match store.move_template_key(&user) {
-                        Ok(Some(gain)) => {
-                            let gained = gain.describe();
-                            if matches!(
-                                gain,
-                                irlume_core::tpm::MoveGain::StrongerPolicy
-                            ) {
-                                // Same kind of storage key: an older release
-                                // can still open the envelope, so no
-                                // downgrade warning belongs on this move.
-                                jout_notice!(
-                                    "irlumed: moved the template key of '{user}' to {gained}"
-                                );
-                            } else {
-                                jout_notice!(
-                                    "irlumed: moved the template key of '{user}' to {gained}; \
-                                     a release from before the DA-exempt storage key cannot \
-                                     open it after this move; irlume recovery restore or a \
-                                     re-enrollment reseals it (ADR-0034 section 5)"
-                                );
+                note_startup_progress();
+                match store.try_list_users() {
+                    Ok(users) => {
+                        for user in users {
+                            note_startup_progress();
+                            match store
+                                .try_move_template_key_bounded(&user, STARTUP_ACCOUNT_LOCK_TIMEOUT)
+                            {
+                                Ok(irlume_core::template_key::BoundedOutcome::Completed(Some(
+                                    gain,
+                                ))) => {
+                                    let gained = gain.describe();
+                                    if matches!(
+                                        gain,
+                                        irlume_core::tpm::MoveGain::StrongerPolicy
+                                    ) {
+                                        // Same kind of storage key: an older release
+                                        // can still open the envelope, so no
+                                        // downgrade warning belongs on this move.
+                                        jout_notice!(
+                                            "irlumed: moved the template key of '{user}' to {gained}"
+                                        );
+                                    } else {
+                                        jout_notice!(
+                                            "irlumed: moved the template key of '{user}' to {gained}; \
+                                             a release from before the DA-exempt storage key cannot \
+                                             open it after this move; irlume recovery restore or a \
+                                             re-enrollment reseals it (ADR-0034 section 5)"
+                                        );
+                                    }
+                                }
+                                Ok(irlume_core::template_key::BoundedOutcome::Completed(None)) => {}
+                                Ok(irlume_core::template_key::BoundedOutcome::Contended) => {
+                                    jout_warn!(
+                                        "irlumed: per-account lock for '{user}' was busy during \
+                                         startup template-key migration; leaving its envelope \
+                                         unchanged until the next start"
+                                    );
+                                }
+                                Err(e) => jout_warn!(
+                                    "irlumed: could not move the template key of '{user}' to a stronger \
+                                     TPM policy or irlume's DA-exempt storage key ({e}); its envelope \
+                                     was not changed"
+                                ),
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => jout_warn!(
-                            "irlumed: could not move the template key of '{user}' to a stronger \
-                             TPM policy or irlume's DA-exempt storage key ({e}); its envelope \
-                             was not changed"
-                        ),
                     }
+                    Err(e) => jout_warn!(
+                        "irlumed: could not list enrolled accounts for startup template-key \
+                         migration ({e}); envelopes will be checked again at the next start"
+                    ),
                 }
             }
+            note_startup_progress();
 
             // After the moves, count the envelopes still under the original
             // storage key and keep the record of its use, then retire the
@@ -2203,11 +2221,22 @@ fn main() {
                                     warned_transient = false;
                                 }
                                 SocketWatchStatus::ReplacedOrGone => {
-                                    jout_err!(
-                                        "irlumed: socket {} vanished or was replaced; exiting for a clean re-bind",
-                                        expected_socket.path.display()
-                                    );
-                                    std::process::exit(1);
+                                    if socket_activated() {
+                                        jout_err!(
+                                            "irlumed: socket {} vanished or was replaced under \
+                                             socket activation; exiting with status \
+                                             {EXIT_SOCKET_ACTIVATED_STALE} to avoid a restart loop \
+                                             against the stale socket unit fd (run `systemctl \
+                                             restart irlumed.socket irlumed.service`)",
+                                            expected_socket.path.display()
+                                        );
+                                    } else {
+                                        jout_err!(
+                                            "irlumed: socket {} vanished or was replaced; exiting for a clean re-bind",
+                                            expected_socket.path.display()
+                                        );
+                                    }
+                                    std::process::exit(socket_loss_exit_code(socket_activated()));
                                 }
                                 SocketWatchStatus::TransientError(err) => {
                                     if !warned_transient {
@@ -2366,6 +2395,13 @@ fn main() {
                             let abandon_reason = link.released();
                             arbiter.finish(job.class, job.uid);
                             let panicked = outcome.is_err();
+                            // Capture the selected camera BEFORE rebuilding the
+                            // engine replaces `engine` with a fresh instance.
+                            let panicked_camera = if panicked {
+                                engine.last_request_camera()
+                            } else {
+                                None
+                            };
                             let resp = match outcome {
                                 Ok(resp) => resp,
                                 Err(_) => {
@@ -2395,6 +2431,9 @@ fn main() {
                                     // recovery itself as a wedge and have
                                     // systemd kill the daemon MID-REBUILD.
                                     note_worker_progress();
+                                    let build_engine = |models| {
+                                        build_engine_with_heartbeat(models, &note_worker_progress)
+                                    };
                                     match backend_payload::rebuild_after_panic(selection, &worker_ready, || build_engine(None)) {
                                         Ok((fresh, rgb_pad_status, ir_pad_status)) => {
                                             // The rebuild bound the startup pair.
@@ -2433,6 +2472,7 @@ fn main() {
                             // no reply took yet is filed as the synthetic failure.
                             // A decision delivered early carries its own filing.
                             if panicked {
+                                delivery.update_camera(panicked_camera);
                                 if let Some((attempt, scope)) = delivery.attempt.take() {
                                     note_engine_error(&irlume_common::Error::Protocol(
                                         "request handler panicked".into(),
@@ -2516,31 +2556,7 @@ fn main() {
     // descriptors one peer can pin; past it, connections are closed immediately.
     const REFUSAL_PENALTY: std::time::Duration = std::time::Duration::from_millis(250);
     const MAX_PENALTY_BOX: usize = 64;
-    // Shared with a janitor thread, because draining only when the NEXT
-    // connection arrives is wrong in exactly the case that matters. `accept`
-    // blocks, so if the last connection to arrive is the one being held, nothing
-    // wakes to release it: a throttled uid's own lock screen would sit until
-    // some other client happened to connect, and PAM would wait out its whole
-    // read timeout instead of the 250ms this is supposed to cost. One thread for
-    // the daemon's lifetime, not one per held connection.
-    let penalty_box: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, std::time::Instant)>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    {
-        let box_ref = std::sync::Arc::clone(&penalty_box);
-        let _ = std::thread::Builder::new()
-            .name("irlume-penalty".into())
-            .spawn(move || loop {
-                std::thread::sleep(REFUSAL_PENALTY / 2);
-                let now = std::time::Instant::now();
-                let mut held = match box_ref.lock() {
-                    Ok(h) => h,
-                    Err(e) => e.into_inner(),
-                };
-                // Dropping the stream closes it, which is the moment the
-                // client's blocked read returns.
-                held.retain(|(_, until)| now < *until);
-            });
-    }
+    let penalty_box = PenaltyBox::start(REFUSAL_PENALTY, MAX_PENALTY_BOX);
 
     let mut consecutive_accept_errors: u32 = 0;
     let fatal_listener_error = loop {
@@ -2559,15 +2575,7 @@ fn main() {
                 // daemon still burned 206% of a core. Holding costs a file
                 // descriptor and no thread, no parse and no arbiter round trip.
                 if peer_uid.is_some_and(refusal_throttled) {
-                    let mut held = match penalty_box.lock() {
-                        Ok(h) => h,
-                        Err(e) => e.into_inner(),
-                    };
-                    if held.len() < MAX_PENALTY_BOX {
-                        held.push((stream, std::time::Instant::now() + REFUSAL_PENALTY));
-                    }
-                    // Over the cap the stream is dropped here, bounding the
-                    // descriptors one abusive peer can pin.
+                    penalty_box.hold(stream);
                     continue;
                 }
                 // A connection holds its slot from accept until its thread
@@ -2714,10 +2722,324 @@ enum SocketWatchStatus {
     TransientError(std::io::Error),
 }
 
+/// Dedicated exit code when a systemd socket-activated listener fd no longer
+/// matches its socket path on disk (deleted or replaced). Listed in
+/// `RestartPreventExitStatus=75` in `packaging/systemd/irlumed.service` so
+/// systemd does not crash-loop `irlumed.service` against the same stale fd
+/// held by `irlumed.socket`.
+const EXIT_SOCKET_ACTIVATED_STALE: i32 = 75;
+
+const fn socket_loss_exit_code(is_socket_activated: bool) -> i32 {
+    if is_socket_activated {
+        EXIT_SOCKET_ACTIVATED_STALE
+    } else {
+        1
+    }
+}
+
+/// Bounded penalty box for throttled connections. Shared with a janitor thread
+/// so held connections close on expiry even when no later client arrives. If
+/// spawning the janitor fails, holding is disabled so sockets close immediately
+/// instead of leaking descriptors permanently.
+struct PenaltyBox {
+    held: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, std::time::Instant)>>>,
+    hold_duration: std::time::Duration,
+    max_held: usize,
+    active: bool,
+}
+
+impl PenaltyBox {
+    fn start(hold_duration: std::time::Duration, max_held: usize) -> Self {
+        Self::start_with(hold_duration, max_held, |task| {
+            std::thread::Builder::new()
+                .name("irlume-penalty".into())
+                .spawn(task)
+                .map(|_| ())
+        })
+    }
+
+    fn start_with(
+        hold_duration: std::time::Duration,
+        max_held: usize,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Self {
+        let held: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, std::time::Instant)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let box_ref = std::sync::Arc::clone(&held);
+        let active = match spawn(Box::new(move || loop {
+            std::thread::sleep(hold_duration / 2);
+            let now = std::time::Instant::now();
+            let mut entries = match box_ref.lock() {
+                Ok(h) => h,
+                Err(e) => e.into_inner(),
+            };
+            entries.retain(|(_, until)| now < *until);
+        })) {
+            Ok(()) => true,
+            Err(e) => {
+                jout_warn!(
+                    "irlumed: could not start penalty-box janitor thread ({e}); \
+                     closing throttled connections immediately instead of retaining sockets"
+                );
+                false
+            }
+        };
+        Self {
+            held,
+            hold_duration,
+            max_held,
+            active,
+        }
+    }
+
+    fn hold(&self, stream: UnixStream) {
+        if !self.active {
+            drop(stream);
+            return;
+        }
+        let mut held = match self.held.lock() {
+            Ok(h) => h,
+            Err(e) => e.into_inner(),
+        };
+        if held.len() < self.max_held {
+            held.push((stream, std::time::Instant::now() + self.hold_duration));
+        }
+    }
+}
+
+/// Per-account lock budget during daemon startup maintenance (IR compatibility
+/// sweep and template-key policy moves) so a held account lock cannot wedge
+/// startup behind a blocking `flock`.
+const STARTUP_ACCOUNT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Upper bound for startup supervision before declaring a wedged startup thread
+/// abnormal. Generous for cold ONNX loads while bounding true deadlocks.
+const STARTUP_SUPERVISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn run_startup_ir_sweep(
+    store: irlume_core::backend_enrollment::EnrollmentStore,
+    ir_space: &str,
+    lock_timeout: std::time::Duration,
+) -> bool {
+    let users = match store.try_list_users() {
+        Ok(users) => users,
+        Err(e) => {
+            jout_warn!(
+                "irlumed: could not list enrolled accounts during the IR compatibility \
+                 sweep ({e}); leaving the sweep owed"
+            );
+            return false;
+        }
+    };
+    let mut all_swept = true;
+    for user in users {
+        note_startup_progress();
+        match store.try_load_bounded(&user, lock_timeout) {
+            Ok(irlume_core::template_key::BoundedOutcome::Completed(Some(enr))) => {
+                let stale = enr.stale_ir_scans(ir_space);
+                if stale > 0 && enr.usable_ir_scans(ir_space) == 0 {
+                    jout_notice!(
+                        "irlumed: NOTE for '{user}': {stale} IR template(s) have an \
+                         unknown or different IR pipeline and cannot match. \
+                         RGB templates are preserved; run `irlume enroll` to capture \
+                         fresh scans into your existing profile for dark/dim login."
+                    );
+                }
+            }
+            Ok(irlume_core::template_key::BoundedOutcome::Completed(None)) => {}
+            Ok(irlume_core::template_key::BoundedOutcome::Contended) => {
+                jout_warn!(
+                    "irlumed: per-account lock for '{user}' was busy during the IR \
+                     compatibility sweep; leaving the sweep owed"
+                );
+                all_swept = false;
+            }
+            Err(e) => {
+                jout_warn!(
+                    "irlumed: could not read '{user}' during the IR compatibility \
+                     sweep ({e}); leaving the sweep owed"
+                );
+                all_swept = false;
+            }
+        }
+    }
+    all_swept
+}
+
+/// Query Linux `NETLINK_SOCK_DIAG` (`UNIX_DIAG_VFS`) to retrieve the bound VFS
+/// `(major, minor, ino_u32)` of `listener` without touching its accept queue.
+/// Returns `Ok(None)` when the kernel or sandbox does not permit `SOCK_DIAG`.
+fn listener_vfs_identity(listener: &UnixListener) -> Result<Option<(u64, u64, u32)>, String> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLMSG_ERROR: u16 = 2;
+    const NLM_F_REQUEST: u16 = 1;
+    const UDIAG_SHOW_VFS: u32 = 0x0000_0002;
+    const UNIX_DIAG_VFS: u16 = 1;
+
+    // SAFETY: `libc::stat` is a plain C struct where an all-zero representation is valid.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `listener` owns a valid file descriptor and `st` is writable.
+    if unsafe { libc::fstat(listener.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "cannot fstat listener socket: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let Ok(sockfs_ino) = u32::try_from(st.st_ino) else {
+        return Ok(None);
+    };
+    // SAFETY: `socket` creates a new close-on-exec netlink descriptor.
+    let raw_nl = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            NETLINK_SOCK_DIAG,
+        )
+    };
+    if raw_nl < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EPROTONOSUPPORT | libc::EAFNOSUPPORT | libc::EACCES | libc::EPERM)
+        ) {
+            return Ok(None);
+        }
+        return Err(format!("open NETLINK_SOCK_DIAG socket: {err}"));
+    }
+    // SAFETY: `raw_nl` is a freshly created valid file descriptor.
+    let nl = unsafe { OwnedFd::from_raw_fd(raw_nl) };
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `nl` is live and `tv` is a valid `timeval`.
+        let _ = unsafe {
+            libc::setsockopt(
+                nl.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                std::ptr::from_ref(&tv).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+    }
+
+    // nlmsghdr (16 bytes) + unix_diag_req (24 bytes) = 40 bytes.
+    let mut req = [0u8; 40];
+    req[0..4].copy_from_slice(&40u32.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    req[16] = libc::AF_UNIX as u8;
+    req[17] = 0;
+    req[18..20].copy_from_slice(&0u16.to_ne_bytes());
+    req[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
+    req[24..28].copy_from_slice(&sockfs_ino.to_ne_bytes());
+    req[28..32].copy_from_slice(&UDIAG_SHOW_VFS.to_ne_bytes());
+    req[32..36].copy_from_slice(&u32::MAX.to_ne_bytes());
+    req[36..40].copy_from_slice(&u32::MAX.to_ne_bytes());
+
+    let sent = loop {
+        // SAFETY: `nl` is valid and `req` is initialized for 40 bytes.
+        let rc = unsafe { libc::send(nl.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
+    if sent < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EPROTONOSUPPORT | libc::ENOENT | libc::EACCES | libc::EPERM)
+        ) {
+            return Ok(None);
+        }
+        return Err(format!("send NETLINK_SOCK_DIAG query: {err}"));
+    }
+
+    let mut resp = [0u8; 4096];
+    let n = loop {
+        // SAFETY: `nl` is valid and `resp` is a writable 4096-byte buffer.
+        let rc = unsafe { libc::recv(nl.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len(), 0) };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
+    if n < 16 {
+        return Ok(None);
+    }
+    let n = n as usize;
+    let nlmsg_len = u32::from_ne_bytes([resp[0], resp[1], resp[2], resp[3]]) as usize;
+    let nlmsg_type = u16::from_ne_bytes([resp[4], resp[5]]);
+    let limit = nlmsg_len.min(n);
+    if nlmsg_type == NLMSG_ERROR {
+        return Ok(None);
+    }
+    if nlmsg_type != SOCK_DIAG_BY_FAMILY || limit < 32 {
+        return Ok(None);
+    }
+    // Parse nlattrs after nlmsghdr (16) + unix_diag_msg (16).
+    let mut off = 32usize;
+    while off + 4 <= limit {
+        let rta_len = u16::from_ne_bytes([resp[off], resp[off + 1]]) as usize;
+        let rta_type = u16::from_ne_bytes([resp[off + 2], resp[off + 3]]);
+        if rta_len < 4 || off + rta_len > limit {
+            break;
+        }
+        if rta_type == UNIX_DIAG_VFS && rta_len >= 12 {
+            let vfs_ino =
+                u32::from_ne_bytes([resp[off + 4], resp[off + 5], resp[off + 6], resp[off + 7]]);
+            let vfs_dev =
+                u32::from_ne_bytes([resp[off + 8], resp[off + 9], resp[off + 10], resp[off + 11]]);
+            let vfs_major = u64::from(vfs_dev >> 20);
+            let vfs_minor = u64::from(vfs_dev & 0x000f_ffff);
+            return Ok(Some((vfs_major, vfs_minor, vfs_ino)));
+        }
+        off += (rta_len + 3) & !3;
+    }
+    Ok(None)
+}
+
+#[derive(Debug)]
+enum SocketIdentityError {
+    /// Confirmed stale, missing, or replaced socket listener. Under socket
+    /// activation this exits with `EXIT_SOCKET_ACTIVATED_STALE` (75) so
+    /// systemd does not crash-loop against the same stale fd.
+    Stale(String),
+    /// Transient stat or kernel diagnostic failure (`EACCES`, `EIO`, netlink
+    /// socket/send failure, etc.). Always exits with status 1 so systemd
+    /// restarts normally.
+    Diagnostic(String),
+}
+
+impl std::fmt::Display for SocketIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale(msg) | Self::Diagnostic(msg) => f.write_str(msg),
+        }
+    }
+}
+
+const fn socket_identity_error_exit_code(
+    err: &SocketIdentityError,
+    is_socket_activated: bool,
+) -> i32 {
+    match err {
+        SocketIdentityError::Stale(_) => socket_loss_exit_code(is_socket_activated),
+        SocketIdentityError::Diagnostic(_) => 1,
+    }
+}
+
 fn capture_socket_identity(
     listener: &UnixListener,
     fallback_path: &str,
-) -> Result<Option<SocketIdentity>, String> {
+) -> Result<Option<SocketIdentity>, SocketIdentityError> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let path = listener
         .local_addr()
@@ -2727,13 +3049,32 @@ fn capture_socket_identity(
     if path.as_os_str().is_empty() {
         return Ok(None);
     }
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|e| format!("cannot stat listener socket {}: {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        let msg = format!("cannot stat listener socket {}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SocketIdentityError::Stale(msg)
+        } else {
+            SocketIdentityError::Diagnostic(msg)
+        }
+    })?;
     if !meta.file_type().is_socket() {
-        return Err(format!(
+        return Err(SocketIdentityError::Stale(format!(
             "listener path {} is not a Unix socket",
             path.display()
-        ));
+        )));
+    }
+    if let Some((vfs_major, vfs_minor, vfs_ino)) =
+        listener_vfs_identity(listener).map_err(SocketIdentityError::Diagnostic)?
+    {
+        let path_major = u64::from(libc::major(meta.dev()));
+        let path_minor = u64::from(libc::minor(meta.dev()));
+        let path_ino_lo = meta.ino() & 0xffff_ffff;
+        if (vfs_major, vfs_minor, u64::from(vfs_ino)) != (path_major, path_minor, path_ino_lo) {
+            return Err(SocketIdentityError::Stale(format!(
+                "listener fd does not match socket {} on disk (stale or replaced socket)",
+                path.display()
+            )));
+        }
     }
     Ok(Some(SocketIdentity {
         path,
@@ -2765,16 +3106,39 @@ fn supervise_startup(
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     on_abnormal_exit: impl FnOnce(&str) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
+    supervise_startup_with_timeout(handle, ready, STARTUP_SUPERVISION_TIMEOUT, on_abnormal_exit)
+}
+
+fn supervise_startup_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+    on_abnormal_exit: impl FnOnce(&str) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("irlume-startup-sup".into())
-        .spawn(move || match handle.join() {
-            Ok(()) => {
-                if !ready.load(std::sync::atomic::Ordering::Acquire) {
-                    on_abnormal_exit("startup thread returned without publishing readiness");
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + timeout;
+            while !handle.is_finished() {
+                if ready.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
                 }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    on_abnormal_exit("startup thread timed out before publishing readiness");
+                    return;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
             }
-            Err(_) => {
-                on_abnormal_exit("startup thread panicked before reaching ready state");
+            match handle.join() {
+                Ok(()) => {
+                    if !ready.load(std::sync::atomic::Ordering::Acquire) {
+                        on_abnormal_exit("startup thread returned without publishing readiness");
+                    }
+                }
+                Err(_) => {
+                    on_abnormal_exit("startup thread panicked before reaching ready state");
+                }
             }
         })
 }
@@ -3553,6 +3917,14 @@ impl<'a> Delivery<'a> {
                 *unsent_completion = reply.completion.take();
                 false
             }
+        }
+    }
+
+    /// Replace the armed attempt's camera with the camera actually selected by
+    /// the engine (secondary, split, or standing) once selection has run.
+    fn update_camera(&mut self, selected: Option<Option<irlume_auth::CameraLocation>>) {
+        if let (Some((attempt, _)), Some(camera)) = (&mut self.attempt, selected) {
+            attempt.camera = camera;
         }
     }
 
@@ -4911,11 +5283,44 @@ fn with_background_progress<T>(work: impl FnOnce(irlume_auth::Progress) -> T) ->
     work(std::sync::Arc::new(note_background_progress))
 }
 
-/// Whether the request worker or startup requalification has stopped
-/// reporting progress for longer than `limit`.
+/// When the startup thread last made progress, or `None` once startup has
+/// finished (or before it begins). Wired into [`camera_owner_wedged`] so a
+/// hung startup maintenance step stops systemd watchdog pings instead of
+/// reporting healthy indefinitely.
+fn startup_progress() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+fn note_startup_progress() {
+    *startup_progress().lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+struct StartupProgress;
+
+impl StartupProgress {
+    fn begin() -> Self {
+        note_startup_progress();
+        Self
+    }
+}
+
+impl Drop for StartupProgress {
+    fn drop(&mut self) {
+        *startup_progress().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Whether the request worker, startup thread, or startup requalification has
+/// stopped reporting progress for longer than `limit`.
 fn camera_owner_wedged(limit: std::time::Duration) -> bool {
     worker_wedged(limit)
         || background_progress()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|since| since.elapsed() > limit)
+        || startup_progress()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|since| since.elapsed() > limit)
@@ -5149,6 +5554,72 @@ fn refusal_throttled(uid: u32) -> bool {
     };
     refill(b, rate, now);
     b.tokens < 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Per-uid non-root Class::Plain submission rate limiter (R3-SEC1 #2).
+//
+// A non-seat user cannot submit Camera/Auth requests, but can submit Plain
+// requests (KeyringInfo, SealPassword, RecoveryRestore, etc.). Without a rate
+// cap, a non-seat peer can back-to-back hog the worker thread and stall Auth.
+// ---------------------------------------------------------------------------
+
+const PLAIN_BURST_TOKENS: f64 = 10.0;
+
+fn plain_rate_limit() -> f64 {
+    env_or("IRLUME_PLAIN_RATE", "2").parse().unwrap_or(2.0)
+}
+
+fn plain_rate_state() -> &'static std::sync::Mutex<std::collections::HashMap<u32, RefusalBucket>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, RefusalBucket>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+fn plain_request_cost(req: &Request) -> f64 {
+    match req {
+        Request::SealPassword { .. }
+        | Request::ReleaseTokenForDisarm { .. }
+        | Request::RecoverySetup { .. }
+        | Request::RecoveryRestore { .. }
+        | Request::BackendProfileMutation {
+            mutation:
+                irlume_common::BackendProfileMutation::RecoverySetup { .. }
+                | irlume_common::BackendProfileMutation::RecoveryRestore { .. },
+            ..
+        } => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// Consume `cost` tokens from `uid`'s non-root `Class::Plain` submission
+/// budget. Returns `true` when the request must be refused for exceeding rate.
+fn plain_rate_limited(uid: u32, cost: f64) -> bool {
+    let rate = plain_rate_limit();
+    if rate <= 0.0 || uid == 0 {
+        return false;
+    }
+    let burst = PLAIN_BURST_TOKENS.max(rate * 5.0);
+    let now = std::time::Instant::now();
+    let mut map = match plain_rate_state().lock() {
+        Ok(m) => m,
+        Err(p) => p.into_inner(),
+    };
+    let b = map.entry(uid).or_insert(RefusalBucket {
+        tokens: burst,
+        last: Some(now),
+    });
+    if let Some(last) = b.last {
+        let dt = now.saturating_duration_since(last).as_secs_f64();
+        b.tokens = (b.tokens + dt * rate).min(burst);
+    }
+    b.last = Some(now);
+    if b.tokens < cost {
+        true
+    } else {
+        b.tokens -= cost;
+        false
+    }
 }
 
 /// The listening socket systemd passed us, if we were socket-activated.
@@ -5854,12 +6325,15 @@ fn serve_peer_until(
                     notification.enable_brightness_boost(&mut scope);
                 }
             }
+            let plain_cost = plain_request_cost(&req);
+            let blocks_camera = matches!(class, arbiter::Class::Auth | arbiter::Class::Camera);
             let activity = live::request_kind(&req).map(|(kind, changes_state)| {
-                diagnostic_state.live().register(
+                diagnostic_state.live().register_with_camera_blocking(
                     scope.operation_id(),
                     kind,
                     changes_state,
                     scope.owner(),
+                    blocks_camera,
                 )
             });
             let link = std::sync::Arc::new(ClientLink {
@@ -5892,23 +6366,31 @@ fn serve_peer_until(
             // drops it), and a request is never refused over another
             // request that was never admitted.
             //
-            // An account other than root is also refused camera work while
-            // its live status shows another account's work, running or
-            // waiting, as unknown. It gets the refusal a pending
-            // authentication gets, so being refused tells it nothing its
-            // live status does not: not that the work is an authentication
-            // (ADR-0030 §5).
+            // An account other than root is refused camera work while another
+            // account's camera or authentication work is running or waiting,
+            // so being refused does not distinguish authentication from other
+            // camera work (ADR-0030 §5). Non-capture `Class::Plain` operations
+            // are excluded so a non-seat account cannot starve another user's
+            // camera work, and cross-account `Busy` refusals never charge the
+            // innocent peer's refusal throttle.
+            let mut plain_throttled = false;
             let admitted = {
                 let _admission = ADMISSION
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let admitted = if class == arbiter::Class::Camera
                     && peer.uid != 0
-                    && diagnostic_state.live().shows_unknown_work(peer.uid)
+                    && diagnostic_state.live().shows_unknown_camera_work(peer.uid)
                 {
-                    Err(arbiter::Refusal::Busy)
+                    Err((arbiter::Refusal::Busy, true))
+                } else if class == arbiter::Class::Plain
+                    && peer.uid != 0
+                    && plain_rate_limited(peer.uid, plain_cost)
+                {
+                    plain_throttled = true;
+                    Err((arbiter::Refusal::AlreadyHoldsPlainSlot, false))
                 } else {
-                    arbiter.submit(class, peer.uid, queued)
+                    arbiter.submit_checked(class, peer.uid, queued)
                 };
                 if admitted.is_ok() {
                     if let Some(activity) = &activity {
@@ -5917,14 +6399,18 @@ fn serve_peer_until(
                 }
                 admitted
             };
-            if let Err(refusal) = admitted {
+            if let Err((refusal, cross_account)) = admitted {
                 // Refused, not queued: answer now so the client can retry rather
-                // than hold a slot the login path may want. Charged to the peer,
-                // so a client that spins on refusals throttles itself at accept
-                // time rather than costing a thread per attempt (#142).
-                record_refusal(peer.uid);
+                // than hold a slot the login path may want. Only charge self-
+                // induced refusals to the peer so another account holding the
+                // worker cannot amplify an innocent peer into the penalty box.
+                if !cross_account && refusal != arbiter::Refusal::ShuttingDown {
+                    record_refusal(peer.uid);
+                }
                 scope.finish(irlume_common::diagnostics::CategoricalOutcome::Unavailable);
-                let reply = if structured_verify_test {
+                let reply = if plain_throttled {
+                    Response::Error("too many daemon requests; wait a moment and try again".into())
+                } else if structured_verify_test {
                     Response::OperationError {
                         code: irlume_common::OperationErrorCode::OperationFailed,
                         retryable: true,
@@ -7137,7 +7623,24 @@ fn summarize_camera_groups_keyed(
         irlume_core::multi_camera::SecondaryStoreError,
     >,
 ) {
-    let path = engine.enrollment_store().secondary_path(user);
+    let namespace = engine.enrollment_store();
+    let path = namespace.secondary_path(user);
+    if let Err(error) = namespace.require_available(user).and_then(|()| {
+        irlume_core::multi_camera::commit::resolve_in(namespace, user)
+            .map(|_| ())
+            .map_err(|e| irlume_common::Error::Io(e.to_string()))
+    }) {
+        summary.camera_groups = Vec::new();
+        summary.camera_store_error = Some(error.to_string());
+        summary.camera_store = CameraStoreSnapshot {
+            file: PrimaryDigest::Unsettled,
+            activation: None,
+            key_unavailable: false,
+            bindings: Some(Default::default()),
+            primary_binding: summary.camera_store.primary_binding.take(),
+        };
+        return;
+    }
     let before = file_digest_now(&path);
     let key_unavailable = std::cell::Cell::new(false);
     let loaded = irlume_core::multi_camera::load_secondary_resolved(&path, |user| {
@@ -8460,7 +8963,15 @@ fn refresh_camera_group_flags(
     primary: &PrimaryDigest,
     summary: &mut EnrollmentSummary,
 ) -> bool {
-    let bytes = match std::fs::read(irlume_core::multi_camera::secondary_store_path(user)) {
+    let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
+    // Any pending intent journal (or unreadable/symlinked intent path) must
+    // miss the cache so the worker resolves the journal before summarizing.
+    let intent_path = irlume_core::multi_camera::commit::intent_path_for(&secondary_path);
+    match std::fs::symlink_metadata(&intent_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let bytes = match std::fs::read(&secondary_path) {
         Ok(bytes) => bytes,
         Err(error) => {
             summary.camera_groups.clear();
@@ -10760,6 +11271,7 @@ fn dispatch_scoped_session_delivering(
         Request::BackendProfileMutation { generation, .. } => Some(*generation),
         _ => None,
     });
+    engine.reset_last_request_camera();
     let response = dispatch_scoped_session_inner(
         req,
         peer,
@@ -10775,6 +11287,9 @@ fn dispatch_scoped_session_delivering(
     if !is_face_grant(&response) {
         completion = None;
     }
+    // Update the armed attempt with the camera the engine actually selected
+    // (secondary/split/standing) before preparing the history record.
+    delivery.update_camera(engine.last_request_camera());
     // Prepared after the reply is built and committed once it is delivered
     // (an early delivery took it already): the record is history and never
     // delays a decision.
@@ -12080,6 +12595,7 @@ fn dispatch_after_authorization(
                     };
                     let mut completed = None;
                     let response = verify_reply(engine, outcome, &user, inputs, &mut completed);
+                    delivery.update_camera(engine.last_request_camera());
                     delivery.send_or_retain_completion(&response, completed, completion);
                     early = Some(response);
                 };
@@ -12460,47 +12976,14 @@ fn dispatch_after_authorization(
             if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
                 return refusal;
             }
-            let verified = password_matches_login(&user, password.expose());
-            if verified == Some(false) {
-                jout_notice!(
-                    "irlumed: SealPassword: '{user}': the password does not match the login \
-                     password; nothing was changed"
-                );
-                return Response::Error(format!(
-                    "that is not '{user}'s current login password; the keyring is unlocked with \
-                     the login password, so arming a different one would leave the wallet locked"
-                ));
-            }
             // What is armed now, read once and strictly: "nothing armed" and
             // "cannot be read" differ here, since an envelope that cannot be
             // read may hold the only copy of a GNOME keyring token.
             let armed_kind = irlume_core::keyring::read_sealed_kind(&user);
-            // No login hash to check against: an LDAP or SSSD account, a
-            // locked local one, or a daemon the shipped AppArmor profile keeps
-            // out of /etc/shadow. A re-arm over a GNOME keyring token returns
-            // the existing token and the caller re-keys the login keyring to
-            // it, and an unchecked password says nothing about how that token
-            // was armed (the login re-seal moves its password wrap too), so
-            // the re-arm is refused for every peer, root included. Token
-            // disarm is unavailable, so the way back is a password login that
-            // runs irlume's re-seal. An envelope that cannot be
-            // read may be such a token. A login-password or KDE wallet-key
-            // envelope returns nothing and needs no password to forget, so
-            // refusing its re-arm would protect nothing; it proceeds, as does
-            // a first arm.
-            if verified.is_none() {
-                if let Some(refusal) = refuse_unverified_token_rearm(&user, &armed_kind) {
-                    return refusal;
-                }
-            }
-            // On KDE, seal the wallet key derived from this password rather
-            // than the password itself. The wallet is keyed to exactly those
-            // bytes already, so nothing is re-keyed and a typed password still
-            // opens it through pam_kwallet5; what changes is that the envelope
-            // stops being a Unix password. See #250 and irlume_core::kwallet.
-            // Resolve the kind from what the user actually has when the client
-            // did not force one, so a KDE-only machine gets the wallet key
-            // without the client needing to know to ask.
+            // Resolve home/uid and target secret kind and enforce all non-secret
+            // preconditions BEFORE touching /etc/shadow so callers cannot probe
+            // the login hash with zero side effects behind missing keyrings or
+            // irreversible-seal refusals.
             let home_and_uid = crate::users::home_and_uid_for_name(&user);
             // Again after the lookups by name, so a remap while they ran is
             // caught too.
@@ -12534,40 +13017,23 @@ fn dispatch_after_authorization(
                     None => irlume_core::envelope::SecretKind::LoginPassword,
                 },
             };
-            // Checked or not, an arm never writes over an envelope it cannot
-            // read, and never replaces an armed token with another kind: the
-            // login keyring was re-keyed to that token, and the envelope
-            // holds its only recoverable copy.
-            if let Some(refusal) =
-                refuse_irreversible_seal(&user, &armed_kind, core_kind, forced_kind.is_some())
+            let already_token = matches!(
+                armed_kind,
+                Ok(Some(irlume_core::envelope::SecretKind::GnomeKeyringToken))
+            );
+            // Enforce GNOME keyring / oo7 precondition gates before checking
+            // /etc/shadow so callers cannot use forced GnomeKeyringToken on a
+            // user without a login keyring (or under oo7) as a zero-side-effect
+            // password oracle. Unreadable envelopes still reach the login-hash
+            // / unverifiable-rearm path so their preservation notice is exact.
+            if armed_kind.is_ok()
+                && core_kind == irlume_core::envelope::SecretKind::GnomeKeyringToken
             {
-                return refusal;
-            }
-            // A token arm returns the token: the re-key of the login keyring
-            // can only happen in the user's session (the control socket
-            // authenticates the peer uid), so the caller finishes the job.
-            // Envelope-before-re-key ordering is inside arm_gnome_token. A
-            // RE-arm must reuse the existing token, not mint: the keyring's
-            // live credential is the old token, and overwriting its only copy
-            // with a fresh one would strand the keyring permanently.
-            if core_kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
-                let already_token = matches!(
-                    armed_kind,
-                    Ok(Some(irlume_core::envelope::SecretKind::GnomeKeyringToken))
-                );
-                // oo7 opens the login keyring with the login password, and the
-                // re-key that completes a token arm speaks only to
-                // gnome-keyring. Detection already declines such a home; this
-                // catches a client that asked for the kind explicitly and also
-                // fails closed when an oo7 marker or keyrings path is rejected
-                // (without following symlinks).
                 match home_and_uid
                     .as_ref()
                     .map(|(h, uid)| irlume_core::kwallet::oo7_status_for_uid(h, *uid))
                 {
                     Some(irlume_core::kwallet::Oo7KeyringStatus::Present) => {
-                        // An arm without a forced kind is refused too while a
-                        // token is armed; it cannot bypass the retention policy.
                         let next = if already_token {
                             "GNOME token disarm is currently unavailable; keep its envelope. \
                              Do not replace it with a different kind"
@@ -12600,14 +13066,6 @@ fn dispatch_after_authorization(
                     }
                     Some(irlume_core::kwallet::Oo7KeyringStatus::Absent) | None => {}
                 }
-                // The re-key that completes a token arm CREATES the login
-                // keyring when none exists, keyed to the token, rather than
-                // failing (`change_or_create_login()` in gnome-keyring's
-                // gkd-login.c never checks the old password in that case). The
-                // user would end up with a keyring whose password is 64 random
-                // characters they have never seen. Detection already declines
-                // a home with no login keyring; this catches a client that
-                // asked for the kind explicitly.
                 let keyring_present = home_and_uid.as_ref().is_some_and(|(h, uid)| {
                     irlume_core::kwallet::has_gnome_login_keyring_for_uid(h, *uid)
                 });
@@ -12618,14 +13076,109 @@ fn dispatch_after_authorization(
                          GNOME once to create the keyring, or arm without forcing a kind."
                     ));
                 }
+            }
+            if password.expose().is_empty() {
+                return Response::Error("refusing to seal an empty password".into());
+            }
+            // For non-root callers, refuse an irreversible overwrite of an armed
+            // GNOME keyring token BEFORE touching /etc/shadow or the durable
+            // secret throttle so a refused request cannot act as a shadow oracle
+            // or reset throttle state.
+            if peer.uid != 0
+                && matches!(
+                    armed_kind,
+                    Ok(Some(irlume_core::envelope::SecretKind::GnomeKeyringToken))
+                )
+                && core_kind != irlume_core::envelope::SecretKind::GnomeKeyringToken
+            {
+                if let Some(refusal) =
+                    refuse_irreversible_seal(&user, &armed_kind, core_kind, forced_kind.is_some())
+                {
+                    return refusal;
+                }
+            }
+            // Durable per-account secret-verification rate limit for non-root
+            // callers before touching /etc/shadow or token-wrap decryption.
+            let secret_throttle = if peer.uid != 0 {
+                match retry_throttle::recovery::SecretVerification::for_user(
+                    &user,
+                    retry_throttle::recovery::SecretScope::Seal,
+                )
+                .and_then(|gate| gate.reserve_attempt().map(|()| gate))
+                {
+                    Ok(gate) => Some(gate),
+                    Err(reason) => {
+                        record_refusal(peer.uid);
+                        return Response::Error(reason.into());
+                    }
+                }
+            } else {
+                None
+            };
+            let verified = password_matches_login(&user, password.expose());
+            if verified == Some(false) {
+                if let Some(gate) = secret_throttle.as_ref() {
+                    gate.record_failure();
+                    record_refusal(peer.uid);
+                }
+                jout_notice!(
+                    "irlumed: SealPassword: '{user}': the password does not match the login \
+                     password; nothing was changed"
+                );
+                return Response::Error(format!(
+                    "that is not '{user}'s current login password; the keyring is unlocked with \
+                     the login password, so arming a different one would leave the wallet locked"
+                ));
+            }
+            if verified.is_none() {
+                if let Some(refusal) = refuse_unverified_token_rearm(&user, &armed_kind) {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_failure();
+                        record_refusal(peer.uid);
+                    }
+                    return refusal;
+                }
+            }
+            // Checked or not, an arm never writes over an envelope it cannot
+            // read, and never replaces an armed token with another kind: the
+            // login keyring was re-keyed to that token, and the envelope
+            // holds its only recoverable copy.
+            if let Some(refusal) =
+                refuse_irreversible_seal(&user, &armed_kind, core_kind, forced_kind.is_some())
+            {
+                if let Some(gate) = secret_throttle.as_ref() {
+                    gate.record_failure();
+                }
+                return refusal;
+            }
+            if verified == Some(true) && !already_token {
+                if let Some(gate) = secret_throttle.as_ref() {
+                    gate.record_success();
+                }
+            }
+            if core_kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
                 // The CLI helper checks the exact delivery stack under the same
                 // lock disable/rollback hold. Keep every transferred primary
                 // and legacy description until arm/rearm has durably finished.
-                let _delivery_lock = match token_delivery::acquire(&user) {
-                    Ok(guard) => guard,
-                    Err(reason) => return Response::Error(reason.into()),
-                };
+                // Cancel promptly if a higher-priority authentication arrives.
+                let _delivery_lock =
+                    match token_delivery::acquire_cancellable(&user, &|| engine.stop_requested()) {
+                        Ok(guard) => guard,
+                        Err(reason) => {
+                            if verified.is_none() || already_token {
+                                if let Some(gate) = secret_throttle.as_ref() {
+                                    gate.record_failure();
+                                }
+                            }
+                            return Response::Error(reason.into());
+                        }
+                    };
                 if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
+                    if verified.is_none() || already_token {
+                        if let Some(gate) = secret_throttle.as_ref() {
+                            gate.record_failure();
+                        }
+                    }
                     return refusal;
                 }
                 let armed = if already_token {
@@ -12636,6 +13189,14 @@ fn dispatch_after_authorization(
                 };
                 return match armed {
                     Ok(token) => {
+                        if let Some(gate) = secret_throttle.as_ref() {
+                            gate.record_success();
+                        } else if peer.uid == 0 {
+                            retry_throttle::recovery::SecretVerification::clear_for_user(
+                                &user,
+                                retry_throttle::recovery::SecretScope::Seal,
+                            );
+                        }
                         jout_notice!(
                             "irlumed: SealPassword: sealed a GNOME keyring token for '{user}' \
                              ({}); caller must now re-key the login keyring",
@@ -12650,7 +13211,17 @@ fn dispatch_after_authorization(
                             minted: !already_token,
                         }
                     }
-                    Err(e) => Response::Error(e.to_string()),
+                    Err(e) => {
+                        if let Some(gate) = secret_throttle.as_ref() {
+                            if already_token {
+                                gate.record_failure();
+                                record_refusal(peer.uid);
+                            } else if verified.is_none() {
+                                gate.record_failure();
+                            }
+                        }
+                        Response::Error(e.to_string())
+                    }
                 };
             }
             let secret = match core_kind {
@@ -12668,17 +13239,39 @@ fn dispatch_after_authorization(
             };
             let secret = match secret {
                 Ok(s) => s,
-                Err(e) => return Response::Error(e.to_string()),
+                Err(e) => {
+                    if verified.is_none() {
+                        if let Some(gate) = secret_throttle.as_ref() {
+                            gate.record_failure();
+                        }
+                    }
+                    return Response::Error(e.to_string());
+                }
             };
             match irlume_core::keyring::seal_secret(&user, &secret, core_kind) {
                 Ok(()) => {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_success();
+                    } else if peer.uid == 0 {
+                        retry_throttle::recovery::SecretVerification::clear_for_user(
+                            &user,
+                            retry_throttle::recovery::SecretScope::Seal,
+                        );
+                    }
                     jout_notice!(
                         "irlumed: SealPassword: armed keyring unlock for '{user}' ({})",
                         core_kind.describe()
                     );
                     Response::PasswordSealed
                 }
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    if verified.is_none() {
+                        if let Some(gate) = secret_throttle.as_ref() {
+                            gate.record_failure();
+                        }
+                    }
+                    Response::Error(e.to_string())
+                }
             }
         }
         Request::UnsealPassword { user, service } => {
@@ -12825,9 +13418,34 @@ fn dispatch_after_authorization(
             // Same authz as arming (posture table); the password check inside
             // (the token's own AES-GCM wrap) is what actually gates the
             // release, so a root caller still has to present the user's
-            // password. `password` zeroizes on drop.
+            // password. `password` zeroizes on drop. Non-root callers are
+            // durably rate-limited against offline-style local brute-forcing.
+            let secret_throttle = if peer.uid != 0 {
+                match retry_throttle::recovery::SecretVerification::for_user(
+                    &user,
+                    retry_throttle::recovery::SecretScope::Disarm,
+                )
+                .and_then(|gate| gate.reserve_attempt().map(|()| gate))
+                {
+                    Ok(gate) => Some(gate),
+                    Err(reason) => {
+                        record_refusal(peer.uid);
+                        return Response::Error(reason.into());
+                    }
+                }
+            } else {
+                None
+            };
             match irlume_core::keyring::release_token_with_password(&user, password.expose()) {
                 Ok(token) => {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_success();
+                    } else if peer.uid == 0 {
+                        retry_throttle::recovery::SecretVerification::clear_for_user(
+                            &user,
+                            retry_throttle::recovery::SecretScope::Disarm,
+                        );
+                    }
                     jout_notice!(
                         "irlumed: ReleaseTokenForDisarm: released '{user}'s keyring token \
                          (password verified against the recovery wrap)"
@@ -12837,7 +13455,13 @@ fn dispatch_after_authorization(
                         secret: irlume_common::SecretBytes::new(token.to_vec()),
                     }
                 }
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_failure();
+                        record_refusal(peer.uid);
+                    }
+                    Response::Error(e.to_string())
+                }
             }
         }
         Request::ResealPassword {
@@ -13040,18 +13664,48 @@ fn dispatch_after_authorization(
             }
         }
         Request::RecoveryRestore { user, passphrase } => {
+            let secret_throttle = if peer.uid != 0 {
+                match retry_throttle::recovery::SecretVerification::for_user(
+                    &user,
+                    retry_throttle::recovery::SecretScope::Recovery,
+                )
+                .and_then(|gate| gate.reserve_attempt().map(|()| gate))
+                {
+                    Ok(gate) => Some(gate),
+                    Err(reason) => {
+                        record_refusal(peer.uid);
+                        return Response::Error(reason.into());
+                    }
+                }
+            } else {
+                None
+            };
             match engine.enrollment_store().restore_from_recovery_guarded(
                 &user,
                 passphrase.expose(),
                 || engine.validate_profile_publication(),
             ) {
                 Ok(()) => {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_success();
+                    } else if peer.uid == 0 {
+                        retry_throttle::recovery::SecretVerification::clear_for_user(
+                            &user,
+                            retry_throttle::recovery::SecretScope::Recovery,
+                        );
+                    }
                     jout_notice!(
                         "irlumed: RecoveryRestore: re-sealed '{user}' template key to current PCRs"
                     );
                     Response::Ok(format!("template key restored and re-sealed for '{user}'"))
                 }
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    if let Some(gate) = secret_throttle.as_ref() {
+                        gate.record_failure();
+                        record_refusal(peer.uid);
+                    }
+                    Response::Error(e.to_string())
+                }
             }
         }
         Request::RecoveryForget { user } => {
@@ -13514,20 +14168,23 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
 
 fn delete_profile(engine: &irlume_auth::Engine, user: &str, profile: &str) -> Response {
     let store = engine.enrollment_store();
+    // Resume any interrupted last-profile deletion before attempting to load
+    // the primary enrollment (which fails closed while `<user>.deleting` exists).
+    match store.resume_pending_deletion_with_guard(user, Some(profile), || {
+        engine.validate_profile_publication()
+    }) {
+        Ok(Some(deleted)) => {
+            return Response::Ok(format!(
+                "deleted profile '{profile}'; {}",
+                last_profile_removed(deleted)
+            ));
+        }
+        Ok(None) => {}
+        Err(e) => return Response::Error(e.to_string()),
+    }
     let mut enr = match store.load_unmoved(user) {
         Ok(Some(e)) => e,
-        Ok(None) => {
-            return match store.resume_pending_deletion_with_guard(user, Some(profile), || {
-                engine.validate_profile_publication()
-            }) {
-                Ok(Some(deleted)) => Response::Ok(format!(
-                    "deleted profile '{profile}'; {}",
-                    last_profile_removed(deleted)
-                )),
-                Ok(None) => Response::Error(format!("'{user}' is not enrolled")),
-                Err(e) => Response::Error(e.to_string()),
-            };
-        }
+        Ok(None) => return Response::Error(format!("'{user}' is not enrolled")),
         Err(e) => return Response::Error(e.to_string()),
     };
     let before = enr.profiles.len();
@@ -13568,23 +14225,23 @@ fn mutate_enrollment_inner(
     f: impl FnOnce(&mut irlume_core::storage::Enrollment) -> Result<String, String>,
 ) -> Response {
     let store = engine.enrollment_store();
+    if resume_account_deletion {
+        match store.resume_pending_deletion_with_guard(user, None, || {
+            engine.validate_profile_publication()
+        }) {
+            Ok(Some(deleted)) => {
+                return Response::Ok(format!(
+                    "completed pending deletion; {}",
+                    last_profile_removed(deleted)
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => return Response::Error(e.to_string()),
+        }
+    }
     let mut enr = match store.load_unmoved(user) {
         Ok(Some(e)) => e,
-        Ok(None) => {
-            if resume_account_deletion {
-                return match store.resume_pending_deletion_with_guard(user, None, || {
-                    engine.validate_profile_publication()
-                }) {
-                    Ok(Some(deleted)) => Response::Ok(format!(
-                        "completed pending deletion; {}",
-                        last_profile_removed(deleted)
-                    )),
-                    Ok(None) => Response::Error(format!("'{user}' is not enrolled")),
-                    Err(e) => Response::Error(e.to_string()),
-                };
-            }
-            return Response::Error(format!("'{user}' is not enrolled"));
-        }
+        Ok(None) => return Response::Error(format!("'{user}' is not enrolled")),
         Err(e) => return Response::Error(e.to_string()),
     };
     match f(&mut enr) {
@@ -14117,6 +14774,7 @@ fn do_unseal_password_scoped(
                 t,
                 &mut completed,
             );
+            delivery.update_camera(engine.last_request_camera());
             delivery.send_or_retain_completion(&response, completed, completion);
             early = Some(response);
         };
@@ -24203,16 +24861,33 @@ mod tests {
         let busy = arbiter::Refusal::Busy.message();
         let queued = arbiter::Refusal::ShuttingDown.message();
         let pending = |id: u8, owner| {
-            let operation = state.live().register(
+            let operation = state.live().register_with_camera_blocking(
                 irlume_common::diagnostics::OperationId::from_bytes([id; 16]),
-                K::ProfileRead,
+                K::Enrollment,
                 false,
                 owner,
+                true,
             );
             operation.waiting();
             operation
         };
         assert_eq!(ask(reader), queued, "nothing pending");
+        // Another account's no-capture Class::Plain work must NOT starve
+        // `reader`'s camera operations.
+        let other_plain = state.live().register_with_camera_blocking(
+            irlume_common::diagnostics::OperationId::from_bytes([99; 16]),
+            K::ProfileRead,
+            false,
+            diagnostics::Owner::Account(other),
+            false,
+        );
+        other_plain.running();
+        assert_eq!(
+            ask(reader),
+            queued,
+            "non-capture Plain work by another account must not block reader camera work"
+        );
+        other_plain.finish();
         for (id, owner, reader_refused) in [
             (1, diagnostics::Owner::Account(reader), false),
             (2, diagnostics::Owner::Daemon, false),
@@ -25638,18 +26313,29 @@ mod tests {
             SocketWatchStatus::ReplacedOrGone
         ));
         // If the bound socket is unlinked before capture_socket_identity runs,
-        // startup must fail instead of silently disabling the watchdog.
+        // startup must fail with Stale instead of silently disabling the watchdog.
         let missing_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
             .expect_err("unlinked listener socket must error");
-        assert!(missing_err.contains("cannot stat"), "{missing_err}");
+        assert!(
+            matches!(missing_err, SocketIdentityError::Stale(_)),
+            "unlinked listener socket must classify as Stale, got: {missing_err:?}"
+        );
+        assert!(
+            missing_err.to_string().contains("cannot stat"),
+            "{missing_err}"
+        );
 
         // If the bound pathname is replaced by a regular file before capture,
-        // startup must fail instead of silently disabling the watchdog.
+        // startup must fail with Stale instead of silently disabling the watchdog.
         std::fs::write(&real_path, b"not-a-socket").unwrap();
         let non_socket_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
             .expect_err("regular file at listener pathname must error");
         assert!(
-            non_socket_err.contains("not a Unix socket"),
+            matches!(non_socket_err, SocketIdentityError::Stale(_)),
+            "regular file at listener pathname must classify as Stale, got: {non_socket_err:?}"
+        );
+        assert!(
+            non_socket_err.to_string().contains("not a Unix socket"),
             "{non_socket_err}"
         );
         std::fs::remove_file(&real_path).unwrap();
@@ -25662,6 +26348,572 @@ mod tests {
             ),
             "a newly bound socket at the same pathname must be flagged as replaced"
         );
+    }
+
+    #[test]
+    fn socket_identity_rejects_stale_replaced_listener_and_unit_prevents_restart_loop() {
+        let dir = crate::test_support::short_socket_dir("sock-stale");
+        let path = dir.path().join("irlume.sock");
+        let stale = UnixListener::bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+
+        // If the kernel supports NETLINK_SOCK_DIAG (standard Linux), startup
+        // must detect that `stale` does not own `_replacement`'s inode instead
+        // of recording `_replacement`'s inode while listening on `stale`.
+        if listener_vfs_identity(&stale).unwrap().is_some() {
+            let err = capture_socket_identity(&stale, path.to_str().unwrap())
+                .expect_err("stale listener must not adopt replacement socket identity");
+            assert!(
+                matches!(err, SocketIdentityError::Stale(_)),
+                "replaced socket must classify as Stale, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("stale or replaced"),
+                "expected stale/replaced error, got: {err}"
+            );
+        }
+
+        assert_eq!(socket_loss_exit_code(false), 1);
+        assert_eq!(socket_loss_exit_code(true), EXIT_SOCKET_ACTIVATED_STALE);
+        assert_eq!(
+            socket_identity_error_exit_code(&SocketIdentityError::Stale("stale".into()), false),
+            1
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(&SocketIdentityError::Stale("stale".into()), true),
+            EXIT_SOCKET_ACTIVATED_STALE
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(
+                &SocketIdentityError::Diagnostic("transient".into()),
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(
+                &SocketIdentityError::Diagnostic("transient".into()),
+                true
+            ),
+            1
+        );
+
+        let unit = include_str!("../../../packaging/systemd/irlumed.service");
+        let expected = format!("RestartPreventExitStatus={EXIT_SOCKET_ACTIVATED_STALE}");
+        assert!(
+            unit.lines().any(|l| l.trim() == expected),
+            "packaging/systemd/irlumed.service must declare {expected}"
+        );
+        let nix_cfg = nix_irlumed_service_config();
+        let nix_expected = format!("RestartPreventExitStatus = {EXIT_SOCKET_ACTIVATED_STALE};");
+        assert!(
+            nix_cfg.lines().any(|l| l.trim() == nix_expected),
+            "nix/module.nix serviceConfig must declare {nix_expected}"
+        );
+    }
+
+    #[test]
+    fn penalty_box_closes_sockets_immediately_when_janitor_spawn_fails() {
+        use std::io::Read as _;
+        let pbox = PenaltyBox::start_with(std::time::Duration::from_secs(30), 64, |_| {
+            Err(std::io::Error::other("simulated thread exhaustion"))
+        });
+        assert!(!pbox.active);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        pbox.hold(server);
+        assert!(
+            pbox.held.lock().unwrap().is_empty(),
+            "failed janitor spawn must never retain sockets in the penalty box"
+        );
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            client.read(&mut buf).unwrap(),
+            0,
+            "peer must observe immediate EOF when janitor is absent"
+        );
+    }
+
+    #[test]
+    fn startup_supervision_times_out_wedged_thread_and_watchdog_tracks_startup_progress() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+        let reason = Arc::new(Mutex::new(None::<String>));
+        let reason_cb = Arc::clone(&reason);
+        let handle = std::thread::spawn(move || {
+            while !release_worker.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let sup = supervise_startup_with_timeout(
+            handle,
+            Arc::clone(&ready),
+            std::time::Duration::from_millis(120),
+            move |why| {
+                *reason_cb.lock().unwrap() = Some(why.to_owned());
+            },
+        )
+        .expect("spawn bounded supervisor");
+        sup.join().unwrap();
+        release.store(true, Ordering::Release);
+        assert!(
+            reason
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|s| s.contains("timed out")),
+            "wedged startup thread must trigger timeout callback"
+        );
+
+        let _clock = worker_clock_lock();
+        let short = std::time::Duration::from_millis(40);
+        {
+            let _startup = StartupProgress::begin();
+            assert!(!camera_owner_wedged(short));
+            std::thread::sleep(short + std::time::Duration::from_millis(25));
+            assert!(
+                camera_owner_wedged(short),
+                "stalled startup thread must be reported as wedged to systemd watchdog"
+            );
+            note_startup_progress();
+            assert!(!camera_owner_wedged(short));
+        }
+        assert!(!camera_owner_wedged(short));
+    }
+
+    #[test]
+    fn startup_ir_sweep_defers_on_directory_error_and_lock_contention() {
+        let _g = env_lock();
+        let _clock = worker_clock_lock();
+        let _startup = StartupProgress::begin();
+        let sb = sandbox("startup-sweep-bounded");
+        let _tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let store = irlume_core::backend_enrollment::EnrollmentStore::HYBRID;
+
+        // 1. Directory read error (state dir replaced by a file) must return false
+        // so retag_done is NOT marked prematurely.
+        let file_dir = sb.dir.join("not-a-dir");
+        std::fs::write(&file_dir, b"file").unwrap();
+        std::env::set_var("IRLUME_STATE_DIR", &file_dir);
+        assert!(
+            !run_startup_ir_sweep(store, "ir:test", std::time::Duration::from_millis(50)),
+            "directory read error must leave sweep owed"
+        );
+        std::env::set_var("IRLUME_STATE_DIR", &sb.dir);
+
+        // 2. A held per-account lock must time out cleanly and leave sweep owed
+        // rather than blocking startup forever.
+        let mut enr = irlume_core::storage::Enrollment::new("carol");
+        enr.profiles.push(irlume_core::storage::FaceProfile {
+            name: "Default".into(),
+            scans: Vec::new(),
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        store.save(&enr).unwrap();
+        let pub_lock = irlume_core::backend_enrollment::lock_face_publication("carol").unwrap();
+        let started = std::time::Instant::now();
+        let swept = run_startup_ir_sweep(store, "ir:test", std::time::Duration::from_millis(80));
+        assert!(!swept, "contended account lock must leave sweep owed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(pub_lock);
+
+        assert!(
+            run_startup_ir_sweep(store, "ir:test", std::time::Duration::from_millis(200)),
+            "once lock is released, sweep completes cleanly"
+        );
+    }
+
+    #[test]
+    fn list_profiles_resolves_pending_secondary_intent_and_invalidates_cache() {
+        fn b64_std(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+            for chunk in input.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+                let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        let _g = env_lock();
+        let sb = sandbox("list-profiles-intent");
+        let _tpm = NoTpm::install();
+        let e = engine();
+        let (_, store) = camera_group_fixture(&sb.dir);
+        let secondary_path = irlume_core::multi_camera::secondary_store_path("carol");
+        let intent_path = irlume_core::multi_camera::commit::intent_path_for(&secondary_path);
+
+        // First publish a secondary store containing a group and summarize it
+        // cleanly (simulating a warm cached summary).
+        irlume_core::multi_camera::save_secondary_resolved(&secondary_path, &store, |_| Ok(None))
+            .unwrap();
+        let primary_bytes = std::fs::read(sb.dir.join("carol.json")).unwrap();
+        let primary_digest = PrimaryDigest::Present(irlume_common::sha256_hex(&primary_bytes));
+        let mut cached = EnrollmentSummary {
+            owner: irlume_core::account::resolve("carol"),
+            profiles: Vec::new(),
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+            primary_digest: primary_digest.clone(),
+            camera_store: CameraStoreSnapshot::default(),
+        };
+        summarize_camera_groups_keyed(&mut cached, "carol", &e, |_| Ok(None));
+        assert_eq!(cached.camera_groups.len(), 1);
+        assert!(
+            refresh_camera_group_flags("carol", &primary_digest, &mut cached),
+            "warm cache with no intent journal must hit"
+        );
+
+        // Now plant an unresolved recover-forward intent journal representing an
+        // interrupted removal (new store has 0 groups), while the old secondary
+        // store file on disk is still unchanged!
+        let mut removed_store = store.clone();
+        removed_store.generation = store.generation + 1;
+        removed_store.groups.clear();
+        let new_bytes = serde_json::to_vec(&removed_store).unwrap();
+        let intent = irlume_core::multi_camera::commit::CommitIntent {
+            format_version: irlume_core::multi_camera::commit::INTENT_FORMAT_VERSION,
+            generation: removed_store.generation,
+            primary_snapshot_sha256: removed_store.primary_snapshot_sha256.clone(),
+            new_secondary_b64: b64_std(&new_bytes),
+        };
+        std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        // 1. Cached status path MUST miss while the intent journal exists!
+        assert!(
+            !refresh_camera_group_flags("carol", &primary_digest, &mut cached),
+            "pending intent journal must invalidate cached summary"
+        );
+
+        // 2. Worker ListProfiles summarization MUST resolve the intent journal
+        // forward, clear the removed group, and delete the intent journal.
+        summarize_camera_groups_keyed(&mut cached, "carol", &e, |_| Ok(None));
+        assert!(
+            cached.camera_store_error.is_none(),
+            "unexpected store error: {:?}",
+            cached.camera_store_error
+        );
+        assert!(
+            cached.camera_groups.is_empty(),
+            "resolved removal intent must remove the group from ListProfiles"
+        );
+        assert!(
+            !intent_path.exists(),
+            "intent journal must be removed after worker resolution"
+        );
+    }
+
+    #[test]
+    fn delivery_updates_attempt_camera_with_selected_camera_before_filing() {
+        let _g = env_lock();
+        let _sb = sandbox("attempt-camera-update");
+        let state = diagnostics::DiagnosticState::default();
+        let scope = state.begin(irlume_common::diagnostics::OperationClass::Authentication);
+        let req = Request::Authenticate {
+            user: "carol".into(),
+            service: Some("kde".into()),
+            guidance: false,
+            extended_guidance: false,
+            brightness_boost_opt_in: false,
+            structured_errors: false,
+            intent_confirmation: None,
+        };
+        let standing = irlume_auth::CameraLocation {
+            model: "1111:2222".into(),
+            port_chain: Some("usb-1".into()),
+            descriptor_token: "desc-1".into(),
+            serial: None,
+            name: Some("Built-in".into()),
+        };
+        let secondary = irlume_auth::CameraLocation {
+            model: "3333:4444".into(),
+            port_chain: Some("usb-2".into()),
+            descriptor_token: "desc-2".into(),
+            serial: Some("SN99".into()),
+            name: Some("External Hello".into()),
+        };
+        let mut delivery = Delivery::none();
+        delivery.attempt = AttemptContext::for_request(
+            &req,
+            &peer(1000),
+            diagnostics::Owner::Account(1000),
+            || Some(standing.clone()),
+        )
+        .map(|a| (a, scope.clone()));
+        delivery.update_camera(Some(Some(secondary.clone())));
+        let (attempt, _) = delivery.attempt.take().unwrap();
+        let pending = attempt.prepare(
+            &Response::AuthResult {
+                granted: true,
+                live: true,
+                score: 0.9,
+                reason: "matched".into(),
+                refused_by_policy: false,
+                declined_by_gesture: false,
+                situation: "".into(),
+                cause: None,
+                tier: None,
+            },
+            diagnostics::CaptureEvidence::NONE,
+        );
+        assert_eq!(
+            pending.filed().unwrap().camera,
+            Some(secondary),
+            "attempt record must capture the selected secondary camera, not standing default"
+        );
+    }
+
+    #[test]
+    fn secret_oracles_check_preconditions_first_and_throttle_non_root_callers() {
+        if owner_is_root() {
+            return;
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("secret-oracle-throttle");
+        let _tpm = NoTpm::install();
+        let (me, owner) = own_account();
+        let _shadow = ShadowStandIn::hash_for(&me);
+        refusal_state().lock().unwrap().clear();
+        std::env::set_var("IRLUME_REFUSAL_RATE", "100");
+
+        // 1. Precondition check before /etc/shadow: forced GNOME token without a
+        // login keyring must fail on missing keyring rather than returning a
+        // wrong-password shadow mismatch.
+        let empty_home = sb.dir.join("empty-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        crate::users::HOME_STAND_IN.with(|h| *h.borrow_mut() = Some((me.clone(), empty_home)));
+        let _clear = ClearHomeStandIn;
+        let resp = dispatch(
+            Request::SealPassword {
+                user: me.clone(),
+                password: irlume_common::SecretBytes::new(b"wrong-password".to_vec()),
+                kind: Some(irlume_common::KeyringSecretKind::GnomeKeyringToken),
+                wallet_salt: None,
+                wallet_salt_checked: true,
+            },
+            &owner,
+            &mut e,
+        );
+        match resp {
+            Response::Error(msg) => assert!(
+                msg.contains("has no GNOME login keyring"),
+                "precondition must run before shadow verification, got: {msg}"
+            ),
+            other => panic!("expected missing-keyring refusal, got {other:?}"),
+        }
+
+        // 1b. Irreversible overwrite of an armed GNOME keyring token must be
+        // refused for non-root BEFORE /etc/shadow or SecretVerification, so
+        // wrong and right passwords produce the exact same refusal.
+        let _token_before = plant_token_envelope(&me, b"real-wrap-pw");
+        let irrev_wrong = dispatch(seal_request(&me, b"wrong-login-pw"), &owner, &mut e);
+        let irrev_right = dispatch(seal_request(&me, SHADOW_PASSWORD), &owner, &mut e);
+        match (irrev_wrong, irrev_right) {
+            (Response::Error(wrong_msg), Response::Error(right_msg)) => {
+                assert_eq!(
+                    wrong_msg, right_msg,
+                    "irreversible-seal refusal must not distinguish wrong vs right password"
+                );
+                assert!(
+                    wrong_msg.contains("GNOME token disarm is currently unavailable"),
+                    "expected irreversible-seal refusal, got {wrong_msg}"
+                );
+            }
+            (w, r) => panic!("expected irreversible-seal refusals, got wrong={w:?} right={r:?}"),
+        }
+        std::fs::remove_file(irlume_core::keyring::envelope_path(&me)).unwrap();
+
+        // 2. Five wrong passwords on SealPassword trigger durable cooldown and
+        // charge record_refusal(owner.uid).
+        for i in 0..5 {
+            let resp = dispatch(seal_request(&me, b"wrong-login-pw"), &owner, &mut e);
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("current login password")),
+                "attempt {i}: {resp:?}"
+            );
+        }
+        let blocked = dispatch(seal_request(&me, b"wrong-login-pw"), &owner, &mut e);
+        assert!(
+            matches!(&blocked, Response::Error(m) if m.contains("too many recent password")),
+            "6th wrong SealPassword must be rate limited, got {blocked:?}"
+        );
+        assert!(
+            refusal_state().lock().unwrap().contains_key(&owner.uid),
+            "failed secret verification must charge record_refusal(peer.uid)"
+        );
+
+        // 3. Five wrong attempts on ReleaseTokenForDisarm trigger durable cooldown,
+        // and a successful root ReleaseTokenForDisarm clears the Disarm scope.
+        let _token_for_disarm = plant_token_envelope(&me, b"real-wrap-pw");
+        for _ in 0..5 {
+            let resp = dispatch(release_request(&me, b"wrong-wrap-pw"), &owner, &mut e);
+            assert!(matches!(resp, Response::Error(_)));
+        }
+        let blocked_disarm = dispatch(release_request(&me, b"wrong-wrap-pw"), &owner, &mut e);
+        assert!(
+            matches!(&blocked_disarm, Response::Error(m) if m.contains("too many recent password")),
+            "6th ReleaseTokenForDisarm must be rate limited, got {blocked_disarm:?}"
+        );
+        let root_disarm = dispatch(release_request(&me, b"real-wrap-pw"), &peer(0), &mut e);
+        assert!(
+            matches!(root_disarm, Response::PasswordUnsealed { .. }),
+            "root ReleaseTokenForDisarm must succeed, got {root_disarm:?}"
+        );
+        let unblocked_disarm = dispatch(release_request(&me, b"real-wrap-pw"), &owner, &mut e);
+        assert!(
+            matches!(unblocked_disarm, Response::PasswordUnsealed { .. }),
+            "successful root disarm must clear owner Disarm throttle, got {unblocked_disarm:?}"
+        );
+
+        // 4. Five wrong attempts on RecoveryRestore trigger durable cooldown.
+        let envelope = irlume_core::recovery::wrap(b"real-recovery-passphrase", &[7; 32]).unwrap();
+        let rec_path = sb.dir.join("recovery").join(format!("{me}.json"));
+        std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+        std::fs::write(&rec_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        for _ in 0..5 {
+            let resp = dispatch(
+                Request::RecoveryRestore {
+                    user: me.clone(),
+                    passphrase: irlume_common::SecretBytes::new(b"wrong-passphrase".to_vec()),
+                },
+                &owner,
+                &mut e,
+            );
+            assert!(
+                matches!(&resp, Response::Error(m) if m.contains("wrong recovery passphrase")),
+                "{resp:?}"
+            );
+        }
+        let blocked_recovery = dispatch(
+            Request::RecoveryRestore {
+                user: me.clone(),
+                passphrase: irlume_common::SecretBytes::new(b"wrong-passphrase".to_vec()),
+            },
+            &owner,
+            &mut e,
+        );
+        assert!(
+            matches!(&blocked_recovery, Response::Error(m) if m.contains("too many recent password")),
+            "6th RecoveryRestore must be rate limited, got {blocked_recovery:?}"
+        );
+        std::env::remove_var("IRLUME_REFUSAL_RATE");
+        refusal_state().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn cross_account_busy_does_not_penalize_victim_and_plain_rate_limits_non_root() {
+        use irlume_common::live::LiveOperationKind as K;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let _g = env_lock();
+        refusal_state().lock().unwrap().clear();
+        plain_rate_state().lock().unwrap().clear();
+        std::env::set_var("IRLUME_REFUSAL_RATE", "100");
+        std::env::set_var("IRLUME_PLAIN_RATE", "2");
+
+        let arbiter = arbiter::Arbiter::<Queued>::new();
+        arbiter.close();
+        let ready = std::sync::atomic::AtomicBool::new(true);
+        let state = diagnostics::DiagnosticState::default();
+        let (victim, other) = (61_101, 61_102);
+
+        // Another account's camera work causes Busy for `victim`, but MUST NOT
+        // charge `record_refusal(victim)`.
+        let other_cam = state.live().register_with_camera_blocking(
+            irlume_common::diagnostics::OperationId::from_bytes([77; 16]),
+            K::Enrollment,
+            true,
+            diagnostics::Owner::Account(other),
+            true,
+        );
+        other_cam.running();
+        let reply =
+            with_serve_as_peer_and_diagnostics(&arbiter, &ready, &state, peer(victim), |client| {
+                (&*client).write_all(b"\"ListCameras\"\n").unwrap();
+                let mut line = String::new();
+                BufReader::new(client).read_line(&mut line).unwrap();
+                serde_json::from_str::<Response>(line.trim()).unwrap()
+            });
+        assert!(matches!(reply, Response::Error(m) if m == arbiter::Refusal::Busy.message()));
+        assert!(
+            !refusal_state().lock().unwrap().contains_key(&victim),
+            "cross-account Busy refusal must not charge innocent victim's refusal bucket"
+        );
+        other_cam.finish();
+
+        // Non-root Class::Plain flood is rate-limited past burst; root is exempt.
+        assert_eq!(
+            plain_request_cost(&Request::BackendProfileMutation {
+                generation: [1; 16],
+                mutation: irlume_common::BackendProfileMutation::RecoverySetup {
+                    user: "carol".into(),
+                    passphrase: irlume_common::SecretBytes::new(b"pw".to_vec()),
+                },
+            }),
+            2.0
+        );
+        assert_eq!(
+            plain_request_cost(&Request::BackendProfileMutation {
+                generation: [1; 16],
+                mutation: irlume_common::BackendProfileMutation::RecoveryRestore {
+                    user: "carol".into(),
+                    passphrase: irlume_common::SecretBytes::new(b"pw".to_vec()),
+                },
+            }),
+            2.0
+        );
+        assert_eq!(
+            plain_request_cost(&Request::BackendProfileMutation {
+                generation: [1; 16],
+                mutation: irlume_common::BackendProfileMutation::DeleteProfile {
+                    user: "carol".into(),
+                    profile: "default".into(),
+                },
+            }),
+            1.0
+        );
+        assert!(!plain_rate_limited(0, 100.0));
+        let mut tripped = false;
+        for _ in 0..12 {
+            if plain_rate_limited(other, 1.0) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "sustained non-root Plain submissions must rate limit"
+        );
+
+        std::env::remove_var("IRLUME_REFUSAL_RATE");
+        std::env::remove_var("IRLUME_PLAIN_RATE");
+        refusal_state().lock().unwrap().clear();
+        plain_rate_state().lock().unwrap().clear();
     }
 
     #[test]
@@ -35595,12 +36847,12 @@ mod tests {
             .next()
             .expect("the engine marked ready");
         let steps = [
-            "store.load(&user)",
+            "run_startup_ir_sweep(store, ir_space, STARTUP_ACCOUNT_LOCK_TIMEOUT)",
             "let mut derived_at_start = true;",
             "irlume_core::storage_key::ensure_at_start_reporting()",
             "derived_at_start = *derived;",
             "irlume_core::storage_key::repoint_at_start_in(store)",
-            "store.move_template_key(&user)",
+            "try_move_template_key_bounded(&user, STARTUP_ACCOUNT_LOCK_TIMEOUT)",
             "irlume_core::storage_key::settle_at_start(derived_at_start)",
         ];
         let mut from = 0;
@@ -37632,10 +38884,10 @@ mod split_management_tests {
         // from this test. Continuations are flattened so needles match the
         // message regardless of line wrapping.
         let production = source
-            .split("store.move_template_key(&user)")
+            .split("try_move_template_key_bounded(&user, STARTUP_ACCOUNT_LOCK_TIMEOUT)")
             .nth(1)
             .unwrap()
-            .split("Ok(None) => {}")
+            .split("BoundedOutcome::Completed(None)) => {}")
             .next()
             .unwrap();
         let flat: String = production

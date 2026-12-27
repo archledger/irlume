@@ -24,13 +24,21 @@ pub(super) struct Guard {
     _files: Vec<File>,
 }
 
+#[cfg(test)]
 pub(super) fn acquire(user: &str) -> Result<Guard, &'static str> {
+    acquire_cancellable(user, &|| false)
+}
+
+pub(super) fn acquire_cancellable(
+    user: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Guard, &'static str> {
     let deadline = Instant::now() + BUDGET;
     #[cfg(test)]
     if let Some(path) = tests::HELPER_PATH.with(|path| path.borrow().clone()) {
         let mut command = tests::child_command(&path, "ok", user);
         let owner = std::fs::metadata(&path).map_err(|_| REFUSAL)?.uid();
-        return observe(&mut command, user, &path, owner, deadline)
+        return observe_cancellable(&mut command, user, &path, owner, deadline, cancelled)
             .map(|files| Guard { _files: files })
             .map_err(|_| REFUSAL);
     }
@@ -41,8 +49,15 @@ pub(super) fn acquire(user: &str) -> Result<Guard, &'static str> {
         .env_clear()
         .env("LANG", "C")
         .env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
-    let files =
-        observe(&mut command, user, Path::new(PRIMARY), 0, deadline).map_err(|_| REFUSAL)?;
+    let files = observe_cancellable(
+        &mut command,
+        user,
+        Path::new(PRIMARY),
+        0,
+        deadline,
+        cancelled,
+    )
+    .map_err(|_| REFUSAL)?;
     // An upgrade can replace the sibling while the helper runs. Refuse if its
     // selected path no longer resolves to the same trusted installed image.
     if trusted_sibling().ok().as_ref() != Some(&helper) {
@@ -93,12 +108,24 @@ fn invalid() -> io::Error {
     )
 }
 
+#[cfg(test)]
 fn observe(
     command: &mut Command,
     user: &str,
     primary: &Path,
     owner: u32,
     deadline: Instant,
+) -> io::Result<Vec<File>> {
+    observe_cancellable(command, user, primary, owner, deadline, &|| false)
+}
+
+fn observe_cancellable(
+    command: &mut Command,
+    user: &str,
+    primary: &Path,
+    owner: u32,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Vec<File>> {
     if user.is_empty() || user.len() > 4096 || user.contains(['\0', '\n', '\r']) {
         return Err(invalid());
@@ -111,8 +138,12 @@ fn observe(
     parent.write_all(user.as_bytes())?;
     parent.shutdown(Shutdown::Write)?;
     let child: OwnedFd = child.into();
-    let result =
-        irlume_common::process::output_with_stdin_until(command, Stdio::from(child), deadline);
+    let result = irlume_common::process::output_with_stdin_until_or_cancel(
+        command,
+        Stdio::from(child),
+        deadline,
+        cancelled,
+    );
     // Command retains its configured stdin after spawn. Close that reference
     // on every result, so a dead helper cannot leave the private peer alive.
     command.stdin(Stdio::null());

@@ -82,8 +82,8 @@ pub(crate) use overrides::Level as OverrideLevel;
 pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes, RecordedRecipe};
 pub(crate) use report::{
     active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
-    login_manager_fact, login_wired_by_mode, status_report, surface_facts, HandoffWarning,
-    SurfaceReadState,
+    login_manager_fact, login_wired_by_mode, status_report_with_modes, surface_facts,
+    HandoffWarning, SurfaceReadState,
 };
 pub(crate) use stanzas::BACKUP;
 pub(crate) use token::{

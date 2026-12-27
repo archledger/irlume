@@ -1431,11 +1431,12 @@ impl App {
             Line::raw(format!("  {}", self.source_status(Source::Machine))),
         ];
 
-        let mut installed: Vec<(&str, bool)> = Vec::new();
+        let mut installed: Vec<(&str, bool, Option<&'static str>)> = Vec::new();
         let mut absent: Vec<&str> = Vec::new();
-        for (label, present, wired) in &self.pam_cache.rows {
+        for (i, (label, present, wired)) in self.pam_cache.rows.iter().enumerate() {
             if *present {
-                installed.push((label.as_str(), *wired));
+                let mode = self.pam_cache.row_modes.get(i).copied().flatten();
+                installed.push((label.as_str(), *wired, mode));
             } else {
                 absent.push(label.as_str());
             }
@@ -1462,27 +1463,16 @@ impl App {
                 "Login"
             }
         };
-        let pam_mode = |label: &str, wired: bool| -> &'static str {
+        let pam_mode = |wired: bool, mode: Option<&str>| -> &'static str {
             if !wired {
                 return "Password";
             }
-            let lower = label.to_ascii_lowercase();
-            let is_lock =
-                lower.contains("kde") || lower.contains("lock") || lower.contains("screensaver");
-            if secure_face {
-                if is_lock {
-                    "IR verify"
-                } else {
-                    "IR + PW"
-                }
-            } else if webcam_only {
-                if is_lock {
-                    "RGB lock"
-                } else {
-                    "PW only"
-                }
-            } else {
-                "Auto"
+            match mode {
+                Some("face-first") => "Face-first",
+                Some("on-demand") => "On-demand",
+                Some("keyring") => "Keyring",
+                Some("verify") => "Verify",
+                _ => "Wired",
             }
         };
 
@@ -1533,7 +1523,7 @@ impl App {
             )));
         }
 
-        for (idx, &(label, wired)) in installed.iter().enumerate() {
+        for (idx, &(label, wired, mode)) in installed.iter().enumerate() {
             let is_sel = idx == clamped_sel;
             let row_line_idx = lines.len();
             let lead = if is_sel {
@@ -1583,7 +1573,7 @@ impl App {
             let mut spans = vec![lead, surf_span, status_span];
             if show_mode {
                 spans.push(Span::styled(
-                    fit_columns(pam_mode(label, wired), mode_w),
+                    fit_columns(pam_mode(wired, mode), mode_w),
                     if wired {
                         Style::new().fg(theme.accent)
                     } else {

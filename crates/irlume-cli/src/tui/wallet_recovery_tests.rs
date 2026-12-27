@@ -478,6 +478,7 @@ fn the_pam_screen_renders_cached_state_and_the_handoff_warning() {
     app.screen = SC_PAM;
     app.pam_cache = PamCache {
         rows: vec![("plasmalogin".into(), true, true)],
+        row_modes: Vec::new(),
         selinux_present: false,
         selinux: None,
         apparmor_enabled: false,

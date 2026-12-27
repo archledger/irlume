@@ -740,7 +740,8 @@ fn c6_diagnostic_copy_command_rejects_prose_metacharacters_and_builds_safe_cli()
         Some("irlume reseal --user 'alice'")
     );
 
-    // 4. RootFix::RestartDaemon enables AND restarts irlumed.
+    // 4. RootFix::RestartDaemon enables AND restarts irlumed; RootFix::FingerprintAdd
+    //    carries shell-quoted `--user`.
     let restart = check_row(
         "Daemon",
         Sev::Fail,
@@ -749,6 +750,19 @@ fn c6_diagnostic_copy_command_rejects_prose_metacharacters_and_builds_safe_cli()
     assert_eq!(
         diagnostic_copy_command(&restart, "alice").as_deref(),
         Some("sudo systemctl enable irlumed && sudo systemctl restart irlumed")
+    );
+    let fp_add = check_row(
+        "Fingerprint",
+        Sev::Warn,
+        Fix::Root(RootFix::FingerprintAdd),
+    );
+    assert_eq!(
+        diagnostic_copy_command(&fp_add, "bob").as_deref(),
+        Some("irlume fingerprint add --user 'bob'")
+    );
+    assert_eq!(
+        diagnostic_copy_command(&fp_add, "a'b").as_deref(),
+        Some("irlume fingerprint add --user 'a'\"'\"'b'")
     );
 
     // 5. Inspector hides Copy Command and `y` is not advertised for prose-only advice,
@@ -1079,4 +1093,98 @@ fn c6_pam_clamps_selection_on_toggle_and_hides_absent_not_wired_plan_surfaces() 
     assert!(app.pam_show_uninstalled);
     assert_eq!(app.pam_sel, 1);
     assert!(app.pam_reveal.get());
+}
+
+#[test]
+fn c6_pam_mode_column_reads_observed_surface_mode_not_camera_hardware() {
+    let mut app = visual_fixture(SC_PAM);
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    app.pam_cache.rows = vec![
+        ("gdm-fingerprint".into(), true, true),
+        ("sddm".into(), true, true),
+        ("kde".into(), true, true),
+        ("sudo".into(), true, true),
+        ("polkit (apps)".into(), true, false),
+        ("lightdm".into(), true, true),
+    ];
+    app.pam_cache.row_modes = vec![
+        Some("keyring"),
+        Some("face-first"),
+        Some("on-demand"),
+        Some("verify"),
+        None,
+        None,
+    ];
+
+    let text = draw_text_at(&app, 140, 40);
+    assert!(
+        row_with(&text, "gdm-fingerprint").contains("Keyring")
+            && !row_with(&text, "gdm-fingerprint").contains("IR + PW"),
+        "wired keyring surface must render observed `Keyring` mode, never `IR + PW`:\n{text}"
+    );
+    assert!(
+        row_with(&text, "sddm").contains("Face-first"),
+        "face-first surface mode missing:\n{text}"
+    );
+    assert!(
+        row_with(&text, "kde").contains("On-demand"),
+        "on-demand surface mode missing:\n{text}"
+    );
+    assert!(
+        row_with(&text, "sudo").contains("Verify"),
+        "verify surface mode missing:\n{text}"
+    );
+    assert!(
+        row_with(&text, "polkit (apps)").contains("Password"),
+        "unwired surface must display Password mode:\n{text}"
+    );
+    assert!(
+        row_with(&text, "lightdm").contains("Wired")
+            && !row_with(&text, "lightdm").contains("IR + PW"),
+        "wired surface without explicit mode metadata must display Wired, not hardware guess:\n{text}"
+    );
+}
+
+#[test]
+fn c6_diagnostics_refresh_preserves_scroll_when_filtered_selection_stays_visible() {
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+    app.repair_tab = DiagnosticsTab::Passed;
+    app.run_checks();
+    let visible = app.filtered_repair_indices();
+    assert!(
+        !visible.is_empty(),
+        "expected at least one Passed check under healthy fixture"
+    );
+    app.repair_sel = visible[0];
+    app.repair_reveal.set(false);
+
+    // Repeating run_checks() while the selected check remains visible must NOT
+    // re-arm repair_reveal (which would snap manual scrolling back every second).
+    app.run_checks();
+    assert_eq!(app.repair_sel, visible[0]);
+    assert!(
+        !app.repair_reveal.get(),
+        "poll refresh with unchanged visible filtered selection must leave repair_reveal false"
+    );
+
+    // Switching to an empty category hides the selection, so run_checks() clamps
+    // repair_sel to the sentinel AND sets repair_reveal = true.
+    app.repair_tab = DiagnosticsTab::Failed;
+    app.repair_reveal.set(false);
+    app.run_checks();
+    assert_eq!(app.repair_sel, app.repair.len());
+    assert!(
+        app.repair_reveal.get(),
+        "hiding the selected check must clamp selection and set repair_reveal"
+    );
 }

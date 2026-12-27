@@ -389,23 +389,36 @@ pub(crate) fn login_manager_fact() -> LoginManagerFact {
     }
 }
 
-/// Structured wiring status for the TUI: `(label, present, wired)` per
-/// service. Derived from the same surface facts `status()` prints, lock
-/// surface included (the same dynamic chooser the wiring uses, #587's
-/// lesson), so a greeter holding only irlume's reseal lines reads not wired
-/// in both.
-pub(crate) fn status_report() -> Vec<(String, bool, bool)> {
-    status_report_for(
-        irlume_common::platform::omarchy_present(),
-        std::path::Path::new("/etc/pam.d/cinnamon-screensaver").exists(),
-    )
+/// Structured wiring status returned to the TUI from a single `surface_facts`
+/// pass: `(label, present, wired)` rows plus each row's observed PAM wiring
+/// mode (`face-first`, `on-demand`, `keyring`, `verify`, or `None`).
+pub(crate) struct TuiStatusReport {
+    pub(crate) rows: Vec<(String, bool, bool)>,
+    pub(crate) modes: Vec<Option<&'static str>>,
 }
 
-/// Testable core of [`status_report`], so the TUI row test can pin the
-/// KDE fallback without reading the host filesystem (the live call reads
+/// Structured wiring status for the TUI: `(label, present, wired)` per
+/// service alongside each surface's observed PAM wiring mode (`face-first`,
+/// `on-demand`, `keyring`, `verify`, or `None`). Derived from one pass over
+/// the same surface facts `status()` prints, lock surface included (the same
+/// dynamic chooser the wiring uses, #587's lesson), so a greeter holding only
+/// irlume's reseal lines reads not wired in both.
+pub(crate) fn status_report_with_modes() -> TuiStatusReport {
+    let facts = surface_facts_with(
+        irlume_common::platform::omarchy_present(),
+        std::path::Path::new("/etc/pam.d/cinnamon-screensaver").exists(),
+    );
+    let rows = status_rows(&facts);
+    let modes = facts.iter().map(|f| f.mode).collect();
+    TuiStatusReport { rows, modes }
+}
+
+/// Testable core of [`status_report_with_modes`], so the TUI row test can pin
+/// the KDE fallback without reading the host filesystem (the live call reads
 /// `/usr/share/omarchy` and `/etc/pam.d/cinnamon-screensaver`, which
 /// would fail the exact-label assertion on an Omarchy or Cinnamon box,
 /// including the self-hosted hardware-suite runner).
+#[cfg(test)]
 pub(super) fn status_report_for(omarchy: bool, cinnamon: bool) -> Vec<(String, bool, bool)> {
     status_rows(&surface_facts_with(omarchy, cinnamon))
 }

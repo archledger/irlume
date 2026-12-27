@@ -1192,9 +1192,8 @@ impl App {
         }
         self.filter_bar_scroll.set(0);
         match self.screen {
-            SC_REPAIR if self.repair_sel >= self.repair.len() && !self.repair.is_empty() => {
-                self.repair_sel = 0;
-                self.repair_reveal.set(true);
+            SC_REPAIR => {
+                self.clamp_selection_to_filter();
             }
             SC_CAMERAS if self.cam_sel >= self.pairs.len() && !self.pairs.is_empty() => {
                 self.cam_sel = 0;
@@ -1372,9 +1371,12 @@ impl App {
             SC_REPAIR => {
                 let visible = self.filtered_repair_indices();
                 if !visible.contains(&self.repair_sel) {
-                    self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    let new_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    if self.repair_sel != new_sel {
+                        self.repair_sel = new_sel;
+                        self.repair_reveal.set(true);
+                    }
                 }
-                self.repair_reveal.set(true);
             }
             SC_CAMERAS => {
                 let visible = self.filtered_camera_indices();

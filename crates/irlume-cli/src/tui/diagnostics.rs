@@ -145,7 +145,11 @@ impl App {
                 Fix::None,
             ));
             self.repair = v;
-            self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
+            if self.diagnostics_filtered() {
+                self.clamp_selection_to_filter();
+            } else {
+                self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
+            }
             return;
         }
 
@@ -1113,20 +1117,20 @@ impl App {
 pub(super) fn diagnostic_copy_command(check: &Check, user: &str) -> Option<String> {
     match &check.fix {
         Fix::Manual(text) => sheets::doctor_sheet::extract_manual_cli_fix(text),
-        Fix::Root(root) => Some(
-            match root {
-                RootFix::RestartDaemon => {
-                    "sudo systemctl enable irlumed && sudo systemctl restart irlumed"
-                }
-                RootFix::RestartFprintd => "sudo systemctl restart fprintd",
-                RootFix::LoginEnable => "sudo irlume login enable --apply",
-                RootFix::FingerprintAdd => "irlume fingerprint add",
-                RootFix::LoginReconcile => "sudo irlume login reconcile",
-                RootFix::SelinuxLoad => "sudo irlume selinux load",
-                RootFix::DisableDebugLogs => "sudo irlume logs debug off",
+        Fix::Root(root) => Some(match root {
+            RootFix::RestartDaemon => {
+                "sudo systemctl enable irlumed && sudo systemctl restart irlumed".to_string()
             }
-            .to_string(),
-        ),
+            RootFix::RestartFprintd => "sudo systemctl restart fprintd".to_string(),
+            RootFix::LoginEnable => "sudo irlume login enable --apply".to_string(),
+            RootFix::FingerprintAdd => format!(
+                "irlume fingerprint add --user {}",
+                crate::enroll_cmd::shell_single_quote(user)
+            ),
+            RootFix::LoginReconcile => "sudo irlume login reconcile".to_string(),
+            RootFix::SelinuxLoad => "sudo irlume selinux load".to_string(),
+            RootFix::DisableDebugLogs => "sudo irlume logs debug off".to_string(),
+        }),
         Fix::Action(action) => {
             let mut cmd = String::new();
             if action.root {

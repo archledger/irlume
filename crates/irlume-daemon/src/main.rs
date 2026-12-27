@@ -2222,16 +2222,19 @@ fn main() {
                             // Kept before the request moves into dispatch: a
                             // reply that ends in an error gets one journal line.
                             let failure_note = RequestFailureNote::for_request(&req, peer.uid);
-                            if link.camera_peer.is_some() {
-                                let check = std::sync::Arc::clone(&link);
-                                let cancel = arbiter.cancel_token();
-                                engine.set_request_cancel_signal(std::sync::Arc::new(move || check.camera_cancelled(&cancel)));
+                            let scoped_cancel = scoped_request_cancel_signal(
+                                &req,
+                                &link,
+                                &arbiter.cancel_token(),
+                            );
+                            if let Some(signal) = scoped_cancel.as_ref() {
+                                engine.set_request_cancel_signal(std::sync::Arc::clone(signal));
                             }
                             let capture_mode_before = capture_mode_changes();
                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 dispatch_scoped_session_delivering(req, &peer, &mut engine, &scope, authorization, session.as_ref(), position.as_ref(), &mut delivery)
                             }));
-                            if link.camera_peer.is_some() {
+                            if scoped_cancel.is_some() {
                                 let cancel = arbiter.cancel_token();
                                 engine.set_request_cancel_signal(std::sync::Arc::new(move || cancel.cancel_requested()));
                             }
@@ -3543,6 +3546,38 @@ fn file_queued_abandonment(attempt: Option<AttemptContext>, reason: Option<Aband
 /// capture" is only correct for the job that actually holds the camera; this pairs
 /// each connection with its own job so a departing client can never cancel someone
 /// else's authentication.
+/// Per-request cancellation signal override for jobs that need stricter
+/// cancellation than the worker default (`cancel.cancel_requested()`).
+///
+/// - `Request::VerifyTest` (`Class::Camera`) runs through the verification
+///   path, which polls `engine.request_cancelled` rather than
+///   `engine.stop_requested`. Wiring it to `cancel.stop_requested()` lets PAM
+///   `Class::Auth` preemption (`yield_requested`) and client disconnect
+///   (`cancel_requested`) stop a running `VerifyTest` cleanly without
+///   affecting `Request::Authenticate`.
+/// - Other `Class::Camera` jobs with a cloned `camera_peer` socket poll peer
+///   disconnect alongside `cancel.cancel_requested()`.
+fn scoped_request_cancel_signal(
+    req: &Request,
+    link: &std::sync::Arc<ClientLink>,
+    cancel: &arbiter::CancelToken,
+) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+    if matches!(req, Request::VerifyTest { .. }) {
+        // `VerifyTest` sets `verification = true` in `serve_peer`, so
+        // `link.camera_peer` is always `None`; both client disconnect
+        // (`cancel_requested`) and PAM `Class::Auth` preemption
+        // (`yield_requested`) are observed by `stop_requested()`.
+        let cancel = cancel.clone();
+        Some(std::sync::Arc::new(move || cancel.stop_requested()))
+    } else if link.camera_peer.is_some() {
+        let check = std::sync::Arc::clone(link);
+        let cancel = cancel.clone();
+        Some(std::sync::Arc::new(move || check.camera_cancelled(&cancel)))
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct ClientLink {
     state: std::sync::Mutex<ClientState>,
@@ -7771,6 +7806,29 @@ fn note_reseal_password_refusal(uid: u32) {
     }
 }
 
+/// Closed, share-safe fallback reason reported in `Response::Health` to
+/// non-root peers when the prepacked ONNX model cache fell back to in-memory
+/// loading. Detailed filesystem or runtime error reasons stay with root.
+const REDACTED_MODEL_CACHE_FALLBACK_REASON: &str =
+    "details restricted to root; inspect irlumed journal as root";
+
+fn redact_model_cache_status(
+    status: Option<irlume_common::ModelCacheStatus>,
+    peer_uid: u32,
+) -> Option<irlume_common::ModelCacheStatus> {
+    if peer_uid == 0 {
+        return status;
+    }
+    status.map(|status| match status {
+        irlume_common::ModelCacheStatus::Fallback { .. } => {
+            irlume_common::ModelCacheStatus::Fallback {
+                reason: REDACTED_MODEL_CACHE_FALLBACK_REASON.into(),
+            }
+        }
+        other => other,
+    })
+}
+
 /// Answer a [`arbiter::Class::Status`] request. Runs on the CONNECTION
 /// THREAD: everything here is read-only and engine-free (`Health` reads the
 /// published [`EngineBits`]), so a status read cannot make an
@@ -7919,7 +7977,7 @@ fn dispatch_status_with_diagnostics(
                 version: env!("CARGO_PKG_VERSION").into(),
                 apparmor: apparmor_confinement(),
                 split_trust: Some(irlume_auth::experimental_split_trust()),
-                model_cache: bits.model_cache.clone(),
+                model_cache: redact_model_cache_status(bits.model_cache.clone(), peer.uid),
                 capture_blocked: Some(irlume_auth::capture_blocked()),
             }
         }
@@ -9229,12 +9287,19 @@ fn camera_path_is_serializable(path: &str) -> bool {
 }
 
 /// What to do about a `cameras.conf` that exists but cannot be read, by cause.
-fn camera_conf_unreadable_hint(kind: std::io::ErrorKind, path: &std::path::Path) -> String {
+fn camera_conf_unreadable_hint(
+    kind: std::io::ErrorKind,
+    detail: &str,
+    path: &std::path::Path,
+) -> String {
     match kind {
         std::io::ErrorKind::PermissionDenied => format!(
             "check its SELinux label (restorecon -v {}) and the journal for an AppArmor denial",
             path.display()
         ),
+        std::io::ErrorKind::InvalidData if detail.contains("exceeds") => {
+            "it exceeds the 64 KiB config file limit; trim or replace the file".into()
+        }
         std::io::ErrorKind::InvalidData => {
             "it is not UTF-8 text; correct or remove the lines that are not".into()
         }
@@ -9264,7 +9329,7 @@ fn camera_conf_startup_warnings(
         Unreadable { kind, detail } => lines.push(format!(
             "irlumed: {shown} exists but cannot be read ({detail}); a camera pair saved in it \
              is not used; {}",
-            camera_conf_unreadable_hint(*kind, path)
+            camera_conf_unreadable_hint(*kind, detail, path)
         )),
         Malformed { line, problem } => lines.push(format!(
             "irlumed: {shown} line {line}: {problem}; this release still reads the saved pair \
@@ -9331,7 +9396,7 @@ fn set_camera_devices_with(
         return Response::Error(format!(
             "{} exists but cannot be read ({detail}); cameras not changed; {}",
             conf.display(),
-            camera_conf_unreadable_hint(kind, &conf)
+            camera_conf_unreadable_hint(kind, &detail, &conf)
         ));
     }
     // Record each node's stable device identity (vid:pid:serial) next to
@@ -23264,6 +23329,216 @@ mod tests {
     }
 
     #[test]
+    fn health_redacts_model_cache_fallback_reason_for_non_root_peers() {
+        let _g = env_lock();
+        let detailed_reason = "failed to write /var/cache/irlume/onnx/glintr100.onnx: EACCES";
+        publish_engine_bits_raw(EngineBits {
+            tier: "secure".into(),
+            model_cache: Some(irlume_common::ModelCacheStatus::Fallback {
+                reason: detailed_reason.into(),
+            }),
+            ..EngineBits::default()
+        });
+
+        let root_resp = dispatch_status(&Request::Health, &peer(0)).expect("root health");
+        let non_root_resp =
+            dispatch_status(&Request::Health, &peer(NOBODY)).expect("non-root health");
+
+        match root_resp {
+            Response::Health {
+                model_cache: Some(irlume_common::ModelCacheStatus::Fallback { reason }),
+                ..
+            } => assert_eq!(reason, detailed_reason),
+            other => panic!("expected root Health Fallback with full reason, got {other:?}"),
+        }
+        match non_root_resp {
+            Response::Health {
+                model_cache: Some(irlume_common::ModelCacheStatus::Fallback { reason }),
+                ..
+            } => {
+                assert_eq!(
+                    reason,
+                    "details restricted to root; inspect irlumed journal as root"
+                );
+                assert!(
+                    !reason.contains("/var/cache") && !reason.contains("EACCES"),
+                    "non-root Health must not leak raw fallback detail: {reason}"
+                );
+            }
+            other => panic!("expected non-root Health Fallback redacted, got {other:?}"),
+        }
+
+        // Non-fallback variants pass through unchanged for non-root peers.
+        let active = irlume_common::ModelCacheStatus::Active {
+            cached_roles: vec!["recognizer".into()],
+            fsverity_active: true,
+            disk_bytes: 1024,
+        };
+        publish_engine_bits_raw(EngineBits {
+            tier: "secure".into(),
+            model_cache: Some(active.clone()),
+            ..EngineBits::default()
+        });
+        match dispatch_status(&Request::Health, &peer(NOBODY)).expect("non-root active health") {
+            Response::Health { model_cache, .. } => assert_eq!(model_cache, Some(active)),
+            other => panic!("expected Health Active, got {other:?}"),
+        }
+
+        publish_engine_bits_raw(EngineBits::default());
+    }
+
+    #[test]
+    fn verify_test_yields_when_pam_auth_requests_preemption_without_interrupting_authenticate() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("verify-test-preemption");
+        let user = users::name_for_uid(0).expect("root NSS account");
+        write_enrollment(&sb.dir, &enrollment_with(&user, &["Face Scan 1"]));
+
+        // VerifyTest is Class::Camera and sets verification=true in serve_peer,
+        // so link.camera_peer is None.
+        let verify_req = Request::VerifyTest {
+            user: user.clone(),
+            guidance: false,
+            extended_guidance: false,
+            structured_errors: true,
+        };
+        assert_eq!(arbiter::classify(&verify_req), arbiter::Class::Camera);
+
+        let queue = arbiter::Arbiter::<Queued>::new();
+        let ready = std::sync::atomic::AtomicBool::new(true);
+        let diagnostics = diagnostics::DiagnosticState::default();
+        with_serve_as_peer_and_diagnostics(&queue, &ready, &diagnostics, peer(0), |mut stream| {
+            writeln!(stream, "{}", serde_json::to_string(&verify_req).unwrap()).unwrap();
+            let job = std::thread::scope(|s| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let queue = &queue;
+                s.spawn(move || {
+                    let _ = tx.send(queue.take());
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+            });
+            assert!(
+                job.payload.link.camera_peer.is_none(),
+                "VerifyTest keeps camera_peer = None because verification = true"
+            );
+            assert!(job.payload.link.claim());
+
+            let cancel = queue.cancel_token();
+            let scoped = scoped_request_cancel_signal(&job.payload.req, &job.payload.link, &cancel);
+            assert!(
+                scoped.is_some(),
+                "VerifyTest must install a scoped request cancel signal observing stop_requested"
+            );
+
+            // Simulate PAM submitting Class::Auth while VerifyTest is running:
+            // arbiter.submit(Class::Auth, ..) sets yield_requested = true while
+            // cancel_requested stays false.
+            let default_cancel = cancel.clone();
+            e.set_request_cancel_signal(
+                scoped.unwrap_or_else(|| {
+                    std::sync::Arc::new(move || default_cancel.cancel_requested())
+                }),
+            );
+            cancel.request_stop();
+            assert!(cancel.stop_requested());
+            assert!(!cancel.cancel_requested());
+
+            let resp = dispatch(job.payload.req, &job.payload.peer, &mut e);
+            e.set_request_cancel_signal(std::sync::Arc::new(|| false));
+
+            assert!(
+                matches!(
+                    resp,
+                    Response::OperationError {
+                        code: irlume_common::OperationErrorCode::OperationFailed,
+                        retryable: true,
+                        cause: Some(irlume_common::OutcomeCause::Cancelled),
+                    }
+                ),
+                "VerifyTest must yield cleanly on Class::Auth preemption, got {resp:?}"
+            );
+
+            let _ = job.payload.reply.send(resp.into());
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .expect("client reads cancelled VerifyTest response");
+            let wire_resp: Response = serde_json::from_str(&line).unwrap();
+            assert!(
+                matches!(
+                    wire_resp,
+                    Response::OperationError {
+                        code: irlume_common::OperationErrorCode::OperationFailed,
+                        retryable: true,
+                        cause: Some(irlume_common::OutcomeCause::Cancelled),
+                    }
+                ),
+                "client must receive retryable Cancelled over the socket, got {wire_resp:?}"
+            );
+            job.payload.link.released();
+            queue.finish(job.class, job.uid);
+            queue.close();
+        });
+
+        // Request::Authenticate (Class::Auth) must NOT get a stop_requested
+        // override: yield_requested from a second queued Class::Auth must never
+        // interrupt a running Authenticate.
+        let auth_req = Request::Authenticate {
+            user: user.clone(),
+            service: Some("kde".into()),
+            intent_confirmation: None,
+            guidance: false,
+            extended_guidance: false,
+            brightness_boost_opt_in: false,
+            structured_errors: true,
+        };
+        let auth_link = std::sync::Arc::new(ClientLink::default());
+        let auth_cancel = arbiter::CancelToken::new();
+        assert!(
+            scoped_request_cancel_signal(&auth_req, &auth_link, &auth_cancel).is_none(),
+            "Request::Authenticate must keep cancel_requested() only"
+        );
+        let default_for_auth = auth_cancel.clone();
+        e.set_request_cancel_signal(std::sync::Arc::new(move || {
+            default_for_auth.cancel_requested()
+        }));
+        auth_cancel.request_stop();
+        assert!(auth_cancel.stop_requested());
+        assert!(!auth_cancel.cancel_requested());
+        let auth_resp = dispatch(auth_req, &peer(0), &mut e);
+        e.set_request_cancel_signal(std::sync::Arc::new(|| false));
+        assert!(
+            !matches!(
+                auth_resp,
+                Response::OperationError {
+                    cause: Some(irlume_common::OutcomeCause::Cancelled),
+                    ..
+                }
+            ),
+            "yield_requested alone must not cancel Request::Authenticate, got {auth_resp:?}"
+        );
+
+        // Other Class::Camera requests with camera_peer keep peer-disconnect detection.
+        let (server, client) = UnixStream::pair().unwrap();
+        let cam_link = std::sync::Arc::new(ClientLink {
+            camera_peer: Some(server),
+            ..ClientLink::default()
+        });
+        let cam_cancel = arbiter::CancelToken::new();
+        let cam_signal = scoped_request_cancel_signal(&Request::Identify, &cam_link, &cam_cancel)
+            .expect("camera_peer request installs scoped signal");
+        assert!(!cam_signal());
+        drop(client);
+        assert!(cam_signal());
+    }
+
+    #[test]
     fn a_camera_request_is_refused_while_an_authentication_is_queued() {
         // Held by the PARENT across the spawn and the join, not by the child.
         // A read guard already excludes every writer for as long as it is held,
@@ -24270,9 +24545,15 @@ mod tests {
             std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", truthy);
             assert!(biopolicy_enforced(), "{truthy:?} must enable");
         }
-        for falsy in ["0", "false", "no", "off", "NO", "Off", "", "wat"] {
+        for falsy in ["0", "false", "no", "off", "NO", "Off", ""] {
             std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", falsy);
             assert!(!biopolicy_enforced(), "{falsy:?} must not enable");
+        }
+        // Unrecognized non-empty UTF-8 tokens fail closed so typos cannot
+        // silently disable biopolicy enforcement.
+        for typo in ["wat", "enabled", "2"] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", typo);
+            assert!(biopolicy_enforced(), "{typo:?} must fail closed");
         }
         std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
         std::env::remove_var("IRLUME_CONFIG_DIR");
@@ -24305,12 +24586,25 @@ mod tests {
         assert!(forbid_external_cameras());
         assert!(biopolicy_enforced());
 
-        // Non-UTF-8 env var must NOT silently downgrade saved settings.conf=1.
+        // Non-UTF-8 env var fails closed without downgrading settings.conf=1,
+        // and also fails closed over settings.conf=0.
         let bad = std::ffi::OsString::from_vec(vec![0xff]);
         std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", &bad);
         std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &bad);
         assert!(forbid_external_cameras());
         assert!(biopolicy_enforced());
+        std::fs::write(
+            sb.dir.join("config/settings.conf"),
+            "forbid_external_cameras=0\nenforce_biopolicy=0\n",
+        )
+        .unwrap();
+        assert!(forbid_external_cameras());
+        assert!(biopolicy_enforced());
+        std::fs::write(
+            sb.dir.join("config/settings.conf"),
+            "forbid_external_cameras=1\nenforce_biopolicy=1\n",
+        )
+        .unwrap();
         // Explicit UTF-8 "0" still overrides settings.conf=1 cleanly.
         std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
         std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "0");
@@ -24319,12 +24613,12 @@ mod tests {
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
         std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
 
-        // Unreadable settings.conf -> forbid_external_cameras fails closed (true),
-        // biopolicy_enforced stays off (false).
+        // Unreadable settings.conf -> both forbid_external_cameras and
+        // biopolicy_enforced fail closed (true).
         std::fs::remove_file(sb.dir.join("config/settings.conf")).unwrap();
         std::fs::create_dir(sb.dir.join("config/settings.conf")).unwrap();
         assert!(forbid_external_cameras());
-        assert!(!biopolicy_enforced());
+        assert!(biopolicy_enforced());
 
         // Restore camera process-wide flag and env vars.
         irlume_auth::set_forbid_external_cameras(false);
@@ -32609,6 +32903,11 @@ mod tests {
             ]
         );
         for (kind, detail, hint) in [
+            (
+                ErrorKind::InvalidData,
+                "config file exceeds 65536 bytes",
+                "it exceeds the 64 KiB config file limit; trim or replace the file",
+            ),
             (
                 ErrorKind::InvalidData,
                 "stream did not contain valid UTF-8",

@@ -12,13 +12,14 @@ depends on it ([crates/README.md](../README.md)).
 - Wire changes follow [crates/irlume-daemon/AGENTS.md](../irlume-daemon/AGENTS.md)
   "Wire compatibility"; the `ipc_request` fuzz target parses `Request`.
 - This code is linked into PAM and setuid stacks. A new override that picks
-  what to trust (a socket or helper path) is read through `client::secure_env`,
-  which ignores it under secure execution; a plain `std::env::var` there would
-  let a user redirect root. The config readers (`config_root`'s
-  `IRLUME_CONFIG_DIR`, the `IRLUME_<KEY>` overrides) use `std::env`, so a
-  client's read is advisory: the daemon re-decides every value a client acts on
-  (recipe step 4). `state_dir()` reads `IRLUME_STATE_DIR` through `std::env`
-  too: never call it from code the PAM module runs.
+  what to trust (a socket, helper path, `config_root`'s `IRLUME_CONFIG_DIR`,
+  or a security policy `IRLUME_<KEY>` override) is read through
+  `client::secure_env`, which ignores it under secure execution; a plain
+  `std::env::var` there would let a user redirect root or spoof PAM policy.
+  Even so, a client's read remains advisory: the daemon re-decides every value
+  a client acts on (recipe step 4). Non-security tuning overrides in
+  `settings.rs` and `state_dir()` (`IRLUME_STATE_DIR`) still use `std::env`:
+  never call `state_dir()` from code the PAM module runs.
 - The key=value files (`/etc/irlume/settings.conf`,
   `/etc/irlume/cameras.conf`) are written only through `write_kv`, `write_kvs`
   or `publish_kv_changes` (sets and removals in one publish, for

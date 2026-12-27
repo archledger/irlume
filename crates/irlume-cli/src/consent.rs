@@ -73,22 +73,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let update = || -> std::io::Result<()> {
-        let _lock = config::lock_exclusive("settings.conf")?;
-        // write_kv also refuses to rewrite a file it cannot read; this check
-        // answers first, with the read error for this key.
-        if let config::KvObservation::Unknown(error) =
-            config::observe_kv("settings.conf", "privileged_face_consent")
-        {
-            return Err(error);
-        }
-        config::write_kv(
-            "settings.conf",
-            "privileged_face_consent",
-            if required { "1" } else { "0" },
-        )
-    };
-    if let Err(error) = update() {
+    if let Err(error) = write_consent_locked(required) {
         eprintln!("[consent] could not update settings.conf: {error}");
         return ExitCode::FAILURE;
     }
@@ -101,4 +86,66 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         println!("{WARNING}");
     }
     ExitCode::SUCCESS
+}
+
+fn write_consent_locked(required: bool) -> std::io::Result<()> {
+    let _lock = config::lock_exclusive("settings.conf")?;
+    // write_kv also refuses to rewrite a file it cannot read; this check
+    // answers first, with the read error for this key.
+    if let config::KvObservation::Unknown(error) =
+        config::observe_kv("settings.conf", "privileged_face_consent")
+    {
+        return Err(error);
+    }
+    crate::config_cmd::check_strict_security_bool_locked(
+        irlume_common::settings::SettingKey::PrivilegedFaceConsent,
+    )?;
+    config::write_kv(
+        "settings.conf",
+        "privileged_face_consent",
+        if required { "1" } else { "0" },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_consent_locked_refuses_malformed_or_duplicate_lines() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, _scratch) = crate::testenv::scratch("consent-strict");
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_consent = std::env::var_os(OVERRIDE);
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var(OVERRIDE);
+
+        let path = dir.join("settings.conf");
+        for bad in [
+            "privileged_face_consent: 0\n",
+            "privileged_face_consent=0\nprivileged_face_consent=1\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let err = write_consent_locked(false)
+                .expect_err("malformed or duplicate privileged_face_consent must be refused");
+            assert!(err.to_string().contains("privileged_face_consent"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+
+        std::fs::write(&path, "privileged_face_consent=1\n").unwrap();
+        write_consent_locked(false).expect("valid privileged_face_consent updates");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "privileged_face_consent=0\n"
+        );
+
+        for (var, prev) in [("IRLUME_CONFIG_DIR", prev_cfg), (OVERRIDE, prev_consent)] {
+            match prev {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
 }

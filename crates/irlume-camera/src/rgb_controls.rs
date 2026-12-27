@@ -325,18 +325,24 @@ pub fn format_rgb_control_snapshot(entries: &[RgbControlSnapshotEntry]) -> Strin
     irlume_common::format_rgb_control_diagnostics(&diagnostics)
 }
 
-/// Probe the seven tuned RGB V4L2 controls on an already-opened
-/// [`crate::RgbCamera`] for diagnostics reporting, verifying its lease endpoint
-/// first.
+/// Probe the tuned RGB V4L2 controls on an already-opened [`crate::RgbCamera`]
+/// for diagnostics reporting, verifying its lease endpoint first.
 ///
 /// Performs strictly read-only `VIDIOC_QUERY_EXT_CTRL` and
-/// `VIDIOC_G_EXT_CTRLS` ioctls and zero control writes. Returns `None` if the
-/// camera's lease no longer covers its endpoint.
+/// `VIDIOC_G_EXT_CTRLS` ioctls and zero control writes. When the camera's
+/// effective BLC policy is [`irlume_common::settings::RgbBlcPolicy::Keep`],
+/// excludes `V4L2_CID_BACKLIGHT_COMPENSATION` so `Keep` issues zero BLC V4L2
+/// ioctls (matching [`log_rgb_control_snapshot_with_policy`]). Returns `None`
+/// if the camera's lease no longer covers its endpoint.
 pub(crate) fn probe_rgb_control_diagnostics(
     cam: &crate::RgbCamera,
 ) -> Option<Vec<irlume_common::RgbControlDiagnostic>> {
     cam.lease.require_endpoint(&cam.device).ok()?;
-    let entries = probe_rgb_controls(&cam.dev);
+    let entries = if cam.effective_rgb_blc_policy() == irlume_common::settings::RgbBlcPolicy::Keep {
+        probe_rgb_controls_without_blc(&cam.dev)
+    } else {
+        probe_rgb_controls(&cam.dev)
+    };
     Some(rgb_control_diagnostics(&entries))
 }
 
@@ -824,5 +830,67 @@ mod tests {
         );
         assert_eq!(entries.len(), RGB_SNAPSHOT_CONTROLS.len() - 1);
         assert!(entries.iter().all(|e| e.key != "blc"));
+    }
+
+    #[test]
+    fn probe_rgb_control_diagnostics_respects_keep_blc_policy() {
+        let src = include_str!("rgb_controls.rs");
+        let start = src
+            .find("\npub(crate) fn probe_rgb_control_diagnostics(")
+            .expect("probe_rgb_control_diagnostics");
+        let end = src[start..]
+            .find("\npub(crate) fn log_rgb_control_snapshot_with_policy(")
+            .expect("end of probe_rgb_control_diagnostics");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("effective_rgb_blc_policy()")
+                && body.contains("RgbBlcPolicy::Keep")
+                && body.contains("probe_rgb_controls_without_blc(&cam.dev)"),
+            "probe_rgb_control_diagnostics must skip BLC queries under RgbBlcPolicy::Keep"
+        );
+
+        // Behavioral verification across all BLC policies: Keep issues zero
+        // BLC queries/reads; Auto/Zero/Boost include BLC in diagnostics.
+        for policy in [
+            irlume_common::settings::RgbBlcPolicy::Keep,
+            irlume_common::settings::RgbBlcPolicy::Auto,
+            irlume_common::settings::RgbBlcPolicy::Zero,
+            irlume_common::settings::RgbBlcPolicy::Boost,
+        ] {
+            let include_blc = policy != irlume_common::settings::RgbBlcPolicy::Keep;
+            let mut queried = Vec::new();
+            let entries = probe_rgb_controls_filtered_with(
+                include_blc,
+                |id| {
+                    queried.push(id);
+                    Ok(raw_query(
+                        id,
+                        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                        0,
+                        2,
+                        1,
+                        1,
+                        0,
+                    ))
+                },
+                |id| {
+                    Ok(v4l::control::Control {
+                        id,
+                        value: v4l::control::Value::Integer(1),
+                    })
+                },
+            );
+            let diags = rgb_control_diagnostics(&entries);
+            assert_eq!(
+                queried.contains(&crate::V4L2_CID_BACKLIGHT_COMPENSATION),
+                include_blc,
+                "policy {policy:?}"
+            );
+            assert_eq!(
+                diags.iter().any(|d| d.key == "blc"),
+                include_blc,
+                "policy {policy:?}"
+            );
+        }
     }
 }

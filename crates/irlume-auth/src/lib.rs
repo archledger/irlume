@@ -3081,6 +3081,144 @@ fn settle_ir_pad(
     }
 }
 
+/// Settle the RGB-only ViT PAD vote and emit the Liveness stage timing and
+/// final `Decision` trace event so Schema 8 traces record `Spoof` when RGB PAD
+/// vetoes a `Live` gate result (matching cross-spectrum `assess_pair_with_guidance`).
+fn settle_rgb_only_pad_and_trace(
+    vit_scores: &mut Vec<f32>,
+    signals: &Signals,
+    gate_result: (Verdict, String, irlume_liveness::DenyCause),
+    rgb_pad: PadEvidence,
+    liveness_started: std::time::Instant,
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+) -> (Verdict, String, irlume_liveness::DenyCause) {
+    let (verdict, reason, deny_cause) = gate_result;
+    let (verdict, reason, deny_cause) = match rgb_pad {
+        PadEvidence::Score(p) => {
+            irlume_common::dlog!("pad-vit(rgb-only): p_spoof {p:.3}");
+            let denied = if p.is_finite() {
+                vit_scores.push(p);
+                vit_vote_denies(vit_scores)
+            } else {
+                false
+            };
+            if verdict == Verdict::Live && denied {
+                irlume_common::dlog!(
+                    "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
+                );
+                (
+                    Verdict::Spoof,
+                    "RGB PAD cue flags a spoof; use your password".into(),
+                    irlume_liveness::DenyCause::Other,
+                )
+            } else {
+                (verdict, reason, deny_cause)
+            }
+        }
+        _ => (verdict, reason, deny_cause),
+    };
+    diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+        stage: irlume_common::diagnostics::TraceStage::Liveness,
+        elapsed_us: u64::try_from(liveness_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+    });
+    diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(verdict, signals));
+    (verdict, reason, deny_cause)
+}
+
+struct DarkLivenessInputs<'a> {
+    verdict: Verdict,
+    deny_cause: irlume_liveness::DenyCause,
+    reason: String,
+    pad_refusal: Option<Outcome>,
+    ratio_floor: Option<f32>,
+    ir_center_edge_ratio: f32,
+    shipped_ir_fake: Option<f32>,
+    signals: &'a Signals,
+}
+
+/// Settle SecureDark IR-only liveness, PAD policy, per-user CER floor, and
+/// shipped IR PAD veto checks, emitting the Schema 8 `Decision` trace event
+/// with the settled verdict (`Spoof` on CER floor or IR PAD veto, `Uncertain`
+/// on non-spoof policy refusal, gate verdict on non-`Live`, and `Live` only
+/// once every dark liveness/PAD check passes).
+fn settle_dark_liveness_and_trace(
+    input: DarkLivenessInputs<'_>,
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+) -> Option<Outcome> {
+    if input.verdict != Verdict::Live {
+        diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+            input.verdict,
+            input.signals,
+        ));
+        // Dark-path kinds: Uncertain retries under grace, any Spoof does not
+        // (the retryable RGB-yes/IR-no transient cannot occur here: this path
+        // only runs when RGB saw no face). Routed through the shared classifier
+        // so ExposureUnmeasurable stays non-retryable (#358 review).
+        let kind = liveness_deny_kind(input.verdict, input.deny_cause);
+        return Some(Outcome::deny(
+            kind,
+            format!("dark liveness {:?}: {}", input.verdict, input.reason),
+        ));
+    }
+    if let Some(refusal) = input.pad_refusal {
+        let trace_verdict = if refusal.kind == OutcomeKind::Spoof {
+            Verdict::Spoof
+        } else {
+            Verdict::Uncertain
+        };
+        diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+            trace_verdict,
+            input.signals,
+        ));
+        return Some(refusal);
+    }
+    // Per-user calibrated center/edge floor, same as the RGB primary path.
+    // `evaluate_ir_only` uses the lenient global MIN_CENTER_EDGE_RATIO; the
+    // per-user floor is stricter and ambient-independent, so a curved warm
+    // spoof between the global ratio and this user's enrolled falloff is
+    // caught here before the IR match.
+    if let Some(ratio_floor) = input.ratio_floor {
+        irlume_common::dlog!(
+            "gate(per-user IR center/edge floor, dark): live {:.2} vs floor {:.2}",
+            input.ir_center_edge_ratio,
+            ratio_floor
+        );
+        if input.ir_center_edge_ratio < ratio_floor {
+            diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+                Verdict::Spoof,
+                input.signals,
+            ));
+            return Some(Outcome::deny(
+                OutcomeKind::Spoof,
+                format!(
+                    "IR center/edge {:.2} below your calibrated floor {:.2}; the face region is flatter than your enrolled face (screen/photo)",
+                    input.ir_center_edge_ratio, ratio_floor
+                ),
+            ));
+        }
+    }
+    // Shipped IR PAD cue (ADR-0013): the dark path's own consult of the same
+    // lit-frame score computed in assess_full. Same deny-only contract, same
+    // threshold.
+    if pad_downgrades(input.verdict, input.shipped_ir_fake, IR_PAD_THRESHOLD) {
+        let pf = input.shipped_ir_fake.unwrap_or(1.0);
+        irlume_common::dlog!("pad-ir: dark path p_fake {pf:.3} >= {IR_PAD_THRESHOLD:.2}; denying");
+        diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+            Verdict::Spoof,
+            input.signals,
+        ));
+        return Some(Outcome::deny(
+            OutcomeKind::Spoof,
+            "dark liveness: IR PAD cue flags a spoof; use your password",
+        ));
+    }
+    diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+        Verdict::Live,
+        input.signals,
+    ));
+    None
+}
+
 /// The shipped ViT PAD 5-frame-median vote (ADR-0013). Pure decision core of
 /// [`Engine`]'s `vit_pad_votes_deny`: appends `score` to `scores`, then denies
 /// only when the last [`VIT_PAD_VOTE_N`] scores have a median at or above
@@ -4880,6 +5018,214 @@ mod capture_mode_switch_tests {
                 && measurements[0].value == 0.61_f32 as f64
                 && measurements[0].threshold == Some(0.64_f32 as f64)
         ));
+    }
+
+    #[test]
+    fn rgb_only_vit_pad_veto_emits_spoof_trace_decision() {
+        let signals = Signals::default();
+        let mut vit_scores = vec![0.9, 0.9, 0.9, 0.9];
+        let sink = TraceRecordingSink::default();
+
+        // 5th spoof score completes the 5-frame median >= VIT_PAD_THRESHOLD and
+        // vetoes Live -> Spoof; Schema 8 Decision must record TraceVerdict::Spoof.
+        let (verdict, _, _) = settle_rgb_only_pad_and_trace(
+            &mut vit_scores,
+            &signals,
+            (
+                Verdict::Live,
+                "ok".into(),
+                irlume_liveness::DenyCause::Other,
+            ),
+            PadEvidence::Score(0.9),
+            std::time::Instant::now(),
+            &sink,
+        );
+        assert_eq!(verdict, Verdict::Spoof);
+        let events = sink.0.lock().unwrap();
+        let decisions: Vec<TraceVerdict> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                TraceEventKind::Decision { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decisions, vec![TraceVerdict::Spoof]);
+
+        // Non-Live gate result still emits its honest Decision verdict.
+        let sink_uncertain = TraceRecordingSink::default();
+        let (verdict_uncertain, _, _) = settle_rgb_only_pad_and_trace(
+            &mut vit_scores,
+            &signals,
+            (
+                Verdict::Uncertain,
+                "no face".into(),
+                irlume_liveness::DenyCause::Other,
+            ),
+            PadEvidence::NotApplicable,
+            std::time::Instant::now(),
+            &sink_uncertain,
+        );
+        assert_eq!(verdict_uncertain, Verdict::Uncertain);
+        let uncertain_decisions: Vec<TraceVerdict> = sink_uncertain
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                TraceEventKind::Decision { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uncertain_decisions, vec![TraceVerdict::Uncertain]);
+
+        // Passing RGB ViT PAD emits TraceVerdict::Live.
+        let mut clean_scores = vec![0.05, 0.05, 0.05, 0.05];
+        let sink_live = TraceRecordingSink::default();
+        let (verdict_live, _, _) = settle_rgb_only_pad_and_trace(
+            &mut clean_scores,
+            &signals,
+            (
+                Verdict::Live,
+                "ok".into(),
+                irlume_liveness::DenyCause::Other,
+            ),
+            PadEvidence::Score(0.05),
+            std::time::Instant::now(),
+            &sink_live,
+        );
+        assert_eq!(verdict_live, Verdict::Live);
+        let live_decisions: Vec<TraceVerdict> = sink_live
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                TraceEventKind::Decision { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live_decisions, vec![TraceVerdict::Live]);
+    }
+
+    #[test]
+    fn dark_ir_only_trace_decision_reflects_ir_pad_cer_floor_and_policy_refusals() {
+        let signals = Signals::default();
+        let decision_verdicts = |sink: &TraceRecordingSink| -> Vec<TraceVerdict> {
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|ev| match ev {
+                    TraceEventKind::Decision { verdict, .. } => Some(*verdict),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. IR PAD veto downgrades Live -> Spoof in Schema 8 Decision.
+        let sink_ir_pad = TraceRecordingSink::default();
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Live,
+                deny_cause: irlume_liveness::DenyCause::Other,
+                reason: "ok".into(),
+                pad_refusal: None,
+                ratio_floor: Some(1.10),
+                ir_center_edge_ratio: 1.35,
+                shipped_ir_fake: Some(IR_PAD_THRESHOLD),
+                signals: &signals,
+            },
+            &sink_ir_pad,
+        )
+        .expect("IR PAD veto must deny");
+        assert_eq!(denial.kind, OutcomeKind::Spoof);
+        assert_eq!(decision_verdicts(&sink_ir_pad), vec![TraceVerdict::Spoof]);
+
+        // 2. Per-user CER floor refusal downgrades Live -> Spoof in Decision.
+        let sink_cer = TraceRecordingSink::default();
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Live,
+                deny_cause: irlume_liveness::DenyCause::Other,
+                reason: "ok".into(),
+                pad_refusal: None,
+                ratio_floor: Some(1.25),
+                ir_center_edge_ratio: 1.15,
+                shipped_ir_fake: Some(0.05),
+                signals: &signals,
+            },
+            &sink_cer,
+        )
+        .expect("per-user CER floor breach must deny");
+        assert_eq!(denial.kind, OutcomeKind::Spoof);
+        assert_eq!(decision_verdicts(&sink_cer), vec![TraceVerdict::Spoof]);
+
+        // 3. Required IR PAD policy refusal (missing model) emits Uncertain, not Live.
+        let sink_policy = TraceRecordingSink::default();
+        let refusal = pad_policy_refusal(
+            PadRequirements::IrOnly,
+            PadEvidence::NotApplicable,
+            PadEvidence::Unavailable,
+        );
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Live,
+                deny_cause: irlume_liveness::DenyCause::Other,
+                reason: "ok".into(),
+                pad_refusal: refusal,
+                ratio_floor: None,
+                ir_center_edge_ratio: 1.35,
+                shipped_ir_fake: None,
+                signals: &signals,
+            },
+            &sink_policy,
+        )
+        .expect("missing required IR PAD must refuse");
+        assert_eq!(denial.kind, OutcomeKind::RuntimeUnavailable);
+        assert_eq!(
+            decision_verdicts(&sink_policy),
+            vec![TraceVerdict::Uncertain]
+        );
+
+        // 4. Non-Live evaluate_ir_only verdict is preserved verbatim.
+        let sink_non_live = TraceRecordingSink::default();
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Uncertain,
+                deny_cause: irlume_liveness::DenyCause::ExposureUnmeasurable,
+                reason: "unmeasurable".into(),
+                pad_refusal: None,
+                ratio_floor: None,
+                ir_center_edge_ratio: 0.0,
+                shipped_ir_fake: None,
+                signals: &signals,
+            },
+            &sink_non_live,
+        )
+        .expect("non-Live dark gate must deny");
+        assert_eq!(denial.kind, OutcomeKind::RuntimeUnavailable);
+        assert_eq!(
+            decision_verdicts(&sink_non_live),
+            vec![TraceVerdict::Uncertain]
+        );
+
+        // 5. Only when every dark liveness/PAD gate passes does Decision emit Live.
+        let sink_live = TraceRecordingSink::default();
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Live,
+                deny_cause: irlume_liveness::DenyCause::Other,
+                reason: "ok".into(),
+                pad_refusal: None,
+                ratio_floor: Some(1.10),
+                ir_center_edge_ratio: 1.35,
+                shipped_ir_fake: Some(0.05),
+                signals: &signals,
+            },
+            &sink_live,
+        );
+        assert!(denial.is_none());
+        assert_eq!(decision_verdicts(&sink_live), vec![TraceVerdict::Live]);
     }
 
     #[test]
@@ -7300,13 +7646,6 @@ impl Engine {
         let liveness_started = std::time::Instant::now();
         let (verdict, cues, reason) = self.gate.evaluate_rgb_only(&signals);
         let deny_cause = cues.deny_cause;
-        diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
-            stage: irlume_common::diagnostics::TraceStage::Liveness,
-            elapsed_us: u64::try_from(liveness_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        });
-        diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
-            verdict, &signals,
-        ));
         irlume_common::dlog!(
             "liveness(rgb-only): {verdict:?} ({reason}); bright={:.0} specular={:.2} moire={:.0} face_frac={:.3} sharp={} contrast={} (recorded for #174, gates nothing)",
             signals.rgb_face_brightness,
@@ -7335,24 +7674,14 @@ impl Engine {
             false,
         );
         self.check_request_active()?;
-        let (verdict, reason, deny_cause) = match rgb_pad {
-            PadEvidence::Score(p) => {
-                irlume_common::dlog!("pad-vit(rgb-only): p_spoof {p:.3}");
-                if self.vit_pad_votes_deny(p) {
-                    irlume_common::dlog!(
-                        "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
-                    );
-                    (
-                        Verdict::Spoof,
-                        "RGB PAD cue flags a spoof; use your password".into(),
-                        irlume_liveness::DenyCause::Other,
-                    )
-                } else {
-                    (verdict, reason, deny_cause)
-                }
-            }
-            _ => (verdict, reason, deny_cause),
-        };
+        let (verdict, reason, deny_cause) = settle_rgb_only_pad_and_trace(
+            &mut self.vit_scores,
+            &signals,
+            (verdict, reason, deny_cause),
+            rgb_pad,
+            liveness_started,
+            diagnostics,
+        );
         self.check_request_active()?;
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb_data);
         let rgb_backlight_contrast = rgb_backlight_contrast_for_guidance(
@@ -11938,9 +12267,6 @@ impl Engine {
                 ));
             }
             let (verdict, cues, reason) = self.gate.evaluate_ir_only(&a.signals);
-            diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
-                verdict, &a.signals,
-            ));
             irlume_common::dlog!("liveness(ir-only/dark): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} ir_pad_p_fake={:?} rgb_frame_mean={:.0}",
                 a.signals.ir_face_brightness, a.signals.ir_center_edge_ratio,
                 a.signals
@@ -11950,71 +12276,24 @@ impl Engine {
                 a.signals.ir_ambient,
                 a.shipped_ir_fake,
                 a.rgb_frame_mean);
-            if verdict != Verdict::Live {
-                // Dark-path kinds: Uncertain retries under grace, any Spoof
-                // does not (the retryable RGB-yes/IR-no transient cannot occur
-                // here: this path only runs when RGB saw no face).
-                //
-                // Routed through the shared classifier rather than mapped
-                // inline. `exposure_refusal` is deliberately shared by BOTH
-                // evaluators, so the unmeasurable-format refusal arrives here
-                // as Uncertain too, and an inline map would leave it in the
-                // retryable class on exactly the camera this gate exists for:
-                // six full captures reaching the identical answer, every dark
-                // login, forever. The classifier holds the typed-cause rule
-                // (#358 review).
-                //
-                // `reason` here is the raw liveness string; the "dark liveness"
-                // prefix is applied in the `format!` below, after this call.
-                // Classification reads the typed cause the same evaluator
-                // produced, not the decorated reason.
-                let kind = liveness_deny_kind(verdict, cues.deny_cause);
-                return Ok(Outcome::deny(
-                    kind,
-                    format!("dark liveness {verdict:?}: {reason}"),
-                ));
-            }
-            if let Some(refusal) = pad_policy_refusal(PadRequirements::IrOnly, a.rgb_pad, a.ir_pad)
-            {
-                return Ok(refusal);
-            }
-            // Per-user calibrated center/edge floor, same as the RGB primary path.
-            // `evaluate_ir_only` uses the lenient global MIN_CENTER_EDGE_RATIO; the
-            // per-user floor is stricter and ambient-independent, so a curved
-            // warm spoof that sits between the global ratio and this user's
-            // enrolled falloff is caught in lit conditions but must not slip
-            // through in the dark. Apply it here too before the IR match.
-            if let Some(ratio_floor) = enr
+            let pad_refusal = pad_policy_refusal(PadRequirements::IrOnly, a.rgb_pad, a.ir_pad);
+            let ratio_floor = enr
                 .ir_center_edge_ratio_floor()
-                .filter(|_| self.ir_available)
-            {
-                irlume_common::dlog!(
-                    "gate(per-user IR center/edge floor, dark): live {:.2} vs floor {:.2}",
-                    a.ir_center_edge_ratio,
-                    ratio_floor
-                );
-                if a.ir_center_edge_ratio < ratio_floor {
-                    return Ok(Outcome::deny(
-                        OutcomeKind::Spoof,
-                        format!(
-                            "IR center/edge {:.2} below your calibrated floor {:.2}; the face region is flatter than your enrolled face (screen/photo)",
-                            a.ir_center_edge_ratio, ratio_floor
-                        ),
-                    ));
-                }
-            }
-            // Shipped IR PAD cue (ADR-0013): the dark path's own consult of
-            // the same lit-frame score computed in assess_full. Same
-            // deny-only contract, same threshold.
-            if pad_downgrades(verdict, a.shipped_ir_fake, IR_PAD_THRESHOLD) {
-                let pf = a.shipped_ir_fake.unwrap_or(1.0);
-                irlume_common::dlog!(
-                    "pad-ir: dark path p_fake {pf:.3} >= {IR_PAD_THRESHOLD:.2}; denying"
-                );
-                return Ok(Outcome::deny(
-                    OutcomeKind::Spoof,
-                    "dark liveness: IR PAD cue flags a spoof; use your password",
-                ));
+                .filter(|_| self.ir_available);
+            if let Some(denial) = settle_dark_liveness_and_trace(
+                DarkLivenessInputs {
+                    verdict,
+                    deny_cause: cues.deny_cause,
+                    reason,
+                    pad_refusal,
+                    ratio_floor,
+                    ir_center_edge_ratio: a.ir_center_edge_ratio,
+                    shipped_ir_fake: a.shipped_ir_fake,
+                    signals: &a.signals,
+                },
+                diagnostics,
+            ) {
+                return Ok(denial);
             }
             // SecureDark's stricter raw base and adapter base are shared with
             // explicit IR evidence; gates and scene routing remain independent.
@@ -15983,7 +16262,10 @@ pub fn eye_glint(grey: &[u8], w: u32, h: u32, landmarks: &Landmarks5) -> f32 {
     // mean_in_bbox: a truncated IR frame degrades to 0.0 instead of panicking
     // the root daemon. This removes supporting glint evidence; it does not fail
     // authentication on its own.
-    if grey.len() < (w as usize).saturating_mul(h as usize) {
+    let Some(expected_len) = (w as usize).checked_mul(h as usize) else {
+        return 0.0;
+    };
+    if grey.len() < expected_len {
         return 0.0;
     }
     // NaN saturates to (0,0) at the casts below, and a landmark set with ONE
@@ -16001,10 +16283,12 @@ pub fn eye_glint(grey: &[u8], w: u32, h: u32, landmarks: &Landmarks5) -> f32 {
         let r = GLINT_SEARCH_RADIUS_PX;
         for dy in -r..=r {
             for dx in -r..=r {
-                let x = ex as i32 + dx;
-                let y = ey as i32 + dy;
+                let (Some(x), Some(y)) = ((ex as i32).checked_add(dx), (ey as i32).checked_add(dy))
+                else {
+                    continue;
+                };
                 if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    peak = peak.max(grey[(y as u32 * w + x as u32) as usize]);
+                    peak = peak.max(grey[(y as usize) * (w as usize) + (x as usize)]);
                 }
             }
         }
@@ -19147,6 +19431,36 @@ mod tests {
         let short = &grey[..grey.len() / 4]; // buffer well under w*h
         assert_eq!(eye_glint(short, 64, 48, &lm), 0.0);
     }
+
+    #[test]
+    fn eye_glint_handles_extreme_finite_landmarks_without_overflow() {
+        let grey = vec![200u8; 64 * 48];
+        for extreme in [
+            [
+                (f32::MAX, f32::MAX),
+                (f32::MAX, f32::MAX),
+                (32.0, 24.0),
+                (20.0, 35.0),
+                (44.0, 35.0),
+            ],
+            [
+                (f32::MIN, f32::MIN),
+                (f32::MIN, f32::MIN),
+                (32.0, 24.0),
+                (20.0, 35.0),
+                (44.0, 35.0),
+            ],
+            [
+                (i32::MAX as f32, 24.0),
+                (i32::MIN as f32, 24.0),
+                (32.0, 24.0),
+                (20.0, 35.0),
+                (44.0, 35.0),
+            ],
+        ] {
+            assert_eq!(eye_glint(&grey, 64, 48, &extreme), 0.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -19343,6 +19657,56 @@ mod pad_cue_tests {
         assert!(
             dark_check < dark_grant,
             "dark IR PAD must be checked before grants"
+        );
+    }
+
+    #[test]
+    fn rgb_only_and_dark_paths_settle_pad_before_emitting_trace_decision() {
+        let source = include_str!("lib.rs");
+
+        // RGB-only path must settle ViT RGB PAD before emitting Decision.
+        let rgb_start = source
+            .find("\n    fn assess_rgb_only_view_deferred_with_half(")
+            .expect("assess_rgb_only_view_deferred_with_half");
+        let rgb_body = &source[rgb_start..rgb_start + 5500];
+        let vit_pos = rgb_body
+            .find("vit_pad_evidence(")
+            .expect("vit_pad_evidence in rgb-only path");
+        let settle_pos = rgb_body
+            .find("settle_rgb_only_pad_and_trace(")
+            .expect("settle_rgb_only_pad_and_trace in rgb-only path");
+        assert!(
+            !rgb_body[..vit_pos].contains("diagnostic_trace_decision("),
+            "RGB-only path must not emit diagnostic_trace_decision before vit_pad_evidence"
+        );
+        assert!(
+            vit_pos < settle_pos,
+            "vit_pad_evidence must precede settle_rgb_only_pad_and_trace"
+        );
+
+        // Dark IR-only path must settle policy/CER/IR-PAD before emitting Decision.
+        let auth_start = source
+            .find("\n    fn authenticate_once(")
+            .expect("authenticate_once");
+        let auth_end = source[auth_start..]
+            .find("/// 1:N identify")
+            .expect("end of authenticate_once");
+        let auth = &source[auth_start..auth_start + auth_end];
+        let dark_start = auth.find("// Dark path:").expect("dark path section");
+        let dark = &auth[dark_start..];
+        let pad_refusal_pos = dark
+            .find("pad_policy_refusal(PadRequirements::IrOnly, a.rgb_pad, a.ir_pad)")
+            .expect("dark pad_policy_refusal");
+        let settle_dark_pos = dark
+            .find("settle_dark_liveness_and_trace(")
+            .expect("settle_dark_liveness_and_trace in dark path");
+        assert!(
+            !dark[..pad_refusal_pos].contains("diagnostic_trace_decision("),
+            "dark path must not emit diagnostic_trace_decision before pad_policy_refusal"
+        );
+        assert!(
+            pad_refusal_pos < settle_dark_pos,
+            "dark pad_policy_refusal must precede settle_dark_liveness_and_trace"
         );
     }
 

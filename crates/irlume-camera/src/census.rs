@@ -549,8 +549,10 @@ fn node_entries(scan: &crate::NodeScan, pairs: &[crate::CameraPair]) -> Vec<Cens
 /// interface bound to `uvcvideo`, checked purely via sysfs without opening
 /// `/dev/videoN`. Used for unreadable nodes whose device node cannot be opened.
 fn sysfs_is_usb_uvcvideo(path: &str) -> bool {
-    let node = path.strip_prefix("/dev/").unwrap_or(path);
-    let dev_link = crate::hostfs::video_class_entry(node).join("device");
+    let Some(entry) = crate::video_class_entry_for_device(path) else {
+        return false;
+    };
+    let dev_link = entry.join("device");
     let Ok(resolved_dev) = std::fs::canonicalize(dev_link) else {
         return false;
     };

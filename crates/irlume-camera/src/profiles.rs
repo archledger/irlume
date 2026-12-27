@@ -48,7 +48,7 @@ pub const PROFILE_SCHEMA_VERSION: u32 = PROFILE_SCHEMA_VERSION_V1;
 pub const DEFAULT_PROFILES_DIR: &str = "/usr/share/irlume/cameras.d";
 
 /// Rollback environment variable disabling schema v2
-/// `[capture].preferred_rgb_format` preferences when set to `"0"`
+/// `[capture].preferred_rgb_format` preferences when set to `"0"` or `"ignore"`
 /// (ADR-0045 Phase 2).
 pub const PROFILE_RGB_FORMAT_ENV: &str = "IRLUME_PROFILE_RGB_FORMAT";
 
@@ -59,11 +59,13 @@ pub const PROFILE_RGB_BLC_ENV: &str = "IRLUME_PROFILE_RGB_BLC";
 /// Pure predicate deciding whether schema v2 `[capture].preferred_rgb_format`
 /// is enabled given an optional environment variable value.
 ///
-/// Enabled by default (when unset or set to any value other than `"0"` after
-/// trimming whitespace); disabled only when the trimmed value equals `"0"`.
+/// Enabled by default (when unset or set to any value other than `"0"` or
+/// ASCII case-insensitive `"ignore"` after trimming whitespace).
 #[must_use]
 pub fn profile_rgb_format_enabled_from_env(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
+    value
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("ignore"))
 }
 
 /// Whether schema v2 `[capture].preferred_rgb_format` is enabled
@@ -420,7 +422,7 @@ fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError
     // Do not call `path.is_file()` here: that follows symlinks via `stat(2)`
     // and would silently drop dangling `.toml` symlinks or symlinks to
     // directories/unreadable targets instead of recording them as refusals in
-    // `load_one` via `symlink_metadata`.
+    // `load_one` via `O_NOFOLLOW | O_NONBLOCK` and `fstat`.
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "toml"))
@@ -614,14 +616,28 @@ pub fn parse_profile_str(file_name: &str, text: &str) -> Result<CameraProfile, P
 /// unknown keys at any level, field bounds hold, and the identity agrees
 /// with the filename.
 fn load_one(path: &Path) -> Result<CameraProfile, ProfileParseError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| ProfileParseError::malformed("filename is not UTF-8"))?;
     let (vid, pid) = parse_canonical_filename(file_name)?;
-    let metadata = std::fs::symlink_metadata(path)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                ProfileParseError::malformed("not a regular file")
+            } else {
+                ProfileParseError::malformed(format!("cannot open: {error}"))
+            }
+        })?;
+    let metadata = file
+        .metadata()
         .map_err(|error| ProfileParseError::malformed(format!("cannot stat: {error}")))?;
-    use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() {
         return Err(ProfileParseError::malformed("not a regular file"));
     }
@@ -633,7 +649,16 @@ fn load_one(path: &Path) -> Result<CameraProfile, ProfileParseError> {
     if metadata.mode() & 0o022 != 0 {
         return Err(ProfileParseError::malformed("group- or world-writable"));
     }
-    let text = std::fs::read_to_string(path)
+    let mut buf = Vec::new();
+    file.take(MAX_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|error| ProfileParseError::malformed(format!("cannot read: {error}")))?;
+    if (buf.len() as u64) > MAX_PROFILE_BYTES {
+        return Err(ProfileParseError::malformed(format!(
+            "larger than {MAX_PROFILE_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(buf)
         .map_err(|error| ProfileParseError::malformed(format!("cannot read: {error}")))?;
     parse_profile_body(file_name, vid, pid, &text)
 }
@@ -1518,14 +1543,62 @@ mod tests {
     }
 
     #[test]
-    fn profile_rgb_format_env_defaults_on_and_disables_only_on_zero() {
+    fn profile_rgb_format_env_defaults_on_and_disables_only_on_zero_or_ignore() {
         assert!(profile_rgb_format_enabled_from_env(None));
         assert!(profile_rgb_format_enabled_from_env(Some("")));
         assert!(profile_rgb_format_enabled_from_env(Some("1")));
+        assert!(profile_rgb_format_enabled_from_env(Some("auto")));
         assert!(profile_rgb_format_enabled_from_env(Some("true")));
         assert!(profile_rgb_format_enabled_from_env(Some("false")));
+        assert!(profile_rgb_format_enabled_from_env(Some("off")));
+        assert!(profile_rgb_format_enabled_from_env(Some("no")));
         assert!(!profile_rgb_format_enabled_from_env(Some("0")));
         assert!(!profile_rgb_format_enabled_from_env(Some(" 0 \n")));
+        assert!(!profile_rgb_format_enabled_from_env(Some("ignore")));
+        assert!(!profile_rgb_format_enabled_from_env(Some("IGNORE")));
+        assert!(!profile_rgb_format_enabled_from_env(Some(" ignore \n")));
+    }
+
+    #[test]
+    fn load_one_uses_nofollow_fstat_and_bounded_read() {
+        let src = include_str!("profiles.rs");
+        let start = src
+            .find("\nfn load_one(")
+            .expect("load_one definition in profiles.rs");
+        let end = src[start..]
+            .find("\nfn load_and_install_into(")
+            .expect("end of load_one");
+        let body = &src[start..start + end];
+        assert!(
+            body.contains("O_NOFOLLOW"),
+            "load_one must open profile files with O_NOFOLLOW"
+        );
+        assert!(
+            body.contains(".metadata()"),
+            "load_one must fstat the open file handle rather than path-statting"
+        );
+        assert!(
+            body.contains(".take("),
+            "load_one must bound reads via Read::take(MAX_PROFILE_BYTES + 1)"
+        );
+        assert!(
+            !body.contains("std::fs::read_to_string("),
+            "load_one must not reopen by path after stat"
+        );
+
+        // Behavioral check: oversized regular file and directory fail closed cleanly.
+        let d = dir();
+        let oversized = d.join("04f2-b6bf.toml");
+        std::fs::write(&oversized, "a".repeat((MAX_PROFILE_BYTES as usize) + 1)).unwrap();
+        let err = load_one(&oversized).expect_err("oversized profile must fail");
+        assert!(err.reason.contains("larger than"), "{err:?}");
+
+        let subdir = d.join("1234-5678.toml");
+        std::fs::create_dir(&subdir).unwrap();
+        let dir_err = load_one(&subdir).expect_err("directory must be refused");
+        assert!(dir_err.reason.contains("not a regular file"), "{dir_err:?}");
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

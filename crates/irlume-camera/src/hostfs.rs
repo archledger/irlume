@@ -96,11 +96,23 @@ pub(crate) fn video_class_root() -> PathBuf {
     sys_root().join("class/video4linux")
 }
 
-/// The entry for video node `node` under [`video_class_root`], resolved as
-/// the readers' earlier `format!("/sys/class/video4linux/{node}")` did: a
-/// leading `/` (as in `/dev//video0` once `/dev/` is stripped) stays inside
-/// the class root, where `Path::join` would replace the root with it.
-pub(crate) fn video_class_entry(node: &str) -> PathBuf {
+/// Return the sole normal path component when `path` consists of exactly one
+/// `Component::Normal` filename with no `/` or `..` traversal.
+fn single_normal_component(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// The entry for video node `node` under [`video_class_root`], requiring a
+/// single `Component::Normal` filename with no `/` or `..` traversal so
+/// malformed paths cannot escape `/sys/class/video4linux`.
+///
+/// Returns `None` (fail closed) for empty names, multi-segment paths, leading
+/// slashes, or traversal components.
+pub(crate) fn video_class_entry(node: &str) -> Option<PathBuf> {
     #[cfg(test)]
     {
         let roots = installed();
@@ -119,15 +131,14 @@ pub(crate) fn video_class_entry(node: &str) -> PathBuf {
                         .and_then(|root| std::path::Path::new(node).strip_prefix(root).ok())
                 });
             if let Some(relative) = relative {
-                if relative.components().count() == 1 {
-                    if let Some(name) = relative.file_name() {
-                        return video_class_root().join(name);
-                    }
-                }
+                return single_normal_component(relative).map(|name| video_class_root().join(name));
             }
         }
     }
-    video_class_root().join(node.trim_start_matches('/'))
+    if node.contains('/') {
+        return None;
+    }
+    single_normal_component(std::path::Path::new(node)).map(|name| video_class_root().join(name))
 }
 
 /// Carry test roots into a camera worker. Production calls the closure as is.
@@ -466,15 +477,29 @@ mod tests {
     /// to it sits in an `#[ignore]`d hardware-lane test or in a helper only
     /// those tests use.
     #[test]
-    fn a_class_entry_stays_under_the_class_root_for_a_node_with_a_leading_slash() {
+    fn a_class_entry_requires_a_single_normal_filename_and_rejects_slashes_and_traversal() {
         let _fixture = test::empty_fixture();
         let class = super::video_class_root();
-        assert_eq!(super::video_class_entry("video0"), class.join("video0"));
-        assert_eq!(super::video_class_entry("/video0"), class.join("video0"));
         assert_eq!(
-            super::video_class_entry("/run/cam0"),
-            class.join("run/cam0")
+            super::video_class_entry("video0"),
+            Some(class.join("video0"))
         );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/video0",
+            "/run/cam0",
+            "v4l/by-id/usb-foo",
+            "../bus/usb/devices/1-1",
+            "video0/../video1",
+        ] {
+            assert_eq!(
+                super::video_class_entry(bad),
+                None,
+                "video_class_entry must reject {bad:?}"
+            );
+        }
     }
 
     #[test]

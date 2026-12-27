@@ -7,7 +7,7 @@
 //! `enable` also records the active method so the daemon disables face and lets
 //! pam_fprintd drive. Ported from linhello.
 
-use irlume_common::platform::{distro_family, DistroFamily};
+use irlume_common::platform::{distro_family, DistroFamily, SystemCommand};
 use irlume_core::policy::{self, Method};
 use irlume_fingerprint as fp;
 use std::process::{Command, ExitCode};
@@ -636,10 +636,12 @@ fn enable(user: &str, args: &[String]) -> ExitCode {
     // Wire pam_fprintd into the auth stacks, per distro.
     let wired = match distro_family() {
         DistroFamily::Fedora => {
-            run_cmd("authselect", &["enable-feature", "with-fingerprint"])
-                && run_cmd("authselect", &["apply-changes"])
+            run_cmd(
+                SystemCommand::Authselect,
+                &["enable-feature", "with-fingerprint"],
+            ) && run_cmd(SystemCommand::Authselect, &["apply-changes"])
         }
-        DistroFamily::Debian => run_cmd("pam-auth-update", &["--enable", "fprintd"]),
+        DistroFamily::Debian => run_cmd(SystemCommand::PamAuthUpdate, &["--enable", "fprintd"]),
         // Omarchy owns a fingerprint layout its lock and scripts depend on;
         // wire exactly that instead of punting like plain Arch (#584).
         DistroFamily::Arch | DistroFamily::Other if irlume_common::platform::omarchy_present() => {
@@ -732,10 +734,12 @@ fn disable() -> ExitCode {
     }
     let unwired = match distro_family() {
         DistroFamily::Fedora => {
-            run_cmd("authselect", &["disable-feature", "with-fingerprint"])
-                && run_cmd("authselect", &["apply-changes"])
+            run_cmd(
+                SystemCommand::Authselect,
+                &["disable-feature", "with-fingerprint"],
+            ) && run_cmd(SystemCommand::Authselect, &["apply-changes"])
         }
-        DistroFamily::Debian => run_cmd("pam-auth-update", &["--disable", "fprintd"]),
+        DistroFamily::Debian => run_cmd(SystemCommand::PamAuthUpdate, &["--disable", "fprintd"]),
         DistroFamily::Arch | DistroFamily::Other if irlume_common::platform::omarchy_present() => {
             unwire_omarchy()
         }
@@ -1354,17 +1358,30 @@ pub(crate) fn sshd_present() -> bool {
     })
 }
 
-/// Run a system command, echoing it (transparency) and reporting success.
-fn run_cmd(cmd: &str, args: &[&str]) -> bool {
-    println!("[fingerprint] $ {cmd} {}", args.join(" "));
-    match Command::new(cmd).args(args).status() {
+/// Run a trusted system command from a fixed system prefix (never via
+/// `PATH`), echoing it (transparency) and reporting success.
+fn run_cmd(cmd: SystemCommand, args: &[&str]) -> bool {
+    let name = cmd.basename();
+    println!("[fingerprint] $ {name} {}", args.join(" "));
+    let mut command = match cmd.command() {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("[fingerprint] could not run {name}: {e} (is it installed?)");
+            return false;
+        }
+    };
+    run_cmd_command(name, &mut command, args)
+}
+
+fn run_cmd_command(name: &str, command: &mut Command, args: &[&str]) -> bool {
+    match command.args(args).status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
-            eprintln!("[fingerprint] {cmd} exited with {s}");
+            eprintln!("[fingerprint] {name} exited with {s}");
             false
         }
         Err(e) => {
-            eprintln!("[fingerprint] could not run {cmd}: {e} (is it installed?)");
+            eprintln!("[fingerprint] could not run {name}: {e} (is it installed?)");
             false
         }
     }
@@ -2037,11 +2054,15 @@ auth     include  system-auth
 
     #[test]
     fn run_cmd_maps_spawn_and_exit_outcomes_to_a_bool() {
-        // Zero exit → true, non-zero → false, un-spawnable → false. Uses the
+        // Zero exit -> true, non-zero -> false, un-spawnable -> false. Uses the
         // harmless true/false shells, never a real authselect/pam-auth-update.
-        assert!(run_cmd("true", &[]));
-        assert!(!run_cmd("false", &[]));
-        assert!(!run_cmd("irlume-no-such-command-xyz", &["arg"]));
+        assert!(run_cmd_command("true", &mut Command::new("true"), &[]));
+        assert!(!run_cmd_command("false", &mut Command::new("false"), &[]));
+        assert!(!run_cmd_command(
+            "irlume-no-such-command-xyz",
+            &mut Command::new("irlume-no-such-command-xyz"),
+            &["arg"]
+        ));
     }
 
     #[test]

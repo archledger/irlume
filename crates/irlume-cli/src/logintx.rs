@@ -193,6 +193,12 @@ pub(crate) struct Transaction {
     /// Absent on records written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wired_marker_before: Option<WiredMarkerBefore>,
+    /// `login.wired` self-heal marker state immediately after this transaction
+    /// finished updating it. Rollback compares the current marker against this
+    /// so later opt-in changes (e.g. `login enable --with-sudo --apply`) are
+    /// not clobbered or deleted. Absent on `Prepared` or older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wired_marker_after: Option<WiredMarkerBefore>,
     /// Original `login-recipes.json` state before this transaction.
     /// Absent on records written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,14 +779,21 @@ mod tests {
                 "deadbeef",
             )],
             wired_marker_before: Some(WiredMarkerBefore::Absent),
+            wired_marker_after: Some(WiredMarkerBefore::Present {
+                sudo: false,
+                polkit: false,
+                lock: false,
+                face_lock_intent: false,
+            }),
             login_recipes_before: Some(LoginRecipesBefore::Absent),
         };
         let path = tx.save().expect("save");
         assert!(path.exists());
         assert_eq!(Transaction::load(&tx.id).expect("load"), tx);
 
-        // Existing transaction JSON files written without wired_marker_before
-        // or login_recipes_before still load cleanly with both defaulted to None.
+        // Existing transaction JSON files written without wired_marker_before,
+        // wired_marker_after, or login_recipes_before still load cleanly with
+        // all three defaulted to None.
         let legacy_id = "fedcba9876543210fedcba9876543210";
         let legacy_json = format!(
             r#"{{"id":"{legacy_id}","schema_version":{SCHEMA_VERSION},"status":"applied","action":"enable","plan_id":"{}","engine_version":"0.20.0","surfaces":[]}}"#,
@@ -789,6 +802,7 @@ mod tests {
         std::fs::write(store_dir().join(format!("{legacy_id}.json")), legacy_json).unwrap();
         let loaded = Transaction::load(legacy_id).expect("legacy load");
         assert_eq!(loaded.wired_marker_before, None);
+        assert_eq!(loaded.wired_marker_after, None);
         assert_eq!(loaded.login_recipes_before, None);
     }
 
@@ -831,6 +845,7 @@ mod tests {
             engine_version: "0.0.0".into(),
             surfaces: vec![record(&greeter, Some("the original\n"), "deadbeef")],
             wired_marker_before: None,
+            wired_marker_after: None,
             login_recipes_before: None,
         };
         tx.surfaces[0].sidecar = Some(SidecarRecord {
@@ -973,6 +988,7 @@ mod tests {
             engine_version: "0.0.0".into(),
             surfaces: vec![record(&greeter, Some("the original\n"), "deadbeef")],
             wired_marker_before: None,
+            wired_marker_after: None,
             login_recipes_before: None,
         };
 
@@ -1071,6 +1087,7 @@ mod tests {
                 "deadbeef",
             )],
             wired_marker_before: None,
+            wired_marker_after: None,
             login_recipes_before: None,
         };
         let path = tx.save().expect("save prepared");
@@ -1118,6 +1135,7 @@ mod tests {
             engine_version: "0.0.0".into(),
             surfaces: vec![],
             wired_marker_before: None,
+            wired_marker_after: None,
             login_recipes_before: None,
         };
         let path = tx.save().expect("save");

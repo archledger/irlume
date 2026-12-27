@@ -307,6 +307,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Security
 
+- Harden PAM wiring, uninstall retention checks, LightDM private-view
+  reconciliation, and root tool resolution across the CLI (`#1707`): check
+  `HomeTree::Verified` directories against the SRK retention path by
+  `fstat`-derived `(st_dev, st_ino)` rather than canonicalizing raw account
+  paths or `/proc/self/fd` strings so unprivileged home symlinks, loops, or
+  `rmdir` races cannot poison `/var/lib/irlume-uninstall-srk-retention`; gate
+  retirement of previously managed LightDM private-view PAM roots on a positive
+  `unit_stopped` confirmation so live remote seats stay isolated; harden
+  Omarchy fingerprint PAM edits with parsed active-directive checks,
+  line-continuation/unreadable-line/orphaned-gate refusals, backup inspection,
+  and symlink/hardlink-refusing atomic writes and lock-lane removals; and route
+  privileged `systemctl`, `dnf`, `apt-get`, `pacman`, `add-apt-repository`,
+  `apparmor_status`, `apparmor_parser`, `authselect`, and `pam-auth-update`
+  calls through fixed-prefix `SystemCommand` resolution without `PATH`
+  fallback.
+
 - Harden release and source installation scripts, AppArmor profiles, and CI
   supply-chain gates: capture `gpg --batch --status-fd 1 --verify` exit status
   without a pipe in `scripts/install.sh` and require both anchored `GOODSIG`
@@ -350,6 +366,26 @@ All notable changes to irlume are documented here. This project adheres to
   `0x0E`) unaffected (`#159`, `#1669`).
 
 ### Fixed
+
+- Fix login transaction rollback safety, Machine API contract parity,
+  fingerprint listing error handling, and LightDM service-change reconciliation
+  (`#1707`): refuse transactions before writing when a pre-existing
+  `.pre-irlume` backup is non-UTF-8 or unreadable so rollback can never delete
+  it; persist write-ahead sidecar rollback progress (`begin` before sidecar
+  restore) and include `snapshot` on unconfirmed sidecar backup failures;
+  persist `login-recipes.json` during machine `login apply` and snapshot/restore
+  both `login-recipes.json` and `login.wired` on rollback while preserving
+  `login.wired` when it changed post-apply or external wired stacks (`sudo`,
+  `polkit-1`) remain active; refuse imperative machine `login plan|apply|rollback`
+  commands on NixOS with `unsupported-platform` while keeping `login status`
+  and `login verify` read-only; silence stderr notes during machine login
+  plan/apply; report `requires_root: true` consistently in `login plan`, filter
+  already-restored surfaces from rollback dry-run previews, keep
+  `authTestGuidanceData` open to additive contract-1 fields, add `login.verify`
+  and `login.rollback` schemas, and document dynamic `lock-screen` service
+  selection; propagate `fprintd-list` errors through fingerprint slot selection
+  and return unknown availability (`None`) when `busctl` is absent; and
+  reconcile retired managed roots on LightDM PAM service changes once stopped.
 
 - Fix KDE System Settings (`kcm_irlume`) readiness, capability negotiation, and
   login-mode guidance: prioritize `status.camera.capture_blocked` as a problem

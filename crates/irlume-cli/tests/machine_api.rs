@@ -3398,6 +3398,113 @@ fn login_machine_enable_persists_recipes_and_rollback_disarms_marker_for_reconci
     assert!(!marker_path.exists());
 }
 
+/// Regression for PR #1707 review: rolling back an earlier machine `enable`
+/// after a separate `login enable --with-sudo --apply` wired `sudo` (outside
+/// tx1's surfaces) must preserve `login.wired` so `reconcile` keeps
+/// maintaining `sudo`.
+#[test]
+fn login_machine_rollback_preserves_marker_when_later_sudo_scope_was_wired() {
+    let fixture = MachineLoginFixture::new("rollback-preserve-sudo-marker");
+    let sudo_stock =
+        "#%PAM-1.0\nauth include system-auth\naccount include system-auth\nsession include system-auth\n";
+    std::fs::write(fixture.etc_pam.join("sudo"), sudo_stock).expect("sudo");
+    let marker_path = fixture.root.join("state/login.wired");
+
+    // 1. Machine `plan` -> `apply` enables login (`sddm` only; `sudo` untouched).
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    let tx_id = apply_doc["data"]["transaction_id"]
+        .as_str()
+        .expect("transaction_id");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sudo")).unwrap(),
+        sudo_stock
+    );
+    assert!(
+        std::fs::read_to_string(&marker_path)
+            .unwrap()
+            .contains("with_sudo=false"),
+        "tx1 should leave with_sudo=false"
+    );
+
+    // 2. Separately wire `sudo` outside tx1 (sddm stays byte-identical).
+    let sudo_out = fixture.run(&["login", "enable", "--with-sudo", "--apply"], &[]);
+    assert!(sudo_out.status.success(), "{sudo_out:?}");
+    assert!(
+        std::fs::read_to_string(fixture.etc_pam.join("sudo"))
+            .unwrap()
+            .contains("pam_irlume.so"),
+        "sudo must now be wired"
+    );
+    assert!(
+        std::fs::read_to_string(&marker_path)
+            .unwrap()
+            .contains("with_sudo=true"),
+        "login.wired must now record with_sudo=true"
+    );
+
+    // 3. Roll back tx1: `sddm` reverts, `sudo` stays wired, and `login.wired`
+    // is preserved rather than deleted.
+    let rb_out = fixture.run(
+        &[
+            "login",
+            "rollback",
+            "--transaction-id",
+            tx_id,
+            "--apply",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(rb_out.status.success(), "{rb_out:?}");
+    assert!(rb_out.stderr.is_empty(), "{rb_out:?}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK
+    );
+    assert!(
+        std::fs::read_to_string(fixture.etc_pam.join("sudo"))
+            .unwrap()
+            .contains("pam_irlume.so"),
+        "sudo outside tx1 must remain wired"
+    );
+    let marker_after_rb =
+        std::fs::read_to_string(&marker_path).expect("login.wired must be preserved");
+    assert!(
+        marker_after_rb.contains("with_sudo=true"),
+        "preserved login.wired must retain with_sudo=true: {marker_after_rb}"
+    );
+
+    // 4. Simulate a distro update stripping `/etc/pam.d/sudo`; reconcile must
+    // still run and repair `sudo` instead of exiting early at `!login_wired()`.
+    std::fs::write(fixture.etc_pam.join("sudo"), sudo_stock).expect("strip sudo");
+    let rec_out = fixture.run(&["login", "reconcile"], &[]);
+    assert!(rec_out.status.success(), "{rec_out:?}");
+    assert!(
+        std::fs::read_to_string(fixture.etc_pam.join("sudo"))
+            .unwrap()
+            .contains("pam_irlume.so"),
+        "reconcile must still maintain sudo after tx1 rollback"
+    );
+}
+
 /// `[T5-P1-05]`: machine `login plan` and `login apply` stay silent on stderr
 /// even when an existing `.pre-irlume` backup differs from the current stack.
 #[test]

@@ -1385,7 +1385,39 @@ struct RollbackOps<'a> {
         Option<&str>,
     ) -> Result<(), String>,
     restore_recipes: &'a mut dyn FnMut(&crate::logintx::LoginRecipesBefore) -> Result<(), String>,
+    current_marker: &'a dyn Fn() -> crate::logintx::WiredMarkerBefore,
+    any_stack_wired: &'a dyn Fn() -> bool,
     restore_marker: &'a mut dyn FnMut(&crate::logintx::WiredMarkerBefore) -> Result<(), String>,
+}
+
+/// Whether rollback should restore `login.wired` to `before`.
+///
+/// Restoring is skipped when:
+/// - `current` already matches `before`,
+/// - a confirmed rollback observes that `login.wired` changed after this
+///   transaction finished (`current != expected_after`), e.g. a later
+///   `login enable --with-sudo --apply` added opt-in scopes outside this
+///   transaction, or
+/// - restoring `Absent` would delete `login.wired` while another PAM stack
+///   outside this transaction (such as `sudo` or `polkit-1`) is still wired,
+///   which would cause `reconcile` to exit early and stop maintaining it.
+fn should_restore_wired_marker(
+    before: crate::logintx::WiredMarkerBefore,
+    expected_after: Option<crate::logintx::WiredMarkerBefore>,
+    current: crate::logintx::WiredMarkerBefore,
+    unconfirmed: bool,
+    any_stack_wired: bool,
+) -> bool {
+    if current == before {
+        return false;
+    }
+    if !unconfirmed && expected_after.is_some_and(|after| current != after) {
+        return false;
+    }
+    if matches!(before, crate::logintx::WiredMarkerBefore::Absent) && any_stack_wired {
+        return false;
+    }
+    true
 }
 
 fn surface_rollback_done(
@@ -1437,6 +1469,8 @@ fn rollback_restore(
         unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
         restore_surface: &mut restore_surface,
         restore_recipes: &mut restore_recipes,
+        current_marker: &crate::pamwire::snapshot_wired_marker,
+        any_stack_wired: &crate::pamwire::any_stack_wired,
         restore_marker: &mut restore_marker,
     };
     let (doc, extra, exit) =
@@ -1711,19 +1745,33 @@ fn rollback_restore_with(
             );
         }
     }
-    if let Some(before) = &record.wired_marker_before {
-        if let Err(message) = (ops.restore_marker)(before) {
+    if let Some(before) = record.wired_marker_before {
+        let current = (ops.current_marker)();
+        let still_wired = (ops.any_stack_wired)();
+        if should_restore_wired_marker(
+            before,
+            record.wired_marker_after,
+            current,
+            unconfirmed,
+            still_wired,
+        ) {
+            if let Err(message) = (ops.restore_marker)(&before) {
+                irlume_common::dlog!(
+                    "{command}: restored PAM stacks but could not restore self-heal marker: {message}"
+                );
+                return (
+                    failure(command, "operation-failed", true, contract),
+                    Some(json!({
+                        "transaction_id": record.id,
+                        "restored": progress.done,
+                        "snapshot": snapshot,
+                    })),
+                    ExitCode::FAILURE,
+                );
+            }
+        } else if current != before {
             irlume_common::dlog!(
-                "{command}: restored PAM stacks but could not restore self-heal marker: {message}"
-            );
-            return (
-                failure(command, "operation-failed", true, contract),
-                Some(json!({
-                    "transaction_id": record.id,
-                    "restored": progress.done,
-                    "snapshot": snapshot,
-                })),
-                ExitCode::FAILURE,
+                "{command}: preserving current login.wired marker (changed since apply or external PAM stacks remain wired)"
             );
         }
     }
@@ -2002,6 +2050,7 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
         surfaces: surface_records(&prepared),
         wired_marker_before: Some(crate::pamwire::snapshot_wired_marker()),
+        wired_marker_after: None,
         login_recipes_before: Some(crate::pamwire::snapshot_login_recipes()),
     };
     if let Err(message) = record.save() {
@@ -2015,21 +2064,6 @@ pub fn login_apply(args: &[String]) -> ExitCode {
     // The plan is handed to apply so each surface can be re-checked against the
     // state it was planned against, immediately before that surface is written.
     let applied = crate::pamwire::apply(enable, false, false, &planned);
-    record.surfaces = surface_records(&applied);
-    record.status = crate::logintx::TransactionStatus::Applied;
-    // Rewriting this can fail, and by now the files HAVE changed. The prepared
-    // record is already on disk with the before-states, so a rollback remains
-    // possible; what is lost is the confirmed after-state, which is why the
-    // status matters and why this is still reported as a failure.
-    if let Err(message) = record.save() {
-        irlume_common::dlog!("login.apply: applied, but confirming the record failed: {message}");
-        return emit_with_extra(
-            &failure(COMMAND, "operation-failed", false, contract),
-            json!({ "transaction_id": record.id, "status": "prepared" }),
-            ExitCode::FAILURE,
-        );
-    }
-
     let failed: Vec<&crate::pamwire::AppliedSurface> =
         applied.iter().filter(|s| s.error.is_some()).collect();
     // Persist greeter recipes identically to the human apply path so LiteRT
@@ -2082,6 +2116,24 @@ pub fn login_apply(args: &[String]) -> ExitCode {
             irlume_common::dlog!("login.apply: could not update self-heal marker: {message}");
             marker_error = Some(message);
         }
+    }
+
+    // Confirm the record AFTER updating `login.wired` so `wired_marker_after`
+    // records the exact marker state this transaction left on disk.
+    record.surfaces = surface_records(&applied);
+    record.wired_marker_after = Some(crate::pamwire::snapshot_wired_marker());
+    record.status = crate::logintx::TransactionStatus::Applied;
+    // Rewriting this can fail, and by now the files HAVE changed. The prepared
+    // record is already on disk with the before-states, so a rollback remains
+    // possible; what is lost is the confirmed after-state, which is why the
+    // status matters and why this is still reported as a failure.
+    if let Err(message) = record.save() {
+        irlume_common::dlog!("login.apply: applied, but confirming the record failed: {message}");
+        return emit_with_extra(
+            &failure(COMMAND, "operation-failed", false, contract),
+            json!({ "transaction_id": record.id, "status": "prepared" }),
+            ExitCode::FAILURE,
+        );
     }
     let changes: Vec<Value> = applied
         .iter()
@@ -3998,6 +4050,7 @@ mod tests {
                 })
                 .collect(),
             wired_marker_before: None,
+            wired_marker_after: None,
             login_recipes_before: None,
         }
     }
@@ -5122,6 +5175,13 @@ mod tests {
             gid: None,
         });
         record.wired_marker_before = Some(crate::logintx::WiredMarkerBefore::Absent);
+        let applied_marker = crate::logintx::WiredMarkerBefore::Present {
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        record.wired_marker_after = Some(applied_marker);
         record.login_recipes_before = Some(crate::logintx::LoginRecipesBefore::Absent);
 
         let sidecar_key = crate::logintx::sidecar_progress_id("sddm");
@@ -5163,6 +5223,8 @@ mod tests {
             Ok(())
         };
         let load_progress = |_id: &str| persisted.borrow().clone();
+        let current_marker = || applied_marker;
+        let any_stack_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/tmp/snap".into()),
@@ -5172,6 +5234,8 @@ mod tests {
             unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
             restore_surface: &mut restore_surface,
             restore_recipes: &mut restore_recipes,
+            current_marker: &current_marker,
+            any_stack_wired: &any_stack_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5288,6 +5352,8 @@ mod tests {
         };
         let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore| Ok(());
         let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+        let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+        let any_stack_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
@@ -5297,6 +5363,8 @@ mod tests {
             unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
             restore_surface: &mut restore_surface,
             restore_recipes: &mut restore_recipes,
+            current_marker: &current_marker,
+            any_stack_wired: &any_stack_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5317,5 +5385,101 @@ mod tests {
         assert_eq!(val["stopped_at"], "kde");
         assert_eq!(val["snapshot"], "/var/lib/irlume/login-snapshots/snap-123");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_preserves_wired_marker_on_post_apply_drift_or_external_wired_stacks() {
+        use crate::logintx::WiredMarkerBefore as M;
+        let base = M::Present {
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let with_sudo = M::Present {
+            sudo: true,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let with_lock = M::Present {
+            sudo: true,
+            polkit: false,
+            lock: true,
+            face_lock_intent: false,
+        };
+        let with_polkit = M::Present {
+            sudo: true,
+            polkit: true,
+            lock: true,
+            face_lock_intent: false,
+        };
+
+        // Normal enable -> rollback with no external wired stacks removes login.wired.
+        assert!(should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            base,
+            false,
+            false
+        ));
+        // Later `login enable --with-sudo --apply` updated login.wired -> preserve.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            with_sudo,
+            false,
+            true
+        ));
+        // Marker matches `expected_after` but an external stack (e.g. sudo) is
+        // still wired -> do not delete `login.wired`.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            base,
+            false,
+            true
+        ));
+        // Existing sudo marker + later polkit opt-in drifted from `expected_after`
+        // -> preserve instead of clobbering polkit.
+        assert!(!should_restore_wired_marker(
+            with_sudo,
+            Some(with_lock),
+            with_polkit,
+            false,
+            true
+        ));
+        // Existing sudo marker with unchanged `expected_after` restores prior scope.
+        assert!(should_restore_wired_marker(
+            with_sudo,
+            Some(with_lock),
+            with_lock,
+            false,
+            true
+        ));
+        // Normal disable -> rollback re-arms prior marker.
+        assert!(should_restore_wired_marker(
+            with_sudo,
+            Some(M::Absent),
+            M::Absent,
+            false,
+            true
+        ));
+        // Unconfirmed rollback still refuses to delete login.wired while another
+        // stack remains wired, but deletes it when no stacks remain wired.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            None,
+            with_sudo,
+            true,
+            true
+        ));
+        assert!(should_restore_wired_marker(
+            M::Absent,
+            None,
+            base,
+            true,
+            false
+        ));
     }
 }

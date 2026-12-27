@@ -24,6 +24,7 @@
 use crate::commands::{install_origin, InstallOrigin};
 use crate::is_root;
 use crate::pamwire;
+use irlume_common::platform::SystemCommand;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -346,11 +347,11 @@ fn removal_refusal(report: &TeardownReport) -> Option<String> {
 fn remove_irlume(origin: &InstallOrigin, arch_packages: &[String]) -> Result<String, String> {
     match origin {
         InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => {
-            run_pkg("dnf", &["remove", "-y", "irlume"])
+            run_pkg(SystemCommand::Dnf, &["remove", "-y", "irlume"])
         }
         // purge, not remove, so any packaged conffiles go too (nothing left).
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => {
-            run_pkg("apt-get", &["purge", "-y", "irlume"])
+            run_pkg(SystemCommand::AptGet, &["purge", "-y", "irlume"])
         }
         // -Rns to match the manual hint: without -n, pacman keeps a .pacsave
         // of the backup-marked /etc/pam.d/irlume-retry-reset. `-R` does not
@@ -360,7 +361,7 @@ fn remove_irlume(origin: &InstallOrigin, arch_packages: &[String]) -> Result<Str
         InstallOrigin::ArchPkg | InstallOrigin::ArchGit => {
             let args = arch_remove_args(arch_packages);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_pkg("pacman", &args)
+            run_pkg(SystemCommand::Pacman, &args)
         }
         InstallOrigin::Source => remove_source_files(),
     }
@@ -384,10 +385,14 @@ fn arch_packages_for(origin: &InstallOrigin) -> Vec<String> {
 /// pacman answers nothing.
 fn arch_installed_packages() -> Vec<String> {
     arch_installed_packages_via(|provided| {
-        let out = Command::new("pacman")
-            .args(["-Qq", provided])
-            .output()
-            .ok()?;
+        let mut cmd = if is_root() {
+            SystemCommand::Pacman.command().ok()?
+        } else {
+            SystemCommand::Pacman
+                .command()
+                .unwrap_or_else(|_| Command::new(SystemCommand::Pacman.basename()))
+        };
+        let out = cmd.args(["-Qq", provided]).output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -404,13 +409,25 @@ fn arch_installed_packages_via(query: impl Fn(&str) -> Option<String>) -> Vec<St
     names
 }
 
-/// Run a package-manager removal; map a non-zero exit to a readable error.
-fn run_pkg(bin: &str, args: &[&str]) -> Result<String, String> {
-    println!("[uninstall] removing the package: {bin} {}", args.join(" "));
-    match Command::new(bin).args(args).status() {
-        Ok(s) if s.success() => Ok(format!("removed the {bin} package")),
-        Ok(s) => Err(format!("{bin} exited with {s}")),
-        Err(e) => Err(format!("could not run {bin} ({e})")),
+/// Run a package-manager removal from a fixed system prefix (never via
+/// `PATH`); map a non-zero exit to a readable error.
+fn run_pkg(cmd: SystemCommand, args: &[&str]) -> Result<String, String> {
+    let name = cmd.basename();
+    println!(
+        "[uninstall] removing the package: {name} {}",
+        args.join(" ")
+    );
+    let mut command = cmd
+        .command()
+        .map_err(|e| format!("could not run {name} ({e})"))?;
+    run_pkg_command(name, &mut command, args)
+}
+
+fn run_pkg_command(name: &str, command: &mut Command, args: &[&str]) -> Result<String, String> {
+    match command.args(args).status() {
+        Ok(s) if s.success() => Ok(format!("removed the {name} package")),
+        Ok(s) => Err(format!("{name} exited with {s}")),
+        Err(e) => Err(format!("could not run {name} ({e})")),
     }
 }
 
@@ -585,20 +602,23 @@ fn clean_residuals(origin: &InstallOrigin) {
 
 fn install_channel_command(
     origin: &InstallOrigin,
-) -> Option<(&'static str, &'static [&'static str])> {
+) -> Option<(SystemCommand, &'static [&'static str])> {
     match origin {
-        InstallOrigin::Copr => Some(("dnf", &["-y", "copr", "remove", "archledger/irlume"])),
+        InstallOrigin::Copr => Some((
+            SystemCommand::Dnf,
+            &["-y", "copr", "remove", "archledger/irlume"],
+        )),
         InstallOrigin::CoprNightly => Some((
-            "dnf",
+            SystemCommand::Dnf,
             &["-y", "copr", "remove", "archledger/irlume-nightly"],
         )),
         InstallOrigin::Ppa => Some((
-            "add-apt-repository",
+            SystemCommand::AddAptRepository,
             &["-y", "--remove", "--ppa", "ppa:archledger/irlume"],
         )),
         // The nightly PPA, never the release one in its place (ADR-0037 §4).
         InstallOrigin::PpaNightly => Some((
-            "add-apt-repository",
+            SystemCommand::AddAptRepository,
             &["-y", "--remove", "--ppa", "ppa:archledger/irlume-nightly"],
         )),
         _ => None,
@@ -612,7 +632,7 @@ fn remove_install_channel_with(
     origin: &InstallOrigin,
     configured: &[crate::commands::PpaLane],
     mixed: &[(std::path::PathBuf, Vec<String>)],
-    mut run: impl FnMut(&str, &[&str]) -> Result<(), String>,
+    mut run: impl FnMut(SystemCommand, &[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
     // `add-apt-repository --remove` matches a deb822 stanza our PPA is in
     // and removes the WHOLE stanza (software-properties with deb822 PPA
@@ -645,8 +665,8 @@ fn remove_install_channel_with(
             ));
         }
     }
-    if let Some((bin, args)) = install_channel_command(origin) {
-        return run(bin, args);
+    if let Some((cmd, args)) = install_channel_command(origin) {
+        return run(cmd, args);
     }
     if matches!(origin, InstallOrigin::LocalDeb) {
         for lane in configured {
@@ -654,8 +674,8 @@ fn remove_install_channel_with(
                 crate::commands::PpaLane::Release => InstallOrigin::Ppa,
                 crate::commands::PpaLane::Nightly => InstallOrigin::PpaNightly,
             };
-            if let Some((bin, args)) = install_channel_command(&lane_origin) {
-                run(bin, args)?;
+            if let Some((cmd, args)) = install_channel_command(&lane_origin) {
+                run(cmd, args)?;
             }
         }
     }
@@ -669,16 +689,17 @@ fn remove_install_channel(origin: &InstallOrigin) -> Result<(), String> {
     let configured = crate::commands::configured_ppa_lanes();
     let mixed =
         crate::commands::ppa_sources_mixing_foreign_uris_in(std::path::Path::new("/etc/apt"));
-    remove_install_channel_with(
-        origin,
-        &configured,
-        &mixed,
-        |bin, args| match Command::new(bin).args(args).status() {
+    remove_install_channel_with(origin, &configured, &mixed, |cmd, args| {
+        let name = cmd.basename();
+        let mut command = cmd
+            .command()
+            .map_err(|e| format!("could not run {name} ({e})"))?;
+        match command.args(args).status() {
             Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(format!("{bin} exited with {status}")),
-            Err(e) => Err(format!("could not run {bin} ({e})")),
-        },
-    )
+            Ok(status) => Err(format!("{name} exited with {status}")),
+            Err(e) => Err(format!("could not run {name} ({e})")),
+        }
+    })
 }
 
 /// Where systemd records each timer's last-trigger stamp.
@@ -1087,16 +1108,18 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         // silently re-confine a later non-irlume binary at the same path). Unload
         // it explicitly; absence of apparmor_parser is not an error (non-AA boxes).
         if std::path::Path::new("/etc/apparmor.d/usr.bin.irlumed").exists()
-            || Command::new("apparmor_status")
-                .output()
+            || SystemCommand::ApparmorStatus
+                .command()
+                .ok()
+                .and_then(|mut cmd| cmd.output().ok())
                 .map(|o| {
                     o.status.success() && String::from_utf8_lossy(&o.stdout).contains("irlumed")
                 })
                 .unwrap_or(false)
         {
-            let _ = Command::new("apparmor_parser")
-                .args(["-R", "/etc/apparmor.d/usr.bin.irlumed"])
-                .status();
+            if let Ok(mut cmd) = SystemCommand::ApparmorParser.command() {
+                let _ = cmd.args(["-R", "/etc/apparmor.d/usr.bin.irlumed"]).status();
+            }
         }
         // systemd keeps a monotonic stamp per timer under /var/lib/systemd/timers
         // and deletes it neither on disable nor on package remove: the #335 audit
@@ -3480,8 +3503,8 @@ mod tests {
         use crate::commands::PpaLane;
         let calls = |origin: &InstallOrigin, configured: &[PpaLane]| {
             let mut seen = Vec::new();
-            remove_install_channel_with(origin, configured, &[], |bin, args| {
-                seen.push(format!("{bin} {}", args.join(" ")));
+            remove_install_channel_with(origin, configured, &[], |cmd, args| {
+                seen.push(format!("{} {}", cmd.basename(), args.join(" ")));
                 Ok(())
             })
             .unwrap();
@@ -3575,8 +3598,8 @@ mod tests {
                 &InstallOrigin::CoprNightly
             };
             let mut ran = Vec::new();
-            remove_install_channel_with(origin, &[], &mixed, |bin, args| {
-                ran.push(format!("{bin} {}", args.join(" ")));
+            remove_install_channel_with(origin, &[], &mixed, |cmd, args| {
+                ran.push(format!("{} {}", cmd.basename(), args.join(" ")));
                 Ok(())
             })
             .unwrap();
@@ -3608,8 +3631,8 @@ mod tests {
         let calls = || {
             let mut seen = Vec::new();
             let configured = configured_ppa_lanes_in(&apt);
-            remove_install_channel_with(&InstallOrigin::LocalDeb, &configured, &[], |bin, args| {
-                seen.push(format!("{bin} {}", args.join(" ")));
+            remove_install_channel_with(&InstallOrigin::LocalDeb, &configured, &[], |cmd, args| {
+                seen.push(format!("{} {}", cmd.basename(), args.join(" ")));
                 Ok(())
             })
             .unwrap();
@@ -3676,9 +3699,9 @@ mod tests {
         std::fs::create_dir(dir.join("irlume-repository.d")).unwrap();
 
         let mut invoked = None;
-        remove_install_channel_with(&InstallOrigin::Ppa, &[], &[], |bin, args| {
+        remove_install_channel_with(&InstallOrigin::Ppa, &[], &[], |cmd, args| {
             invoked = Some((
-                bin.to_owned(),
+                cmd.basename().to_owned(),
                 args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
             ));
             Ok(())
@@ -3715,26 +3738,29 @@ mod tests {
     fn install_channel_cleanup_uses_the_installer_repository_identity() {
         assert_eq!(
             install_channel_command(&InstallOrigin::Copr),
-            Some(("dnf", &["-y", "copr", "remove", "archledger/irlume"][..]))
+            Some((
+                SystemCommand::Dnf,
+                &["-y", "copr", "remove", "archledger/irlume"][..]
+            ))
         );
         assert_eq!(
             install_channel_command(&InstallOrigin::Ppa),
             Some((
-                "add-apt-repository",
+                SystemCommand::AddAptRepository,
                 &["-y", "--remove", "--ppa", "ppa:archledger/irlume"][..]
             ))
         );
         assert_eq!(
             install_channel_command(&InstallOrigin::CoprNightly),
             Some((
-                "dnf",
+                SystemCommand::Dnf,
                 &["-y", "copr", "remove", "archledger/irlume-nightly"][..]
             ))
         );
         assert_eq!(
             install_channel_command(&InstallOrigin::PpaNightly),
             Some((
-                "add-apt-repository",
+                SystemCommand::AddAptRepository,
                 &["-y", "--remove", "--ppa", "ppa:archledger/irlume-nightly"][..]
             ))
         );
@@ -4854,12 +4880,17 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            run_pkg("true", &["remove", "irlume"]).unwrap(),
+            run_pkg_command("true", &mut Command::new("true"), &["remove", "irlume"]).unwrap(),
             "removed the true package"
         );
-        let nonzero = run_pkg("false", &[]).unwrap_err();
+        let nonzero = run_pkg_command("false", &mut Command::new("false"), &[]).unwrap_err();
         assert!(nonzero.contains("false exited with"), "{nonzero}");
-        let missing = run_pkg("irlume-no-such-pkg-manager-xyz", &[]).unwrap_err();
+        let missing = run_pkg_command(
+            "irlume-no-such-pkg-manager-xyz",
+            &mut Command::new("irlume-no-such-pkg-manager-xyz"),
+            &[],
+        )
+        .unwrap_err();
         assert!(missing.contains("could not run"), "{missing}");
     }
 

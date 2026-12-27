@@ -115,7 +115,7 @@
         label: "Diagnostics",
         src: "assets/tui-adv-diagnostics.png",
         alt: "irlume TUI Advanced Mode Diagnostics (6): 8-page sidebar screenshot, live daemon, camera, PAD, TPM 2.0 checks, PCR policy, and one-key repair",
-        caption: "Advanced Mode Diagnostics (6): live daemon, camera, anti-spoofing, and TPM PCR policy checks plus one-key repair (current Advanced Mode exposes 9 pages, or 10 with a fingerprint reader, adding 0 Camera Controls)."
+        caption: "Advanced Mode Diagnostics (6): live daemon, camera, anti-spoofing, and TPM PCR policy checks plus one-key repair (current Advanced Mode exposes 9 pages on a paired RGB + IR host, or 10 with a fingerprint reader, adding 0 Camera Controls)."
       },
       {
         label: "Cameras",

@@ -543,39 +543,44 @@ fn extract_aligned_luma_chip(
     inv: &crate::align::Affine2,
 ) -> Option<[f32; OFIQ_CHIP_LEN]> {
     let mut luma = [0.0f32; OFIQ_CHIP_LEN];
-    if ch == 3 {
-        let chip_rgb = crate::align::align_to_arcface(
-            &crate::align::RgbView {
+    match ch {
+        3 => {
+            let chip_rgb = crate::align::align_to_arcface(
+                &crate::align::RgbView {
+                    data,
+                    width: w,
+                    height: h,
+                },
+                landmarks5,
+            )
+            .ok()?;
+            if chip_rgb.len() != OFIQ_CHIP_LEN * 3 {
+                return None;
+            }
+            for (dst, rgb) in luma.iter_mut().zip(chip_rgb.chunks_exact(3)) {
+                *dst = 0.299 * f32::from(rgb[0])
+                    + 0.587 * f32::from(rgb[1])
+                    + 0.114 * f32::from(rgb[2]);
+            }
+        }
+        1 => {
+            let view = crate::align::Grey8View {
                 data,
                 width: w,
                 height: h,
-            },
-            landmarks5,
-        )
-        .ok()?;
-        if chip_rgb.len() != OFIQ_CHIP_LEN * 3 {
-            return None;
-        }
-        for (dst, rgb) in luma.iter_mut().zip(chip_rgb.chunks_exact(3)) {
-            *dst =
-                0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2]);
-        }
-    } else {
-        let view = crate::align::Grey8View {
-            data,
-            width: w,
-            height: h,
-        };
-        for y in 0..OFIQ_CHIP_SIZE {
-            for x in 0..OFIQ_CHIP_SIZE {
-                let (sx, sy) = inv.apply(x as f32, y as f32);
-                if !(sx.is_finite() && sy.is_finite()) {
-                    return None;
+            };
+            for y in 0..OFIQ_CHIP_SIZE {
+                for x in 0..OFIQ_CHIP_SIZE {
+                    let (sx, sy) = inv.apply(x as f32, y as f32);
+                    if !(sx.is_finite() && sy.is_finite()) {
+                        return None;
+                    }
+                    luma[y * OFIQ_CHIP_SIZE + x] =
+                        view.sample_bilinear_grey(sx, sy).round().clamp(0.0, 255.0);
                 }
-                luma[y * OFIQ_CHIP_SIZE + x] =
-                    view.sample_bilinear_grey(sx, sy).round().clamp(0.0, 255.0);
             }
         }
+        _ => return None,
     }
     Some(luma)
 }
@@ -1246,9 +1251,12 @@ mod tests {
         let lm5 = synthetic_landmarks5_224();
         let mesh = synthetic_mesh_224();
 
-        // Truncated buffer, invalid channels, zero dims, overflow.
+        // Truncated buffer, invalid channels (0, 2, 4), zero dims, overflow.
         assert!(measure_ofiq_quality(&buf[..100], w, h, 3, &lm5, None, None).is_none());
-        assert!(measure_ofiq_quality(&buf, w, h, 2, &lm5, None, None).is_none());
+        let buf4 = vec![120u8; (w as usize) * (h as usize) * 4];
+        for bad_ch in [0usize, 2usize, 4usize] {
+            assert!(measure_ofiq_quality(&buf4, w, h, bad_ch, &lm5, None, None).is_none());
+        }
         assert!(measure_ofiq_quality(&buf, 0, h, 3, &lm5, None, None).is_none());
         assert!(measure_ofiq_quality(&buf, w, 0, 3, &lm5, None, None).is_none());
         assert!(measure_ofiq_quality(&buf, u32::MAX, u32::MAX, 3, &lm5, None, None).is_none());

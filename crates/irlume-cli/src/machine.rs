@@ -1660,7 +1660,14 @@ fn rollback_restore_with(
     // update or an administrator's later edit gets reverted. Copy it first, and
     // say where: nothing else captures what this is about to overwrite.
     let snapshot = if unconfirmed {
-        let resume_dir = progress.snapshot_dir.as_deref().map(std::path::Path::new);
+        let legacy_resume = (progress.snapshot_dir.is_none()
+            && (!progress.started.is_empty() || !progress.done.is_empty()))
+        .then(|| crate::logintx::legacy_rollback_snapshot_dir(&record.id));
+        let resume_dir = progress
+            .snapshot_dir
+            .as_deref()
+            .map(std::path::Path::new)
+            .or(legacy_resume.as_deref());
         match (ops.snapshot)(record, resume_dir) {
             Ok(dir) => {
                 if progress.snapshot_dir.as_deref() != Some(dir.as_str()) {
@@ -6331,5 +6338,93 @@ mod tests {
             id_ondemand, id_immediate,
             "plan_id must bind greeter recipe flags so apply rejects drifted recipes"
         );
+    }
+
+    #[test]
+    fn resuming_legacy_unconfirmed_rollback_reuses_legacy_snapshot_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-rollback-legacy-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = dir.join("sddm");
+        std::fs::write(&first, "before\n").expect("first");
+        let record = record_over(&[(
+            "sddm",
+            first.as_path(),
+            &crate::logintx::sha256_hex(b"wired\n"),
+        )]);
+        let expected_legacy = crate::logintx::legacy_rollback_snapshot_dir(&record.id);
+
+        let run_case = |initial: crate::logintx::RollbackProgress| -> Option<std::path::PathBuf> {
+            let observed: std::cell::RefCell<Option<Option<std::path::PathBuf>>> =
+                std::cell::RefCell::new(None);
+            let persisted = std::cell::RefCell::new(initial);
+            let load_progress = |_id: &str| persisted.borrow().clone();
+            let mut note_progress = |_id: &str, prog: &crate::logintx::RollbackProgress| {
+                *persisted.borrow_mut() = prog.clone();
+                Ok(())
+            };
+            let mut clear_progress = |_id: &str| Ok(());
+            let mut restore_surface =
+                |path: &std::path::Path,
+                 before: Option<&str>,
+                 meta: Option<(u32, u32, u32)>,
+                 expected: Option<&str>| {
+                    crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
+                };
+            let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore,
+                                       _: Option<&crate::logintx::LoginRecipesBefore>,
+                                       _: bool,
+                                       _: &[&str]| Ok(());
+            let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+            let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+            let any_stack_wired = || false;
+            let login_greeters_wired = || false;
+            let lock_screens_wired = || false;
+            let snapshot = |_rec: &crate::logintx::Transaction,
+                            resume_dir: Option<&std::path::Path>| {
+                *observed.borrow_mut() = Some(resume_dir.map(std::path::Path::to_path_buf));
+                Ok(resume_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/var/lib/irlume/login-snapshots/fresh".into()))
+            };
+            let mut ops = RollbackOps {
+                is_managed_path: &|_| true,
+                snapshot: &snapshot,
+                load_progress: &load_progress,
+                note_progress: &mut note_progress,
+                clear_progress: &mut clear_progress,
+                unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+                restore_surface: &mut restore_surface,
+                restore_recipes: &mut restore_recipes,
+                current_marker: &current_marker,
+                restore_marker: &mut restore_marker,
+                any_stack_wired: &any_stack_wired,
+                login_greeters_wired: &login_greeters_wired,
+                lock_screens_wired: &lock_screens_wired,
+            };
+            let (_env, _tx, code) =
+                rollback_restore_with("login.rollback", &record, true, 1, true, &mut ops);
+            assert_eq!(code, ExitCode::SUCCESS);
+            observed.into_inner().expect("snapshot invoked")
+        };
+
+        // Legacy interrupted progress (non-empty `started`, `snapshot_dir: None`)
+        // must reuse `<store>/<id>.before-rollback`.
+        let legacy_resume = run_case(crate::logintx::RollbackProgress {
+            started: vec!["sddm".into()],
+            done: Vec::new(),
+            snapshot_dir: None,
+        });
+        assert_eq!(legacy_resume.as_deref(), Some(expected_legacy.as_path()));
+
+        // Fresh independent rollback (`started` and `done` empty, `snapshot_dir: None`)
+        // must pass `None` to allocate a new generation directory.
+        let fresh_resume = run_case(crate::logintx::RollbackProgress::default());
+        assert_eq!(fresh_resume, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

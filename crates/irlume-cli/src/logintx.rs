@@ -602,10 +602,17 @@ fn progress_path(id: &str) -> Option<PathBuf> {
 /// automatic path: it is files in a directory whose location the command
 /// reports, for the person who finds their change gone.
 ///
+/// Legacy single-generation rollback snapshot directory used by prior releases
+/// before `RollbackProgress::snapshot_dir` was persisted.
+pub(crate) fn legacy_rollback_snapshot_dir(id: &str) -> PathBuf {
+    store_dir().join(format!("{id}.before-rollback"))
+}
+
+/// Copy what is on disk NOW, before an unconfirmed rollback overwrites it.
+///
 /// Confirmed rollbacks do not need it. Their drift check has already established
 /// that every file is byte-for-byte what apply left, so there is nothing
 /// unrelated to lose.
-/// Copy what is on disk NOW, before an unconfirmed rollback overwrites it.
 ///
 /// When `resume_dir` is `Some`, reuses that in-flight rollback's snapshot
 /// directory (validated under [`store_dir`]) and preserves its first-captured

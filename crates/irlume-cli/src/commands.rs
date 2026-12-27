@@ -389,15 +389,14 @@ pub(crate) fn classify_pkg_query(
         }
         DistroFamily::Debian => {
             if code == Some(0) {
-                if stdout.contains("ok installed") {
-                    PkgQueryOutcome::Installed(stdout)
-                } else if stdout.trim().ends_with("not-installed") {
-                    PkgQueryOutcome::Absent
-                } else {
-                    PkgQueryOutcome::Failed(format!(
+                let fields: Vec<&str> = stdout.split_whitespace().collect();
+                match fields.as_slice() {
+                    [_, "ok", "installed"] => PkgQueryOutcome::Installed(stdout),
+                    [_, "ok", "not-installed" | "config-files"] => PkgQueryOutcome::Absent,
+                    _ => PkgQueryOutcome::Failed(format!(
                         "dpkg-query reported non-clean package state '{}'",
                         stdout.trim()
-                    ))
+                    )),
                 }
             } else if code == Some(1) {
                 let lines: Vec<&str> = stderr
@@ -5175,9 +5174,41 @@ mod policy_tests {
             ),
             Ok(InstallOrigin::Source)
         );
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Debian,
+                |_, _| Ok((Some(0), "deinstall ok config-files".into(), String::new())),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::Source)
+        );
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Debian,
+                |_, _| Ok((Some(0), "install ok installed".into(), String::new())),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::LocalDeb)
+        );
+        assert!(detect_install_origin_with(
+            DistroFamily::Debian,
+            |_, _| Ok((
+                Some(0),
+                "deinstall reinstreq config-files".into(),
+                String::new()
+            )),
+            no_stdout,
+        )
+        .is_err());
         assert!(detect_install_origin_with(
             DistroFamily::Debian,
             |_, _| Ok((Some(0), "install ok half-installed".into(), String::new())),
+            no_stdout,
+        )
+        .is_err());
+        assert!(detect_install_origin_with(
+            DistroFamily::Debian,
+            |_, _| Ok((Some(0), "install ok unpacked".into(), String::new())),
             no_stdout,
         )
         .is_err());

@@ -128,10 +128,8 @@ pub(crate) enum TuiState {
     NeedsSetup,
 }
 
-pub(crate) fn tui_state() -> Option<TuiState> {
+pub(crate) fn tui_state() -> std::io::Result<Option<TuiState>> {
     tui_state_for_home(detection_home().as_deref())
-        .ok()
-        .flatten()
 }
 
 /// A bounded observation for the background TUI worker. A failed NSS lookup

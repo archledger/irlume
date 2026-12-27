@@ -3669,8 +3669,8 @@ fn login_machine_apply_reports_unwritable_recipes_via_json_envelope() {
         "PAM stack must remain untouched on unreadable recipe metadata"
     );
     assert!(
-        !unreadable.root.join("state/login-tx").exists()
-            || std::fs::read_dir(unreadable.root.join("state/login-tx"))
+        !unreadable.root.join("state/login-transactions").exists()
+            || std::fs::read_dir(unreadable.root.join("state/login-transactions"))
                 .unwrap()
                 .next()
                 .is_none(),

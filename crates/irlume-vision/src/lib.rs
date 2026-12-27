@@ -27,6 +27,7 @@ pub mod litert;
 pub mod moire;
 #[cfg(feature = "onnx")]
 pub(crate) mod onnx_patch;
+pub mod pnp;
 pub mod quality;
 #[cfg(feature = "tflite")]
 pub mod tflite;

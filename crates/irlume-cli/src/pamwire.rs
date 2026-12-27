@@ -1817,6 +1817,19 @@ pub(crate) fn login_greeters_wired() -> bool {
         .any(svc_has_module_fail_closed)
 }
 
+/// Whether any supported desktop lock screen (`ALL_LOCK_SURFACES`: `kde`,
+/// `cinnamon-screensaver`, `omarchy-lock-password`) still carries
+/// `pam_irlume`. Used during rollback marker reconciliation so an
+/// independently added lock-screen wiring surviving rollback keeps its
+/// `lock` and `face_lock_intent` maintenance flags intact, while a rollback
+/// that unwired every lock stack clears them.
+pub(crate) fn lock_screens_wired() -> bool {
+    ALL_LOCK_SURFACES
+        .iter()
+        .map(|(svc, _)| *svc)
+        .any(svc_has_module_fail_closed)
+}
+
 /// Fail-closed module presence check for one PAM service: inspects `/etc` when
 /// present according to `lstat` (treating unreadable or dangling entries as
 /// wired so `uninstall` never removes `pam_irlume.so` blindly), falling back to

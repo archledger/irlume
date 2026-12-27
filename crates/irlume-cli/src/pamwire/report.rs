@@ -22,8 +22,9 @@ pub(crate) enum SurfaceReadState {
     /// Cleanly read as UTF-8, or observed absent.
     Readable,
     /// Present and readable as raw bytes, but contains invalid UTF-8 (for
-    /// example Latin-1 comments). Inspected lossily and byte-scanned so
-    /// `pam_irlume` references are never masked.
+    /// example Latin-1 comments). Inspected lossily for authentication
+    /// [`wiring_mode`] so reseal-only stacks stay unwired, while fail-closed
+    /// uninstall checks still scan raw bytes via `bytes_have_module`.
     NonUtf8,
     /// Present on disk (or dangling override symlink) but could not be read.
     Unreadable,
@@ -81,7 +82,7 @@ fn surface_fact_from_sources(
                 let bytes = err.into_bytes();
                 let lossy = String::from_utf8_lossy(&bytes);
                 let mode = wiring_mode(role, &lossy);
-                let wired = mode.is_some() || bytes_have_module(&bytes);
+                let wired = mode.is_some();
                 SurfaceFact {
                     id: service_name(etc),
                     role,
@@ -974,9 +975,8 @@ mod tests {
         assert!(files::file_has_module_checked(&stack).unwrap());
         assert_eq!(path_has_module_fail_closed(&stack), Some(true));
 
-        let stack_s: &'static str =
-            Box::leak(stack.to_string_lossy().into_owned().into_boxed_str());
-        let fact = surface_fact(stack_s, None, ROLE_SUDO);
+        let stack_s = stack.to_string_lossy();
+        let fact = surface_fact_from_sources("/etc/pam.d/sudo", ROLE_SUDO, &stack_s, None);
         assert!(fact.present);
         assert!(!fact.readable);
         assert!(fact.wired, "non-UTF-8 wired PAM stack must report wired");
@@ -986,9 +986,9 @@ mod tests {
         let as_dir = dir.join("polkit-1");
         std::fs::create_dir(&as_dir).unwrap();
         assert_eq!(path_has_module_fail_closed(&as_dir), Some(true));
-        let as_dir_s: &'static str =
-            Box::leak(as_dir.to_string_lossy().into_owned().into_boxed_str());
-        let dir_fact = surface_fact(as_dir_s, None, ROLE_POLKIT);
+        let as_dir_s = as_dir.to_string_lossy();
+        let dir_fact =
+            surface_fact_from_sources("/etc/pam.d/polkit-1", ROLE_POLKIT, &as_dir_s, None);
         assert!(dir_fact.present);
         assert!(!dir_fact.readable);
         assert_eq!(dir_fact.read_state, SurfaceReadState::Unreadable);
@@ -997,6 +997,38 @@ mod tests {
         let dangling = dir.join("dangling");
         std::os::unix::fs::symlink(dir.join("missing-target"), &dangling).unwrap();
         assert_eq!(path_has_module_fail_closed(&dangling), Some(true));
+    }
+
+    #[test]
+    fn non_utf8_reseal_only_greeter_reports_not_wired_while_uninstall_fails_closed() {
+        let (dir, _guard) = crate::testenv::scratch("non-utf8-reseal-greeter");
+        let greeter = dir.join("lightdm");
+        let raw = b"# \xe4\xf6\xfc remote_seats reseal-only greeter\n\
+                    auth optional pam_irlume.so reseal\n\
+                    session optional pam_irlume.so reseal\n\
+                    @include common-auth\n";
+        std::fs::write(&greeter, raw).unwrap();
+
+        let greeter_s = greeter.to_string_lossy();
+        let fact = surface_fact_from_sources("/etc/pam.d/lightdm", ROLE_LOGIN, &greeter_s, None);
+        assert!(fact.present);
+        assert!(!fact.readable);
+        assert_eq!(fact.read_state, SurfaceReadState::NonUtf8);
+        assert_eq!(fact.mode, None);
+        assert!(
+            !fact.wired,
+            "reseal-only greeter with non-UTF-8 comment must report wired=false"
+        );
+        assert!(
+            !any_login_wired(&[fact]),
+            "login_wired_by_mode / any_login_wired must treat non-UTF-8 reseal-only greeter as not wired"
+        );
+
+        // Uninstall's fail-closed module check still detects `pam_irlume.so`
+        // so it refuses to delete the shared object out from under PAM.
+        assert!(files::bytes_have_module(raw));
+        assert!(files::file_has_module_checked(&greeter).unwrap());
+        assert_eq!(path_has_module_fail_closed(&greeter), Some(true));
     }
 
     #[test]
@@ -1040,9 +1072,9 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
         assert!(files::read_pam_bytes_bounded(&dangling).is_err());
         assert_eq!(path_has_module_fail_closed(&dangling), Some(true));
-        let dangling_s: &'static str =
-            Box::leak(dangling.to_string_lossy().into_owned().into_boxed_str());
-        let dangling_fact = surface_fact(dangling_s, None, ROLE_SUDO);
+        let dangling_s = dangling.to_string_lossy();
+        let dangling_fact =
+            surface_fact_from_sources("/etc/pam.d/sudo", ROLE_SUDO, &dangling_s, None);
         assert!(dangling_fact.present);
         assert!(!dangling_fact.readable);
         assert_eq!(dangling_fact.read_state, SurfaceReadState::Unreadable);
@@ -1054,8 +1086,8 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         assert!(files::read_pam_bytes_bounded(&fifo).is_err());
         assert_eq!(path_has_module_fail_closed(&fifo), Some(true));
-        let fifo_s: &'static str = Box::leak(fifo.to_string_lossy().into_owned().into_boxed_str());
-        let fifo_fact = surface_fact(fifo_s, None, ROLE_SUDO);
+        let fifo_s = fifo.to_string_lossy();
+        let fifo_fact = surface_fact_from_sources("/etc/pam.d/sudo", ROLE_SUDO, &fifo_s, None);
         assert!(fifo_fact.present);
         assert!(!fifo_fact.readable);
         assert_eq!(fifo_fact.read_state, SurfaceReadState::Unreadable);
@@ -1067,8 +1099,8 @@ mod tests {
         std::fs::write(&huge, &payload).unwrap();
         assert!(files::read_pam_bytes_bounded(&huge).is_err());
         assert_eq!(path_has_module_fail_closed(&huge), Some(true));
-        let huge_s: &'static str = Box::leak(huge.to_string_lossy().into_owned().into_boxed_str());
-        let huge_fact = surface_fact(huge_s, None, ROLE_SUDO);
+        let huge_s = huge.to_string_lossy();
+        let huge_fact = surface_fact_from_sources("/etc/pam.d/sudo", ROLE_SUDO, &huge_s, None);
         assert!(huge_fact.present);
         assert!(!huge_fact.readable);
         assert_eq!(huge_fact.read_state, SurfaceReadState::Unreadable);

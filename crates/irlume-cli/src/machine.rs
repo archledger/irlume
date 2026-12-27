@@ -1402,22 +1402,26 @@ struct RollbackOps<'a> {
     current_marker: &'a dyn Fn() -> crate::logintx::WiredMarkerBefore,
     any_stack_wired: &'a dyn Fn() -> bool,
     login_greeters_wired: &'a dyn Fn() -> bool,
+    lock_screens_wired: &'a dyn Fn() -> bool,
     restore_marker: &'a mut dyn FnMut(&crate::logintx::WiredMarkerBefore) -> Result<(), String>,
 }
 
 /// Compute the target `login.wired` state after rolling back a machine login
 /// transaction, or `None` when the current marker already has the right state.
 ///
-/// Decouples login greeter maintenance (`login`) from opt-in `sudo`/`polkit`
-/// scopes so:
+/// Decouples login greeter maintenance (`login`) and lock-screen maintenance
+/// (`lock`, `face_lock_intent`) from opt-in `sudo`/`polkit` scopes so:
 /// - rolling back a machine enable after a later `login enable --with-sudo`
 ///   updates `login.wired` to `login: false` while preserving `sudo`/`polkit`,
 ///   so `reconcile` continues repairing `sudo`/`polkit` WITHOUT re-wiring the
 ///   rolled-back greeter,
+/// - rolling back when an independently wired lock screen remains active
+///   preserves `lock` and `face_lock_intent`, while clearing both when
+///   rollback unwires every lock stack,
 /// - rolling back when an external stack remains wired never deletes
-///   `login.wired`, but clears `login`/`lock`/`face_lock_intent` when no login
-///   greeter remains wired, and
-/// - normal rollbacks without drift restore `before` verbatim.
+///   `login.wired`, and
+/// - normal rollbacks without drift or surviving external lock/greeter wiring
+///   restore `before` verbatim.
 fn reconciled_wired_marker(
     before: crate::logintx::WiredMarkerBefore,
     expected_after: Option<crate::logintx::WiredMarkerBefore>,
@@ -1425,6 +1429,7 @@ fn reconciled_wired_marker(
     unconfirmed: bool,
     any_stack_wired: bool,
     login_greeters_wired: bool,
+    lock_screens_wired: bool,
 ) -> Option<crate::logintx::WiredMarkerBefore> {
     use crate::logintx::WiredMarkerBefore as M;
     if current == before {
@@ -1442,13 +1447,20 @@ fn reconciled_wired_marker(
     if !unconfirmed && expected_after.is_some_and(|after| current != after) {
         return match current {
             M::Absent => None,
-            M::Present { sudo, polkit, .. } => {
+            M::Present {
+                sudo,
+                polkit,
+                lock: current_lock,
+                face_lock_intent: current_face_lock_intent,
+                ..
+            } => {
                 let merged = M::Present {
                     login: before_login_scopes.0 || login_greeters_wired,
                     sudo,
                     polkit,
-                    lock: before_login_scopes.1,
-                    face_lock_intent: before_login_scopes.2,
+                    lock: before_login_scopes.1 || (current_lock && lock_screens_wired),
+                    face_lock_intent: before_login_scopes.2
+                        || (current_face_lock_intent && lock_screens_wired),
                 };
                 (merged != current).then_some(merged)
             }
@@ -1457,18 +1469,47 @@ fn reconciled_wired_marker(
     if matches!(before, M::Absent) && any_stack_wired {
         return match current {
             M::Absent => None,
-            M::Present { sudo, polkit, .. } if !login_greeters_wired => {
+            M::Present {
+                sudo,
+                polkit,
+                lock: current_lock,
+                face_lock_intent: current_face_lock_intent,
+                ..
+            } => {
                 let merged = M::Present {
-                    login: false,
+                    login: login_greeters_wired,
                     sudo,
                     polkit,
-                    lock: false,
-                    face_lock_intent: false,
+                    lock: current_lock && lock_screens_wired,
+                    face_lock_intent: current_face_lock_intent && lock_screens_wired,
                 };
                 (merged != current).then_some(merged)
             }
-            M::Present { .. } => None,
         };
+    }
+    if let (
+        M::Present {
+            login,
+            sudo,
+            polkit,
+            lock,
+            face_lock_intent,
+        },
+        M::Present {
+            lock: current_lock,
+            face_lock_intent: current_face_lock_intent,
+            ..
+        },
+    ) = (before, current)
+    {
+        let merged = M::Present {
+            login: login || login_greeters_wired,
+            sudo,
+            polkit,
+            lock: lock || (current_lock && lock_screens_wired),
+            face_lock_intent: face_lock_intent || (current_face_lock_intent && lock_screens_wired),
+        };
+        return (merged != current).then_some(merged);
     }
     Some(before)
 }
@@ -1525,6 +1566,7 @@ fn rollback_restore(
         current_marker: &crate::pamwire::snapshot_wired_marker,
         any_stack_wired: &crate::pamwire::any_stack_wired,
         login_greeters_wired: &crate::pamwire::login_greeters_wired,
+        lock_screens_wired: &crate::pamwire::lock_screens_wired,
         restore_marker: &mut restore_marker,
     };
     let (doc, extra, exit) =
@@ -1835,6 +1877,7 @@ fn rollback_restore_with(
         let current = (ops.current_marker)();
         let still_wired = (ops.any_stack_wired)();
         let greeters_wired = (ops.login_greeters_wired)();
+        let locks_wired = (ops.lock_screens_wired)();
         if let Some(target) = reconciled_wired_marker(
             before,
             record.wired_marker_after,
@@ -1842,6 +1885,7 @@ fn rollback_restore_with(
             unconfirmed,
             still_wired,
             greeters_wired,
+            locks_wired,
         ) {
             if let Err(message) = (ops.restore_marker)(&target) {
                 irlume_common::dlog!(
@@ -5534,6 +5578,7 @@ mod tests {
         let current_marker = || applied_marker;
         let any_stack_wired = || false;
         let login_greeters_wired = || false;
+        let lock_screens_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/tmp/snap".into()),
@@ -5546,6 +5591,7 @@ mod tests {
             current_marker: &current_marker,
             any_stack_wired: &any_stack_wired,
             login_greeters_wired: &login_greeters_wired,
+            lock_screens_wired: &lock_screens_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5669,6 +5715,7 @@ mod tests {
         let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
         let any_stack_wired = || false;
         let login_greeters_wired = || false;
+        let lock_screens_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
             snapshot: &|_| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
@@ -5681,6 +5728,7 @@ mod tests {
             current_marker: &current_marker,
             any_stack_wired: &any_stack_wired,
             login_greeters_wired: &login_greeters_wired,
+            lock_screens_wired: &lock_screens_wired,
             restore_marker: &mut restore_marker,
         };
 
@@ -5758,48 +5806,197 @@ mod tests {
 
         // Normal enable -> rollback with no external wired stacks removes login.wired.
         assert_eq!(
-            reconciled_wired_marker(M::Absent, Some(base), base, false, false, false),
+            reconciled_wired_marker(M::Absent, Some(base), base, false, false, false, false),
             Some(M::Absent)
         );
         // Later `login enable --with-sudo --apply` updated login.wired -> clear
         // `login` while preserving `sudo` so reconcile repairs sudo without
         // re-wiring rolled-back greeters.
         assert_eq!(
-            reconciled_wired_marker(M::Absent, Some(base), with_sudo, false, true, false),
+            reconciled_wired_marker(M::Absent, Some(base), with_sudo, false, true, false, false),
             Some(sudo_only)
         );
         // Marker matches `expected_after` but an external stack (e.g. sudo) is
-        // still wired while no greeter is wired -> keep marker with login=false.
+        // still wired while no greeter or lock is wired -> keep marker with login=false.
         assert_eq!(
-            reconciled_wired_marker(M::Absent, Some(base), base, false, true, false),
+            reconciled_wired_marker(M::Absent, Some(base), base, false, true, false, false),
             Some(no_login_empty)
         );
         // Existing sudo marker + later polkit opt-in drifted from `expected_after`
-        // -> preserve both sudo and polkit while reverting lock to before.
+        // and rollback unwired the only lock stack -> preserve sudo and polkit
+        // while reverting lock to before (false).
         assert_eq!(
-            reconciled_wired_marker(with_sudo, Some(with_lock), with_polkit, false, true, true),
+            reconciled_wired_marker(
+                with_sudo,
+                Some(with_lock),
+                with_polkit,
+                false,
+                true,
+                true,
+                false,
+            ),
             Some(sudo_and_polkit_no_lock)
         );
-        // Existing sudo marker with unchanged `expected_after` restores prior scope.
+        // Existing sudo marker with unchanged `expected_after` and no surviving
+        // lock stack restores prior scope.
         assert_eq!(
-            reconciled_wired_marker(with_sudo, Some(with_lock), with_lock, false, true, true),
+            reconciled_wired_marker(
+                with_sudo,
+                Some(with_lock),
+                with_lock,
+                false,
+                true,
+                true,
+                false,
+            ),
             Some(with_sudo)
         );
         // Normal disable -> rollback re-arms prior marker.
         assert_eq!(
-            reconciled_wired_marker(with_sudo, Some(M::Absent), M::Absent, false, true, true),
+            reconciled_wired_marker(
+                with_sudo,
+                Some(M::Absent),
+                M::Absent,
+                false,
+                true,
+                true,
+                false,
+            ),
             Some(with_sudo)
         );
         // Unconfirmed rollback refuses to delete login.wired while another
         // stack remains wired (clearing login=false), and deletes it when no
         // stacks remain wired.
         assert_eq!(
-            reconciled_wired_marker(M::Absent, None, with_sudo, true, true, false),
+            reconciled_wired_marker(M::Absent, None, with_sudo, true, true, false, false),
             Some(sudo_only)
         );
         assert_eq!(
-            reconciled_wired_marker(M::Absent, None, base, true, false, false),
+            reconciled_wired_marker(M::Absent, None, base, true, false, false, false),
             Some(M::Absent)
+        );
+
+        // Independently wired lock stack surviving rollback (e.g. desktop switch
+        // + later human enable) preserves `lock` and `face_lock_intent` while
+        // clearing rolled-back greeter maintenance (`login: false`).
+        let with_lock_and_intent = M::Present {
+            login: true,
+            sudo: false,
+            polkit: false,
+            lock: true,
+            face_lock_intent: true,
+        };
+        let lock_only_with_intent = M::Present {
+            login: false,
+            sudo: false,
+            polkit: false,
+            lock: true,
+            face_lock_intent: true,
+        };
+        let with_sudo_and_lock_intent = M::Present {
+            login: true,
+            sudo: true,
+            polkit: false,
+            lock: true,
+            face_lock_intent: true,
+        };
+        // Drifted marker: tx wired greeter only (`base`), later desktop switch
+        // wired a lock stack + intent -> rollback unwires greeter while lock
+        // remains wired.
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                Some(base),
+                with_lock_and_intent,
+                false,
+                true,
+                false,
+                true,
+            ),
+            Some(lock_only_with_intent)
+        );
+        // Non-drifted marker (`before == Absent` and `any_stack_wired`): tx
+        // wired greeter + kde, later desktop switch wired cinnamon-screensaver
+        // with identical flags -> rollback unwires greeter + kde, cinnamon lock
+        // stays wired.
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                Some(with_lock_and_intent),
+                with_lock_and_intent,
+                false,
+                true,
+                false,
+                true,
+            ),
+            Some(lock_only_with_intent)
+        );
+        // Unconfirmed rollback with surviving lock stack also preserves lock + intent.
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                None,
+                with_lock_and_intent,
+                true,
+                true,
+                false,
+                true,
+            ),
+            Some(lock_only_with_intent)
+        );
+        // Existing `before` without lock, later independent lock still wired
+        // after rollback preserves lock + intent alongside existing sudo/polkit.
+        assert_eq!(
+            reconciled_wired_marker(
+                with_sudo,
+                Some(with_lock),
+                with_polkit,
+                false,
+                true,
+                true,
+                true,
+            ),
+            None
+        );
+
+        // Conversely, when rollback unwires the ONLY lock stack
+        // (`lock_screens_wired == false`), both `lock` and `face_lock_intent`
+        // clear cleanly even when an external `sudo` stack keeps login.wired alive.
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                Some(with_lock_and_intent),
+                with_sudo_and_lock_intent,
+                false,
+                true,
+                false,
+                false,
+            ),
+            Some(sudo_only)
+        );
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                Some(with_lock_and_intent),
+                with_lock_and_intent,
+                false,
+                true,
+                false,
+                false,
+            ),
+            Some(no_login_empty)
+        );
+        assert_eq!(
+            reconciled_wired_marker(
+                M::Absent,
+                None,
+                with_sudo_and_lock_intent,
+                true,
+                true,
+                false,
+                false,
+            ),
+            Some(sudo_only)
         );
     }
 
@@ -5907,6 +6104,7 @@ mod tests {
             let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
             let any_stack_wired = || false;
             let login_greeters_wired = || false;
+            let lock_screens_wired = || false;
             let mut ops = RollbackOps {
                 is_managed_path: &|_| true,
                 snapshot: &|_| Ok("/tmp/snap".into()),
@@ -5919,6 +6117,7 @@ mod tests {
                 current_marker: &current_marker,
                 any_stack_wired: &any_stack_wired,
                 login_greeters_wired: &login_greeters_wired,
+                lock_screens_wired: &lock_screens_wired,
                 restore_marker: &mut restore_marker,
             };
             rollback_restore_with("login.rollback", record, true, 1, true, &mut ops)
@@ -6003,6 +6202,7 @@ mod tests {
         let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
         let any_stack_wired = || false;
         let login_greeters_wired = || false;
+        let lock_screens_wired = || false;
         let snapshot = |_rec: &crate::logintx::Transaction| {
             snap_calls.set(snap_calls.get() + 1);
             Ok("/tmp/snap".into())
@@ -6020,6 +6220,7 @@ mod tests {
             current_marker: &current_marker,
             any_stack_wired: &any_stack_wired,
             login_greeters_wired: &login_greeters_wired,
+            lock_screens_wired: &lock_screens_wired,
             restore_marker: &mut restore_marker,
         };
         let (doc, extra, exit) =

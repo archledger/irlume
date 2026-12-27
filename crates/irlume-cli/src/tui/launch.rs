@@ -416,8 +416,9 @@ fn has_elevated_invoker_env() -> bool {
 
 /// Walk `path` component-by-component from `/` with `openat(O_DIRECTORY |
 /// O_NOFOLLOW | O_CLOEXEC)` so no intermediate or final symlink is ever
-/// followed, verifying every ancestor's ownership/mode and requiring the final
-/// leaf directory to be owned by `euid` with `(mode & forbidden_bits) == 0`.
+/// followed, verifying every ancestor's ownership/mode via `O_PATH` (allowing
+/// search-only ancestors such as `0711` directories) and opening the final leaf
+/// directory `O_RDONLY` owned by `euid` with `(mode & forbidden_bits) == 0`.
 fn open_owned_dir(
     path: &std::path::Path,
     euid: libc::uid_t,
@@ -426,7 +427,7 @@ fn open_owned_dir(
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
     let mut segments = Vec::new();
@@ -442,11 +443,20 @@ fn open_owned_dir(
         return Err("runtime directory path is not a clean absolute path".into());
     }
 
-    let mut cur = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")
-        .map_err(|error| format!("{error}"))?;
+    // SAFETY: `"/"` is a static NUL-terminated path; `O_PATH | O_DIRECTORY |
+    // O_CLOEXEC` pins `/` for `fstat` and `openat` traversal without requiring
+    // directory read permission.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!("{}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `open` succeeded and returned a newly opened, owned fd.
+    let mut cur = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(root_fd) });
     let root_meta = cur.metadata().map_err(|error| format!("{error}"))?;
     if !root_meta.is_dir() || root_meta.uid() != 0 {
         return Err("root directory failed ownership verification".into());
@@ -456,12 +466,17 @@ fn open_owned_dir(
     for (idx, seg) in segments.into_iter().enumerate() {
         let cname = CString::new(seg.as_bytes())
             .map_err(|_| "invalid runtime directory segment".to_string())?;
+        let access_flag = if idx == last_idx {
+            libc::O_RDONLY
+        } else {
+            libc::O_PATH
+        };
         // SAFETY: `cur` is a live open directory fd and `cname` is NUL-terminated.
         let fd = unsafe {
             libc::openat(
                 cur.as_raw_fd(),
                 cname.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                access_flag | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -1625,5 +1640,49 @@ mod tests {
 
         drop(lock_file);
         let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn guard_accepts_search_only_ancestor_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let euid = current_euid();
+        let base = private_runtime_dir("search-only-ancestor");
+        if euid == 0 && open_owned_dir(&base, 0, 0o077).is_err() {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let ancestor = base.join("restricted-parent");
+        let rt = ancestor.join("runtime");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Search-only (`0111`): simulates a `0711` ancestor where `openat(O_RDONLY)`
+        // returns `EACCES` for non-root callers while `O_PATH` traversal succeeds.
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _restore = RestoreMode(ancestor.clone());
+
+        if euid != 0 {
+            let err = std::fs::File::open(&ancestor)
+                .expect_err("O_RDONLY on search-only ancestor must fail with EACCES");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let first = match acquire_guard_in(Some(&rt), euid, "alice", None, false) {
+            GuardOutcome::Acquired(g) => g,
+            other => panic!("acquire under search-only ancestor must succeed: {other:?}"),
+        };
+        match acquire_guard_in(Some(&rt), euid, "alice", Some(SC_CAMERAS), false) {
+            GuardOutcome::HandedOff(msg) => assert!(msg.contains("cameras"), "{msg}"),
+            other => panic!("handoff under search-only ancestor must succeed: {other:?}"),
+        }
+        drop(first);
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

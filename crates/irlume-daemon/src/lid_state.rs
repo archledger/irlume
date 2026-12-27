@@ -453,9 +453,15 @@ fn get_name_owner(channel: &Channel, deadline: Instant) -> Result<OwnerLookup, &
         Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetNameOwner")
             .map_err(|_| "build GetNameOwner message failed")?
             .append1(LOGIND_SERVICE);
-    let mut reply = channel
-        .send_with_reply_and_block(owner_msg, remaining)
-        .map_err(|_| "GetNameOwner bus call failed")?;
+    let mut reply = match channel.send_with_reply_and_block(owner_msg, remaining) {
+        Ok(reply) => reply,
+        Err(err) => {
+            if err.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") {
+                return Ok(OwnerLookup::NoOwner);
+            }
+            return Err("GetNameOwner bus call failed");
+        }
+    };
     if reply.sender().as_deref() != Some(DBUS_SERVICE) {
         return Err("unexpected GetNameOwner reply sender");
     }
@@ -1703,6 +1709,7 @@ mod tests {
     /// `libdbus`'s `Channel::open_private`) stalls in kernel `connect(2)` until
     /// this guard is dropped.
     struct StalledUnixSocket {
+        _dir: crate::test_support::ShortSocketDir,
         path: std::path::PathBuf,
         _listener: std::os::unix::net::UnixListener,
         _backlog_fillers: Vec<std::os::fd::OwnedFd>,
@@ -1714,15 +1721,8 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::net::UnixListener;
 
-            let path = std::env::temp_dir().join(format!(
-                "irlume-lid-stall-{}-{}.sock",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            let _ = std::fs::remove_file(&path);
+            let dir = crate::test_support::short_socket_dir("lid");
+            let path = dir.path().join("stall.sock");
             let listener = UnixListener::bind(&path).expect("bind stalled unix socket");
             // SAFETY: `listener` owns a valid bound AF_UNIX stream socket fd;
             // lowering its listen backlog to 1 is a standard POSIX listen(2).
@@ -1783,6 +1783,7 @@ mod tests {
             }
             assert!(saturated, "failed to saturate AF_UNIX listen backlog");
             Self {
+                _dir: dir,
                 path,
                 _listener: listener,
                 _backlog_fillers: fillers,
@@ -1791,12 +1792,6 @@ mod tests {
 
         fn dbus_address(&self) -> String {
             format!("unix:path={}", self.path.display())
-        }
-    }
-
-    impl Drop for StalledUnixSocket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
         }
     }
 
@@ -2384,6 +2379,74 @@ mod tests {
             monitor.observed_state(),
             Some(LidState::Closed),
             "bounded retry after transient timeout must recover Closed state"
+        );
+    }
+
+    #[test]
+    fn logind_monitor_handles_initially_ownerless_name_and_tracks_later_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_bus, address) = bus();
+
+        // Direct unit check: under dbus 0.9.12, GetNameOwner for an unowned
+        // well-known name returns Err(dbus::Error) directly from
+        // send_with_reply_and_block, which must map to OwnerLookup::NoOwner.
+        let probe = dbus::blocking::Connection::new_address(&address).unwrap();
+        let lookup = get_name_owner(probe.channel(), Instant::now() + Duration::from_secs(2))
+            .expect("NameHasNoOwner must not fail GetNameOwner");
+        assert!(matches!(lookup, OwnerLookup::NoOwner));
+
+        // Spawn monitor BEFORE anyone claims org.freedesktop.login1.
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let resumes_cb = Arc::clone(&resumes);
+        let monitor = LogindMonitor::spawn_at(
+            address.clone(),
+            Arc::new(move || {
+                resumes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            Duration::from_millis(40),
+        )
+        .expect("spawn monitor against initially ownerless bus");
+
+        let wait_conn = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_conn && !monitor.is_connected() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            monitor.is_connected(),
+            "initially ownerless org.freedesktop.login1 must stay connected without reconnect backoff"
+        );
+        assert_eq!(monitor.observed_state(), Some(LidState::OpenOrUnknown));
+
+        // Now claim org.freedesktop.login1 and answer the monitor's follow-up
+        // Properties.Get with LidClosed=true.
+        let owner = dbus::blocking::Connection::new_address(&address).unwrap();
+        let owner_thread = std::thread::spawn(move || {
+            owner
+                .request_name(LOGIND_SERVICE, false, true, false)
+                .unwrap();
+            answer_one_lid_get(&owner, true);
+            emit_prepare_for_sleep(&owner, false);
+            owner
+        });
+        let _owner = owner_thread.join().unwrap();
+
+        let wait_closed = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_closed
+            && (monitor.observed_state() != Some(LidState::Closed)
+                || resumes.load(Ordering::SeqCst) == 0)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            monitor.observed_state(),
+            Some(LidState::Closed),
+            "monitor must sync LidClosed once org.freedesktop.login1 later acquires an owner"
+        );
+        assert_eq!(
+            resumes.load(Ordering::SeqCst),
+            1,
+            "PrepareForSleep(false) must fire once the later owner is pinned"
         );
     }
 }

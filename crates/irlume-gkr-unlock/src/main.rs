@@ -248,6 +248,17 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
     let token = read_credential_from_stdin(input_mode)?;
 
     let pw = lookup_user(user)?;
+    let keyring = login_keyring_path(&pw)?;
+    let runtime_dir = runtime_dir_for(&pw)?;
+
+    // EVERYTHING below runs as the target user: the daemon compares the
+    // connecting peer's uid against its own, and root pathname work inside a
+    // user-owned directory is the CVE-2018-10380 shape this codebase refuses
+    // to repeat. In particular, checking whether `keyring` exists must happen
+    // only after `drop_privileges` and `harden`.
+    drop_privileges(&pw)?;
+    harden()?;
+
     // Refuse when there is no login keyring to unlock.
     //
     // UNLOCK is not read-only: `unlock_or_create_login()` CREATES the login
@@ -257,7 +268,6 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
     // is a 64-character random token they have never seen and no GNOME
     // interface can tell them. Unlocking an existing keyring is this program's
     // whole job; creating one is not. The waiter checks again before it sends.
-    let keyring = login_keyring_path(&pw)?;
     if !keyring.exists() {
         return Err(format!(
             "{} does not exist; refusing to UNLOCK, which would CREATE a login keyring \
@@ -267,14 +277,6 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
             input_mode.missing_keyring_remedy()
         ));
     }
-    let runtime_dir = runtime_dir_for(&pw)?;
-
-    // EVERYTHING below runs as the target user: the daemon compares the
-    // connecting peer's uid against its own, and root pathname work inside a
-    // user-owned directory is the CVE-2018-10380 shape this codebase refuses
-    // to repeat.
-    drop_privileges(&pw)?;
-    harden()?;
     Ok(Target {
         token,
         uid: pw.uid,

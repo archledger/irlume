@@ -1276,6 +1276,8 @@ fn publish_camera_group_preparing_with(
     authorization
         .validate_for(user, &operation, now_unix)
         .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
+    irlume_core::multi_camera::commit::resolve_in(namespace, user)
+        .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?;
     let secondary_path = namespace.secondary_path(user);
     let secondary_digest = optional_file_digest(&secondary_path)?;
     let account = irlume_core::account::resolve(user);
@@ -15027,7 +15029,11 @@ impl Engine {
         authorization
             .validate_for(user, &operation, now_unix)
             .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
+        irlume_core::multi_camera::commit::resolve_in(self.enrollment_store, user)
+            .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?;
         let secondary_path = self.enrollment_store.secondary_path(user);
+        let secondary_digest = optional_file_digest(&secondary_path)?;
+        let account = irlume_core::account::resolve(user);
         let store = self
             .enrollment_store
             .load_secondary(user)
@@ -15049,6 +15055,11 @@ impl Engine {
         let mut next = store.clone();
         next.generation += 1;
         next.groups.retain(|g| g.id.as_str() != group);
+        if optional_file_digest(&secondary_path)? != secondary_digest {
+            return Err(irlume_common::Error::Protocol(
+                "the secondary store changed while loading; retry the removal".into(),
+            ));
+        }
         irlume_core::multi_camera::commit::prepare_in(
             self.enrollment_store,
             &secondary_path,
@@ -15057,6 +15068,17 @@ impl Engine {
         )
         .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?
         .with_account_publication(user, |commit| {
+            if optional_file_digest(&secondary_path)? != secondary_digest {
+                return Err(irlume_common::Error::Protocol(
+                    "the secondary store changed during publication preparation; retry the removal"
+                        .into(),
+                ));
+            }
+            if irlume_core::account::resolve(user) != account {
+                return Err(irlume_common::Error::Policy(
+                    "the account changed during publication preparation".into(),
+                ));
+            }
             self.validate_profile_publication()?;
             commit
                 .publish()

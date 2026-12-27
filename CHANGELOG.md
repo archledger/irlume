@@ -367,9 +367,40 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden `irlumed`, `irlume-core`, `irlume-common`, `irlume-auth`,
+  `irlume-vision`, and `irlume-gkr-unlock` durability, security boundaries, and
+  startup/IPC reliability: resolve outstanding secondary-camera intent journals
+  before mutating and guard publication under lock against unexpected journals
+  or source drift (using unique per-attempt staging filenames with RAII cleanup);
+  supervise `irlume-startup` completion and use fallible socket-watchdog thread
+  creation so startup failures exit cleanly instead of remaining `"starting"`
+  indefinitely; cap non-root peers to one in-flight `Class::Auth` and
+  `Class::Plain` job in `Arbiter`, prioritize `uid 0` ahead of non-root peers,
+  block non-root preemption of root or other-UID work, and withdraw all
+  abandoned queued jobs; eliminate root symlink existence oracles on
+  `~/.local/share/keyrings/*` in `SealPassword` via full `/` to leaf
+  `O_PATH`/`O_NOFOLLOW` ancestor walks + pinned UID verification, and move
+  `keyring.exists()` strictly after `drop_privileges` in `irlume-gkr-unlock`;
+  harden `RawConversation` `/run/lock/irlume/tpm-raw-conversation` with
+  drop-before-TPM-close ordering, `(st_dev, st_ino)` unlink verification, full
+  `O_NOFOLLOW` ancestor walks, and bounded `EEXIST` retry; make last-profile
+  scoped deletion (`DeleteProfile` and `ForgetRecognizer`) UID-bound and
+  resumable with parent-directory `fsync`s and `DeleteAllFaceData` cleanup;
+  propagate `read_dir` errors and `VisibleNotDurable` split-publish visibility;
+  replace `.exists()`/`.try_exists()` storage checks with fail-closed
+  `symlink_metadata` probes and fix `no_dangling_link_on` on non-`NotFound`
+  errors; harden newly exported cold ONNX staging files (`fchmod 0400` inside
+  verified `0700` staging dir) so builds under `umask 0002` succeed; handle
+  `WouldBlock`/`POLLERR`/`POLLHUP`/`POLLNVAL` in `accept_next` and track actual
+  socket `(path, st_dev, st_ino)` in the watchdog; match `NameHasNoOwner` on
+  `dbus 0.9.12` errors in `lid_state`; record sequential grouped capture
+  durations in attempt records; preserve `[0, 0, 1]` at identity `gamma(1.0)`;
+  and distinguish no-camera (`CameraUnavailable`) from RGB-only convenience
+  refusals.
+
 - Harden CLI PAM wiring, non-UTF-8 PAM uninstall safety, `doctor` diagnostics,
-  and Machine API rollback/error handling: replace UTF-8-only PAM reference
-  scans with bounded `O_PATH`/`O_NONBLOCK` raw-byte inspection
+  and Machine API rollback/error handling (`#1713`): replace UTF-8-only PAM
+  reference scans with bounded `O_PATH`/`O_NONBLOCK` raw-byte inspection
   (`read_pam_bytes_bounded`) that joins backslash continuations and enforces
   exact `pam_irlume.so` filename boundaries so `irlume uninstall` refuses to
   delete `pam_irlume.so` while any non-UTF-8 or wrapped `/etc/pam.d/*` stack

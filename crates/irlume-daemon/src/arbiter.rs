@@ -313,23 +313,66 @@ pub struct Job<T> {
     pub payload: T,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveWork {
+    Idle,
+    Job { class: Class, uid: u32 },
+    Background,
+}
+
+fn release_slot(slots: &mut Vec<u32>, uid: u32) {
+    if let Some(index) = slots.iter().position(|&u| u == uid) {
+        slots.swap_remove(index);
+    }
+}
+
+fn pop_prioritizing_root<T>(queue: &mut VecDeque<Job<T>>) -> Option<Job<T>> {
+    if let Some(index) = queue.iter().position(|job| job.uid == 0) {
+        queue.remove(index)
+    } else {
+        queue.pop_front()
+    }
+}
+
+fn can_preempt(active: ActiveWork, requester_uid: u32) -> bool {
+    if requester_uid == 0 {
+        return !matches!(active, ActiveWork::Idle);
+    }
+    matches!(
+        active,
+        ActiveWork::Job { class, uid } if uid == requester_uid && class != Class::Auth
+    )
+}
+
 struct Inner<T> {
     auth: VecDeque<Job<T>>,
     other: VecDeque<Job<T>>,
     /// The daemon's own camera work, taken after every queued request.
     background: VecDeque<BackgroundTask>,
-    /// Uids with a camera job queued or running. Root is never tracked: the
-    /// greeter and PAM run as root, and holding them to one camera operation
-    /// would be a denial of the login path rather than a fairness rule.
+    /// Non-root uids with a camera job queued or running (capped at 1 per uid).
+    /// Root is never tracked: the greeter and PAM run as root, and holding
+    /// them to one operation would be a denial of the login path rather than a
+    /// fairness rule.
     camera_slots: Vec<u32>,
-    /// An authentication is running (queue length alone would miss it).
-    auth_running: bool,
+    /// Non-root uids with an auth job queued or running (capped at 1 per uid).
+    auth_slots: Vec<u32>,
+    /// Non-root uids with a plain/status job queued or running (capped at 1 per uid).
+    plain_slots: Vec<u32>,
+    /// What the worker is currently executing (used for preemption ownership
+    /// boundaries and auth-pending checks).
+    active: ActiveWork,
     closed: bool,
 }
 
 impl<T> Inner<T> {
     fn auth_pending(&self) -> bool {
-        self.auth_running || !self.auth.is_empty()
+        matches!(
+            self.active,
+            ActiveWork::Job {
+                class: Class::Auth,
+                ..
+            }
+        ) || !self.auth.is_empty()
     }
 }
 
@@ -354,7 +397,9 @@ impl<T> Arbiter<T> {
                 other: VecDeque::new(),
                 background: VecDeque::new(),
                 camera_slots: Vec::new(),
-                auth_running: false,
+                auth_slots: Vec::new(),
+                plain_slots: Vec::new(),
+                active: ActiveWork::Idle,
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -379,11 +424,19 @@ impl<T> Arbiter<T> {
         }
         match class {
             Class::Auth => {
-                // An authentication never waits behind preview work, and the
-                // request to yield goes out NOW rather than when the worker next
-                // looks: an enrolment should learn it is wanted elsewhere while
-                // it still has boundaries left to stop at.
-                self.cancel.request_stop();
+                if uid != 0 && inner.auth_slots.contains(&uid) {
+                    return Err(Refusal::AlreadyHoldsSlot);
+                }
+                if uid != 0 {
+                    inner.auth_slots.push(uid);
+                }
+                // Only root may preempt another uid's or the daemon's active
+                // work; a non-root peer may only ask its own non-auth job to
+                // yield (e.g. a user's lock-screen auth yielding their own
+                // framing session).
+                if can_preempt(inner.active, uid) {
+                    self.cancel.request_stop();
+                }
                 inner.auth.push_back(Job {
                     class,
                     uid,
@@ -408,23 +461,38 @@ impl<T> Arbiter<T> {
             }
             // Status is answered on the connection thread and never submitted;
             // if a future caller submits one anyway it queues like Plain, which
-            // is correct (just slower) rather than lost.
-            Class::Plain | Class::Status => inner.other.push_back(Job {
-                class,
-                uid,
-                payload,
-            }),
+            // is correct (just slower) rather than lost. Non-root peers are
+            // capped to 1 in-flight Plain job so they cannot flood the queue
+            // behind slow TPM/storage operations.
+            Class::Plain | Class::Status => {
+                if uid != 0 && inner.plain_slots.contains(&uid) {
+                    return Err(Refusal::AlreadyHoldsSlot);
+                }
+                if uid != 0 {
+                    inner.plain_slots.push(uid);
+                }
+                inner.other.push_back(Job {
+                    class,
+                    uid,
+                    payload,
+                });
+            }
         }
         self.ready.notify_one();
         Ok(())
     }
 
     /// Removal competes with the worker's pop under the same lock. A withdrawn
-    /// job never owned the worker, so do not call `finish` or reset its token.
+    /// job never owned the worker, so do not call `finish` or reset its token;
+    /// release any per-uid auth slot acquired at submit time.
     pub(super) fn withdraw_auth(&self, matches: impl Fn(&T) -> bool) -> Option<T> {
         let mut inner = self.lock();
         let index = inner.auth.iter().position(|job| matches(&job.payload))?;
-        inner.auth.remove(index).map(|job| job.payload)
+        let job = inner.auth.remove(index)?;
+        if job.uid != 0 {
+            release_slot(&mut inner.auth_slots, job.uid);
+        }
+        Some(job.payload)
     }
 
     /// Withdraw a queued `Class::Camera` job before the worker pops it, freeing
@@ -437,9 +505,22 @@ impl<T> Arbiter<T> {
             .position(|job| job.class == Class::Camera && matches(&job.payload))?;
         let job = inner.other.remove(index)?;
         if job.uid != 0 {
-            if let Some(slot) = inner.camera_slots.iter().position(|&u| u == job.uid) {
-                inner.camera_slots.swap_remove(slot);
-            }
+            release_slot(&mut inner.camera_slots, job.uid);
+        }
+        Some(job.payload)
+    }
+
+    /// Withdraw a queued `Class::Plain` (or `Class::Status`) job before the
+    /// worker pops it, freeing the non-root per-uid plain slot acquired at
+    /// submit time.
+    pub(super) fn withdraw_plain(&self, matches: impl Fn(&T) -> bool) -> Option<T> {
+        let mut inner = self.lock();
+        let index = inner.other.iter().position(|job| {
+            matches!(job.class, Class::Plain | Class::Status) && matches(&job.payload)
+        })?;
+        let job = inner.other.remove(index)?;
+        if job.uid != 0 {
+            release_slot(&mut inner.plain_slots, job.uid);
         }
         Some(job.payload)
     }
@@ -453,15 +534,22 @@ impl<T> Arbiter<T> {
     pub fn take(&self) -> Option<Job<T>> {
         let mut inner = self.lock();
         loop {
-            if let Some(job) = inner.auth.pop_front() {
-                inner.auth_running = true;
+            if let Some(job) = pop_prioritizing_root(&mut inner.auth) {
+                inner.active = ActiveWork::Job {
+                    class: job.class,
+                    uid: job.uid,
+                };
                 // The stop that was asked for has been honoured by this
                 // authentication reaching the front; clear it so the next long
                 // operation does not start already cancelled.
                 self.cancel.reset();
                 return Some(job);
             }
-            if let Some(job) = inner.other.pop_front() {
+            if let Some(job) = pop_prioritizing_root(&mut inner.other) {
+                inner.active = ActiveWork::Job {
+                    class: job.class,
+                    uid: job.uid,
+                };
                 self.cancel.reset();
                 return Some(job);
             }
@@ -499,12 +587,19 @@ impl<T> Arbiter<T> {
     pub fn take_work(&self) -> Option<Work<T>> {
         let mut inner = self.lock();
         loop {
-            if let Some(job) = inner.auth.pop_front() {
-                inner.auth_running = true;
+            if let Some(job) = pop_prioritizing_root(&mut inner.auth) {
+                inner.active = ActiveWork::Job {
+                    class: job.class,
+                    uid: job.uid,
+                };
                 self.cancel.reset();
                 return Some(Work::Job(job));
             }
-            if let Some(job) = inner.other.pop_front() {
+            if let Some(job) = pop_prioritizing_root(&mut inner.other) {
+                inner.active = ActiveWork::Job {
+                    class: job.class,
+                    uid: job.uid,
+                };
                 self.cancel.reset();
                 return Some(Work::Job(job));
             }
@@ -512,6 +607,7 @@ impl<T> Arbiter<T> {
                 return None;
             }
             if let Some(task) = inner.background.pop_front() {
+                inner.active = ActiveWork::Background;
                 self.cancel.reset();
                 return Some(Work::Background(task));
             }
@@ -524,15 +620,15 @@ impl<T> Arbiter<T> {
 
     /// Release what a finished job held. Always call this, including when the
     /// job panicked: a slot that is never released is a uid locked out of the
-    /// camera until the daemon restarts.
+    /// class until the daemon restarts.
     pub fn finish(&self, job_class: Class, uid: u32) {
         let mut inner = self.lock();
-        if job_class == Class::Auth {
-            inner.auth_running = false;
-        }
-        if job_class == Class::Camera && uid != 0 {
-            if let Some(i) = inner.camera_slots.iter().position(|&u| u == uid) {
-                inner.camera_slots.swap_remove(i);
+        inner.active = ActiveWork::Idle;
+        if uid != 0 {
+            match job_class {
+                Class::Auth => release_slot(&mut inner.auth_slots, uid),
+                Class::Camera => release_slot(&mut inner.camera_slots, uid),
+                Class::Plain | Class::Status => release_slot(&mut inner.plain_slots, uid),
             }
         }
         // A camera request refused while this one ran can now be retried, and a
@@ -953,5 +1049,105 @@ mod tests {
         assert_eq!(cam.payload, "cam-1");
         a.finish(cam.class, cam.uid);
         assert_eq!(a.submit(Class::Camera, 1000, "cam-2"), Ok(()));
+    }
+
+    #[test]
+    fn non_root_auth_cannot_preempt_root_or_other_uid_work() {
+        let a = arb();
+        let token = a.cancel_token();
+
+        // Active root camera job: non-root Auth must NOT trigger stop_requested.
+        a.submit(Class::Camera, 0, "root-cam").unwrap();
+        let root_job = a.take().unwrap();
+        assert!(!token.stop_requested());
+        a.submit(Class::Auth, 1000, "user-auth").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "non-root Class::Auth must not preempt active root work"
+        );
+        // Root Auth DOES preempt active root non-auth work.
+        a.submit(Class::Auth, 0, "root-auth").unwrap();
+        assert!(
+            token.stop_requested(),
+            "root Class::Auth must still preempt active non-auth work"
+        );
+        a.finish(root_job.class, root_job.uid);
+        // Root Auth pops AHEAD of the earlier queued non-root Auth!
+        let next = a.take().unwrap();
+        assert_eq!(next.payload, "root-auth");
+        a.finish(next.class, next.uid);
+        let user = a.take().unwrap();
+        assert_eq!(user.payload, "user-auth");
+        a.finish(user.class, user.uid);
+
+        // Active uid 1001 camera job: uid 1000 Auth must NOT preempt it, while
+        // uid 1001's own Auth MAY preempt its own non-auth job.
+        a.submit(Class::Camera, 1001, "u1001-cam").unwrap();
+        let u1001_cam = a.take().unwrap();
+        a.submit(Class::Auth, 1000, "u1000-auth").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "uid 1000 Auth must not preempt uid 1001 work"
+        );
+        a.submit(Class::Auth, 1001, "u1001-auth").unwrap();
+        assert!(
+            token.stop_requested(),
+            "non-root Auth may yield its own uid's non-auth job"
+        );
+        a.finish(u1001_cam.class, u1001_cam.uid);
+    }
+
+    #[test]
+    fn non_root_auth_is_capped_to_one_slot_and_cannot_starve_root_auth() {
+        let a = arb();
+        // Same non-root uid cannot queue more than 1 in-flight Class::Auth job.
+        assert_eq!(a.submit(Class::Auth, 1000, "u1000-1"), Ok(()));
+        assert_eq!(
+            a.submit(Class::Auth, 1000, "u1000-2"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+        // Withdrawing a queued non-root Auth job releases its slot.
+        assert_eq!(a.withdraw_auth(|&p| p == "u1000-1"), Some("u1000-1"));
+        assert_eq!(a.submit(Class::Auth, 1000, "u1000-retry"), Ok(()));
+
+        // Queue 12 distinct non-root auth jobs, then submit root auth last.
+        for uid in 1001..1012 {
+            assert_eq!(a.submit(Class::Auth, uid, "non-root"), Ok(()));
+        }
+        assert_eq!(a.submit(Class::Auth, 0, "root-pam-1"), Ok(()));
+        assert_eq!(a.submit(Class::Auth, 0, "root-pam-2"), Ok(()));
+
+        // Root auth jobs jump ahead of all 12 queued non-root auth jobs in FIFO order.
+        let first = a.take().unwrap();
+        assert_eq!(first.payload, "root-pam-1");
+        a.finish(first.class, first.uid);
+        let second = a.take().unwrap();
+        assert_eq!(second.payload, "root-pam-2");
+        a.finish(second.class, second.uid);
+    }
+
+    #[test]
+    fn non_root_plain_is_capped_to_one_slot_and_root_plain_is_prioritized() {
+        let a = arb();
+        assert_eq!(a.submit(Class::Plain, 1000, "u1000-p1"), Ok(()));
+        assert_eq!(
+            a.submit(Class::Plain, 1000, "u1000-p2"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+        assert_eq!(a.submit(Class::Plain, 1001, "u1001-p1"), Ok(()));
+        assert_eq!(a.submit(Class::Plain, 0, "root-p1"), Ok(()));
+        assert_eq!(a.submit(Class::Plain, 0, "root-p2"), Ok(()));
+
+        let first = a.take().unwrap();
+        assert_eq!(first.payload, "root-p1");
+        a.finish(first.class, first.uid);
+        let second = a.take().unwrap();
+        assert_eq!(second.payload, "root-p2");
+        a.finish(second.class, second.uid);
+        let third = a.take().unwrap();
+        assert_eq!(third.payload, "u1000-p1");
+        a.finish(third.class, third.uid);
+        // Once uid 1000's Plain job finishes, its slot is free again.
+        assert_eq!(a.submit(Class::Plain, 1000, "u1000-p3"), Ok(()));
     }
 }

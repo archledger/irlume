@@ -866,7 +866,7 @@ struct CaptureSpan {
     reached: bool,
     round_start: Option<std::time::Instant>,
     round_end: Option<std::time::Instant>,
-    closed_ms: u64,
+    closed_us: u64,
     longest_stage_us: u64,
 }
 
@@ -894,8 +894,8 @@ impl CaptureEvidence {
 impl CaptureSpan {
     fn close_round(&mut self) {
         if let (Some(start), Some(end)) = (self.round_start.take(), self.round_end.take()) {
-            self.closed_ms = self.closed_ms.saturating_add(
-                u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX),
+            self.closed_us = self.closed_us.saturating_add(
+                u64::try_from(end.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX),
             );
         }
     }
@@ -918,7 +918,7 @@ impl OperationScope {
         let mut span = self.capture.lock().unwrap_or_else(|e| e.into_inner());
         let capture_ms = (span.longest_stage_us > 0).then(|| {
             span.close_round();
-            span.closed_ms.max(span.longest_stage_us.div_ceil(1000))
+            (span.closed_us / 1000).max(span.longest_stage_us.div_ceil(1000))
         });
         CaptureEvidence {
             reached: span.reached,
@@ -1006,7 +1006,9 @@ impl DiagnosticSink for OperationScope {
                 // capture stage can report.
                 TraceStage::CaptureSetup
                 | TraceStage::StreamArm
-                | TraceStage::RateEstablishment => {
+                | TraceStage::RateEstablishment
+                | TraceStage::SequentialRgbStart
+                | TraceStage::SequentialIrStart => {
                     span.reached = true;
                     span.close_round();
                 }
@@ -1019,6 +1021,16 @@ impl DiagnosticSink for OperationScope {
                     let start = span.round_start.map_or(started, |s| s.min(started));
                     span.round_start = Some(start);
                     span.round_end = Some(now);
+                    span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
+                }
+                TraceStage::SequentialRgbSample | TraceStage::SequentialIrSample => {
+                    // Sequential grouped sample phases never overlap each other:
+                    // close any open concurrent round and sum each reported
+                    // sample duration directly without counting evaluation or
+                    // release teardown stages.
+                    span.reached = true;
+                    span.close_round();
+                    span.closed_us = span.closed_us.saturating_add(*elapsed_us);
                     span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
                 }
                 // Any other stage reporting means the round's capture is over.
@@ -2244,6 +2256,48 @@ mod tests {
         assert!((40..400).contains(&capture_ms), "capture_ms = {capture_ms}");
         // Reading the evidence again neither loses nor double-counts a round.
         assert_eq!(scope.capture_evidence().capture_ms, Some(capture_ms));
+    }
+
+    #[test]
+    fn capture_evidence_accounts_for_sequential_grouped_sample_durations() {
+        use irlume_common::diagnostics::TraceStage;
+        let state = DiagnosticState::default();
+        let scope = state.begin(OperationClass::Authentication);
+        let stage = |stage: TraceStage, elapsed_us: u64| {
+            scope.emit_trace(TraceEventKind::StageTiming { stage, elapsed_us })
+        };
+
+        // Sequential stream startup marks the camera reached without inventing capture_ms.
+        stage(TraceStage::SequentialRgbStart, 15_000);
+        assert_eq!(
+            scope.capture_evidence(),
+            CaptureEvidence {
+                reached: true,
+                capture_ms: None,
+            }
+        );
+
+        // Sequential RGB + IR sample phases sum cleanly; release, overlapped
+        // inference, and grouped evaluation do not inflate capture_ms.
+        stage(TraceStage::SequentialRgbSample, 35_000);
+        stage(TraceStage::SequentialRgbSample, 25_000);
+        stage(TraceStage::SequentialRgbRelease, 90_000);
+        stage(TraceStage::SequentialIrStart, 45_000);
+        stage(TraceStage::Detection, 250_000);
+        stage(TraceStage::SequentialIrSample, 40_000);
+        stage(TraceStage::SequentialIrSample, 20_000);
+        stage(TraceStage::GroupedEvaluation, 300_000);
+        stage(TraceStage::SequentialIrRelease, 110_000);
+
+        assert_eq!(
+            scope.capture_evidence(),
+            CaptureEvidence {
+                reached: true,
+                capture_ms: Some(120),
+            }
+        );
+        // Second read stays idempotent.
+        assert_eq!(scope.capture_evidence().capture_ms, Some(120));
     }
 
     #[test]

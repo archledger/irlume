@@ -107,6 +107,71 @@ pub(crate) mod test_support {
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
         true
     }
+
+    /// Private `0700` temporary directory for test Unix sockets, guaranteed
+    /// short enough for Linux's 108-byte `sockaddr_un::sun_path` limit even
+    /// under deep `TMPDIR`.
+    pub(crate) struct ShortSocketDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ShortSocketDir {
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ShortSocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) fn short_socket_dir(tag: &str) -> ShortSocketDir {
+        use std::ffi::{CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Path, PathBuf};
+
+        const SUN_PATH_MAX: usize = 108;
+        const SUFFIX_BUDGET: usize = 32;
+        let dir_name = format!("il-{tag}-XXXXXX");
+        let fits = |base: &Path| {
+            base.as_os_str().as_bytes().len() + 1 + dir_name.len() + 1 + SUFFIX_BUDGET
+                < SUN_PATH_MAX
+        };
+        let env_tmp = std::env::temp_dir();
+        let base = if fits(&env_tmp) {
+            env_tmp
+        } else {
+            let tmp = PathBuf::from("/tmp");
+            if tmp.is_dir() && fits(&tmp) {
+                tmp
+            } else {
+                let shm = PathBuf::from("/dev/shm");
+                assert!(
+                    shm.is_dir() && fits(&shm),
+                    "no short base directory fits unix socket path for tag '{tag}'"
+                );
+                shm
+            }
+        };
+        let template = base.join(&dir_name);
+        let mut bytes = CString::new(template.as_os_str().as_bytes())
+            .expect("short socket dir template has no interior NUL")
+            .into_bytes_with_nul();
+        // SAFETY: `mkdtemp` takes a writable NUL-terminated buffer ending in `XXXXXX`.
+        let ptr = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        assert!(
+            !ptr.is_null(),
+            "mkdtemp({}) failed: {}",
+            template.display(),
+            std::io::Error::last_os_error()
+        );
+        let path = PathBuf::from(OsStr::from_bytes(
+            bytes.strip_suffix(&[0]).expect("NUL terminator"),
+        ));
+        ShortSocketDir { path }
+    }
 }
 
 mod arbiter;
@@ -1534,6 +1599,7 @@ fn main() {
             }
         }
     };
+    let socket_identity = capture_socket_identity(&listener, &socket);
     // The mode goes on with the bind, not at the accept loop: a socket that
     // exists but is 0600 refuses exactly the non-root clients this early bind
     // exists to admit. The reasoning for 0666 is at the accept loop below.
@@ -1629,8 +1695,9 @@ fn main() {
     {
         let arbiter = std::sync::Arc::clone(&arbiter);
         let engine_ready = std::sync::Arc::clone(&engine_ready);
+        let ready_for_supervisor = std::sync::Arc::clone(&engine_ready);
         let diagnostic_state = std::sync::Arc::clone(&diagnostic_state);
-        std::thread::Builder::new()
+        let startup_handle = std::thread::Builder::new()
             .name("irlume-startup".into())
             .spawn(move || {
             // ADR-0032 §4.1.5 daemon-start sweep: runs off the early socket
@@ -2115,18 +2182,43 @@ fn main() {
 
             // Socket watchdog: if our socket file is deleted/replaced out from under us
             // (a stale-runtime cleanup, a botched reinstall), the bound fd keeps working
-            // but no client can ever connect again: a silent outage. Detect it and exit
-            // so systemd (Restart=on-failure) re-binds a fresh socket. Self-heals what
-            // the Repair tab otherwise needs a manual restart for.
-            {
-                let socket = socket.clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    if !std::path::Path::new(&socket).exists() {
-                        jout_err!("irlumed: socket {socket} vanished; exiting for a clean re-bind");
-                        std::process::exit(1);
-                    }
-                });
+            // but no client can ever connect again: a silent outage. Track the actual
+            // bound/adopted pathname and its (st_dev, st_ino) so replacement is detected
+            // too, and distinguish transient metadata failures from deletion/replacement.
+            if let Some(expected_socket) = socket_identity {
+                if let Err(e) = std::thread::Builder::new()
+                    .name("irlume-sockwatch".into())
+                    .spawn(move || {
+                        let mut warned_transient = false;
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            match check_socket_identity(&expected_socket) {
+                                SocketWatchStatus::Intact => {
+                                    warned_transient = false;
+                                }
+                                SocketWatchStatus::ReplacedOrGone => {
+                                    jout_err!(
+                                        "irlumed: socket {} vanished or was replaced; exiting for a clean re-bind",
+                                        expected_socket.path.display()
+                                    );
+                                    std::process::exit(1);
+                                }
+                                SocketWatchStatus::TransientError(err) => {
+                                    if !warned_transient {
+                                        jout_warn!(
+                                            "irlumed: transient error checking socket {}: {err}",
+                                            expected_socket.path.display()
+                                        );
+                                        warned_transient = true;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                {
+                    jout_err!("irlumed: could not start the socket watchdog: {e}");
+                    std::process::exit(1);
+                }
             }
 
             // One worker owns the engine, and every camera operation happens on it, so
@@ -2398,6 +2490,13 @@ fn main() {
                 jout_err!("irlumed: could not start the startup thread: {e}");
                 std::process::exit(1);
             });
+        if let Err(e) = supervise_startup(startup_handle, ready_for_supervisor, |reason| {
+            jout_err!("irlumed: {reason}; exiting for service-manager recovery");
+            std::process::exit(1);
+        }) {
+            jout_err!("irlumed: could not start the startup supervisor: {e}");
+            std::process::exit(1);
+        }
     }
 
     // A cap on connection threads, so a peer that opens sockets faster than it
@@ -2437,9 +2536,11 @@ fn main() {
             });
     }
 
-    for conn in listener.incoming() {
-        match conn {
+    let mut consecutive_accept_errors: u32 = 0;
+    loop {
+        match accept_next(&listener) {
             Ok(stream) => {
+                consecutive_accept_errors = 0;
                 // The request line's deadline runs from here, once, however
                 // many reads the line takes (`read_request`).
                 let request_deadline = std::time::Instant::now() + REQUEST_LINE_DEADLINE;
@@ -2499,7 +2600,19 @@ fn main() {
                     jout_err!("irlumed: could not start a connection thread: {e}");
                 }
             }
-            Err(e) => jout_warn!("irlumed: accept error: {e}"),
+            Err(e) => {
+                if is_fatal_accept_error(&e) {
+                    jout_err!("irlumed: listener socket fatal accept error: {e}; stopping");
+                    break;
+                }
+                consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
+                if consecutive_accept_errors == 1 || consecutive_accept_errors % 100 == 0 {
+                    jout_warn!(
+                        "irlumed: accept error: {e} ({consecutive_accept_errors} consecutive)"
+                    );
+                }
+                std::thread::sleep(accept_error_backoff(consecutive_accept_errors));
+            }
         }
     }
     diagnostic_state
@@ -2507,6 +2620,139 @@ fn main() {
         .set_stage(irlume_common::live::LiveStage::Stopping);
     arbiter.close();
     // The accept loop above only ends if the listener dies; nothing to join.
+}
+
+const MAIN_ACCEPT_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(50);
+const MAIN_ACCEPT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn accept_error_backoff(consecutive: u32) -> std::time::Duration {
+    let shift = consecutive.saturating_sub(1).min(5);
+    MAIN_ACCEPT_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(MAIN_ACCEPT_RETRY_MAX)
+}
+
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+    )
+}
+
+fn poll_revents_error(revents: libc::c_short) -> Option<std::io::Error> {
+    if (revents & libc::POLLNVAL) != 0 {
+        return Some(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    if (revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+        return Some(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    None
+}
+
+/// Accept one connection from `listener`, waiting via `poll(2)` on
+/// `WouldBlock` (for nonblocking inherited listeners) and retrying `EINTR`
+/// without busy-spinning or spamming the journal.
+fn accept_next(listener: &UnixListener) -> std::io::Result<UnixStream> {
+    use std::os::fd::AsRawFd as _;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return Ok(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut poller = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poller` points to one valid `pollfd` entry for the
+                // duration of the `poll(2)` call.
+                let ready = unsafe { libc::poll(std::ptr::from_mut(&mut poller).cast(), 1, -1) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if let Some(err) = poll_revents_error(poller.revents) {
+                    return Err(err);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocketIdentity {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Debug)]
+enum SocketWatchStatus {
+    Intact,
+    ReplacedOrGone,
+    TransientError(std::io::Error),
+}
+
+fn capture_socket_identity(listener: &UnixListener, fallback_path: &str) -> Option<SocketIdentity> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let path = listener
+        .local_addr()
+        .ok()
+        .and_then(|addr| addr.as_pathname().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| std::path::PathBuf::from(fallback_path));
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_socket() {
+        return None;
+    }
+    Some(SocketIdentity {
+        path,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn check_socket_identity(expected: &SocketIdentity) -> SocketWatchStatus {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    match std::fs::symlink_metadata(&expected.path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket()
+                && meta.dev() == expected.dev
+                && meta.ino() == expected.ino
+            {
+                SocketWatchStatus::Intact
+            } else {
+                SocketWatchStatus::ReplacedOrGone
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SocketWatchStatus::ReplacedOrGone,
+        Err(e) => SocketWatchStatus::TransientError(e),
+    }
+}
+
+fn supervise_startup(
+    handle: std::thread::JoinHandle<()>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_abnormal_exit: impl FnOnce(&str) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("irlume-startup-sup".into())
+        .spawn(move || match handle.join() {
+            Ok(()) => {
+                if !ready.load(std::sync::atomic::Ordering::Acquire) {
+                    on_abnormal_exit("startup thread returned without publishing readiness");
+                }
+            }
+            Err(_) => {
+                on_abnormal_exit("startup thread panicked before reaching ready state");
+            }
+        })
 }
 
 /// A retry-state error is an ordinary refusal, never a gesture abort. The same
@@ -2588,6 +2834,12 @@ fn bounded_face_response(
     }
 }
 
+const NO_CAMERA_REFUSAL: &str = "no camera detected; face authentication is unavailable";
+
+fn engine_has_no_camera(engine: &irlume_auth::Engine) -> bool {
+    engine.rgb_device().is_empty() && engine.ir_device().is_empty()
+}
+
 /// A refusal the daemon decides before the engine sees the request
 /// (ADR-0030 §5): each is its own cause, recorded as such and never
 /// inferred from the reason prose.
@@ -2598,6 +2850,8 @@ enum EarlyRefusal {
     /// A policy refused the service class, tier, biopolicy or the intent
     /// confirmation, or the peer is not authorized for the account.
     Policy,
+    /// No usable camera was detected or configured for face authentication.
+    CameraUnavailable,
     /// The daemon's configuration could not be read or is invalid.
     Configuration,
     /// Too many recent attempts, or the retry state is busy or unavailable.
@@ -2612,6 +2866,7 @@ impl EarlyRefusal {
         match self {
             EarlyRefusal::MethodNotAvailable => Cause::MethodNotAvailable,
             EarlyRefusal::Policy => Cause::Policy,
+            EarlyRefusal::CameraUnavailable => Cause::CameraUnavailable,
             EarlyRefusal::Configuration => Cause::Configuration,
             EarlyRefusal::RetryThrottled => Cause::RetryThrottled,
             EarlyRefusal::DaemonStarting => Cause::DaemonStarting,
@@ -4119,11 +4374,11 @@ mod worker_engine {
             let inline = ["early_refusal(", "EarlyRefusal::"].concat();
             let sites = flat.matches(&wrapped).count() + flat.matches(&inline).count();
             assert_eq!(
-                sites, 10,
-                "the ten pre-camera refusal sites (daemon starting, root \
-                 gate, camera seat, method, configuration, cosmic binding, \
-                 convenience tier, biopolicy, retry throttle, an account \
-                 another request holds) each name their cause"
+                sites, 11,
+                "the eleven pre-camera refusal sites (daemon starting, root \
+                 gate, camera seat, method, configuration, no camera, cosmic \
+                 binding, convenience tier, biopolicy, retry throttle, an \
+                 account another request holds) each name their cause"
             );
         }
 
@@ -5005,10 +5260,14 @@ fn unseal_keyring(
             peer.uid
         ));
     }
-    if !irlume_core::keyring::has_sealed_password(&user) {
-        return Response::Error(format!(
-            "no sealed password for '{user}': run `irlume keyring arm`"
-        ));
+    match irlume_core::keyring::sealed_password_present(&user) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Response::Error(format!(
+                "no sealed password for '{user}': run `irlume keyring arm`"
+            ));
+        }
+        Err(e) => return Response::Error(e.to_string()),
     }
     // Only a login / greeter / lock-screen context; never sudo,
     // elevation, remote, or unknown. Defence-in-depth: a direct caller
@@ -5685,12 +5944,20 @@ fn serve_peer_until(
                 )
             };
             let abandon_reason = link.abandon_reason();
-            if verification && abandon_reason.is_some() {
+            if abandon_reason.is_some() {
                 // If the worker already took it, it alone files and finishes it.
-                let withdrawn = if class == arbiter::Class::Auth {
-                    arbiter.withdraw_auth(|job| std::sync::Arc::ptr_eq(&job.link, &link))
-                } else {
-                    arbiter.withdraw_camera(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                // Withdraw every abandoned queued job regardless of class so its
+                // per-uid slot and cloned peer descriptor are freed immediately.
+                let withdrawn = match class {
+                    arbiter::Class::Auth => {
+                        arbiter.withdraw_auth(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                    }
+                    arbiter::Class::Camera => {
+                        arbiter.withdraw_camera(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                    }
+                    arbiter::Class::Plain | arbiter::Class::Status => {
+                        arbiter.withdraw_plain(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                    }
                 };
                 if let Some(job) = withdrawn {
                     note_queue_wait(&job.scope, job.enqueued_at);
@@ -8034,7 +8301,10 @@ fn dispatch_status_with_diagnostics(
         // a non-root peer forcing a per-poll TPM unseal of another user's (e.g.
         // root's) enrollment through the framing guide.
         Request::HasSealedPassword { user } => {
-            Response::HasPassword(irlume_core::keyring::has_sealed_password(user))
+            match irlume_core::keyring::sealed_password_present(user) {
+                Ok(present) => Response::HasPassword(present),
+                Err(e) => Response::Error(e.to_string()),
+            }
         }
         Request::KeyringMetadata { user } => keyring_info(user, |_| None),
         Request::RecoveryStatus { user } => recovery_status(active_face_namespace(), user),
@@ -8115,12 +8385,29 @@ fn recovery_status(
     if let Err(error) = store.require_available(user) {
         return Response::Error(error.to_string());
     }
+    let encrypted = match store.store_is_encrypted(user) {
+        Ok(Some(encrypted)) => encrypted,
+        Ok(None) => false,
+        Err(error) => return Response::Error(error.to_string()),
+    };
+    let recovery_set = match irlume_core::path_present(&store.recovery_path(user)) {
+        Ok(present) => present,
+        Err(error) => {
+            return Response::Error(format!("inspect recovery envelope: {error}"));
+        }
+    };
+    let key_present = match irlume_core::path_present(&store.key_path(user)) {
+        Ok(present) => present,
+        Err(error) => {
+            return Response::Error(format!("inspect template key: {error}"));
+        }
+    };
     Response::RecoveryStatus {
         // Report the store's own envelope, even if its key is missing.
-        encrypted: matches!(store.store_is_encrypted(user), Ok(Some(true))),
-        recovery_set: store.recovery_path(user).exists(),
+        encrypted,
+        recovery_set,
         tpm_present: irlume_core::template_key::tpm_reachable(),
-        key_present: store.key_path(user).exists(),
+        key_present,
     }
 }
 
@@ -8246,7 +8533,10 @@ fn keyring_info(
     user: &str,
     diagnose: impl FnOnce(&irlume_core::envelope::SealedEnvelope) -> Option<bool>,
 ) -> Response {
-    let armed = irlume_core::keyring::has_sealed_password(user);
+    let armed = match irlume_core::keyring::sealed_password_present(user) {
+        Ok(present) => present,
+        Err(error) => return Response::Error(error.to_string()),
+    };
     match irlume_core::envelope::SealedEnvelope::load(&irlume_core::keyring::envelope_path(user)) {
         Ok(env) => Response::KeyringInfo {
             armed,
@@ -9669,11 +9959,24 @@ fn split_add_response(
         None => records.push(record),
     }
     let kept = selected.filter(|key| records.iter().any(|r| r.pair_key() == *key));
-    match irlume_common::split_publish::publish_split(&records, kept.as_ref()) {
-        Ok(published) => Response::Ok(format!(
-            "split authorization published as generation {}",
-            published.generation
-        )),
+    match irlume_common::split_publish::publish_split_reporting(&records, kept.as_ref()) {
+        Ok(irlume_common::split_publish::SplitPublishOutcome::Durable(published)) => {
+            Response::Ok(format!(
+                "split authorization published as generation {}",
+                published.generation
+            ))
+        }
+        Ok(irlume_common::split_publish::SplitPublishOutcome::VisibleNotDurable {
+            published,
+            sync_error,
+        }) => {
+            let msg = format!(
+                "split authorization published as generation {} (saved, durability unconfirmed: {sync_error})",
+                published.generation
+            );
+            jout_notice!("irlumed: {msg}");
+            Response::Ok(msg)
+        }
         Err(e) => Response::Error(format!("split publication refused: {e:?}")),
     }
 }
@@ -9696,14 +9999,32 @@ fn split_remove_response(pair_text: &str) -> Response {
         return Response::Error("split removal refused: no such authorization".into());
     }
     let kept = selected.filter(|k| *k != key && records.iter().any(|r| r.pair_key() == *k));
-    match irlume_common::split_publish::publish_split(&records, kept.as_ref()) {
-        Ok(_) if records.is_empty() => {
+    match irlume_common::split_publish::publish_split_reporting(&records, kept.as_ref()) {
+        Ok(irlume_common::split_publish::SplitPublishOutcome::Durable(_)) if records.is_empty() => {
             Response::Ok("split authorization removed; store is absent".into())
         }
-        Ok(published) => Response::Ok(format!(
-            "split authorization removed; generation {} published",
-            published.generation
-        )),
+        Ok(irlume_common::split_publish::SplitPublishOutcome::Durable(published)) => {
+            Response::Ok(format!(
+                "split authorization removed; generation {} published",
+                published.generation
+            ))
+        }
+        Ok(irlume_common::split_publish::SplitPublishOutcome::VisibleNotDurable {
+            published,
+            sync_error,
+        }) => {
+            let base = if records.is_empty() {
+                "split authorization removed; store is absent".to_string()
+            } else {
+                format!(
+                    "split authorization removed; generation {} published",
+                    published.generation
+                )
+            };
+            let msg = format!("{base} (saved, durability unconfirmed: {sync_error})");
+            jout_notice!("irlumed: {msg}");
+            Response::Ok(msg)
+        }
         Err(e) => Response::Error(format!("split publication refused: {e:?}")),
     }
 }
@@ -9771,11 +10092,24 @@ fn split_select_response(
         }
         Some(key)
     };
-    match irlume_common::split_publish::publish_split(&records, selected.as_ref()) {
-        Ok(published) => Response::Ok(format!(
-            "split selection published as generation {}",
-            published.generation
-        )),
+    match irlume_common::split_publish::publish_split_reporting(&records, selected.as_ref()) {
+        Ok(irlume_common::split_publish::SplitPublishOutcome::Durable(published)) => {
+            Response::Ok(format!(
+                "split selection published as generation {}",
+                published.generation
+            ))
+        }
+        Ok(irlume_common::split_publish::SplitPublishOutcome::VisibleNotDurable {
+            published,
+            sync_error,
+        }) => {
+            let msg = format!(
+                "split selection published as generation {} (saved, durability unconfirmed: {sync_error})",
+                published.generation
+            );
+            jout_notice!("irlumed: {msg}");
+            Response::Ok(msg)
+        }
         Err(e) => Response::Error(format!("split publication refused: {e:?}")),
     }
 }
@@ -11595,6 +11929,13 @@ fn dispatch_after_authorization(
             };
             let tier = face_tier(sensor_policy, engine.tier());
             let automatic = engine.may_select_account_camera();
+            if !automatic && engine_has_no_camera(engine) {
+                jout_notice!(
+                    "irlumed: no camera detected; refusing face auth for '{}' -> password",
+                    journal_safe(service.as_deref().unwrap_or("?"))
+                );
+                return early_refusal(EarlyRefusal::CameraUnavailable, NO_CAMERA_REFUSAL);
+            }
             // Smart-Auto tier gate: on a CONVENIENCE (RGB-only) device, a face
             // match may ONLY satisfy a screen unlock; never login, elevation, or
             // a remote/unknown service (those keep the password). Always-on for
@@ -12136,17 +12477,33 @@ fn dispatch_after_authorization(
             // Resolve the kind from what the user actually has when the client
             // did not force one, so a KDE-only machine gets the wallet key
             // without the client needing to know to ask.
-            let home = crate::users::home_for_name(&user);
+            let home_and_uid = crate::users::home_and_uid_for_name(&user);
             // Again after the lookups by name, so a remap while they ran is
             // caught too.
             if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
                 return refusal;
             }
+            if let (Some((_, home_uid)), irlume_core::account::Resolution::Uid(pinned_uid)) =
+                (home_and_uid.as_ref(), irlume_core::account::resolve(&user))
+            {
+                if *home_uid != pinned_uid {
+                    jout_notice!(
+                        "irlumed: SealPassword: '{user}' home lookup uid {home_uid} does not match pinned account uid {pinned_uid}; nothing was changed"
+                    );
+                    return Response::Error(format!(
+                        "'{user}' now resolves to another account than the one this request was \
+                         made for, so its password was not checked and nothing was changed; try \
+                         again"
+                    ));
+                }
+            }
             let forced_kind = kind;
             let core_kind = match forced_kind {
                 Some(k) => crate::users::wire_to_core_kind(k),
-                None => match home.as_deref() {
-                    Some(h) => irlume_core::kwallet::detect_kind(h, wallet_salt.is_some()),
+                None => match home_and_uid.as_ref() {
+                    Some((h, uid)) => {
+                        irlume_core::kwallet::detect_kind_for_uid(h, *uid, wallet_salt.is_some())
+                    }
                     None if wallet_salt.is_some() => {
                         irlume_core::envelope::SecretKind::KdeWalletKey
                     }
@@ -12178,10 +12535,9 @@ fn dispatch_after_authorization(
                 // re-key that completes a token arm speaks only to
                 // gnome-keyring. Detection already declines such a home; this
                 // catches a client that asked for the kind explicitly.
-                if home
-                    .as_deref()
-                    .is_some_and(irlume_core::kwallet::oo7_keeps_keyrings)
-                {
+                if home_and_uid.as_ref().is_some_and(|(h, uid)| {
+                    irlume_core::kwallet::oo7_keeps_keyrings_for_uid(h, *uid)
+                }) {
                     // An arm without a forced kind is refused too while a
                     // token is armed; it cannot bypass the retention policy.
                     let next = if already_token {
@@ -12206,10 +12562,9 @@ fn dispatch_after_authorization(
                 // characters they have never seen. Detection already declines
                 // a home with no login keyring; this catches a client that
                 // asked for the kind explicitly.
-                let keyring_present = home
-                    .as_deref()
-                    .map(|h| h.join(".local/share/keyrings/login.keyring").exists())
-                    .unwrap_or(false);
+                let keyring_present = home_and_uid.as_ref().is_some_and(|(h, uid)| {
+                    irlume_core::kwallet::has_gnome_login_keyring_for_uid(h, *uid)
+                });
                 if !keyring_present {
                     return Response::Error(format!(
                         "'{user}' has no GNOME login keyring, so there is nothing to re-key; \
@@ -12330,6 +12685,15 @@ fn dispatch_after_authorization(
                         "'{svc}' is verify-only: a polkit prompt never releases the credential"
                     ));
                 }
+            }
+            if !engine.may_select_account_camera() && engine_has_no_camera(engine) {
+                jout_notice!(
+                    "irlumed: no camera detected; refusing credential release for '{user}' -> password"
+                );
+                note_pre_camera(irlume_common::OutcomeCause::CameraUnavailable);
+                return Response::UnsealUnavailable {
+                    reason: NO_CAMERA_REFUSAL.into(),
+                };
             }
             // Smart-Auto: an RGB-only (convenience) device NEVER releases the
             // sealed credential: no cold-login / keyring unlock by RGB-only face.
@@ -12471,9 +12835,14 @@ fn dispatch_after_authorization(
             // Only an armed account has a seal to keep, and the check costs a
             // crypt() on every session open, so an unarmed one skips it:
             // `reseal_password` answers `NotArmed` for it.
-            if irlume_core::keyring::has_sealed_password(&user)
-                && password_matches_login(&user, password.expose()) == Some(false)
-            {
+            let armed_present = match irlume_core::keyring::sealed_password_present(&user) {
+                Ok(present) => present,
+                Err(e) => {
+                    jout_notice!("irlumed: ResealPassword: '{user}': {e}");
+                    return Response::Error(e.to_string());
+                }
+            };
+            if armed_present && password_matches_login(&user, password.expose()) == Some(false) {
                 jout_notice!(
                     "irlumed: ResealPassword: '{user}': the password does not match the login \
                      password; the sealed secret was left as it was"
@@ -12539,13 +12908,32 @@ fn dispatch_after_authorization(
             // and when it cannot be reached the re-save below fails with the
             // TPM error and writes nothing (#1458).
             let store = engine.enrollment_store();
-            if !store.key_path(&user).exists() {
+            let key_present = match irlume_core::path_present(&store.key_path(&user)) {
+                Ok(present) => present,
+                Err(error) => {
+                    return Response::Error(format!("inspect template key: {error}"));
+                }
+            };
+            if !key_present {
                 // Sealed templates whose key file is gone: a re-save cannot
                 // open them, and a new envelope would wrap no key that does.
                 // Nothing is written; an existing envelope may hold the only
                 // copy of the key.
-                if matches!(store.store_is_encrypted(&user), Ok(Some(true))) {
-                    let remedy = if store.recovery_path(&user).exists() {
+                let encrypted = match store.store_is_encrypted(&user) {
+                    Ok(encrypted) => encrypted,
+                    Err(error) => return Response::Error(error.to_string()),
+                };
+                if encrypted == Some(true) {
+                    let recovery_present =
+                        match irlume_core::path_present(&store.recovery_path(&user)) {
+                            Ok(present) => present,
+                            Err(error) => {
+                                return Response::Error(format!(
+                                    "inspect recovery envelope: {error}"
+                                ));
+                            }
+                        };
+                    let remedy = if recovery_present {
                         "the recovery passphrase already set can restore it: \
                          irlume recovery restore"
                     } else {
@@ -12727,15 +13115,7 @@ fn dispatch_after_authorization(
                 })
                 .collect(),
         ),
-        Request::DeleteProfile { user, profile } => mutate_enrollment(engine, &user, |enr| {
-            let before = enr.profiles.len();
-            enr.profiles.retain(|p| p.name != profile);
-            if enr.profiles.len() == before {
-                Err(format!("no face profile '{profile}'"))
-            } else {
-                Ok(format!("deleted profile '{profile}'"))
-            }
-        }),
+        Request::DeleteProfile { user, profile } => delete_profile(engine, &user, &profile),
         Request::DeleteScan {
             user,
             profile,
@@ -12760,7 +13140,7 @@ fn dispatch_after_authorization(
             // Read before mutating: is the loaded recognizer the one being
             // forgotten? Decided here because the closure below has no engine.
             let forgetting_live = space == engine.embed_space();
-            mutate_enrollment(engine, &user, |enr| {
+            mutate_enrollment_inner(engine, &user, true, |enr| {
                 let mut scans_removed = 0usize;
                 let mut calibs_removed = 0usize;
                 for p in &mut enr.profiles {
@@ -13086,6 +13466,43 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
     }
 }
 
+fn delete_profile(engine: &irlume_auth::Engine, user: &str, profile: &str) -> Response {
+    let store = engine.enrollment_store();
+    let mut enr = match store.load_unmoved(user) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return match store.resume_pending_deletion_with_guard(user, Some(profile), || {
+                engine.validate_profile_publication()
+            }) {
+                Ok(Some(deleted)) => Response::Ok(format!(
+                    "deleted profile '{profile}'; {}",
+                    last_profile_removed(deleted)
+                )),
+                Ok(None) => Response::Error(format!("'{user}' is not enrolled")),
+                Err(e) => Response::Error(e.to_string()),
+            };
+        }
+        Err(e) => return Response::Error(e.to_string()),
+    };
+    let before = enr.profiles.len();
+    enr.profiles.retain(|p| p.name != profile);
+    if enr.profiles.len() == before {
+        return Response::Error(format!("no face profile '{profile}'"));
+    }
+    let msg = format!("deleted profile '{profile}'");
+    let saved = if enr.profiles.is_empty() {
+        store
+            .delete_profile_with_guard(user, profile, || engine.validate_profile_publication())
+            .map(|deleted| format!("{msg}; {}", last_profile_removed(deleted)))
+    } else {
+        engine.save_profile(&enr).map(|()| msg)
+    };
+    match saved {
+        Ok(msg) => Response::Ok(msg),
+        Err(e) => Response::Error(e.to_string()),
+    }
+}
+
 /// Load `user`'s enrollment, apply `f`, and save. `f` returns an Ok message or an
 /// error string. Used by the storage-only management operations. When `f`
 /// leaves no profile, the account's face data is deleted instead, the added
@@ -13095,10 +13512,33 @@ fn mutate_enrollment(
     user: &str,
     f: impl FnOnce(&mut irlume_core::storage::Enrollment) -> Result<String, String>,
 ) -> Response {
+    mutate_enrollment_inner(engine, user, false, f)
+}
+
+fn mutate_enrollment_inner(
+    engine: &irlume_auth::Engine,
+    user: &str,
+    resume_account_deletion: bool,
+    f: impl FnOnce(&mut irlume_core::storage::Enrollment) -> Result<String, String>,
+) -> Response {
     let store = engine.enrollment_store();
     let mut enr = match store.load_unmoved(user) {
         Ok(Some(e)) => e,
-        Ok(None) => return Response::Error(format!("'{user}' is not enrolled")),
+        Ok(None) => {
+            if resume_account_deletion {
+                return match store.resume_pending_deletion_with_guard(user, None, || {
+                    engine.validate_profile_publication()
+                }) {
+                    Ok(Some(deleted)) => Response::Ok(format!(
+                        "completed pending deletion; {}",
+                        last_profile_removed(deleted)
+                    )),
+                    Ok(None) => Response::Error(format!("'{user}' is not enrolled")),
+                    Err(e) => Response::Error(e.to_string()),
+                };
+            }
+            return Response::Error(format!("'{user}' is not enrolled"));
+        }
         Err(e) => return Response::Error(e.to_string()),
     };
     match f(&mut enr) {
@@ -13439,6 +13879,9 @@ fn admit_selected_verify(
     policy: irlume_common::config::FaceSensorPolicy,
 ) -> irlume_common::Result<Option<std::sync::Arc<shared_unlock::Binding>>> {
     use irlume_core::biopolicy::{classify, decide, Action, OperationClass, SessionState, Tier};
+    if engine_has_no_camera(engine) {
+        return Err(irlume_common::Error::Hardware(NO_CAMERA_REFUSAL.into()));
+    }
     let tier = face_tier(policy, engine.tier());
     let svc = service.unwrap_or("");
     if tier == Tier::Convenience {
@@ -13479,6 +13922,9 @@ fn admit_selected_credential(
         return Err(irlume_common::Error::Policy(format!(
             "'{svc}' is verify-only: a polkit prompt never releases the credential"
         )));
+    }
+    if engine_has_no_camera(engine) {
+        return Err(irlume_common::Error::Hardware(NO_CAMERA_REFUSAL.into()));
     }
     if face_tier(policy, engine.tier()) == Tier::Convenience {
         return Err(irlume_common::Error::Policy(
@@ -13562,11 +14008,20 @@ fn do_unseal_password_scoped(
 ) -> Response {
     jout_info!("irlumed: UnsealPassword: attempt for '{user}'");
     let t = std::time::Instant::now();
-    if !irlume_core::keyring::has_sealed_password(user) {
-        note_pre_camera(irlume_common::OutcomeCause::Configuration);
-        return Response::UnsealUnavailable {
-            reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
-        };
+    match irlume_core::keyring::sealed_password_present(user) {
+        Ok(true) => {}
+        Ok(false) => {
+            note_pre_camera(irlume_common::OutcomeCause::Configuration);
+            return Response::UnsealUnavailable {
+                reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
+            };
+        }
+        Err(e) => {
+            note_pre_camera(irlume_common::OutcomeCause::SetupUnavailable);
+            return Response::UnsealUnavailable {
+                reason: e.to_string(),
+            };
+        }
     }
     let window = irlume_auth::AuthenticationWindow::for_service(service);
     // `account_uid` is the uid the request was registered for, which the
@@ -14128,6 +14583,10 @@ mod tests {
                 OutcomeCause::MethodNotAvailable,
             ),
             (EarlyRefusal::Policy, OutcomeCause::Policy),
+            (
+                EarlyRefusal::CameraUnavailable,
+                OutcomeCause::CameraUnavailable,
+            ),
             (EarlyRefusal::Configuration, OutcomeCause::Configuration),
             (EarlyRefusal::RetryThrottled, OutcomeCause::RetryThrottled),
             (EarlyRefusal::DaemonStarting, OutcomeCause::DaemonStarting),
@@ -17088,6 +17547,7 @@ mod tests {
             "record_in_background(",
             "account(",
             "uid_for_name(",
+            "home_and_uid_for_name(",
             "name_for_uid(",
             "name_for_record_writer(",
             "native_lookup(",
@@ -20268,16 +20728,12 @@ mod tests {
     /// test only passed because a worker drained the queue, it would hang.
     #[test]
     fn a_status_request_answers_while_the_queue_is_wedged_and_workerless() {
-        // One read guard for the whole test, covering both the lookup that
-        // builds the request AND the spawned `serve` that repeats it on its way
-        // to `pregate`. Held by the parent, never by the child: a child that
-        // blocks on this lock stalls a client already counting down its socket
-        // deadline (#380 follow-up).
-        //
-        // Holding it across the socket work is affordable BECAUSE it is shared.
-        // The exclusive guard that took this suite from 17s to 131s is what the
-        // narrow scope was avoiding; readers overlap each other.
-        let _passwd = passwd_lock();
+        // Hold `env_lock()` + a private sandbox so `HasSealedPassword` reads a
+        // readable state directory even on hosts where `/var/lib/irlume` is
+        // `0700 root:root` (whose EACCES is now surfaced rather than collapsed
+        // to `HasPassword(false)`).
+        let _env = env_lock();
+        let _sb = sandbox("status-wedged");
         let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
         let diagnostic_state = diagnostics::DiagnosticState::default();
         // Wedge: an authentication sits queued forever (no worker exists).
@@ -25003,6 +25459,188 @@ mod tests {
         assert!(out.ends_with("..."));
     }
 
+    #[test]
+    fn supervise_startup_detects_panic_and_early_exit_before_readiness() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // Case 1: panic before publishing readiness triggers abnormal-exit callback.
+        let ready = Arc::new(AtomicBool::new(false));
+        let reason = Arc::new(Mutex::new(None::<String>));
+        let reason_cb = Arc::clone(&reason);
+        let handle = std::thread::spawn(|| {
+            panic!("simulated startup thread panic");
+        });
+        let sup = supervise_startup(handle, Arc::clone(&ready), move |why| {
+            *reason_cb.lock().unwrap() = Some(why.to_owned());
+        })
+        .expect("spawn supervisor");
+        sup.join().unwrap();
+        assert!(
+            reason
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|s| s.contains("panicked")),
+            "panic before readiness must invoke abnormal-exit callback"
+        );
+
+        // Case 2: normal return without publishing readiness also triggers callback.
+        let ready = Arc::new(AtomicBool::new(false));
+        let reason = Arc::new(Mutex::new(None::<String>));
+        let reason_cb = Arc::clone(&reason);
+        let handle = std::thread::spawn(|| {});
+        let sup = supervise_startup(handle, Arc::clone(&ready), move |why| {
+            *reason_cb.lock().unwrap() = Some(why.to_owned());
+        })
+        .expect("spawn supervisor");
+        sup.join().unwrap();
+        assert!(
+            reason
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|s| s.contains("without publishing readiness")),
+            "early return before readiness must invoke abnormal-exit callback"
+        );
+
+        // Case 3: publishing readiness before returning exits supervisor quietly.
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_worker = Arc::clone(&ready);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_cb = Arc::clone(&triggered);
+        let handle = std::thread::spawn(move || {
+            ready_worker.store(true, Ordering::Release);
+        });
+        let sup = supervise_startup(handle, Arc::clone(&ready), move |_| {
+            triggered_cb.store(true, Ordering::Release);
+        })
+        .expect("spawn supervisor");
+        sup.join().unwrap();
+        assert!(!triggered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn accept_next_polls_nonblocking_listener_without_busy_error_loop() {
+        let dir = crate::test_support::short_socket_dir("accept-nb");
+        let path = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let connect_path = path.clone();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            UnixStream::connect(&connect_path).unwrap()
+        });
+
+        let accepted = accept_next(&listener).expect("nonblocking accept must wait via poll");
+        let _peer = client.join().unwrap();
+        drop(accepted);
+        assert_eq!(
+            accept_error_backoff(1),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(accept_error_backoff(10), std::time::Duration::from_secs(1));
+
+        // Fatal poll revents must map to fatal OS errnos so the main accept loop
+        // exits cleanly instead of sleeping forever.
+        let nval = poll_revents_error(libc::POLLNVAL).expect("POLLNVAL is fatal");
+        assert_eq!(nval.raw_os_error(), Some(libc::EBADF));
+        assert!(is_fatal_accept_error(&nval));
+        for flag in [libc::POLLERR, libc::POLLHUP] {
+            let err = poll_revents_error(flag).expect("POLLERR/POLLHUP is fatal");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+            assert!(is_fatal_accept_error(&err));
+        }
+        assert!(poll_revents_error(libc::POLLIN).is_none());
+
+        // Shutting down the nonblocking listening socket must surface a fatal
+        // accept error cleanly.
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `listener` owns a valid bound listening socket fd.
+        let shutdown_rc = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(shutdown_rc, 0);
+        let err = accept_next(&listener).expect_err("shutdown listener must fail accept_next");
+        assert!(
+            is_fatal_accept_error(&err),
+            "shutdown listener must produce fatal accept errno, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn socket_watchdog_tracks_actual_listener_pathname_and_detects_replacement() {
+        let dir = crate::test_support::short_socket_dir("sock-id");
+        let real_path = dir.path().join("real.sock");
+        let listener = UnixListener::bind(&real_path).unwrap();
+
+        // Even when configured fallback differs, identity records the actual bound path.
+        let id = capture_socket_identity(&listener, "/nonexistent/configured.sock")
+            .expect("capture socket identity");
+        assert_eq!(id.path, real_path);
+        assert!(matches!(
+            check_socket_identity(&id),
+            SocketWatchStatus::Intact
+        ));
+
+        // Replacing the socket at the same pathname changes its inode -> detected.
+        std::fs::remove_file(&real_path).unwrap();
+        assert!(matches!(
+            check_socket_identity(&id),
+            SocketWatchStatus::ReplacedOrGone
+        ));
+        let _replacement = UnixListener::bind(&real_path).unwrap();
+        assert!(
+            matches!(
+                check_socket_identity(&id),
+                SocketWatchStatus::ReplacedOrGone
+            ),
+            "a newly bound socket at the same pathname must be flagged as replaced"
+        );
+    }
+
+    #[test]
+    fn seal_password_ignores_symlinked_login_keyring_and_oo7_markers() {
+        use std::os::unix::fs::symlink;
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("seal-symlink-oracle");
+        let _no_tpm = NoTpm::install();
+        let outside = sb.dir.join("root-secret-file");
+        std::fs::write(&outside, b"secret").unwrap();
+        let home = sb.dir.join("home-carol");
+        let kr = home.join(".local/share/keyrings");
+        std::fs::create_dir_all(&kr).unwrap();
+        symlink(&outside, kr.join("login.keyring")).unwrap();
+        crate::users::HOME_STAND_IN.with(|h| *h.borrow_mut() = Some(("carol".into(), home)));
+        let _clear = ClearHomeStandIn;
+
+        let resp = dispatch(
+            Request::SealPassword {
+                user: "carol".into(),
+                password: irlume_common::SecretBytes::new(b"hunter2".to_vec()),
+                kind: Some(irlume_common::KeyringSecretKind::GnomeKeyringToken),
+                wallet_salt: None,
+                wallet_salt_checked: true,
+            },
+            &peer(0),
+            &mut e,
+        );
+        match resp {
+            Response::Error(msg) => assert!(
+                msg.contains("has no GNOME login keyring"),
+                "symlinked login.keyring must be treated as absent: {msg}"
+            ),
+            other => panic!("symlinked login.keyring must refuse token arm, got {other:?}"),
+        }
+    }
+
+    struct ClearHomeStandIn;
+    impl Drop for ClearHomeStandIn {
+        fn drop(&mut self) {
+            crate::users::HOME_STAND_IN.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
     /// An Authenticate attempt that ended without a decision gets a journal
     /// line where a decision would (#1063): the engine's error, made
     /// journal-safe, on one line.
@@ -25093,10 +25731,8 @@ mod tests {
         // and `irlume detect` exited 10 as a user against 0 as root on the same
         // healthy box. Assert the mode a real bind produces, not just the
         // constant, so removing the set_mode call fails this test.
-        let dir = std::env::temp_dir().join(format!("irlume-sockmode-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("irlume.sock");
+        let dir = crate::test_support::short_socket_dir("sockmode");
+        let path = dir.path().join("irlume.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         set_mode(path.to_str().unwrap(), DAEMON_SOCKET_MODE).unwrap();
 
@@ -25105,8 +25741,6 @@ mod tests {
         // Group-restricted modes are the exact regression; spell it out.
         assert_ne!(mode, 0o660);
         assert_ne!(mode & 0o006, 0, "other-rw is what admits a user session");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- engine-loaded dispatch arms ------------------------------------
@@ -25334,6 +25968,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("irlume-daemon-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let prev_model_cache = std::env::var_os("IRLUME_MODEL_CACHE");
         std::env::set_var("IRLUME_STATE_DIR", &dir);
         std::env::set_var("IRLUME_CONFIG_DIR", dir.join("config"));
@@ -26426,6 +27062,111 @@ mod tests {
                     panic!("expected policy refusal for Authenticate({service:?}), got {other:?}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn no_camera_host_refuses_with_camera_unavailable_instead_of_rgb_convenience() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let _sb = sandbox("no-camera-refusal");
+
+        struct RestoreDevices<'a>(&'a mut irlume_auth::Engine);
+        impl Drop for RestoreDevices<'_> {
+            fn drop(&mut self) {
+                self.0.set_devices(NO_RGB, NO_IR);
+            }
+        }
+        let guard = RestoreDevices(&mut e);
+        guard.0.set_devices("", "");
+
+        match dispatch(
+            Request::Authenticate {
+                guidance: false,
+                extended_guidance: false,
+                brightness_boost_opt_in: false,
+                structured_errors: true,
+                user: user.clone(),
+                service: Some("login".into()),
+                intent_confirmation: None,
+            },
+            &peer(0),
+            guard.0,
+        ) {
+            Response::AuthResult {
+                granted,
+                live,
+                refused_by_policy,
+                reason,
+                cause,
+                tier,
+                ..
+            } => {
+                assert!(!granted && !live && refused_by_policy);
+                assert_eq!(cause, Some(irlume_common::OutcomeCause::CameraUnavailable));
+                assert_eq!(tier, None);
+                assert!(
+                    reason.contains("no camera detected"),
+                    "expected explicit no-camera refusal, got: {reason}"
+                );
+                assert!(
+                    !reason.contains("RGB-only convenience"),
+                    "no-camera host must not report RGB-only convenience: {reason}"
+                );
+            }
+            other => panic!("expected AuthResult for no-camera Authenticate, got {other:?}"),
+        }
+
+        match dispatch(
+            Request::VerifyTest {
+                guidance: false,
+                extended_guidance: false,
+                structured_errors: true,
+                user: user.clone(),
+            },
+            &peer(0),
+            guard.0,
+        ) {
+            Response::AuthResult {
+                granted,
+                live,
+                refused_by_policy,
+                reason,
+                cause,
+                tier,
+                ..
+            } => {
+                assert!(!granted && !live && refused_by_policy);
+                assert_eq!(cause, Some(irlume_common::OutcomeCause::CameraUnavailable));
+                assert_eq!(tier, None);
+                assert!(
+                    reason.contains("no camera detected"),
+                    "expected explicit no-camera refusal on VerifyTest, got: {reason}"
+                );
+            }
+            other => panic!("expected AuthResult for no-camera VerifyTest, got {other:?}"),
+        }
+
+        match dispatch(
+            Request::UnsealPassword {
+                user,
+                service: Some("login".into()),
+            },
+            &peer(0),
+            guard.0,
+        ) {
+            Response::UnsealUnavailable { reason } => {
+                assert!(
+                    reason.contains("no camera detected"),
+                    "expected explicit no-camera refusal on UnsealPassword, got: {reason}"
+                );
+                assert!(
+                    !reason.contains("RGB-only convenience"),
+                    "no-camera host must not report RGB-only convenience: {reason}"
+                );
+            }
+            other => panic!("expected UnsealUnavailable for no-camera host, got {other:?}"),
         }
     }
 
@@ -28714,6 +29455,214 @@ mod tests {
         ) {
             Response::Error(msg) => assert_eq!(msg, "'carol' is not enrolled"),
             other => panic!("second delete must report unenrolled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupted_last_profile_delete_resumes_through_dispatch() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("del-last-resume");
+        write_enrollment(&sb.dir, &enrollment_with("carol", &["Face Profile 1"]));
+        let recovery =
+            irlume_core::backend_enrollment::EnrollmentStore::HYBRID.recovery_path("carol");
+        std::fs::create_dir_all(&recovery).unwrap();
+        let root = peer(0);
+
+        match dispatch(
+            Request::DeleteProfile {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Error(_) => {}
+            other => panic!("recovery unlink failure must report error, got {other:?}"),
+        }
+        assert!(
+            !sb.dir.join("carol.json").exists(),
+            "primary was already unlinked before the recovery fault"
+        );
+
+        std::fs::remove_dir(&recovery).unwrap();
+        std::fs::write(&recovery, b"{}").unwrap();
+        match dispatch(
+            Request::DeleteProfile {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Ok(msg) => assert_eq!(
+                msg,
+                "deleted profile 'Face Profile 1'; no profiles remain: removed the \
+                 enrollment, and retired the template key and recovery passphrase"
+            ),
+            other => panic!("retried last-profile delete must resume cleanly, got {other:?}"),
+        }
+        assert!(!recovery.exists(), "resumed delete must remove recovery");
+        match dispatch(
+            Request::DeleteProfile {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Error(msg) => assert_eq!(msg, "'carol' is not enrolled"),
+            other => panic!("post-completion delete must report unenrolled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovery_status_propagates_encryption_probe_and_metadata_errors() {
+        let _g = env_lock();
+        let sb = sandbox("recovery-status-err");
+        let store = irlume_core::backend_enrollment::EnrollmentStore::HYBRID;
+
+        // Unsupported encrypted envelope version must return Error, not encrypted=false.
+        std::fs::write(sb.dir.join("carol.json"), r#"{"version":999,"enc":"AAAA"}"#).unwrap();
+        match recovery_status(store, "carol") {
+            Response::Error(msg) => {
+                assert!(
+                    msg.contains("unsupported encrypted enrollment version"),
+                    "{msg}"
+                );
+            }
+            other => panic!("unsupported encrypted store must return Error, got {other:?}"),
+        }
+
+        // Unreadable enrollment path (directory) must also return Error.
+        std::fs::remove_file(sb.dir.join("carol.json")).unwrap();
+        std::fs::create_dir(sb.dir.join("carol.json")).unwrap();
+        assert!(matches!(
+            recovery_status(store, "carol"),
+            Response::Error(_)
+        ));
+        std::fs::remove_dir(sb.dir.join("carol.json")).unwrap();
+
+        // A file blocking the recovery directory triggers ENOTDIR on recovery_path.
+        std::fs::write(sb.dir.join("recovery"), b"not-a-dir").unwrap();
+        assert!(matches!(
+            recovery_status(store, "carol"),
+            Response::Error(_)
+        ));
+        std::fs::remove_file(sb.dir.join("recovery")).unwrap();
+
+        // RecoverySetup must also propagate encryption-probe errors instead of
+        // collapsing them to unencrypted.
+        let mut e = engine();
+        std::fs::write(sb.dir.join("carol.json"), r#"{"version":999,"enc":"AAAA"}"#).unwrap();
+        match dispatch(
+            Request::RecoverySetup {
+                user: "carol".into(),
+                passphrase: irlume_common::SecretBytes::new(
+                    b"valid-recovery-passphrase-12345".to_vec(),
+                ),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert!(
+                msg.contains("unsupported encrypted enrollment version"),
+                "RecoverySetup must propagate store_is_encrypted error, got: {msg}"
+            ),
+            other => panic!("expected Error from RecoverySetup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupted_forget_recognizer_last_profile_resumes_through_dispatch() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("forget-last-resume");
+        write_enrollment(&sb.dir, &enrollment_with("carol", &["Face Profile 1"]));
+        let recovery =
+            irlume_core::backend_enrollment::EnrollmentStore::HYBRID.recovery_path("carol");
+        std::fs::create_dir_all(&recovery).unwrap();
+        let root = peer(0);
+
+        match dispatch(
+            Request::ForgetRecognizer {
+                user: "carol".into(),
+                space: irlume_core::storage::LEGACY_RECOGNIZER_SPACE.into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Error(_) => {}
+            other => panic!("recovery unlink failure must report error, got {other:?}"),
+        }
+        assert!(!sb.dir.join("carol.json").exists());
+
+        // An unrelated DeleteProfile must NOT resume ForgetRecognizer's `profile: None` marker.
+        match dispatch(
+            Request::DeleteProfile {
+                user: "carol".into(),
+                profile: "Nonexistent".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Error(msg) => assert!(msg.contains("account-level"), "{msg}"),
+            other => panic!("DeleteProfile must not resume ForgetRecognizer deletion: {other:?}"),
+        }
+
+        // Clear the fault and retry ForgetRecognizer: cleanup finishes cleanly.
+        std::fs::remove_dir(&recovery).unwrap();
+        std::fs::write(&recovery, b"{}").unwrap();
+        match dispatch(
+            Request::ForgetRecognizer {
+                user: "carol".into(),
+                space: irlume_core::storage::LEGACY_RECOGNIZER_SPACE.into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Ok(msg) => assert!(
+                msg.contains("completed pending deletion") && msg.contains("no profiles remain"),
+                "{msg}"
+            ),
+            other => panic!("retried ForgetRecognizer must resume cleanly, got {other:?}"),
+        }
+        assert!(!recovery.exists());
+    }
+
+    #[test]
+    fn seal_password_refuses_when_home_uid_mismatches_pinned_account_uid() {
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("seal-home-uid-mismatch");
+        let _no_tpm = NoTpm::install();
+        let me = users::name_for_uid(
+            // SAFETY: `getuid` reads this process's real UID and cannot fail.
+            unsafe { libc::getuid() },
+        )
+        .expect("current test user in NSS");
+        // SAFETY: `getuid` reads this process's real UID and cannot fail.
+        let my_uid = unsafe { libc::getuid() };
+        // Pin `me` to a different UID so `home_and_uid_for_name(&me)` (which
+        // queries NSS and returns `my_uid`) disagrees with `account::resolve(&me)`.
+        let _pinned = irlume_core::account::remember(&me, my_uid.wrapping_add(1));
+
+        match dispatch(
+            Request::SealPassword {
+                user: me,
+                password: irlume_common::SecretBytes::new(b"test-pw".to_vec()),
+                kind: None,
+                wallet_salt: None,
+                wallet_salt_checked: true,
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert!(
+                msg.contains("resolves to another account"),
+                "expected moved-account refusal on home UID mismatch, got: {msg}"
+            ),
+            other => panic!("expected Error on home UID mismatch, got {other:?}"),
         }
     }
 
@@ -36301,7 +37250,7 @@ mod split_management_tests {
     fn split_review_large_valid_listing_round_trips_through_client() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
-        let env = env();
+        let _env = env();
         let records: Vec<_> = (0..16)
             .map(|index| {
                 let mut rgb = split_side_fields(&rgb_facts()).unwrap();
@@ -36321,7 +37270,8 @@ mod split_management_tests {
             bytes.len() > 64 * 1024,
             "exercise expansion beyond the ordinary limit"
         );
-        let socket = env.dir.join("listing.sock");
+        let sock_dir = crate::test_support::short_socket_dir("list");
+        let socket = sock_dir.path().join("listing.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let old_socket = std::env::var_os("IRLUME_SOCKET");
         std::env::set_var("IRLUME_SOCKET", &socket);

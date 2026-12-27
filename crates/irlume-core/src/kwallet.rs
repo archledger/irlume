@@ -55,35 +55,233 @@ pub fn derive_key(secret: &[u8], salt: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-/// Which secret to seal for a user, combining the caller's account-scoped KDE
-/// salt result with the GNOME keyrings visible below `home`.
-///
-/// A KDE wallet key only makes sense where there is a KDE wallet. A GNOME
-/// keyring token only makes sense where there is a GNOME login keyring to
-/// re-key to it, and not where a KDE wallet also exists: the wallet key is
-/// derived from the password, so a token arm would leave the KDE wallet with
-/// nothing to open it.
-///
-/// A home oo7 keeps (see [`oo7_keeps_keyrings`]) is never given a token: oo7
-/// opens the login keyring with the login password, which `pam_oo7` passes on
-/// at login, and cannot open one keyed to a token. It still counts as a GNOME
-/// backend beside a KDE wallet.
-///
-/// The conservative direction is [`crate::envelope::SecretKind::LoginPassword`],
-/// the behaviour before #250, so anything ambiguous (both backends, neither)
-/// resolves to it. A home with neither also lands there deliberately: a token
-/// arm on a fresh account would have no keyring to re-key, and the envelope it
-/// wrote would unlock nothing.
-pub fn detect_kind(home: &Path, has_kde_salt: bool) -> crate::envelope::SecretKind {
+fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` provides writable storage for `fstat` and is assumed
+    // initialized only when `fstat` returns 0.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    Some(unsafe { st.assume_init() })
+}
+
+/// Walk `/` -> `home` -> `.local` -> `share` -> `keyrings` component-by-component
+/// without following any symlink (including trailing-slash symlinks on `home`),
+/// verifying every ancestor above `home` is owned by root or `home`'s owner and
+/// not non-sticky group/world-writable, and every directory at and below `home`
+/// is owned by `expected_uid` (or `home`'s owner when `expected_uid` is `None`).
+fn open_verified_keyrings_dir(
+    home: &Path,
+    expected_uid: Option<u32>,
+) -> Option<(std::os::fd::OwnedFd, libc::uid_t)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    if !home.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in home.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+
+    // SAFETY: `c"/"` is a static NUL-terminated path and `O_PATH` takes no mode.
+    let raw_root = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        return None;
+    }
+    // SAFETY: `raw_root` is a newly created descriptor owned exclusively here.
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+    let root_st = fstat_fd(cur_fd.as_raw_fd())?;
+    if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || root_st.st_uid != 0
+        || (root_st.st_mode & 0o022) != 0
+    {
+        return None;
+    }
+
+    let last_idx = parts.len() - 1;
+    let mut ancestor_uids = Vec::with_capacity(last_idx);
+    let mut home_st = None;
+    for (idx, part) in parts.into_iter().enumerate() {
+        let comp_c = CString::new(part.as_bytes()).ok()?;
+        // SAFETY: `cur_fd` is an open directory fd and `comp_c` is a valid
+        // NUL-terminated single filename (no slashes or `..`).
+        let raw_next = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                comp_c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_next < 0 {
+            return None;
+        }
+        // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+        let st = fstat_fd(next_fd.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return None;
+        }
+        if idx == last_idx {
+            home_st = Some(st);
+        } else {
+            let writable = (st.st_mode & 0o022) != 0;
+            let sticky = (st.st_mode & libc::S_ISVTX) != 0;
+            if writable && !sticky {
+                return None;
+            }
+            ancestor_uids.push(st.st_uid);
+        }
+        cur_fd = next_fd;
+    }
+
+    let home_st = home_st?;
+    let owner_uid = match expected_uid {
+        Some(uid) => {
+            if home_st.st_uid != uid {
+                return None;
+            }
+            uid
+        }
+        None => home_st.st_uid,
+    };
+    if ancestor_uids
+        .into_iter()
+        .any(|uid| uid != 0 && uid != owner_uid)
+    {
+        return None;
+    }
+
+    for comp in [c".local", c"share", c"keyrings"] {
+        // SAFETY: `cur_fd` is an open directory fd and `comp` is a static
+        // NUL-terminated single filename.
+        let raw_next = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                comp.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_next < 0 {
+            return None;
+        }
+        // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
+        let st = fstat_fd(next_fd.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != owner_uid {
+            return None;
+        }
+        cur_fd = next_fd;
+    }
+
+    Some((cur_fd, owner_uid))
+}
+
+/// Inspect one direct child of a verified `keyrings` directory fd using
+/// `O_PATH | O_NOFOLLOW | O_CLOEXEC`, so symlinks are never traversed and
+/// FIFOs/devices are never opened, and confirm exact file type and owner UID.
+fn verified_keyring_entry(
+    keyrings_fd: &std::os::fd::OwnedFd,
+    leaf: &std::ffi::CStr,
+    owner_uid: libc::uid_t,
+    want_type: libc::mode_t,
+) -> bool {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    // SAFETY: `keyrings_fd` is a verified open directory fd and `leaf` is a
+    // static NUL-terminated single filename.
+    let raw = unsafe {
+        libc::openat(
+            keyrings_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let Some(st) = fstat_fd(fd.as_raw_fd()) else {
+        return false;
+    };
+    (st.st_mode & libc::S_IFMT) == want_type && st.st_uid == owner_uid
+}
+
+fn has_gnome_login_keyring_owned(home: &Path, expected_uid: Option<u32>) -> bool {
+    let Some((dir_fd, owner_uid)) = open_verified_keyrings_dir(home, expected_uid) else {
+        return false;
+    };
+    verified_keyring_entry(&dir_fd, c"login.keyring", owner_uid, libc::S_IFREG)
+}
+
+fn oo7_keeps_keyrings_owned(home: &Path, expected_uid: Option<u32>) -> bool {
+    let Some((dir_fd, owner_uid)) = open_verified_keyrings_dir(home, expected_uid) else {
+        return false;
+    };
+    verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR)
+        || verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG)
+}
+
+fn detect_kind_owned(
+    home: &Path,
+    expected_uid: Option<u32>,
+    has_kde_salt: bool,
+) -> crate::envelope::SecretKind {
     use crate::envelope::SecretKind;
-    // gnome-keyring's login keyring: what a token re-keys, and what a wallet
-    // key arm would break.
-    let has_gnome_keyring = home.join(".local/share/keyrings/login.keyring").exists();
-    match (has_kde_salt, has_gnome_keyring, oo7_keeps_keyrings(home)) {
+    let Some((dir_fd, owner_uid)) = open_verified_keyrings_dir(home, expected_uid) else {
+        return if has_kde_salt {
+            SecretKind::KdeWalletKey
+        } else {
+            SecretKind::LoginPassword
+        };
+    };
+    let has_gnome_keyring =
+        verified_keyring_entry(&dir_fd, c"login.keyring", owner_uid, libc::S_IFREG);
+    let has_oo7 = verified_keyring_entry(&dir_fd, c"v1", owner_uid, libc::S_IFDIR)
+        || verified_keyring_entry(&dir_fd, c"login.keyring.migrated", owner_uid, libc::S_IFREG);
+    match (has_kde_salt, has_gnome_keyring, has_oo7) {
         (true, false, false) => SecretKind::KdeWalletKey,
         (false, true, false) => SecretKind::GnomeKeyringToken,
         _ => SecretKind::LoginPassword,
     }
+}
+
+/// Which secret to seal for a user, combining the caller's account-scoped KDE
+/// salt result with the GNOME keyrings visible below `home`.
+///
+/// Walks `.local/share/keyrings` with `openat(..., O_PATH | O_NOFOLLOW | O_CLOEXEC)`
+/// and verifies every component is owned by `home`'s owner, so a symlink cannot
+/// probe paths outside the account's home directory.
+pub fn detect_kind(home: &Path, has_kde_salt: bool) -> crate::envelope::SecretKind {
+    detect_kind_owned(home, None, has_kde_salt)
+}
+
+/// As [`detect_kind`], additionally requiring `home` and every component down
+/// to the keyring leaf to be owned by `uid`.
+#[must_use]
+pub fn detect_kind_for_uid(
+    home: &Path,
+    uid: u32,
+    has_kde_salt: bool,
+) -> crate::envelope::SecretKind {
+    detect_kind_owned(home, Some(uid), has_kde_salt)
 }
 
 /// Whether oo7, the Secret Service GDM 51 unlocks through `pam_oo7`, keeps
@@ -94,8 +292,21 @@ pub fn detect_kind(home: &Path, has_kde_salt: bool) -> crate::envelope::SecretKi
 /// the original in place, so a home upgraded from gnome-keyring still has
 /// `login.keyring` and is told apart by the stamp or the directory.
 pub fn oo7_keeps_keyrings(home: &Path) -> bool {
-    let keyrings = home.join(".local/share/keyrings");
-    keyrings.join("v1").is_dir() || keyrings.join("login.keyring.migrated").exists()
+    oo7_keeps_keyrings_owned(home, None)
+}
+
+/// As [`oo7_keeps_keyrings`], additionally requiring `home` and every component
+/// down to the oo7 marker to be real non-symlink entries owned by `uid`.
+#[must_use]
+pub fn oo7_keeps_keyrings_for_uid(home: &Path, uid: u32) -> bool {
+    oo7_keeps_keyrings_owned(home, Some(uid))
+}
+
+/// Whether `home/.local/share/keyrings/login.keyring` is a real regular file
+/// owned by `uid` reached without following any symlink below `home`.
+#[must_use]
+pub fn has_gnome_login_keyring_for_uid(home: &Path, uid: u32) -> bool {
+    has_gnome_login_keyring_owned(home, Some(uid))
 }
 
 #[cfg(test)]
@@ -219,8 +430,11 @@ mod tests {
     #[test]
     fn detect_kind_only_picks_the_wallet_key_on_a_kde_only_home() {
         use crate::envelope::SecretKind;
+        use std::os::unix::fs::PermissionsExt as _;
         let base = std::env::temp_dir().join(format!("irlume-detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mk = |name: &str, gnome: bool| {
             let h = base.join(name);
@@ -262,8 +476,11 @@ mod tests {
     #[test]
     fn detect_kind_declines_a_token_where_oo7_keeps_the_keyring() {
         use crate::envelope::SecretKind;
+        use std::os::unix::fs::PermissionsExt as _;
         let base = std::env::temp_dir().join(format!("irlume-detect-oo7-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mk = |name: &str, files: &[&str], dirs: &[&str]| {
             let h = base.join(name);
             let keyrings = h.join(".local/share/keyrings");
@@ -325,6 +542,134 @@ mod tests {
             ),
             SecretKind::GnomeKeyringToken
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keyring_probes_refuse_symlinks_at_every_component_and_wrong_uid() {
+        use crate::envelope::SecretKind;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let base = std::path::PathBuf::from(crate::test_tmp_dir("kwallet-symlink-oracle"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target_file = base.join("outside-secret-file");
+        let target_dir = base.join("outside-secret-dir");
+        std::fs::write(&target_file, b"secret").unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+        let my_uid = unsafe { libc::geteuid() };
+        let other_uid = my_uid.wrapping_add(1);
+
+        // 1. Symlink at leaf `login.keyring` must not be followed.
+        let h_leaf = base.join("leaf-link");
+        std::fs::create_dir_all(h_leaf.join(".local/share/keyrings")).unwrap();
+        symlink(
+            &target_file,
+            h_leaf.join(".local/share/keyrings/login.keyring"),
+        )
+        .unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(&h_leaf, my_uid));
+        assert_eq!(
+            detect_kind_for_uid(&h_leaf, my_uid, false),
+            SecretKind::LoginPassword
+        );
+
+        // 2. Symlink at `v1` or `login.keyring.migrated` must not trigger oo7.
+        let h_oo7 = base.join("oo7-link");
+        let kr = h_oo7.join(".local/share/keyrings");
+        std::fs::create_dir_all(&kr).unwrap();
+        symlink(&target_dir, kr.join("v1")).unwrap();
+        symlink(&target_file, kr.join("login.keyring.migrated")).unwrap();
+        assert!(!oo7_keeps_keyrings_for_uid(&h_oo7, my_uid));
+        assert!(!oo7_keeps_keyrings(&h_oo7));
+
+        // 3. Symlink at intermediate `keyrings` directory must not be traversed.
+        let h_mid = base.join("mid-link");
+        std::fs::create_dir_all(h_mid.join(".local/share")).unwrap();
+        let decoy_kr = base.join("decoy-keyrings");
+        std::fs::create_dir_all(decoy_kr.join("v1")).unwrap();
+        std::fs::write(decoy_kr.join("login.keyring"), b"x").unwrap();
+        symlink(&decoy_kr, h_mid.join(".local/share/keyrings")).unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(&h_mid, my_uid));
+        assert!(!oo7_keeps_keyrings_for_uid(&h_mid, my_uid));
+        assert_eq!(
+            detect_kind_for_uid(&h_mid, my_uid, false),
+            SecretKind::LoginPassword
+        );
+
+        // 4. Symlink at `.local` must not be traversed.
+        let h_local = base.join("local-link");
+        std::fs::create_dir_all(&h_local).unwrap();
+        let decoy_local = base.join("decoy-local");
+        std::fs::create_dir_all(decoy_local.join("share/keyrings")).unwrap();
+        std::fs::write(decoy_local.join("share/keyrings/login.keyring"), b"x").unwrap();
+        symlink(&decoy_local, h_local.join(".local")).unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(&h_local, my_uid));
+
+        // 5. Real hierarchy owned by my_uid succeeds for my_uid, fails for wrong UID.
+        let h_real = base.join("real-home");
+        let real_kr = h_real.join(".local/share/keyrings");
+        std::fs::create_dir_all(&real_kr).unwrap();
+        std::fs::write(real_kr.join("login.keyring"), b"x").unwrap();
+        assert!(has_gnome_login_keyring_for_uid(&h_real, my_uid));
+        assert_eq!(
+            detect_kind_for_uid(&h_real, my_uid, false),
+            SecretKind::GnomeKeyringToken
+        );
+        assert!(!has_gnome_login_keyring_for_uid(&h_real, other_uid));
+        assert_eq!(
+            detect_kind_for_uid(&h_real, other_uid, false),
+            SecretKind::LoginPassword
+        );
+
+        // 6. Symlinked `home` (with or without trailing slash) must be refused.
+        let home_link = base.join("home-link");
+        symlink(&h_real, &home_link).unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(&home_link, my_uid));
+        let trailing_home_link = std::path::PathBuf::from(format!("{}/", home_link.display()));
+        assert!(!has_gnome_login_keyring_for_uid(
+            &trailing_home_link,
+            my_uid
+        ));
+        assert_eq!(
+            detect_kind_for_uid(&trailing_home_link, my_uid, false),
+            SecretKind::LoginPassword
+        );
+
+        // 7. Symlinked ancestor above `home`, non-sticky writable ancestor, and
+        //    relative / `..` paths must be refused.
+        let ancestor_real = base.join("ancestor-real");
+        let nested_home = ancestor_real.join("nested-home");
+        std::fs::create_dir_all(nested_home.join(".local/share/keyrings")).unwrap();
+        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            nested_home.join(".local/share/keyrings/login.keyring"),
+            b"x",
+        )
+        .unwrap();
+        assert!(has_gnome_login_keyring_for_uid(&nested_home, my_uid));
+
+        let ancestor_link = base.join("ancestor-link");
+        symlink(&ancestor_real, &ancestor_link).unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(
+            &ancestor_link.join("nested-home"),
+            my_uid
+        ));
+        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!has_gnome_login_keyring_for_uid(&nested_home, my_uid));
+        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(!has_gnome_login_keyring_for_uid(
+            Path::new("relative-home"),
+            my_uid
+        ));
+        assert!(!has_gnome_login_keyring_for_uid(
+            &h_real.join("../real-home"),
+            my_uid
+        ));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

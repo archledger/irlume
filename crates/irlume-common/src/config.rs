@@ -706,6 +706,19 @@ fn has_any_kv_key(existing: &str, remove: &[&str]) -> bool {
     })
 }
 
+/// Publish `bytes` to config file `path` at mode 0600, refusing any output
+/// larger than [`MAX_CONFIG_FILE_BYTES`] so writers can never publish a file
+/// that [`read_regular_file`] and subsequent CLI edits would reject.
+fn write_config_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("config file would exceed {MAX_CONFIG_FILE_BYTES} bytes"),
+        ));
+    }
+    crate::write_0600_atomic(path, bytes)
+}
+
 /// Set and remove config keys in ONE atomic publish: removals delete every
 /// line carrying the key (an empty value only reads back as absent and would
 /// leave the key present), sets behave as [`write_kvs`]. Creates the file at
@@ -752,7 +765,7 @@ pub fn publish_kv_changes(
         }
     };
     let out = apply_kv_changes(&existing, set, remove);
-    crate::write_0600_atomic(&path, out.as_bytes())
+    write_config_atomic(&path, out.as_bytes())
 }
 
 /// Remove one or more keys from `file` while already holding its [`ConfigLock`],
@@ -816,7 +829,7 @@ pub fn remove_kvs_locked(file: &str, keys: &[&str], _lock: &ConfigLock) -> std::
         return Ok(());
     }
     let out = apply_kv_changes(&existing, &[], keys);
-    crate::write_0600_atomic(&path, out.as_bytes())
+    write_config_atomic(&path, out.as_bytes())
 }
 
 /// Remove one or more keys from `file` in one atomic publish under
@@ -877,7 +890,8 @@ pub fn remove_kv(file: &str, key: &str) -> std::io::Result<()> {
 ///
 /// # Errors
 /// `InvalidInput`, before any I/O, when a key or value would not read back as
-/// the same single line (see [`config_value_is_serializable`]). The read
+/// the same single line (see [`config_value_is_serializable`]), or when the
+/// updated file would exceed the 64 KiB config file limit. The read
 /// error's kind when the file exists but cannot be read, a symbolic link to a
 /// missing file included: it is never rebuilt from empty, which would drop its
 /// other lines, or the link. Otherwise a failure to create
@@ -930,7 +944,7 @@ pub fn write_kvs(file: &str, updates: &[(&str, &str)]) -> std::io::Result<()> {
     // creates the temp at the final mode, fsyncs it, renames, then fsyncs the
     // directory, so a reader sees either the whole old file or the whole new
     // one, and the same helper already protects the envelopes and template keys.
-    crate::write_0600_atomic(&path, out.as_bytes())
+    write_config_atomic(&path, out.as_bytes())
 }
 
 /// The camera pin read as one value: the RGB and IR node paths and their
@@ -2109,6 +2123,72 @@ mod tests {
         assert_eq!(got, vec![None, None]);
 
         std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_writers_refuse_expanding_past_max_config_file_bytes() {
+        let _g = testenv::lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-cfg-bounded-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        // Build a valid near-64-KiB config file with preserved comments.
+        let prefix = "enforce_biopolicy=1\n";
+        let near_limit = MAX_CONFIG_FILE_BYTES - 8;
+        let pad_len = near_limit - prefix.len();
+        let mut original = String::from(prefix);
+        original.push('#');
+        original.extend(std::iter::repeat_n('c', pad_len - 2));
+        original.push('\n');
+        assert_eq!(original.len(), near_limit);
+
+        let path = dir.join(SETTINGS_CONF);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(enforce_biopolicy_visible(), Some(true));
+
+        // Expanding past MAX_CONFIG_FILE_BYTES via write_kvs must fail with
+        // InvalidInput and leave the existing file intact and readable.
+        let err = write_kvs(SETTINGS_CONF, &[("forbid_external_cameras", "1")])
+            .expect_err("write_kvs must refuse output exceeding MAX_CONFIG_FILE_BYTES");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("exceed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(enforce_biopolicy_visible(), Some(true));
+
+        // Expanding past MAX_CONFIG_FILE_BYTES via publish_kv_changes must
+        // also fail with InvalidInput and leave the existing file intact.
+        let err = publish_kv_changes(SETTINGS_CONF, &[("forbid_external_cameras", "1")], &[])
+            .expect_err("publish_kv_changes must refuse output exceeding MAX_CONFIG_FILE_BYTES");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("exceed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(enforce_biopolicy_visible(), Some(true));
+
+        // An update that lands at exactly MAX_CONFIG_FILE_BYTES succeeds and
+        // stays readable; removing a key via remove_kvs_locked also succeeds.
+        write_kvs(SETTINGS_CONF, &[("k", "12345")])
+            .expect("update fitting exactly within MAX_CONFIG_FILE_BYTES succeeds");
+        assert_eq!(std::fs::read(&path).unwrap().len(), MAX_CONFIG_FILE_BYTES);
+        assert_eq!(read_kv(SETTINGS_CONF, "k").as_deref(), Some("12345"));
+        let lock = lock_exclusive(SETTINGS_CONF).unwrap();
+        remove_kvs_locked(SETTINGS_CONF, &["k"], &lock).expect("remove_kvs_locked succeeds");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        for (var, prev) in [
+            ("IRLUME_CONFIG_DIR", prev_cfg),
+            ("IRLUME_ENFORCE_BIOPOLICY", prev_bio),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

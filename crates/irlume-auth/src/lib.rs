@@ -3121,7 +3121,11 @@ fn settle_rgb_only_pad_and_trace(
         stage: irlume_common::diagnostics::TraceStage::Liveness,
         elapsed_us: u64::try_from(liveness_started.elapsed().as_micros()).unwrap_or(u64::MAX),
     });
-    diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(verdict, signals));
+    diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+        verdict,
+        signals,
+        irlume_liveness::DiagnosticTraceRoute::RgbOnly,
+    ));
     (verdict, reason, deny_cause)
 }
 
@@ -3133,6 +3137,7 @@ struct DarkLivenessInputs<'a> {
     ratio_floor: Option<f32>,
     ir_center_edge_ratio: f32,
     shipped_ir_fake: Option<f32>,
+    ir_ambient_share: Option<f32>,
     signals: &'a Signals,
 }
 
@@ -3145,10 +3150,14 @@ fn settle_dark_liveness_and_trace(
     input: DarkLivenessInputs<'_>,
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
 ) -> Option<Outcome> {
+    let route = irlume_liveness::DiagnosticTraceRoute::DarkIrOnly {
+        ir_ambient_share: input.ir_ambient_share,
+    };
     if input.verdict != Verdict::Live {
         diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
             input.verdict,
             input.signals,
+            route,
         ));
         // Dark-path kinds: Uncertain retries under grace, any Spoof does not
         // (the retryable RGB-yes/IR-no transient cannot occur here: this path
@@ -3169,6 +3178,7 @@ fn settle_dark_liveness_and_trace(
         diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
             trace_verdict,
             input.signals,
+            route,
         ));
         return Some(refusal);
     }
@@ -3187,6 +3197,7 @@ fn settle_dark_liveness_and_trace(
             diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
                 Verdict::Spoof,
                 input.signals,
+                route,
             ));
             return Some(Outcome::deny(
                 OutcomeKind::Spoof,
@@ -3206,6 +3217,7 @@ fn settle_dark_liveness_and_trace(
         diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
             Verdict::Spoof,
             input.signals,
+            route,
         ));
         return Some(Outcome::deny(
             OutcomeKind::Spoof,
@@ -3215,6 +3227,7 @@ fn settle_dark_liveness_and_trace(
     diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
         Verdict::Live,
         input.signals,
+        route,
     ));
     None
 }
@@ -5022,12 +5035,26 @@ mod capture_mode_switch_tests {
 
     #[test]
     fn rgb_only_vit_pad_veto_emits_spoof_trace_decision() {
-        let signals = Signals::default();
+        let signals = Signals {
+            rgb_face: Some(irlume_liveness::FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.95,
+            }),
+            rgb_face_brightness: 82.0,
+            rgb_specular_frac: 0.0,
+            rgb_moire_score: 5.0,
+            head_yaw_asym: 0.04,
+            head_pitch_frac: 0.5,
+            face_frac: 0.3,
+            ..Signals::default()
+        };
         let mut vit_scores = vec![0.9, 0.9, 0.9, 0.9];
         let sink = TraceRecordingSink::default();
 
         // 5th spoof score completes the 5-frame median >= VIT_PAD_THRESHOLD and
-        // vetoes Live -> Spoof; Schema 8 Decision must record TraceVerdict::Spoof.
+        // vetoes Live -> Spoof; Schema 8 Decision must record TraceVerdict::Spoof
+        // and omit IR-only placeholders.
         let (verdict, _, _) = settle_rgb_only_pad_and_trace(
             &mut vit_scores,
             &signals,
@@ -5050,6 +5077,31 @@ mod capture_mode_switch_tests {
             })
             .collect();
         assert_eq!(decisions, vec![TraceVerdict::Spoof]);
+        let decision_metrics: Vec<irlume_common::diagnostics::TraceMetric> = events
+            .iter()
+            .find_map(|ev| match ev {
+                TraceEventKind::Decision { measurements, .. } => {
+                    Some(measurements.iter().map(|m| m.metric).collect())
+                }
+                _ => None,
+            })
+            .expect("decision measurements");
+        assert!(
+            !decision_metrics.iter().any(|m| matches!(
+                m,
+                irlume_common::diagnostics::TraceMetric::IrBrightness
+                    | irlume_common::diagnostics::TraceMetric::IrCenterEdgeRatio
+                    | irlume_common::diagnostics::TraceMetric::IrAmbientShare
+                    | irlume_common::diagnostics::TraceMetric::IrEyeGlint
+                    | irlume_common::diagnostics::TraceMetric::IrSaturatedFraction
+            )),
+            "RGB-only trace decision must omit unavailable IR metrics: {decision_metrics:?}"
+        );
+        assert!(
+            decision_metrics
+                .contains(&irlume_common::diagnostics::TraceMetric::RgbSpecularFraction),
+            "genuine 0.0 RGB specular reading must still be reported"
+        );
 
         // Non-Live gate result still emits its honest Decision verdict.
         let sink_uncertain = TraceRecordingSink::default();
@@ -5109,7 +5161,18 @@ mod capture_mode_switch_tests {
 
     #[test]
     fn dark_ir_only_trace_decision_reflects_ir_pad_cer_floor_and_policy_refusals() {
-        let signals = Signals::default();
+        let signals = Signals {
+            ir_face: Some(irlume_liveness::FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.95,
+            }),
+            ir_face_brightness: 88.0,
+            ir_center_edge_ratio: 1.35,
+            face_frac: 0.28,
+            ir_ambient: 140.0,
+            ..Signals::default()
+        };
         let decision_verdicts = |sink: &TraceRecordingSink| -> Vec<TraceVerdict> {
             sink.0
                 .lock()
@@ -5133,6 +5196,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.10),
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: Some(IR_PAD_THRESHOLD),
+                ir_ambient_share: Some(0.22),
                 signals: &signals,
             },
             &sink_ir_pad,
@@ -5140,6 +5204,31 @@ mod capture_mode_switch_tests {
         .expect("IR PAD veto must deny");
         assert_eq!(denial.kind, OutcomeKind::Spoof);
         assert_eq!(decision_verdicts(&sink_ir_pad), vec![TraceVerdict::Spoof]);
+        {
+            let events = sink_ir_pad.0.lock().unwrap();
+            let measurements = events
+                .iter()
+                .find_map(|ev| match ev {
+                    TraceEventKind::Decision { measurements, .. } => Some(measurements),
+                    _ => None,
+                })
+                .expect("dark decision measurements");
+            assert!(
+                !measurements.iter().any(|m| matches!(
+                    m.metric,
+                    irlume_common::diagnostics::TraceMetric::RgbBrightness
+                        | irlume_common::diagnostics::TraceMetric::RgbSpecularFraction
+                        | irlume_common::diagnostics::TraceMetric::RgbMoireScore
+                )),
+                "dark IR-only trace decision must omit RGB placeholders"
+            );
+            let ambient = measurements
+                .iter()
+                .find(|m| m.metric == irlume_common::diagnostics::TraceMetric::IrAmbientShare)
+                .expect("observed ambient share must be emitted");
+            assert!((ambient.value - f64::from(0.22_f32)).abs() < 1e-6);
+            assert_eq!(ambient.threshold, None);
+        }
 
         // 2. Per-user CER floor refusal downgrades Live -> Spoof in Decision.
         let sink_cer = TraceRecordingSink::default();
@@ -5152,6 +5241,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.25),
                 ir_center_edge_ratio: 1.15,
                 shipped_ir_fake: Some(0.05),
+                ir_ambient_share: None,
                 signals: &signals,
             },
             &sink_cer,
@@ -5159,6 +5249,21 @@ mod capture_mode_switch_tests {
         .expect("per-user CER floor breach must deny");
         assert_eq!(denial.kind, OutcomeKind::Spoof);
         assert_eq!(decision_verdicts(&sink_cer), vec![TraceVerdict::Spoof]);
+        assert!(
+            sink_cer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|ev| match ev {
+                    TraceEventKind::Decision { measurements, .. } => Some(measurements.clone()),
+                    _ => None,
+                })
+                .expect("measurements")
+                .iter()
+                .all(|m| m.metric != irlume_common::diagnostics::TraceMetric::IrAmbientShare),
+            "unobserved ambient share must be omitted even when raw ir_ambient is non-zero"
+        );
 
         // 3. Required IR PAD policy refusal (missing model) emits Uncertain, not Live.
         let sink_policy = TraceRecordingSink::default();
@@ -5176,6 +5281,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: None,
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: None,
+                ir_ambient_share: None,
                 signals: &signals,
             },
             &sink_policy,
@@ -5198,6 +5304,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: None,
                 ir_center_edge_ratio: 0.0,
                 shipped_ir_fake: None,
+                ir_ambient_share: None,
                 signals: &signals,
             },
             &sink_non_live,
@@ -5220,6 +5327,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.10),
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: Some(0.05),
+                ir_ambient_share: Some(0.0),
                 signals: &signals,
             },
             &sink_live,
@@ -9382,12 +9490,21 @@ impl Engine {
                 *prev_center = None;
             }
         }
+        // The share the room supplied of the burst's lit-frame mean,
+        // only when an emitter-off frame was actually observed; the
+        // denominator floor keeps a black burst (lit ~0) reading as 0
+        // share rather than dividing to noise.
+        let ir_ambient_share = ir_stats
+            .ambient_observed
+            .then(|| ir_stats.ambient_mean / ir_stats.lit_mean.max(1.0));
         diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
             stage: irlume_common::diagnostics::TraceStage::Liveness,
             elapsed_us: u64::try_from(liveness_started.elapsed().as_micros()).unwrap_or(u64::MAX),
         });
         diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
-            verdict, &signals,
+            verdict,
+            &signals,
+            irlume_liveness::DiagnosticTraceRoute::Paired { ir_ambient_share },
         ));
 
         // Compute washout-only native-IR ROI candidate on the RAW unsubtracted
@@ -9523,13 +9640,7 @@ impl Engine {
             ir_brightness,
             raw_rgb_face_brightness,
             raw_ir_face_brightness: raw_ir_face_brightness_opt,
-            // The share the room supplied of the burst's lit-frame mean,
-            // only when an emitter-off frame was actually observed; the
-            // denominator floor keeps a black burst (lit ~0) reading as 0
-            // share rather than dividing to noise.
-            ir_ambient_share: ir_stats
-                .ambient_observed
-                .then(|| ir_stats.ambient_mean / ir_stats.lit_mean.max(1.0)),
+            ir_ambient_share,
             shipped_ir_fake,
             rgb_pad,
             ir_pad,
@@ -12289,6 +12400,7 @@ impl Engine {
                     ratio_floor,
                     ir_center_edge_ratio: a.ir_center_edge_ratio,
                     shipped_ir_fake: a.shipped_ir_fake,
+                    ir_ambient_share: a.ir_ambient_share,
                     signals: &a.signals,
                 },
                 diagnostics,

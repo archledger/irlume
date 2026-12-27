@@ -270,6 +270,20 @@ pub struct ConfigLock {
     _file: std::fs::File,
 }
 
+fn open_lock_file(file: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = config_path(&format!("{file}.lock"));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+}
+
 /// Take the writer lock for `file` (blocking until free).
 ///
 /// Guards a read-decide-write window against other PROCESSES: `write_kv`'s
@@ -283,22 +297,35 @@ pub struct ConfigLock {
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn lock_exclusive(file: &str) -> std::io::Result<ConfigLock> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = config_path(&format!("{file}.lock"));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)?;
+    let f = open_lock_file(file)?;
     // SAFETY: flock on an owned, open fd; no memory is handed to the kernel.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(ConfigLock { _file: f })
+}
+
+/// Try to take the writer lock for `file` without blocking.
+///
+/// Returns `Ok(None)` immediately when another writer holds the lock. Useful
+/// on startup or best-effort maintenance paths that must not stall waiting on
+/// a contended config lock.
+///
+/// # Errors
+/// When the config directory or sidecar lock file cannot be created or opened,
+/// or when `flock(2)` fails with an error other than `WouldBlock`.
+pub fn try_lock_exclusive(file: &str) -> std::io::Result<Option<ConfigLock>> {
+    use std::os::fd::AsRawFd;
+    let f = open_lock_file(file)?;
+    // SAFETY: flock on an owned, open fd; no memory is handed to the kernel.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(ConfigLock { _file: f }))
 }
 
 /// What one read of a config key established. `Absent` and `Unknown` are
@@ -459,14 +486,31 @@ pub fn read_kvs(file: &str, keys: &[&str]) -> Vec<Option<String>> {
             continue;
         }
         // First non-empty occurrence wins, like `observe_kv`; a later duplicate
-        // of the same key does not override it.
-        if let Some(idx) = keys.iter().position(|want| *want == k.trim()) {
-            if out[idx].is_none() {
+        // of the same key does not override it. Populate every requested slot
+        // matching this key so repeated keys in `keys` receive the same value.
+        let key = k.trim();
+        for (idx, want) in keys.iter().enumerate() {
+            if *want == key && out[idx].is_none() {
                 out[idx] = Some(v.to_string());
             }
         }
     }
     out
+}
+
+/// Collapse duplicate keys in an update slice while keeping first-seen key
+/// order and the last value for each key, so pure line rewriters never emit
+/// duplicate keys even if called directly.
+fn dedup_kv_updates<'a>(updates: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut deduped: Vec<(&'a str, &'a str)> = Vec::with_capacity(updates.len());
+    for &(k, v) in updates {
+        if let Some(slot) = deduped.iter_mut().find(|(dk, _)| *dk == k) {
+            slot.1 = v;
+        } else {
+            deduped.push((k, v));
+        }
+    }
+    deduped
 }
 
 /// Apply `updates` (`(key, value)` pairs) to the lines of `existing`: replace
@@ -475,6 +519,7 @@ pub fn read_kvs(file: &str, keys: &[&str]) -> Vec<Option<String>> {
 /// already present, in the order given. Pure (no I/O), so [`write_kv`] and
 /// [`write_kvs`] share exactly one parse and cannot drift on it.
 fn apply_kv_updates(existing: &str, updates: &[(&str, &str)]) -> String {
+    let updates = dedup_kv_updates(updates);
     let mut out = String::new();
     let mut written = vec![false; updates.len()];
     for line in existing.lines() {
@@ -600,9 +645,11 @@ pub fn config_value_is_serializable(value: &str) -> bool {
 }
 
 /// Refuse, before any I/O, an update that would not read back as the same
-/// single line. Neither message echoes the key or the value: a key can embed a
-/// device serial, and the text is what failed the check.
+/// single line or repeats a key in the same batch. Neither message echoes the
+/// key or the value: a key can embed a device serial, and the text is what
+/// failed the check.
 fn check_updates(path: &std::path::Path, updates: &[(&str, &str)]) -> std::io::Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(updates.len());
     for (key, value) in updates {
         if !config_key_is_serializable(key) {
             return Err(std::io::Error::new(
@@ -622,6 +669,15 @@ fn check_updates(path: &std::path::Path, updates: &[(&str, &str)]) -> std::io::R
                     "refusing to write {}: a value must be at most \
                      {MAX_CONFIG_VALUE_BYTES} bytes, without line breaks, control characters \
                      or surrounding whitespace",
+                    path.display()
+                ),
+            ));
+        }
+        if !seen.insert(*key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write {}: duplicate key in update batch",
                     path.display()
                 ),
             ));
@@ -660,6 +716,10 @@ pub fn write_kv(file: &str, key: &str, val: &str) -> std::io::Result<()> {
 /// drop every line with that key, sets replace the first line and drop later
 /// duplicates, everything else is kept. Pure (no I/O).
 fn apply_kv_changes(existing: &str, set: &[(&str, &str)], remove: &[&str]) -> String {
+    let set: Vec<(&str, &str)> = dedup_kv_updates(set)
+        .into_iter()
+        .filter(|(k, _)| !remove.contains(k))
+        .collect();
     let mut out = String::new();
     let mut written = vec![false; set.len()];
     for line in existing.lines() {
@@ -707,16 +767,30 @@ fn has_any_kv_key(existing: &str, remove: &[&str]) -> bool {
 }
 
 /// Publish `bytes` to config file `path` at mode 0600, refusing any output
-/// larger than [`MAX_CONFIG_FILE_BYTES`] so writers can never publish a file
-/// that [`read_regular_file`] and subsequent CLI edits would reject.
-fn write_config_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// larger than [`MAX_CONFIG_FILE_BYTES`] and distinguishing a rename whose
+/// directory sync failed ([`crate::AtomicWrite::VisibleNotDurable`]) from a
+/// pre-rename failure.
+fn write_config_atomic_reporting(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<crate::AtomicWrite> {
     if bytes.len() > MAX_CONFIG_FILE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("config file would exceed {MAX_CONFIG_FILE_BYTES} bytes"),
         ));
     }
-    crate::write_0600_atomic(path, bytes)
+    crate::write_0600_atomic_reporting(path, bytes)
+}
+
+/// Publish `bytes` to config file `path` at mode 0600, refusing any output
+/// larger than [`MAX_CONFIG_FILE_BYTES`] so writers can never publish a file
+/// that [`read_regular_file`] and subsequent CLI edits would reject.
+fn write_config_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    match write_config_atomic_reporting(path, bytes)? {
+        crate::AtomicWrite::Durable => Ok(()),
+        crate::AtomicWrite::VisibleNotDurable(e) => Err(e),
+    }
 }
 
 /// Set and remove config keys in ONE atomic publish: removals delete every
@@ -725,7 +799,8 @@ fn write_config_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<
 /// 0600 if absent.
 ///
 /// # Errors
-/// As [`write_kvs`].
+/// As [`write_kvs`], plus `InvalidInput` if any key appears in both `set` and
+/// `remove`.
 pub fn publish_kv_changes(
     file: &str,
     set: &[(&str, &str)],
@@ -734,6 +809,15 @@ pub fn publish_kv_changes(
     let path = config_path(file);
     check_updates(&path, set)?;
     check_remove_keys(&path, remove)?;
+    if set.iter().any(|(k, _)| remove.contains(k)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write {}: a key cannot be both set and removed in the same update",
+                path.display()
+            ),
+        ));
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -878,25 +962,22 @@ pub fn remove_kv(file: &str, key: &str) -> std::io::Result<()> {
 /// line (including comments) and dropping duplicate keys. Creates the file at
 /// 0600 if absent.
 ///
-/// The whole point over calling [`write_kv`] in a loop is that the group lands
-/// as a unit. Each `write_kv` reads the file, rewrites it, and renames a new
-/// version over the old, so four `write_kv` calls publish four times: a reader
-/// (or a partial failure, say a full disk on the third call) can land between
-/// them and leave keys that belong together split across two versions of the
-/// file. Building the whole updated text once and publishing it in a single
-/// [`crate::write_0600_atomic`] rename means a reader sees either the complete
-/// old file or the complete new one, and a failure rolls the whole group back
-/// because nothing was renamed. See [`write_camera_pin`].
+/// Like [`write_kvs`], but reports [`crate::AtomicWrite::VisibleNotDurable`]
+/// when the rename published the replacement file and only the subsequent
+/// directory sync failed.
 ///
 /// # Errors
 /// `InvalidInput`, before any I/O, when a key or value would not read back as
-/// the same single line (see [`config_value_is_serializable`]), or when the
-/// updated file would exceed the 64 KiB config file limit. The read
-/// error's kind when the file exists but cannot be read, a symbolic link to a
-/// missing file included: it is never rebuilt from empty, which would drop its
-/// other lines, or the link. Otherwise a failure to create
-/// the directory or to publish the file.
-pub fn write_kvs(file: &str, updates: &[(&str, &str)]) -> std::io::Result<()> {
+/// the same single line (see [`config_value_is_serializable`]), when `updates`
+/// repeats a key, or when the updated file would exceed the 64 KiB config file
+/// limit. The read error's kind when the file exists but cannot be read, a
+/// symbolic link to a missing file included: it is never rebuilt from empty,
+/// which would drop its other lines, or the link. Otherwise a failure to create
+/// the directory or to publish the file before rename.
+pub fn write_kvs_reporting(
+    file: &str,
+    updates: &[(&str, &str)],
+) -> std::io::Result<crate::AtomicWrite> {
     let path = config_path(file);
     check_updates(&path, updates)?;
     if let Some(dir) = path.parent() {
@@ -944,7 +1025,31 @@ pub fn write_kvs(file: &str, updates: &[(&str, &str)]) -> std::io::Result<()> {
     // creates the temp at the final mode, fsyncs it, renames, then fsyncs the
     // directory, so a reader sees either the whole old file or the whole new
     // one, and the same helper already protects the envelopes and template keys.
-    write_config_atomic(&path, out.as_bytes())
+    write_config_atomic_reporting(&path, out.as_bytes())
+}
+
+/// Insert or update several keys in ONE atomic publish, preserving every other
+/// line (including comments) and dropping duplicate keys. Creates the file at
+/// 0600 if absent.
+///
+/// The whole point over calling [`write_kv`] in a loop is that the group lands
+/// as a unit. Each `write_kv` reads the file, rewrites it, and renames a new
+/// version over the old, so four `write_kv` calls publish four times: a reader
+/// (or a partial failure, say a full disk on the third call) can land between
+/// them and leave keys that belong together split across two versions of the
+/// file. Building the whole updated text once and publishing it in a single
+/// [`crate::write_0600_atomic`] rename means a reader sees either the complete
+/// old file or the complete new one, and a failure rolls the whole group back
+/// because nothing was renamed. See [`write_camera_pin`].
+///
+/// # Errors
+/// As [`write_kvs_reporting`], and also returns the durability `io::Error` when
+/// the rename succeeded but directory sync failed.
+pub fn write_kvs(file: &str, updates: &[(&str, &str)]) -> std::io::Result<()> {
+    match write_kvs_reporting(file, updates)? {
+        crate::AtomicWrite::Durable => Ok(()),
+        crate::AtomicWrite::VisibleNotDurable(e) => Err(e),
+    }
 }
 
 /// The camera pin read as one value: the RGB and IR node paths and their
@@ -985,6 +1090,34 @@ pub fn read_camera_pin() -> CameraPin {
 }
 
 /// Publish the camera pin (all four keys) in ONE atomic rename, under the
+/// file's own lock, reporting [`crate::AtomicWrite::VisibleNotDurable`] when
+/// the rename landed but the subsequent directory sync failed.
+///
+/// # Errors
+/// `InvalidInput` for a value that would not read back as one line, before
+/// the lock is taken; then a failure to take the lock, and any pre-rename write
+/// failure, including the refusal to rewrite a `cameras.conf` that cannot be
+/// read.
+pub fn write_camera_pin_reporting(
+    rgb: &str,
+    ir: &str,
+    rgb_id: &str,
+    ir_id: &str,
+) -> std::io::Result<crate::AtomicWrite> {
+    let updates = [
+        ("rgb", rgb),
+        ("ir", ir),
+        ("rgb_id", rgb_id),
+        ("ir_id", ir_id),
+    ];
+    // Checked before the lock too, so a refused value creates neither the
+    // config directory nor the lock sidecar; `write_kvs_reporting` checks again.
+    check_updates(&config_path(CAMERAS_CONF), &updates)?;
+    let _guard = lock_exclusive(CAMERAS_CONF)?;
+    write_kvs_reporting(CAMERAS_CONF, &updates)
+}
+
+/// Publish the camera pin (all four keys) in ONE atomic rename, under the
 /// file's own lock.
 ///
 /// Replaces four chained [`write_kv`] calls, which published the pin four times
@@ -1009,19 +1142,13 @@ pub fn read_camera_pin() -> CameraPin {
 /// # Errors
 /// `InvalidInput` for a value that would not read back as one line, before
 /// the lock is taken; then a failure to take the lock, and the failed write,
-/// including the refusal to rewrite a `cameras.conf` that cannot be read.
+/// including the refusal to rewrite a `cameras.conf` that cannot be read or
+/// whose directory sync failed.
 pub fn write_camera_pin(rgb: &str, ir: &str, rgb_id: &str, ir_id: &str) -> std::io::Result<()> {
-    let updates = [
-        ("rgb", rgb),
-        ("ir", ir),
-        ("rgb_id", rgb_id),
-        ("ir_id", ir_id),
-    ];
-    // Checked before the lock too, so a refused value creates neither the
-    // config directory nor the lock sidecar; `write_kvs` checks again.
-    check_updates(&config_path(CAMERAS_CONF), &updates)?;
-    let _guard = lock_exclusive(CAMERAS_CONF)?;
-    write_kvs(CAMERAS_CONF, &updates)
+    match write_camera_pin_reporting(rgb, ir, rgb_id, ir_id)? {
+        crate::AtomicWrite::Durable => Ok(()),
+        crate::AtomicWrite::VisibleNotDurable(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -2385,6 +2512,29 @@ mod tests {
     }
 
     #[test]
+    fn try_lock_exclusive_returns_none_while_held_and_acquires_after_drop() {
+        let _g = testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-cfg-trylock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        let first = lock_exclusive("cameras.conf").unwrap();
+        assert!(
+            try_lock_exclusive("cameras.conf").unwrap().is_none(),
+            "non-blocking try_lock_exclusive must return Ok(None) while lock is held"
+        );
+        drop(first);
+        assert!(
+            try_lock_exclusive("cameras.conf").unwrap().is_some(),
+            "non-blocking try_lock_exclusive must acquire once the holder drops the lock"
+        );
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn config_path_defaults_to_etc_irlume_without_the_override() {
         let _g = testenv::lock();
         std::env::remove_var("IRLUME_CONFIG_DIR");
@@ -2825,7 +2975,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A FIFO in the file's place (no writer) is refused at once by the
+    #[test]
+    fn read_kvs_populates_every_matching_slot_for_duplicate_requested_keys() {
+        let _g = testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-cfg-dup-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        std::fs::write(
+            config_path("cameras.conf"),
+            "rgb=/dev/video0\nir=/dev/video2\nrgb=/dev/video9\n",
+        )
+        .unwrap();
+
+        let got = read_kvs("cameras.conf", &["rgb", "missing", "rgb", "ir", "rgb"]);
+        assert_eq!(
+            got,
+            vec![
+                Some("/dev/video0".to_string()),
+                None,
+                Some("/dev/video0".to_string()),
+                Some("/dev/video2".to_string()),
+                Some("/dev/video0".to_string()),
+            ]
+        );
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_kvs_and_publish_kv_changes_handle_duplicate_update_keys_deterministically() {
+        let _g = testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-cfg-dup-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        let path = config_path("cameras.conf");
+        let seed = b"rgb=/dev/video0\n";
+        std::fs::write(&path, seed).unwrap();
+
+        // Public batch writers refuse duplicate keys before any I/O and do not
+        // echo the key text.
+        let err = write_kvs("cameras.conf", &[("rgb", "/dev/a"), ("rgb", "/dev/b")]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("duplicate key"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+
+        let err = publish_kv_changes("cameras.conf", &[("ir", "/dev/c"), ("ir", "/dev/d")], &[])
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+
+        // Setting and removing the same key in one batch is also refused.
+        let err = publish_kv_changes("cameras.conf", &[("rgb", "/dev/a")], &["rgb"]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+
+        // Pure line rewriters also collapse duplicates deterministically
+        // without emitting duplicate keys.
+        let updated = apply_kv_updates(
+            "rgb=/dev/old\nir=/dev/ir0\n",
+            &[
+                ("rgb", "/dev/first"),
+                ("rgb", "/dev/second"),
+                ("new", "1"),
+                ("new", "2"),
+            ],
+        );
+        assert_eq!(updated, "rgb=/dev/second\nir=/dev/ir0\nnew=2\n");
+
+        let changed = apply_kv_changes(
+            "rgb=/dev/old\nir=/dev/ir0\n",
+            &[
+                ("rgb", "/dev/first"),
+                ("rgb", "/dev/second"),
+                ("ir", "/dev/ir1"),
+            ],
+            &["ir"],
+        );
+        assert_eq!(changed, "rgb=/dev/second\n");
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_camera_pin_reporting_surfaces_visible_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-cfg-pin-vnd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        // Seed the file and lock sidecar while the directory is readable, then
+        // strip read permission (0o300) so rename lands while directory open
+        // for fsync fails with EACCES.
+        write_camera_pin("/dev/video0", "/dev/video2", "old-r", "old-i").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let outcome = write_camera_pin_reporting("/dev/video4", "/dev/video6", "new-r", "new-i");
+        let can_open_dir = std::fs::File::open(&dir).is_ok();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        if can_open_dir {
+            // Root / CAP_DAC_OVERRIDE bypasses 0o300; Durable is expected there.
+            assert!(matches!(outcome, Ok(crate::AtomicWrite::Durable)));
+        } else {
+            assert!(
+                matches!(outcome, Ok(crate::AtomicWrite::VisibleNotDurable(_))),
+                "expected VisibleNotDurable when directory sync fails after rename, got {outcome:?}"
+            );
+        }
+        let pin = read_camera_pin();
+        assert_eq!(pin.rgb.as_deref(), Some("/dev/video4"));
+        assert_eq!(pin.ir.as_deref(), Some("/dev/video6"));
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// observer and the writer, instead of blocking irlumed's start or a
     /// write, and it is left in place.
     #[test]

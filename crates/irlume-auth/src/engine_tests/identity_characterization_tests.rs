@@ -569,7 +569,7 @@ fn high_count_and_precedence_cases(engine: &mut Engine) -> Vec<String> {
 #[test]
 fn authentication_outcomes_match_the_recorded_characterization() {
     let _guard = env_guard();
-    // The trace emits this threshold even when the RGB moire gate is unused.
+    // Keep the process environment clean across characterization runs.
     let _moire = MoireOverride::clear();
     let mut shared = shared();
     let scope = IrAvailable::new(&mut shared.engine);

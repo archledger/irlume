@@ -489,30 +489,79 @@ pub(super) fn refusal_outcome(failure: IrFailure) -> Outcome {
     Outcome::deny_because(kind, cause, reason)
 }
 
+/// Announce the sequential capture schedule for the IR-only experimental route.
+///
+/// The IR-only route captures one side by construction, so its schedule
+/// evidence is `Sequential` / `SequentialDefault`: without this marker, a
+/// schedule-aware reader cannot tell this route's `IrCapture` from a
+/// concurrent pair's half and renders the envelope unavailable (#1147).
+fn announce_ir_only_sequential_schedule(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+) {
+    diagnostics.emit_share_safe(
+        irlume_common::diagnostics::ShareSafeEventKind::CaptureScheduleSelected {
+            schedule: irlume_common::diagnostics::CaptureSchedule::Sequential,
+            source: irlume_common::diagnostics::CaptureScheduleSource::SequentialDefault,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
 
     #[test]
     fn the_ir_only_route_announces_its_sequential_schedule() {
-        // The IR-only experimental route is sequential by construction and
-        // reports IrCapture; without its own schedule marker the envelope
-        // analysis reads the capture as an unattributable half-pair and
-        // renders the sequential projection unavailable (#1147).
-        let src = include_str!("ir_assessment.rs");
-        let attempt = src
-            .split("fn authenticate_ir_target_attempt")
-            .nth(1)
-            .unwrap()
-            .split("\n    fn ")
-            .next()
-            .unwrap();
-        assert!(
-            attempt.contains("CaptureScheduleSelected"),
-            "the IR-only attempt announces its schedule"
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, DiagnosticSink, ShareSafeEventKind,
+            TraceEventKind,
+        };
+        use std::sync::Mutex;
+
+        // 1. Behavioral assertion against a real recording DiagnosticSink.
+        #[derive(Default)]
+        struct RecordingSink {
+            share_safe: Mutex<Vec<ShareSafeEventKind>>,
+        }
+        impl DiagnosticSink for RecordingSink {
+            fn emit_share_safe(&self, event: ShareSafeEventKind) {
+                self.share_safe.lock().unwrap().push(event);
+            }
+            fn emit_trace(&self, _event: TraceEventKind) {}
+        }
+        let sink = RecordingSink::default();
+        super::announce_ir_only_sequential_schedule(&sink);
+        assert_eq!(
+            *sink.share_safe.lock().unwrap(),
+            vec![ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Sequential,
+                source: CaptureScheduleSource::SequentialDefault,
+            }],
+            "IR-only schedule announcement must emit Sequential / SequentialDefault"
         );
+
+        // 2. Unambiguously anchor to the single production declaration of
+        // `authenticate_ir_target_attempt` (concat! ensures this test never
+        // matches its own literal) and verify it invokes the announcement
+        // before running stages.
+        let src = include_str!("ir_assessment.rs");
+        let needle = concat!("\n    fn ", "authenticate_ir_target_attempt(\n");
+        let matches: Vec<usize> = src.match_indices(needle).map(|(i, _)| i).collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one production authenticate_ir_target_attempt declaration"
+        );
+        let tail = &src[matches[0] + needle.len()..];
+        let body = tail.split("\n    fn ").next().expect("function body");
+        let announce_pos = body
+            .find("announce_ir_only_sequential_schedule(diagnostics);")
+            .expect("authenticate_ir_target_attempt must announce its sequential schedule");
+        let stages_pos = body
+            .find("assess_stages_with_diagnostics(")
+            .expect("authenticate_ir_target_attempt must execute IR stages");
         assert!(
-            attempt.contains("CaptureSchedule::Sequential"),
-            "the IR-only route is sequential by construction"
+            announce_pos < stages_pos,
+            "sequential schedule announcement must precede IR stage execution"
         );
     }
     /// ADR-0030 §5: the typed IR failure keeps its cause through the
@@ -859,6 +908,157 @@ mod tests {
         let line = attempt_situation_line(OutcomeKind::NoFace, 0.0, &facts);
         assert!(line.contains("face_frac=0.20") && line.contains("ir_bright=103"));
         assert!(line.contains("yaw=n/a") && line.contains("rgb_bright=n/a"));
+    }
+
+    #[test]
+    fn ir_pipeline_emits_each_stage_timing_immediately_upon_completion() {
+        use super::pipeline::{assess_stages_with_diagnostics, AssessmentStages, IrFailure};
+        use crate::{IrMatch, PadEvidence};
+        use irlume_common::diagnostics::{
+            DiagnosticSink, ShareSafeEventKind, TraceEventKind, TraceStage,
+        };
+        use irlume_liveness::Signals;
+        use irlume_vision::EMBED_DIM;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct TimestampedSink {
+            events: Mutex<Vec<(Instant, TraceStage, u64)>>,
+        }
+        impl DiagnosticSink for TimestampedSink {
+            fn emit_share_safe(&self, _event: ShareSafeEventKind) {}
+            fn emit_trace(&self, event: TraceEventKind) {
+                if let TraceEventKind::StageTiming { stage, elapsed_us } = event {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((Instant::now(), stage, elapsed_us));
+                }
+            }
+        }
+
+        struct TimedSyntheticStages {
+            pause: Duration,
+            windows: Vec<(&'static str, Instant, Instant)>,
+        }
+        impl TimedSyntheticStages {
+            fn work(&mut self, name: &'static str) {
+                let start = Instant::now();
+                std::thread::sleep(self.pause);
+                let end = Instant::now();
+                self.windows.push((name, start, end));
+            }
+        }
+        impl AssessmentStages for TimedSyntheticStages {
+            type Captured = ();
+            type Detected = ();
+            type Aligned = ();
+            type Embedded = ();
+            fn preflight(&mut self) -> Result<(), IrFailure> {
+                Ok(())
+            }
+            fn capture(
+                &mut self,
+                _: &irlume_camera::CaptureControl,
+                _: Option<Instant>,
+            ) -> Result<(), IrFailure> {
+                self.work("capture");
+                Ok(())
+            }
+            fn detect(&mut self, _: ()) -> Result<(), IrFailure> {
+                self.work("detect");
+                Ok(())
+            }
+            fn signals(&self, _: &()) -> Signals {
+                Signals {
+                    ir_face: Some(irlume_liveness::FaceBox {
+                        cx: 0.5,
+                        cy: 0.5,
+                        score: 0.9,
+                    }),
+                    ir_face_brightness: 90.0,
+                    ir_center_edge_ratio: 1.4,
+                    ir_ceiling_known: true,
+                    ir_saturated_frac: Some(0.0),
+                    ..Default::default()
+                }
+            }
+            fn pad(&mut self, _: &()) -> Result<PadEvidence, IrFailure> {
+                self.work("pad");
+                Ok(PadEvidence::Score(0.1))
+            }
+            fn align(&mut self, _: ()) -> Result<(), IrFailure> {
+                Ok(())
+            }
+            fn embed(&mut self, _: ()) -> Result<(), IrFailure> {
+                Ok(())
+            }
+            fn adapt(&mut self, _: ()) -> Result<Vec<f32>, IrFailure> {
+                Ok(vec![1.0; EMBED_DIM])
+            }
+            fn identify(&mut self, _: &[f32]) -> IrMatch {
+                self.work("identify");
+                IrMatch {
+                    best: 1.0,
+                    best_who: "synthetic".into(),
+                    n_templates: 1,
+                    centroid: None,
+                }
+            }
+        }
+
+        let control = irlume_camera::CaptureControl::new(
+            irlume_camera::no_progress(),
+            std::sync::Arc::new(|| false),
+        );
+        let sink = TimestampedSink::default();
+        let mut stages = TimedSyntheticStages {
+            pause: Duration::from_millis(15),
+            windows: Vec::new(),
+        };
+        let run = assess_stages_with_diagnostics(&mut stages, &control, None, Some(&sink));
+        assert!(run.result.is_ok());
+        assert!(
+            run.capture_ms.is_some()
+                && run.detection_ms.is_some()
+                && run.pad_ms.is_some()
+                && run.identity_ms.is_some(),
+            "evaluation millisecond fields must remain populated"
+        );
+
+        let emitted = sink.events.lock().unwrap();
+        let emitted_stages: Vec<TraceStage> = emitted.iter().map(|(_, s, _)| *s).collect();
+        assert_eq!(
+            emitted_stages,
+            vec![
+                TraceStage::IrCapture,
+                TraceStage::Detection,
+                TraceStage::Liveness,
+                TraceStage::Matching,
+            ]
+        );
+        // Each stage timing must be emitted after its own work finishes and
+        // strictly BEFORE the next stage begins (never batched at the end).
+        for idx in 0..emitted.len() {
+            let (emitted_at, stage, elapsed_us) = emitted[idx];
+            let (_, _, stage_end) = stages.windows[idx];
+            assert!(
+                emitted_at >= stage_end,
+                "{stage:?} emitted before stage work completed"
+            );
+            assert!(
+                elapsed_us >= 10_000,
+                "{stage:?} duration too small: {elapsed_us}us"
+            );
+            if idx + 1 < stages.windows.len() {
+                let (_, next_start, _) = stages.windows[idx + 1];
+                assert!(
+                    emitted_at <= next_start,
+                    "{stage:?} emitted after next stage started (batched instead of immediate)"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1986,10 +2186,22 @@ mod pipeline {
     fn millis(start: Instant) -> u64 {
         u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
-    fn timed<T>(slot: &mut Option<u64>, operation: impl FnOnce() -> T) -> T {
+    fn timed_stage<T>(
+        slot: &mut Option<u64>,
+        stage: irlume_common::diagnostics::TraceStage,
+        diagnostics: Option<&dyn irlume_common::diagnostics::DiagnosticSink>,
+        operation: impl FnOnce() -> T,
+    ) -> T {
         let start = Instant::now();
         let result = operation();
-        *slot = Some(millis(start));
+        let elapsed = start.elapsed();
+        *slot = Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        if let Some(sink) = diagnostics {
+            sink.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+                stage,
+                elapsed_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            });
+        }
         result
     }
 
@@ -2008,11 +2220,26 @@ mod pipeline {
     }
 
     /// Collect checked IR evidence. This function never grants or classifies a match.
+    #[cfg(any(test, feature = "ir-only-evaluation"))]
     pub(crate) fn assess_stages(
         stages: &mut impl AssessmentStages,
         control: &CaptureControl,
         deadline: Option<Instant>,
     ) -> AssessmentRun {
+        assess_stages_with_diagnostics(stages, control, deadline, None)
+    }
+
+    /// Collect checked IR evidence, emitting each stage's `StageTiming`
+    /// immediately upon stage completion when `diagnostics` is `Some`, while
+    /// retaining the per-stage millisecond fields on [`AssessmentRun`] for
+    /// evaluation consumers.
+    pub(crate) fn assess_stages_with_diagnostics(
+        stages: &mut impl AssessmentStages,
+        control: &CaptureControl,
+        deadline: Option<Instant>,
+        diagnostics: Option<&dyn irlume_common::diagnostics::DiagnosticSink>,
+    ) -> AssessmentRun {
+        use irlume_common::diagnostics::TraceStage;
         let start = Instant::now();
         let mut capture_ms = None;
         let mut detection_ms = None;
@@ -2030,18 +2257,27 @@ mod pipeline {
             let ready = stages.preflight();
             active(control, deadline)?;
             ready?;
-            let captured = timed(&mut capture_ms, || stages.capture(control, deadline));
+            let captured = timed_stage(&mut capture_ms, TraceStage::IrCapture, diagnostics, || {
+                stages.capture(control, deadline)
+            });
             active(control, deadline)?;
             let captured = captured?;
-            let detected = timed(&mut detection_ms, || stages.detect(captured));
+            let detected = timed_stage(
+                &mut detection_ms,
+                TraceStage::Detection,
+                diagnostics,
+                || stages.detect(captured),
+            );
             active(control, deadline)?;
             let detected = detected?;
             let signals = stages.signals(&detected);
             observations = Some(signals.clone());
-            let pad = timed(&mut pad_ms, || stages.pad(&detected));
+            let pad = timed_stage(&mut pad_ms, TraceStage::Liveness, diagnostics, || {
+                stages.pad(&detected)
+            });
             active(control, deadline)?;
             let pad = pad?;
-            timed(&mut identity_ms, || {
+            timed_stage(&mut identity_ms, TraceStage::Matching, diagnostics, || {
                 let aligned = stages.align(detected);
                 active(control, deadline)?;
                 let embedded = stages.embed(aligned?);
@@ -2985,17 +3221,7 @@ impl Engine {
         operation: &lease::CameraOperationSession,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<Outcome> {
-        // The IR-only route captures one side by construction, so its
-        // schedule evidence is Sequential by default: without the marker, a
-        // schedule-aware reader cannot tell this dedicated route's
-        // IrCapture from a concurrent pair's half and renders the envelope
-        // unavailable (#1147 review round 13).
-        diagnostics.emit_share_safe(
-            irlume_common::diagnostics::ShareSafeEventKind::CaptureScheduleSelected {
-                schedule: irlume_common::diagnostics::CaptureSchedule::Sequential,
-                source: irlume_common::diagnostics::CaptureScheduleSource::SequentialDefault,
-            },
-        );
+        announce_ir_only_sequential_schedule(diagnostics);
         let control = self.capture_control();
         let deadline = self.authentication_deadline;
         let adapter = self.has_ir_adapter();
@@ -3005,7 +3231,7 @@ impl Engine {
             .as_mut()
             .map(|assess| assess(&control, deadline));
         let mut capture = || {
-            assess_stages(
+            pipeline::assess_stages_with_diagnostics(
                 &mut TargetStages {
                     inference: IrInference {
                         engine: self,
@@ -3016,30 +3242,33 @@ impl Engine {
                 },
                 &control,
                 deadline,
+                Some(diagnostics),
             )
         };
         #[cfg(all(test, feature = "ir-only-evaluation"))]
-        let run = match scripted {
-            Some(run) => run,
-            None => capture(),
+        let (run, emitted_live) = match scripted {
+            Some(run) => (run, false),
+            None => (capture(), true),
         };
         #[cfg(not(all(test, feature = "ir-only-evaluation")))]
-        let run = capture();
+        let (run, emitted_live) = (capture(), true);
         #[cfg(feature = "ir-only-evaluation")]
         self.observe_ir_request(&run, enrollment.profiles.len(), adapter);
         self.last_attempt_facts = AttemptFacts::from_ir_signals(run.observations.as_ref());
-        use irlume_common::diagnostics::{TraceEventKind, TraceStage};
-        for (stage, millis) in [
-            (TraceStage::IrCapture, run.capture_ms),
-            (TraceStage::Detection, run.detection_ms),
-            (TraceStage::Liveness, run.pad_ms),
-            (TraceStage::Matching, run.identity_ms),
-        ] {
-            if let Some(millis) = millis {
-                diagnostics.emit_trace(TraceEventKind::StageTiming {
-                    stage,
-                    elapsed_us: millis.saturating_mul(1000),
-                });
+        if !emitted_live {
+            use irlume_common::diagnostics::{TraceEventKind, TraceStage};
+            for (stage, millis) in [
+                (TraceStage::IrCapture, run.capture_ms),
+                (TraceStage::Detection, run.detection_ms),
+                (TraceStage::Liveness, run.pad_ms),
+                (TraceStage::Matching, run.identity_ms),
+            ] {
+                if let Some(millis) = millis {
+                    diagnostics.emit_trace(TraceEventKind::StageTiming {
+                        stage,
+                        elapsed_us: millis.saturating_mul(1000),
+                    });
+                }
             }
         }
         irlume_common::dlog!("experimental IR assessment elapsed {}ms", run.elapsed_ms);

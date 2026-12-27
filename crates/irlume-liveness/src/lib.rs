@@ -904,14 +904,45 @@ impl LivenessGate {
     }
 }
 
+/// Which liveness route produced [`Signals`], controlling which metrics are
+/// genuine measurements versus route-unavailable zero placeholders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DiagnosticTraceRoute {
+    /// Cross-spectrum RGB+IR route: emits RGB brightness and pose when
+    /// `rgb_face` is present, IR metrics and `FaceFraction` when `ir_face` is
+    /// present, optional `IrEyeGlint` and `IrSaturatedFraction`, and
+    /// `IrAmbientShare` only when an emitter-off frame was observed. Omits
+    /// RGB-only specular and moire metrics, which are not computed here.
+    Paired {
+        /// Observed ambient share (`ambient_mean / lit_mean.max(1.0)`), or
+        /// `None` when no emitter-off frame was observed.
+        ir_ambient_share: Option<f32>,
+    },
+    /// Convenience RGB-only route: emits RGB brightness, specular, moire, RGB
+    /// pose, and `FaceFraction` when `rgb_face` is present. Omits all IR
+    /// metrics.
+    RgbOnly,
+    /// Dark IR-only fallback route: emits IR metrics and `FaceFraction` when
+    /// `ir_face` is present, optional `IrEyeGlint` and `IrSaturatedFraction`,
+    /// and `IrAmbientShare` only when an emitter-off frame was observed. Omits
+    /// all RGB face and RGB-landmark pose metrics.
+    DarkIrOnly {
+        /// Observed ambient share (`ambient_mean / lit_mean.max(1.0)`), or
+        /// `None` when no emitter-off frame was observed.
+        ir_ambient_share: Option<f32>,
+    },
+}
+
 /// Convert one already-computed gate result into the bounded, trace-only
-/// measurements owned by this crate. This never includes a reason string or
-/// biometric payload; callers emit the returned value only to a privileged
-/// diagnostic sink.
+/// measurements owned by this crate. Emits only measurements actually
+/// available on `route` (never zero placeholders for another route's signals).
+/// This never includes a reason string or biometric payload; callers emit the
+/// returned value only to a privileged diagnostic sink.
 #[must_use]
 pub fn diagnostic_trace_decision(
     verdict: Verdict,
     signals: &Signals,
+    route: DiagnosticTraceRoute,
 ) -> irlume_common::diagnostics::TraceEventKind {
     use irlume_common::diagnostics::{TraceEventKind, TraceMeasurement, TraceMetric, TraceVerdict};
 
@@ -923,57 +954,112 @@ pub fn diagnostic_trace_decision(
             measurements.push(measurement);
         }
     };
-    add(
-        TraceMetric::RgbBrightness,
-        signals.rgb_face_brightness,
-        Some(RGB_FACE_MIN_BRIGHTNESS),
-    );
-    add(
-        TraceMetric::IrBrightness,
-        signals.ir_face_brightness,
-        Some(IR_FACE_MIN_BRIGHTNESS),
-    );
-    add(
-        TraceMetric::IrCenterEdgeRatio,
-        signals.ir_center_edge_ratio,
-        Some(MIN_CENTER_EDGE_RATIO),
-    );
-    if let Some(glint) = signals.ir_eye_glint {
-        add(TraceMetric::IrEyeGlint, glint, Some(GLINT_MIN));
+
+    match route {
+        DiagnosticTraceRoute::RgbOnly => {
+            if signals.rgb_face.is_some() {
+                add(
+                    TraceMetric::RgbBrightness,
+                    signals.rgb_face_brightness,
+                    Some(RGB_FACE_MIN_BRIGHTNESS),
+                );
+                add(
+                    TraceMetric::HeadYawAsymmetry,
+                    signals.head_yaw_asym,
+                    Some(YAW_ASYM_MAX),
+                );
+                add(
+                    TraceMetric::HeadPitchFraction,
+                    signals.head_pitch_frac,
+                    None,
+                );
+                add(TraceMetric::FaceFraction, signals.face_frac, None);
+                add(
+                    TraceMetric::RgbSpecularFraction,
+                    signals.rgb_specular_frac,
+                    Some(RGB_SPECULAR_MAX),
+                );
+                add(
+                    TraceMetric::RgbMoireScore,
+                    signals.rgb_moire_score,
+                    Some(rgb_moire_max()),
+                );
+            }
+        }
+        DiagnosticTraceRoute::Paired { ir_ambient_share } => {
+            if signals.rgb_face.is_some() {
+                add(
+                    TraceMetric::RgbBrightness,
+                    signals.rgb_face_brightness,
+                    Some(RGB_FACE_MIN_BRIGHTNESS),
+                );
+                add(
+                    TraceMetric::HeadYawAsymmetry,
+                    signals.head_yaw_asym,
+                    Some(YAW_ASYM_MAX),
+                );
+                add(
+                    TraceMetric::HeadPitchFraction,
+                    signals.head_pitch_frac,
+                    None,
+                );
+            }
+            if signals.ir_face.is_some() {
+                add(
+                    TraceMetric::IrBrightness,
+                    signals.ir_face_brightness,
+                    Some(IR_FACE_MIN_BRIGHTNESS),
+                );
+                add(
+                    TraceMetric::IrCenterEdgeRatio,
+                    signals.ir_center_edge_ratio,
+                    Some(MIN_CENTER_EDGE_RATIO),
+                );
+                add(TraceMetric::FaceFraction, signals.face_frac, None);
+            }
+            if let Some(glint) = signals.ir_eye_glint {
+                add(TraceMetric::IrEyeGlint, glint, Some(GLINT_MIN));
+            }
+            if let Some(share) = ir_ambient_share {
+                add(TraceMetric::IrAmbientShare, share, None);
+            }
+            if let Some(saturated) = signals.ir_saturated_frac {
+                add(
+                    TraceMetric::IrSaturatedFraction,
+                    saturated,
+                    Some(IR_SATURATED_FRAC_MAX),
+                );
+            }
+        }
+        DiagnosticTraceRoute::DarkIrOnly { ir_ambient_share } => {
+            if signals.ir_face.is_some() {
+                add(
+                    TraceMetric::IrBrightness,
+                    signals.ir_face_brightness,
+                    Some(IR_FACE_MIN_BRIGHTNESS),
+                );
+                add(
+                    TraceMetric::IrCenterEdgeRatio,
+                    signals.ir_center_edge_ratio,
+                    Some(MIN_CENTER_EDGE_RATIO),
+                );
+                add(TraceMetric::FaceFraction, signals.face_frac, None);
+            }
+            if let Some(glint) = signals.ir_eye_glint {
+                add(TraceMetric::IrEyeGlint, glint, Some(GLINT_MIN));
+            }
+            if let Some(share) = ir_ambient_share {
+                add(TraceMetric::IrAmbientShare, share, None);
+            }
+            if let Some(saturated) = signals.ir_saturated_frac {
+                add(
+                    TraceMetric::IrSaturatedFraction,
+                    saturated,
+                    Some(IR_SATURATED_FRAC_MAX),
+                );
+            }
+        }
     }
-    add(
-        TraceMetric::IrAmbientShare,
-        signals.ir_ambient,
-        Some(IR_AMBIENT_FLOOD),
-    );
-    add(
-        TraceMetric::HeadYawAsymmetry,
-        signals.head_yaw_asym,
-        Some(YAW_ASYM_MAX),
-    );
-    add(
-        TraceMetric::HeadPitchFraction,
-        signals.head_pitch_frac,
-        None,
-    );
-    add(TraceMetric::FaceFraction, signals.face_frac, None);
-    if let Some(saturated) = signals.ir_saturated_frac {
-        add(
-            TraceMetric::IrSaturatedFraction,
-            saturated,
-            Some(IR_SATURATED_FRAC_MAX),
-        );
-    }
-    add(
-        TraceMetric::RgbSpecularFraction,
-        signals.rgb_specular_frac,
-        Some(RGB_SPECULAR_MAX),
-    );
-    add(
-        TraceMetric::RgbMoireScore,
-        signals.rgb_moire_score,
-        Some(rgb_moire_max()),
-    );
 
     TraceEventKind::Decision {
         verdict: match verdict {
@@ -2089,11 +2175,22 @@ mod tests {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    fn sample_face() -> FaceBox {
+        FaceBox {
+            cx: 0.5,
+            cy: 0.5,
+            score: 0.95,
+        }
+    }
+
     #[test]
     fn diagnostic_trace_uses_the_gate_owned_values_and_thresholds() {
         use irlume_common::diagnostics::{TraceEventKind, TraceMetric, TraceVerdict};
 
         let signals = Signals {
+            rgb_face: Some(sample_face()),
+            ir_face: Some(sample_face()),
             rgb_face_brightness: 91.0,
             ir_face_brightness: 77.0,
             ir_center_edge_ratio: 1.42,
@@ -2103,14 +2200,20 @@ mod trace_tests {
             head_pitch_frac: 0.52,
             face_frac: 0.31,
             ir_saturated_frac: Some(0.02),
-            rgb_specular_frac: 0.03,
-            rgb_moire_score: 11.0,
+            rgb_specular_frac: 0.0,
+            rgb_moire_score: 0.0,
             ..Signals::default()
         };
         let TraceEventKind::Decision {
             verdict,
             measurements,
-        } = diagnostic_trace_decision(Verdict::Live, &signals)
+        } = diagnostic_trace_decision(
+            Verdict::Live,
+            &signals,
+            DiagnosticTraceRoute::Paired {
+                ir_ambient_share: Some(0.15),
+            },
+        )
         else {
             panic!("liveness tracing must produce a typed decision")
         };
@@ -2124,10 +2227,135 @@ mod trace_tests {
             ir_brightness.threshold,
             Some(f64::from(IR_FACE_MIN_BRIGHTNESS))
         );
+        let ambient_share = measurements
+            .iter()
+            .find(|measurement| measurement.metric == TraceMetric::IrAmbientShare)
+            .unwrap();
+        assert!((ambient_share.value - f64::from(0.15_f32)).abs() < 1e-6);
+        assert_eq!(ambient_share.threshold, None);
         assert!(measurements
             .iter()
             .any(|measurement| measurement.metric == TraceMetric::IrSaturatedFraction));
-
+        assert!(
+            !measurements.iter().any(|m| matches!(
+                m.metric,
+                TraceMetric::RgbSpecularFraction | TraceMetric::RgbMoireScore
+            )),
+            "paired route must not emit unmeasured RGB-only specular/moire placeholders"
+        );
         assert!(measurements.len() <= 11);
+    }
+
+    #[test]
+    fn diagnostic_trace_omits_unavailable_metrics_and_keeps_genuine_zeros() {
+        use irlume_common::diagnostics::{TraceEventKind, TraceMetric};
+
+        // RGB-only with a detected face whose genuine readings are 0.0:
+        // emits RGB metrics (including genuine 0.0) and omits all IR metrics.
+        let rgb_zero = Signals {
+            rgb_face: Some(sample_face()),
+            ir_face: None,
+            rgb_face_brightness: 0.0,
+            rgb_specular_frac: 0.0,
+            rgb_moire_score: 0.0,
+            head_yaw_asym: 0.0,
+            head_pitch_frac: 0.5,
+            face_frac: 0.25,
+            ir_ambient: 99.0,
+            ..Signals::default()
+        };
+        let TraceEventKind::Decision { measurements, .. } =
+            diagnostic_trace_decision(Verdict::Uncertain, &rgb_zero, DiagnosticTraceRoute::RgbOnly)
+        else {
+            panic!("expected Decision");
+        };
+        let metrics: Vec<TraceMetric> = measurements.iter().map(|m| m.metric).collect();
+        assert_eq!(
+            metrics,
+            vec![
+                TraceMetric::RgbBrightness,
+                TraceMetric::HeadYawAsymmetry,
+                TraceMetric::HeadPitchFraction,
+                TraceMetric::FaceFraction,
+                TraceMetric::RgbSpecularFraction,
+                TraceMetric::RgbMoireScore,
+            ]
+        );
+        assert_eq!(measurements[0].value, 0.0);
+        assert_eq!(measurements[4].value, 0.0);
+        assert_eq!(measurements[5].value, 0.0);
+
+        // RGB-only with no detected face omits all face-derived placeholders.
+        let rgb_missing = Signals::default();
+        let TraceEventKind::Decision { measurements, .. } = diagnostic_trace_decision(
+            Verdict::Uncertain,
+            &rgb_missing,
+            DiagnosticTraceRoute::RgbOnly,
+        ) else {
+            panic!("expected Decision");
+        };
+        assert!(measurements.is_empty());
+
+        // Paired route without emitter-off observation omits IrAmbientShare
+        // even when raw `signals.ir_ambient` is non-zero; with observed 0.0
+        // share it emits genuine 0.0.
+        let paired_ir_only_absent = Signals {
+            rgb_face: Some(sample_face()),
+            ir_face: None,
+            rgb_face_brightness: 80.0,
+            ir_ambient: 42.0,
+            ..Signals::default()
+        };
+        let TraceEventKind::Decision { measurements, .. } = diagnostic_trace_decision(
+            Verdict::Spoof,
+            &paired_ir_only_absent,
+            DiagnosticTraceRoute::Paired {
+                ir_ambient_share: None,
+            },
+        ) else {
+            panic!("expected Decision");
+        };
+        let metrics: Vec<TraceMetric> = measurements.iter().map(|m| m.metric).collect();
+        assert_eq!(
+            metrics,
+            vec![
+                TraceMetric::RgbBrightness,
+                TraceMetric::HeadYawAsymmetry,
+                TraceMetric::HeadPitchFraction,
+            ]
+        );
+
+        // Dark IR-only route omits all RGB and RGB-pose metrics and reports
+        // genuine zero ambient share when observed.
+        let dark = Signals {
+            rgb_face: None,
+            ir_face: Some(sample_face()),
+            ir_face_brightness: 85.0,
+            ir_center_edge_ratio: 1.35,
+            face_frac: 0.28,
+            ir_ambient: 180.0,
+            ..Signals::default()
+        };
+        let TraceEventKind::Decision { measurements, .. } = diagnostic_trace_decision(
+            Verdict::Live,
+            &dark,
+            DiagnosticTraceRoute::DarkIrOnly {
+                ir_ambient_share: Some(0.0),
+            },
+        ) else {
+            panic!("expected Decision");
+        };
+        let metrics: Vec<TraceMetric> = measurements.iter().map(|m| m.metric).collect();
+        assert_eq!(
+            metrics,
+            vec![
+                TraceMetric::IrBrightness,
+                TraceMetric::IrCenterEdgeRatio,
+                TraceMetric::FaceFraction,
+                TraceMetric::IrAmbientShare,
+            ]
+        );
+        assert_eq!(measurements[3].value, 0.0);
+        assert_eq!(measurements[3].threshold, None);
     }
 }

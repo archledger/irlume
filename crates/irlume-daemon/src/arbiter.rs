@@ -530,8 +530,10 @@ impl<T> Arbiter<T> {
         if job_class == Class::Auth {
             inner.auth_running = false;
         }
-        if let Some(i) = inner.camera_slots.iter().position(|&u| u == uid) {
-            inner.camera_slots.swap_remove(i);
+        if job_class == Class::Camera && uid != 0 {
+            if let Some(i) = inner.camera_slots.iter().position(|&u| u == uid) {
+                inner.camera_slots.swap_remove(i);
+            }
         }
         // A camera request refused while this one ran can now be retried, and a
         // waiting worker needs waking if the queue filled while it slept.
@@ -910,5 +912,46 @@ mod tests {
         assert_eq!(a.withdraw_camera(|&payload| payload == "verify-test"), None);
         // Releasing the slot lets the same non-root account submit again.
         assert_eq!(a.submit(Class::Camera, 1000, "fresh"), Ok(()));
+    }
+
+    #[test]
+    fn finishing_plain_or_auth_job_preserves_queued_camera_slot_for_same_uid() {
+        let a = Arbiter::new();
+        // Queue a Plain job ahead of a Camera job for the same non-root uid.
+        assert_eq!(a.submit(Class::Plain, 1000, "plain"), Ok(()));
+        assert_eq!(a.submit(Class::Camera, 1000, "cam-1"), Ok(()));
+        assert_eq!(
+            a.submit(Class::Camera, 1000, "cam-dup"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+
+        // Finishing the Plain job must NOT clear uid 1000's camera slot.
+        let plain = a.take().unwrap();
+        assert_eq!(plain.class, Class::Plain);
+        assert_eq!(plain.payload, "plain");
+        a.finish(plain.class, plain.uid);
+        assert_eq!(
+            a.submit(Class::Camera, 1000, "cam-after-plain"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+
+        // An Auth job from the same non-root uid jumps ahead of the queued
+        // Camera job; finishing Auth must also keep the queued camera slot.
+        assert_eq!(a.submit(Class::Auth, 1000, "auth"), Ok(()));
+        let auth = a.take().unwrap();
+        assert_eq!(auth.class, Class::Auth);
+        assert_eq!(auth.payload, "auth");
+        a.finish(auth.class, auth.uid);
+        assert_eq!(
+            a.submit(Class::Camera, 1000, "cam-after-auth"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+
+        // Only finishing the Camera job itself releases uid 1000's slot.
+        let cam = a.take().unwrap();
+        assert_eq!(cam.class, Class::Camera);
+        assert_eq!(cam.payload, "cam-1");
+        a.finish(cam.class, cam.uid);
+        assert_eq!(a.submit(Class::Camera, 1000, "cam-2"), Ok(()));
     }
 }

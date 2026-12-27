@@ -168,12 +168,13 @@ fn run_wait_loop(
     retry_gap: Duration,
     mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
-    mut attempt_once: impl FnMut() -> (PamError, Released, bool),
+    mut attempt_once: impl FnMut(Option<Instant>) -> (PamError, Released, bool),
     mut on_success: impl FnMut(Released) -> PamError,
 ) -> PamError {
     let deadline = now() + budget;
+    let wait_deadline = wait.then_some(deadline);
     loop {
-        let (attempt, delivered, stop_wait) = attempt_once();
+        let (attempt, delivered, stop_wait) = attempt_once(wait_deadline);
         // A polkit decline is terminal (legacy daemons produced it from a
         // head shake; current daemons never send one):
         // try_verify returned ABORT, so
@@ -200,6 +201,50 @@ fn run_wait_loop(
             return PamError::IGNORE;
         }
     }
+}
+
+/// Run one unseal attempt and, when release is refused pre-auth on a
+/// `facefirst` or `ondemand` rule, fall back to identity verification within
+/// any active `wait` deadline.
+fn unseal_or_fallback(
+    allow_verify_fallback: bool,
+    wait_deadline: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    unseal_once: impl FnOnce() -> UnsealAttempt,
+    verify_once: impl FnOnce(Option<Instant>) -> VerifyOutcome,
+) -> (PamError, Released, bool) {
+    match unseal_once() {
+        UnsealAttempt::Delivered(delivered) => (code_for(delivered), delivered, false),
+        // Shared login/lock services may need identity only when release was
+        // refused BEFORE any face attempt. A denial, transport error or failed
+        // delivery must not buy a new scan and deadline. Verify rechecks daemon
+        // policy. In `wait` mode, check the shared wait deadline before
+        // starting the fallback request and bound that request to the time
+        // remaining.
+        UnsealAttempt::Unavailable if allow_verify_fallback => {
+            if let Some(deadline) = wait_deadline {
+                if now() >= deadline {
+                    return (PamError::IGNORE, Released::Failed, true);
+                }
+            }
+            let outcome = verify_once(wait_deadline);
+            (outcome.code, Released::Failed, outcome.stop_wait)
+        }
+        UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
+            (PamError::IGNORE, Released::Failed, false)
+        }
+    }
+}
+
+/// Cap a `wait`-mode fallback deadline so it never exceeds either the shared
+/// wait deadline or the recorded per-request reply budget.
+fn bounded_fallback_deadline(
+    now: Instant,
+    wait_deadline: Instant,
+    max_budget: Duration,
+) -> Instant {
+    now.checked_add(max_budget)
+        .map_or(wait_deadline, |cap| wait_deadline.min(cap))
 }
 const FACE_INTENT_INFO: &str = "Type yes to use face authentication";
 const COSMIC_FACE_PROMPT: &CStr = c"Password or yes for face: ";
@@ -959,26 +1004,17 @@ impl Authentication for IrlumePam {
                 WAIT_RETRY_GAP,
                 Instant::now,
                 std::thread::sleep,
-                || {
+                |wait_deadline| {
                     if unseal {
-                        match try_unseal(&pamh, &user, defer_wallet) {
-                            UnsealAttempt::Delivered(delivered) => {
-                                (code_for(delivered), delivered, false)
-                            }
-                            // Shared login/lock services may need identity only when
-                            // release was refused BEFORE any face attempt. A denial,
-                            // transport error or failed delivery must not buy a new
-                            // scan and deadline. Verify rechecks daemon policy.
-                            UnsealAttempt::Unavailable if facefirst || ondemand => {
-                                let outcome = try_verify(&pamh, &user, None);
-                                (outcome.code, Released::Failed, outcome.stop_wait)
-                            }
-                            UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
-                                (PamError::IGNORE, Released::Failed, false)
-                            }
-                        }
+                        unseal_or_fallback(
+                            facefirst || ondemand,
+                            wait_deadline,
+                            Instant::now,
+                            || try_unseal(&pamh, &user, defer_wallet),
+                            |fallback_deadline| try_verify(&pamh, &user, None, fallback_deadline),
+                        )
                     } else {
-                        let outcome = try_verify(&pamh, &user, intent_confirmation);
+                        let outcome = try_verify(&pamh, &user, intent_confirmation, None);
                         (outcome.code, Released::Failed, outcome.stop_wait)
                     }
                 },
@@ -1583,6 +1619,7 @@ fn try_verify(
     pamh: &Pam,
     user: &str,
     intent_confirmation: Option<IntentAttestation>,
+    deadline: Option<Instant>,
 ) -> VerifyOutcome {
     let Ok(service) = pamh.service() else {
         return VerifyOutcome {
@@ -1592,15 +1629,18 @@ fn try_verify(
     };
     let is_polkit_consent = irlume_common::pam_service::classify(&service)
         .is_some_and(irlume_common::pam_service::ServiceKind::wants_consent_instruction);
-    match request(&Request::Authenticate {
-        guidance: false,
-        extended_guidance: false,
-        brightness_boost_opt_in: false,
-        structured_errors: true,
-        user: user.to_string(),
-        service: Some(service),
-        intent_confirmation,
-    }) {
+    match request_with_deadline(
+        &Request::Authenticate {
+            guidance: false,
+            extended_guidance: false,
+            brightness_boost_opt_in: false,
+            structured_errors: true,
+            user: user.to_string(),
+            service: Some(service),
+            intent_confirmation,
+        },
+        deadline,
+    ) {
         Ok(Response::AuthResult {
             granted: true,
             live: true,
@@ -1956,6 +1996,19 @@ fn request(req: &Request) -> std::io::Result<Response> {
     irlume_common::client::request_with_reply_budget(req, DAEMON_REPLY_BUDGET)
 }
 
+/// Round-trip one request bounded by an optional shared wait deadline, or use
+/// the ordinary [`request`] budget when no wait deadline applies.
+fn request_with_deadline(req: &Request, deadline: Option<Instant>) -> std::io::Result<Response> {
+    match deadline {
+        Some(wait_deadline) => {
+            let bounded =
+                bounded_fallback_deadline(Instant::now(), wait_deadline, DAEMON_REPLY_BUDGET);
+            irlume_common::client::request_before_deadline(req, bounded)
+        }
+        None => request(req),
+    }
+}
+
 // This DSO owns the six pam_sm_* symbols and the sole registration.
 export_module!(IrlumePam: Authentication, Account, Password, Session);
 
@@ -2301,7 +2354,7 @@ mod tests {
                     sleeps.push(d);
                     clock.set(clock.get() + d);
                 },
-                || {
+                |_| {
                     attempts.set(attempts.get() + 1);
                     clock.set(clock.get() + Duration::from_millis(19_700));
                     (PamError::IGNORE, Released::Failed, false)
@@ -2330,7 +2383,7 @@ mod tests {
                     sleeps.push(d);
                     clock.set(clock.get() + d);
                 },
-                || {
+                |_| {
                     let n = attempts.get() + 1;
                     attempts.set(n);
                     let took = if n == 1 {
@@ -2364,7 +2417,7 @@ mod tests {
                     // Simulate scheduler delay pushing wake-up past deadline.
                     clock.set(clock.get() + d + Duration::from_millis(200));
                 },
-                || {
+                |_| {
                     attempts.set(attempts.get() + 1);
                     clock.set(clock.get() + Duration::from_millis(19_500));
                     (PamError::IGNORE, Released::Failed, false)
@@ -2392,7 +2445,7 @@ mod tests {
                     sleeps.push(d);
                     clock.set(clock.get() + d);
                 },
-                || {
+                |_| {
                     attempts.set(attempts.get() + 1);
                     clock.set(clock.get() + Duration::from_millis(19_600));
                     (PamError::IGNORE, Released::Failed, false)
@@ -2415,7 +2468,7 @@ mod tests {
                 gap,
                 || clock.get(),
                 |_| slept = true,
-                || {
+                |_| {
                     clock.set(clock.get() + Duration::from_secs(21));
                     (PamError::IGNORE, Released::Failed, false)
                 },
@@ -2458,7 +2511,7 @@ mod tests {
                     gap,
                     || t0,
                     |_| slept = true,
-                    || (PamError::ABORT, Released::Failed, false),
+                    |_| (PamError::ABORT, Released::Failed, false),
                     |_| panic!("unexpected success"),
                 ),
                 PamError::ABORT
@@ -2471,7 +2524,7 @@ mod tests {
                     gap,
                     || t0,
                     |_| slept = true,
-                    || (PamError::IGNORE, Released::Failed, true),
+                    |_| (PamError::IGNORE, Released::Failed, true),
                     |_| panic!("unexpected success"),
                 ),
                 PamError::IGNORE
@@ -2484,7 +2537,7 @@ mod tests {
                     gap,
                     || t0,
                     |_| slept = true,
-                    || (PamError::SUCCESS, Released::AuthtokSet, false),
+                    |_| (PamError::SUCCESS, Released::AuthtokSet, false),
                     |delivered| {
                         assert_eq!(delivered, Released::AuthtokSet);
                         PamError::SUCCESS
@@ -2493,6 +2546,156 @@ mod tests {
                 PamError::SUCCESS
             );
             assert!(!slept);
+        }
+    }
+
+    #[test]
+    fn unseal_wait_fallback_respects_shared_deadline_and_preserves_non_wait() {
+        use std::cell::Cell;
+
+        let budget = Duration::from_secs(20);
+        let gap = Duration::from_millis(400);
+
+        // 1. In wait mode, if UnsealUnavailable arrives at or past the shared
+        //    wait deadline, the fallback identity verification must not run.
+        {
+            let t0 = Instant::now();
+            let clock = Cell::new(t0);
+            let verify_calls = Cell::new(0usize);
+            let slept = Cell::new(false);
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |_| slept.set(true),
+                |wait_deadline| {
+                    unseal_or_fallback(
+                        true,
+                        wait_deadline,
+                        || clock.get(),
+                        || {
+                            clock.set(clock.get() + budget);
+                            UnsealAttempt::Unavailable
+                        },
+                        |_| {
+                            verify_calls.set(verify_calls.get() + 1);
+                            VerifyOutcome {
+                                code: PamError::SUCCESS,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(
+                verify_calls.get(),
+                0,
+                "fallback verify must not launch after the wait deadline expired"
+            );
+            assert!(!slept.get(), "expired fallback must stop without sleeping");
+        }
+
+        // 2. In wait mode, when budget remains after UnsealUnavailable, the
+        //    fallback identity verification receives that exact shared deadline.
+        {
+            let t0 = Instant::now();
+            let expected_deadline = t0 + budget;
+            let clock = Cell::new(t0);
+            let seen_deadline = Cell::new(None);
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| clock.set(clock.get() + d),
+                |wait_deadline| {
+                    unseal_or_fallback(
+                        true,
+                        wait_deadline,
+                        || clock.get(),
+                        || {
+                            clock.set(clock.get() + Duration::from_secs(12));
+                            UnsealAttempt::Unavailable
+                        },
+                        |fallback_deadline| {
+                            seen_deadline.set(fallback_deadline);
+                            VerifyOutcome {
+                                code: PamError::SUCCESS,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |delivered| {
+                    assert_eq!(delivered, Released::Failed);
+                    PamError::SUCCESS
+                },
+            );
+            assert_eq!(code, PamError::SUCCESS);
+            assert_eq!(seen_deadline.get(), Some(expected_deadline));
+        }
+
+        // 3. In non-wait mode, UnsealUnavailable still falls back to verify
+        //    with no wait deadline (full DAEMON_REPLY_BUDGET).
+        {
+            let t0 = Instant::now();
+            let clock = Cell::new(t0);
+            let seen_deadline = Cell::new(Some(t0));
+            let verify_calls = Cell::new(0usize);
+            let code = run_wait_loop(
+                false,
+                budget,
+                gap,
+                || clock.get(),
+                |_| panic!("non-wait mode must not sleep"),
+                |wait_deadline| {
+                    unseal_or_fallback(
+                        true,
+                        wait_deadline,
+                        || clock.get(),
+                        || {
+                            clock.set(clock.get() + Duration::from_secs(21));
+                            UnsealAttempt::Unavailable
+                        },
+                        |fallback_deadline| {
+                            verify_calls.set(verify_calls.get() + 1);
+                            seen_deadline.set(fallback_deadline);
+                            VerifyOutcome {
+                                code: PamError::SUCCESS,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| PamError::SUCCESS,
+            );
+            assert_eq!(code, PamError::SUCCESS);
+            assert_eq!(verify_calls.get(), 1);
+            assert_eq!(seen_deadline.get(), None);
+        }
+
+        // 4. bounded_fallback_deadline caps against both wait_deadline and
+        //    DAEMON_REPLY_BUDGET, and request_with_deadline returns TimedOut
+        //    immediately for an already-expired deadline without connecting.
+        {
+            let now = Instant::now();
+            assert_eq!(
+                bounded_fallback_deadline(now, now + Duration::from_secs(5), DAEMON_REPLY_BUDGET),
+                now + Duration::from_secs(5)
+            );
+            assert_eq!(
+                bounded_fallback_deadline(now, now + Duration::from_secs(60), DAEMON_REPLY_BUDGET),
+                now + DAEMON_REPLY_BUDGET
+            );
+            let err = request_with_deadline(
+                &Request::Health,
+                Some(now.checked_sub(Duration::from_millis(1)).unwrap_or(now)),
+            )
+            .expect_err("expired wait deadline must time out without connecting");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         }
     }
 

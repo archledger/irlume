@@ -1461,7 +1461,6 @@ impl QualificationStore {
         rgb: &CameraEndpoint,
         ir: &CameraEndpoint,
     ) -> Option<CollectionBudgetHint> {
-        use std::os::unix::fs::OpenOptionsExt;
         let read = || -> Option<CollectionBudgetHint> {
             if rgb.role != QualifiedStreamRole::Rgb || ir.role != QualifiedStreamRole::Ir {
                 return None;
@@ -1471,19 +1470,7 @@ impl QualificationStore {
             let path = self
                 .dir
                 .join(format!("{}.json", pair_endpoint_filing_key(rgb, ir)));
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-                .ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            let mut body = Vec::new();
-            file.take((MAX_RECORD_BYTES + 1) as u64)
-                .read_to_end(&mut body)
-                .ok()?;
-            let record = CaptureQualificationRecord::from_json(&body).ok()?;
+            let record = read_record(&path).ok()??;
             let authoritative = record.authoritative()?;
             if authoritative.context().rgb_endpoint != *rgb
                 || authoritative.context().ir_endpoint != *ir
@@ -1741,12 +1728,21 @@ fn read_record(path: &Path) -> Result<Option<CaptureQualificationRecord>, Qualif
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error("open", path, &error)),
     };
+    let meta = file
+        .metadata()
+        .map_err(|error| io_error("stat", path, &error))?;
+    if !meta.is_file() {
+        return Err(QualificationStoreError::Io(format!(
+            "open {}: not a regular file",
+            path.display()
+        )));
+    }
     let mut body = Vec::new();
     file.by_ref()
         .take((MAX_RECORD_BYTES + 1) as u64)
@@ -2212,6 +2208,7 @@ mod tests {
                 store.collection_budget_hint_for_endpoints(&c.rgb_endpoint, &c.ir_endpoint),
                 None
             );
+            assert!(store.load(c).is_err());
         }
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("missing", &path).unwrap();
@@ -2219,6 +2216,7 @@ mod tests {
             store.collection_budget_hint_for_endpoints(&c.rgb_endpoint, &c.ir_endpoint),
             None
         );
+        assert!(matches!(store.load(c), Err(QualificationStoreError::Io(_))));
         std::fs::remove_file(&path).unwrap();
         let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: fifo is a live NUL-terminated path inside this test's private directory.
@@ -2227,7 +2225,31 @@ mod tests {
             store.collection_budget_hint_for_endpoints(&c.rgb_endpoint, &c.ir_endpoint),
             None
         );
+        let load_err = store
+            .load(c)
+            .expect_err("authoritative load must reject FIFO without blocking");
+        assert!(
+            matches!(load_err, QualificationStoreError::Io(ref msg) if msg.contains("not a regular file")),
+            "{load_err}"
+        );
+        let save_err = store
+            .save_attempt(seq.clone(), None)
+            .expect_err("authoritative save_attempt must reject FIFO without blocking");
+        assert!(
+            matches!(save_err, QualificationStoreError::Io(ref msg) if msg.contains("not a regular file")),
+            "{save_err}"
+        );
         std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            store.collection_budget_hint_for_endpoints(&c.rgb_endpoint, &c.ir_endpoint),
+            None
+        );
+        assert!(matches!(
+            store.load(c),
+            Err(QualificationStoreError::Io(ref msg)) if msg.contains("not a regular file")
+        ));
+        std::fs::remove_dir(&path).unwrap();
         let mut record =
             CaptureQualificationRecord::new(1, seq.clone(), Some(seq.clone())).unwrap();
         record.policy_version += 1;
@@ -2236,6 +2258,7 @@ mod tests {
             store.collection_budget_hint_for_endpoints(&c.rgb_endpoint, &c.ir_endpoint),
             None
         );
+        assert!(store.load(c).is_err());
     }
 
     #[test]

@@ -34,7 +34,8 @@ KCMUtils.SimpleKCM {
     readonly property var manager: root.loginData.login_manager || null
     readonly property var services: root.manager ? L.list(root.manager.services) : []
     readonly property var allSurfaces: L.list(root.loginData.surfaces).filter(s => !!s)
-    readonly property var surfaces: root.allSurfaces.filter(s => s.present === true || s.wired === true)
+    readonly property var surfaces: root.allSurfaces.filter(
+        s => s.present === true || s.wired === true || L.text(s.read_error).length > 0)
     // Services the login manager consults that have no surface entry: irlume
     // has no wiring recipe for them (MACHINE-API.md).
     readonly property var unmapped: root.services.filter(
@@ -240,8 +241,40 @@ KCMUtils.SimpleKCM {
                         readonly property string surfaceId: L.text(surface.modelData.id)
                         readonly property string roleTitle: L.loginRole(surface.modelData.role) || surface.surfaceId
                         readonly property bool wired: surface.modelData.wired === true
+                        readonly property string readError: L.text(surface.modelData.read_error)
                         readonly property bool ownLoginScreen: root.services.indexOf(surface.surfaceId) >= 0
                         readonly property string modeWord: surface.wired ? L.loginMode(surface.modelData.mode, surface.surfaceId) : ""
+                        readonly property var rowState: {
+                            if (surface.readError === "unreadable") {
+                                return {
+                                    level: L.PROBLEM,
+                                    badge: "Unreadable",
+                                    hint: surface.surfaceId + " · PAM file could not be read"
+                                };
+                            }
+                            if (surface.readError === "non-utf8") {
+                                const modePart = surface.modeWord.length > 0 ? (" · " + surface.modeWord) : "";
+                                return {
+                                    level: L.ATTENTION,
+                                    badge: surface.wired ? "Wired (non-UTF-8)" : "Not wired (non-UTF-8)",
+                                    hint: surface.surfaceId + modePart + " · Non-UTF-8 PAM file; inspected lossily"
+                                };
+                            }
+                            if (surface.readError.length > 0) {
+                                const modePart = surface.modeWord.length > 0 ? (" · " + surface.modeWord) : "";
+                                return {
+                                    level: L.ATTENTION,
+                                    badge: surface.wired ? "Wired" : "Unreadable",
+                                    hint: surface.surfaceId + modePart + " · PAM read error (" + surface.readError + ")"
+                                };
+                            }
+                            return {
+                                level: surface.wired ? L.GOOD
+                                    : surface.ownLoginScreen ? L.ATTENTION : L.NEUTRAL,
+                                badge: surface.wired ? "Wired" : "Not wired",
+                                hint: surface.surfaceId + (surface.modeWord.length > 0 ? (" · " + surface.modeWord) : "")
+                            };
+                        }
 
                         objectName: "surface-" + surface.surfaceId
                         rowWidth: root.cardWidth
@@ -249,12 +282,11 @@ KCMUtils.SimpleKCM {
                         label: surface.roleTitle
                         inlineTagText: surface.ownLoginScreen ? "Active login manager" : ""
                         inlineTagLevel: "info"
-                        level: surface.wired ? L.GOOD
-                            : surface.ownLoginScreen ? L.ATTENTION : L.NEUTRAL
+                        level: surface.rowState.level
                         showValue: false
                         value: surface.surfaceId
-                        hint: surface.surfaceId + (surface.modeWord.length > 0 ? (" · " + surface.modeWord) : "")
-                        badgeText: surface.wired ? "Wired" : "Not wired"
+                        hint: surface.rowState.hint
+                        badgeText: surface.rowState.badge
                         badgeLevel: surface.level
                     }
                 }

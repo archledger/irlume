@@ -23,11 +23,28 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use edgefirst_tflite::{Delegate, Interpreter, Library, Model, TensorType};
 
-static LIB: OnceLock<Library> = OnceLock::new();
+/// Retains the verified [`crate::trusted_lib::TrustedLibrary`] descriptor for
+/// the lifetime of the process alongside the loaded [`Library`].
+///
+/// Keeping `_trusted` open pins `/proc/self/fd/<fd>` for process lifetime so
+/// glibc's `link_map` never encounters a recycled FD number colliding with the
+/// initial descriptor-backed `dlopen`. Note that `edgefirst-tflite` 0.11.2's
+/// `Library::from_path` canonicalizes the stored path used by
+/// `Delegate::xnnpack`'s `pub(crate) fn reopen()`, and that resolved path has
+/// already been verified under root-owned non-writable ancestors by
+/// [`crate::trusted_lib::open_trusted_library_in`].
+#[derive(Debug)]
+struct LoadedTflite {
+    library: Library,
+    _trusted: Option<crate::trusted_lib::TrustedLibrary>,
+}
+
+static LIB: OnceLock<LoadedTflite> = OnceLock::new();
+static INIT: Mutex<()> = Mutex::new(());
 
 mod model_buffer;
 
@@ -62,9 +79,11 @@ pub enum TfliteUnavailable {
     /// The explicit override was set but did not load. Named separately
     /// because the fix ("your IRLUME_TFLITE_LIB points at a bad library")
     /// differs from "install the runtime".
-    #[error("IRLUME_TFLITE_LIB={path:?}: {source}")]
+    #[error("IRLUME_TFLITE_LIB={path:?}: {detail}")]
     OverrideFailed {
         path: PathBuf,
+        detail: String,
+        #[source]
         source: edgefirst_tflite::Error,
     },
     /// No override, and no packaged candidate loaded. Each attempt keeps its
@@ -123,6 +142,80 @@ pub fn tflite_lib_candidates(
         .collect()
 }
 
+fn load_override_in(
+    root: &Path,
+    path: &Path,
+    expected_root_uid: Option<u32>,
+) -> Result<LoadedTflite, TfliteUnavailable> {
+    if let Some(expected_uid) = expected_root_uid {
+        let trusted = crate::trusted_lib::open_trusted_library_in(root, path, expected_uid)
+            .map_err(|err| TfliteUnavailable::OverrideInvalid {
+                path: path.to_path_buf(),
+                reason: err.message(),
+            })?;
+        let fd_path = trusted.fd_path();
+        let library = Library::from_path(&fd_path).map_err(|source| {
+            let detail = source
+                .to_string()
+                .replace(&fd_path.display().to_string(), &path.display().to_string());
+            TfliteUnavailable::OverrideFailed {
+                path: path.to_path_buf(),
+                detail,
+                source,
+            }
+        })?;
+        return Ok(LoadedTflite {
+            library,
+            _trusted: Some(trusted),
+        });
+    }
+    let library = Library::from_path(path).map_err(|source| {
+        let detail = source.to_string();
+        TfliteUnavailable::OverrideFailed {
+            path: path.to_path_buf(),
+            detail,
+            source,
+        }
+    })?;
+    Ok(LoadedTflite {
+        library,
+        _trusted: None,
+    })
+}
+
+fn load_packaged_in(
+    root: &Path,
+    path: &Path,
+    expected_root_uid: Option<u32>,
+) -> Result<LoadedTflite, String> {
+    if let Some(expected_uid) = expected_root_uid {
+        let trusted = match crate::trusted_lib::open_trusted_library_in(root, path, expected_uid) {
+            Ok(trusted) => trusted,
+            Err(crate::trusted_lib::TrustedLibError::NotFound(_)) => {
+                return Err("does not exist".into());
+            }
+            Err(err) => return Err(err.message()),
+        };
+        let fd_path = trusted.fd_path();
+        let library = Library::from_path(&fd_path).map_err(|e| {
+            e.to_string()
+                .replace(&fd_path.display().to_string(), &path.display().to_string())
+        })?;
+        return Ok(LoadedTflite {
+            library,
+            _trusted: Some(trusted),
+        });
+    }
+    if !path.exists() {
+        return Err("does not exist".into());
+    }
+    let library = Library::from_path(path).map_err(|e| e.to_string())?;
+    Ok(LoadedTflite {
+        library,
+        _trusted: None,
+    })
+}
+
 /// The process-wide runtime handle, loaded once on first success.
 ///
 /// Only SUCCESS is cached: a failed resolution re-runs on the next call, so
@@ -131,30 +224,30 @@ pub fn tflite_lib_candidates(
 /// handful of explicit paths are cheap.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn tflite_runtime() -> Result<&'static Library, TfliteUnavailable> {
-    if let Some(lib) = LIB.get() {
-        return Ok(lib);
+    if let Some(loaded) = LIB.get() {
+        return Ok(&loaded.library);
     }
+    let _guard = INIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(loaded) = LIB.get() {
+        return Ok(&loaded.library);
+    }
+    let trust_uid = crate::trusted_lib::root_trust_uid();
+    let fs_root = Path::new("/");
     if let Some(value) = std::env::var_os(TFLITE_LIB_ENV) {
         if !override_is_unset(&value) {
             let path = explicit_library_path(&value)?;
-            let lib =
-                Library::from_path(&path).map_err(|source| TfliteUnavailable::OverrideFailed {
-                    path: path.clone(),
-                    source,
-                })?;
-            return Ok(LIB.get_or_init(|| lib));
+            let loaded = load_override_in(fs_root, &path, trust_uid)?;
+            return Ok(&LIB.get_or_init(|| loaded).library);
         }
     }
     let mut attempts = Vec::new();
     for raw in PACKAGED_TFLITE_LIBS {
         let path = PathBuf::from(raw);
-        if !path.exists() {
-            attempts.push((path, "does not exist".into()));
-            continue;
-        }
-        match Library::from_path(&path) {
-            Ok(lib) => return Ok(LIB.get_or_init(|| lib)),
-            Err(e) => attempts.push((path, e.to_string())),
+        match load_packaged_in(fs_root, &path, trust_uid) {
+            Ok(loaded) => return Ok(&LIB.get_or_init(|| loaded).library),
+            Err(reason) => attempts.push((path, reason)),
         }
     }
     Err(TfliteUnavailable::NotFound { attempts })
@@ -566,5 +659,86 @@ mod tests {
         assert_eq!(c, vec![PathBuf::from(PACKAGED_TFLITE_LIBS[0])]);
         let none = tflite_lib_candidates(None, |_| false);
         assert!(none.is_empty(), "no file, no candidate: {none:?}");
+    }
+
+    #[test]
+    fn root_trust_gate_refuses_untrusted_tflite_override_and_packaged_paths() {
+        use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = root.join("usr/share/irlume/tflite");
+        for anc in [
+            root.join("usr"),
+            root.join("usr/share"),
+            root.join("usr/share/irlume"),
+            dir.clone(),
+        ] {
+            std::fs::create_dir_all(&anc).unwrap();
+            std::fs::set_permissions(&anc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lib = dir.join("libtensorflowlite_c.so");
+        std::fs::write(&lib, b"not-an-elf-binary").unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        // 0666 file rejected as OverrideInvalid (before dlopen) under root trust.
+        match load_override_in(root, &lib, Some(uid)) {
+            Err(TfliteUnavailable::OverrideInvalid { reason, .. }) => {
+                assert!(reason.contains("group/world-writable"), "{reason}");
+            }
+            other => panic!("expected OverrideInvalid for 0666 file, got {other:?}"),
+        }
+        let pkg_err = load_packaged_in(root, &lib, Some(uid)).unwrap_err();
+        assert!(pkg_err.contains("group/world-writable"), "{pkg_err}");
+
+        // Non-root owner rejected before dlopen.
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+        match load_override_in(root, &lib, Some(uid.wrapping_add(1))) {
+            Err(TfliteUnavailable::OverrideInvalid { reason, .. }) => {
+                assert!(reason.contains("owner uid"), "{reason}");
+            }
+            other => panic!("expected OverrideInvalid for non-root owner, got {other:?}"),
+        }
+
+        // 0775 parent directory rejected before dlopen.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        match load_override_in(root, &lib, Some(uid)) {
+            Err(TfliteUnavailable::OverrideInvalid { reason, .. }) => {
+                assert!(reason.contains("group/world-writable"), "{reason}");
+            }
+            other => panic!("expected OverrideInvalid for 0775 dir, got {other:?}"),
+        }
+
+        // Symlink inside 0775 directory rejected before dlopen.
+        let link = dir.join("link.so");
+        symlink(&lib, &link).unwrap();
+        match load_override_in(root, &link, Some(uid)) {
+            Err(TfliteUnavailable::OverrideInvalid { reason, .. }) => {
+                assert!(reason.contains("group/world-writable"), "{reason}");
+            }
+            other => panic!("expected OverrideInvalid for untrusted symlink, got {other:?}"),
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Clean root-owned file passes the trust gate and reaches dlopen
+        // (OverrideFailed), scrubbing /proc/self/fd/<fd> back to `lib`.
+        let err = load_override_in(root, &lib, Some(uid)).unwrap_err();
+        assert!(matches!(err, TfliteUnavailable::OverrideFailed { .. }));
+        let formatted = err.to_string();
+        assert!(!formatted.contains("/proc/self/fd/"), "{formatted}");
+        assert!(
+            formatted.contains(&lib.display().to_string()),
+            "{formatted}"
+        );
+
+        // Unprivileged callers (None) bypass the root-only check and reach dlopen.
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(
+            load_override_in(root, &lib, None),
+            Err(TfliteUnavailable::OverrideFailed { .. })
+        ));
     }
 }

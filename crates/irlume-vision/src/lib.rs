@@ -30,6 +30,8 @@ pub(crate) mod onnx_patch;
 pub mod quality;
 #[cfg(feature = "tflite")]
 pub mod tflite;
+#[cfg(any(feature = "onnx", feature = "tflite"))]
+pub(crate) mod trusted_lib;
 
 /// 5 facial landmarks (left eye, right eye, nose, left mouth, right mouth),
 /// in pixel coordinates of the source frame. Output by the detector.
@@ -512,6 +514,56 @@ mod onnx {
     /// this list; packaging/README.md records both).
     const PACKAGED_ORTS: &[&str] = irlume_common::PACKAGED_ORT_PATHS;
 
+    /// Standard distro library locations checked after [`PACKAGED_ORTS`] when
+    /// running as root without an explicit `ORT_DYLIB_PATH`, avoiding an
+    /// unguarded bare-soname `dlopen("libonnxruntime.so")` search.
+    const SYSTEM_ORTS: &[&str] = &[
+        "/usr/lib64/libonnxruntime.so",
+        "/usr/lib/libonnxruntime.so",
+        "/usr/lib/x86_64-linux-gnu/libonnxruntime.so",
+    ];
+
+    const PROC_SELF_FD_PREFIX: &str = "/proc/self/fd/";
+
+    /// Resolve the display path of a library mapped by `dlopen`.
+    ///
+    /// When a library was previously loaded through `/proc/self/fd/<old_fd>`,
+    /// glibc retains that string in `link_map->l_name` even after `<old_fd>`
+    /// has been closed and potentially recycled for an unrelated open file.
+    /// Never canonicalize a `/proc/self/fd/` path returned by `dladdr`:
+    /// canonicalize the currently-live `asked_name` when it is itself a
+    /// `/proc/self/fd/` path, and otherwise fall back to `asked_name` without
+    /// dereferencing the stale fd.
+    fn resolve_mapped_path(
+        asked_name: &str,
+        dli_fname: Option<&str>,
+        canonicalize: impl FnOnce(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+    ) -> String {
+        match dli_fname {
+            Some(reported) if reported.starts_with(PROC_SELF_FD_PREFIX) => {
+                if asked_name.starts_with(PROC_SELF_FD_PREFIX) {
+                    canonicalize(std::path::Path::new(asked_name))
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| asked_name.to_string())
+                } else {
+                    asked_name.to_string()
+                }
+            }
+            Some(reported) => canonicalize(std::path::Path::new(reported))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| reported.to_string()),
+            None => {
+                if asked_name.starts_with(PROC_SELF_FD_PREFIX) {
+                    canonicalize(std::path::Path::new(asked_name))
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| asked_name.to_string())
+                } else {
+                    asked_name.to_string()
+                }
+            }
+        }
+    }
+
     /// The candidate the resolver would load, pure over its inputs so the
     /// selection is testable without touching the process environment: an
     /// explicit non-empty `ORT_DYLIB_PATH` wins, else the first packaged copy
@@ -561,7 +613,42 @@ mod onnx {
         description: String,
     }
 
+    #[derive(Debug)]
+    struct ProbeFailure {
+        message: String,
+        still_mapped: bool,
+    }
+
+    /// Close `handle` and report whether `name` remains mapped in the dynamic
+    /// linker afterward (for example because the DSO carries `DF_1_NODELETE`
+    /// or was already resident in-process).
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a live non-null handle returned by `libc::dlopen` that
+    /// has not yet been closed, and `name` must be a valid NUL-terminated C
+    /// string.
+    unsafe fn dlclose_and_check_resident(handle: *mut libc::c_void, name: &std::ffi::CStr) -> bool {
+        libc::dlclose(handle);
+        // POSIX/glibc dlopen(3) requires RTLD_NOW or RTLD_LAZY alongside
+        // RTLD_NOLOAD; omitting both fails with EINVAL and returns NULL.
+        let check = libc::dlopen(
+            name.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_LOCAL,
+        );
+        if !check.is_null() {
+            libc::dlclose(check);
+            true
+        } else {
+            false
+        }
+    }
+
     fn probe_runtime(name: &std::ffi::CStr) -> Result<OrtIdentity, String> {
+        probe_runtime_detailed(name).map_err(|failure| failure.message)
+    }
+
+    fn probe_runtime_detailed(name: &std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure> {
         // SAFETY: dlopen/dlerror/dlsym/dlclose with valid NUL-terminated
         // strings; the handle is non-null when dlsym runs, retained on
         // success, and closed on the failures past it. The two OrtApiBase
@@ -577,7 +664,10 @@ mod onnx {
                 } else {
                     std::ffi::CStr::from_ptr(why).to_string_lossy().into_owned()
                 };
-                return Err(why);
+                return Err(ProbeFailure {
+                    message: why,
+                    still_mapped: false,
+                });
             }
             let sym = libc::dlsym(handle, c"OrtGetApiBase".as_ptr());
             if sym.is_null() {
@@ -585,12 +675,13 @@ mod onnx {
                 // used again. A future test exercising this path under
                 // LeakSanitizer will see that library's own initializer
                 // allocations; that is this close, not a defect in the probe.
-                libc::dlclose(handle);
-                return Err(
-                    "the library loads but exports no OrtGetApiBase; it is not an \
-                     ONNX Runtime"
+                let still_mapped = dlclose_and_check_resident(handle, name);
+                return Err(ProbeFailure {
+                    message: "the library loads but exports no OrtGetApiBase; it is not an \
+                              ONNX Runtime"
                         .to_string(),
-                );
+                    still_mapped,
+                });
             }
             // The FILE the loader mapped, not the soname it was asked for.
             // The two diverge exactly when it matters: on the #187 reporter's
@@ -601,31 +692,37 @@ mod onnx {
             // free; a null or absent dli_fname degrades to the asked-for
             // name rather than failing a probe that otherwise succeeded.
             let mut info: libc::Dl_info = std::mem::zeroed();
-            let mapped = if libc::dladdr(sym, &mut info) != 0 && !info.dli_fname.is_null() {
-                let reported = std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy();
-                // dladdr reports the path dlopen was given, which through a
-                // symlink is the symlink; canonicalize so the message names
-                // the file that is actually mapped (measured: a 1.20.1
-                // behind a symlink reported the symlink until this).
-                std::fs::canonicalize(reported.as_ref())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| reported.into_owned())
+            let dli_fname = if libc::dladdr(sym, &mut info) != 0 && !info.dli_fname.is_null() {
+                Some(std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy())
             } else {
-                name.to_string_lossy().into_owned()
+                None
             };
+            let asked_name = name.to_string_lossy();
+            // dladdr reports the path dlopen was given, which through a
+            // symlink is the symlink; canonicalize so the message names the
+            // file that is actually mapped (measured: a 1.20.1 behind a
+            // symlink reported the symlink until this), while never
+            // dereferencing a potentially stale /proc/self/fd/<N> from a
+            // previous root probe's link_map->l_name.
+            let mapped = resolve_mapped_path(asked_name.as_ref(), dli_fname.as_deref(), |path| {
+                std::fs::canonicalize(path)
+            });
             let get_base: unsafe extern "system" fn() -> *const ort::sys::OrtApiBase =
                 std::mem::transmute(sym);
             let verdict = inspect_api_base(get_base());
-            if verdict.is_err() {
-                libc::dlclose(handle);
-            }
             match verdict {
                 Ok((version, build_info)) => Ok(OrtIdentity {
                     description: describe_runtime(&version, &mapped),
                     version,
                     build_info,
                 }),
-                Err(why) => Err(format!("{why} (the loader mapped {mapped})")),
+                Err(why) => {
+                    let still_mapped = dlclose_and_check_resident(handle, name);
+                    Err(ProbeFailure {
+                        message: format!("{why} (the loader mapped {mapped})"),
+                        still_mapped,
+                    })
+                }
             }
         }
     }
@@ -712,6 +809,344 @@ mod onnx {
             .and_then(|inserted| environment_committed(inserted, identity))
     }
 
+    fn scrub_fd_path(
+        text: String,
+        fd_path: &std::path::Path,
+        display_path: &std::path::Path,
+    ) -> String {
+        text.replace(
+            &fd_path.display().to_string(),
+            &display_path.display().to_string(),
+        )
+    }
+
+    static RETAINED_TRUSTED_ORT_LIBS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>>,
+    > = std::sync::OnceLock::new();
+
+    fn retained_trusted_ort_libs() -> &'static std::sync::Mutex<
+        std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+    > {
+        RETAINED_TRUSTED_ORT_LIBS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Probe a verified ONNX Runtime descriptor and retain its
+    /// [`crate::trusted_lib::TrustedLibrary`] for process lifetime whenever
+    /// the mapping remains resident in glibc (on success, or on a post-`dlopen`
+    /// failure where `dlclose` did not unload the DSO, such as `DF_1_NODELETE`
+    /// or an already-resident library).
+    ///
+    /// Because glibc retains the `/proc/self/fd/<N>` string in
+    /// `link_map->l_name` / `l_libname` for as long as the DSO stays mapped,
+    /// closing FD `N` afterward lets a later `open()` (such as
+    /// `tflite_runtime()`) recycle FD `N`, causing glibc's
+    /// `dlopen("/proc/self/fd/N")` name lookup to return the resident library
+    /// handle instead of the newly opened library. Retaining the descriptor
+    /// keyed by `(dev, ino)` pins FD `N` forever, prevents concurrent duplicate
+    /// `/proc/self/fd/<N>` aliases for the same inode, reuses the pinned FD
+    /// across repeated probes without leaking descriptors, and drops unmapped
+    /// failing descriptors cleanly.
+    fn probe_and_retain_trusted_in(
+        retained: &std::sync::Mutex<
+            std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+        >,
+        trusted: crate::trusted_lib::TrustedLibrary,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure>,
+    ) -> Result<(std::path::PathBuf, OrtIdentity), (std::path::PathBuf, String)> {
+        let key = trusted.dev_ino();
+        let mut map = retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(&key) {
+            let fd_path = existing.fd_path();
+            let fd_cstr = match existing.fd_cstr() {
+                Ok(cstr) => cstr,
+                Err(why) => return Err((fd_path, why)),
+            };
+            // Drop the duplicate descriptor immediately and release the lock
+            // before re-probing the already-retained descriptor (which is never
+            // removed from `retained`).
+            drop(trusted);
+            drop(map);
+            return match probe(&fd_cstr) {
+                Ok(identity) => Ok((fd_path, identity)),
+                Err(failure) => Err((fd_path, failure.message)),
+            };
+        }
+        let fd_path = trusted.fd_path();
+        let fd_cstr = match trusted.fd_cstr() {
+            Ok(cstr) => cstr,
+            Err(why) => return Err((fd_path, why)),
+        };
+        match probe(&fd_cstr) {
+            Ok(identity) => {
+                map.insert(key, trusted);
+                Ok((fd_path, identity))
+            }
+            Err(failure) => {
+                if failure.still_mapped {
+                    map.insert(key, trusted);
+                }
+                Err((fd_path, failure.message))
+            }
+        }
+    }
+
+    fn load_ort_from_trusted_in(
+        retained: &std::sync::Mutex<
+            std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+        >,
+        path: &std::path::Path,
+        trusted: crate::trusted_lib::TrustedLibrary,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure>,
+        load: impl FnOnce(&std::path::Path) -> Result<OrtIdentity, String>,
+    ) -> Result<OrtIdentity, String> {
+        // Probe and retain `trusted` BEFORE calling `load` (`load_ort`) so that
+        // even if `ort::init_from` or `environment_committed` fails afterward,
+        // the FD whose `/proc/self/fd/<N>` name `probe_runtime` registered in
+        // glibc's link_map stays pinned open for the life of the process.
+        let (fd_path, _probed) =
+            probe_and_retain_trusted_in(retained, trusted, probe).map_err(|(fd_path, why)| {
+                scrub_fd_path(
+                    format!("cannot load ONNX Runtime from {}: {why}", fd_path.display()),
+                    &fd_path,
+                    path,
+                )
+            })?;
+        match load(&fd_path) {
+            Ok(mut identity) => {
+                identity.description = scrub_fd_path(identity.description, &fd_path, path);
+                Ok(identity)
+            }
+            Err(why) => Err(scrub_fd_path(why, &fd_path, path)),
+        }
+    }
+
+    fn load_ort_from_trusted(
+        path: &std::path::Path,
+        trusted: crate::trusted_lib::TrustedLibrary,
+    ) -> Result<OrtIdentity, String> {
+        load_ort_from_trusted_in(
+            retained_trusted_ort_libs(),
+            path,
+            trusted,
+            probe_runtime_detailed,
+            load_ort,
+        )
+    }
+
+    fn probe_trusted(
+        path: &std::path::Path,
+        trusted: crate::trusted_lib::TrustedLibrary,
+    ) -> Result<OrtIdentity, String> {
+        match probe_and_retain_trusted_in(
+            retained_trusted_ort_libs(),
+            trusted,
+            probe_runtime_detailed,
+        ) {
+            Ok((fd_path, mut identity)) => {
+                identity.description = scrub_fd_path(identity.description, &fd_path, path);
+                Ok(identity)
+            }
+            Err((fd_path, why)) => Err(scrub_fd_path(why, &fd_path, path)),
+        }
+    }
+
+    fn missing_explicit_ort_message(path: &std::path::Path) -> String {
+        format!(
+            "ORT_DYLIB_PATH points at {} which does not exist; the \
+             irlume packages install it at {} (Fedora) or {} \
+             (Debian/Ubuntu); sudo drops the variable, pass it with \
+             `sudo env ORT_DYLIB_PATH=...`",
+            path.display(),
+            PACKAGED_ORTS[0],
+            PACKAGED_ORTS[1]
+        )
+    }
+
+    fn path_under_root(root: &std::path::Path, abs_path: &str) -> std::path::PathBuf {
+        match abs_path.strip_prefix('/') {
+            Some(rel) => root.join(rel),
+            None => std::path::PathBuf::from(abs_path),
+        }
+    }
+
+    enum RootOrtSelection {
+        Trusted {
+            path: std::path::PathBuf,
+            trusted: crate::trusted_lib::TrustedLibrary,
+        },
+        ExplicitNotFound {
+            path: std::path::PathBuf,
+            message: String,
+        },
+        Refused {
+            path: std::path::PathBuf,
+            message: String,
+        },
+        NoneFound(String),
+    }
+
+    /// Select and pin a trusted ONNX Runtime candidate under `root` for root
+    /// processes. Never pre-filters candidates with symlink-following
+    /// `is_file()`, fails closed on any tampered candidate instead of skipping
+    /// it, and never falls back to bare-soname `dlopen("libonnxruntime.so")`.
+    fn select_root_ort_in(
+        root: &std::path::Path,
+        explicit: Option<&std::ffi::OsStr>,
+        expected_uid: u32,
+    ) -> RootOrtSelection {
+        if let Some(value) = explicit.filter(|value| !value.is_empty()) {
+            let path = std::path::PathBuf::from(value);
+            return match crate::trusted_lib::open_trusted_library_in(root, &path, expected_uid) {
+                Ok(trusted) => RootOrtSelection::Trusted { path, trusted },
+                Err(crate::trusted_lib::TrustedLibError::NotFound(_)) => {
+                    RootOrtSelection::ExplicitNotFound {
+                        message: missing_explicit_ort_message(&path),
+                        path,
+                    }
+                }
+                Err(crate::trusted_lib::TrustedLibError::Refused(message)) => {
+                    RootOrtSelection::Refused { path, message }
+                }
+            };
+        }
+
+        for raw in PACKAGED_ORTS.iter().chain(SYSTEM_ORTS.iter()) {
+            let path = path_under_root(root, raw);
+            match crate::trusted_lib::open_trusted_library_in(root, &path, expected_uid) {
+                Ok(trusted) => return RootOrtSelection::Trusted { path, trusted },
+                Err(crate::trusted_lib::TrustedLibError::NotFound(_)) => {}
+                Err(crate::trusted_lib::TrustedLibError::Refused(message)) => {
+                    return RootOrtSelection::Refused { path, message };
+                }
+            }
+        }
+
+        RootOrtSelection::NoneFound(format!(
+            "libonnxruntime.so was not found in trusted packaged ({}, {}) or system \
+             ({}, {}, {}) locations, and bare-soname dlopen(\"libonnxruntime.so\") is \
+             refused as root; install the irlume package's onnxruntime or set a trusted \
+             ORT_DYLIB_PATH",
+            PACKAGED_ORTS[0], PACKAGED_ORTS[1], SYSTEM_ORTS[0], SYSTEM_ORTS[1], SYSTEM_ORTS[2]
+        ))
+    }
+
+    #[cfg(test)]
+    fn load_ort_with_trust(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        expected_root_uid: Option<u32>,
+    ) -> Result<OrtIdentity, String> {
+        if let Some(expected_uid) = expected_root_uid {
+            let trusted = crate::trusted_lib::open_trusted_library_in(root, path, expected_uid)
+                .map_err(crate::trusted_lib::TrustedLibError::message)?;
+            return load_ort_from_trusted(path, trusted);
+        }
+        load_ort(path)
+    }
+
+    fn probe_candidate_path_in(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        expected_root_uid: Option<u32>,
+    ) -> Result<OrtIdentity, String> {
+        if let Some(expected_uid) = expected_root_uid {
+            let trusted = crate::trusted_lib::open_trusted_library_in(root, path, expected_uid)
+                .map_err(crate::trusted_lib::TrustedLibError::message)?;
+            return probe_trusted(path, trusted);
+        }
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
+        probe_runtime(&name)
+    }
+
+    fn resolve_and_load_ort_in(
+        root: &std::path::Path,
+        explicit: Option<&std::ffi::OsStr>,
+        expected_root_uid: Option<u32>,
+        load_trusted: impl FnOnce(
+            &std::path::Path,
+            crate::trusted_lib::TrustedLibrary,
+        ) -> Result<OrtIdentity, String>,
+        load_plain: impl FnOnce(&std::path::Path) -> Result<OrtIdentity, String>,
+    ) -> Result<OrtIdentity, String> {
+        if let Some(expected_uid) = expected_root_uid {
+            return match select_root_ort_in(root, explicit, expected_uid) {
+                RootOrtSelection::Trusted { path, trusted } => load_trusted(&path, trusted)
+                    .inspect(|identity| {
+                        irlume_common::dlog!(
+                            "onnxruntime {} loaded from {}",
+                            identity.description,
+                            path.display()
+                        );
+                    }),
+                RootOrtSelection::ExplicitNotFound { message, .. }
+                | RootOrtSelection::Refused { message, .. }
+                | RootOrtSelection::NoneFound(message) => Err(message),
+            };
+        }
+        if let Some(path) = configured_ort(explicit, |p| p.is_file()) {
+            // An explicit path that is not a file gets the actionable
+            // message rather than a load error about a missing file.
+            if !path.is_file() {
+                return Err(missing_explicit_ort_message(&path));
+            }
+            return load_plain(&path).inspect(|identity| {
+                irlume_common::dlog!(
+                    "onnxruntime {} loaded from {}",
+                    identity.description,
+                    path.display()
+                );
+            });
+        }
+        // No explicit path, no packaged copy (unprivileged caller): ask the
+        // system loader, through ort so acceptance and retention still apply.
+        load_plain(std::path::Path::new("libonnxruntime.so"))
+            .inspect(|identity| {
+                irlume_common::dlog!(
+                    "onnxruntime {} loaded via the system loader",
+                    identity.description
+                );
+            })
+            .map_err(|system_error| {
+                format!(
+                    "libonnxruntime.so was not loadable (no ORT_DYLIB_PATH, nothing \
+                     at {} or {}, and the system loader failed: {system_error}); \
+                     install the irlume package's onnxruntime or set ORT_DYLIB_PATH",
+                    PACKAGED_ORTS[0], PACKAGED_ORTS[1]
+                )
+            })
+    }
+
+    fn runtime_resolution_in(
+        root: &std::path::Path,
+        explicit: Option<&std::ffi::OsStr>,
+        expected_root_uid: Option<u32>,
+    ) -> (Option<std::path::PathBuf>, Result<String, String>) {
+        if let Some(expected_uid) = expected_root_uid {
+            return match select_root_ort_in(root, explicit, expected_uid) {
+                RootOrtSelection::Trusted { path, trusted } => {
+                    let verdict =
+                        probe_trusted(&path, trusted).map(|identity| identity.description);
+                    (Some(path), verdict)
+                }
+                RootOrtSelection::ExplicitNotFound { path, message }
+                | RootOrtSelection::Refused { path, message } => (Some(path), Err(message)),
+                RootOrtSelection::NoneFound(message) => (None, Err(message)),
+            };
+        }
+        let candidate = configured_ort(explicit, |p| p.is_file());
+        let verdict = match candidate.as_deref() {
+            Some(path) => {
+                probe_candidate_path_in(root, path, None).map(|identity| identity.description)
+            }
+            None => probe_runtime(c"libonnxruntime.so").map(|identity| identity.description),
+        };
+        (candidate, verdict)
+    }
+
     /// The verdict on the environment builder's `commit`: `Ok(value)` when
     /// irlume's builder is the one the crate took. Otherwise another
     /// environment was configured before the loader ran, and nothing says
@@ -748,45 +1183,13 @@ mod onnx {
         ORT_VERDICT
             .get_or_init(|| {
                 let explicit = std::env::var_os("ORT_DYLIB_PATH");
-                if let Some(path) = configured_ort(explicit.as_deref(), |p| p.is_file()) {
-                    // An explicit path that is not a file gets the actionable
-                    // message rather than a load error about a missing file.
-                    if !path.is_file() {
-                        return Err(format!(
-                            "ORT_DYLIB_PATH points at {} which does not exist; the \
-                             irlume packages install it at {} (Fedora) or {} \
-                             (Debian/Ubuntu); sudo drops the variable, pass it with \
-                             `sudo env ORT_DYLIB_PATH=...`",
-                            path.display(),
-                            PACKAGED_ORTS[0],
-                            PACKAGED_ORTS[1]
-                        ));
-                    }
-                    return load_ort(&path).inspect(|identity| {
-                        irlume_common::dlog!(
-                            "onnxruntime {} loaded from {}",
-                            identity.description,
-                            path.display()
-                        );
-                    });
-                }
-                // No explicit path, no packaged copy: ask the system loader,
-                // through ort so acceptance and retention still apply.
-                load_ort(std::path::Path::new("libonnxruntime.so"))
-                    .inspect(|identity| {
-                        irlume_common::dlog!(
-                            "onnxruntime {} loaded via the system loader",
-                            identity.description
-                        );
-                    })
-                    .map_err(|system_error| {
-                        format!(
-                            "libonnxruntime.so was not loadable (no ORT_DYLIB_PATH, nothing \
-                             at {} or {}, and the system loader failed: {system_error}); \
-                             install the irlume package's onnxruntime or set ORT_DYLIB_PATH",
-                            PACKAGED_ORTS[0], PACKAGED_ORTS[1]
-                        )
-                    })
+                resolve_and_load_ort_in(
+                    std::path::Path::new("/"),
+                    explicit.as_deref(),
+                    crate::trusted_lib::root_trust_uid(),
+                    load_ort_from_trusted,
+                    load_ort,
+                )
             })
             .as_ref()
             .map_err(|e| irlume_common::Error::Hardware(e.clone()))
@@ -832,15 +1235,11 @@ mod onnx {
     /// after models loaded costs nothing new.
     pub fn runtime_resolution() -> (Option<std::path::PathBuf>, Result<String, String>) {
         let explicit = std::env::var_os("ORT_DYLIB_PATH");
-        let candidate = configured_ort(explicit.as_deref(), |p| p.is_file());
-        let name = candidate
-            .as_deref()
-            .unwrap_or(std::path::Path::new("libonnxruntime.so"));
-        let verdict = match std::ffi::CString::new(name.as_os_str().as_encoded_bytes()) {
-            Ok(name) => probe_runtime(&name).map(|identity| identity.description),
-            Err(_) => Err(format!("{} contains a NUL byte", name.display())),
-        };
-        (candidate, verdict)
+        runtime_resolution_in(
+            std::path::Path::new("/"),
+            explicit.as_deref(),
+            crate::trusted_lib::root_trust_uid(),
+        )
     }
 
     /// Pin the session to the exact default CPU execution provider: register
@@ -4726,6 +5125,446 @@ mod onnx {
             assert!(
                 err.contains("exports no OrtGetApiBase"),
                 "expected the not-an-ONNX-Runtime refusal, got: {err}"
+            );
+        }
+
+        #[test]
+        fn root_trust_gate_refuses_untrusted_ort_paths_before_dlopen() {
+            use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let uid = std::fs::metadata(root).unwrap().uid();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let parent = root.join("opt/ort");
+            std::fs::create_dir_all(&parent).unwrap();
+            std::fs::set_permissions(root.join("opt"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let lib = parent.join("libonnxruntime.so");
+            std::fs::write(&lib, b"not-an-elf-binary").unwrap();
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+            // As root (expected_root_uid = Some(uid)), 0666 file is refused
+            // before dlopen runs on both the probe and load paths.
+            let err = probe_candidate_path_in(root, &lib, Some(uid)).unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+            let err = load_ort_with_trust(root, &lib, Some(uid)).unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+
+            // As root, a non-root owner is refused before dlopen runs.
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = probe_candidate_path_in(root, &lib, Some(uid.wrapping_add(1))).unwrap_err();
+            assert!(err.contains("owner uid"), "{err}");
+
+            // As root, a 0775 parent directory is refused before dlopen runs.
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let err = probe_candidate_path_in(root, &lib, Some(uid)).unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+
+            // As root, a symlink inside a writable directory is refused before dlopen.
+            let link = parent.join("link.so");
+            symlink(&lib, &link).unwrap();
+            let err = probe_candidate_path_in(root, &link, Some(uid)).unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Clean root-owned file passes the trust gate and reaches dlopen
+            // (which rejects the stub bytes as invalid ELF), and the error
+            // scrubs /proc/self/fd/<N> back to the requested path.
+            let err = probe_candidate_path_in(root, &lib, Some(uid)).unwrap_err();
+            assert!(!err.contains("refusing to dlopen"), "{err}");
+            assert!(!err.contains("/proc/self/fd/"), "{err}");
+            assert!(err.contains(&lib.display().to_string()), "{err}");
+
+            // Unprivileged callers (expected_root_uid = None) bypass the
+            // root-only gate and reach dlopen even on a 0666 file.
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let err = probe_candidate_path_in(root, &lib, None).unwrap_err();
+            assert!(!err.contains("refusing to dlopen"), "{err}");
+        }
+
+        #[test]
+        fn resolve_mapped_path_never_canonicalizes_stale_proc_fd() {
+            // Stale /proc/self/fd/7 from an earlier probe in glibc's link_map
+            // must NEVER be canonicalized: when asked_name is a live
+            // /proc/self/fd/11, canonicalize only /proc/self/fd/11.
+            let mut seen = Vec::new();
+            let mapped = resolve_mapped_path("/proc/self/fd/11", Some("/proc/self/fd/7"), |p| {
+                seen.push(p.to_path_buf());
+                Ok(PathBuf::from("/usr/lib/libonnxruntime.so.1.32.0"))
+            });
+            assert_eq!(seen, vec![PathBuf::from("/proc/self/fd/11")]);
+            assert_eq!(mapped, "/usr/lib/libonnxruntime.so.1.32.0");
+
+            // When asked_name is NOT a /proc/self/fd/ path, a stale
+            // /proc/self/fd/7 in dli_fname must not be dereferenced at all.
+            let mut called = false;
+            let mapped = resolve_mapped_path("libonnxruntime.so", Some("/proc/self/fd/7"), |_| {
+                called = true;
+                Ok(PathBuf::from("/etc/shadow"))
+            });
+            assert!(!called, "must never canonicalize stale /proc/self/fd/7");
+            assert_eq!(mapped, "libonnxruntime.so");
+
+            // Normal non-/proc/self/fd symlink path in dli_fname still
+            // canonicalizes normally.
+            let mut seen_normal = Vec::new();
+            let mapped = resolve_mapped_path(
+                "libonnxruntime.so",
+                Some("/usr/lib/libonnxruntime.so"),
+                |p| {
+                    seen_normal.push(p.to_path_buf());
+                    Ok(PathBuf::from("/usr/lib/libonnxruntime.so.1.32.0"))
+                },
+            );
+            assert_eq!(
+                seen_normal,
+                vec![PathBuf::from("/usr/lib/libonnxruntime.so")]
+            );
+            assert_eq!(mapped, "/usr/lib/libonnxruntime.so.1.32.0");
+        }
+
+        #[test]
+        fn root_ort_selection_refuses_tampered_packaged_path_and_bare_soname_fallback() {
+            use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let uid = std::fs::metadata(root).unwrap().uid();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // 1. With no packaged or system ORT present under root, root trust
+            // mode refuses bare-soname dlopen("libonnxruntime.so") and never
+            // invokes either loader.
+            let (cand, verdict) = runtime_resolution_in(root, None, Some(uid));
+            assert_eq!(cand, None);
+            let err = verdict.unwrap_err();
+            assert!(err.contains("bare-soname"), "{err}");
+
+            let load_err = resolve_and_load_ort_in(
+                root,
+                None,
+                Some(uid),
+                |_, _| panic!("must not invoke load_trusted when nothing found"),
+                |_| panic!("must not fall back to bare-soname load_plain as root"),
+            )
+            .unwrap_err();
+            assert!(load_err.contains("bare-soname"), "{load_err}");
+
+            // 2. Create a clean system library at /usr/lib/libonnxruntime.so
+            // (via soname symlink) AND a tampered 0666 packaged library at
+            // PACKAGED_ORTS[0]. Root trust mode must fail closed on the
+            // tampered packaged path instead of skipping it.
+            let sys_lib_dir = root.join("usr/lib");
+            for dir in [root.join("usr"), sys_lib_dir.clone()] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let sys_real = sys_lib_dir.join("libonnxruntime.so.1.32.0");
+            std::fs::write(&sys_real, b"not-an-elf-binary").unwrap();
+            std::fs::set_permissions(&sys_real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let sys_link = sys_lib_dir.join("libonnxruntime.so");
+            symlink("libonnxruntime.so.1.32.0", &sys_link).unwrap();
+
+            let pkg_path = path_under_root(root, PACKAGED_ORTS[0]);
+            for anc in [
+                root.join("usr/share"),
+                root.join("usr/share/irlume"),
+                root.join("usr/share/irlume/onnxruntime"),
+                root.join("usr/share/irlume/onnxruntime/lib"),
+            ] {
+                std::fs::create_dir_all(&anc).unwrap();
+                std::fs::set_permissions(&anc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(&pkg_path, b"tampered-ort").unwrap();
+            std::fs::set_permissions(&pkg_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+            let (cand, verdict) = runtime_resolution_in(root, None, Some(uid));
+            assert_eq!(cand.as_deref(), Some(pkg_path.as_path()));
+            let err = verdict.unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+
+            let load_err = resolve_and_load_ort_in(
+                root,
+                None,
+                Some(uid),
+                |_, _| panic!("must not load when tampered packaged path present"),
+                |_| panic!("must not call load_plain as root"),
+            )
+            .unwrap_err();
+            assert!(load_err.contains("group/world-writable"), "{load_err}");
+
+            // 3. Removing the tampered packaged path lets root trust mode
+            // select the clean /usr/lib/libonnxruntime.so symlink chain and
+            // pass a pinned TrustedLibrary to the loader (and scrub /proc/self/fd/
+            // in runtime_resolution_in's dlopen failure).
+            std::fs::remove_file(&pkg_path).unwrap();
+            let (cand, verdict) = runtime_resolution_in(root, None, Some(uid));
+            assert_eq!(cand.as_deref(), Some(sys_link.as_path()));
+            let err = verdict.unwrap_err();
+            assert!(!err.contains("refusing to dlopen"), "{err}");
+            assert!(!err.contains("/proc/self/fd/"), "{err}");
+            assert!(err.contains(&sys_link.display().to_string()), "{err}");
+
+            let mut loaded_path = None;
+            let ok = resolve_and_load_ort_in(
+                root,
+                None,
+                Some(uid),
+                |path, trusted| {
+                    loaded_path = Some(path.to_path_buf());
+                    assert!(trusted.fd_path().starts_with(PROC_SELF_FD_PREFIX));
+                    Ok(OrtIdentity {
+                        version: "1.32.0".to_string(),
+                        build_info: "test".to_string(),
+                        description: "1.32.0".to_string(),
+                    })
+                },
+                |_| panic!("must not call load_plain as root"),
+            )
+            .expect("clean system library passes root trust gate");
+            assert_eq!(loaded_path.as_deref(), Some(sys_link.as_path()));
+            assert_eq!(ok.version, "1.32.0");
+        }
+
+        #[test]
+        fn root_explicit_missing_ort_preserves_guidance_without_following_untrusted_dirs() {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let uid = std::fs::metadata(root).unwrap().uid();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Missing explicit path under trusted root preserves actionable guidance.
+            let missing = root.join("usr/share/missing/libonnxruntime.so");
+            let (cand, verdict) = runtime_resolution_in(root, Some(missing.as_os_str()), Some(uid));
+            assert_eq!(cand.as_deref(), Some(missing.as_path()));
+            let err = verdict.unwrap_err();
+            assert!(err.contains("which does not exist"), "{err}");
+            assert!(err.contains(PACKAGED_ORTS[0]), "{err}");
+
+            let load_err = resolve_and_load_ort_in(
+                root,
+                Some(missing.as_os_str()),
+                Some(uid),
+                |_, _| panic!("must not load missing explicit ORT"),
+                |_| panic!("must not call load_plain as root"),
+            )
+            .unwrap_err();
+            assert!(load_err.contains("which does not exist"), "{load_err}");
+            assert!(load_err.contains(PACKAGED_ORTS[0]), "{load_err}");
+
+            // Missing explicit path inside an untrusted 0775 directory is
+            // refused for trust violation rather than probing inside it.
+            let writable = root.join("writable");
+            std::fs::create_dir_all(&writable).unwrap();
+            std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let under_writable = writable.join("missing.so");
+            let (_, verdict) =
+                runtime_resolution_in(root, Some(under_writable.as_os_str()), Some(uid));
+            let err = verdict.unwrap_err();
+            assert!(err.contains("group/world-writable"), "{err}");
+        }
+
+        #[test]
+        fn trusted_ort_retention_pins_fd_reuses_same_fd_and_drops_on_failure() {
+            use std::collections::HashMap;
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            use std::sync::Mutex;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let uid = std::fs::metadata(root).unwrap().uid();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let lib_dir = root.join("usr/lib");
+            for dir in [root.join("usr"), lib_dir.clone()] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let lib = lib_dir.join("libonnxruntime.so");
+            std::fs::write(&lib, b"\x7fELFstub-ort").unwrap();
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let fake_identity = || OrtIdentity {
+                version: "1.32.0".to_string(),
+                build_info: "test".to_string(),
+                description: "1.32.0, mapped from /usr/lib/libonnxruntime.so".to_string(),
+            };
+
+            let cache = Mutex::new(HashMap::new());
+
+            // 1. An unmapped failed probe (dlopen failed or dlclose unloaded
+            // the DSO) must NOT retain the descriptor in the cache.
+            let trusted_fail =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let (_, fail_msg) = probe_and_retain_trusted_in(&cache, trusted_fail, |_| {
+                Err(ProbeFailure {
+                    message: "invalid ELF header".to_string(),
+                    still_mapped: false,
+                })
+            })
+            .unwrap_err();
+            assert_eq!(fail_msg, "invalid ELF header");
+            assert!(
+                cache.lock().unwrap().is_empty(),
+                "unmapped failed probe must drop TrustedLibrary instead of leaking into cache"
+            );
+
+            // 1b. A failed probe whose DSO stayed resident after dlclose (e.g.
+            // DF_1_NODELETE or an already-resident library) MUST retain the
+            // descriptor so `/proc/self/fd/<N>` cannot be recycled.
+            let resident_cache = Mutex::new(HashMap::new());
+            let trusted_resident =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let resident_fd = trusted_resident.raw_fd();
+            let resident_key = trusted_resident.dev_ino();
+            let (_, resident_msg) =
+                probe_and_retain_trusted_in(&resident_cache, trusted_resident, |_| {
+                    Err(ProbeFailure {
+                        message: "exports no OrtGetApiBase".to_string(),
+                        still_mapped: true,
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(resident_msg, "exports no OrtGetApiBase");
+            assert_eq!(resident_cache.lock().unwrap().len(), 1);
+            assert_eq!(
+                resident_cache.lock().unwrap()[&resident_key].raw_fd(),
+                resident_fd
+            );
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(resident_fd, libc::F_GETFD) } >= 0);
+            let probe_after_resident = std::fs::File::open(&lib).unwrap();
+            assert_ne!(
+                probe_after_resident.as_raw_fd(),
+                resident_fd,
+                "FD retained after resident dlclose must not be recyclable"
+            );
+            drop(probe_after_resident);
+
+            // 2. A successful probe retains the descriptor so its FD stays open
+            // and cannot be recycled by a subsequent open().
+            let trusted_ok = crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let key = trusted_ok.dev_ino();
+            let pinned_fd = trusted_ok.raw_fd();
+            let expected_fd_path = PathBuf::from(format!("{PROC_SELF_FD_PREFIX}{pinned_fd}"));
+            let (returned_path, _) = probe_and_retain_trusted_in(&cache, trusted_ok, |cstr| {
+                assert_eq!(cstr.to_str().unwrap(), expected_fd_path.to_str().unwrap());
+                Ok(fake_identity())
+            })
+            .expect("successful probe");
+            assert_eq!(returned_path, expected_fd_path);
+            assert_eq!(cache.lock().unwrap().len(), 1);
+
+            // Verify pinned_fd is still open and refers to the exact same inode.
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(pinned_fd, libc::F_GETFD) } >= 0);
+            let mut st: libc::stat =
+                // SAFETY: `libc::stat` is plain-old-data and overwritten by `fstat`.
+                unsafe { std::mem::zeroed() };
+            // SAFETY: `pinned_fd` is owned by `cache` and `st` is writable.
+            assert_eq!(unsafe { libc::fstat(pinned_fd, &mut st) }, 0);
+            assert_eq!((st.st_dev, st.st_ino), key);
+            let fresh_open = std::fs::File::open(&lib).unwrap();
+            assert_ne!(
+                fresh_open.as_raw_fd(),
+                pinned_fd,
+                "retained FD must not be recyclable by subsequent open()"
+            );
+            drop(fresh_open);
+
+            // 3. Repeated probes of the same (dev, ino) reuse the already-pinned
+            // FD and drop the newly opened duplicate without growing the cache.
+            let trusted_dup = crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            assert_ne!(trusted_dup.raw_fd(), pinned_fd);
+            let mut seen_on_repeat = None;
+            let (repeat_path, _) = probe_and_retain_trusted_in(&cache, trusted_dup, |cstr| {
+                seen_on_repeat = Some(cstr.to_str().unwrap().to_owned());
+                Ok(fake_identity())
+            })
+            .expect("repeated probe");
+            assert_eq!(
+                seen_on_repeat.as_deref(),
+                Some(expected_fd_path.to_str().unwrap())
+            );
+            assert_eq!(repeat_path, expected_fd_path);
+            {
+                let guard = cache.lock().unwrap();
+                assert_eq!(guard.len(), 1);
+                assert_eq!(guard[&key].raw_fd(), pinned_fd);
+            }
+
+            // 4. `load_ort_from_trusted_in` retains the FD on probe success even
+            // when the subsequent `load_ort` step fails (for example
+            // `environment_committed` rejecting an already-initialized env),
+            // and scrubs `/proc/self/fd/<N>` from the returned error.
+            let load_cache = Mutex::new(HashMap::new());
+            let trusted_load =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let load_fd = trusted_load.raw_fd();
+            let err = load_ort_from_trusted_in(
+                &load_cache,
+                &lib,
+                trusted_load,
+                |_| Ok(fake_identity()),
+                |fd_path| {
+                    Err(format!(
+                        "cannot initialize ONNX Runtime from {}: env taken",
+                        fd_path.display()
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(!err.contains(PROC_SELF_FD_PREFIX), "{err}");
+            assert!(err.contains(&lib.display().to_string()), "{err}");
+            assert_eq!(load_cache.lock().unwrap().len(), 1);
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(load_fd, libc::F_GETFD) } >= 0);
+        }
+
+        #[test]
+        fn dlclose_and_check_resident_detects_resident_vs_absent_libraries() {
+            // Exercise glibc dlopen(RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL)
+            // directly: libc.so.6 is always resident in this process so
+            // dlclose leaves it mapped, whereas an absent/unloaded path is not.
+            // SAFETY: c"libc.so.6" is a valid NUL-terminated C string.
+            let handle =
+                unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle.is_null(), "libc.so.6 must open");
+            // SAFETY: `handle` is a live non-null handle from `dlopen` above.
+            let still_resident = unsafe { dlclose_and_check_resident(handle, c"libc.so.6") };
+            assert!(
+                still_resident,
+                "resident libc.so.6 must report still_mapped = true after dlclose"
+            );
+
+            // SAFETY: c"libc.so.6" is a valid NUL-terminated C string.
+            let handle2 =
+                unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle2.is_null(), "libc.so.6 must open");
+            // SAFETY: `handle2` is a live non-null handle from `dlopen` above.
+            let absent_resident =
+                unsafe { dlclose_and_check_resident(handle2, c"/nonexistent/not-loaded.so") };
+            assert!(
+                !absent_resident,
+                "absent library must report still_mapped = false"
+            );
+
+            let resident_err = probe_runtime_detailed(c"libc.so.6").unwrap_err();
+            assert!(
+                resident_err.still_mapped,
+                "probe_runtime_detailed must report still_mapped = true for resident libc.so.6"
+            );
+            let absent_err = probe_runtime_detailed(c"/nonexistent/libonnxruntime.so").unwrap_err();
+            assert!(
+                !absent_err.still_mapped,
+                "probe_runtime_detailed must report still_mapped = false on dlopen failure"
             );
         }
 

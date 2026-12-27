@@ -12,6 +12,8 @@
 //! (the "identical images score 0.6" symptom). The `selftest align` gate exists
 //! to catch exactly that.
 
+use subtle::{Choice, ConditionallySelectable, ConstantTimeGreater};
+
 use crate::Landmarks5;
 
 /// Canonical ArcFace 5-point reference landmarks for a 112x112 chip
@@ -424,6 +426,117 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
         dot += a[i] * b[i];
     }
     dot.clamp(-1.0, 1.0)
+}
+
+/// Fixed-point Q15 scale factor (`i16::MAX`).
+pub const Q15_SCALE: i64 = 32_767;
+/// Fixed-point Q30 scale factor (`Q15_SCALE * Q15_SCALE`).
+pub const Q30_SCALE: i64 = Q15_SCALE * Q15_SCALE;
+/// Minimum clamped Q30 dot product (`-Q30_SCALE`).
+pub const Q30_MIN: i64 = -Q30_SCALE;
+/// Maximum supported embedding dimension for Q15 dot products (`|D| <= 4096 * 2^30 << i64::MAX`).
+pub const Q15_MAX_DIM: usize = 4096;
+
+/// In-memory Q15 (`i16`) quantized representation of a unit-norm embedding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q15Embedding(pub Vec<i16>);
+
+/// Quantize a finite unit-norm embedding into symmetric Q15 (`[-32767, 32767]`) coordinates.
+///
+/// Returns `None` if `unit` is empty or contains any non-finite (`NaN`/`Inf`) entry.
+/// Finite coordinates outside `[-1.0, 1.0]` are clamped before scaling.
+pub fn quantize_q15(unit: &[f32]) -> Option<Q15Embedding> {
+    if unit.is_empty() || unit.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let scale = Q15_SCALE as f64;
+    let coords = unit
+        .iter()
+        .map(|&v| {
+            let clamped = f64::from(v.clamp(-1.0, 1.0));
+            (clamped * scale).round() as i16
+        })
+        .collect();
+    Some(Q15Embedding(coords))
+}
+
+#[inline]
+fn ordered_u64(x: i64) -> u64 {
+    (x as u64) ^ (1u64 << 63)
+}
+
+/// Constant-time signed `a > b` comparison over `i64`.
+#[inline]
+pub fn ct_gt_i64(a: i64, b: i64) -> Choice {
+    ordered_u64(a).ct_gt(&ordered_u64(b))
+}
+
+/// Constant-time signed `a >= b` comparison over `i64`.
+#[inline]
+pub fn ct_ge_i64(a: i64, b: i64) -> Choice {
+    !ct_gt_i64(b, a)
+}
+
+/// Pure-integer Q30 dot product of two Q15 vectors, branchlessly clamped to `[Q30_MIN, Q30_SCALE]`.
+///
+/// Returns `Q30_MIN` on length mismatch or when `a.len() > Q15_MAX_DIM`.
+pub fn dot_q30(a: &[i16], b: &[i16]) -> i64 {
+    if a.len() != b.len() || a.len() > Q15_MAX_DIM {
+        return Q30_MIN;
+    }
+    let mut acc: i64 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc += i64::from(x) * i64::from(y);
+    }
+    let too_high = ct_gt_i64(acc, Q30_SCALE);
+    acc.conditional_assign(&Q30_SCALE, too_high);
+    let too_low = ct_gt_i64(Q30_MIN, acc);
+    acc.conditional_assign(&Q30_MIN, too_low);
+    acc
+}
+
+/// Convert the Q30 integer dot product of two Q15 embeddings to `f32` cosine similarity.
+pub fn cosine_q15(a: &[i16], b: &[i16]) -> f32 {
+    (dot_q30(a, b) as f64 / Q30_SCALE as f64) as f32
+}
+
+/// Map a floating-point cosine threshold `tau` to Q30, rounding up (`ceil`) so
+/// discretization never relaxes a threshold.
+///
+/// Non-finite inputs return unreachable `Q30_SCALE + 1` so matching fails closed.
+pub fn threshold_q30(tau: f32) -> i64 {
+    if !tau.is_finite() {
+        return Q30_SCALE + 1;
+    }
+    let scaled = (f64::from(tau) * (Q30_SCALE as f64)).ceil();
+    scaled.clamp((Q30_MIN - 1) as f64, (Q30_SCALE + 1) as f64) as i64
+}
+
+/// Scan every `(owner_idx, template)` without early exit and select the highest-scoring
+/// entry in constant time, preserving the first template on exact ties (`strict >`).
+///
+/// Returns `(best_score, best_owner_idx, has_winner)` where `has_winner` is `Choice(0)`
+/// when `templates` is empty.
+pub fn ct_select_best_q30(probe: &[i16], templates: &[(usize, &[i16])]) -> (i64, usize, Choice) {
+    let mut best_score: i64 = i64::MIN;
+    let mut best_owner: u64 = 0;
+    let mut has_winner = Choice::from(0u8);
+    let one = Choice::from(1u8);
+
+    for &(owner_idx, tmpl) in templates {
+        let score = dot_q30(probe, tmpl);
+        let is_better = ct_gt_i64(score, best_score);
+        best_score.conditional_assign(&score, is_better);
+        let owner_u64 = u64::try_from(owner_idx).unwrap_or(u64::MAX);
+        best_owner.conditional_assign(&owner_u64, is_better);
+        has_winner.conditional_assign(&one, is_better);
+    }
+
+    (
+        best_score,
+        usize::try_from(best_owner).unwrap_or(0),
+        has_winner,
+    )
 }
 
 /// Minimum paired 2D normalized landmark correspondences required to fit an
@@ -2198,5 +2311,142 @@ mod tests {
             .is_none(),
             "3-centroid subtraction must reject strong shear via bounded 4-DOF similarity"
         );
+    }
+
+    #[test]
+    fn q15_dot_product_matches_f32_cosine_within_analytical_bound() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || -> f32 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            // Map top 24 bits deterministically to [-1.0, 1.0].
+            let unit = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+            unit * 2.0 - 1.0
+        };
+
+        let mut sq_err_sum = 0.0f64;
+        let n_pairs = 1_000usize;
+        for pair_idx in 0..n_pairs {
+            let raw_a: Vec<f32> = (0..crate::EMBED_DIM).map(|_| next_f32()).collect();
+            let raw_b: Vec<f32> = (0..crate::EMBED_DIM).map(|_| next_f32()).collect();
+            let a = normalize_embedding(&raw_a).expect("non-zero unit vector a");
+            let b = normalize_embedding(&raw_b).expect("non-zero unit vector b");
+            let qa: Q15Embedding = quantize_q15(&a).expect("quantize a");
+            let qb: Q15Embedding = quantize_q15(&b).expect("quantize b");
+            assert_eq!(qa.0.len(), crate::EMBED_DIM);
+            assert_eq!(qb.0.len(), crate::EMBED_DIM);
+
+            let cos_f32 = cosine(&a, &b);
+            let cos_q15 = cosine_q15(&qa.0, &qb.0);
+            let abs_err = (f64::from(cos_q15) - f64::from(cos_f32)).abs();
+            assert!(
+                abs_err < 1.38e-3,
+                "pair {pair_idx}: |{cos_q15} - {cos_f32}| = {abs_err} >= 1.38e-3"
+            );
+            sq_err_sum += abs_err * abs_err;
+        }
+        let rms = (sq_err_sum / n_pairs as f64).sqrt();
+        assert!(rms < 3.5e-4, "RMS error {rms} >= 3.5e-4");
+    }
+
+    #[test]
+    fn q15_primitives_fail_closed_on_non_finite_length_mismatch_and_extreme_values() {
+        // 1. Non-finite or empty slices fail closed to None.
+        assert_eq!(quantize_q15(&[f32::NAN; 512]), None);
+        assert_eq!(quantize_q15(&[f32::INFINITY; 512]), None);
+        assert_eq!(quantize_q15(&[f32::NEG_INFINITY; 512]), None);
+        assert_eq!(quantize_q15(&[]), None);
+        let mut one_nan = vec![0.1f32; 512];
+        one_nan[255] = f32::NAN;
+        assert_eq!(quantize_q15(&one_nan), None);
+
+        // 2. Finite out-of-range coordinates clamp to [-32767, 32767].
+        let clamped = quantize_q15(&[2.5, -2.5, 1.0, -1.0, 0.0, -0.0]).expect("finite slice");
+        assert_eq!(clamped.0, vec![32_767, -32_767, 32_767, -32_767, 0, 0]);
+
+        // 3. dot_q30 length mismatch or > Q15_MAX_DIM fails closed to Q30_MIN,
+        //    and extreme in-range sums clamp cleanly to [Q30_MIN, Q30_SCALE].
+        let v512 = vec![100i16; 512];
+        let v256 = vec![100i16; 256];
+        assert_eq!(dot_q30(&v512, &v256), Q30_MIN);
+        assert_eq!(dot_q30(&v256, &v512), Q30_MIN);
+        assert_eq!(dot_q30(&v512, &[]), Q30_MIN);
+        let over_max = vec![1i16; Q15_MAX_DIM + 1];
+        assert_eq!(dot_q30(&over_max, &over_max), Q30_MIN);
+
+        let max_pos = vec![32_767i16; 512];
+        let max_neg = vec![-32_767i16; 512];
+        assert_eq!(dot_q30(&max_pos, &max_pos), Q30_SCALE);
+        assert_eq!(dot_q30(&max_pos, &max_neg), Q30_MIN);
+
+        let exact_max_dim = vec![1i16; Q15_MAX_DIM];
+        assert_eq!(dot_q30(&exact_max_dim, &exact_max_dim), Q15_MAX_DIM as i64);
+
+        // 4. threshold_q30 fails closed on non-finite values and never rounds down.
+        assert_eq!(threshold_q30(f32::NAN), Q30_SCALE + 1);
+        assert_eq!(threshold_q30(f32::INFINITY), Q30_SCALE + 1);
+        assert_eq!(threshold_q30(f32::NEG_INFINITY), Q30_SCALE + 1);
+        for tau in [-1.0f32, 0.0, 0.55, 0.635, 1.0] {
+            let t_q30 = threshold_q30(tau);
+            assert!(
+                (t_q30 as f64) / (Q30_SCALE as f64) >= f64::from(tau),
+                "tau={tau}: {t_q30} / {Q30_SCALE} < {tau}"
+            );
+        }
+
+        // 5. ct_gt_i64 and ct_ge_i64 exact across boundary values.
+        let vals = [i64::MIN, Q30_MIN, -1, 0, 1, Q30_SCALE, i64::MAX];
+        for &a in &vals {
+            for &b in &vals {
+                assert_eq!(bool::from(ct_gt_i64(a, b)), a > b, "gt({a}, {b})");
+                assert_eq!(bool::from(ct_ge_i64(a, b)), a >= b, "ge({a}, {b})");
+            }
+        }
+    }
+
+    #[test]
+    fn ct_select_best_q30_preserves_first_winner_on_ties_and_handles_empty() {
+        let probe = vec![8_192i16; 4];
+
+        // Empty slice -> (_, 0, Choice(0)).
+        let (_, empty_owner, empty_has_winner) = ct_select_best_q30(&probe, &[]);
+        assert_eq!(empty_owner, 0);
+        assert!(!bool::from(empty_has_winner));
+
+        // Multiple profiles with identical winning score -> selects FIRST owner index.
+        let tie_tmpl = vec![8_192i16; 4];
+        let low_tmpl = vec![1_000i16; 4];
+        let (tie_score, tie_owner, tie_has_winner) = ct_select_best_q30(
+            &probe,
+            &[
+                (2, &low_tmpl),
+                (5, &tie_tmpl),
+                (9, &tie_tmpl),
+                (1, &low_tmpl),
+            ],
+        );
+        assert_eq!(tie_score, dot_q30(&probe, &tie_tmpl));
+        assert_eq!(tie_owner, 5);
+        assert!(bool::from(tie_has_winner));
+
+        // Higher later profile -> selects later owner index with Choice(1).
+        let high_tmpl = vec![16_384i16; 4];
+        let (high_score, high_owner, high_has_winner) =
+            ct_select_best_q30(&probe, &[(5, &tie_tmpl), (2, &low_tmpl), (7, &high_tmpl)]);
+        assert_eq!(high_score, dot_q30(&probe, &high_tmpl));
+        assert_eq!(high_owner, 7);
+        assert!(bool::from(high_has_winner));
+
+        // Single profile hitting exact Q30_MIN still wins with Choice(1).
+        let min_probe = vec![32_767i16; 1];
+        let min_tmpl = vec![-32_767i16; 1];
+        let (min_score, min_owner, min_has_winner) =
+            ct_select_best_q30(&min_probe, &[(4, &min_tmpl), (8, &min_tmpl)]);
+        assert_eq!(min_score, Q30_MIN);
+        assert_eq!(min_owner, 4);
+        assert!(bool::from(min_has_winner));
     }
 }

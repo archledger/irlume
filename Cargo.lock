@@ -1160,6 +1160,7 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2 0.11.3",
+ "subtle",
 ]
 
 [[package]]
@@ -1332,6 +1333,7 @@ dependencies = [
  "ort",
  "rustfft",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

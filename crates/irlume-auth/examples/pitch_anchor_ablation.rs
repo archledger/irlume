@@ -137,7 +137,7 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
             let need = (w as usize)
                 .checked_mul(h as usize)
                 .ok_or_else(|| format!("{}: dimension overflow", path.display()))?;
-            if bytes.len() < off + need {
+            if bytes.len().saturating_sub(off) < need {
                 return Err(format!("{}: truncated P5 payload", path.display()));
             }
             let mut rgb = Vec::with_capacity(need * 3);
@@ -153,7 +153,7 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
                 .checked_mul(h as usize)
                 .and_then(|px| px.checked_mul(3))
                 .ok_or_else(|| format!("{}: dimension overflow", path.display()))?;
-            if bytes.len() < off + need {
+            if bytes.len().saturating_sub(off) < need {
                 return Err(format!("{}: truncated P6 payload", path.display()));
             }
             let spectrum = infer_spectrum(path).unwrap_or(Spectrum::Rgb);

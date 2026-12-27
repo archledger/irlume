@@ -171,7 +171,7 @@ pub struct Pose3D {
 /// Returns `0` for non-finite inputs or angles at or beyond `+-90` degrees.
 #[must_use]
 pub fn ofiq_pose_score(angle_deg: f32) -> u8 {
-    if !angle_deg.is_finite() {
+    if !angle_deg.is_finite() || angle_deg.abs() >= 90.0 {
         return 0;
     }
     let c = f64::from(angle_deg).to_radians().cos().max(0.0);
@@ -1348,6 +1348,7 @@ mod tests {
         assert_eq!(ofiq_pose_score(90.0), 0);
         assert_eq!(ofiq_pose_score(-90.0), 0);
         assert_eq!(ofiq_pose_score(120.0), 0);
+        assert_eq!(ofiq_pose_score(360.0), 0);
         assert_eq!(ofiq_pose_score(f32::NAN), 0);
         assert_eq!(ofiq_pose_score(f32::INFINITY), 0);
         assert_eq!(ofiq_pose_score(f32::NEG_INFINITY), 0);

@@ -134,7 +134,7 @@ pushing a uniform impostor distribution `u_{S^511}` through `x -> (x W) / ||x W|
 induces an Angular Central Gaussian (ACG) pushforward density whose Jacobian
 concentrates unrelated impostors around the enrolled user's RGB centroid
 `mu_B` (`+34` to `+50` log-density, a `10^14` to `10^21`-fold local density
-spike). That hub explains the ~2x Tufts FAR inflation measured in ADR-0016
+spike). That hub explains the 1.36x-1.50x Tufts FAR inflation measured in ADR-0016
 (`6.60e-5` best-of-N and `7.30e-5` centroid at `0.635` vs `4.86e-5` uncalibrated
 at `0.60`). Constraining cross-spectral calibration strictly to `R in SO(512)`
 (`R^T R = I`, `det R = +1`) guarantees `||x R||_2 = 1` and `|det R| = 1`, so

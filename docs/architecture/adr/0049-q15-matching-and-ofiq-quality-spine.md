@@ -94,16 +94,16 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
   into `FaceScan`, `SecondaryStore`, or `schemas/machine-api-v1.schema.json` in
   Phase 1) over the normalized 256-bin BT.601 luma histogram (or raw grey for
   `ch == 1`) inside the inner-face mask:
-  - `ofiq_luminance_mean_q`: `round(100 * sig(mu, 0.2, 0.05) * (1 - sig(mu, 0.8, 0.05)))`
+  - `luminance_mean_q` (via `ofiq_luminance_mean_q`): `round(100 * sig(mu, 0.2, 0.05) * (1 - sig(mu, 0.8, 0.05)))`
     where `sig(x, x0, w) = 1 / (1 + exp((x0 - x) / w))`;
-  - `ofiq_luminance_var_q`: `round(100 * sin((60 * var / (60 * var + 1)) * pi))`;
-  - `ofiq_under_exposure_q`: `round(120 * (0.832 - sig(r_under, 0.92, 0.05)))`
+  - `luminance_var_q` (via `ofiq_luminance_var_q`): `round(100 * sin((60 * var / (60 * var + 1)) * pi))`;
+  - `under_exposure_q` (via `ofiq_under_exposure_q`): `round(120 * (0.832 - sig(r_under, 0.92, 0.05)))`
     for luma fraction `r_under` in `[0, 25]`;
-  - `ofiq_over_exposure_q`: `round(clamp(1 / (r_over + 0.01), 0, 100))` for
+  - `over_exposure_q` (via `ofiq_over_exposure_q`): `round(clamp(1 / (r_over + 0.01), 0, 100))` for
     luma fraction `r_over` in `[247, 255]`;
-  - `ofiq_dynamic_range_q`: `round(clamp(12.5 * H, 0, 100))` over Shannon
+  - `dynamic_range_q` (via `ofiq_dynamic_range_q`): `round(clamp(12.5 * H, 0, 100))` over Shannon
     entropy `H = -sum h_i log2(h_i)`;
-  - `ofiq_illumination_uniformity_q`: `round(clamp(100 * overlap^0.3, 0, 100))`
+  - `illumination_uniformity_q` (via `ofiq_illumination_uniformity_q`): `round(clamp(100 * overlap^0.3, 0, 100))`
     from left/right cheek (LMZ/RMZ) histogram intersection;
   - Multi-scale focus (`sharpness_lap_k1_mean`, `sharpness_lap_k3_mean`,
     `sharpness_lap_k5_mean`, `sharpness_sobel_mean`) on a 3x3 Gaussian-smoothed

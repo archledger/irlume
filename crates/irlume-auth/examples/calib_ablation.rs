@@ -645,6 +645,20 @@ fn parse_args() -> Result<(Mode, Vec<usize>), String> {
     }
 }
 
+fn update_tufts_far_0635_gate(
+    arm_name: &str,
+    tau: f32,
+    tufts_ok: bool,
+    tufts_far_0635_pass: &mut bool,
+) {
+    if (tau - 0.635).abs() < 1e-4
+        && (arm_name.starts_with("iso_") || arm_name.starts_with("combined_rescue_"))
+        && !tufts_ok
+    {
+        *tufts_far_0635_pass = false;
+    }
+}
+
 fn print_arm_rows(
     n_enroll: usize,
     regime: &str,
@@ -659,9 +673,7 @@ fn print_arm_rows(
         let frr = bucket.frr_at(tau);
         let far = bucket.far_at(tau);
         let tufts_ok = far.is_finite() && far <= TUFTS_FAR_LIMIT;
-        if (tau - 0.635).abs() < 1e-4 && arm_name.starts_with("iso_") && !tufts_ok {
-            *tufts_far_0635_pass = false;
-        }
+        update_tufts_far_0635_gate(arm_name, tau, tufts_ok, tufts_far_0635_pass);
         println!(
             "{n_enroll},{regime},{theta_label},{arm_name},{},{},{mg:.6},{mi:.6},{tau:.3},{frr:.6},{far:.8},{tufts_ok}",
             bucket.genuine.len(),
@@ -875,5 +887,27 @@ mod tests {
         assert_eq!(loaded[0].identity, "alice");
         assert_eq!(loaded[0].condition, "lowlight");
         assert!((loaded[0].rgb_emb[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tufts_far_0635_gate_catches_failing_combined_rescue_arm() {
+        let mut gate_ok = true;
+        update_tufts_far_0635_gate("ridge_best_of_n", 0.635, false, &mut gate_ok);
+        assert!(
+            gate_ok,
+            "non-isometric baseline should not trip iso/rescue gate"
+        );
+
+        update_tufts_far_0635_gate("combined_rescue_best_of_n", 0.600, false, &mut gate_ok);
+        assert!(gate_ok, "threshold 0.600 should not trip 0.635 gate");
+
+        update_tufts_far_0635_gate("combined_rescue_centroid", 0.635, true, &mut gate_ok);
+        assert!(gate_ok, "passing combined_rescue arm should keep gate true");
+
+        update_tufts_far_0635_gate("combined_rescue_best_of_n", 0.635, false, &mut gate_ok);
+        assert!(
+            !gate_ok,
+            "failing combined_rescue arm at 0.635 must fail gate"
+        );
     }
 }

@@ -325,8 +325,8 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
 }
 
 const DISASSEMBLY_AUDIT_CMDS: [&str; 2] = [
-    "cargo build --release --locked -p irlume-auth --example q15_parity_audit && objdump -d -C target/release/examples/q15_parity_audit | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
-    "cargo objdump --release --locked -p irlume-auth --example q15_parity_audit -- -d -C | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
+    "CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked -p irlume-auth --example q15_parity_audit && objdump -d -C target/release/examples/q15_parity_audit | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
+    "CARGO_PROFILE_RELEASE_STRIP=none cargo objdump --release --locked -p irlume-auth --example q15_parity_audit -- -d -C | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
 ];
 
 fn print_usage() {

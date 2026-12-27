@@ -1025,7 +1025,8 @@ pub fn fit_isometric(ir: &[Vec<f32>], rgb: &[Vec<f32>]) -> Option<IsometricCalib
 /// Fit an exact `SO(d)` isometric IR-to-RGB calibration with explicit primary
 /// and secondary principal-angle caps (in radians).
 ///
-/// Both caps must be finite and within `[0.0, MAX_PRIMARY_ANGLE_RAD]`.
+/// Both caps must be finite and within `[0.0, MAX_PRIMARY_ANGLE_RAD]`, with
+/// `max_secondary_rad <= max_primary_rad`.
 /// Returns `None` if pair count is outside `[MIN_FIT_PAIRS, MAX_FIT_PAIRS]`,
 /// dimensions mismatch, any entry is non-finite, any input vector has norm
 /// below `1e-6`, or the IR and RGB spherical means are nearly antipodal
@@ -1041,6 +1042,7 @@ pub fn fit_isometric_with_caps(
         || !max_secondary_rad.is_finite()
         || !(0.0..=MAX_PRIMARY_ANGLE_RAD).contains(&max_primary_rad)
         || !(0.0..=MAX_PRIMARY_ANGLE_RAD).contains(&max_secondary_rad)
+        || max_secondary_rad > max_primary_rad
     {
         return None;
     }
@@ -1112,7 +1114,12 @@ impl IsometricCalibration {
                 if (norm_f32_widened(u1) - 1.0).abs() > VALID_GEO_TOL {
                     return false;
                 }
-                if *sin_theta != 0.0 && (norm_f32_widened(u2) - 1.0).abs() > VALID_GEO_TOL {
+                let u2_norm = norm_f32_widened(u2);
+                if *sin_theta != 0.0 {
+                    if (u2_norm - 1.0).abs() > VALID_GEO_TOL {
+                        return false;
+                    }
+                } else if u2_norm > VALID_GEO_TOL && (u2_norm - 1.0).abs() > VALID_GEO_TOL {
                     return false;
                 }
                 if dot_f32_widened(u1, u2).abs() > VALID_GEO_TOL {
@@ -1867,6 +1874,7 @@ mod tests {
         assert!(fit_isometric_with_caps(&same[..5], &same[..5], 2.0, 0.5).is_none());
         assert!(fit_isometric_with_caps(&same[..5], &same[..5], 1.0, -0.1).is_none());
         assert!(fit_isometric_with_caps(&same[..5], &same[..5], 1.0, 2.0).is_none());
+        assert!(fit_isometric_with_caps(&same[..5], &same[..5], 0.3, 0.5).is_none());
 
         // 4. Out-of-range pair counts and mismatched dimensions return None.
         assert!(fit_isometric(&same[..2], &same[..2]).is_none());
@@ -1951,6 +1959,17 @@ mod tests {
             assert!(!g.is_valid(4), "bad_geo[{idx}] should be invalid");
             assert!(g.apply(&probe).is_none(), "bad_geo[{idx}] should not apply");
         }
+
+        let tampered_huge_u2 = IsometricCalibration::GeodesicTransportV1 {
+            u1: vec![1.0, 0.0, 0.0, 0.0],
+            u2: vec![0.0, 1e19, 0.0, 0.0],
+            cos_theta: 0.99996,
+            sin_theta: 0.0,
+            theta_rad: 0.0,
+            fitted_pairs: 5,
+        };
+        assert!(!tampered_huge_u2.is_valid(4));
+        assert!(tampered_huge_u2.apply(&[0.0, 1.0, 0.0, 0.0]).is_none());
 
         // Valid ProcrustesSubspaceV1 (90 deg rotation in plane (0, 1)).
         let valid_proc = IsometricCalibration::ProcrustesSubspaceV1 {

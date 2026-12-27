@@ -134,7 +134,7 @@ fn load_pnm_frame(path: &Path) -> Result<(Vec<u8>, u32, u32, usize), String> {
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(ch))
         .ok_or_else(|| format!("{}: image dimensions overflow", path.display()))?;
-    if bytes.len() < off + need {
+    if bytes.len().saturating_sub(off) < need {
         return Err(format!("{}: truncated PNM pixel payload", path.display()));
     }
     Ok((bytes[off..off + need].to_vec(), w, h, ch))

@@ -591,7 +591,7 @@ fn sync_after_change(path: &Path) -> Result<(), WriteError> {
 ///
 /// `None` means it does not exist, which is a legitimate state: apply removes an
 /// override it created, and rollback recreates a file that was absent.
-pub(super) type TargetState = Option<(u64, u64)>;
+pub(crate) type TargetState = Option<(u64, u64)>;
 
 /// Establish that a PAM path is something irlume may replace, and identify it.
 ///
@@ -618,7 +618,7 @@ pub(super) type TargetState = Option<(u64, u64)>;
 /// replacement can in principle wear the identity of what it replaced. irlume's
 /// own paths cannot collide here because they hold the PAM lock; against an
 /// external writer this narrows the window rather than closing it.
-pub(super) fn inspect_target(path: &Path) -> Result<TargetState, String> {
+pub(crate) fn inspect_target(path: &Path) -> Result<TargetState, String> {
     use std::os::unix::fs::MetadataExt as _;
     Ok(target_metadata(path)?.map(|meta| (meta.dev(), meta.ino())))
 }
@@ -934,7 +934,7 @@ fn read_with_metadata(path: &Path) -> Result<(Vec<u8>, std::fs::Metadata), Strin
 
 /// A PAM write or removal that did not complete.
 #[derive(Debug)]
-pub(super) struct WriteError {
+pub(crate) struct WriteError {
     pub(super) message: String,
     /// The file had already been replaced or removed when this failed: only
     /// making that durable was left, so the change is irlume's. Otherwise
@@ -975,22 +975,28 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), WriteError> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), WriteError> {
     write_atomic_inner(path, contents, Attrs::Carried, Expect::Any, &|| Ok(()))
 }
 
-/// Publish a root-only generated PAM view without a world-readable interval.
-pub(super) fn write_private_checked(
+/// Publish a private generated PAM view without a world-readable interval,
+/// asserting target owner `(uid, gid)` (`(0, 0)` in production; explicit owner
+/// in unprivileged unit tests).
+pub(super) fn write_private_checked_as(
     path: &Path,
     contents: &str,
     expected: Option<&str>,
     label: Option<&[u8]>,
+    uid: u32,
+    gid: u32,
 ) -> Result<(), WriteError> {
-    write_private_bytes_checked(
+    write_private_bytes_checked_as(
         path,
         contents.as_bytes(),
         expected.map(str::as_bytes),
         label,
+        uid,
+        gid,
     )
 }
 
@@ -1001,11 +1007,22 @@ pub(super) fn write_private_bytes_checked(
     expected: Option<&[u8]>,
     label: Option<&[u8]>,
 ) -> Result<(), WriteError> {
+    write_private_bytes_checked_as(path, contents, expected, label, 0, 0)
+}
+
+fn write_private_bytes_checked_as(
+    path: &Path,
+    contents: &[u8],
+    expected: Option<&[u8]>,
+    label: Option<&[u8]>,
+    uid: u32,
+    gid: u32,
+) -> Result<(), WriteError> {
     let expect = expected.map_or(Expect::Absent, Expect::Bytes);
     write_atomic_prepared(
         path,
         contents,
-        Attrs::Given((0o600, 0, 0)),
+        Attrs::Given((0o600, uid, gid)),
         expect,
         &|| Ok(()),
         &|file| {

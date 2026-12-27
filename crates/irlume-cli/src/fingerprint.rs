@@ -7,7 +7,7 @@
 //! `enable` also records the active method so the daemon disables face and lets
 //! pam_fprintd drive. Ported from linhello.
 
-use irlume_common::platform::{distro_family, DistroFamily};
+use irlume_common::platform::{distro_family, DistroFamily, SystemCommand};
 use irlume_core::policy::{self, Method};
 use irlume_fingerprint as fp;
 use std::process::{Command, ExitCode};
@@ -134,14 +134,35 @@ fn enroll_one(user: &str) -> bool {
         eprintln!("[fingerprint] no fingerprint reader detected");
         return false;
     }
-    let Some(finger) = fp::free_finger(user) else {
-        eprintln!("[fingerprint] all 10 fingers are already enrolled for '{user}'");
-        return false;
+    enroll_one_with(user, fp::free_finger, fp::enroll_finger)
+}
+
+/// Core of [`enroll_one`] with slot selection and enrollment injectable so
+/// listing failures can be pinned without touching a real reader.
+fn enroll_one_with(
+    user: &str,
+    select_free: impl FnOnce(&str) -> Result<Option<&'static str>, fp::ListError>,
+    enroll: impl FnOnce(&str, &str) -> fp::EnrollOutcome,
+) -> bool {
+    let finger = match select_free(user) {
+        Ok(Some(finger)) => finger,
+        Ok(None) => {
+            eprintln!("[fingerprint] all 10 fingers are already enrolled for '{user}'");
+            return false;
+        }
+        Err(fp::ListError::NoDevice) => {
+            eprintln!("[fingerprint] fprintd reports no reader");
+            return false;
+        }
+        Err(fp::ListError::Error(e)) => {
+            eprintln!("[fingerprint] cannot check enrolled fingers: {e}");
+            return false;
+        }
     };
     println!(
         "[fingerprint] enrolling '{finger}' for '{user}': place and lift your finger as prompted…"
     );
-    match fp::enroll_finger(user, finger) {
+    match enroll(user, finger) {
         fp::EnrollOutcome::Enrolled => {
             println!("[fingerprint] ✓ enrolled '{finger}'");
             true
@@ -152,6 +173,30 @@ fn enroll_one(user: &str) -> bool {
         }
         fp::EnrollOutcome::Failed(e) => {
             eprintln!("[fingerprint] enroll failed: {e}");
+            false
+        }
+    }
+}
+
+/// Ensure `user` has an enrolled print before `enable` wires PAM. Listing
+/// failures stop the command instead of pretending nothing is enrolled.
+fn ensure_enrolled_for_enable(
+    user: &str,
+    check_enrolled: impl FnOnce(&str) -> Result<bool, fp::ListError>,
+    enroll: impl FnOnce(&str) -> bool,
+) -> bool {
+    match check_enrolled(user) {
+        Ok(true) => true,
+        Ok(false) => {
+            println!("[fingerprint] no finger enrolled yet; enrolling one now");
+            enroll(user)
+        }
+        Err(fp::ListError::NoDevice) => {
+            eprintln!("[fingerprint] fprintd reports no reader");
+            false
+        }
+        Err(fp::ListError::Error(e)) => {
+            eprintln!("[fingerprint] cannot check enrolled fingers: {e}");
             false
         }
     }
@@ -340,24 +385,92 @@ fn wire_omarchy(user: &str) -> bool {
             return false;
         }
     };
-    let mut ok = true;
+    let has_enrolled = match fp::has_enrollment(user) {
+        Ok(enrolled) => enrolled,
+        Err(e) => {
+            eprintln!("[fingerprint] omarchy: cannot check enrolled fingers: {e}");
+            return false;
+        }
+    };
+    // Plan and validate every target before writing so a line continuation or
+    // symlink/hardlink target on one file never strands a partial edit on the
+    // other.
+    enum PlannedOmarchyEdit {
+        Update(String, String),
+        CreatePolkit(String),
+        AlreadyWired,
+        Skipped,
+    }
+    let mut edits: Vec<(&str, PlannedOmarchyEdit)> = Vec::new();
+    let mut plan_ok = true;
     for name in ["sudo", "polkit-1"] {
         let path = format!("{PAM_DIR}/{name}");
         match std::fs::read_to_string(&path) {
             Ok(content) => match omarchy_wire_stack(&content) {
-                Some(next) => {
-                    if write_pam_edit(&path, &next) {
-                        println!("[fingerprint] omarchy: wired fingerprint into {name} (backup: {name}.pre-irlume)");
+                Ok(Some(next)) => {
+                    let bak = format!("{path}{}", crate::pamwire::BACKUP);
+                    if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&path)) {
+                        eprintln!("[fingerprint] omarchy: {e}");
+                        plan_ok = false;
+                    } else if let Err(e) =
+                        crate::pamwire::inspect_target(std::path::Path::new(&bak))
+                    {
+                        eprintln!("[fingerprint] omarchy: {e}");
+                        plan_ok = false;
                     } else {
-                        eprintln!("[fingerprint] omarchy: could not write {path}");
-                        ok = false;
+                        edits.push((name, PlannedOmarchyEdit::Update(path, next)));
                     }
                 }
-                None => {
-                    println!("[fingerprint] omarchy: {name} already carries the fingerprint lines")
+                Ok(None) => edits.push((name, PlannedOmarchyEdit::AlreadyWired)),
+                Err(reason) => {
+                    eprintln!("[fingerprint] omarchy: refusing {path}: {reason}");
+                    plan_ok = false;
                 }
             },
-            Err(_) if name == "polkit-1" => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "polkit-1" => {
+                if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&path)) {
+                    eprintln!("[fingerprint] omarchy: {e}");
+                    plan_ok = false;
+                } else {
+                    edits.push((name, PlannedOmarchyEdit::CreatePolkit(path)));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                edits.push((name, PlannedOmarchyEdit::Skipped));
+            }
+            Err(e) => {
+                eprintln!("[fingerprint] omarchy: could not read {path}: {e}");
+                plan_ok = false;
+            }
+        }
+    }
+    let lane = format!("{PAM_DIR}/omarchy-lock-fingerprint");
+    if has_enrolled {
+        if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&lane)) {
+            eprintln!("[fingerprint] omarchy: {e}");
+            plan_ok = false;
+        }
+    }
+    if !plan_ok {
+        return false;
+    }
+    let mut ok = true;
+    for (name, edit) in edits {
+        if !ok {
+            break;
+        }
+        match edit {
+            PlannedOmarchyEdit::Update(path, next) => {
+                if write_pam_edit(&path, &next) {
+                    println!(
+                        "[fingerprint] omarchy: wired fingerprint into {name} (backup: {name}.pre-irlume)"
+                    );
+                } else {
+                    eprintln!("[fingerprint] omarchy: could not write {path}");
+                    ok = false;
+                }
+            }
+            PlannedOmarchyEdit::CreatePolkit(path) => {
                 // omarchy's script creates a minimal polkit-1 in this case;
                 // same bytes here, so the stacks converge either way.
                 if write_pam_edit(&path, OMARCHY_MINIMAL_POLKIT) {
@@ -367,14 +480,20 @@ fn wire_omarchy(user: &str) -> bool {
                     ok = false;
                 }
             }
-            Err(_) => println!("[fingerprint] omarchy: no {name} stack on this machine; skipped"),
+            PlannedOmarchyEdit::AlreadyWired => {
+                println!("[fingerprint] omarchy: {name} already carries the fingerprint lines");
+            }
+            PlannedOmarchyEdit::Skipped => {
+                println!("[fingerprint] omarchy: no {name} stack on this machine; skipped");
+            }
         }
     }
     // The lock lane: upstream creates it exactly when fingers are enrolled
     // and REMOVES it otherwise, so the lock plugin can key on its existence.
-    let lane = format!("{PAM_DIR}/omarchy-lock-fingerprint");
-    if fp::has_enrollment(user) {
-        match std::fs::write(&lane, OMARCHY_LOCK_LANE) {
+    // Skip writing the lane if an earlier stack edit failed so we do not
+    // advertise a half-wired setup.
+    if ok && has_enrolled {
+        match write_omarchy_lane(&lane) {
             Ok(()) => println!(
                 "[fingerprint] omarchy: lock lane {lane} written (the omarchy lock picks it up)"
             ),
@@ -383,12 +502,33 @@ fn wire_omarchy(user: &str) -> bool {
                 ok = false;
             }
         }
-    } else {
+    } else if ok {
         println!(
             "[fingerprint] omarchy: no enrolled fingers, lock lane left absent (upstream behavior)"
         );
     }
     ok
+}
+
+/// Write `/etc/pam.d/omarchy-lock-fingerprint` through pamwire's atomic,
+/// symlink/hardlink-refusing writer.
+fn write_omarchy_lane(path: &str) -> Result<(), String> {
+    crate::pamwire::write_atomic(std::path::Path::new(path), OMARCHY_LOCK_LANE)
+        .map_err(String::from)
+}
+
+/// Remove `/etc/pam.d/omarchy-lock-fingerprint` only when it is a single-link
+/// regular file, refusing symlinks, hardlinks, and non-regular files.
+fn remove_omarchy_lane(path: &str) -> Result<bool, String> {
+    let target = std::path::Path::new(path);
+    match crate::pamwire::inspect_target(target)? {
+        None => Ok(false),
+        Some(_) => match std::fs::remove_file(target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        },
+    }
 }
 
 /// Reverse [`wire_omarchy`]: strip the pair from both stacks and remove the
@@ -419,9 +559,9 @@ fn unwire_omarchy() -> bool {
         }
     }
     let lane = format!("{PAM_DIR}/omarchy-lock-fingerprint");
-    match std::fs::remove_file(&lane) {
-        Ok(()) => println!("[fingerprint] omarchy: lock lane removed"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    match remove_omarchy_lane(&lane) {
+        Ok(true) => println!("[fingerprint] omarchy: lock lane removed"),
+        Ok(false) => {}
         Err(e) => {
             eprintln!("[fingerprint] omarchy: could not remove the lock lane: {e}");
             ok = false;
@@ -452,20 +592,28 @@ fn unwire_omarchy() -> bool {
 /// failure.
 fn write_pam_edit(path: &str, next: &str) -> bool {
     let target = std::path::Path::new(path);
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => {
-            if let Err(e) = crate::pamwire::backup(target) {
-                eprintln!("[fingerprint] {e}");
-                return false;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    // Refuse symlinks, non-regular files and hardlinks BEFORE creating a
+    // `.pre-irlume` copy so a refused target never leaves a backup behind.
+    let existing = match crate::pamwire::inspect_target(target) {
+        Ok(state) => state,
         Err(e) => {
-            eprintln!("[fingerprint] stat {path}: {e}");
+            eprintln!("[fingerprint] {e}");
+            return false;
+        }
+    };
+    if existing.is_some() {
+        if let Err(e) = crate::pamwire::backup(target) {
+            eprintln!("[fingerprint] {e}");
             return false;
         }
     }
-    irlume_common::write_atomic_preserving(target, next.as_bytes(), 0o644).is_ok()
+    match crate::pamwire::write_atomic(target, next) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[fingerprint] {e}");
+            false
+        }
+    }
 }
 
 fn enable(user: &str, args: &[String]) -> ExitCode {
@@ -481,20 +629,19 @@ fn enable(user: &str, args: &[String]) -> ExitCode {
     // `--fingerprint-only` forces the old fingerprint-only mode (face disabled).
     let fingerprint_only = args.iter().any(|a| a == "--fingerprint-only");
     let coexist = !fingerprint_only && crate::caps().rgb;
-    // Enroll a finger first if the user has none.
-    if !fp::has_enrollment(user) {
-        println!("[fingerprint] no finger enrolled yet; enrolling one now");
-        if !enroll_one(user) {
-            return ExitCode::FAILURE;
-        }
+    // Enroll a finger first if the user has none; refuse if listing fails.
+    if !ensure_enrolled_for_enable(user, fp::has_enrollment, enroll_one) {
+        return ExitCode::FAILURE;
     }
     // Wire pam_fprintd into the auth stacks, per distro.
     let wired = match distro_family() {
         DistroFamily::Fedora => {
-            run_cmd("authselect", &["enable-feature", "with-fingerprint"])
-                && run_cmd("authselect", &["apply-changes"])
+            run_cmd(
+                SystemCommand::Authselect,
+                &["enable-feature", "with-fingerprint"],
+            ) && run_cmd(SystemCommand::Authselect, &["apply-changes"])
         }
-        DistroFamily::Debian => run_cmd("pam-auth-update", &["--enable", "fprintd"]),
+        DistroFamily::Debian => run_cmd(SystemCommand::PamAuthUpdate, &["--enable", "fprintd"]),
         // Omarchy owns a fingerprint layout its lock and scripts depend on;
         // wire exactly that instead of punting like plain Arch (#584).
         DistroFamily::Arch | DistroFamily::Other if irlume_common::platform::omarchy_present() => {
@@ -587,10 +734,12 @@ fn disable() -> ExitCode {
     }
     let unwired = match distro_family() {
         DistroFamily::Fedora => {
-            run_cmd("authselect", &["disable-feature", "with-fingerprint"])
-                && run_cmd("authselect", &["apply-changes"])
+            run_cmd(
+                SystemCommand::Authselect,
+                &["disable-feature", "with-fingerprint"],
+            ) && run_cmd(SystemCommand::Authselect, &["apply-changes"])
         }
-        DistroFamily::Debian => run_cmd("pam-auth-update", &["--disable", "fprintd"]),
+        DistroFamily::Debian => run_cmd(SystemCommand::PamAuthUpdate, &["--disable", "fprintd"]),
         DistroFamily::Arch | DistroFamily::Other if irlume_common::platform::omarchy_present() => {
             unwire_omarchy()
         }
@@ -644,38 +793,72 @@ const OMARCHY_LOCK_LANE: &str = "#%PAM-1.0\nauth       required                 
 /// omarchy's own minimal polkit-1 for the file-does-not-exist case.
 const OMARCHY_MINIMAL_POLKIT: &str = "#%PAM-1.0\nauth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\nauth      sufficient pam_fprintd.so\nauth      required pam_unix.so\n\naccount   required pam_unix.so\npassword  required pam_unix.so\nsession   required pam_unix.so\n";
 
-/// Wire one Omarchy auth stack (sudo or polkit-1 content). `None` means
-/// nothing to do. Insert semantics match omarchy's script exactly: no
-/// pam_fprintd yet, both lines go to the very top; pam_fprintd present
-/// without the gate, the gate goes immediately above it.
-fn omarchy_wire_stack(content: &str) -> Option<String> {
-    let has_fprintd = content.lines().any(|l| l.contains("pam_fprintd.so"));
-    let has_gate = content
+/// True when `line` is an active auth rule invoking the Omarchy clamshell gate.
+fn line_is_omarchy_gate(line: &str) -> bool {
+    crate::pamwire::directive_has_auth_module(line, "pam_exec.so")
+        && crate::pamwire::rule(line)
+            .is_some_and(|rule| rule.args.contains(&"/usr/bin/omarchy-hw-laptop-closed"))
+}
+
+/// Wire one Omarchy auth stack (sudo or polkit-1 content). `Ok(None)` means
+/// nothing to do. Insert semantics match omarchy's script exactly: no active
+/// `pam_fprintd.so` auth rule yet, both lines go to the very top; active
+/// `pam_fprintd.so` present without the gate, the gate goes immediately above
+/// that active rule.
+///
+/// Refuses backslash-continued stacks (`Err`) and matches active auth rules
+/// rather than raw substrings so comments and non-auth directives never
+/// receive a dangling `[success=1]` jump.
+fn omarchy_wire_stack(content: &str) -> Result<Option<String>, String> {
+    if crate::pamwire::has_line_continuation(content) {
+        return Err(
+            "stack uses backslash line continuations; refusing to edit automatically".into(),
+        );
+    }
+    if let Some(bad) = crate::pamwire::unreadable_line(content) {
+        return Err(format!(
+            "line {} cannot be parsed safely ({}); refusing to edit automatically",
+            bad.number,
+            bad.why.describe()
+        ));
+    }
+    fn strip_eol(line: &str) -> &str {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+    let has_fprintd = content
         .lines()
-        .any(|l| l.contains("omarchy-hw-laptop-closed"));
+        .any(|l| crate::pamwire::directive_has_auth_module(strip_eol(l), "pam_fprintd.so"));
+    let has_gate = content.lines().any(|l| line_is_omarchy_gate(strip_eol(l)));
     if has_fprintd && has_gate {
-        return None;
+        return Ok(None);
+    }
+    if has_gate && !has_fprintd {
+        return Err(
+            "stack already carries the Omarchy clamshell gate without an active pam_fprintd.so auth rule; refusing to edit automatically"
+                .into(),
+        );
     }
     if !has_fprintd {
         // omarchy's script inserts both at line 1 (`sed 1i`); mirrored.
-        return Some(format!("{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\n{content}"));
+        return Ok(Some(format!(
+            "{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\n{content}"
+        )));
     }
-    // pam_fprintd present, gate missing: the gate goes immediately above
-    // the fprintd line so its `success=1` skips exactly it.
+    // Active pam_fprintd auth rule present, gate missing: the gate goes
+    // immediately above that active rule so its `success=1` skips exactly it.
     let mut out = String::with_capacity(content.len() + OMARCHY_GATE.len() + 1);
     let mut inserted = false;
-    for line in content.lines() {
-        if !inserted && line.contains("pam_fprintd.so") {
+    for line in content.split_inclusive('\n') {
+        if !inserted && crate::pamwire::directive_has_auth_module(strip_eol(line), "pam_fprintd.so")
+        {
             out.push_str(OMARCHY_GATE);
             out.push('\n');
             inserted = true;
         }
         out.push_str(line);
-        out.push('\n');
     }
-    // A trailing newline was appended per line; the content came with its
-    // own shape, so preserve it by not adding another.
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Remove irlume/omarchy's fingerprint pair from one stack, wherever the
@@ -1156,14 +1339,17 @@ fn report_fprintd_coverage(path: &PamSearchPath) {
 /// True when an OpenSSH server is active or enabled (unit is `sshd` on
 /// Fedora/Arch, `ssh` on Debian/Ubuntu).
 pub(crate) fn sshd_present() -> bool {
+    let Some(systemctl) = irlume_common::platform::SystemCommand::Systemctl.path() else {
+        return false;
+    };
     ["sshd", "ssh"].iter().any(|unit| {
-        std::process::Command::new("/usr/bin/systemctl")
+        std::process::Command::new(&systemctl)
             .args(["is-active", "--quiet", unit])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-            || std::process::Command::new("/usr/bin/systemctl")
+            || std::process::Command::new(&systemctl)
                 .args(["is-enabled", "--quiet", unit])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1172,17 +1358,30 @@ pub(crate) fn sshd_present() -> bool {
     })
 }
 
-/// Run a system command, echoing it (transparency) and reporting success.
-fn run_cmd(cmd: &str, args: &[&str]) -> bool {
-    println!("[fingerprint] $ {cmd} {}", args.join(" "));
-    match Command::new(cmd).args(args).status() {
+/// Run a trusted system command from a fixed system prefix (never via
+/// `PATH`), echoing it (transparency) and reporting success.
+fn run_cmd(cmd: SystemCommand, args: &[&str]) -> bool {
+    let name = cmd.basename();
+    println!("[fingerprint] $ {name} {}", args.join(" "));
+    let mut command = match cmd.command() {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("[fingerprint] could not run {name}: {e} (is it installed?)");
+            return false;
+        }
+    };
+    run_cmd_command(name, &mut command, args)
+}
+
+fn run_cmd_command(name: &str, command: &mut Command, args: &[&str]) -> bool {
+    match command.args(args).status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
-            eprintln!("[fingerprint] {cmd} exited with {s}");
+            eprintln!("[fingerprint] {name} exited with {s}");
             false
         }
         Err(e) => {
-            eprintln!("[fingerprint] could not run {cmd}: {e} (is it installed?)");
+            eprintln!("[fingerprint] could not run {name}: {e} (is it installed?)");
             false
         }
     }
@@ -1255,9 +1454,9 @@ mod tests {
                 "auth include system-auth\n",
                 "{mode:o}"
             );
-            // The edit keeps the permission bits as before: never wider.
+            // The edit preserves the file's mode bits (matching pamwire's atomic writer).
             let live = std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777;
-            assert_eq!(live & !(mode & 0o777), 0, "{mode:o} edited to {live:o}");
+            assert_eq!(live, mode, "{mode:o} edited to {live:o}");
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "auth sufficient pam_fprintd.so\nauth include system-auth\n",
@@ -1485,7 +1684,9 @@ mod tests {
 auth     include  system-auth
 account  include  system-auth
 ";
-        let wired = omarchy_wire_stack(stock_sudo).expect("bare stack needs the pair");
+        let wired = omarchy_wire_stack(stock_sudo)
+            .expect("bare stack is valid")
+            .expect("bare stack needs the pair");
         assert!(
             wired.starts_with(OMARCHY_GATE),
             "the gate leads the file, matching omarchy's `sed 1i`: {wired}"
@@ -1493,7 +1694,7 @@ account  include  system-auth
         let second = wired.lines().nth(1).expect("gate then fprintd");
         assert_eq!(second, OMARCHY_FPRINTD);
         // Idempotent: the second run has nothing to do.
-        assert_eq!(omarchy_wire_stack(&wired), None);
+        assert_eq!(omarchy_wire_stack(&wired), Ok(None));
         // And unwiring restores the original bytes.
         assert_eq!(omarchy_unwire_stack(&wired), stock_sudo);
     }
@@ -1506,14 +1707,274 @@ account  include  system-auth
 auth      sufficient pam_fprintd.so
 auth     include  system-auth
 ";
-        let wired = omarchy_wire_stack(bare).expect("gate still missing");
+        let wired = omarchy_wire_stack(bare)
+            .expect("bare stack is valid")
+            .expect("gate still missing");
         let lines: Vec<&str> = wired.lines().collect();
         let gate_at = lines
             .iter()
             .position(|l| *l == OMARCHY_GATE)
             .expect("gate present");
         assert_eq!(lines[gate_at + 1], OMARCHY_FPRINTD, "gate hugs fprintd");
-        assert_eq!(omarchy_wire_stack(&wired), None);
+        assert_eq!(omarchy_wire_stack(&wired), Ok(None));
+    }
+
+    #[test]
+    fn omarchy_wire_ignores_commented_and_non_auth_fprintd_and_gate_lines() {
+        // Commented pam_fprintd.so must NOT be treated as active, or [success=1]
+        // would jump over the real pam_unix.so rule below the comment.
+        let commented_only =
+            "#%PAM-1.0\n# auth sufficient pam_fprintd.so\nauth required pam_unix.so\n";
+        let wired = omarchy_wire_stack(commented_only)
+            .expect("commented stack is valid")
+            .expect("must insert both gate and fprintd at top");
+        let lines: Vec<&str> = wired.lines().collect();
+        assert_eq!(lines[0], OMARCHY_GATE);
+        assert_eq!(lines[1], OMARCHY_FPRINTD);
+        assert_eq!(lines[2], "#%PAM-1.0");
+        assert_eq!(lines[3], "# auth sufficient pam_fprintd.so");
+        assert_eq!(lines[4], "auth required pam_unix.so");
+
+        // Inline comment and non-auth phase mentioning pam_fprintd.so do not count.
+        let non_auth = concat!(
+            "#%PAM-1.0\n",
+            "session optional pam_fprintd.so\n",
+            "auth required pam_unix.so # pam_fprintd.so\n",
+            "# auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\n",
+        );
+        let wired = omarchy_wire_stack(non_auth)
+            .expect("non-auth stack is valid")
+            .expect("must insert both gate and fprintd at top");
+        assert!(wired.starts_with(&format!("{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\n")));
+
+        // Commented pam_fprintd.so BEFORE an active pam_fprintd.so: gate must
+        // land directly above the active rule, not above the comment.
+        let comment_before_active = concat!(
+            "#%PAM-1.0\n",
+            "# auth sufficient pam_fprintd.so\n",
+            "# auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\n",
+            "auth sufficient pam_fprintd.so\n",
+            "auth required pam_unix.so\n",
+        );
+        let wired = omarchy_wire_stack(comment_before_active)
+            .expect("stack is valid")
+            .expect("gate missing for active fprintd");
+        let lines: Vec<&str> = wired.lines().collect();
+        let gate_at = lines
+            .iter()
+            .position(|l| *l == OMARCHY_GATE)
+            .expect("gate inserted");
+        assert_eq!(
+            lines[gate_at + 1],
+            "auth sufficient pam_fprintd.so",
+            "gate must immediately precede the active auth rule: {wired}"
+        );
+        assert_eq!(omarchy_wire_stack(&wired), Ok(None));
+    }
+
+    #[test]
+    fn omarchy_wire_rejects_line_continuations() {
+        let continued = concat!(
+            "#%PAM-1.0\n",
+            "session optional pam_exec.so /usr/local/bin/check \\\n",
+            "auth sufficient pam_fprintd.so\n",
+            "auth required pam_unix.so\n",
+        );
+        let err = omarchy_wire_stack(continued).expect_err("line continuation must be refused");
+        assert!(err.contains("continuation"), "{err}");
+    }
+
+    #[test]
+    fn omarchy_wire_rejects_crlf_unreadable_and_orphaned_gate_stacks() {
+        // Active line with CRLF ending: refused by unreadable_line.
+        let crlf = "#%PAM-1.0\r\nauth sufficient pam_fprintd.so\r\nauth required pam_unix.so\r\n";
+        let err = omarchy_wire_stack(crlf).expect_err("CRLF active rule must be refused");
+        assert!(err.contains("CRLF"), "{err}");
+
+        // Embedded NUL byte: refused by unreadable_line.
+        let with_nul = "#%PAM-1.0\nauth required pam_unix.so\0trailing\n";
+        let err = omarchy_wire_stack(with_nul).expect_err("NUL byte must be refused");
+        assert!(err.contains("NUL"), "{err}");
+
+        // Unknown PAM type: refused by unreadable_line.
+        let unknown_type = "#%PAM-1.0\nbogus required pam_unix.so\n";
+        let err = omarchy_wire_stack(unknown_type).expect_err("unknown PAM type must be refused");
+        assert!(err.contains("type"), "{err}");
+
+        // Orphaned clamshell gate without an active pam_fprintd.so auth rule:
+        // must refuse rather than prepending a second gate and leaving the old
+        // `[success=1]` jump dangling over an unrelated rule.
+        let orphan_gate = format!(
+            "#%PAM-1.0\n{OMARCHY_GATE}\n# auth sufficient pam_fprintd.so\nauth required pam_unix.so\n"
+        );
+        let err = omarchy_wire_stack(&orphan_gate).expect_err("orphaned gate must be refused");
+        assert!(err.contains("clamshell gate"), "{err}");
+    }
+
+    #[test]
+    fn write_pam_edit_and_lock_lane_refuse_symlink_and_hardlink_targets() {
+        let (dir, _scratch) = scratch("omarchy-target-refuse");
+        let elsewhere = dir.join("elsewhere");
+        file_at(&elsewhere, "original elsewhere\n", 0o644);
+
+        // Symlink target for write_pam_edit: refused without modifying target or creating backup.
+        let sym_sudo = dir.join("sudo");
+        std::os::unix::fs::symlink(&elsewhere, &sym_sudo).unwrap();
+        assert!(!write_pam_edit(sym_sudo.to_str().unwrap(), "rewritten\n"));
+        assert!(std::fs::symlink_metadata(&sym_sudo)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "original elsewhere\n"
+        );
+        assert!(!backup_of(&sym_sudo).exists());
+
+        // Hardlink target for write_pam_edit: refused without modifying target or creating backup.
+        let hard_polkit = dir.join("polkit-1");
+        std::fs::hard_link(&elsewhere, &hard_polkit).unwrap();
+        assert!(!write_pam_edit(
+            hard_polkit.to_str().unwrap(),
+            "rewritten\n"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "original elsewhere\n"
+        );
+        assert!(!backup_of(&hard_polkit).exists());
+
+        // Symlink target for lock lane: refused without writing through or replacing link.
+        let sym_lane = dir.join("omarchy-lock-fingerprint-sym");
+        std::os::unix::fs::symlink(&elsewhere, &sym_lane).unwrap();
+        assert!(write_omarchy_lane(sym_lane.to_str().unwrap()).is_err());
+        assert!(std::fs::symlink_metadata(&sym_lane)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "original elsewhere\n"
+        );
+
+        // Hardlink target for lock lane: refused.
+        let hard_lane = dir.join("omarchy-lock-fingerprint-hard");
+        std::fs::hard_link(&elsewhere, &hard_lane).unwrap();
+        assert!(write_omarchy_lane(hard_lane.to_str().unwrap()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "original elsewhere\n"
+        );
+
+        // Absent or single-link regular lock lane: succeeds atomically.
+        let real_lane = dir.join("omarchy-lock-fingerprint");
+        write_omarchy_lane(real_lane.to_str().unwrap()).expect("create fresh lock lane");
+        assert_eq!(
+            std::fs::read_to_string(&real_lane).unwrap(),
+            OMARCHY_LOCK_LANE
+        );
+
+        // Unwire lock-lane removal refuses symlink and hardlink targets,
+        // leaving both the links and target intact, and removes only a
+        // single-link regular file (skipping absent cleanly).
+        assert!(remove_omarchy_lane(sym_lane.to_str().unwrap()).is_err());
+        assert!(std::fs::symlink_metadata(&sym_lane)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(remove_omarchy_lane(hard_lane.to_str().unwrap()).is_err());
+        assert!(hard_lane.exists());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "original elsewhere\n"
+        );
+        assert!(remove_omarchy_lane(real_lane.to_str().unwrap()).unwrap());
+        assert!(!real_lane.exists());
+        assert!(!remove_omarchy_lane(real_lane.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn enroll_one_and_enable_refuse_on_listing_errors_without_invoking_enroll() {
+        let mut called = false;
+        assert!(!enroll_one_with(
+            "tester",
+            |_| Err(fp::ListError::NoDevice),
+            |_, _| {
+                called = true;
+                fp::EnrollOutcome::Enrolled
+            },
+        ));
+        assert!(!called, "enroll must not run on NoDevice");
+
+        assert!(!enroll_one_with(
+            "tester",
+            |_| Err(fp::ListError::Error("busy".into())),
+            |_, _| {
+                called = true;
+                fp::EnrollOutcome::Enrolled
+            },
+        ));
+        assert!(!called, "enroll must not run on list error");
+
+        assert!(!enroll_one_with(
+            "tester",
+            |_| Ok(None),
+            |_, _| {
+                called = true;
+                fp::EnrollOutcome::Enrolled
+            },
+        ));
+        assert!(!called, "enroll must not run when all slots taken");
+
+        let mut chosen = None;
+        assert!(enroll_one_with(
+            "tester",
+            |_| Ok(Some("left-index-finger")),
+            |_, slot| {
+                chosen = Some(slot.to_string());
+                fp::EnrollOutcome::Enrolled
+            },
+        ));
+        assert_eq!(chosen.as_deref(), Some("left-index-finger"));
+
+        // enable's enrollment gate must refuse listing failures without enrolling.
+        let mut enroll_invoked = false;
+        assert!(!ensure_enrolled_for_enable(
+            "tester",
+            |_| Err(fp::ListError::NoDevice),
+            |_| {
+                enroll_invoked = true;
+                true
+            },
+        ));
+        assert!(!enroll_invoked);
+        assert!(!ensure_enrolled_for_enable(
+            "tester",
+            |_| Err(fp::ListError::Error("polkit refused".into())),
+            |_| {
+                enroll_invoked = true;
+                true
+            },
+        ));
+        assert!(!enroll_invoked);
+        assert!(ensure_enrolled_for_enable(
+            "tester",
+            |_| Ok(true),
+            |_| {
+                enroll_invoked = true;
+                true
+            },
+        ));
+        assert!(!enroll_invoked, "already enrolled must skip enroll");
+        assert!(ensure_enrolled_for_enable(
+            "tester",
+            |_| Ok(false),
+            |_| {
+                enroll_invoked = true;
+                true
+            },
+        ));
+        assert!(enroll_invoked, "confirmed empty listing must enroll");
     }
 
     #[test]
@@ -1593,11 +2054,15 @@ auth     include  system-auth
 
     #[test]
     fn run_cmd_maps_spawn_and_exit_outcomes_to_a_bool() {
-        // Zero exit → true, non-zero → false, un-spawnable → false. Uses the
+        // Zero exit -> true, non-zero -> false, un-spawnable -> false. Uses the
         // harmless true/false shells, never a real authselect/pam-auth-update.
-        assert!(run_cmd("true", &[]));
-        assert!(!run_cmd("false", &[]));
-        assert!(!run_cmd("irlume-no-such-command-xyz", &["arg"]));
+        assert!(run_cmd_command("true", &mut Command::new("true"), &[]));
+        assert!(!run_cmd_command("false", &mut Command::new("false"), &[]));
+        assert!(!run_cmd_command(
+            "irlume-no-such-command-xyz",
+            &mut Command::new("irlume-no-such-command-xyz"),
+            &["arg"]
+        ));
     }
 
     #[test]

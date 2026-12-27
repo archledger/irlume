@@ -391,10 +391,7 @@ keyring landing marker. Non-authentication rules and reseal-only rules do not
 count. Modes use the arguments of those authentication rules, not options
 from other phases or a separate reseal rule.
 
-**The surface array is complete.** A service absent from the machine is still
-reported, with `present: false`, so a consumer that knows an id and cannot find
-it may read that as "this engine version does not wire that service" rather than
-as "it is not wired here".
+**The surface array covers every static surface plus the active lock-screen surface.** Every static login, fingerprint-login, sudo, and polkit service is always listed (with `present: false` when absent), so a consumer that knows an id and cannot find it may read that as "this engine version does not wire that service" rather than as "it is not wired here". For the `lock-screen` role, the array lists the single lock service selected for the detected desktop environment (`omarchy-lock-password`, `cinnamon-screensaver`, or `kde`).
 
 `mode` says how face fires on a wired surface: `face-first` (the camera verifies
 as soon as the greeter prompts), `on-demand` (the user submits an empty password
@@ -757,6 +754,7 @@ error with exit code `2`.
 | `startup-timed-out` | The camera did not deliver a first usable frame before its startup watchdog expired. Not retryable immediately; use your password or run `irlume doctor`. | no |
 | `deadline-expired` | The authentication window elapsed before a decision; the attempt ended without a verdict. Not retryable as this transaction; a fresh attempt starts a new window. | no |
 | `keyring-token-armed` | A `login` change (`apply` or `rollback --apply`) would unwire or drop session delivery for a GNOME keyring keyed to an irlume token while token disarm is unavailable. Refused before any file is written. | no |
+| `unsupported-platform` | The requested imperative operation is not supported on this platform (for example, `login plan`, `login apply`, and `login rollback` on NixOS, where the system configuration owns `/etc/pam.d`). | no |
 | `protocol-error` | The daemon replied with something this command did not expect. | no |
 
 `not-authorized` and `operation-failed` are distinct so a consumer can tell "you
@@ -979,7 +977,11 @@ every one. The top-level `writes` always equals the number of entries whose own
 
 This runs the identical decision the apply path runs, with writing switched off,
 so a plan cannot describe an outcome the apply would not produce. Reading the PAM
-stack needs no privilege; `requires_root` says whether applying would.
+stack needs no privilege; `requires_root` reports whether `login apply` requires
+root (always `true` in contract 1, because `login apply` acquires the PAM lock
+and writes the root-only transaction record even when `writes` is `0`). On NixOS,
+where the system configuration owns `/etc/pam.d`, `login plan` refuses with
+`unsupported-platform`.
 
 Every surface irlume can wire appears, including absent ones, so a consumer
 reading an id it knows and cannot find learns "this engine does not wire that
@@ -1152,6 +1154,9 @@ A transaction id is a 32-character hex string. Anything else is a `usage-error`,
 rejected rather than sanitised, because the id becomes a filename.
 
 Error codes: `plan-stale`, `changed-since-apply`, `not-found`,
+`unsupported-platform` (imperative login transactions `plan`, `apply`, and
+`rollback` on NixOS; read-only `login status` and `login verify` remain
+available),
 `keyring-token-armed` (a disable, an enable that would unwire a login screen
 the configuration no longer wants, or a `rollback --apply` that would restore
 a stack without it, while an account's GNOME keyring is keyed to an irlume
@@ -1202,7 +1207,7 @@ returns that path as `snapshot`. An unconfirmed record has no trustworthy
 after-digest, so the restore does not check what it overwrites; that is how an
 interrupted apply is recovered, and equally how a package update made after the
 crash gets reverted. The copies are for a person to find, and feed no automatic
-path. A confirmed rollback has no `snapshot`: its drift check has already
+path. A confirmed rollback reports `snapshot: null`: its drift check has already
 established every file is byte-for-byte what apply left.
 
 `unsupported-record` means the record was written to a record schema this engine

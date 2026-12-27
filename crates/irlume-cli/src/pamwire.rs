@@ -66,17 +66,20 @@ use transform::*;
 pub(crate) use files::restore_surface_with;
 // `fingerprint.rs` keeps its `.pre-irlume` copies of sudo and polkit-1
 // through `backup`, under the names this module restores from.
-pub(crate) use files::{backup, is_managed_path, restore_surface, UNREADABLE};
+pub(crate) use files::{
+    backup, inspect_target, is_managed_path, restore_surface, write_atomic, UNREADABLE,
+};
 pub(crate) use lock::lock_pam;
 // The PAM-grammar items shared outside this module: `fingerprint.rs` and the
 // TUI must read stack lines with the same comment and rule-field semantics
 // the wiring uses, or the two would disagree about what a file configures.
 pub(crate) use grammar::{
     auth_control, auth_stack_target, directive, directive_has_auth_module, has_line_continuation,
+    rule, unreadable_line,
 };
 pub(crate) use lightdm_view::host_view_walk;
 pub(crate) use overrides::Level as OverrideLevel;
-pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes};
+pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes, RecordedRecipe};
 pub(crate) use report::{
     active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
     login_manager_fact, login_wired_by_mode, status_report, surface_facts, HandoffWarning,
@@ -366,13 +369,39 @@ pub(crate) struct WiredMarker {
 /// tiny stable key=value record of the extra scopes so reconcile re-applies the
 /// same `--with-sudo` / `--with-polkit` choice, not a bare login wiring.
 pub(crate) fn write_wired_marker(enable: bool, marker: &WiredMarker) {
+    if let Err(e) = write_wired_marker_checked(enable, marker) {
+        if enable {
+            eprintln!(
+                "[login] warning: could not write the self-heal marker {}: {e}\n\
+                 [login] automatic re-wiring after a distro PAM update will not run.",
+                wired_marker_path().display()
+            );
+        }
+    }
+}
+
+/// Checked, stderr-free variant of [`write_wired_marker`] for the machine API
+/// and rollback paths.
+///
+/// # Errors
+/// The marker file could not be created, written, or removed.
+pub(crate) fn write_wired_marker_checked(enable: bool, marker: &WiredMarker) -> Result<(), String> {
     let path = wired_marker_path();
     if !enable {
-        let _ = std::fs::remove_file(&path);
-        return;
+        return match std::fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(dir) = path.parent() {
+                    let _ = fsync_dir(dir);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("could not remove {}: {e}", path.display())),
+        };
     }
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
     let WiredMarker {
         sudo: with_sudo,
@@ -389,25 +418,26 @@ pub(crate) fn write_wired_marker(enable: bool, marker: &WiredMarker) {
     );
     // 0600, root-owned (enable/reconcile run as root): the marker must not be
     // plantable by a non-root user, since reconcile trusts its with_sudo flag.
-    // A silent failure would leave self-heal disabled without the user knowing,
-    // so warn rather than swallow it.
     // Atomic: a short write here reads back as all-false (see
     // `read_wired_marker`), which silently drops the sudo, polkit and lock
     // scopes from the self-heal. Reproduced on a full filesystem, where the
     // truncating helper left 4096 bytes of a partial marker while the atomic
     // one left the previous marker intact.
-    if let Err(e) = irlume_common::write_0600_atomic(&path, body.as_bytes()) {
-        eprintln!(
-            "[login] warning: could not write the self-heal marker {}: {e}\n\
-             [login] automatic re-wiring after a distro PAM update will not run.",
-            path.display()
-        );
-    }
+    irlume_common::write_0600_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Re-read the marker's recorded facts. Returns `None` when login was never
 /// enabled (no marker), so reconcile does nothing on machines that opted out.
 pub(crate) fn read_wired_marker() -> Option<WiredMarker> {
+    read_wired_marker_with(true)
+}
+
+/// Stderr-free variant of [`read_wired_marker`] for the machine API.
+pub(crate) fn read_wired_marker_silent() -> Option<WiredMarker> {
+    read_wired_marker_with(false)
+}
+
+fn read_wired_marker_with(warn: bool) -> Option<WiredMarker> {
     let path = wired_marker_path();
     // In production (default state dir) the marker must be root-owned: reconcile
     // acts on its sudo flag as root, so a marker a non-root user could plant
@@ -418,10 +448,12 @@ pub(crate) fn read_wired_marker() -> Option<WiredMarker> {
         use std::os::unix::fs::MetadataExt;
         let uid = std::fs::metadata(&path).ok()?.uid();
         if uid != 0 {
-            eprintln!(
-                "[login] ignoring self-heal marker not owned by root (uid {uid}): {}",
-                path.display()
-            );
+            if warn {
+                eprintln!(
+                    "[login] ignoring self-heal marker not owned by root (uid {uid}): {}",
+                    path.display()
+                );
+            }
             return None;
         }
     }
@@ -443,6 +475,48 @@ pub(crate) fn read_wired_marker() -> Option<WiredMarker> {
         lock: flag("with_lock"),
         face_lock_intent: flag("face_lock_intent"),
     })
+}
+
+/// Capture the self-heal marker state before a machine apply so rollback can
+/// restore whether `login.wired` existed and what scopes it recorded.
+pub(crate) fn snapshot_wired_marker() -> crate::logintx::WiredMarkerBefore {
+    match read_wired_marker_silent() {
+        Some(marker) => crate::logintx::WiredMarkerBefore::Present {
+            sudo: marker.sudo,
+            polkit: marker.polkit,
+            lock: marker.lock,
+            face_lock_intent: marker.face_lock_intent,
+        },
+        None => crate::logintx::WiredMarkerBefore::Absent,
+    }
+}
+
+/// Restore the self-heal marker to the state captured before a machine apply.
+///
+/// # Errors
+/// The marker file could not be written or removed.
+pub(crate) fn restore_wired_marker(
+    before: &crate::logintx::WiredMarkerBefore,
+) -> Result<(), String> {
+    match *before {
+        crate::logintx::WiredMarkerBefore::Absent => {
+            write_wired_marker_checked(false, &WiredMarker::default())
+        }
+        crate::logintx::WiredMarkerBefore::Present {
+            sudo,
+            polkit,
+            lock,
+            face_lock_intent,
+        } => write_wired_marker_checked(
+            true,
+            &WiredMarker {
+                sudo,
+                polkit,
+                lock,
+                face_lock_intent,
+            },
+        ),
+    }
 }
 
 /// Idempotent repair entry point, meant to run unattended from a systemd path
@@ -1116,11 +1190,11 @@ fn anchor_gone_regression(with_sudo: bool, with_polkit: bool) -> bool {
         true,
         with_sudo,
         with_polkit,
-        &mut |svc, role, wire, want, blocked| {
+        &mut |svc, role, wire, want, blocked, _| {
             if gone || !anchor_gone_counts(role, want, blocked, primary, service_name(svc.etc)) {
                 return;
             }
-            gone = wire_service(svc, true, false, wire)
+            gone = wire_service_probe(svc, true, wire)
                 .is_ok_and(|o| enable_drops(true, false, Some(&o)));
         },
     );
@@ -1258,7 +1332,7 @@ fn active_login_regressed() -> bool {
             return true;
         }
         let mut repairable = false;
-        walk_surfaces(true, false, false, &mut |svc, role, wire, want, _| {
+        walk_surfaces(true, false, false, &mut |svc, role, wire, want, _, _| {
             if role == ROLE_LOGIN && service_name(svc.etc) == primary {
                 repairable = greeter_repairable(svc, want, wire);
             }
@@ -1272,7 +1346,7 @@ fn missing_greeter_regressed(ready: bool, probe: impl FnOnce() -> bool) -> bool 
 }
 
 fn greeter_repairable(svc: &Svc, want: bool, wire: &dyn Fn(&str) -> (String, bool)) -> bool {
-    want && wire_service(svc, true, false, wire).is_ok_and(|o| recipe_lands(&o))
+    want && wire_service_probe(svc, true, wire).is_ok_and(|o| recipe_lands(&o))
 }
 
 /// Whether the KDE lock-screen face wiring regressed. Two shapes, both of which
@@ -1668,7 +1742,7 @@ fn greeter_want(
     // leaves the greeter with none of them, the outcome unwiring it whole
     // exists for. A kept override whose lines are the recipe's is landed:
     // the enable keeps them where they are.
-    wire_service(s, true, false, wire).is_ok_and(|outcome| recipe_lands(&outcome))
+    wire_service_probe(s, true, wire).is_ok_and(|outcome| recipe_lands(&outcome))
 }
 
 fn recipe_lands(outcome: &WireOutcome) -> bool {
@@ -1974,8 +2048,8 @@ pub(crate) struct PlannedSurface {
 /// whether this configuration wants it wired, and whether its face and
 /// fingerprint lines are kept out whatever the configuration wants
 /// (`remote_seats`).
-type SurfaceVisitor<'a> =
-    dyn FnMut(&Svc, &'static str, &dyn Fn(&str) -> (String, bool), bool, bool) + 'a;
+type SurfaceVisitor<'a> = dyn FnMut(&Svc, &'static str, &dyn Fn(&str) -> (String, bool), bool, bool, Option<recipe::Flags>)
+    + 'a;
 
 /// Whether a greeter carries the face line for this configuration:
 /// cosmic-greeter and gdm-password each drive both the cold login and the
@@ -2032,7 +2106,8 @@ fn walk_surfaces_with_wants(
         // lines, the keyring hand-off, which never reaches the camera
         // (`remote_seats`).
         let blocked = remote_seats::face_blocked(service_name(s.etc)).is_some();
-        let (face_line, keyring_line, ondemand) = greeter_recipe_for(s, wanted_now, gnome, blocked);
+        let flags = greeter_recipe_for(s, wanted_now, gnome, blocked);
+        let (face_line, keyring_line, ondemand) = flags;
         let face = greeter_face(s, wanted_now);
         let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, ondemand);
         let wanted = greeter_wanted(s, face || fp_keyring, blocked);
@@ -2040,11 +2115,18 @@ fn walk_surfaces_with_wants(
         // The flag says face and fingerprint are kept out of a stack that
         // would carry them; a greeter nothing wants is unwired as ever, and
         // the token guard treats it as ever.
-        visit(s, ROLE_LOGIN, &greeter_wire, want, blocked && wanted);
+        visit(
+            s,
+            ROLE_LOGIN,
+            &greeter_wire,
+            want,
+            blocked && wanted,
+            Some(flags),
+        );
     }
     for s in FP_GREETERS {
         let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
-        visit(s, ROLE_LOGIN_FP, &fp_wire, fp_keyring, false);
+        visit(s, ROLE_LOGIN_FP, &fp_wire, fp_keyring, false, None);
     }
     let (lock_svc, lock_wire) = lock_surface();
     // #607: the dedicated Omarchy face lane owns face-on-lock when it exists,
@@ -2055,12 +2137,20 @@ fn walk_surfaces_with_wants(
         &lock_wire,
         face_lock && !stock_lane_yielded(),
         false,
+        None,
     );
     if sudo_in_scope(enable, with_sudo) {
-        visit(&SUDO, ROLE_SUDO, &wire_verify_service, true, false);
+        visit(&SUDO, ROLE_SUDO, &wire_verify_service, true, false, None);
     }
     if polkit_in_scope(enable, with_polkit) {
-        visit(&POLKIT, ROLE_POLKIT, &wire_polkit_service, true, false);
+        visit(
+            &POLKIT,
+            ROLE_POLKIT,
+            &wire_polkit_service,
+            true,
+            false,
+            None,
+        );
     }
 }
 
@@ -2068,7 +2158,7 @@ fn walk_surfaces_with_wants(
 /// wanted, or its recipe cannot land and the enable would only take the
 /// lines an earlier release wired out (#932), which drops the delivery line
 /// a keyring token needs with the rest. `probed` is the enable's own
-/// decision for the surface ([`wire_service`], nothing applied); a
+/// decision for the surface ([`wire_service_probe`], nothing applied); a
 /// remote-seat greeter is never counted here, as ever.
 fn enable_drops(want: bool, blocked: bool, probed: Option<&WireOutcome>) -> bool {
     if !want {
@@ -2096,21 +2186,26 @@ pub(crate) fn tokens_a_run_strands(enable: bool) -> Result<Vec<String>, String> 
         return tokens_a_disable_strands();
     }
     let mut dropping: Vec<&'static str> = Vec::new();
-    walk_surfaces(true, false, false, &mut |svc, role, wire, want, blocked| {
-        if role != ROLE_LOGIN && role != ROLE_LOGIN_FP {
-            return;
-        }
-        // A login screen remote users reach loses its lines whatever a
-        // token needs: leaving a face line there is the worse failure,
-        // and the token's envelope stays for recovery. Token disarm is not
-        // available (`greeter_want`, `remote_seats`).
-        let probed = (want && !blocked)
-            .then(|| wire_service(svc, true, false, wire).ok())
-            .flatten();
-        if enable_drops(want, blocked, probed.as_ref()) {
-            dropping.push(svc.etc);
-        }
-    });
+    walk_surfaces(
+        true,
+        false,
+        false,
+        &mut |svc, role, wire, want, blocked, _| {
+            if role != ROLE_LOGIN && role != ROLE_LOGIN_FP {
+                return;
+            }
+            // A login screen remote users reach loses its lines whatever a
+            // token needs: leaving a face line there is the worse failure,
+            // and the token's envelope stays for recovery. Token disarm is not
+            // available (`greeter_want`, `remote_seats`).
+            let probed = (want && !blocked)
+                .then(|| wire_service_probe(svc, true, wire).ok())
+                .flatten();
+            if enable_drops(want, blocked, probed.as_ref()) {
+                dropping.push(svc.etc);
+            }
+        },
+    );
     token::tokens_stranded_by(&dropping)
 }
 
@@ -2143,7 +2238,7 @@ pub(crate) fn plan_with_wants(
         with_sudo,
         with_polkit,
         wanted_now,
-        &mut |svc, role, wire, want, blocked| {
+        &mut |svc, role, wire, want, blocked, _| {
             out.push(plan_surface(svc, role, wire, enable && want, blocked));
         },
     );
@@ -2175,7 +2270,7 @@ pub(crate) fn preview_plan_with_wants(
         with_sudo,
         with_polkit,
         wanted_now,
-        &mut |svc, role, wire, want, blocked| match wire_service_with(
+        &mut |svc, role, wire, want, blocked, _| match wire_service_with(
             svc,
             enable && want,
             &WireOpts {
@@ -2219,7 +2314,7 @@ fn plan_surface(
     // A service whose decision cannot even be computed (an unreadable file)
     // is reported as not-installed rather than omitted: a surface silently
     // missing from a plan is how a consumer comes to believe it was covered.
-    let (change, kept, adjustable) = wire_service(svc, want, false, wire)
+    let (change, kept, adjustable) = wire_service_probe(svc, want, wire)
         .map(|outcome| (outcome.change, outcome.unmet, outcome.adjustable))
         .unwrap_or((PlannedChange::NotInstalled, false, false));
     PlannedSurface {
@@ -2234,6 +2329,18 @@ fn plan_surface(
         kept,
         adjustable,
     }
+}
+
+/// Pre-change state of a surface's `.pre-irlume` backup.
+///
+/// Distinguishes a genuinely absent backup from one that existed on disk but
+/// could not be captured losslessly as UTF-8, so a rollback can never treat an
+/// uncaptured pre-existing backup as one this run created and delete it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SidecarBefore {
+    Absent,
+    Captured(String),
+    Unreadable,
 }
 
 /// One surface after an apply, with what it took to undo it.
@@ -2251,11 +2358,8 @@ pub(crate) struct AppliedSurface {
     pub(crate) before_metadata: Option<(u32, u32, u32)>,
     /// The `.pre-irlume` backup as it stood before the change, since wiring
     /// creates one and unwiring consumes one.
-    pub(crate) sidecar_before: Option<String>,
+    pub(crate) sidecar_before: SidecarBefore,
     pub(crate) sidecar_metadata: Option<(u32, u32, u32)>,
-    /// Whether the backup existed at all beforehand. Distinguishes "was absent,
-    /// remove it on rollback" from "was present and empty".
-    pub(crate) sidecar_existed: bool,
     pub(crate) after_sha256: String,
     /// The backup's digest as apply left it, so a rollback can tell whether the
     /// backup it is about to overwrite is still the one it created.
@@ -2268,6 +2372,10 @@ pub(crate) struct AppliedSurface {
     /// change it as asked (see [`WireOutcome`]'s `unmet`): nothing went wrong
     /// with the machine, so the self-heal marker still follows the apply.
     pub(crate) kept: bool,
+    /// Recorded greeter recipe update produced by this surface, if any:
+    /// `Some(Some(flags))` sets the greeter's recipe, `Some(None)` removes it,
+    /// and `None` leaves any prior entry untouched.
+    pub(crate) recipe_update: Option<Option<recipe::Flags>>,
 }
 
 /// Read every surface's pre-change state, writing nothing.
@@ -2282,51 +2390,65 @@ pub(crate) fn prepare(enable: bool, with_sudo: bool, with_polkit: bool) -> Vec<A
         enable,
         with_sudo,
         with_polkit,
-        &mut |svc, role, wire, want, _blocked| {
-            let path = Path::new(svc.etc);
-            let before_metadata = crate::logintx::file_metadata(path);
-            // Wiring creates this and unwiring renames it away, so it is part of
-            // what the transaction changed.
-            let sidecar_path = PathBuf::from(format!("{}{BACKUP}", svc.etc));
-            let sidecar_before = std::fs::read_to_string(&sidecar_path).ok();
-            let sidecar_metadata = crate::logintx::file_metadata(&sidecar_path);
-            let sidecar_existed = sidecar_path.exists();
-            let (before, error) = match std::fs::read_to_string(path) {
-                Ok(content) => (Some(content), None),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-                Err(error) => (
-                    None,
-                    Some(format!(
-                        "read {} before changing it: {error}",
-                        path.display()
-                    )),
-                ),
-            };
-            // The outcome this surface is expected to reach, so a record written
-            // now already says what was intended. Computed with writing off.
-            let change = wire_service(svc, enable && want, false, wire)
-                .map(|outcome| outcome.change)
-                .unwrap_or(PlannedChange::NotInstalled);
-            out.push(AppliedSurface {
-                id: service_name(svc.etc),
-                role,
-                path: svc.etc.to_string(),
-                change,
-                before,
-                before_metadata,
-                sidecar_before,
-                sidecar_metadata,
-                sidecar_existed,
-                // Not written yet, so there is no after-state. A record in this
-                // condition is recognisable by its `prepared` status.
-                after_sha256: crate::logintx::ABSENT.to_string(),
-                sidecar_after_sha256: None,
-                error,
-                kept: false,
-            });
+        &mut |svc, role, wire, want, _blocked, _| {
+            out.push(prepare_surface(svc, role, wire, enable && want));
         },
     );
     out
+}
+
+/// Capture one surface's pre-change state without writing anything.
+fn prepare_surface(
+    svc: &Svc,
+    role: &'static str,
+    wire: &dyn Fn(&str) -> (String, bool),
+    enable_want: bool,
+) -> AppliedSurface {
+    let path = Path::new(svc.etc);
+    let before_metadata = crate::logintx::file_metadata(path);
+    // Wiring creates this and unwiring renames it away, so it is part of
+    // what the transaction changed. Refusing a pre-existing backup that cannot
+    // be captured losslessly stops rollback from ever deleting it.
+    let sidecar_path = PathBuf::from(format!("{}{BACKUP}", svc.etc));
+    let (sidecar_before, sidecar_metadata, sidecar_error) =
+        match Sidecar::before_write(&sidecar_path) {
+            Ok(sidecar) => (sidecar.before, sidecar.metadata, None),
+            Err(message) => (SidecarBefore::Unreadable, None, Some(message)),
+        };
+    let (before, read_error) = match std::fs::read_to_string(path) {
+        Ok(content) => (Some(content), None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "read {} before changing it: {error}",
+                path.display()
+            )),
+        ),
+    };
+    let error = read_error.or(sidecar_error);
+    // The outcome this surface is expected to reach, so a record written
+    // now already says what was intended. Computed with writing off.
+    let change = wire_service_probe(svc, enable_want, wire)
+        .map(|outcome| outcome.change)
+        .unwrap_or(PlannedChange::NotInstalled);
+    AppliedSurface {
+        id: service_name(svc.etc),
+        role,
+        path: svc.etc.to_string(),
+        change,
+        before,
+        before_metadata,
+        sidecar_before,
+        sidecar_metadata,
+        // Not written yet, so there is no after-state. A record in this
+        // condition is recognisable by its `prepared` status.
+        after_sha256: crate::logintx::ABSENT.to_string(),
+        sidecar_after_sha256: None,
+        error,
+        kept: false,
+        recipe_update: None,
+    }
 }
 
 /// Carry out an enable/disable, recording what each surface looked like first.
@@ -2346,18 +2468,58 @@ pub(crate) fn apply(
         enable,
         with_sudo,
         with_polkit,
-        &mut |svc, role, wire, want, blocked| {
-            out.push(apply_surface(
+        &mut |svc, role, wire, want, blocked, recipe_flags| {
+            out.push(apply_surface_with_recipe(
                 svc,
                 role,
                 wire,
                 enable && want,
                 blocked,
                 expected,
+                recipe_flags,
             ));
         },
     );
     out
+}
+
+/// Persist recorded greeter recipes collected during a machine apply.
+///
+/// # Errors
+/// The recipe file could not be written or removed.
+pub(crate) fn record_applied_recipes(applied: &[AppliedSurface]) -> Result<(), String> {
+    let updates: Vec<(&str, Option<recipe::Flags>)> = applied
+        .iter()
+        .filter_map(|surface| surface.recipe_update.map(|update| (surface.id, update)))
+        .collect();
+    recipe::record_recipes(Path::new(recipe::LOGIN_RECIPES), &updates)
+}
+
+/// Capture the currently recorded greeter recipes before a machine apply.
+pub(crate) fn snapshot_login_recipes() -> crate::logintx::LoginRecipesBefore {
+    match recipe::snapshot_recipes(Path::new(recipe::LOGIN_RECIPES)) {
+        Some(entries) if !entries.is_empty() => {
+            crate::logintx::LoginRecipesBefore::Present { entries }
+        }
+        _ => crate::logintx::LoginRecipesBefore::Absent,
+    }
+}
+
+/// Restore the recorded greeter recipes to the state captured before apply.
+///
+/// # Errors
+/// The recipe file could not be written or removed.
+pub(crate) fn restore_login_recipes(
+    before: &crate::logintx::LoginRecipesBefore,
+) -> Result<(), String> {
+    match before {
+        crate::logintx::LoginRecipesBefore::Absent => {
+            recipe::restore_recipes(Path::new(recipe::LOGIN_RECIPES), None)
+        }
+        crate::logintx::LoginRecipesBefore::Present { entries } => {
+            recipe::restore_recipes(Path::new(recipe::LOGIN_RECIPES), Some(entries))
+        }
+    }
 }
 
 /// A file's text and its digest, from one read. `(None, ABSENT)` when it is
@@ -2407,7 +2569,6 @@ fn untouched_record(svc: &Svc, role: &'static str, error: String) -> AppliedSurf
         before_metadata: crate::logintx::file_metadata(path),
         sidecar_before: sidecar.before,
         sidecar_metadata: sidecar.metadata,
-        sidecar_existed: sidecar.existed,
         sidecar_after_sha256: sidecar.after_sha256,
         // The digest shape the applied path records and the precheck
         // compares: the live file alone, not the live+backup pair
@@ -2415,26 +2576,46 @@ fn untouched_record(svc: &Svc, role: &'static str, error: String) -> AppliedSurf
         after_sha256,
         error: Some(error),
         kept: false,
+        recipe_update: None,
     }
 }
 
 /// A surface's `.pre-irlume` backup, as its record describes it (see the
 /// fields of the same names in [`AppliedSurface`]).
 struct Sidecar {
-    before: Option<String>,
+    before: SidecarBefore,
     metadata: Option<(u32, u32, u32)>,
-    existed: bool,
     after_sha256: Option<String>,
 }
 
 impl Sidecar {
-    /// The backup before a write, with no after-state yet.
-    fn before_write(path: &Path) -> Self {
-        Self {
-            before: std::fs::read_to_string(path).ok(),
-            metadata: crate::logintx::file_metadata(path),
-            existed: path.exists(),
-            after_sha256: None,
+    /// The backup before a write, with no after-state yet. Refuses any
+    /// pre-existing backup that cannot be captured losslessly as UTF-8 text or
+    /// is not a regular single-link file, so a rollback can never mistake an
+    /// uncaptured pre-existing backup for one this run created and delete it.
+    fn before_write(path: &Path) -> Result<Self, String> {
+        match inspect_target(path)? {
+            None => Ok(Self {
+                before: SidecarBefore::Absent,
+                metadata: None,
+                after_sha256: None,
+            }),
+            Some(_) => match std::fs::read_to_string(path) {
+                Ok(content) => Ok(Self {
+                    before: SidecarBefore::Captured(content),
+                    metadata: crate::logintx::file_metadata(path),
+                    after_sha256: None,
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                    before: SidecarBefore::Absent,
+                    metadata: None,
+                    after_sha256: None,
+                }),
+                Err(error) => Err(format!(
+                    "read {} before changing it: {error}",
+                    path.display()
+                )),
+            },
         }
     }
 
@@ -2443,17 +2624,27 @@ impl Sidecar {
     /// a rollback leaves it as it is. Recorded only when a restore of it
     /// could not fail: a regular file with one name, read as text.
     fn as_it_stands(path: &Path) -> Self {
-        match inspect_target(path).map(|found| found.map(|_| captured(path))) {
-            Ok(Some((Some(text), digest))) => Self {
-                before: Some(text),
-                metadata: crate::logintx::file_metadata(path),
-                existed: true,
-                after_sha256: Some(digest),
-            },
-            _ => Self {
-                before: None,
+        match inspect_target(path) {
+            Ok(None) => Self {
+                before: SidecarBefore::Absent,
                 metadata: None,
-                existed: false,
+                after_sha256: None,
+            },
+            Ok(Some(_)) => match captured(path) {
+                (Some(text), digest) => Self {
+                    before: SidecarBefore::Captured(text),
+                    metadata: crate::logintx::file_metadata(path),
+                    after_sha256: Some(digest),
+                },
+                (None, _) => Self {
+                    before: SidecarBefore::Unreadable,
+                    metadata: None,
+                    after_sha256: None,
+                },
+            },
+            Err(_) => Self {
+                before: SidecarBefore::Unreadable,
+                metadata: None,
                 after_sha256: None,
             },
         }
@@ -2467,7 +2658,9 @@ impl Sidecar {
     /// as the run's.
     fn after_write(self, path: &Path) -> Self {
         let after = surface_digest(path);
-        let appeared = !self.existed && after != crate::logintx::ABSENT && after != UNREADABLE;
+        let appeared = matches!(self.before, SidecarBefore::Absent)
+            && after != crate::logintx::ABSENT
+            && after != UNREADABLE;
         if appeared && !published_here(path) {
             return Self::as_it_stands(path);
         }
@@ -2480,6 +2673,7 @@ impl Sidecar {
 
 /// Apply one surface of a machine transaction. `want` is whether this run
 /// wants irlume's lines in it (the action and the configuration together).
+#[cfg(test)]
 fn apply_surface(
     svc: &Svc,
     role: &'static str,
@@ -2487,6 +2681,18 @@ fn apply_surface(
     want: bool,
     face_blocked: bool,
     expected: &[PlannedSurface],
+) -> AppliedSurface {
+    apply_surface_with_recipe(svc, role, wire, want, face_blocked, expected, None)
+}
+
+fn apply_surface_with_recipe(
+    svc: &Svc,
+    role: &'static str,
+    wire: &dyn Fn(&str) -> (String, bool),
+    want: bool,
+    face_blocked: bool,
+    expected: &[PlannedSurface],
+    recipe_flags: Option<recipe::Flags>,
 ) -> AppliedSurface {
     let path = Path::new(svc.etc);
     // Re-check the state THIS surface was planned against, immediately
@@ -2545,9 +2751,14 @@ fn apply_surface(
     // never captured. Only a genuine NotFound may become None.
     let before_metadata = crate::logintx::file_metadata(path);
     // Wiring creates this and unwiring renames it away, so it is part of
-    // what the transaction changed.
+    // what the transaction changed. Same rule as the live file: refuse before
+    // writing when an existing backup cannot be captured losslessly, so a
+    // rollback can never delete an uncaptured pre-existing backup.
     let sidecar_path = PathBuf::from(format!("{}{BACKUP}", svc.etc));
-    let sidecar = Sidecar::before_write(&sidecar_path);
+    let sidecar = match Sidecar::before_write(&sidecar_path) {
+        Ok(sidecar) => sidecar,
+        Err(message) => return untouched_record(svc, role, message),
+    };
     let (before, mut read_error) = match std::fs::read_to_string(path) {
         Ok(content) => (Some(content), None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
@@ -2565,7 +2776,8 @@ fn apply_surface(
         return untouched_record(svc, role, message);
     }
     // Neither `--force` nor `--adjust-jumps`: the machine API never rebuilds
-    // an edited override or changes a line irlume did not write.
+    // an edited override or changes a line irlume did not write. Machine mode
+    // also keeps stderr empty (`silent: true`).
     let opts = WireOpts {
         apply: true,
         force: false,
@@ -2575,17 +2787,24 @@ fn apply_surface(
             .filter(|_| svc.vendor.is_some())
             .and_then(|state| state.split(' ').nth(2))
             .map(str::to_string),
-        silent: false,
+        silent: true,
     };
-    let (change, error, kept) = match wire_service_with(svc, want, &opts, wire) {
+    let (change, error, kept, wire_outcome) = match wire_service_with(svc, want, &opts, wire) {
         // Kept rather than changed as asked: updating irlume's lines would
         // move a jump or one of them past an administrator's line, or the
         // file has a continued line. Nothing was written, and irlume's lines
         // are not the ones this run wanted, so the surface fails, as the
         // human command fails the run (`kept_unmet`), and the marker is not
         // written as if it had succeeded.
-        Ok(outcome) if outcome.unmet => (outcome.change, Some(outcome.message), true),
-        Ok(outcome) => (outcome.change, None, false),
+        Ok(outcome) if outcome.unmet => {
+            let change = outcome.change;
+            let message = outcome.message.clone();
+            (change, Some(message), true, Some(outcome))
+        }
+        Ok(outcome) => {
+            let change = outcome.change;
+            (change, None, false, Some(outcome))
+        }
         // Refused, or failed before anything was written: irlume changed
         // nothing at the path. What is there is the file this run read, or
         // one another writer put there meanwhile, which the checked write
@@ -2608,14 +2827,14 @@ fn apply_surface(
                 before_metadata: crate::logintx::file_metadata(path),
                 sidecar_before: sidecar.before,
                 sidecar_metadata: sidecar.metadata,
-                sidecar_existed: sidecar.existed,
                 after_sha256,
                 sidecar_after_sha256: sidecar.after_sha256,
                 error: Some(e.message),
                 kept: false,
+                recipe_update: None,
             };
         }
-        Err(e) => (PlannedChange::NotInstalled, Some(e.message), false),
+        Err(e) => (PlannedChange::NotInstalled, Some(e.message), false, None),
     };
     // Same rule after the write: only a real NotFound is ABSENT. An
     // unreadable file would otherwise record a digest
@@ -2648,6 +2867,22 @@ fn apply_surface(
             ),
         );
     }
+    let recipe_update = if read_error.is_none() {
+        recipe_flags.and_then(|flags| {
+            recipe::recipe_update(
+                want,
+                wire_outcome.as_ref(),
+                || {
+                    read_optional(path)
+                        .ok()
+                        .map(|text| text.is_some_and(|text| grammar::content_has_module(&text)))
+                },
+                flags,
+            )
+        })
+    } else {
+        None
+    };
     let (error, kept) = settle_surface(error, read_error, kept);
     // The same question for the backup: what did apply leave there. A
     // rollback that overwrites a backup somebody replaced afterwards is
@@ -2662,11 +2897,11 @@ fn apply_surface(
         before_metadata,
         sidecar_before: sidecar.before,
         sidecar_metadata: sidecar.metadata,
-        sidecar_existed: sidecar.existed,
         after_sha256,
         sidecar_after_sha256: sidecar.after_sha256,
         error,
         kept,
+        recipe_update,
     }
 }
 
@@ -3411,9 +3646,29 @@ impl std::fmt::Display for WireOutcome {
     }
 }
 
-/// Decide, and with `apply` write, one service. The plan and prepare paths and
-/// the tests call this; apply and the human run go through
-/// [`wire_service_with`] for the options only they use.
+/// Read-only, stderr-free probe of one service's wiring decision.
+fn wire_service_probe(
+    s: &Svc,
+    enable: bool,
+    wire: &dyn Fn(&str) -> (String, bool),
+) -> Result<WireOutcome, String> {
+    wire_service_with(
+        s,
+        enable,
+        &WireOpts {
+            apply: false,
+            silent: true,
+            ..WireOpts::default()
+        },
+        wire,
+    )
+    .map_err(String::from)
+}
+
+/// Decide, and with `apply` write, one service. Tests call this directly;
+/// plan/prepare probes go through [`wire_service_probe`] and apply/human runs
+/// go through [`wire_service_with`].
+#[cfg(test)]
 fn wire_service(
     s: &Svc,
     enable: bool,
@@ -3659,9 +3914,9 @@ fn drift_message(s: &Svc) -> String {
     }
 }
 
-/// [`wire_service`] with every option: the override strategy for an
-/// irlume-created copy of a vendor file (or none yet), the in-place one for an
-/// administrator's `/etc` file.
+/// Decide, and with `opts.apply` write, one service: the override strategy for
+/// an irlume-created copy of a vendor file (or none yet), or the in-place one
+/// for an administrator's `/etc` file.
 fn wire_service_with(
     s: &Svc,
     enable: bool,

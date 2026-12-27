@@ -27,8 +27,11 @@ const UNIT_UNPIN_TIMEOUT: Duration = Duration::from_millis(500);
 const UNIT_PIN_POLL_STEP: Duration = Duration::from_millis(50);
 
 fn show(args: &[&str]) -> Result<String, String> {
+    let systemctl = irlume_common::platform::SystemCommand::Systemctl
+        .path()
+        .ok_or_else(|| "cannot establish irlumed environment: systemctl not found".to_string())?;
     let out = irlume_common::process::output_until(
-        Command::new("systemctl").args(args),
+        Command::new(systemctl).args(args),
         Instant::now() + Duration::from_secs(2),
     )
     .map_err(|e| format!("cannot establish irlumed environment: {e}"))?;

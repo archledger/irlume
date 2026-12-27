@@ -1348,6 +1348,9 @@ fn record_of(applied: &[AppliedSurface]) -> crate::logintx::Transaction {
         plan_id: "f".repeat(32),
         engine_version: "0.0.0".into(),
         surfaces: crate::machine::surface_records(applied),
+        wired_marker_before: None,
+        wired_marker_after: None,
+        login_recipes_before: None,
     }
 }
 
@@ -4555,4 +4558,84 @@ fn silent_dry_run_preview_handles_admin_edited_backup_without_writes() {
     let outcome = wire_service_with(&svc, true, &opts, &face_and_keyring).unwrap();
     assert_eq!(outcome.change, PlannedChange::Wire);
     assert_eq!(read_file(svc.etc), current);
+}
+
+#[test]
+fn non_utf8_and_symlink_pre_existing_backups_are_refused_and_never_deleted() {
+    let dir = TestDir::new("non-utf8-sidecar");
+    ship_fedora_stacks(&dir.0.join("etc/pam.d"));
+    let svc = under_root(
+        &dir.0,
+        &Svc {
+            etc: "/etc/pam.d/sddm",
+            vendor: None,
+        },
+    );
+    std::fs::write(svc.etc, UPSTREAM_FEDORA).unwrap();
+    let bak = backup_of(&svc);
+    let non_utf8 = b"# raw backup \xff\xfe\xfd\nauth required pam_unix.so\n";
+    std::fs::write(&bak, non_utf8).unwrap();
+
+    // prepare_surface must refuse to capture a non-UTF-8 backup losslessly
+    // and never emit a SidecarRecord with `before: None`.
+    let prepared = prepare_surface(&svc, ROLE_LOGIN, &face_and_keyring, true);
+    assert_eq!(prepared.sidecar_before, SidecarBefore::Unreadable);
+    assert!(
+        prepared.error.is_some(),
+        "prepare_surface must flag unreadable non-UTF-8 backup"
+    );
+    let prep_records = crate::machine::surface_records(&[prepared]);
+    assert!(
+        prep_records[0].sidecar.is_none(),
+        "uncaptured pre-existing backup must never become a deletable sidecar record"
+    );
+
+    // apply_surface must refuse BEFORE writing the PAM file, leave both the
+    // PAM file and the non-UTF-8 backup untouched, and produce a rollbackable
+    // record that does NOT delete the non-UTF-8 backup.
+    let planned = [plan_surface(
+        &svc,
+        ROLE_LOGIN,
+        &face_and_keyring,
+        true,
+        false,
+    )];
+    let applied = apply_surface(&svc, ROLE_LOGIN, &face_and_keyring, true, false, &planned);
+    assert!(applied.error.is_some(), "apply_surface must refuse");
+    assert_eq!(applied.sidecar_before, SidecarBefore::Unreadable);
+    assert_eq!(read_file(svc.etc), UPSTREAM_FEDORA, "PAM file untouched");
+    assert_eq!(
+        std::fs::read(&bak).unwrap(),
+        non_utf8,
+        "non-UTF-8 backup untouched"
+    );
+    let record = record_of(&[applied]);
+    assert!(
+        record.surfaces[0].sidecar.is_none(),
+        "sidecar omitted so rollback cannot delete uncaptured backup"
+    );
+    roll_back(&record, &[]).expect("rollback succeeds without touching uncaptured backup");
+    assert_eq!(read_file(svc.etc), UPSTREAM_FEDORA);
+    assert_eq!(
+        std::fs::read(&bak).unwrap(),
+        non_utf8,
+        "rollback must preserve pre-existing non-UTF-8 backup"
+    );
+
+    // Pre-existing symlink backup is likewise refused and preserved.
+    let target = dir.0.join("elsewhere.bak");
+    std::fs::write(&target, "precious\n").unwrap();
+    std::fs::remove_file(&bak).unwrap();
+    std::os::unix::fs::symlink(&target, &bak).unwrap();
+    let prep_link = prepare_surface(&svc, ROLE_LOGIN, &face_and_keyring, true);
+    assert_eq!(prep_link.sidecar_before, SidecarBefore::Unreadable);
+    assert!(prep_link.error.is_some());
+    let applied_link = apply_surface(&svc, ROLE_LOGIN, &face_and_keyring, true, false, &planned);
+    assert!(applied_link.error.is_some());
+    assert_eq!(read_file(svc.etc), UPSTREAM_FEDORA);
+    assert!(std::fs::symlink_metadata(&bak)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious\n");
 }

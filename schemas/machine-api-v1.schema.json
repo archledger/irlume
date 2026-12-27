@@ -50,6 +50,37 @@
       "items": {
         "$ref": "#/$defs/loginApplyChange"
       }
+    },
+    "status": {
+      "description": "A login.apply failure where PAM files changed before the transaction record could be confirmed: `prepared`.",
+      "enum": [
+        "prepared"
+      ]
+    },
+    "restored": {
+      "description": "A login.rollback failure that stopped partway or failed to clear progress: completed restore steps recorded in progress order.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "stopped_at": {
+      "description": "A login.rollback failure that stopped partway: the surface id where rollback stopped.",
+      "type": "string",
+      "minLength": 1
+    },
+    "snapshot": {
+      "description": "A login.rollback failure: pre-rollback snapshot directory path for unconfirmed rollbacks, or null for confirmed rollbacks.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "applied": {
+      "description": "A login.rollback failure where every surface was restored before clearing the progress note failed: true.",
+      "type": "boolean"
     }
   },
   "allOf": [
@@ -315,6 +346,52 @@
             "const": true
           },
           "command": {
+            "const": "login.verify"
+          }
+        },
+        "required": [
+          "ok",
+          "command"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/loginVerifyData"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "command": {
+            "const": "login.rollback"
+          }
+        },
+        "required": [
+          "ok",
+          "command"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/loginRollbackData"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "command": {
             "const": "support-report"
           }
         },
@@ -397,7 +474,9 @@
             "operation-failed",
             "protocol-error",
             "camera-busy",
-            "startup-timed-out"
+            "startup-timed-out",
+            "keyring-token-armed",
+            "unsupported-platform"
           ]
         },
         "retryable": {
@@ -940,7 +1019,7 @@
           }
         },
         "surfaces": {
-          "description": "Complete: a service absent from this machine is still listed, with `present` false.",
+          "description": "Every static login, sudo, and polkit surface (present or absent, with `present` false when absent), plus the single `lock-screen` service selected for this desktop environment (`omarchy-lock-password`, `cinnamon-screensaver`, or `kde`).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/loginSurface"
@@ -1151,8 +1230,7 @@
           ]
         }
       },
-      "required": ["hint"],
-      "additionalProperties": false
+      "required": ["hint"]
     },
     "authTestResultData": {
       "type": "object",
@@ -1687,6 +1765,196 @@
         "kept": {
           "type": "boolean",
           "description": "True for a surface irlume left as it was rather than update it (the plan's kept); it fails the apply without anything written there. Added in 0.15.0; absent from older builds."
+        }
+      }
+    },
+    "loginVerifyData": {
+      "type": "object",
+      "description": "Whether the machine is still as a recorded login transaction left it, per surface.",
+      "required": [
+        "transaction_id",
+        "action",
+        "plan_id",
+        "status",
+        "surfaces",
+        "drifted",
+        "rollback_available",
+        "already_restored"
+      ],
+      "properties": {
+        "transaction_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "action": {
+          "enum": [
+            "enable",
+            "disable"
+          ]
+        },
+        "plan_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "applied",
+            "prepared",
+            "unknown"
+          ]
+        },
+        "surfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/loginVerifySurface"
+          }
+        },
+        "drifted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rollback_available": {
+          "type": "boolean"
+        },
+        "already_restored": {
+          "$ref": "#/$defs/rollbackProgress"
+        }
+      }
+    },
+    "loginVerifySurface": {
+      "type": "object",
+      "description": "Verification state of one surface in a recorded login transaction.",
+      "required": [
+        "surface",
+        "state"
+      ],
+      "properties": {
+        "surface": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "as-applied",
+            "changed-since-apply",
+            "unreadable"
+          ]
+        }
+      }
+    },
+    "rollbackProgress": {
+      "type": "object",
+      "description": "Durable progress recorded by an interrupted rollback.",
+      "required": [
+        "started",
+        "done"
+      ],
+      "properties": {
+        "started": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "done": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "loginRollbackData": {
+      "type": "object",
+      "description": "Dry-run rollback preview (`applied: false` with `would_restore`) or completed rollback (`applied: true` with `restored` and nullable `snapshot`).",
+      "required": [
+        "transaction_id",
+        "action",
+        "unconfirmed",
+        "applied"
+      ],
+      "properties": {
+        "transaction_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "action": {
+          "enum": [
+            "enable",
+            "disable"
+          ]
+        },
+        "unconfirmed": {
+          "type": "boolean"
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "would_restore": {
+          "description": "Surfaces that still have work remaining to restore (preview only, when `applied` is false).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "restored": {
+          "description": "Completed restore steps recorded in progress order (applied only, when `applied` is true).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "snapshot": {
+          "description": "Pre-rollback snapshot directory path when `unconfirmed` is true, or null for confirmed rollbacks (applied only, when `applied` is true).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "applied": {
+            "const": false
+          }
+        },
+        "required": [
+          "applied"
+        ]
+      },
+      "then": {
+        "required": [
+          "would_restore"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "restored"
+              ]
+            },
+            {
+              "required": [
+                "snapshot"
+              ]
+            }
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "restored",
+          "snapshot"
+        ],
+        "not": {
+          "required": [
+            "would_restore"
+          ]
         }
       }
     },

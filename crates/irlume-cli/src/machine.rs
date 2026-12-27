@@ -223,6 +223,7 @@ fn error_message(code: &str) -> Option<&'static str> {
         "protocol-error" => "The daemon sent an unexpected response; it may be older than this CLI. Run irlume doctor.",
         "daemon-unavailable" => "irlumed is not running; start it with: sudo systemctl enable --now irlumed.",
         "keyring-token-armed" => "A login keyring is keyed to an irlume token that this change would stop delivering. Token disarm is unavailable; retain its envelope and working delivery path.",
+        "unsupported-platform" => crate::nixos::LOGIN_UNSUPPORTED_MESSAGE,
         _ => return None,
     })
 }
@@ -1040,6 +1041,25 @@ pub fn login_status(args: &[String]) -> ExitCode {
 /// consumer never displayed. Apply is not implemented yet, so nothing consumes
 /// the id; publishing it now means the identifier a consumer stores today is
 /// the one apply will check tomorrow.
+/// Refuse imperative login transactions on NixOS, where the system
+/// configuration owns `/etc/pam.d`. Read-only `login status` and
+/// `login verify` remain available.
+fn refuse_on_nixos(command: &'static str, contract: u32) -> Option<ExitCode> {
+    if crate::nixos::host_is_nixos() {
+        irlume_common::dlog!("{command}: refusing on NixOS (declarative PAM)");
+        return Some(emit(
+            &failure(
+                command,
+                crate::nixos::LOGIN_UNSUPPORTED_CODE,
+                false,
+                contract,
+            ),
+            ExitCode::FAILURE,
+        ));
+    }
+    None
+}
+
 pub fn login_plan(args: &[String]) -> ExitCode {
     const COMMAND: &str = "login.plan";
     let contract = match negotiate(args) {
@@ -1064,6 +1084,9 @@ pub fn login_plan(args: &[String]) -> ExitCode {
             ExitCode::from(2),
         );
     };
+    if let Some(refusal) = refuse_on_nixos(COMMAND, contract) {
+        return refusal;
+    }
     let enable = action == "enable";
     // Sudo and polkit are opt-in on the human command and stay opt-in here, so
     // a plan a panel shows never quietly includes surfaces the user did not ask
@@ -1101,7 +1124,10 @@ pub fn login_plan(args: &[String]) -> ExitCode {
                 // do" is a fact the engine states instead of one a panel infers
                 // from change names it may not recognise.
                 "writes": writes,
-                "requires_root": writes > 0,
+                // `login apply` unconditionally requires root to acquire the
+                // PAM lock and write the root-only transaction record, marker,
+                // and recipes, even when `writes` is 0.
+                "requires_root": true,
             }),
             contract,
         ),
@@ -1336,6 +1362,84 @@ pub(crate) fn marker_follows(applied: &[crate::pamwire::AppliedSurface]) -> bool
     applied.iter().all(|s| s.error.is_none() || s.kept)
 }
 
+/// Host operations used by [`rollback_restore_with`], injectable so tests can
+/// drive the production rollback loop across simulated crash/interruption points.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal test-seam callback table for rollback_restore_with"
+)]
+struct RollbackOps<'a> {
+    is_managed_path: &'a dyn Fn(&str) -> bool,
+    snapshot: &'a dyn Fn(&crate::logintx::Transaction) -> Result<String, String>,
+    load_progress: &'a dyn Fn(&str) -> crate::logintx::RollbackProgress,
+    note_progress: &'a mut dyn FnMut(&str, &crate::logintx::RollbackProgress) -> Result<(), String>,
+    clear_progress: &'a mut dyn FnMut(&str) -> Result<(), String>,
+    unchanged_since_apply: &'a dyn Fn(
+        &crate::logintx::SurfaceRecord,
+        &crate::logintx::RollbackProgress,
+    ) -> Result<(), crate::logintx::RollbackRefusal>,
+    restore_surface: &'a mut dyn FnMut(
+        &std::path::Path,
+        Option<&str>,
+        Option<(u32, u32, u32)>,
+        Option<&str>,
+    ) -> Result<(), String>,
+    restore_recipes: &'a mut dyn FnMut(&crate::logintx::LoginRecipesBefore) -> Result<(), String>,
+    current_marker: &'a dyn Fn() -> crate::logintx::WiredMarkerBefore,
+    any_stack_wired: &'a dyn Fn() -> bool,
+    restore_marker: &'a mut dyn FnMut(&crate::logintx::WiredMarkerBefore) -> Result<(), String>,
+}
+
+/// Whether rollback should restore `login.wired` to `before`.
+///
+/// Restoring is skipped when:
+/// - `current` already matches `before`,
+/// - a confirmed rollback observes that `login.wired` changed after this
+///   transaction finished (`current != expected_after`), e.g. a later
+///   `login enable --with-sudo --apply` added opt-in scopes outside this
+///   transaction, or
+/// - restoring `Absent` would delete `login.wired` while another PAM stack
+///   outside this transaction (such as `sudo` or `polkit-1`) is still wired,
+///   which would cause `reconcile` to exit early and stop maintaining it.
+fn should_restore_wired_marker(
+    before: crate::logintx::WiredMarkerBefore,
+    expected_after: Option<crate::logintx::WiredMarkerBefore>,
+    current: crate::logintx::WiredMarkerBefore,
+    unconfirmed: bool,
+    any_stack_wired: bool,
+) -> bool {
+    if current == before {
+        return false;
+    }
+    if !unconfirmed && expected_after.is_some_and(|after| current != after) {
+        return false;
+    }
+    if matches!(before, crate::logintx::WiredMarkerBefore::Absent) && any_stack_wired {
+        return false;
+    }
+    true
+}
+
+fn surface_rollback_done(
+    surface: &crate::logintx::SurfaceRecord,
+    progress: &crate::logintx::RollbackProgress,
+) -> bool {
+    let sidecar_key = crate::logintx::sidecar_progress_id(&surface.id);
+    progress.finished(&surface.id) && progress.finished(&sidecar_key)
+}
+
+fn begin_rollback_step(
+    record_id: &str,
+    progress: &mut crate::logintx::RollbackProgress,
+    key: &str,
+    note_progress: &mut dyn FnMut(&str, &crate::logintx::RollbackProgress) -> Result<(), String>,
+) -> Result<(), String> {
+    if !progress.started.iter().any(|k| k == key) {
+        progress.started.push(key.to_string());
+    }
+    note_progress(record_id, progress)
+}
+
 /// Restore every surface of a transaction, or report what it would restore.
 ///
 /// Shared by the confirmed and the unconfirmed path so the restore itself has
@@ -1349,19 +1453,66 @@ fn rollback_restore(
     contract: u32,
     unconfirmed: bool,
 ) -> ExitCode {
+    let mut note_progress = crate::logintx::note_rollback_progress;
+    let mut clear_progress = crate::logintx::clear_rollback_progress;
+    let mut restore_surface = crate::pamwire::restore_surface;
+    let mut restore_recipes = crate::pamwire::restore_login_recipes;
+    let mut restore_marker = crate::pamwire::restore_wired_marker;
+    let mut ops = RollbackOps {
+        is_managed_path: &crate::pamwire::is_managed_path,
+        snapshot: &|rec| {
+            crate::logintx::snapshot_before_rollback(rec).map(|dir| dir.display().to_string())
+        },
+        load_progress: &crate::logintx::rollback_progress,
+        note_progress: &mut note_progress,
+        clear_progress: &mut clear_progress,
+        unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+        restore_surface: &mut restore_surface,
+        restore_recipes: &mut restore_recipes,
+        current_marker: &crate::pamwire::snapshot_wired_marker,
+        any_stack_wired: &crate::pamwire::any_stack_wired,
+        restore_marker: &mut restore_marker,
+    };
+    let (doc, extra, exit) =
+        rollback_restore_with(command, record, will_apply, contract, unconfirmed, &mut ops);
+    match extra {
+        Some(extra) => emit_with_extra(&doc, extra, exit),
+        None => emit(&doc, exit),
+    }
+}
+
+fn rollback_restore_with(
+    command: &'static str,
+    record: &crate::logintx::Transaction,
+    will_apply: bool,
+    contract: u32,
+    unconfirmed: bool,
+    ops: &mut RollbackOps<'_>,
+) -> (Document, Option<Value>, ExitCode) {
+    // Load progress BEFORE dry-run preview as well as apply, so a resumed
+    // dry-run reports only surfaces that still have work remaining rather than
+    // listing ones an earlier interrupted rollback already finished.
+    let mut progress = (ops.load_progress)(&record.id);
     if !will_apply {
-        return emit(
-            &success(
+        let would_restore: Vec<Value> = record
+            .surfaces
+            .iter()
+            .filter(|s| !surface_rollback_done(s, &progress))
+            .map(|s| json!(s.id))
+            .collect();
+        return (
+            success(
                 command,
                 json!({
                     "transaction_id": record.id,
                     "action": record.action,
                     "unconfirmed": unconfirmed,
-                    "would_restore": record.surfaces.iter().map(|s| json!(s.id)).collect::<Vec<_>>(),
+                    "would_restore": would_restore,
                     "applied": false,
                 }),
                 contract,
             ),
+            None,
             ExitCode::SUCCESS,
         );
     }
@@ -1371,14 +1522,15 @@ fn rollback_restore(
     if let Some(stray) = record
         .surfaces
         .iter()
-        .find(|s| !crate::pamwire::is_managed_path(&s.path))
+        .find(|s| !(ops.is_managed_path)(&s.path))
     {
         irlume_common::dlog!(
             "{command}: refusing, record names an unmanaged path: {}",
             stray.path
         );
-        return emit(
-            &failure(command, "unmanaged-path", false, contract),
+        return (
+            failure(command, "unmanaged-path", false, contract),
+            None,
             ExitCode::FAILURE,
         );
     }
@@ -1388,12 +1540,13 @@ fn rollback_restore(
     // update or an administrator's later edit gets reverted. Copy it first, and
     // say where: nothing else captures what this is about to overwrite.
     let snapshot = if unconfirmed {
-        match crate::logintx::snapshot_before_rollback(record) {
-            Ok(dir) => Some(dir.display().to_string()),
+        match (ops.snapshot)(record) {
+            Ok(dir) => Some(dir),
             Err(message) => {
                 irlume_common::dlog!("{command}: cannot snapshot before restoring: {message}");
-                return emit(
-                    &failure(command, "operation-failed", true, contract),
+                return (
+                    failure(command, "operation-failed", true, contract),
+                    None,
                     ExitCode::FAILURE,
                 );
             }
@@ -1401,23 +1554,11 @@ fn rollback_restore(
     } else {
         None
     };
-    // What a previous run of this rollback already put back. Those surfaces are
-    // skipped: they hold their before-content now, so re-restoring is pointless
-    // and re-checking them against the after-digest would refuse the whole
-    // record — which is what made a stopped rollback unfinishable.
-    let mut progress = crate::logintx::rollback_progress(&record.id);
     // Marking a restore BEGUN before doing it, and finished after, is the same
     // write-ahead ordering the transaction record itself uses. Noting only
     // completions left the window between the write and the note: a kill there
-    // leaves a surface holding its before-image with nothing recording it, and
-    // the re-run refuses it as drift. Thirty killed rollbacks in a row were
-    // unfinishable that way on real hardware.
-    let begin = |progress: &mut crate::logintx::RollbackProgress, key: &str| {
-        if !progress.started.iter().any(|k| k == key) {
-            progress.started.push(key.to_string());
-        }
-        crate::logintx::note_rollback_progress(&record.id, progress)
-    };
+    // leaves a surface (or its backup) holding its before-image with nothing
+    // recording it, and the re-run refuses it as drift.
     for surface in &record.surfaces {
         let sidecar_key = crate::logintx::sidecar_progress_id(&surface.id);
         let live_done = progress.finished(&surface.id);
@@ -1433,22 +1574,21 @@ fn rollback_restore(
         // check-and-write. Skipped for an unconfirmed record, whose digests were
         // never confirmed and so cannot gate anything.
         if !unconfirmed {
-            if let Err(reason) = crate::logintx::unchanged_since_apply_excluding(surface, &progress)
-            {
+            if let Err(reason) = (ops.unchanged_since_apply)(surface, &progress) {
                 irlume_common::dlog!(
                     "{command}: {} moved while the rollback was running: {reason:?}",
                     surface.id
                 );
-                return emit_with_extra(
-                    &failure(command, "changed-since-apply", false, contract),
-                    json!({
+                return (
+                    failure(command, "changed-since-apply", false, contract),
+                    Some(json!({
                         "transaction_id": record.id,
                         "restored": progress.done,
                         "stopped_at": surface.id,
                         // Where the pre-rollback copies are, so a caller that
                         // stopped partway can still find what was overwritten.
                         "snapshot": snapshot,
-                    }),
+                    })),
                     ExitCode::FAILURE,
                 );
             }
@@ -1466,14 +1606,16 @@ fn rollback_restore(
             // Announced before it happens. Restoring writes the recorded
             // before-content, so doing it twice is the same as doing it once,
             // which is what makes an interrupted one safe to repeat.
-            begin(&mut progress, &surface.id).and_then(|()| {
-                crate::pamwire::restore_surface(
-                    std::path::Path::new(&surface.path),
-                    surface.before.as_deref(),
-                    metadata,
-                    confirmed_after(Some(&surface.after_sha256), unconfirmed),
-                )
-            })
+            begin_rollback_step(&record.id, &mut progress, &surface.id, ops.note_progress).and_then(
+                |()| {
+                    (ops.restore_surface)(
+                        std::path::Path::new(&surface.path),
+                        surface.before.as_deref(),
+                        metadata,
+                        confirmed_after(Some(&surface.after_sha256), unconfirmed),
+                    )
+                },
+            )
         };
         match live {
             Ok(()) => {
@@ -1483,18 +1625,16 @@ fn rollback_restore(
                 // checked it against the after-digest and refused it as drift.
                 if !live_done {
                     progress.done.push(surface.id.clone());
-                    if let Err(message) =
-                        crate::logintx::note_rollback_progress(&record.id, &progress)
-                    {
+                    if let Err(message) = (ops.note_progress)(&record.id, &progress) {
                         irlume_common::dlog!("{command}: cannot record progress: {message}");
-                        return emit_with_extra(
-                            &failure(command, "operation-failed", false, contract),
-                            json!({
+                        return (
+                            failure(command, "operation-failed", false, contract),
+                            Some(json!({
                                 "transaction_id": record.id,
                                 "restored": progress.done,
                                 "stopped_at": surface.id,
                                 "snapshot": snapshot,
-                            }),
+                            })),
                             ExitCode::FAILURE,
                         );
                     }
@@ -1502,30 +1642,43 @@ fn rollback_restore(
                 // The backup is put back with its surface. Leaving a stale one
                 // behind is not inert: a later disable compares the stack with
                 // it to choose between restoring it and stripping in place.
-                if let Some(sidecar) = &surface
+                if let Some(sidecar) = surface
                     .sidecar
                     .as_ref()
                     .filter(|_| !sidecar_done)
-                    .filter(|s| crate::pamwire::is_managed_path(&s.path))
+                    .filter(|s| (ops.is_managed_path)(&s.path))
                 {
                     let sidecar_metadata = match (sidecar.mode, sidecar.uid, sidecar.gid) {
                         (Some(mode), Some(uid), Some(gid)) => Some((mode, uid, gid)),
                         _ => None,
                     };
-                    if let Err(message) = crate::pamwire::restore_surface(
-                        std::path::Path::new(&sidecar.path),
-                        sidecar.before.as_deref(),
-                        sidecar_metadata,
-                        confirmed_after(sidecar.after_sha256.as_deref(), unconfirmed),
-                    ) {
+                    // Announced before modifying the backup so a stop between
+                    // restoring the sidecar and persisting `done` stays
+                    // resumable on retry instead of tripping drift detection.
+                    let sidecar_result = begin_rollback_step(
+                        &record.id,
+                        &mut progress,
+                        &sidecar_key,
+                        ops.note_progress,
+                    )
+                    .and_then(|()| {
+                        (ops.restore_surface)(
+                            std::path::Path::new(&sidecar.path),
+                            sidecar.before.as_deref(),
+                            sidecar_metadata,
+                            confirmed_after(sidecar.after_sha256.as_deref(), unconfirmed),
+                        )
+                    });
+                    if let Err(message) = sidecar_result {
                         irlume_common::dlog!("{command}: {} backup failed: {message}", surface.id);
-                        return emit_with_extra(
-                            &failure(command, "operation-failed", false, contract),
-                            json!({
+                        return (
+                            failure(command, "operation-failed", false, contract),
+                            Some(json!({
                                 "transaction_id": record.id,
                                 "restored": progress.done,
                                 "stopped_at": surface.id,
-                            }),
+                                "snapshot": snapshot,
+                            })),
                             ExitCode::FAILURE,
                         );
                     }
@@ -1533,20 +1686,21 @@ fn rollback_restore(
                 // The sidecar half, noted on its own. Durably, before moving
                 // to the next surface: a note written after the whole loop would
                 // describe only the runs that did not need it.
-                progress.done.push(sidecar_key.clone());
-                if let Err(message) = crate::logintx::note_rollback_progress(&record.id, &progress)
-                {
-                    irlume_common::dlog!("{command}: cannot record progress: {message}");
-                    return emit_with_extra(
-                        &failure(command, "operation-failed", false, contract),
-                        json!({
-                            "transaction_id": record.id,
-                            "restored": progress.done,
-                            "stopped_at": surface.id,
-                            "snapshot": snapshot,
-                        }),
-                        ExitCode::FAILURE,
-                    );
+                if !sidecar_done {
+                    progress.done.push(sidecar_key.clone());
+                    if let Err(message) = (ops.note_progress)(&record.id, &progress) {
+                        irlume_common::dlog!("{command}: cannot record progress: {message}");
+                        return (
+                            failure(command, "operation-failed", false, contract),
+                            Some(json!({
+                                "transaction_id": record.id,
+                                "restored": progress.done,
+                                "stopped_at": surface.id,
+                                "snapshot": snapshot,
+                            })),
+                            ExitCode::FAILURE,
+                        );
+                    }
                 }
             }
             Err(message) => {
@@ -1554,19 +1708,71 @@ fn rollback_restore(
                 // What was already restored travels in the document, because
                 // machine mode promises an empty stderr and a caller stopped
                 // partway needs to know exactly how far it got.
-                return emit_with_extra(
-                    &failure(command, "operation-failed", false, contract),
-                    json!({
+                return (
+                    failure(command, "operation-failed", false, contract),
+                    Some(json!({
                         "transaction_id": record.id,
                         "restored": progress.done,
                         "stopped_at": surface.id,
                         // Where the pre-rollback copies are, so a caller that
                         // stopped partway can still find what was overwritten.
                         "snapshot": snapshot,
-                    }),
+                    })),
                     ExitCode::FAILURE,
                 );
             }
+        }
+    }
+    // Restore recorded greeter recipes and the self-heal marker while still
+    // holding the PAM lock and before clearing progress: if either fails,
+    // retrying rollback skips every already-restored surface and retries these
+    // idempotent metadata restores cleanly. Leaving `login.wired` armed after
+    // rolling back an enable would make `irlume-reconcile.path` immediately
+    // re-wire the stacks that were just undone.
+    if let Some(before) = &record.login_recipes_before {
+        if let Err(message) = (ops.restore_recipes)(before) {
+            irlume_common::dlog!(
+                "{command}: restored PAM stacks but could not restore login recipes: {message}"
+            );
+            return (
+                failure(command, "operation-failed", true, contract),
+                Some(json!({
+                    "transaction_id": record.id,
+                    "restored": progress.done,
+                    "snapshot": snapshot,
+                })),
+                ExitCode::FAILURE,
+            );
+        }
+    }
+    if let Some(before) = record.wired_marker_before {
+        let current = (ops.current_marker)();
+        let still_wired = (ops.any_stack_wired)();
+        if should_restore_wired_marker(
+            before,
+            record.wired_marker_after,
+            current,
+            unconfirmed,
+            still_wired,
+        ) {
+            if let Err(message) = (ops.restore_marker)(&before) {
+                irlume_common::dlog!(
+                    "{command}: restored PAM stacks but could not restore self-heal marker: {message}"
+                );
+                return (
+                    failure(command, "operation-failed", true, contract),
+                    Some(json!({
+                        "transaction_id": record.id,
+                        "restored": progress.done,
+                        "snapshot": snapshot,
+                    })),
+                    ExitCode::FAILURE,
+                );
+            }
+        } else if current != before {
+            irlume_common::dlog!(
+                "{command}: preserving current login.wired marker (changed since apply or external PAM stacks remain wired)"
+            );
         }
     }
     // Every surface is back, so the resume note has nothing left to describe.
@@ -1575,23 +1781,23 @@ fn rollback_restore(
     // A note that outlives the success it describes is not harmless: the next
     // rollback trusts it and skips those files unchecked, so failing to clear it
     // is reported rather than swallowed.
-    if let Err(message) = crate::logintx::clear_rollback_progress(&record.id) {
+    if let Err(message) = (ops.clear_progress)(&record.id) {
         irlume_common::dlog!(
             "{command}: restored everything but could not clear progress: {message}"
         );
-        return emit_with_extra(
-            &failure(command, "operation-failed", true, contract),
-            json!({
+        return (
+            failure(command, "operation-failed", true, contract),
+            Some(json!({
                 "transaction_id": record.id,
                 "restored": progress.done,
                 "applied": true,
                 "snapshot": snapshot,
-            }),
+            })),
             ExitCode::FAILURE,
         );
     }
-    emit(
-        &success(
+    (
+        success(
             command,
             json!({
                 "transaction_id": record.id,
@@ -1603,6 +1809,7 @@ fn rollback_restore(
             }),
             contract,
         ),
+        None,
         ExitCode::SUCCESS,
     )
 }
@@ -1689,26 +1896,36 @@ pub(crate) fn surface_records(
             gid: surface.before_metadata.map(|(_, _, gid)| gid),
             // Recorded only when there was a backup to speak of, so a
             // surface irlume never wired carries no sidecar at all: one that
-            // was there before, or one this run left where there was none.
-            // Wiring in place creates the backup, and a rollback that did not
-            // know of it left it behind, for a later disable to compare the
-            // stack with.
-            sidecar: (surface.sidecar_existed
-                || surface.sidecar_before.is_some()
-                || surface
+            // was captured before, or one this run created where there was
+            // none. An uncaptured pre-existing backup (`Unreadable`) is never
+            // emitted as `before: None`, so rollback can never delete it.
+            sidecar: match &surface.sidecar_before {
+                crate::pamwire::SidecarBefore::Captured(before) => {
+                    Some(crate::logintx::SidecarRecord {
+                        path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
+                        after_sha256: surface.sidecar_after_sha256.clone(),
+                        before: Some(before.clone()),
+                        mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
+                        uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
+                        gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
+                    })
+                }
+                crate::pamwire::SidecarBefore::Absent => surface
                     .sidecar_after_sha256
                     .as_deref()
                     .is_some_and(|digest| {
                         digest != crate::logintx::ABSENT && digest != crate::pamwire::UNREADABLE
-                    }))
-            .then(|| crate::logintx::SidecarRecord {
-                path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
-                after_sha256: surface.sidecar_after_sha256.clone(),
-                before: surface.sidecar_before.clone(),
-                mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
-                uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
-                gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
-            }),
+                    })
+                    .then(|| crate::logintx::SidecarRecord {
+                        path: format!("{}{}", surface.path, crate::pamwire::BACKUP),
+                        after_sha256: surface.sidecar_after_sha256.clone(),
+                        before: None,
+                        mode: surface.sidecar_metadata.map(|(mode, _, _)| mode),
+                        uid: surface.sidecar_metadata.map(|(_, uid, _)| uid),
+                        gid: surface.sidecar_metadata.map(|(_, _, gid)| gid),
+                    }),
+                crate::pamwire::SidecarBefore::Unreadable => None,
+            },
         })
         .collect()
 }
@@ -1744,6 +1961,9 @@ pub fn login_apply(args: &[String]) -> ExitCode {
             ExitCode::from(2),
         );
     };
+    if let Some(refusal) = refuse_on_nixos(COMMAND, contract) {
+        return refusal;
+    }
     if let Some(refusal) = require_root(COMMAND, contract) {
         return refusal;
     }
@@ -1806,6 +2026,20 @@ pub fn login_apply(args: &[String]) -> ExitCode {
     //
     // Failing to record is therefore a refusal, not a warning: nothing has been
     // touched yet, so refusing costs the caller a retry rather than a login.
+    let prepared = crate::pamwire::prepare(enable, false, false);
+    if let Some(bad) = prepared.iter().find(|s| s.error.is_some()) {
+        irlume_common::dlog!(
+            "login.apply: refusing before writing, cannot capture {}: {}",
+            bad.id,
+            bad.error
+                .as_deref()
+                .unwrap_or("unreadable pre-change state")
+        );
+        return emit(
+            &failure(COMMAND, "operation-failed", false, contract),
+            ExitCode::FAILURE,
+        );
+    }
     let transaction_id = random_id();
     let mut record = crate::logintx::Transaction {
         id: transaction_id,
@@ -1814,7 +2048,10 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         action: action.to_string(),
         plan_id: current_plan,
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
-        surfaces: surface_records(&crate::pamwire::prepare(enable, false, false)),
+        surfaces: surface_records(&prepared),
+        wired_marker_before: Some(crate::pamwire::snapshot_wired_marker()),
+        wired_marker_after: None,
+        login_recipes_before: Some(crate::pamwire::snapshot_login_recipes()),
     };
     if let Err(message) = record.save() {
         irlume_common::dlog!("login.apply: refusing, cannot record beforehand: {message}");
@@ -1827,7 +2064,64 @@ pub fn login_apply(args: &[String]) -> ExitCode {
     // The plan is handed to apply so each surface can be re-checked against the
     // state it was planned against, immediately before that surface is written.
     let applied = crate::pamwire::apply(enable, false, false, &planned);
+    let failed: Vec<&crate::pamwire::AppliedSurface> =
+        applied.iter().filter(|s| s.error.is_some()).collect();
+    // Persist greeter recipes identically to the human apply path so LiteRT
+    // admission sees the recorded recipe after a machine apply.
+    let recipe_error = crate::pamwire::record_applied_recipes(&applied).err();
+    if let Some(ref message) = recipe_error {
+        irlume_common::dlog!("login.apply: could not record login recipes: {message}");
+    }
+    // Keep the self-heal marker in step with what was just written, exactly as
+    // the human path does. Without this the machine API unwires the files and
+    // leaves the marker saying "wired", so `irlume-reconcile.path` fires on the
+    // change it just made, re-wires every greeter, and the transaction that
+    // asked for the disable is drifted and no longer rollbackable: irlume
+    // fighting its own writes.
+    //
+    // Found on a machine where login was genuinely wired and the path unit
+    // active. Neither the container suite nor a bed with nothing wired can show
+    // it: there is no reconcile unit in one and nothing to re-wire in the other.
+    //
+    // The scopes match what `apply` planned: this command wires the greeter and
+    // lock screen, and never sudo or polkit, which are their own opt-in.
+    let mut marker_error = None;
+    if marker_follows(&applied) {
+        // Only the scopes this command is responsible for. `login apply` wires
+        // the greeter and the lock screen and never touches sudo or polkit, so
+        // it must not overwrite their flags: a machine `enable` on a host where
+        // someone had opted into face-polkit would otherwise record
+        // with_polkit=false and reconcile would quietly stop maintaining it.
+        //
+        // On disable the marker goes entirely, because a disable unwires every
+        // surface including those two.
+        let marker = crate::pamwire::read_wired_marker_silent().unwrap_or_default();
+        // `with_lock` records whether the lock screen IS wired, not whether this
+        // was an enable. Passing `enable` claimed one on every host, including
+        // those that wire no lock screen at all, and reconcile then reads a
+        // surface that was never ours as a regression to repair. The yield
+        // intent mirrors the human path (#607): recorded when the apply wanted
+        // face-on-lock and the dedicated Omarchy lane suppressed it.
+        if let Err(message) = crate::pamwire::write_wired_marker_checked(
+            enable,
+            &crate::pamwire::WiredMarker {
+                sudo: marker.sudo,
+                polkit: marker.polkit,
+                lock: enable && crate::pamwire::lock_wired(),
+                face_lock_intent: crate::pamwire::marker_face_lock_intent(
+                    enable && crate::pamwire::wants().face_lock,
+                ),
+            },
+        ) {
+            irlume_common::dlog!("login.apply: could not update self-heal marker: {message}");
+            marker_error = Some(message);
+        }
+    }
+
+    // Confirm the record AFTER updating `login.wired` so `wired_marker_after`
+    // records the exact marker state this transaction left on disk.
     record.surfaces = surface_records(&applied);
+    record.wired_marker_after = Some(crate::pamwire::snapshot_wired_marker());
     record.status = crate::logintx::TransactionStatus::Applied;
     // Rewriting this can fail, and by now the files HAVE changed. The prepared
     // record is already on disk with the before-states, so a rollback remains
@@ -1839,50 +2133,6 @@ pub fn login_apply(args: &[String]) -> ExitCode {
             &failure(COMMAND, "operation-failed", false, contract),
             json!({ "transaction_id": record.id, "status": "prepared" }),
             ExitCode::FAILURE,
-        );
-    }
-
-    let failed: Vec<&crate::pamwire::AppliedSurface> =
-        applied.iter().filter(|s| s.error.is_some()).collect();
-    // Keep the self-heal marker in step with what was just written, exactly as
-    // the human path does. Without this the machine API unwires the files and
-    // leaves the marker saying "wired", so `irlume-reconcile.path` fires on the
-    // change it just made, re-wires every greeter, and the transaction that
-    // asked for the disable is drifted and no longer rollbackable — irlume
-    // fighting its own writes.
-    //
-    // Found on a machine where login was genuinely wired and the path unit
-    // active. Neither the container suite nor a bed with nothing wired can show
-    // it: there is no reconcile unit in one and nothing to re-wire in the other.
-    //
-    // The scopes match what `apply` planned: this command wires the greeter and
-    // lock screen, and never sudo or polkit, which are their own opt-in.
-    if marker_follows(&applied) {
-        // Only the scopes this command is responsible for. `login apply` wires
-        // the greeter and the lock screen and never touches sudo or polkit, so
-        // it must not overwrite their flags: a machine `enable` on a host where
-        // someone had opted into face-polkit would otherwise record
-        // with_polkit=false and reconcile would quietly stop maintaining it.
-        //
-        // On disable the marker goes entirely, because a disable unwires every
-        // surface including those two.
-        let marker = crate::pamwire::read_wired_marker().unwrap_or_default();
-        // `with_lock` records whether the lock screen IS wired, not whether this
-        // was an enable. Passing `enable` claimed one on every host, including
-        // those that wire no lock screen at all, and reconcile then reads a
-        // surface that was never ours as a regression to repair. The yield
-        // intent mirrors the human path (#607): recorded when the apply wanted
-        // face-on-lock and the dedicated Omarchy lane suppressed it.
-        crate::pamwire::write_wired_marker(
-            enable,
-            &crate::pamwire::WiredMarker {
-                sudo: marker.sudo,
-                polkit: marker.polkit,
-                lock: enable && crate::pamwire::lock_wired(),
-                face_lock_intent: crate::pamwire::marker_face_lock_intent(
-                    enable && crate::pamwire::wants().face_lock,
-                ),
-            },
         );
     }
     let changes: Vec<Value> = applied
@@ -1905,11 +2155,12 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         "applied": applied.len() - failed.len(),
         "failed": failed.len(),
     });
-    if failed.is_empty() {
+    if failed.is_empty() && recipe_error.is_none() && marker_error.is_none() {
         emit(&success(COMMAND, data, contract), ExitCode::SUCCESS)
     } else {
-        // A partial apply is a failure that still has a transaction id, because
-        // the surfaces that DID change are recorded and can be rolled back.
+        // A partial apply (or metadata persistence failure) is a failure that
+        // still has a transaction id, because the surfaces that DID change are
+        // recorded and can be rolled back.
         //
         // The id travels IN THE DOCUMENT, not on stderr. Machine mode promises
         // stdout carries the answer and stderr is empty, and the conformance
@@ -1917,8 +2168,10 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         // trusts the envelope. Contract 1 permits fields to be added, which is
         // what makes carrying it here possible without a contract bump.
         irlume_common::dlog!(
-            "login.apply: {} surface(s) failed; transaction {} can be rolled back",
+            "login.apply: {} surface(s) failed (recipe_error={}, marker_error={}); transaction {} can be rolled back",
             failed.len(),
+            recipe_error.is_some(),
+            marker_error.is_some(),
             record.id
         );
         // Which surfaces failed, and which irlume kept as they were, rides
@@ -2053,6 +2306,9 @@ pub fn login_rollback(args: &[String]) -> ExitCode {
             ExitCode::from(2),
         );
     };
+    if let Some(refusal) = refuse_on_nixos(COMMAND, contract) {
+        return refusal;
+    }
     let will_apply = args.iter().any(|a| a == "--apply");
     // Restoring an unconfirmed record gives up the protection against reverting
     // somebody else's later edit, so it has to be asked for by name.
@@ -3070,6 +3326,8 @@ mod tests {
             "usage-error",
             "protocol-error",
             "daemon-unavailable",
+            "keyring-token-armed",
+            "unsupported-platform",
         ];
         for code in published {
             let msg = error_message(code);
@@ -3791,6 +4049,9 @@ mod tests {
                     sidecar: None,
                 })
                 .collect(),
+            wired_marker_before: None,
+            wired_marker_after: None,
+            login_recipes_before: None,
         }
     }
 
@@ -4272,8 +4533,7 @@ mod tests {
     #[test]
     fn a_change_that_writes_is_named_as_one() {
         use crate::pamwire::PlannedChange;
-        // requires_root is derived from these, so a new outcome landing on the
-        // wrong side would tell a panel it needs no privilege when it does.
+        // `writes` counts how many surfaces will be modified on disk.
         for change in [
             PlannedChange::MaterializeOverride,
             PlannedChange::Wire,
@@ -4868,5 +5128,358 @@ mod tests {
         assert!(dir.join(SESSION_LOCK_NAME).is_file());
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn merge_doc(doc: Document, extra: Option<Value>) -> Value {
+        let mut value = serde_json::to_value(doc).expect("serialize doc");
+        if let (Some(obj), Some(fields)) = (
+            value.as_object_mut(),
+            extra.and_then(|v| v.as_object().cloned()),
+        ) {
+            for (k, v) in fields {
+                obj.insert(k, v);
+            }
+        }
+        value
+    }
+
+    /// `[T5-P0-02]` + `[T5-P1-01]` + `[T5-P1-04]`: interrupting rollback after a
+    /// sidecar backup is restored on disk and before persisting its `done` entry
+    /// must remain resumable on retry, and completing rollback must restore both
+    /// `wired_marker_before` and `login_recipes_before` before clearing progress.
+    #[test]
+    fn rollback_sidecar_crash_before_done_persists_started_and_resumes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-rollback-sidecar-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let live = dir.join("sddm");
+        let sidecar = dir.join("sddm.pre-irlume");
+        std::fs::write(&live, "wired\n").expect("live");
+        std::fs::write(&sidecar, "applied-backup\n").expect("sidecar");
+
+        let mut record = record_over(&[(
+            "sddm",
+            live.as_path(),
+            &crate::logintx::sha256_hex(b"wired\n"),
+        )]);
+        record.action = "enable".into();
+        record.surfaces[0].sidecar = Some(crate::logintx::SidecarRecord {
+            path: sidecar.display().to_string(),
+            before: None,
+            after_sha256: Some(crate::logintx::sha256_hex(b"applied-backup\n")),
+            mode: None,
+            uid: None,
+            gid: None,
+        });
+        record.wired_marker_before = Some(crate::logintx::WiredMarkerBefore::Absent);
+        let applied_marker = crate::logintx::WiredMarkerBefore::Present {
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        record.wired_marker_after = Some(applied_marker);
+        record.login_recipes_before = Some(crate::logintx::LoginRecipesBefore::Absent);
+
+        let sidecar_key = crate::logintx::sidecar_progress_id("sddm");
+        let persisted = std::cell::RefCell::new(crate::logintx::RollbackProgress::default());
+        let cleared = std::cell::Cell::new(false);
+        let marker_restored = std::cell::Cell::new(false);
+        let recipes_restored = std::cell::Cell::new(false);
+
+        // Run 1: allow begin(live), done(live), begin(sidecar), restore(sidecar),
+        // then fail on done(sidecar) to simulate crash right after sidecar disk write.
+        let mut fail_once = true;
+        let mut note_progress = |_id: &str, prog: &crate::logintx::RollbackProgress| {
+            if fail_once && prog.finished(&sidecar_key) {
+                fail_once = false;
+                return Err("simulated crash before sidecar done".into());
+            }
+            *persisted.borrow_mut() = prog.clone();
+            Ok(())
+        };
+        let mut clear_progress = |_id: &str| {
+            cleared.set(true);
+            *persisted.borrow_mut() = crate::logintx::RollbackProgress::default();
+            Ok(())
+        };
+        let mut restore_surface = |path: &std::path::Path,
+                                   before: Option<&str>,
+                                   meta: Option<(u32, u32, u32)>,
+                                   expected: Option<&str>| {
+            crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
+        };
+        let mut restore_recipes = |before: &crate::logintx::LoginRecipesBefore| {
+            assert_eq!(*before, crate::logintx::LoginRecipesBefore::Absent);
+            recipes_restored.set(true);
+            Ok(())
+        };
+        let mut restore_marker = |before: &crate::logintx::WiredMarkerBefore| {
+            assert_eq!(*before, crate::logintx::WiredMarkerBefore::Absent);
+            marker_restored.set(true);
+            Ok(())
+        };
+        let load_progress = |_id: &str| persisted.borrow().clone();
+        let current_marker = || applied_marker;
+        let any_stack_wired = || false;
+        let mut ops = RollbackOps {
+            is_managed_path: &|_| true,
+            snapshot: &|_| Ok("/tmp/snap".into()),
+            load_progress: &load_progress,
+            note_progress: &mut note_progress,
+            clear_progress: &mut clear_progress,
+            unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+            restore_surface: &mut restore_surface,
+            restore_recipes: &mut restore_recipes,
+            current_marker: &current_marker,
+            any_stack_wired: &any_stack_wired,
+            restore_marker: &mut restore_marker,
+        };
+
+        let (doc1, extra1, exit1) =
+            rollback_restore_with("login.rollback", &record, true, 1, false, &mut ops);
+        assert_eq!(exit1, ExitCode::FAILURE);
+        let val1 = merge_doc(doc1, extra1);
+        assert_eq!(val1["ok"], false);
+        assert_eq!(val1["error"]["code"], "operation-failed");
+        assert!(!cleared.get(), "progress must remain until retry finishes");
+        assert!(
+            !marker_restored.get() && !recipes_restored.get(),
+            "metadata restore must not run until surfaces finish"
+        );
+        // Sidecar was already deleted on disk, AND `sidecar_key` is in `started`!
+        assert!(!sidecar.exists(), "sidecar backup was already removed");
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), "before\n");
+        assert!(
+            persisted.borrow().touched(&sidecar_key),
+            "begin(sidecar_key) must have been persisted before sidecar restore"
+        );
+        assert!(
+            !persisted.borrow().finished(&sidecar_key),
+            "done(sidecar_key) was not persisted yet"
+        );
+
+        // Precheck on retry must see ZERO blockers despite sidecar already being gone!
+        let blockers = rollback_blockers_with(&record, &persisted.borrow(), &|_| false);
+        assert!(
+            !blockers.any(),
+            "resumed rollback must not trip drift detection: changed={:?}, unreadable={:?}",
+            blockers.changed,
+            blockers.unreadable
+        );
+
+        // Dry-run preview while sidecar is still pending must still list `sddm`.
+        let (preview_doc, preview_extra, preview_exit) =
+            rollback_restore_with("login.rollback", &record, false, 1, false, &mut ops);
+        assert_eq!(preview_exit, ExitCode::SUCCESS);
+        let preview_val = merge_doc(preview_doc, preview_extra);
+        assert_eq!(preview_val["data"]["would_restore"], json!(["sddm"]));
+
+        // Run 2: retry finishes cleanly, restores marker + recipes, and clears progress.
+        let (doc2, extra2, exit2) =
+            rollback_restore_with("login.rollback", &record, true, 1, false, &mut ops);
+        assert_eq!(exit2, ExitCode::SUCCESS);
+        let val2 = merge_doc(doc2, extra2);
+        assert_eq!(val2["ok"], true);
+        assert_eq!(val2["data"]["applied"], true);
+        assert!(recipes_restored.get(), "recipes restored before clear");
+        assert!(marker_restored.get(), "marker restored before clear");
+        assert!(cleared.get(), "progress cleared after full restore");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[T5-P2-02]` + `[T5-P2-03]`: dry-run preview omits surfaces already
+    /// completely restored in progress, and an unconfirmed rollback sidecar
+    /// failure includes `snapshot` in the failure envelope.
+    #[test]
+    fn rollback_preview_skips_completed_surfaces_and_backup_error_includes_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-rollback-preview-snap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = dir.join("sddm");
+        let second = dir.join("kde");
+        let second_bak = dir.join("kde.pre-irlume");
+        std::fs::write(&first, "before\n").expect("first");
+        std::fs::write(&second, "wired\n").expect("second");
+        std::fs::write(&second_bak, "bak\n").expect("bak");
+
+        let mut record = record_over(&[
+            (
+                "sddm",
+                first.as_path(),
+                &crate::logintx::sha256_hex(b"wired\n"),
+            ),
+            (
+                "kde",
+                second.as_path(),
+                &crate::logintx::sha256_hex(b"wired\n"),
+            ),
+        ]);
+        record.surfaces[1].sidecar = Some(crate::logintx::SidecarRecord {
+            path: second_bak.display().to_string(),
+            before: None,
+            after_sha256: Some(crate::logintx::sha256_hex(b"bak\n")),
+            mode: None,
+            uid: None,
+            gid: None,
+        });
+
+        let initial = crate::logintx::RollbackProgress {
+            started: vec!["sddm".into(), crate::logintx::sidecar_progress_id("sddm")],
+            done: vec!["sddm".into(), crate::logintx::sidecar_progress_id("sddm")],
+        };
+        let persisted = std::cell::RefCell::new(initial);
+        let load_progress = |_id: &str| persisted.borrow().clone();
+        let mut note_progress = |_id: &str, prog: &crate::logintx::RollbackProgress| {
+            *persisted.borrow_mut() = prog.clone();
+            Ok(())
+        };
+        let mut clear_progress = |_id: &str| Ok(());
+        let mut restore_surface = |path: &std::path::Path,
+                                   before: Option<&str>,
+                                   meta: Option<(u32, u32, u32)>,
+                                   expected: Option<&str>| {
+            if path == second_bak {
+                return Err("injected sidecar restore error".into());
+            }
+            crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
+        };
+        let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore| Ok(());
+        let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+        let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+        let any_stack_wired = || false;
+        let mut ops = RollbackOps {
+            is_managed_path: &|_| true,
+            snapshot: &|_| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
+            load_progress: &load_progress,
+            note_progress: &mut note_progress,
+            clear_progress: &mut clear_progress,
+            unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+            restore_surface: &mut restore_surface,
+            restore_recipes: &mut restore_recipes,
+            current_marker: &current_marker,
+            any_stack_wired: &any_stack_wired,
+            restore_marker: &mut restore_marker,
+        };
+
+        // Preview omits already-done `sddm`, keeps pending `kde`.
+        let (doc, extra, exit) =
+            rollback_restore_with("login.rollback", &record, false, 1, true, &mut ops);
+        assert_eq!(exit, ExitCode::SUCCESS);
+        let val = merge_doc(doc, extra);
+        assert_eq!(val["data"]["would_restore"], json!(["kde"]));
+
+        // Unconfirmed apply that fails on sidecar restore includes `snapshot`.
+        let (doc, extra, exit) =
+            rollback_restore_with("login.rollback", &record, true, 1, true, &mut ops);
+        assert_eq!(exit, ExitCode::FAILURE);
+        let val = merge_doc(doc, extra);
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["error"]["code"], "operation-failed");
+        assert_eq!(val["stopped_at"], "kde");
+        assert_eq!(val["snapshot"], "/var/lib/irlume/login-snapshots/snap-123");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_preserves_wired_marker_on_post_apply_drift_or_external_wired_stacks() {
+        use crate::logintx::WiredMarkerBefore as M;
+        let base = M::Present {
+            sudo: false,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let with_sudo = M::Present {
+            sudo: true,
+            polkit: false,
+            lock: false,
+            face_lock_intent: false,
+        };
+        let with_lock = M::Present {
+            sudo: true,
+            polkit: false,
+            lock: true,
+            face_lock_intent: false,
+        };
+        let with_polkit = M::Present {
+            sudo: true,
+            polkit: true,
+            lock: true,
+            face_lock_intent: false,
+        };
+
+        // Normal enable -> rollback with no external wired stacks removes login.wired.
+        assert!(should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            base,
+            false,
+            false
+        ));
+        // Later `login enable --with-sudo --apply` updated login.wired -> preserve.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            with_sudo,
+            false,
+            true
+        ));
+        // Marker matches `expected_after` but an external stack (e.g. sudo) is
+        // still wired -> do not delete `login.wired`.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            Some(base),
+            base,
+            false,
+            true
+        ));
+        // Existing sudo marker + later polkit opt-in drifted from `expected_after`
+        // -> preserve instead of clobbering polkit.
+        assert!(!should_restore_wired_marker(
+            with_sudo,
+            Some(with_lock),
+            with_polkit,
+            false,
+            true
+        ));
+        // Existing sudo marker with unchanged `expected_after` restores prior scope.
+        assert!(should_restore_wired_marker(
+            with_sudo,
+            Some(with_lock),
+            with_lock,
+            false,
+            true
+        ));
+        // Normal disable -> rollback re-arms prior marker.
+        assert!(should_restore_wired_marker(
+            with_sudo,
+            Some(M::Absent),
+            M::Absent,
+            false,
+            true
+        ));
+        // Unconfirmed rollback still refuses to delete login.wired while another
+        // stack remains wired, but deletes it when no stacks remain wired.
+        assert!(!should_restore_wired_marker(
+            M::Absent,
+            None,
+            with_sudo,
+            true,
+            true
+        ));
+        assert!(should_restore_wired_marker(
+            M::Absent,
+            None,
+            base,
+            true,
+            false
+        ));
     }
 }

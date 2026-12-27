@@ -669,7 +669,15 @@ impl App {
             // Keep a 1-column breathing gap between left-pane text and the split divider.
             area.width -= 1;
         }
-        let width = usize::from(area.width);
+        // In wide split mode, `draw_page_paragraph_rects` reserves 2 cols at
+        // the right of `area` when content overflows (1 blank gap + 1 scrollbar
+        // track), so format `repair_row` lines to match and keep fix tags on a
+        // single line without double-wrapping.
+        let width = if details_area.is_some() && area.width > 8 {
+            usize::from(area.width.saturating_sub(2))
+        } else {
+            usize::from(area.width)
+        };
         let reveal_selected = self.repair_reveal.replace(false);
         let visible_checks = self.filtered_repair_indices();
         let filtering = self.active_filter_query().is_some();

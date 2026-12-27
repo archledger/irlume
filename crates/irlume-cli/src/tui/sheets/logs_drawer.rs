@@ -843,14 +843,15 @@ pub(in crate::tui) fn classify_journalctl_stderr_line(
     }
     let clean = strip_bidi_controls(&printable(trimmed));
     if looks_like_journal_hard_permission_denied(&clean) {
-        saw_hard_perm_denied.store(true, Ordering::Relaxed);
-        if !saw_perm_hint.swap(true, Ordering::Relaxed) {
+        if !saw_hard_perm_denied.swap(true, Ordering::Relaxed) {
             return Some(LogStreamMsg::PermissionDenied(clean));
         }
         return None;
     }
     if looks_like_journal_perm_hint(&clean) {
-        if !saw_perm_hint.swap(true, Ordering::Relaxed) {
+        if !saw_perm_hint.swap(true, Ordering::Relaxed)
+            && !saw_hard_perm_denied.load(Ordering::Relaxed)
+        {
             return Some(LogStreamMsg::PermissionDenied(clean));
         }
         return None;

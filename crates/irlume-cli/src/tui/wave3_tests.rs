@@ -4544,6 +4544,32 @@ fn c5_03_logs_drawer_ignores_multiline_systemd_hint_continuations() {
         "genuine error after non-fatal Hint must still emit LogStreamMsg::Error"
     );
 
+    // Hard permission denial AFTER a preceding nonfatal Hint must still emit the hard-denial message.
+    let seq_hint = AtomicBool::new(false);
+    let seq_hard = AtomicBool::new(false);
+    let seq_err = AtomicBool::new(false);
+    let first_hint = classify_journalctl_stderr_line(
+        "Hint: You are currently not seeing messages from other users and the system.",
+        &seq_hint,
+        &seq_hard,
+        &seq_err,
+    );
+    assert!(matches!(first_hint, Some(LogStreamMsg::PermissionDenied(_))));
+    let follow_hard = classify_journalctl_stderr_line(
+        "Failed to open system journal: Permission denied",
+        &seq_hint,
+        &seq_hard,
+        &seq_err,
+    );
+    assert!(
+        matches!(
+            follow_hard,
+            Some(LogStreamMsg::PermissionDenied(ref m)) if m.contains("Permission denied")
+        ),
+        "hard permission denial after nonfatal Hint must still emit PermissionDenied"
+    );
+    assert!(seq_hard.load(Ordering::Relaxed));
+
     // Hard permission denial sets saw_hard_perm and suppresses redundant stderr errors.
     let hard_hint = AtomicBool::new(false);
     let hard_perm = AtomicBool::new(false);
@@ -5305,5 +5331,119 @@ fn c5_08_p2_interactions_and_polish_regressions() {
     assert!(
         !narrow_cam.contains("CLI: sudo irlume config"),
         "SC_SETTINGS expansion flag must not expand SC_CAMERA_CONTROLS compact strip:\n{narrow_cam}"
+    );
+
+    // 13. Overview Inspector Profiles fallback matches DaemonReach::Starting and AccessDenied.
+    let mut reach_app = test_app();
+    reach_app.daemon_up = false;
+    reach_app.profiles_loaded = false;
+    reach_app.profiles_load = None;
+    reach_app.advanced = true;
+    reach_app.recompute_visible();
+
+    reach_app.daemon_reach = crate::commands::DaemonReach::Starting;
+    let starting_text = draw_text_at(&reach_app, 130, 36);
+    assert!(
+        starting_text.contains("unknown (daemon starting)"),
+        "Starting daemon must show matching Profiles fallback:\n{starting_text}"
+    );
+
+    reach_app.daemon_reach = crate::commands::DaemonReach::AccessDenied;
+    let denied_text = draw_text_at(&reach_app, 130, 36);
+    assert!(
+        denied_text.contains("unknown (access denied)"),
+        "AccessDenied daemon must show matching Profiles fallback:\n{denied_text}"
+    );
+
+    // 14. Settings Inspector scroll resets to 0 on `f` tab switch, inline filter, right-click, and scrollbar click.
+    let mut reset_app = camera_controls_app();
+    reset_app.screen = SC_CAMERA_CONTROLS;
+    reset_app.inspector_scroll = 4;
+    reset_app.on_key(KeyCode::Char('f'));
+    assert_eq!(reset_app.inspector_scroll, 0, "'f' on Camera Controls must reset inspector_scroll");
+
+    reset_app.screen = SC_SETTINGS;
+    reset_app.inspector_scroll = 4;
+    reset_app.on_key(KeyCode::Char('f'));
+    assert_eq!(reset_app.inspector_scroll, 0, "'f' on Preferences must reset inspector_scroll");
+
+    reset_app.screen = SC_CAMERA_CONTROLS;
+    reset_app.cam_ctrl_tab = CameraControlsTab::All;
+    reset_app.inspector_scroll = 4;
+    reset_app.open_filter_bar();
+    reset_app.on_key(KeyCode::Char('i'));
+    assert_eq!(reset_app.inspector_scroll, 0, "inline filter change must reset inspector_scroll");
+    reset_app.clear_filter_bar();
+
+    let cam_area = Rect::new(0, 0, 120, 24);
+    reset_app.cam_ctrl_sel = 0;
+    let _ = draw_text_at(&reset_app, cam_area.width, cam_area.height);
+    let second_row_hit = reset_app
+        .setting_row_hits
+        .borrow()
+        .iter()
+        .find(|(_, _, idx)| *idx == 1)
+        .map(|(rect, _, _)| *rect)
+        .expect("second camera control row hit");
+    reset_app.inspector_scroll = 4;
+    reset_app.on_right_click(second_row_hit.x, second_row_hit.y, cam_area);
+    assert_eq!(reset_app.cam_ctrl_sel, 1);
+    assert_eq!(
+        reset_app.inspector_scroll, 0,
+        "right-clicking another setting must reset inspector_scroll"
+    );
+    reset_app.context_menu = None;
+
+    let sb_click = reset_app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| {
+            matches!(click, Click::ScrollCameraControls(pos) if *pos != reset_app.cam_ctrl_sel)
+                .then_some(*rect)
+        })
+        .expect("Camera Controls scrollbar click target");
+    reset_app.inspector_scroll = 4;
+    reset_app.on_click(sb_click.x, sb_click.y, cam_area);
+    assert_eq!(
+        reset_app.inspector_scroll, 0,
+        "Camera Controls scrollbar jump to another setting must reset inspector_scroll"
+    );
+
+    // 15. Wide overflowing Diagnostics preserves single-line fix tags without double-wrapping.
+    let mut diag_app = live_test_app();
+    diag_app.advanced = true;
+    diag_app.recompute_visible();
+    diag_app.screen = SC_REPAIR;
+    diag_app.repair = (0..18)
+        .map(|i| Check {
+            label: format!("Check {i:02}"),
+            sev: Sev::Warn,
+            detail: "long diagnostic detail text that reaches right up to the available row width"
+                .into(),
+            fix: Fix::Root(RootFix::RestartDaemon),
+        })
+        .collect();
+    let diag_text = draw_text_at(&diag_app, 120, 24);
+    assert!(
+        diag_text.lines().any(|l| l.contains("Check 00") && l.contains("· fix (sudo)")),
+        "wide overflowing Diagnostics check row must keep fix tag on a single line:\n{diag_text}"
+    );
+
+    // 16. Narrow short Faces (74x8) still renders the short account-sharing fact line even when tips overflow.
+    let mut short_faces = test_app();
+    short_faces.daemon_up = true;
+    short_faces.profiles_loaded = true;
+    short_faces.profiles = vec![profile("Alice", &["s1"])];
+    let short_area = Rect::new(0, 0, 74, 8);
+    let mut short_term =
+        Terminal::new(TestBackend::new(short_area.width, short_area.height)).unwrap();
+    short_term
+        .draw(|f| short_faces.draw_profiles(f, short_area))
+        .unwrap();
+    let short_text = rendered(&short_term);
+    assert!(
+        short_text.contains("One profile per person sharing this Linux account (up to 3)."),
+        "short narrow Faces (74x8) must still render account-sharing fact line:\n{short_text}"
     );
 }

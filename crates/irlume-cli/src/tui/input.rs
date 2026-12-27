@@ -1384,6 +1384,7 @@ impl App {
                     self.cam_ctrl_sel.min(len.saturating_sub(1))
                 };
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             SC_SETTINGS => {
                 let len = self.settings_section_row_count();
@@ -1393,6 +1394,7 @@ impl App {
                     self.settings_sel.min(len.saturating_sub(1))
                 };
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             _ => {}
         }
@@ -1891,6 +1893,7 @@ impl App {
                 self.cam_ctrl_tab = self.cam_ctrl_tab.next();
                 self.cam_ctrl_sel = 0;
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
             (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
@@ -2234,6 +2237,7 @@ impl App {
                 self.settings_tab = self.settings_tab.next();
                 self.settings_sel = 0;
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
@@ -3384,20 +3388,30 @@ impl App {
                     ScrollbarKind::CameraControls => {
                         let total = self.camera_controls_row_count();
                         if total > 0 {
+                            let next = pos.min(total.saturating_sub(1));
                             self.cam_ctrl_scroll.set(pos.min(max));
-                            self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                            if self.cam_ctrl_sel != next {
+                                self.cam_ctrl_sel = next;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::CamerasList => {
                         let visible = self.filtered_camera_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.cam_sel = real;
+                            if self.cam_sel != real {
+                                self.cam_sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::FacesList => {
                         let visible = self.filtered_face_row_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.sel = real;
+                            if self.sel != real {
+                                self.sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::Inspector => {
@@ -4259,8 +4273,12 @@ impl App {
                 Click::ScrollCameraControls(pos) => {
                     let total = self.camera_controls_row_count();
                     if total > 0 {
+                        let next = pos.min(total.saturating_sub(1));
                         self.cam_ctrl_scroll.set(pos);
-                        self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                        if self.cam_ctrl_sel != next {
+                            self.cam_ctrl_sel = next;
+                            self.inspector_scroll = 0;
+                        }
                     }
                 }
                 Click::TextField {

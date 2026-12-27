@@ -748,7 +748,13 @@ impl App {
             if self.profiles_load.is_some() {
                 ("checking…".to_string(), Style::new().fg(theme.warn))
             } else if !self.daemon_up {
-                ("unknown (daemon stopped)".to_string(), theme.muted_style())
+                use crate::commands::DaemonReach as R;
+                let label = match self.daemon_reach {
+                    R::Starting => "unknown (daemon starting)",
+                    R::AccessDenied => "unknown (access denied)",
+                    R::Down | R::Running => "unknown (daemon stopped)",
+                };
+                (label.to_string(), theme.muted_style())
             } else {
                 ("unavailable".to_string(), theme.muted_style())
             }

@@ -1464,8 +1464,18 @@ impl App {
         };
         self.page_context_menu = None;
         match self.screen {
-            SC_CAMERA_CONTROLS => self.cam_ctrl_sel = idx,
-            SC_SETTINGS => self.settings_sel = idx,
+            SC_CAMERA_CONTROLS => {
+                if self.cam_ctrl_sel != idx {
+                    self.cam_ctrl_sel = idx;
+                    self.inspector_scroll = 0;
+                }
+            }
+            SC_SETTINGS => {
+                if self.settings_sel != idx {
+                    self.settings_sel = idx;
+                    self.inspector_scroll = 0;
+                }
+            }
             _ => {}
         }
         self.context_menu = Some(ContextMenuState {

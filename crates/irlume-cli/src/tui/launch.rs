@@ -1003,24 +1003,11 @@ mod tests {
 
     fn private_runtime_dir(tag: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let unique = format!(
+        let dir = std::env::temp_dir().join(format!(
             "irlume-tui-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        );
-        // When running `cargo test` as UID 0, `/tmp` is world-writable (1777)
-        // and rejected by root's strict ancestor mode check; prefer a private
-        // 0700 subdir under root-owned 0755 `/run` when writable so root runs
-        // exercise the full guard/handoff paths.
-        if current_euid() == 0 {
-            let run_dir = std::path::Path::new("/run").join(&unique);
-            let _ = std::fs::remove_dir_all(&run_dir);
-            if std::fs::create_dir(&run_dir).is_ok() {
-                std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-                return run_dir;
-            }
-        }
-        let dir = std::env::temp_dir().join(&unique);
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1050,11 +1037,18 @@ mod tests {
         };
 
         if euid == 0 && open_owned_dir(&dir, 0, 0o077).is_err() {
-            // Read-only `/run` sandbox under root: production Disabled check already verified.
+            // Under UID 0 with a world-writable `temp_dir()` (such as 1777 `/tmp`),
+            // verify both production `Disabled` and root ancestor refusal without
+            // creating fixtures outside `temp_dir()`.
             assert!(matches!(
                 acquire_guard("test-user", None, false),
                 GuardOutcome::Disabled
             ));
+            assert!(matches!(
+                acquire_guard_in(Some(&dir), 0, "test-user", None, false),
+                GuardOutcome::ProceedWithoutLock(_)
+            ));
+            assert!(!dir.join("irlume").exists());
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

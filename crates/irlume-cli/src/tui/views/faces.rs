@@ -514,7 +514,8 @@ impl App {
             let guide_h = area.bottom().saturating_sub(guide_y);
             if guide_h > 0 && area.width >= 12 {
                 let wrap_w = usize::from(area.width);
-                let mut guide_lines = Vec::new();
+                let max_rows = usize::from(guide_h);
+                let mut shown_lines = Vec::new();
                 for (text, style) in [
                     (
                         "  One profile per person sharing this Linux account (up to 3).",
@@ -533,15 +534,20 @@ impl App {
                         theme.muted_style(),
                     ),
                 ] {
-                    guide_lines.extend(widgets::inspector_pane::wrap_styled_line(
+                    let wrapped = widgets::inspector_pane::wrap_styled_line(
                         &Line::from(Span::styled(text, style)),
                         2,
                         wrap_w,
-                    ));
+                    );
+                    if shown_lines.len().saturating_add(wrapped.len()) <= max_rows {
+                        shown_lines.extend(wrapped);
+                    } else {
+                        break;
+                    }
                 }
-                if guide_lines.len() <= usize::from(guide_h) {
+                if !shown_lines.is_empty() {
                     f.render_widget(
-                        Paragraph::new(guide_lines),
+                        Paragraph::new(shown_lines),
                         Rect::new(area.x, guide_y, area.width, guide_h),
                     );
                 }

@@ -702,41 +702,32 @@ mod tests {
             std::thread::current().id()
         );
 
-        // Choose a parent base that satisfies the caller's own ancestor rules:
-        // non-root uses `temp_dir()` (sticky 1777 `/tmp` is allowed for non-root);
-        // root rejects world-writable `/tmp`, so root uses a private dir under `/run`
-        // (0755 root-owned) when writable.
-        let tmp_dir = std::env::temp_dir().join(&unique);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Keep all test fixtures strictly inside `std::env::temp_dir()` (never
+        // touching real system paths like `/run`).
+        let dir = std::env::temp_dir().join(&unique);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
-        // Simulated or actual root MUST refuse `/tmp` (world-writable) or non-root ancestors
-        // without creating any leaf directory.
-        let under_tmp_root = tmp_dir.join("root-must-not-create").join("tui.toml");
+        // Explicit world-writable ancestor (`0o777`, overriding process umask) must
+        // ALWAYS be refused for root (`euid == 0`) without creating any leaf dir,
+        // even on a root test runner whose `TMPDIR` is `0700`.
+        let ww_root = dir.join("root-ww-ancestor");
+        std::fs::create_dir(&ww_root).unwrap();
+        std::fs::set_permissions(&ww_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let under_ww_root = ww_root.join("root-must-not-create").join("tui.toml");
+        let ww_root_res = save_for_euid(&under_ww_root, UiPrefs::default(), 0);
+        let ww_root_created = ww_root.join("root-must-not-create").exists();
+        let _ = std::fs::set_permissions(&ww_root, std::fs::Permissions::from_mode(0o700));
         assert!(
-            save_for_euid(&under_tmp_root, UiPrefs::default(), 0).is_err(),
-            "root save must refuse world-writable or non-root ancestor"
+            ww_root_res.is_err(),
+            "root save must refuse world-writable ancestor"
         );
         assert!(
-            !tmp_dir.join("root-must-not-create").exists(),
-            "root save must not create leaf under rejected ancestor"
+            !ww_root_created,
+            "root save must not create leaf under world-writable ancestor"
         );
 
-        let (dir, dir_is_writable_by_euid) = if current_uid != 0 {
-            (tmp_dir.clone(), true)
-        } else {
-            let run_candidate = Path::new("/run").join(&unique);
-            let _ = std::fs::remove_dir_all(&run_candidate);
-            if std::fs::create_dir(&run_candidate).is_ok() {
-                let _ = std::fs::set_permissions(
-                    &run_candidate,
-                    std::fs::Permissions::from_mode(0o700),
-                );
-                (run_candidate, true)
-            } else {
-                (tmp_dir.clone(), false)
-            }
-        };
+        let dir_is_writable_by_euid = open_verified_parent(&dir, current_uid).is_ok();
 
         let target_dir = dir.join("real");
         std::fs::create_dir(&target_dir).unwrap();
@@ -838,11 +829,17 @@ mod tests {
             };
             save(&clean, prefs).expect("clean nested save succeeds");
             assert_eq!(load(&clean), prefs);
+        } else {
+            // Under UID 0 with a world-writable `temp_dir()` (e.g. 1777 `/tmp`),
+            // verify root cleanly refuses saving under that ancestor.
+            let refused = target_dir.join("tui.toml");
+            assert!(
+                save(&refused, UiPrefs::default()).is_err(),
+                "root save must refuse unsafe temp_dir ancestor"
+            );
+            assert!(!refused.exists());
         }
 
-        if dir != tmp_dir {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

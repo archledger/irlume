@@ -6742,8 +6742,10 @@ fn poll_ready_with<'a, S: CameraState>(
         Ok(ready) if control.is_ok() => native.check_dequeue_boundary().map(|()| ready),
         result => result,
     };
-    if ready.is_err() {
-        stream.invalidate_rate_evidence();
+    if let Err(ref error) = ready {
+        if !(capture_control::is_cancelled(error) || capture_control::is_expired(error)) {
+            stream.invalidate_rate_evidence();
+        }
     }
     control?;
     ready
@@ -9241,6 +9243,25 @@ fn removable_class(raw: Option<&str>) -> &'static str {
     }
 }
 
+/// Resolve a device path (including `/dev/v4l/by-id/*` and `/dev/v4l/by-path/*`
+/// symlink aliases) to its `/sys/class/video4linux/<node>` directory.
+///
+/// Canonicalizes absolute device paths before stripping `/dev/` and delegates
+/// to [`hostfs::video_class_entry`], which requires a single normal filename
+/// component and fails closed (`None`) on `/` or `..` traversal.
+pub(crate) fn video_class_entry_for_device(device: &str) -> Option<std::path::PathBuf> {
+    let canonical = if device.starts_with('/') {
+        std::fs::canonicalize(device)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+    } else {
+        None
+    };
+    let resolved = canonical.as_deref().unwrap_or(device);
+    let node = resolved.strip_prefix("/dev/").unwrap_or(resolved);
+    hostfs::video_class_entry(node)
+}
+
 /// The `removable` classification of a camera node for `doctor`'s per-node
 /// line and closed-lid policy: `fixed` (internal), `removable` (external), or
 /// `unknown` (the kernel prints `unknown` for many legitimate internal devices;
@@ -9251,12 +9272,10 @@ fn removable_class(raw: Option<&str>) -> &'static str {
 /// pinned device aliases classify identically to their underlying `/dev/videoN`
 /// node.
 pub fn node_removable_class(device: &str) -> &'static str {
-    let canonical = std::fs::canonicalize(device)
-        .ok()
-        .and_then(|path| path.into_os_string().into_string().ok());
-    let resolved = canonical.as_deref().unwrap_or(device);
-    let node = resolved.strip_prefix("/dev/").unwrap_or(resolved);
-    let link = hostfs::video_class_entry(node).join("device");
+    let Some(entry) = video_class_entry_for_device(device) else {
+        return "unknown";
+    };
+    let link = entry.join("device");
     let Ok(real) = std::fs::canonicalize(&link) else {
         return "unknown";
     };
@@ -9301,13 +9320,27 @@ pub fn verify_pinned(device: &str) -> irlume_common::Result<()> {
         );
         return Ok(());
     }
-    let node = device.strip_prefix("/dev/").unwrap_or(device);
-    let real =
-        std::fs::canonicalize(hostfs::video_class_entry(node).join("device")).map_err(|_| {
-            Error::CameraUnavailable(format!(
-                "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
-            ))
-        })?;
+    // Require an absolute, successfully canonicalized path (no raw fallback)
+    // so relative names such as `./video0 -> /dev/video9` cannot bypass the
+    // physical-device pin by matching a physical sysfs basename.
+    let canonical = std::path::Path::new(device)
+        .is_absolute()
+        .then(|| std::fs::canonicalize(device).ok())
+        .flatten()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    let Some(class_entry) = canonical.as_deref().and_then(|resolved| {
+        let node = resolved.strip_prefix("/dev/").unwrap_or(resolved);
+        hostfs::video_class_entry(node)
+    }) else {
+        return Err(Error::CameraUnavailable(format!(
+            "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
+        )));
+    };
+    let real = std::fs::canonicalize(class_entry.join("device")).map_err(|_| {
+        Error::CameraUnavailable(format!(
+            "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
+        ))
+    })?;
     let p = real.to_string_lossy();
     if !is_physical_camera_path(&p) {
         return Err(Error::CameraUnavailable(format!(
@@ -9411,8 +9444,7 @@ pub fn device_identity(device: &str) -> Option<String> {
     if let Some(identity) = backend::fixture_identity(device) {
         return Some(identity);
     }
-    let node = device.strip_prefix("/dev/").unwrap_or(device);
-    let real = std::fs::canonicalize(hostfs::video_class_entry(node).join("device")).ok()?;
+    let real = std::fs::canonicalize(video_class_entry_for_device(device)?.join("device")).ok()?;
     let dev_dir = find_attr_dir(&real, "idVendor")?;
     let vidpid = read_vidpid(&dev_dir)?;
     let serial = std::fs::read_to_string(dev_dir.join("serial")).ok();
@@ -9439,8 +9471,7 @@ pub fn present_device_identities() -> Vec<String> {
 /// The sysfs USB-device dir shared by all interfaces (RGB + IR) of one physical
 /// camera; two `/dev/videoN` nodes with the same id are the same camera.
 fn physical_device_id(device: &str) -> Option<std::path::PathBuf> {
-    let node = device.strip_prefix("/dev/").unwrap_or(device);
-    let real = std::fs::canonicalize(hostfs::video_class_entry(node).join("device")).ok()?;
+    let real = std::fs::canonicalize(video_class_entry_for_device(device)?.join("device")).ok()?;
     find_attr_dir(&real, "idVendor")
 }
 
@@ -9933,9 +9964,8 @@ pub fn camera_display_name(dev_dir: &std::path::Path, node: &str) -> Option<Stri
     };
     // ADR-0029: the node's sysfs name first (the driver-given name people
     // see elsewhere), then the USB product string.
-    let node = node.strip_prefix("/dev/").unwrap_or(node);
-    std::fs::read_to_string(hostfs::video_class_entry(node).join("name"))
-        .ok()
+    video_class_entry_for_device(node)
+        .and_then(|entry| std::fs::read_to_string(entry.join("name")).ok())
         .and_then(clean)
         .map(|name| collapse_repeated_name(&name))
         .or_else(|| {
@@ -13462,12 +13492,13 @@ pub fn intel_ipu_present() -> Option<&'static str> {
 }
 
 /// True if a `/sys/bus/pci/drivers/<name>` directory has at least one bound PCI
-/// device (a `0000:*` symlink), i.e. the driver is actually driving hardware.
+/// device (`DDDD:BB:DD.F` symlink, including non-zero PCI domains), i.e. the
+/// driver is actually driving hardware.
 fn driver_has_bound_device(driver_dir: &std::path::Path) -> bool {
     std::fs::read_dir(driver_dir)
         .map(|rd| {
             rd.flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("0000:"))
+                .any(|e| e.file_name().to_str().is_some_and(is_pci_address))
         })
         .unwrap_or(false)
 }
@@ -22823,12 +22854,29 @@ pub fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// interleaved RGB8 (BT.601). Each 2x2 pixel block shares one U/V pair.
 pub fn nv12_to_rgb(nv12: &[u8], width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let mut rgb = vec![0u8; w * h * 3];
-    let y_plane = w * h;
+    // NV12 4:2:0 requires non-zero even dimensions; check arithmetic overflow
+    // before allocating or indexing so malformed dimensions never panic.
+    if w == 0 || h == 0 || (w & 1) != 0 || (h & 1) != 0 {
+        return Vec::new();
+    }
+    let Some(y_plane) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    let Some(rgb_len) = y_plane.checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(nv12_needed) = y_plane.checked_add(y_plane / 2) else {
+        return Vec::new();
+    };
     // Guard against a short buffer: need the full Y plane plus a UV plane.
-    if nv12.len() < y_plane + (w * h / 2) {
+    if nv12.len() < nv12_needed {
+        let mut rgb = Vec::new();
+        if rgb.try_reserve_exact(rgb_len).is_ok() {
+            rgb.resize(rgb_len, 0);
+        }
         return rgb;
     }
+    let mut rgb = vec![0u8; rgb_len];
     for row in 0..h {
         for col in 0..w {
             let y = nv12[row * w + col] as f32;
@@ -34632,6 +34680,42 @@ mod tests {
     }
 
     #[test]
+    fn nv12_to_rgb_rejects_odd_dimensions_and_overflow_without_panicking() {
+        assert!(nv12_to_rgb(&[128u8; 9], 3, 2).is_empty());
+        assert!(nv12_to_rgb(&[128u8; 9], 2, 3).is_empty());
+        assert!(nv12_to_rgb(&[128u8; 2], 1, 1).is_empty());
+        assert!(nv12_to_rgb(&[], 0, 2).is_empty());
+        assert!(nv12_to_rgb(&[], 2, 0).is_empty());
+        assert!(nv12_to_rgb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(nv12_to_rgb(&[], u32::MAX - 1, u32::MAX - 1).is_empty());
+    }
+
+    #[test]
+    fn driver_has_bound_device_recognizes_nonzero_pci_domains_and_rejects_malformed_names() {
+        let base =
+            std::env::temp_dir().join(format!("irlume-pci-driver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d_nonzero = base.join("nonzero-domain");
+        let d_bogus = base.join("bogus-prefix");
+        std::fs::create_dir_all(&d_nonzero).unwrap();
+        std::fs::create_dir_all(&d_bogus).unwrap();
+
+        std::fs::write(d_nonzero.join("0001:00:05.0"), b"").unwrap();
+        assert!(
+            driver_has_bound_device(&d_nonzero),
+            "non-zero PCI domain address 0001:00:05.0 must count as bound"
+        );
+
+        std::fs::write(d_bogus.join("0000:not-a-pci-device"), b"").unwrap();
+        assert!(
+            !driver_has_bound_device(&d_bogus),
+            "malformed 0000: entry must not count as a bound PCI device"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn physical_camera_path_accepts_real_rejects_virtual() {
         // Real built-in USB camera (verified on the reference Zenbook).
         assert!(is_physical_camera_path(
@@ -35724,6 +35808,119 @@ mod tests {
         // anti-injection refusal.
         let e = verify_pinned("/dev/null").unwrap_err();
         assert!(e.to_string().contains("no physical device in sysfs"), "{e}");
+    }
+
+    #[test]
+    fn verify_pinned_identity_and_physical_id_resolve_symlinks_and_reject_traversal() {
+        let _lock = env_lock();
+        let _a = EnvGuard::unset("IRLUME_TEST_ALLOW_VIRTUAL_CAMERA");
+        let _b = EnvGuard::unset("IRLUME_CAMERA_PIN");
+        let _c = EnvGuard::unset("IRLUME_CAMERA_REQUIRE_FIXED");
+
+        let fixture = hostfs::test::fixture_with(|dev, sys| {
+            let usb = sys.join("devices/pci0000:00/usb1/1-2");
+            let interface = usb.join("1-2:1.0");
+            let class = sys.join("class/video4linux/video0");
+            std::fs::create_dir_all(&interface).unwrap();
+            std::fs::create_dir_all(&class).unwrap();
+            std::fs::write(dev.join("video0"), b"").unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-id")).unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-path")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../video0",
+                dev.join("v4l/by-id/usb-fixture-video-index0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../video0",
+                dev.join("v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0"),
+            )
+            .unwrap();
+            // Symlink escaping /dev into sysfs must fail closed.
+            std::os::unix::fs::symlink(&usb, dev.join("v4l/by-id/escape")).unwrap();
+            // Virtual/non-physical node and a symlink pointing at it.
+            std::fs::write(dev.join("video9"), b"").unwrap();
+            std::os::unix::fs::symlink("../../video9", dev.join("v4l/by-id/virtual-alias"))
+                .unwrap();
+            // Plant a sysfs class entry matching an existing relative file in
+            // CWD (`Cargo.toml`) to verify `verify_pinned` rejects relative
+            // paths rather than matching a spoofed CWD file against a physical
+            // sysfs entry of the same basename.
+            let rel_class = sys.join("class/video4linux/Cargo.toml");
+            std::fs::create_dir_all(&rel_class).unwrap();
+            std::os::unix::fs::symlink(&interface, rel_class.join("device")).unwrap();
+
+            for (attr, value) in [
+                ("idVendor", "1234"),
+                ("idProduct", "5678"),
+                ("serial", "pin-symlink"),
+                ("removable", "fixed"),
+            ] {
+                std::fs::write(usb.join(attr), value).unwrap();
+            }
+            std::os::unix::fs::symlink(&interface, class.join("device")).unwrap();
+        });
+
+        let by_id = fixture.dev().join("v4l/by-id/usb-fixture-video-index0");
+        let by_path = fixture
+            .dev()
+            .join("v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0");
+        let escape = fixture.dev().join("v4l/by-id/escape");
+        let virtual_node = fixture.dev().join("video9");
+        let virtual_alias = fixture.dev().join("v4l/by-id/virtual-alias");
+        let expected_usb = fixture.sys().join("devices/pci0000:00/usb1/1-2");
+
+        // Canonicalized by-id and by-path symlink pins work across all three entrypoints.
+        for alias in [&by_id, &by_path] {
+            let s = alias.to_str().unwrap();
+            verify_pinned(s).unwrap_or_else(|e| panic!("verify_pinned({s}) failed: {e}"));
+            assert_eq!(device_identity(s).as_deref(), Some("1234:5678:pin-symlink"));
+            assert_eq!(physical_device_id(s), Some(expected_usb.clone()));
+        }
+
+        // Escape symlink and .. traversal fail closed everywhere.
+        assert!(verify_pinned(escape.to_str().unwrap()).is_err());
+        assert_eq!(device_identity(escape.to_str().unwrap()), None);
+        assert_eq!(physical_device_id(escape.to_str().unwrap()), None);
+        for traversal in [
+            "../devices/pci0000:00/usb1/1-2",
+            "../../devices/pci0000:00/usb1/1-2",
+            "/dev/../etc/passwd",
+            "/dev/video0/../../bus/usb/devices/1-2",
+        ] {
+            assert!(verify_pinned(traversal).is_err(), "{traversal}");
+            assert_eq!(device_identity(traversal), None, "{traversal}");
+            assert_eq!(physical_device_id(traversal), None, "{traversal}");
+        }
+
+        // Relative paths must always fail closed in verify_pinned even when an
+        // identically named file exists in CWD and a physical sysfs entry shares
+        // that basename (anti-injection: prevents `./video0 -> /dev/video9`).
+        assert!(
+            std::path::Path::new("Cargo.toml").exists(),
+            "test precondition: Cargo.toml exists relative to test CWD"
+        );
+        let rel_err =
+            verify_pinned("Cargo.toml").expect_err("relative path must never pass verify_pinned");
+        assert!(
+            rel_err.to_string().contains("no physical device in sysfs"),
+            "{rel_err}"
+        );
+        assert!(verify_pinned("./Cargo.toml").is_err());
+
+        // Invariant 8: IRLUME_TEST_ALLOW_VIRTUAL_CAMERA stays strictly exact-path
+        // (allowing the target path never allows a symlink alias, and vice versa).
+        {
+            let _allow = EnvGuard::set(
+                "IRLUME_TEST_ALLOW_VIRTUAL_CAMERA",
+                virtual_node.to_str().unwrap(),
+            );
+            assert!(verify_pinned(virtual_node.to_str().unwrap()).is_ok());
+            assert!(
+                verify_pinned(virtual_alias.to_str().unwrap()).is_err(),
+                "exact-path virtual camera allowlist must not widen to symlink aliases"
+            );
+        }
     }
 
     #[test]
@@ -40552,6 +40749,71 @@ mod tests {
         );
         assert!(tracked2.stream.as_mut().unwrap().take_privacy_refusal());
         assert!(calls2.borrow().contains(&"privacy_refusal"));
+    }
+
+    #[test]
+    fn poll_ready_with_preserves_rate_evidence_on_cancellation_and_expiry_but_revokes_on_io_error()
+    {
+        let _guard = crate::testenv::env_lock();
+        let format = fake_format(b"GREY");
+        let node = "/dev/video-poll-ready-cancel-expiry-test";
+        let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
+
+        // Seed ADR-0021 cached rate evidence for this stream.
+        rate_amortization::test_support::force_completion(key.clone(), None);
+        let mut seed =
+            rate_fill_fixture(contracts::StreamRole::Ir, 40, 66_667).with_rate_amortization(node);
+        seed.fill_rate_evidence()
+            .expect("seed full fill records completion");
+        assert!(rate_amortization::amortizable(&key));
+
+        let make_tracked = || {
+            let (state, _) = FakeCameraState::new(format);
+            let stream =
+                CameraStateStream::open(state, node, &(), &format).expect("open fake stream");
+            TrackedStream::new(stream, test_rate_config(contracts::StreamRole::Ir))
+                .with_rate_amortization(node)
+        };
+
+        // 1. Cooperative cancellation inside wait_ready must NOT evict cached rate evidence.
+        let mut tracked_cancel = make_tracked();
+        let cancelled_io = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true))
+            .check_io()
+            .expect_err("cancelled control produces CaptureCancelled");
+        let err = poll_ready_with(&mut tracked_cancel, |_| Err(cancelled_io))
+            .expect_err("cancelled wait_ready must return Err");
+        assert!(
+            capture_control::is_cancelled(&err),
+            "expected cancel: {err}"
+        );
+        assert!(
+            rate_amortization::amortizable(&key),
+            "cooperative cancellation in poll_ready_with must preserve ADR-0021 rate evidence"
+        );
+
+        // 2. Deadline expiry inside wait_ready must NOT evict cached rate evidence.
+        let mut tracked_expiry = make_tracked();
+        let err = poll_ready_with(&mut tracked_expiry, |_| Err(capture_control::expired_io()))
+            .expect_err("expired wait_ready must return Err");
+        assert!(capture_control::is_expired(&err), "expected expiry: {err}");
+        assert!(
+            rate_amortization::amortizable(&key),
+            "deadline expiry in poll_ready_with must preserve ADR-0021 rate evidence"
+        );
+
+        // 3. Genuine I/O failure MUST still revoke cached rate evidence.
+        let mut tracked_eio = make_tracked();
+        let err = poll_ready_with(&mut tracked_eio, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        })
+        .expect_err("EIO wait_ready must return Err");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(
+            !rate_amortization::amortizable(&key),
+            "genuine transport I/O error in poll_ready_with must invalidate ADR-0021 rate evidence"
+        );
+
+        rate_amortization::invalidate(&key);
     }
 
     #[test]

@@ -642,9 +642,54 @@ fn rect_query_accepts_payload(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> bool
 #[derive(Clone, Copy, Debug)]
 struct ProbedCaps {
     max_rect: RoiRect,
+    query_max_auto: u32,
     max_auto: u32,
     def: RoiPair,
     displaced: RoiPair,
+}
+
+/// Write a restore target back to the camera without ever sending a
+/// wire-unsafe (`width == 0`, `height == 0`, or out-of-`u16`) ROI rectangle.
+///
+/// Falls back to a wire-safe live `DEF_VAL` (masked with `max_auto`) when
+/// `displaced.rect` is wire-unsafe or when writing `displaced` returns
+/// `-ERANGE` or `-EINVAL`. Never issues `set_ext_pair(def_pair)` when
+/// `!roi_rect_wire_safe(def_pair.rect)`.
+fn write_restore_pair(
+    transport: &dyn RoiTransport,
+    displaced: RoiPair,
+    cached_def: RoiPair,
+    max_auto: u32,
+) -> std::io::Result<RoiPair> {
+    let try_def_fallback = || -> std::io::Result<RoiPair> {
+        let raw_def = transport
+            .get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL)
+            .unwrap_or(cached_def);
+        let def_pair = RoiPair {
+            rect: raw_def.rect,
+            auto: raw_def.auto & max_auto,
+        };
+        if !roi_rect_wire_safe(def_pair.rect) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        transport.set_ext_pair(def_pair)?;
+        Ok(def_pair)
+    };
+
+    let displaced = RoiPair {
+        rect: displaced.rect,
+        auto: displaced.auto & max_auto,
+    };
+    if !roi_rect_wire_safe(displaced.rect) {
+        return try_def_fallback();
+    }
+    match transport.set_ext_pair(displaced) {
+        Ok(()) => Ok(displaced),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ERANGE) | Some(libc::EINVAL)) => {
+            try_def_fallback()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -771,14 +816,19 @@ impl RoiSessionCore {
                 return Err(RoiApplyOutcome::CircuitBroken("eio"));
             }
         };
-        if (max_pair.auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
+        let query_max_auto = ((auto_q.maximum as u64) & 0xFFFF) as u32;
+        let max_auto = (max_pair.auto & 0xFFFF) & query_max_auto;
+        if (max_auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
             || !max_rect_is_valid(max_pair.rect)
         {
             self.probe = ProbeState::Unsupported;
             return Err(RoiApplyOutcome::Unsupported);
         }
         let def_pair = match transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) {
-            Ok(p) => p,
+            Ok(p) => RoiPair {
+                rect: p.rect,
+                auto: p.auto & max_auto,
+            },
             Err(_) => {
                 self.probe = ProbeState::Broken("eio");
                 return Err(RoiApplyOutcome::CircuitBroken("eio"));
@@ -794,7 +844,10 @@ impl RoiSessionCore {
 
         // Inspect any post-crash record (both `Applied` and interrupted
         // `Prepared`) under the held lock before choosing `displaced`.
-        let mut displaced = cur_pair;
+        let mut displaced = RoiPair {
+            rect: cur_pair.rect,
+            auto: cur_pair.auto & max_auto,
+        };
         if let Some(mut slot) = acquired_slot {
             match slot.read_existing() {
                 Ok(Some(rec)) => {
@@ -808,19 +861,19 @@ impl RoiSessionCore {
                         self.probe = ProbeState::Broken("spent_record");
                         return Err(RoiApplyOutcome::CircuitBroken("spent_record"));
                     }
-                    if let Some(matched_applied) = rec.attributable_pair(cur_pair, max_pair.auto) {
+                    if let Some(matched_applied) = rec.attributable_pair(cur_pair, max_auto) {
                         // Reclaim crash leftover: keep original pre-crash
                         // displaced value and arm restore immediately.
                         let rec_displaced = RoiPair {
                             rect: rec.displaced_rect,
-                            auto: rec.displaced_auto,
+                            auto: rec.displaced_auto & max_auto,
                         };
                         slot.restore_attempts = rec.restore_attempts;
                         displaced = rec_displaced;
                         self.armed = Some(ArmedRoi {
                             applied: matched_applied,
                             displaced: rec_displaced,
-                            max_auto: max_pair.auto,
+                            max_auto,
                             def: def_pair,
                             reclaimed: true,
                         });
@@ -846,7 +899,8 @@ impl RoiSessionCore {
 
         let caps = ProbedCaps {
             max_rect: max_pair.rect,
-            max_auto: max_pair.auto,
+            query_max_auto,
+            max_auto,
             def: def_pair,
             displaced,
         };
@@ -936,11 +990,21 @@ impl RoiSessionCore {
                 // One live MAX_VAL refresh and retry on -ERANGE.
                 match transport.get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL) {
                     Ok(refreshed)
-                        if (refreshed.auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) != 0
+                        if (((refreshed.auto & 0xFFFF) & caps.query_max_auto)
+                            & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE)
+                            != 0
                             && max_rect_is_valid(refreshed.rect) =>
                     {
+                        let refreshed_max_auto = (refreshed.auto & 0xFFFF) & caps.query_max_auto;
                         caps.max_rect = refreshed.rect;
-                        caps.max_auto = refreshed.auto;
+                        caps.max_auto = refreshed_max_auto;
+                        caps.displaced.auto &= refreshed_max_auto;
+                        caps.def.auto &= refreshed_max_auto;
+                        if let Some(armed) = self.armed.as_mut() {
+                            armed.max_auto = refreshed_max_auto;
+                            armed.displaced.auto &= refreshed_max_auto;
+                            armed.def.auto &= refreshed_max_auto;
+                        }
                         self.probe = ProbeState::Ready(caps);
                         if let Some(recomputed) = compute_inner_face_roi(norm_bbox, caps.max_rect) {
                             if roi_rect_fits_bounds(recomputed, caps.max_rect) {
@@ -1037,24 +1101,20 @@ impl RoiSessionCore {
             irlume_common::dlog!("{}: roi_applied", self.endpoint);
             RoiApplyOutcome::Applied
         } else {
-            // Undo best-effort to displaced (DEF fallback on -ERANGE) and
-            // require post-undo readback to match the actual undo target.
-            let mut undone = false;
+            // If readback already stayed at `caps.displaced` (for example a
+            // firmware-ignored write on zero-initialized `CUR`), do not issue a
+            // redundant undo write that could mutate hardware by falling back
+            // to `DEF`. Otherwise undo best-effort to displaced (wire-safe DEF
+            // fallback when displaced is wire-unsafe or rejected with
+            // -ERANGE/-EINVAL) and require post-undo readback to match the
+            // actual undo target.
+            let mut undone =
+                readback_cur.is_some_and(|cur| cur.matches_masked(caps.displaced, caps.max_auto));
             let mut post_undo_cur: Option<RoiPair> = None;
-            if restore_fd_ok() {
-                let mut undo_target = caps.displaced;
-                let undo = match transport.set_ext_pair(caps.displaced) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.raw_os_error() == Some(libc::ERANGE) => {
-                        let def_pair = transport
-                            .get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL)
-                            .unwrap_or(caps.def);
-                        undo_target = def_pair;
-                        transport.set_ext_pair(def_pair)
-                    }
-                    Err(e) => Err(e),
-                };
-                if undo.is_ok() {
+            if !undone && restore_fd_ok() {
+                if let Ok(undo_target) =
+                    write_restore_pair(transport, caps.displaced, caps.def, caps.max_auto)
+                {
                     post_undo_cur = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL).ok();
                     if post_undo_cur
                         .is_some_and(|post| post.matches_masked(undo_target, caps.max_auto))
@@ -1185,18 +1245,24 @@ impl RoiSessionCore {
         let Ok(max_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_MAX_VAL) else {
             return false;
         };
-        if (max_pair.auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
+        let query_max_auto = ((auto_q.maximum as u64) & 0xFFFF) as u32;
+        let max_auto = (max_pair.auto & 0xFFFF) & query_max_auto;
+        if (max_auto & V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE) == 0
             || !max_rect_is_valid(max_pair.rect)
         {
             return false;
         }
-        let Ok(def_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) else {
+        let Ok(raw_def_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL) else {
             return false;
+        };
+        let def_pair = RoiPair {
+            rect: raw_def_pair.rect,
+            auto: raw_def_pair.auto & max_auto,
         };
         let Ok(cur_pair) = transport.get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL) else {
             return false;
         };
-        let Some(matched_applied) = rec.attributable_pair(cur_pair, max_pair.auto) else {
+        let Some(matched_applied) = rec.attributable_pair(cur_pair, max_auto) else {
             // Interrupted Write #1 Prepared whose SET never ran, camera reset
             // on reboot/replug, or another tool moved ROI: unlink with zero writes.
             slot.remove_record();
@@ -1204,14 +1270,14 @@ impl RoiSessionCore {
         };
         let rec_displaced = RoiPair {
             rect: rec.displaced_rect,
-            auto: rec.displaced_auto,
+            auto: rec.displaced_auto & max_auto,
         };
         slot.restore_attempts = rec.restore_attempts;
         self.store = Some(slot);
         self.armed = Some(ArmedRoi {
             applied: matched_applied,
             displaced: rec_displaced,
-            max_auto: max_pair.auto,
+            max_auto,
             def: def_pair,
             reclaimed: true,
         });
@@ -1283,20 +1349,9 @@ impl RoiSessionCore {
             }
         }
 
-        let mut restore_target = armed.displaced;
-        let restore_res = match transport.set_ext_pair(armed.displaced) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ERANGE) => {
-                let def_pair = transport
-                    .get_ext_pair(V4L2_CTRL_WHICH_DEF_VAL)
-                    .unwrap_or(armed.def);
-                restore_target = def_pair;
-                transport.set_ext_pair(def_pair)
-            }
-            Err(e) => Err(e),
-        };
-
-        if restore_res.is_ok() {
+        if let Ok(restore_target) =
+            write_restore_pair(transport, armed.displaced, armed.def, armed.max_auto)
+        {
             let confirmed = transport
                 .get_ext_pair(V4L2_CTRL_WHICH_CUR_VAL)
                 .is_ok_and(|post| post.matches_masked(restore_target, armed.max_auto));
@@ -2233,7 +2288,17 @@ mod tests {
         assert_eq!(mock.writes.borrow().len(), 1);
         assert_eq!(mock.writes.borrow()[0].auto, 0x1);
         assert!(core.restore_now(&mock, || true));
-        assert_eq!(mock.cur_pair.get(), nexigo_boot);
+        // Restore must mask displaced.auto with max_auto (0x1) so stale
+        // firmware reserved bit 0x10 is never written back to V4L2 bitmask
+        // validation (which rejects bits outside max_auto with -ERANGE).
+        assert_eq!(
+            mock.cur_pair.get(),
+            RoiPair {
+                rect: nexigo_boot.rect,
+                auto: nexigo_boot.auto & 0x1,
+            }
+        );
+        assert!(mock.cur_pair.get().matches_masked(nexigo_boot, 0x1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4075,5 +4140,290 @@ mod tests {
             after_restore.matches_masked(displaced, max_auto),
             "post-restore ROI must match displaced ({displaced:?}), got {after_restore:?}"
         );
+    }
+
+    #[test]
+    fn ir_roi_intersects_query_max_auto_and_masks_displaced_and_def_auto() {
+        let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let store = temp_store("ir-roi-max-auto-mask");
+        let id = test_identity();
+
+        let mock = MockRoiTransport::asus_default();
+        // query_ext_ctrl advertises only bit 0 (AE = 0x01), while MAX_VAL
+        // reports extra unsupported bits (0x0003_00FF), and CUR/DEF carry
+        // stray upper bits (0x0000_000F).
+        let _ = mock.auto_q.replace(Ok(make_auto_query(0, 0x01)));
+        mock.max_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 400,
+            },
+            auto: 0x0003_00FF,
+        });
+        mock.def_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 400,
+            },
+            auto: 0x0F,
+        });
+        mock.cur_pair.set(RoiPair {
+            rect: RoiRect {
+                left: 0,
+                top: 0,
+                width: 640,
+                height: 400,
+            },
+            auto: 0x0F,
+        });
+
+        let mut core = RoiSessionCore::new("/dev/video2".into());
+        assert_eq!(
+            core.apply_with(
+                [0.25, 0.20, 0.75, 0.80],
+                &mock,
+                &store,
+                Some(&id),
+                Some(true),
+                || true,
+                || true,
+            ),
+            RoiApplyOutcome::Applied
+        );
+        let armed = core.armed.expect("applied write must arm restore");
+        assert_eq!(
+            armed.max_auto, 0x01,
+            "max_auto must intersect query maximum"
+        );
+        assert_eq!(
+            armed.displaced.auto, 0x01,
+            "displaced.auto must be masked with intersected max_auto"
+        );
+        assert_eq!(
+            armed.def.auto, 0x01,
+            "def.auto must be masked with intersected max_auto"
+        );
+
+        // Copy record to a fresh store to test reclaim_orphaned_on_open_with too.
+        let crash_store = copy_record_to_fresh_store(&store, &id, "ir-roi-reclaim-mask");
+        let mut reclaim_core = RoiSessionCore::new("/dev/video2".into());
+        assert!(reclaim_core.reclaim_orphaned_on_open_with(
+            &mock,
+            &crash_store,
+            Some(&id),
+            Some(true),
+            || true,
+            || true,
+        ));
+        let last_write = *mock.writes.borrow().last().expect("restore write");
+        assert_eq!(
+            last_write.auto, 0x01,
+            "reclaim restore must mask displaced.auto with intersected max_auto"
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
+        let _ = std::fs::remove_dir_all(&crash_store);
+    }
+
+    #[test]
+    fn ir_roi_zero_initialized_cur_falls_back_to_wire_safe_def_and_never_writes_wire_unsafe_rect() {
+        let _lock = env_lock();
+        let _cfg = crate::testenv::empty_config_dir();
+        let _unset = EnvGuard::unset("IRLUME_IR_FACE_ROI");
+        let id = test_identity();
+
+        let zero_rect = RoiRect {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+        };
+        let full_rect = RoiRect {
+            left: 0,
+            top: 0,
+            width: 640,
+            height: 400,
+        };
+
+        // Case 1: Zero-initialized CUR {0,0,0,0}, wire-safe DEF {0,0,640,400}.
+        // restore_now must NEVER write {0,0,0,0}; it falls back directly to DEF.
+        {
+            let store = temp_store("ir-roi-zero-cur-restore");
+            let mock = MockRoiTransport::asus_default();
+            mock.cur_pair.set(RoiPair {
+                rect: zero_rect,
+                auto: 0,
+            });
+            let mut core = RoiSessionCore::new("/dev/video2".into());
+            assert_eq!(
+                core.apply_with(
+                    [0.25, 0.20, 0.75, 0.80],
+                    &mock,
+                    &store,
+                    Some(&id),
+                    Some(true),
+                    || true,
+                    || true,
+                ),
+                RoiApplyOutcome::Applied
+            );
+            assert!(core.restore_now(&mock, || true));
+            let writes = mock.writes.borrow();
+            assert_eq!(writes.len(), 2, "apply + DEF fallback restore: {writes:?}");
+            assert!(
+                writes.iter().all(|p| roi_rect_wire_safe(p.rect)),
+                "must never write wire-unsafe {{0,0,0,0}} rect: {writes:?}"
+            );
+            assert_eq!(writes[1].rect, full_rect);
+            let _ = std::fs::remove_dir_all(&store);
+        }
+
+        // Case 2: Wire-safe displaced returns -EINVAL -> falls back to wire-safe DEF.
+        {
+            let store = temp_store("ir-roi-einval-fallback");
+            let mock = MockRoiTransport::asus_default();
+            let mut core = RoiSessionCore::new("/dev/video2".into());
+            assert_eq!(
+                core.apply_with(
+                    [0.25, 0.20, 0.75, 0.80],
+                    &mock,
+                    &store,
+                    Some(&id),
+                    Some(true),
+                    || true,
+                    || true,
+                ),
+                RoiApplyOutcome::Applied
+            );
+            mock.next_set_err.borrow_mut().push_back(Some(libc::EINVAL));
+            assert!(
+                core.restore_now(&mock, || true),
+                "-EINVAL on displaced restore must fall back to wire-safe DEF"
+            );
+            assert_eq!(mock.writes.borrow().len(), 3);
+            let _ = std::fs::remove_dir_all(&store);
+        }
+
+        // Case 3: Both displaced CUR and DEF are wire-unsafe {0,0,0,0} ->
+        // restore_now must issue ZERO restore writes and return false.
+        {
+            let store = temp_store("ir-roi-both-unsafe");
+            let mock = MockRoiTransport::asus_default();
+            mock.cur_pair.set(RoiPair {
+                rect: zero_rect,
+                auto: 0,
+            });
+            mock.def_pair.set(RoiPair {
+                rect: zero_rect,
+                auto: 0,
+            });
+            let mut core = RoiSessionCore::new("/dev/video2".into());
+            assert_eq!(
+                core.apply_with(
+                    [0.25, 0.20, 0.75, 0.80],
+                    &mock,
+                    &store,
+                    Some(&id),
+                    Some(true),
+                    || true,
+                    || true,
+                ),
+                RoiApplyOutcome::Applied
+            );
+            assert_eq!(mock.writes.borrow().len(), 1);
+            assert!(!core.restore_now(&mock, || true));
+            assert_eq!(
+                mock.writes.borrow().len(),
+                1,
+                "must never call set_ext_pair(def_pair) when def_pair.rect is wire-unsafe"
+            );
+            let _ = std::fs::remove_dir_all(&store);
+        }
+
+        // Case 4: apply_with readback mismatch undo with zero-initialized CUR
+        // falls back to wire-safe DEF without writing {0,0,0,0}.
+        {
+            let store = temp_store("ir-roi-undo-zero-cur");
+            let mock = MockRoiTransport::asus_default();
+            mock.cur_pair.set(RoiPair {
+                rect: zero_rect,
+                auto: 0,
+            });
+            // Force readback mismatch on apply_with (firmware clamped rect).
+            mock.post_write_cur_override.set(Some(RoiPair {
+                rect: RoiRect {
+                    left: 10,
+                    top: 10,
+                    width: 100,
+                    height: 100,
+                },
+                auto: 1,
+            }));
+            let mut core = RoiSessionCore::new("/dev/video2".into());
+            assert_eq!(
+                core.apply_with(
+                    [0.25, 0.20, 0.75, 0.80],
+                    &mock,
+                    &store,
+                    Some(&id),
+                    Some(true),
+                    || true,
+                    || true,
+                ),
+                RoiApplyOutcome::CircuitBroken("readback_mismatch")
+            );
+            let writes = mock.writes.borrow();
+            assert_eq!(writes.len(), 2, "apply + DEF fallback undo: {writes:?}");
+            assert!(
+                writes.iter().all(|p| roi_rect_wire_safe(p.rect)),
+                "apply_with undo must never write wire-unsafe rect: {writes:?}"
+            );
+            assert_eq!(writes[1].rect, full_rect);
+            assert!(
+                core.armed.is_none(),
+                "confirmed DEF fallback undo must disarm and clean up"
+            );
+            let _ = std::fs::remove_dir_all(&store);
+        }
+
+        // Case 5: Firmware-ignored write on zero-initialized CUR leaves CUR at
+        // displaced; apply_with must NOT issue an undo write that mutates
+        // hardware to DEF.
+        {
+            let store = temp_store("ir-roi-ignored-zero-cur");
+            let mock = MockRoiTransport::asus_default();
+            mock.cur_pair.set(RoiPair {
+                rect: zero_rect,
+                auto: 0,
+            });
+            mock.ignore_writes.set(true);
+            let mut core = RoiSessionCore::new("/dev/video2".into());
+            assert_eq!(
+                core.apply_with(
+                    [0.25, 0.20, 0.75, 0.80],
+                    &mock,
+                    &store,
+                    Some(&id),
+                    Some(true),
+                    || true,
+                    || true,
+                ),
+                RoiApplyOutcome::CircuitBroken("readback_mismatch")
+            );
+            assert_eq!(
+                mock.writes.borrow().len(),
+                1,
+                "firmware-ignored write staying at displaced must not issue an undo write: {:?}",
+                mock.writes.borrow()
+            );
+            assert!(core.armed.is_none());
+            let _ = std::fs::remove_dir_all(&store);
+        }
     }
 }

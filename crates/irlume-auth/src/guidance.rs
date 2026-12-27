@@ -14,7 +14,7 @@ const FREEZE_DISPLAY_MS: u64 = 600;
 const FREEZE_DISPLAY: Duration = Duration::from_millis(FREEZE_DISPLAY_MS);
 const HIGH_PRIORITY_BYPASS_MIN: u8 = CoachingReason::TooDark.priority();
 
-const IR_CLIPPED_BRIGHT_MAX: f32 = 0.25;
+const IR_CLIPPED_BRIGHT_MAX: f32 = irlume_liveness::IR_SATURATED_FRAC_MAX;
 const IR_FLANK_GLARE_FACE_MAX: f32 = 250.0;
 const IR_FLANK_GLARE_HEADROOM_FRAC: f32 = 0.2;
 const IR_FLANK_GLARE_MIN_BAND_PX: usize = 8;
@@ -1813,6 +1813,46 @@ mod tests {
         assert_eq!(
             *sink.0.lock().unwrap(),
             vec![true, false, true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn ir_overexposure_above_liveness_ceiling_triggers_too_bright_coaching() {
+        let face = centered_face();
+        let mut s = Signals::default();
+        s.rgb_face = Some(FaceBox {
+            cx: 0.5,
+            cy: 0.5,
+            score: 0.95,
+        });
+        s.ir_face = s.rgb_face;
+        s.ir_ceiling_known = true;
+        s.ir_saturated_frac = Some(0.15);
+        let (verdict, cues, _) = LivenessGate::new().evaluate(&s);
+        assert_eq!(verdict, Verdict::Uncertain);
+
+        // 15% clipped sits inside the former 10%..=25% dead zone (#1399) and
+        // must trigger live TooBright coaching rather than staying silent.
+        let mut ctx = base_ctx(verdict, &cues, &s, (1, 1), Some(&face), Some(&face));
+        ctx.ir_clipped_frac = Some(0.15);
+        assert_eq!(
+            candidate(&ctx, None).map(CoachingReason::to_wire),
+            Some(AuthGuidance::TooBright)
+        );
+
+        // Just above IR_SATURATED_FRAC_MAX (0.10) triggers TooBright.
+        ctx.ir_clipped_frac = Some(0.101);
+        assert_eq!(
+            candidate(&ctx, None).map(CoachingReason::to_wire),
+            Some(AuthGuidance::TooBright)
+        );
+
+        // Exactly at IR_SATURATED_FRAC_MAX (0.10) is still accepted by
+        // irlume-liveness (<= 0.10) and must not trigger TooBright.
+        ctx.ir_clipped_frac = Some(irlume_liveness::IR_SATURATED_FRAC_MAX);
+        assert_ne!(
+            candidate(&ctx, None).map(CoachingReason::to_wire),
+            Some(AuthGuidance::TooBright)
         );
     }
 }

@@ -1606,6 +1606,18 @@ fn validate_write_safety(fd: c_int, unit: u8, selector: u8) -> Result<(), (XuErr
     })
 }
 
+fn validate_read_dfu_safety(fd: c_int) -> Result<(), String> {
+    #[cfg(test)]
+    if fake_camera::installed() && fd < 0 {
+        return Ok(());
+    }
+    let id = crate::uvc_descriptor::identity_from_fd(fd).map_err(|err| {
+        format!("refusing XU read: could not read the open camera's USB descriptors ({err})")
+    })?;
+    crate::xu_safety::check_dfu_device(id.vid, id.pid)
+        .map_err(|reason| format!("refusing XU read on DFU bootloader: {reason}"))
+}
+
 fn set_cur(fd: c_int, unit: u8, selector: u8, payload: &[u8]) -> XuResult<()> {
     validate_write_lease(fd)?;
     set_cur_admitted(fd, unit, selector, payload)
@@ -1702,17 +1714,32 @@ pub mod raw {
     use crate::lease::CameraOperationSession;
 
     /// `GET_LEN` for a control, as the device reports it.
+    ///
+    /// # Errors
+    /// Returns an error if the open device's USB descriptors cannot be read,
+    /// if the device is a denylisted USB DFU bootloader, or if the UVC query fails.
     pub fn get_len(fd: c_int, unit: u8, selector: u8) -> Result<usize, String> {
+        super::validate_read_dfu_safety(fd)?;
         super::get_len(fd, unit, selector).map_err(|e| e.to_string())
     }
 
     /// One sized read of `GET_CUR`.
+    ///
+    /// # Errors
+    /// Returns an error if the open device's USB descriptors cannot be read,
+    /// if the device is a denylisted USB DFU bootloader, or if the UVC query fails.
     pub fn get_cur(fd: c_int, unit: u8, selector: u8, len: usize) -> Result<Vec<u8>, String> {
+        super::validate_read_dfu_safety(fd)?;
         super::get_cur(fd, unit, selector, len).map_err(|e| e.to_string())
     }
 
     /// One sized read of `GET_DEF`: the device's own parking value.
+    ///
+    /// # Errors
+    /// Returns an error if the open device's USB descriptors cannot be read,
+    /// if the device is a denylisted USB DFU bootloader, or if the UVC query fails.
     pub fn get_def(fd: c_int, unit: u8, selector: u8, len: usize) -> Result<Vec<u8>, String> {
+        super::validate_read_dfu_safety(fd)?;
         super::get_of(fd, unit, selector, super::UVC_GET_DEF, len).map_err(|e| e.to_string())
     }
 
@@ -2264,15 +2291,19 @@ pub fn enable(handle: std::sync::Arc<v4l::device::Handle>, card: &str, device: &
 /// in `docs/research/2026-08-22-windows-hello-camera-control-dossier.md`.
 ///
 /// # Errors
-/// `Io` when the device cannot be opened or its USB identity cannot be
-/// resolved from sysfs. Individual control queries that the camera refuses
-/// are recorded in the report, not errors: a control that will not answer a
-/// read would certainly not survive a write.
+/// `Io` or `Hardware` when the device cannot be opened, its USB identity cannot
+/// be resolved from sysfs, or the USB device is a denylisted DFU bootloader
+/// (`#159`). Individual control queries that the camera refuses are recorded in
+/// the report, not errors: a control that will not answer a read would
+/// certainly not survive a write.
 pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
     let dev = crate::hostfs::open_video(device).map_err(|e| crate::map_io(device, e))?;
     let fd = dev.handle().fd();
     let id = crate::uvc_descriptor::identity_from_fd(fd)
         .map_err(|e| crate::Error::Hardware(format!("{device}: identity: {e}")))?;
+    if let Err(reason) = crate::xu_safety::check_dfu_device(id.vid, id.pid) {
+        return Err(crate::Error::Hardware(format!("{device}: {reason}")));
+    }
     let mut out = format!(
         "{device}: vid {:04x} pid {:04x}, configuration {}, interface {}\n",
         id.vid,
@@ -2286,30 +2317,7 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
         out.push_str("  no extension units advertised\n");
         return Ok(out);
     }
-    for xu in &units {
-        let selectors: Vec<String> = (1..=(usize::from(xu.num_controls.max(1)) * 8))
-            .filter(|&bit| {
-                let byte = (bit - 1) / 8;
-                let mask = 1u8 << ((bit - 1) % 8);
-                xu.bm_controls.get(byte).is_some_and(|b| (b & mask) != 0)
-            })
-            .map(|bit| format!("{bit:02x}"))
-            .collect();
-        let kind = if xu.is_microsoft_xu() {
-            "MICROSOFT MS_CAMERA_CONTROL_XU".to_string()
-        } else if let Some(label) = extension_unit_family_label(xu) {
-            format!("vendor ({label})")
-        } else {
-            "vendor".to_string()
-        };
-        out.push_str(&format!(
-            "  XU unit {} {}: {} selector(s): {}\n",
-            xu.unit_id,
-            kind,
-            selectors.len(),
-            selectors.join(",")
-        ));
-    }
+    append_extension_unit_inventory(&mut out, &units);
     let Some(ms) = id.microsoft_xu() else {
         out.push_str("  no single Microsoft XU (none, or ambiguous)\n");
         return Ok(out);
@@ -2337,6 +2345,41 @@ pub fn microsoft_xu_report(device: &str) -> irlume_common::Result<String> {
     }
     append_microsoft_xu_selector_report(&mut out, &ms, &mut FdXuReportIo(fd));
     Ok(out)
+}
+
+fn append_extension_unit_inventory(
+    out: &mut String,
+    units: &[crate::uvc_descriptor::ExtensionUnit],
+) {
+    for xu in units {
+        let max_selector = xu
+            .bm_controls
+            .len()
+            .saturating_mul(8)
+            .min(usize::from(u8::MAX));
+        let selectors: Vec<String> = (1..=max_selector)
+            .filter(|&bit| {
+                let byte = (bit - 1) / 8;
+                let mask = 1u8 << ((bit - 1) % 8);
+                xu.bm_controls.get(byte).is_some_and(|b| (b & mask) != 0)
+            })
+            .map(|bit| format!("{bit:02x}"))
+            .collect();
+        let kind = if xu.is_microsoft_xu() {
+            "MICROSOFT MS_CAMERA_CONTROL_XU".to_string()
+        } else if let Some(label) = extension_unit_family_label(xu) {
+            format!("vendor ({label})")
+        } else {
+            "vendor".to_string()
+        };
+        out.push_str(&format!(
+            "  XU unit {} {}: {} selector(s): {}\n",
+            xu.unit_id,
+            kind,
+            selectors.len(),
+            selectors.join(",")
+        ));
+    }
 }
 
 /// Hard upper bound on a single read-only MSXU control payload read by
@@ -4726,6 +4769,9 @@ impl CaptureAction {
 pub(crate) enum OverrideRefusal {
     /// The USB descriptor has no extension unit with that id.
     NoSuchUnit { unit: u8, seen: Vec<u8> },
+    /// The USB descriptor publishes duplicate extension units sharing the same
+    /// `bUnitID`, so the override target is ambiguous.
+    AmbiguousUnit { unit: u8, count: usize },
     /// The unit exists but its `bmControls` does not advertise that selector.
     NotAdvertised { unit: u8, selector: u8 },
     /// `GET_INFO` says the control does not accept a write right now.
@@ -4759,6 +4805,11 @@ impl std::fmt::Display for OverrideRefusal {
             Self::NoSuchUnit { unit, seen } => write!(
                 f,
                 "this camera publishes no extension unit {unit} (it has units {seen:?})"
+            ),
+            Self::AmbiguousUnit { unit, count } => write!(
+                f,
+                "this camera publishes {count} duplicate extension units with id {unit}; \
+                 refusing ambiguous override"
             ),
             Self::NotAdvertised { unit, selector } => write!(
                 f,
@@ -4827,12 +4878,29 @@ pub(crate) fn override_is_published(
         });
     }
     let units = id.extension_units();
-    let Some(unit) = units.iter().find(|u| u.unit_id == ctrl.unit) else {
+    let matching: Vec<_> = units.iter().filter(|u| u.unit_id == ctrl.unit).collect();
+    if matching.is_empty() {
         return Err(OverrideRefusal::NoSuchUnit {
             unit: ctrl.unit,
             seen: units.iter().map(|u| u.unit_id).collect(),
         });
-    };
+    }
+    if matching.len() > 1 {
+        if let Err(reason) =
+            crate::xu_safety::check_identity_write_allowed(id, ctrl.unit, ctrl.selector)
+        {
+            return Err(OverrideRefusal::UnsafeTarget {
+                unit: ctrl.unit,
+                selector: ctrl.selector,
+                reason,
+            });
+        }
+        return Err(OverrideRefusal::AmbiguousUnit {
+            unit: ctrl.unit,
+            count: matching.len(),
+        });
+    }
+    let unit = matching[0];
     if !unit.advertises(ctrl.selector) {
         return Err(OverrideRefusal::NotAdvertised {
             unit: ctrl.unit,
@@ -7282,7 +7350,13 @@ fn try_documented_control<
     //
     // The residual race is one syscall wide and cannot be closed here: the UVC
     // interface offers GET_CUR and SET_CUR and no compare-and-set.
-    let now = get_cur(fd, unit, selector, len)?;
+    let now = match get_cur(fd, unit, selector, len) {
+        Ok(now) => now,
+        Err(err) => {
+            let _ = pending.abandon_before_write();
+            return Err(err.into());
+        }
+    };
     if now != original {
         // Nothing has been written, so the record describes a change that never
         // happened; drop it rather than leave the camera refused by the next run.
@@ -7297,6 +7371,9 @@ fn try_documented_control<
     }
 
     if abort_requested() {
+        pending
+            .abandon_before_write()
+            .map_err(TryFailure::Journal)?;
         return Err(TryFailure::Measurement);
     }
     // The guard runs immediately before EACH forward write, not only at the
@@ -7440,6 +7517,7 @@ fn try_documented_control<
     // and until `save_conf` records which control did it there is still nothing
     // on disk that could put it back. `Discovered::committed` closes it.
     if abort_requested() {
+        pending.confirm_restored().map_err(TryFailure::Journal)?;
         return Err(TryFailure::Measurement);
     }
     if let Err(why) = before_forward_write() {
@@ -7887,7 +7965,14 @@ fn describe_extension_units(units: &[crate::uvc_descriptor::ExtensionUnit]) -> V
                 Some(label) => format!(" ({label})"),
                 None => " (vendor-defined; irlume will not write to it)".to_string(),
             };
-            let selectors: Vec<String> = (1u8..=64)
+            let max_selector = u8::try_from(
+                u.bm_controls
+                    .len()
+                    .saturating_mul(8)
+                    .min(usize::from(u8::MAX)),
+            )
+            .unwrap_or(u8::MAX);
+            let selectors: Vec<String> = (1u8..=max_selector)
                 .filter(|s| u.advertises(*s))
                 .map(|s| format!("{s:#04x}"))
                 .collect();
@@ -10466,6 +10551,167 @@ mod tests {
         );
         assert_eq!(current, vec![1, 3, 1, 0, 0, 0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_documented_control_clears_pending_journal_on_prewrite_error_and_aborts() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _lock = crate::testenv::env_lock();
+
+        // Path A: pre-write GET_CUR error after ExploratoryWrite::open must
+        // abandon the pending journal record rather than stranding it on disk.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "irlume-discovery-prewrite-getcur-err-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let id = identity(0x3277, 0x0059);
+            let ms = id.microsoft_xu().expect("ms xu");
+            let mut measure = || {
+                fake_camera::fail_reads(libc::EIO);
+                Some(optical_burst(&[10.0; 8]))
+            };
+            let outcome = try_documented_control(
+                -1,
+                &id,
+                ms.unit_id,
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                DocumentedEmitterKind::MsFaceAuth,
+                &mut measure,
+                &mut || Ok(()),
+            );
+            assert!(
+                matches!(outcome, Err(TryFailure::Query(_))),
+                "expected pre-write GET_CUR query error, got {outcome:?}"
+            );
+            assert!(
+                !fake_camera::log()
+                    .iter()
+                    .any(|r| matches!(r, fake_camera::Request::Set(_))),
+                "no SET_CUR may be sent when pre-write GET_CUR fails"
+            );
+            assert_eq!(
+                crate::emitter_journal::pending_summary(),
+                crate::emitter_journal::PendingSummary::None,
+                "pre-write GET_CUR error must not strand PendingWrite journal on disk"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Path B: pre-write abort_requested() after ExploratoryWrite::open and
+        // pre-write GET_CUR must abandon the pending journal record.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "irlume-discovery-prewrite-abort-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+            let guard = AbortOnSignal::install();
+            let mut cam = a_face_auth_camera();
+            cam.configuration_check = Some(Box::new(|| {
+                // Once ExploratoryWrite::open has saved the record, the very
+                // next xu_query is the pre-write GET_CUR right before the
+                // pre-write abort_requested() check.
+                if matches!(
+                    crate::emitter_journal::pending_summary(),
+                    crate::emitter_journal::PendingSummary::Pending(_)
+                ) {
+                    ABORT_SIGNAL.store(libc::SIGTERM, SeqCst);
+                }
+                Ok(())
+            }));
+            let _fake = fake_camera::install(cam);
+            let id = identity(0x3277, 0x0059);
+            let ms = id.microsoft_xu().expect("ms xu");
+            let mut measure = || Some(optical_burst(&[10.0; 8]));
+            let outcome = try_documented_control(
+                -1,
+                &id,
+                ms.unit_id,
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                DocumentedEmitterKind::MsFaceAuth,
+                &mut measure,
+                &mut || Ok(()),
+            );
+            ABORT_SIGNAL.store(0, SeqCst);
+            drop(guard);
+            assert!(
+                matches!(outcome, Err(TryFailure::Measurement)),
+                "expected pre-write abort Measurement error, got {outcome:?}"
+            );
+            assert!(
+                !fake_camera::log()
+                    .iter()
+                    .any(|r| matches!(r, fake_camera::Request::Set(_))),
+                "no SET_CUR may be sent after pre-write abort"
+            );
+            assert_eq!(
+                crate::emitter_journal::pending_summary(),
+                crate::emitter_journal::PendingSummary::None,
+                "pre-write abort_requested() must not strand PendingWrite journal on disk"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Path C: post-restore / pre-final-write abort_requested() must confirm
+        // restore and remove the pending journal record.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "irlume-discovery-postrestore-abort-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+            let guard = AbortOnSignal::install();
+            let _fake = fake_camera::install(a_face_auth_camera());
+            let id = identity(0x3277, 0x0059);
+            let ms = id.microsoft_xu().expect("ms xu");
+            let mut readings = optically_proven_d1_triplet().into_iter();
+            let mut call = 0usize;
+            let mut measure = || {
+                call += 1;
+                let reading = readings.next();
+                if call == 3 {
+                    // Control was already restored and verified before the 3rd
+                    // measurement; raise abort so the post-restore
+                    // abort_requested() check fires before the final forward
+                    // write.
+                    ABORT_SIGNAL.store(libc::SIGTERM, SeqCst);
+                }
+                reading
+            };
+            let outcome = try_documented_control(
+                -1,
+                &id,
+                ms.unit_id,
+                crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION,
+                DocumentedEmitterKind::MsFaceAuth,
+                &mut measure,
+                &mut || Ok(()),
+            );
+            ABORT_SIGNAL.store(0, SeqCst);
+            drop(guard);
+            assert!(
+                matches!(outcome, Err(TryFailure::Measurement)),
+                "expected post-restore abort Measurement error, got {outcome:?}"
+            );
+            assert_eq!(
+                fake_camera::current(),
+                vec![1, 3, 1, 0, 0, 0, 0, 0, 0],
+                "control must remain at original value when aborted before final write"
+            );
+            assert_eq!(
+                crate::emitter_journal::pending_summary(),
+                crate::emitter_journal::PendingSummary::None,
+                "post-restore abort_requested() must confirm_restored and clear PendingWrite journal"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Recovery sizes its `GET_CUR` from the length the CAMERA reports, never
@@ -16214,6 +16460,116 @@ mod tests {
         assert!(
             region.contains("get_len_raw(self.0, unit, selector)"),
             "FdXuReportIo::get_len must use get_len_raw so 65..=256 byte payloads reach valid_report_len"
+        );
+    }
+
+    #[test]
+    fn microsoft_xu_report_uses_control_size_not_num_controls_and_enforces_dfu_guards() {
+        let src = include_str!("ir_emitter.rs");
+        let start = src
+            .find("pub fn microsoft_xu_report(")
+            .expect("microsoft_xu_report");
+        let end = src
+            .find("fn enable_guarded(")
+            .expect("enable_guarded after microsoft_xu_report");
+        let region = &src[start..end];
+        assert!(
+            !region.contains("xu.num_controls.max(1)"),
+            "microsoft_xu_report must iterate bm_controls.len() * 8, not num_controls * 8"
+        );
+        assert!(
+            region.contains("check_dfu_device(id.vid, id.pid)"),
+            "microsoft_xu_report must enforce xu_safety::check_dfu_device before UVC reads"
+        );
+
+        let raw_start = src.find("pub mod raw {").expect("pub mod raw");
+        let raw_end = src[raw_start..]
+            .find("struct CaptureWrite")
+            .expect("end of pub mod raw");
+        let raw_region = &src[raw_start..raw_start + raw_end];
+        assert!(
+            raw_region.contains("validate_read_dfu_safety("),
+            "raw::get_* must enforce DFU safety before UVC reads"
+        );
+
+        // Sparse XU with bNumControls = 1, bControlSize = 2, bit 13 (selector 0x0E) set
+        // must report selector 0e in microsoft_xu_report's inventory.
+        let sparse_xu = crate::uvc_descriptor::ExtensionUnit {
+            unit_id: 6,
+            guid: crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+            num_controls: 1,
+            bm_controls: vec![0x00, 0x20],
+        };
+        let mut inventory = String::new();
+        append_extension_unit_inventory(&mut inventory, &[sparse_xu]);
+        assert!(
+            inventory.contains("1 selector(s): 0e"),
+            "sparse XU selector 0e must be reported: {inventory}"
+        );
+
+        // raw::get_* fail closed when USB descriptors cannot be read (zero ioctls).
+        assert!(raw::get_len(-1, 14, 6).is_err());
+        assert!(raw::get_cur(-1, 14, 6, 4).is_err());
+        assert!(raw::get_def(-1, 14, 6, 4).is_err());
+
+        // Sparse XU with selector > 64 (9-byte bm_controls, bit 64 = selector 0x41)
+        // must also be reported by describe_extension_units.
+        let mut bm = vec![0u8; 9];
+        bm[8] = 0x01; // selector 65 (0x41)
+        let sparse_hi = crate::uvc_descriptor::ExtensionUnit {
+            unit_id: 6,
+            guid: crate::uvc_descriptor::REALTEK_ISP_EXT_XU,
+            num_controls: 1,
+            bm_controls: bm,
+        };
+        let desc = describe_extension_units(&[sparse_hi]);
+        assert!(
+            desc[0].contains("0x41"),
+            "describe_extension_units must report selector 0x41 beyond 64: {desc:?}"
+        );
+    }
+
+    #[test]
+    fn override_is_published_rejects_duplicate_non_denylisted_unit_ids() {
+        let safe_guid_a = [0x11u8; 16];
+        let safe_guid_b = [0x22u8; 16];
+        let dup_safe_desc =
+            synthetic_xu_descriptor(&[(6, safe_guid_a, &[0x02]), (6, safe_guid_b, &[0x02])]);
+        let dup_safe_id = crate::uvc_descriptor::CameraIdentity {
+            descriptors: dup_safe_desc,
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x5986,
+            pid: 0x1141,
+            serial: Some("dup-safe".into()),
+            usb_devpath: "/devices/pci0000:00/usb1/1-2".into(),
+        };
+        assert_eq!(
+            override_is_published(&dup_safe_id, &ctrl(6, 0x02, vec![1])),
+            Err(OverrideRefusal::AmbiguousUnit { unit: 6, count: 2 })
+        );
+
+        // If any duplicate unit is on the #159 safety denylist, UnsafeTarget still wins.
+        let dup_unsafe_desc = synthetic_xu_descriptor(&[
+            (6, safe_guid_a, &[0x02]),
+            (6, crate::xu_safety::SONIX_VENDOR_XU, &[0x02]),
+        ]);
+        let dup_unsafe_id = crate::uvc_descriptor::CameraIdentity {
+            descriptors: dup_unsafe_desc,
+            active_configuration: 1,
+            interface_number: 0,
+            vid: 0x5986,
+            pid: 0x1141,
+            serial: Some("dup-unsafe".into()),
+            usb_devpath: "/devices/pci0000:00/usb1/1-2".into(),
+        };
+        assert_eq!(
+            override_is_published(&dup_unsafe_id, &ctrl(6, 0x02, vec![1])),
+            Err(OverrideRefusal::UnsafeTarget {
+                unit: 6,
+                selector: 0x02,
+                reason: crate::xu_safety::UnsafeXuTarget::SonixVendorXu { selector: 0x02 },
+            })
         );
     }
 

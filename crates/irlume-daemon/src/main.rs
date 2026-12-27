@@ -1602,7 +1602,8 @@ fn main() {
     let socket_identity = match capture_socket_identity(&listener, &socket) {
         Ok(id) => id,
         Err(e) => {
-            if socket_activated() {
+            let code = socket_identity_error_exit_code(&e, socket_activated());
+            if code == EXIT_SOCKET_ACTIVATED_STALE {
                 jout_err!(
                     "irlumed: inherited socket {socket} is unusable ({e}); exiting with status \
                      {EXIT_SOCKET_ACTIVATED_STALE} to avoid a restart loop against a stale \
@@ -1611,7 +1612,7 @@ fn main() {
             } else {
                 jout_err!("irlumed: {e}; refusing to run without socket watchdog");
             }
-            std::process::exit(socket_loss_exit_code(socket_activated()));
+            std::process::exit(code);
         }
     };
     // The mode goes on with the bind, not at the accept loop: a socket that
@@ -3005,10 +3006,40 @@ fn listener_vfs_identity(listener: &UnixListener) -> Result<Option<(u64, u64, u3
     Ok(None)
 }
 
+#[derive(Debug)]
+enum SocketIdentityError {
+    /// Confirmed stale, missing, or replaced socket listener. Under socket
+    /// activation this exits with `EXIT_SOCKET_ACTIVATED_STALE` (75) so
+    /// systemd does not crash-loop against the same stale fd.
+    Stale(String),
+    /// Transient stat or kernel diagnostic failure (`EACCES`, `EIO`, netlink
+    /// socket/send failure, etc.). Always exits with status 1 so systemd
+    /// restarts normally.
+    Diagnostic(String),
+}
+
+impl std::fmt::Display for SocketIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale(msg) | Self::Diagnostic(msg) => f.write_str(msg),
+        }
+    }
+}
+
+const fn socket_identity_error_exit_code(
+    err: &SocketIdentityError,
+    is_socket_activated: bool,
+) -> i32 {
+    match err {
+        SocketIdentityError::Stale(_) => socket_loss_exit_code(is_socket_activated),
+        SocketIdentityError::Diagnostic(_) => 1,
+    }
+}
+
 fn capture_socket_identity(
     listener: &UnixListener,
     fallback_path: &str,
-) -> Result<Option<SocketIdentity>, String> {
+) -> Result<Option<SocketIdentity>, SocketIdentityError> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let path = listener
         .local_addr()
@@ -3018,23 +3049,31 @@ fn capture_socket_identity(
     if path.as_os_str().is_empty() {
         return Ok(None);
     }
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|e| format!("cannot stat listener socket {}: {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        let msg = format!("cannot stat listener socket {}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SocketIdentityError::Stale(msg)
+        } else {
+            SocketIdentityError::Diagnostic(msg)
+        }
+    })?;
     if !meta.file_type().is_socket() {
-        return Err(format!(
+        return Err(SocketIdentityError::Stale(format!(
             "listener path {} is not a Unix socket",
             path.display()
-        ));
+        )));
     }
-    if let Some((vfs_major, vfs_minor, vfs_ino)) = listener_vfs_identity(listener)? {
+    if let Some((vfs_major, vfs_minor, vfs_ino)) =
+        listener_vfs_identity(listener).map_err(SocketIdentityError::Diagnostic)?
+    {
         let path_major = u64::from(libc::major(meta.dev()));
         let path_minor = u64::from(libc::minor(meta.dev()));
         let path_ino_lo = meta.ino() & 0xffff_ffff;
         if (vfs_major, vfs_minor, u64::from(vfs_ino)) != (path_major, path_minor, path_ino_lo) {
-            return Err(format!(
+            return Err(SocketIdentityError::Stale(format!(
                 "listener fd does not match socket {} on disk (stale or replaced socket)",
                 path.display()
-            ));
+            )));
         }
     }
     Ok(Some(SocketIdentity {
@@ -26274,18 +26313,29 @@ mod tests {
             SocketWatchStatus::ReplacedOrGone
         ));
         // If the bound socket is unlinked before capture_socket_identity runs,
-        // startup must fail instead of silently disabling the watchdog.
+        // startup must fail with Stale instead of silently disabling the watchdog.
         let missing_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
             .expect_err("unlinked listener socket must error");
-        assert!(missing_err.contains("cannot stat"), "{missing_err}");
+        assert!(
+            matches!(missing_err, SocketIdentityError::Stale(_)),
+            "unlinked listener socket must classify as Stale, got: {missing_err:?}"
+        );
+        assert!(
+            missing_err.to_string().contains("cannot stat"),
+            "{missing_err}"
+        );
 
         // If the bound pathname is replaced by a regular file before capture,
-        // startup must fail instead of silently disabling the watchdog.
+        // startup must fail with Stale instead of silently disabling the watchdog.
         std::fs::write(&real_path, b"not-a-socket").unwrap();
         let non_socket_err = capture_socket_identity(&listener, "/nonexistent/configured.sock")
             .expect_err("regular file at listener pathname must error");
         assert!(
-            non_socket_err.contains("not a Unix socket"),
+            matches!(non_socket_err, SocketIdentityError::Stale(_)),
+            "regular file at listener pathname must classify as Stale, got: {non_socket_err:?}"
+        );
+        assert!(
+            non_socket_err.to_string().contains("not a Unix socket"),
             "{non_socket_err}"
         );
         std::fs::remove_file(&real_path).unwrap();
@@ -26315,13 +26365,39 @@ mod tests {
             let err = capture_socket_identity(&stale, path.to_str().unwrap())
                 .expect_err("stale listener must not adopt replacement socket identity");
             assert!(
-                err.contains("stale or replaced"),
+                matches!(err, SocketIdentityError::Stale(_)),
+                "replaced socket must classify as Stale, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("stale or replaced"),
                 "expected stale/replaced error, got: {err}"
             );
         }
 
         assert_eq!(socket_loss_exit_code(false), 1);
         assert_eq!(socket_loss_exit_code(true), EXIT_SOCKET_ACTIVATED_STALE);
+        assert_eq!(
+            socket_identity_error_exit_code(&SocketIdentityError::Stale("stale".into()), false),
+            1
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(&SocketIdentityError::Stale("stale".into()), true),
+            EXIT_SOCKET_ACTIVATED_STALE
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(
+                &SocketIdentityError::Diagnostic("transient".into()),
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            socket_identity_error_exit_code(
+                &SocketIdentityError::Diagnostic("transient".into()),
+                true
+            ),
+            1
+        );
 
         let unit = include_str!("../../../packaging/systemd/irlumed.service");
         let expected = format!("RestartPreventExitStatus={EXIT_SOCKET_ACTIVATED_STALE}");
@@ -26396,7 +26472,7 @@ mod tests {
             "wedged startup thread must trigger timeout callback"
         );
 
-        let _g = env_lock();
+        let _clock = worker_clock_lock();
         let short = std::time::Duration::from_millis(40);
         {
             let _startup = StartupProgress::begin();
@@ -26415,6 +26491,8 @@ mod tests {
     #[test]
     fn startup_ir_sweep_defers_on_directory_error_and_lock_contention() {
         let _g = env_lock();
+        let _clock = worker_clock_lock();
+        let _startup = StartupProgress::begin();
         let sb = sandbox("startup-sweep-bounded");
         let _tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
         let store = irlume_core::backend_enrollment::EnrollmentStore::HYBRID;

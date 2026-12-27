@@ -362,8 +362,9 @@ pub fn request_before_deadline(
     req: &Request,
     deadline: std::time::Instant,
 ) -> io::Result<Response> {
-    let remaining = observation_remaining(deadline)?;
+    let _ = observation_remaining(deadline)?;
     let line = serialize_request(req)?;
+    let remaining = observation_remaining(deadline)?;
     let stream = connect_with_timeout(&socket_path(), remaining.min(CONNECT_TIMEOUT))
         .map_err(map_connect_failure)?;
     write_before_deadline(&stream, &line, deadline)?;
@@ -2238,14 +2239,8 @@ mod tests {
     #[test]
     fn request_before_deadline_enforces_shared_deadline_across_connect_write_and_read() {
         let _env = crate::testenv::lock();
-        let dir = std::env::temp_dir().join(format!(
-            "irlume-req-deadline-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let missing = dir.join("missing.sock");
+        let dir = crate::testenv::short_socket_dir("req-dl", "missing.sock".len());
+        let missing = dir.path().join("missing.sock");
         let prev = std::env::var_os("IRLUME_SOCKET");
         std::env::set_var("IRLUME_SOCKET", &missing);
 
@@ -2258,7 +2253,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // 2. A healthy listener replying before the deadline succeeds.
-        let sock = dir.join("daemon.sock");
+        let sock = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         std::env::set_var("IRLUME_SOCKET", &sock);
         let fast_server = std::thread::spawn(move || {
@@ -2307,7 +2302,6 @@ mod tests {
             Some(v) => std::env::set_var("IRLUME_SOCKET", v),
             None => std::env::remove_var("IRLUME_SOCKET"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

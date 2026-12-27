@@ -2242,11 +2242,16 @@ fn write_pending_scoped_deletion(
     path: &Path,
     record: &PendingScopedDeletion,
 ) -> irlume_common::Result<()> {
+    let json =
+        serde_json::to_vec(record).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
+    if json.len() as u64 > MAX_PENDING_DELETION_BYTES {
+        return Err(irlume_common::Error::Policy(
+            "the profile name is too long to record a pending deletion".into(),
+        ));
+    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     irlume_common::create_dir_all_durable_mode(dir, 0o700)
         .map_err(|e| irlume_common::Error::Io(e.to_string()))?;
-    let json =
-        serde_json::to_vec(record).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
     irlume_common::write_0600_atomic(path, &json)
         .map_err(|e| irlume_common::Error::Io(e.to_string()))
 }
@@ -2420,7 +2425,7 @@ fn validate_artifact_uid_for_delete(
             path.display()
         )));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| irlume_common::Error::Io(format!("read {}: {e}", path.display())))?;
@@ -2430,8 +2435,8 @@ fn validate_artifact_uid_for_delete(
             path.display()
         )));
     }
-    let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(doc) => doc,
+    let probe = match parse_artifact_uid_probe(&bytes) {
+        Ok(probe) => probe,
         Err(e) => {
             let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
             if record == Record::Enrollment || trimmed == Some(b'{') {
@@ -2445,24 +2450,180 @@ fn validate_artifact_uid_for_delete(
             return Ok(());
         }
     };
-    if record == Record::Enrollment && !doc.is_object() {
-        return Err(irlume_common::Error::Io(format!(
-            "parse {}: expected JSON object",
-            path.display()
-        )));
-    }
-    match doc.get("uid") {
-        None | Some(serde_json::Value::Null) => Ok(()),
-        Some(value) => {
-            let uid = value
-                .as_u64()
-                .and_then(|u| u32::try_from(u).ok())
-                .ok_or_else(|| {
-                    irlume_common::Error::Io(format!("invalid uid field in {}", path.display()))
-                })?;
-            account.require(record, Some(uid))
+    match probe {
+        ArtifactUidProbe::NonObject => {
+            if record == Record::Enrollment {
+                return Err(irlume_common::Error::Io(format!(
+                    "parse {}: expected JSON object",
+                    path.display()
+                )));
+            }
+            Ok(())
         }
+        ArtifactUidProbe::Object(None | Some(UidField::Null)) => Ok(()),
+        ArtifactUidProbe::Object(Some(UidField::Valid(uid))) => account.require(record, Some(uid)),
+        ArtifactUidProbe::Object(Some(UidField::Invalid)) => Err(irlume_common::Error::Io(
+            format!("invalid uid field in {}", path.display()),
+        )),
     }
+}
+
+enum UidField {
+    Null,
+    Valid(u32),
+    Invalid,
+}
+
+enum ArtifactUidProbe {
+    NonObject,
+    Object(Option<UidField>),
+}
+
+enum UidProbeFieldKey {
+    Uid,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for UidProbeFieldKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldKeyVisitor;
+        impl serde::de::Visitor<'_> for FieldKeyVisitor {
+            type Value = UidProbeFieldKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "uid" {
+                    UidProbeFieldKey::Uid
+                } else {
+                    UidProbeFieldKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(FieldKeyVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UidField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UidFieldVisitor;
+        impl<'de> serde::de::Visitor<'de> for UidFieldVisitor {
+            type Value = UidField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value for uid")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UidField::Null)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(v).map_or(UidField::Invalid, UidField::Valid))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u32::try_from(v).map_or(UidField::Invalid, UidField::Valid))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UidField::Invalid)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UidField::Invalid)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UidField::Invalid)
+            }
+            fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Ok(UidField::Invalid)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(UidField::Invalid)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(UidField::Invalid)
+            }
+        }
+        deserializer.deserialize_any(UidFieldVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ArtifactUidProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ArtifactUidProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON document")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ArtifactUidProbe::NonObject)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut uid_field: Option<UidField> = None;
+                while let Some(key) = map.next_key::<UidProbeFieldKey>()? {
+                    match key {
+                        UidProbeFieldKey::Uid => {
+                            let value = map.next_value::<UidField>()?;
+                            if uid_field.is_some() {
+                                uid_field = Some(UidField::Invalid);
+                            } else {
+                                uid_field = Some(value);
+                            }
+                        }
+                        UidProbeFieldKey::Other => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ArtifactUidProbe::Object(uid_field))
+            }
+        }
+        deserializer.deserialize_any(ProbeVisitor)
+    }
+}
+
+/// Streaming JSON probe that validates syntax and root object shape while
+/// reading only the top-level `"uid"` field and skipping every other value via
+/// `serde::de::IgnoredAny`, so plaintext biometric templates are never copied
+/// into unzeroized heap allocations.
+fn parse_artifact_uid_probe(bytes: &[u8]) -> Result<ArtifactUidProbe, serde_json::Error> {
+    serde_json::from_slice(bytes)
 }
 
 /// Mirror `backend_enrollment.rs` UID ownership validation across primary,
@@ -2612,6 +2773,17 @@ fn delete_in(
         finish_delete_unlocked(store, user, pending, &marker, true, &mut account, sync_dir)
     } else {
         cleanup_pending_deletion_stages_unlocked(&marker, user, &mut account, sync_dir)?;
+        let marker_dir = marker.parent().unwrap_or_else(|| Path::new("."));
+        match sync_dir(marker_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(irlume_common::Error::Io(format!(
+                    "sync {}: {e}",
+                    marker_dir.display()
+                )));
+            }
+        }
         Ok(Deleted::default())
     }
 }
@@ -2633,8 +2805,8 @@ fn finish_delete_unlocked(
     pending.enrollment |= primary_removed;
     template_key::forget_key_in_with(store, user, sync_dir)?;
     template_key::forget_recovery_in_with(store, user, sync_dir)?;
-    let _ = remove_file_and_sync_dir(marker, sync_dir)?;
     cleanup_pending_deletion_stages_unlocked(marker, user, account, sync_dir)?;
+    let _ = remove_file_and_sync_dir(marker, sync_dir)?;
     Ok(Deleted {
         enrollment: pending.enrollment,
         camera_store: pending.camera_store,
@@ -8288,6 +8460,138 @@ mod tests {
             .err()
             .expect("commit::prepare_in must refuse during pending deletion");
         assert!(err.to_string().contains("still pending"), "{err}");
+
+        std::env::remove_var("IRLUME_STATE_DIR");
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_deletion_bounds_marker_size_orders_stage_cleanup_and_syncs_empty_retry() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _tpm = template_key::test_support::TpmPresence::force(false);
+        let dir = PathBuf::from(crate::test_tmp_dir("pending-del-hardening"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("IRLUME_STATE_DIR", &dir);
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", dir.join("template-keys"));
+
+        // 1. Oversized profile name must fail before writing a marker or touching files.
+        let mut enr = sample();
+        enr.user = "u".into();
+        HYBRID.save(&enr).unwrap();
+        let huge_profile = "p".repeat(MAX_PENDING_DELETION_BYTES as usize + 128);
+        let err = HYBRID
+            .delete_profile_with_guard("u", &huge_profile, || Ok(()))
+            .expect_err("oversized profile marker must be rejected before deletion");
+        assert!(
+            matches!(err, irlume_common::Error::Policy(_)),
+            "expected Policy error, got: {err:?}"
+        );
+        assert!(HYBRID.primary_path("u").is_file());
+        assert!(!scoped_deletion_record_path(HYBRID, "u").exists());
+
+        // 2. Corrupt staging file must fail finish_delete_unlocked BEFORE unlinking
+        //    the pending deletion marker so retry remains resumable.
+        let marker = scoped_deletion_record_path(HYBRID, "u");
+        let corrupt_stage = marker.parent().unwrap().join(".u.deleting.tmp.999999.1");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&corrupt_stage, b"{not valid json").unwrap();
+        let err = HYBRID
+            .delete_with_guard("u", || Ok(()))
+            .expect_err("corrupt staging file must fail deletion");
+        assert!(err.to_string().contains("parse pending deletion"), "{err}");
+        assert!(
+            marker.is_file(),
+            "marker must remain on disk when staging cleanup fails"
+        );
+        fs::remove_file(&corrupt_stage).unwrap();
+        HYBRID
+            .delete_with_guard("u", || Ok(()))
+            .expect("retry succeeds once corrupt staging file is cleared");
+        assert!(!marker.exists());
+
+        // 3. Empty-retry branch must still sync marker_dir and propagate sync errors.
+        let marker_dir = marker.parent().unwrap().to_path_buf();
+        let mut synced = false;
+        let err = delete_in(
+            HYBRID,
+            "u",
+            None,
+            &mut |p| {
+                if p == marker_dir {
+                    synced = true;
+                    return Err(std::io::Error::other("simulated marker dir sync failure"));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .expect_err("empty retry must propagate marker_dir sync error");
+        assert!(synced, "empty retry must invoke sync_dir on marker_dir");
+        assert!(
+            err.to_string()
+                .contains("simulated marker dir sync failure"),
+            "{err}"
+        );
+
+        // 4. Streaming UID probe validates valid/null/missing/invalid/duplicate UIDs.
+        let probe_file = dir.join("uid-probe.json");
+        let mut account = Account::new("u");
+        let _bound = crate::account::remember("u", 4242);
+        for ok_json in [
+            &b"{}"[..],
+            br#"{"uid":null,"profiles":[{"scans":[1,2,3]}]}"#,
+            br#"{"profiles":[{"scans":[1.0,2.0]}],"uid":4242}"#,
+        ] {
+            fs::write(&probe_file, ok_json).unwrap();
+            validate_artifact_uid_for_delete(
+                &probe_file,
+                RECOVERY_PRIMARY_MAX_BYTES,
+                Record::Enrollment,
+                &mut account,
+            )
+            .expect("valid or unbound enrollment JSON must pass");
+        }
+        for bad_uid_json in [
+            &br#"{"uid":"4242"}"#[..],
+            br#"{"uid":-1}"#,
+            br#"{"uid":4294967296}"#,
+            br#"{"uid":[4242]}"#,
+            br#"{"uid":{"nested":4242}}"#,
+            br#"{"uid":4242,"uid":4242}"#,
+            br#"{"uid":4242,"uid":null}"#,
+        ] {
+            fs::write(&probe_file, bad_uid_json).unwrap();
+            let err = validate_artifact_uid_for_delete(
+                &probe_file,
+                RECOVERY_PRIMARY_MAX_BYTES,
+                Record::Enrollment,
+                &mut account,
+            )
+            .expect_err("malformed or duplicate uid field must be rejected");
+            assert!(err.to_string().contains("invalid uid field"), "{err}");
+        }
+        // Foreign UID must still be refused.
+        fs::write(&probe_file, br#"{"uid":9999,"templates":[1,2,3]}"#).unwrap();
+        let err = validate_artifact_uid_for_delete(
+            &probe_file,
+            RECOVERY_PRIMARY_MAX_BYTES,
+            Record::Enrollment,
+            &mut account,
+        )
+        .expect_err("foreign uid must be refused");
+        assert!(err.to_string().contains("9999"), "{err}");
+        // Non-object JSON on Recovery remains tolerated as unbound.
+        fs::write(&probe_file, b"[1,2,3]").unwrap();
+        validate_artifact_uid_for_delete(
+            &probe_file,
+            crate::recovery::MAX_RECOVERY_FILE_BYTES,
+            Record::Recovery,
+            &mut account,
+        )
+        .expect("non-object JSON on Recovery must be treated as unbound");
 
         std::env::remove_var("IRLUME_STATE_DIR");
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");

@@ -154,13 +154,17 @@ fn warm_up_stream_stops_without_sleeping_when_cancelled_during_timeout_progress(
     let progress: Progress = Arc::new(move || cancel.store(true, Ordering::SeqCst));
     let control = CaptureControl::new(progress, Arc::new(move || cancelled.load(Ordering::SeqCst)));
     let mut stream = TrackedStream::new(SilentFrames(calls.clone()), test_rate_config(contracts::StreamRole::Rgb)).with_control(&control);
-    let started = std::time::Instant::now();
-    let result = warm_up_stream("synthetic", &mut stream, &control.progress);
-    let elapsed = started.elapsed();
+    let mut sleeps = 0usize;
+    let result = warm_up_stream_tracking_parks_with_sleep(
+        "synthetic",
+        &mut stream,
+        &control.progress,
+        |_| sleeps += 1,
+    );
     assert!(matches!(result, Err(Error::Preempted(_))));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(
-        elapsed < WARMUP_GAP,
-        "production warm_up_stream must exit before WARMUP_GAP ({WARMUP_GAP:?}), took {elapsed:?}"
+    assert_eq!(
+        sleeps, 0,
+        "production warm_up_stream_tracking_parks must not sleep when cancelled during timeout progress"
     );
 }

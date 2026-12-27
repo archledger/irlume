@@ -23110,6 +23110,15 @@ fn warm_up_stream_tracking_parks<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     progress: &Progress,
 ) -> irlume_common::Result<u32> {
+    warm_up_stream_tracking_parks_with_sleep(device, stream, progress, std::thread::sleep)
+}
+
+fn warm_up_stream_tracking_parks_with_sleep<S: ValidatedStream, F: FnMut(std::time::Duration)>(
+    device: &str,
+    stream: &mut TrackedStream<S>,
+    progress: &Progress,
+    mut sleep_fn: F,
+) -> irlume_common::Result<u32> {
     let first_frame_deadline = stream.arm_first_frame_deadline();
     let auth_deadline = stream.control.deadline();
     let control = stream.control.clone();
@@ -23127,7 +23136,7 @@ fn warm_up_stream_tracking_parks<S: ValidatedStream>(
         |gap| {
             let delay = clip_warmup_sleep(gap, first_frame_deadline, auth_deadline);
             if !delay.is_zero() {
-                std::thread::sleep(delay);
+                sleep_fn(delay);
             }
         },
         || {

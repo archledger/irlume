@@ -74,6 +74,18 @@ pub(crate) const WAIT_SLICE: Duration = Duration::from_millis(250);
 /// keeps its name, so no owner change would ever bring it back.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_millis(500);
 
+/// Outcome of asking the user bus for the current owner of `org.gnome.keyring`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnerLookup {
+    /// The name is currently owned by this unique connection name.
+    Owned(String),
+    /// The bus confirmed the name has no owner.
+    Unowned,
+    /// A transient D-Bus call error (such as a reply timeout) left the owner
+    /// unknown while the bus connection stayed up; retry after [`RETRY_AFTER`].
+    Retry,
+}
+
 /// What the waiter observed about the owner of `org.gnome.keyring`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Identity {
@@ -83,6 +95,10 @@ pub(crate) enum Identity {
     Mismatch { owner_pid: u32 },
     /// The owner left the bus, or its pid could not be read.
     Gone,
+    /// The identity lookup failed transiently (for example, a D-Bus reply
+    /// timeout while gnome-keyring is still initializing); retry after
+    /// [`RETRY_AFTER`].
+    Retry,
 }
 
 /// Which control-socket listener may receive the token.
@@ -170,7 +186,7 @@ pub(crate) trait World {
     /// changes of `org.gnome.keyring`.
     fn connect_bus(&mut self) -> Result<(), BusLost>;
     /// The current owner of `org.gnome.keyring`, as a unique name.
-    fn owner(&mut self) -> Result<Option<String>, BusLost>;
+    fn owner(&mut self) -> Result<OwnerLookup, BusLost>;
     /// Wait up to `timeout` for the owner to change: `Some(Some(owner))` for
     /// a new owner, `Some(None)` when the name was released, `None` when
     /// nothing changed.
@@ -422,6 +438,19 @@ pub(crate) fn run(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome 
     outcome
 }
 
+fn deadline_outcome(world: &impl World, plan: &Plan) -> Result<Instant, Outcome> {
+    let now = world.now();
+    if now >= plan.control_deadline() && !world.control_socket_exists() {
+        return Err(Outcome::NoGnomeKeyring);
+    }
+    if now >= plan.deadline() {
+        return Err(Outcome::GaveUp {
+            bound_secs: plan.bound_secs(),
+        });
+    }
+    Ok(now)
+}
+
 fn wait_and_deliver(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
     loop {
         if world.stop_requested() {
@@ -431,30 +460,50 @@ fn wait_and_deliver(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcom
             return on_bus(world, token, plan);
         }
         let now = world.now();
-        if now >= plan.bus_deadline() {
+        let Some(remaining) = plan
+            .bus_deadline()
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+        else {
+            return poll_control(world, token, plan);
+        };
+        world.sleep(BUS_RETRY.min(remaining));
+        if world.now() >= plan.bus_deadline() {
             return poll_control(world, token, plan);
         }
-        world.sleep(BUS_RETRY.min(plan.bus_deadline() - now));
     }
 }
 
 /// Wait for `org.gnome.keyring` to gain an owner that is this user's
 /// gnome-keyring, then deliver.
 fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
+    if let Err(outcome) = deadline_outcome(world, plan) {
+        return outcome;
+    }
+    // When to ask for the current owner again after a retryable failure. An
+    // identity mismatch is not retried: only an owner change can end it.
+    let mut retry_at: Option<Instant> = None;
     // Subscribed in `connect_bus` first, then look: an owner that appears in
-    // between is seen either here or as a queued signal.
+    // between is seen either here or as a queued signal. A transient lookup
+    // error (such as a reply timeout) schedules a retry instead of assuming
+    // unowned, because an already-present owner will emit no signal.
     let mut owner = match world.owner() {
-        Ok(owner) => owner,
+        Ok(OwnerLookup::Owned(owner)) => Some(owner),
+        Ok(OwnerLookup::Unowned) => None,
+        Ok(OwnerLookup::Retry) => {
+            retry_at = Some(world.now() + RETRY_AFTER);
+            None
+        }
         Err(BusLost) => return poll_control(world, token, plan),
     };
     let mut mismatch_logged = false;
     let mut waiting = false;
-    // When to ask for the current owner again after a retryable failure. An
-    // identity mismatch is not retried: only an owner change can end it.
-    let mut retry_at: Option<Instant> = None;
     loop {
         if world.stop_requested() {
             return Outcome::Stopped;
+        }
+        if let Err(outcome) = deadline_outcome(world, plan) {
+            return outcome;
         }
         if let Some(name) = owner.take() {
             match try_owner(world, token, &name, plan) {
@@ -482,26 +531,38 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             world.report(Status::Waiting);
             waiting = true;
         }
-        let now = world.now();
-        if now >= plan.control_deadline() && !world.control_socket_exists() {
-            return Outcome::NoGnomeKeyring;
-        }
-        if now >= plan.deadline() {
-            return Outcome::GaveUp {
-                bound_secs: plan.bound_secs(),
-            };
-        }
+        let now = match deadline_outcome(world, plan) {
+            Ok(now) => now,
+            Err(outcome) => return outcome,
+        };
         if retry_at.is_some_and(|at| now >= at) {
             retry_at = None;
             owner = match world.owner() {
-                Ok(current) => current,
+                Ok(OwnerLookup::Owned(current)) => Some(current),
+                Ok(OwnerLookup::Unowned) => None,
+                Ok(OwnerLookup::Retry) => {
+                    retry_at = Some(world.now() + RETRY_AFTER);
+                    None
+                }
                 Err(BusLost) => return poll_control(world, token, plan),
             };
             continue;
         }
-        let mut slice = WAIT_SLICE.min(plan.deadline() - now);
+        let Some(remaining) = plan
+            .deadline()
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+        else {
+            return Outcome::GaveUp {
+                bound_secs: plan.bound_secs(),
+            };
+        };
+        let mut slice = WAIT_SLICE.min(remaining);
         if let Some(at) = retry_at {
-            slice = slice.min(at - now);
+            let Some(until_retry) = at.checked_duration_since(now).filter(|d| !d.is_zero()) else {
+                continue;
+            };
+            slice = slice.min(until_retry);
         }
         match world.next_owner_change(slice) {
             Ok(Some(change)) => {
@@ -520,6 +581,9 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
     let Some(owner_pid) = world.owner_pid(owner) else {
         return Attempt::Retry;
     };
+    if let Err(outcome) = deadline_outcome(world, plan) {
+        return Attempt::Done(outcome);
+    }
     if !world.keyring_exists() {
         return Attempt::Done(Outcome::KeyringMissing);
     }
@@ -530,21 +594,33 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
         // systemd manager for a socket-activated socket, which names no
         // daemon, so the owner must first report this user's control
         // directory.
-        Sent::PeerMismatch { .. } => match world.identify(owner) {
-            Identity::Serves { owner_pid: checked } if checked == owner_pid => world.send(
-                Op::Change,
-                &[token, token],
-                Expect::OwnerOrManager { owner_pid },
-            ),
-            Identity::Mismatch { owner_pid } => {
-                return Attempt::Mismatch {
-                    owner_pid,
-                    peer_pid: None,
+        Sent::PeerMismatch { .. } => {
+            if let Err(outcome) = deadline_outcome(world, plan) {
+                return Attempt::Done(outcome);
+            }
+            match world.identify(owner) {
+                Identity::Serves { owner_pid: checked } if checked == owner_pid => {
+                    if let Err(outcome) = deadline_outcome(world, plan) {
+                        return Attempt::Done(outcome);
+                    }
+                    world.send(
+                        Op::Change,
+                        &[token, token],
+                        Expect::OwnerOrManager { owner_pid },
+                    )
+                }
+                Identity::Mismatch { owner_pid } => {
+                    return Attempt::Mismatch {
+                        owner_pid,
+                        peer_pid: None,
+                    }
+                }
+                // Gone, transiently unreachable (timeout), or the name changed hands meanwhile.
+                Identity::Serves { .. } | Identity::Gone | Identity::Retry => {
+                    return Attempt::Retry
                 }
             }
-            // Gone, or the name changed hands meanwhile.
-            Identity::Serves { .. } | Identity::Gone => return Attempt::Retry,
-        },
+        }
         sent => sent,
     };
     match after_change(sent) {
@@ -577,6 +653,9 @@ fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
         if world.stop_requested() {
             return Outcome::Stopped;
         }
+        if let Err(outcome) = deadline_outcome(world, plan) {
+            return outcome;
+        }
         if !world.keyring_exists() {
             return Outcome::KeyringMissing;
         }
@@ -592,16 +671,20 @@ fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             world.report(Status::Waiting);
             waiting = true;
         }
-        let now = world.now();
-        if now >= plan.control_deadline() && !world.control_socket_exists() {
-            return Outcome::NoGnomeKeyring;
-        }
-        if now >= plan.deadline() {
+        let now = match deadline_outcome(world, plan) {
+            Ok(now) => now,
+            Err(outcome) => return outcome,
+        };
+        let Some(remaining) = plan
+            .deadline()
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+        else {
             return Outcome::GaveUp {
                 bound_secs: plan.bound_secs(),
             };
-        }
-        world.sleep(POLL_INTERVAL.min(plan.deadline() - now));
+        };
+        world.sleep(POLL_INTERVAL.min(remaining));
     }
 }
 
@@ -633,15 +716,25 @@ mod tests {
         /// Offset at which the bus breaks.
         bus_lost_at: Option<Duration>,
         owner_at_start: Option<String>,
+        /// Scripted `owner()` responses before falling back to `owner_at_start`.
+        owner_lookups: VecDeque<Result<OwnerLookup, BusLost>>,
         /// Owner changes, each at an offset.
         changes: VecDeque<(Duration, Option<String>)>,
         identities: Vec<(String, Identity)>,
+        /// Scripted `identify()` outcomes before falling back to `identities`.
+        identify_replies: VecDeque<Identity>,
         /// Replies to `send`, in order; `Unreachable` once they run out.
         replies: VecDeque<Sent>,
+        /// Extra clock advance applied to each `send` (default 5 ms).
+        send_duration: Duration,
+        /// Extra clock advance applied to each `sleep` to simulate oversleep.
+        sleep_overshoot: Duration,
         control_socket: bool,
         keyring: bool,
         stop_at: Option<Duration>,
         sent: Vec<(Op, usize, Expect)>,
+        /// Offset at which each `send` started.
+        send_started_at: Vec<Duration>,
         /// How many times an owner was asked for its control directory.
         identified: usize,
         logs: Vec<Event>,
@@ -657,13 +750,18 @@ mod tests {
                 bus_from: Some(Duration::ZERO),
                 bus_lost_at: None,
                 owner_at_start: None,
+                owner_lookups: VecDeque::new(),
                 changes: VecDeque::new(),
                 identities: Vec::new(),
+                identify_replies: VecDeque::new(),
                 replies: VecDeque::new(),
+                send_duration: Duration::from_millis(5),
+                sleep_overshoot: Duration::ZERO,
                 control_socket: true,
                 keyring: true,
                 stop_at: None,
                 sent: Vec::new(),
+                send_started_at: Vec::new(),
                 identified: 0,
                 logs: Vec::new(),
                 reports: Vec::new(),
@@ -731,7 +829,7 @@ mod tests {
         }
         fn sleep(&mut self, pause: Duration) {
             assert!(!pause.is_zero(), "a zero sleep would spin");
-            self.now += pause;
+            self.now += pause + self.sleep_overshoot;
         }
         fn log(&mut self, event: Event) {
             self.logs.push(event);
@@ -745,8 +843,14 @@ mod tests {
                 _ => Err(BusLost),
             }
         }
-        fn owner(&mut self) -> Result<Option<String>, BusLost> {
-            Ok(self.owner_at_start.clone())
+        fn owner(&mut self) -> Result<OwnerLookup, BusLost> {
+            if let Some(next) = self.owner_lookups.pop_front() {
+                return next;
+            }
+            Ok(match self.owner_at_start.clone() {
+                Some(owner) => OwnerLookup::Owned(owner),
+                None => OwnerLookup::Unowned,
+            })
         }
         fn next_owner_change(
             &mut self,
@@ -779,11 +883,14 @@ mod tests {
                 Some((_, Identity::Serves { owner_pid } | Identity::Mismatch { owner_pid })) => {
                     Some(*owner_pid)
                 }
-                Some((_, Identity::Gone)) | None => None,
+                Some((_, Identity::Gone | Identity::Retry)) | None => None,
             }
         }
         fn identify(&mut self, owner: &str) -> Identity {
             self.identified += 1;
+            if let Some(next) = self.identify_replies.pop_front() {
+                return next;
+            }
             self.identities
                 .iter()
                 .find(|(name, _)| name == owner)
@@ -792,8 +899,9 @@ mod tests {
         }
         fn send(&mut self, op: Op, args: &[&[u8]], expect: Expect) -> Sent {
             assert!(args.iter().all(|a| *a == TOKEN), "only the token is sent");
+            self.send_started_at.push(self.elapsed());
             self.sent.push((op, args.len(), expect));
-            self.now += Duration::from_millis(5);
+            self.now += self.send_duration;
             self.replies.pop_front().unwrap_or(Sent::Unreachable)
         }
     }
@@ -1278,6 +1386,136 @@ mod tests {
         };
         assert_eq!(run(&mut w, TOKEN, &plan), Outcome::GaveUp { bound_secs: 3 });
         assert_eq!(w.elapsed(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn transient_owner_lookup_timeout_schedules_retry_and_delivers() {
+        let mut w = Script::new()
+            .serves(OWNER, DAEMON)
+            .reply(answered(ControlResult::Ok))
+            .reply(answered(ControlResult::Ok));
+        // The owner already holds `org.gnome.keyring`, so no NameOwnerChanged
+        // signal will arrive. The first lookup times out transiently and must
+        // schedule RETRY_AFTER rather than stranding the waiter.
+        w.owner_at_start = Some(OWNER.into());
+        w.owner_lookups.push_back(Ok(OwnerLookup::Retry));
+        let outcome = w.run();
+        let pause = u64::try_from(RETRY_AFTER.as_millis()).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Delivered { after_ms, daemon_pid: DAEMON }
+                if (pause..pause + 500).contains(&after_ms)),
+            "must retry after RETRY_AFTER and deliver: {outcome:?}"
+        );
+        assert_eq!(
+            w.ops(),
+            [
+                (Op::Change, Expect::Owner { owner_pid: DAEMON }),
+                (Op::Unlock, Expect::Peer(DAEMON)),
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_identify_timeout_retries_instead_of_recording_mismatch() {
+        const MANAGER: u32 = 99;
+        let mut w = Script::new()
+            .change_at(1.0, Some(OWNER))
+            .serves(OWNER, DAEMON)
+            // First attempt hits manager listener; GetControlDirectory times out.
+            .reply(Sent::PeerMismatch { peer_pid: MANAGER })
+            // Retry hits manager listener; GetControlDirectory succeeds and unlocks.
+            .reply(Sent::PeerMismatch { peer_pid: MANAGER })
+            .reply(Sent::Answered {
+                result: ControlResult::Ok,
+                peer_pid: MANAGER,
+            })
+            .reply(Sent::Answered {
+                result: ControlResult::Ok,
+                peer_pid: MANAGER,
+            });
+        w.identify_replies.push_back(Identity::Retry);
+        let outcome = w.run();
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Delivered {
+                    daemon_pid: DAEMON,
+                    ..
+                }
+            ),
+            "transient identify timeout must retry and deliver: {outcome:?}"
+        );
+        assert_eq!(w.identified, 2);
+        assert!(
+            !w.logs
+                .iter()
+                .any(|e| matches!(e, Event::IdentityMismatch { .. })),
+            "transient timeout must not log a false IdentityMismatch: {:?}",
+            w.logs
+        );
+    }
+
+    #[test]
+    fn poll_control_does_not_launch_io_at_or_after_deadline() {
+        let mut w = Script::new();
+        w.bus_from = None;
+        w.send_duration = Duration::from_secs(10);
+        let plan = Plan {
+            started: w.start,
+            bound: Duration::from_secs(12),
+            uid: UID,
+        };
+        let outcome = run(&mut w, TOKEN, &plan);
+        assert_eq!(outcome, Outcome::GaveUp { bound_secs: 12 });
+        assert_eq!(
+            w.sent.len(),
+            1,
+            "second 10 s send must not launch once the post-sleep deadline is reached"
+        );
+        assert!(
+            w.send_started_at.iter().all(|at| *at < plan.bound),
+            "no send may begin at or after the deadline: {:?}",
+            w.send_started_at
+        );
+
+        // Also check the exact clipped-sleep boundary where remaining < POLL_INTERVAL
+        // and scheduler oversleep pushes wake-up past the deadline.
+        let mut w = Script::new();
+        w.bus_from = None;
+        w.send_duration = Duration::from_millis(850);
+        w.sleep_overshoot = Duration::from_millis(50);
+        let plan = Plan {
+            started: w.start,
+            bound: Duration::from_secs(6),
+            uid: UID,
+        };
+        let outcome = run(&mut w, TOKEN, &plan);
+        assert_eq!(outcome, Outcome::GaveUp { bound_secs: 6 });
+        assert!(
+            w.send_started_at.iter().all(|at| *at < plan.bound),
+            "no send may begin at or after deadline on oversleep: {:?}",
+            w.send_started_at
+        );
+    }
+
+    #[test]
+    fn on_bus_does_not_launch_io_at_or_after_deadline() {
+        let mut w = Script::new()
+            .change_at(3.0, Some(OWNER))
+            .serves(OWNER, DAEMON)
+            .reply(answered(ControlResult::Ok))
+            .reply(answered(ControlResult::Ok));
+        let plan = Plan {
+            started: w.start,
+            bound: Duration::from_secs(3),
+            uid: UID,
+        };
+        let outcome = run(&mut w, TOKEN, &plan);
+        assert_eq!(outcome, Outcome::GaveUp { bound_secs: 3 });
+        assert!(
+            w.sent.is_empty(),
+            "an owner arriving at the deadline must not start a new 10 s I/O attempt"
+        );
     }
 
     /// The catalog carries numbers only. Reading this file's own source is

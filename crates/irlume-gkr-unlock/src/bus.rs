@@ -19,10 +19,21 @@ use dbus::message::MessageType;
 use dbus::strings::{BusName, Interface, Member};
 use dbus::Message;
 
-use crate::waiter::BusLost;
+use crate::waiter::{BusLost, OwnerLookup};
 
 /// The name gnome-keyring claims during INITIALIZE.
 pub(crate) const KEYRING_NAME: &str = "org.gnome.keyring";
+
+/// Outcome of asking an owner for its control directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ControlDirectory {
+    /// The owner reported this control directory path.
+    Reported(String),
+    /// The owner answered without a usable control directory or refused the method.
+    Rejected,
+    /// The call timed out transiently, the owner disappeared, or the bus dropped.
+    Retry,
+}
 
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
@@ -52,17 +63,16 @@ impl Bus {
     }
 
     /// The unique name owning [`KEYRING_NAME`], if any.
-    pub(crate) fn owner(&self) -> Result<Option<String>, BusLost> {
+    pub(crate) fn owner(&self) -> Result<OwnerLookup, BusLost> {
         let Some(call) = get_name_owner(KEYRING_NAME) else {
-            return Ok(None);
+            return Ok(OwnerLookup::Unowned);
         };
         match self.channel.send_with_reply_and_block(call, CALL_TIMEOUT) {
-            Ok(reply) => Ok(reply.read1::<&str>().ok().and_then(unique_name)),
-            Err(e) if e.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => Ok(None),
-            Err(_) if !self.channel.is_connected() => Err(BusLost),
-            // Anything else leaves the name as unowned for now; a
-            // NameOwnerChanged still wakes the waiter.
-            Err(_) => Ok(None),
+            Ok(reply) => match reply.read1::<&str>().ok().and_then(unique_name) {
+                Some(name) => Ok(OwnerLookup::Owned(name)),
+                None => Ok(OwnerLookup::Unowned),
+            },
+            Err(e) => classify_owner_error(e.name(), self.channel.is_connected()),
         }
     }
 
@@ -102,18 +112,58 @@ impl Bus {
     }
 
     /// The control directory the owner `unique` reports.
-    pub(crate) fn control_directory(&self, unique: &str) -> Option<String> {
-        let reply = self
-            .channel
-            .send_with_reply_and_block(get_control_directory(unique)?, CALL_TIMEOUT)
-            .ok()?;
-        reply.read1::<&str>().ok().map(str::to_string)
+    pub(crate) fn control_directory(&self, unique: &str) -> ControlDirectory {
+        let Some(call) = get_control_directory(unique) else {
+            return ControlDirectory::Rejected;
+        };
+        match self.channel.send_with_reply_and_block(call, CALL_TIMEOUT) {
+            Ok(reply) => match reply.read1::<&str>() {
+                Ok(dir) => ControlDirectory::Reported(dir.to_string()),
+                Err(_) => ControlDirectory::Rejected,
+            },
+            Err(e) => classify_control_directory_error(e.name(), self.channel.is_connected()),
+        }
     }
 
     fn call(&self, message: Option<Message>) -> Result<Message, BusLost> {
         self.channel
             .send_with_reply_and_block(message.ok_or(BusLost)?, CALL_TIMEOUT)
             .map_err(|_| BusLost)
+    }
+}
+
+/// Classify a `GetNameOwner` D-Bus error without collapsing transient lookup
+/// timeouts into "unowned", which would leave the waiter idle with no signal
+/// when `org.gnome.keyring` already had an owner.
+fn classify_owner_error(error_name: Option<&str>, connected: bool) -> Result<OwnerLookup, BusLost> {
+    if error_name == Some("org.freedesktop.DBus.Error.NameHasNoOwner") {
+        return Ok(OwnerLookup::Unowned);
+    }
+    if !connected {
+        return Err(BusLost);
+    }
+    Ok(OwnerLookup::Retry)
+}
+
+/// Classify a `GetControlDirectory` D-Bus error so transient reply timeouts or
+/// a departing owner stay retryable instead of being recorded as a permanent
+/// identity mismatch.
+fn classify_control_directory_error(error_name: Option<&str>, connected: bool) -> ControlDirectory {
+    if !connected {
+        return ControlDirectory::Retry;
+    }
+    match error_name {
+        None
+        | Some(
+            "org.freedesktop.DBus.Error.NoReply"
+            | "org.freedesktop.DBus.Error.Timeout"
+            | "org.freedesktop.DBus.Error.TimedOut"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.Disconnected"
+            | "org.freedesktop.DBus.Error.LimitsExceeded",
+        ) => ControlDirectory::Retry,
+        Some(_) => ControlDirectory::Rejected,
     }
 }
 
@@ -312,5 +362,60 @@ mod tests {
             get_control_directory("not a name").is_none(),
             "no panic on a bad name"
         );
+    }
+
+    #[test]
+    fn transient_owner_and_control_directory_errors_stay_retryable() {
+        assert_eq!(
+            classify_owner_error(Some("org.freedesktop.DBus.Error.NameHasNoOwner"), true),
+            Ok(OwnerLookup::Unowned)
+        );
+        assert_eq!(
+            classify_owner_error(Some("org.freedesktop.DBus.Error.NoReply"), true),
+            Ok(OwnerLookup::Retry)
+        );
+        assert_eq!(
+            classify_owner_error(Some("org.freedesktop.DBus.Error.Timeout"), true),
+            Ok(OwnerLookup::Retry)
+        );
+        assert_eq!(
+            classify_owner_error(Some("org.freedesktop.DBus.Error.NoReply"), false),
+            Err(BusLost)
+        );
+
+        for transient in [
+            None,
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            Some("org.freedesktop.DBus.Error.Timeout"),
+            Some("org.freedesktop.DBus.Error.TimedOut"),
+            Some("org.freedesktop.DBus.Error.NameHasNoOwner"),
+            Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            Some("org.freedesktop.DBus.Error.Disconnected"),
+        ] {
+            assert_eq!(
+                classify_control_directory_error(transient, true),
+                ControlDirectory::Retry,
+                "{transient:?} must remain retryable"
+            );
+        }
+        assert_eq!(
+            classify_control_directory_error(
+                Some("org.freedesktop.DBus.Error.UnknownMethod"),
+                false
+            ),
+            ControlDirectory::Retry
+        );
+        for permanent in [
+            Some("org.freedesktop.DBus.Error.UnknownMethod"),
+            Some("org.freedesktop.DBus.Error.UnknownObject"),
+            Some("org.freedesktop.DBus.Error.UnknownInterface"),
+            Some("org.freedesktop.DBus.Error.AccessDenied"),
+        ] {
+            assert_eq!(
+                classify_control_directory_error(permanent, true),
+                ControlDirectory::Rejected,
+                "{permanent:?} must reject"
+            );
+        }
     }
 }

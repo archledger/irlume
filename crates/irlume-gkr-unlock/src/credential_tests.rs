@@ -36,8 +36,8 @@ impl World for Fixture<'_> {
     fn connect_bus(&mut self) -> Result<(), BusLost> {
         Ok(())
     }
-    fn owner(&mut self) -> Result<Option<String>, BusLost> {
-        Ok(Some(":1.7".into()))
+    fn owner(&mut self) -> Result<OwnerLookup, BusLost> {
+        Ok(OwnerLookup::Owned(":1.7".into()))
     }
     fn next_owner_change(&mut self, _: Duration) -> Result<Option<Option<String>>, BusLost> {
         panic!("an immediate fixture must not wait")

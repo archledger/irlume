@@ -65,7 +65,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use waiter::{BusLost, Expect, Identity, Sent};
+use waiter::{BusLost, Expect, Identity, OwnerLookup, Sent};
 use zeroize::Zeroizing;
 
 /// Ceiling on the token read from stdin. The armed token is 64 bytes of hex;
@@ -290,9 +290,18 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
 /// no `/proc/<pid>/mem` for the same uid, whatever `fs.suid_dumpable` says),
 /// no core file, and a name that says what it is.
 fn harden() -> Result<(), String> {
-    // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes only
-    // this process's own attribute.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
+    // SAFETY: PR_SET_DUMPABLE takes one scalar argument (padded to 4 variadic
+    // c_ulong args for prctl(2)) and changes only this process's attribute.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
         return Err(format!(
             "prctl(PR_SET_DUMPABLE): {}",
             std::io::Error::last_os_error()
@@ -311,8 +320,17 @@ fn harden() -> Result<(), String> {
         ));
     }
     // The thread name is cosmetic (`ps`, `pgrep`), so a failure is ignored.
-    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
-    unsafe { libc::prctl(libc::PR_SET_NAME, c"irlume-gkr-wait".as_ptr()) };
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes;
+    // the remaining variadic prctl(2) arguments are zeroed c_ulong values.
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_NAME,
+            c"irlume-gkr-wait".as_ptr(),
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     Ok(())
 }
 
@@ -389,8 +407,12 @@ impl waiter::World for System<'_> {
         Ok(())
     }
 
-    fn owner(&mut self) -> Result<Option<String>, BusLost> {
-        self.bus.as_ref().ok_or(BusLost)?.owner()
+    fn owner(&mut self) -> Result<OwnerLookup, BusLost> {
+        let result = self.bus.as_ref().ok_or(BusLost)?.owner();
+        if result.is_err() {
+            self.bus = None;
+        }
+        result
     }
 
     fn next_owner_change(&mut self, timeout: Duration) -> Result<Option<Option<String>>, BusLost> {
@@ -413,10 +435,15 @@ impl waiter::World for System<'_> {
             return Identity::Gone;
         };
         match bus.control_directory(owner) {
-            Some(dir) if same_directory(Path::new(&dir), &self.control_dir) => {
+            bus::ControlDirectory::Reported(dir)
+                if same_directory(Path::new(&dir), &self.control_dir) =>
+            {
                 Identity::Serves { owner_pid }
             }
-            _ => Identity::Mismatch { owner_pid },
+            bus::ControlDirectory::Reported(_) | bus::ControlDirectory::Rejected => {
+                Identity::Mismatch { owner_pid }
+            }
+            bus::ControlDirectory::Retry => Identity::Retry,
         }
     }
 
@@ -726,11 +753,108 @@ fn login_keyring_path(pw: &User) -> Result<PathBuf, String> {
     Ok(home.join(".local/share/keyrings/login.keyring"))
 }
 
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessPrivilege {
+    uids: [libc::uid_t; 3],
+    gids: [libc::gid_t; 3],
+    at_secure: libc::c_ulong,
+    cap_eff: u64,
+    cap_prm: u64,
+    cap_amb: u64,
+}
+
+fn is_privileged_state(state: &ProcessPrivilege) -> bool {
+    state.uids.contains(&0)
+        || state.uids[0] != state.uids[1]
+        || state.uids[0] != state.uids[2]
+        || state.gids.contains(&0)
+        || state.gids[0] != state.gids[1]
+        || state.gids[0] != state.gids[2]
+        || state.at_secure != 0
+        || state.cap_eff != 0
+        || state.cap_prm != 0
+        || state.cap_amb != 0
+}
+
+fn current_process_privilege() -> Option<ProcessPrivilege> {
+    let mut uids = [0 as libc::uid_t; 3];
+    let mut gids = [0 as libc::gid_t; 3];
+    // SAFETY: `uids` points to three valid writable uid_t slots for getresuid.
+    if unsafe { libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: `gids` points to three valid writable gid_t slots for getresgid.
+    if unsafe { libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: getauxval takes a scalar auxv key and returns 0 when absent.
+    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) };
+
+    let mut header = CapHeader {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` uses _LINUX_CAPABILITY_VERSION_3 and `data` has 2
+    // CapData elements as required by capget(2).
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let cap_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
+    let cap_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
+
+    let mut cap_amb = 0u64;
+    for capability in 0..64u64 {
+        // SAFETY: PR_CAP_AMBIENT_IS_SET reads only this process's ambient set
+        // for a scalar capability number.
+        let held = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                capability as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if held > 0 {
+            cap_amb |= 1u64 << capability;
+        } else if held < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            return None;
+        }
+    }
+
+    Some(ProcessPrivilege {
+        uids,
+        gids,
+        at_secure,
+        cap_eff,
+        cap_prm,
+        cap_amb,
+    })
+}
+
 /// Whether this process holds privilege that the environment must not steer.
+/// Fails closed if credentials or capabilities cannot be inspected.
 fn privileged() -> bool {
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let (euid, uid) = unsafe { (libc::geteuid(), libc::getuid()) };
-    euid == 0 || uid == 0
+    current_process_privilege().is_none_or(|state| is_privileged_state(&state))
 }
 
 /// Where the target user's control socket lives.
@@ -1335,6 +1459,56 @@ mod tests {
     }
 
     #[test]
+    fn privilege_detection_catches_saved_ids_at_secure_and_capabilities() {
+        let base = ProcessPrivilege {
+            uids: [1000, 1000, 1000],
+            gids: [1000, 1000, 1000],
+            at_secure: 0,
+            cap_eff: 0,
+            cap_prm: 0,
+            cap_amb: 0,
+        };
+        assert!(!is_privileged_state(&base));
+
+        let cases = [
+            ProcessPrivilege {
+                uids: [0, 1000, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 0, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1001, 1001],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1001, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                at_secure: 1,
+                ..base
+            },
+            ProcessPrivilege { cap_eff: 1, ..base },
+            ProcessPrivilege { cap_prm: 2, ..base },
+            ProcessPrivilege { cap_amb: 4, ..base },
+        ];
+        for case in cases {
+            assert!(is_privileged_state(&case));
+        }
+    }
+
+    #[test]
     fn the_runtime_dir_and_bus_come_from_the_uid_under_privilege() {
         let dir = runtime_dir_choice(None, true, 1234).unwrap();
         assert_eq!(dir, Path::new("/run/user/1234"));
@@ -1553,8 +1727,8 @@ mod tests {
             fn connect_bus(&mut self) -> Result<(), BusLost> {
                 Ok(())
             }
-            fn owner(&mut self) -> Result<Option<String>, BusLost> {
-                Ok(None)
+            fn owner(&mut self) -> Result<OwnerLookup, BusLost> {
+                Ok(OwnerLookup::Unowned)
             }
             fn next_owner_change(
                 &mut self,

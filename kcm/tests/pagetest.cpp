@@ -811,6 +811,50 @@ void checkLogin(const Ctx &c)
             check(!hasEmptyEnter,
                   QStringLiteral("surface-cosmic-greeter does not advise empty Enter"));
         }
+        // Unreadable surface must not display "Not wired".
+        c.visible(QStringLiteral("surface-greetd"));
+        c.level(QStringLiteral("surface-greetd"), QStringLiteral("problem"));
+        c.showsText(QStringLiteral("surface-greetd"), QStringLiteral("Unreadable"));
+        c.showsTextContaining(QStringLiteral("surface-greetd"), QStringLiteral("PAM file could not be read"));
+        {
+            const QQuickItem *greetd = c.item(QStringLiteral("surface-greetd"));
+            bool saysNotWired = false;
+            if (greetd != nullptr) {
+                for (const QQuickItem *inner : allItems(const_cast<QQuickItem *>(greetd))) {
+                    saysNotWired = saysNotWired
+                        || (shown(inner) && textOf(inner) == QLatin1String("Not wired"));
+                }
+            }
+            check(!saysNotWired, QStringLiteral("surface-greetd does not report Not wired when unreadable"));
+        }
+        // Non-UTF-8 wired surface shows the non-UTF-8 qualification warning.
+        c.visible(QStringLiteral("surface-ly"));
+        c.level(QStringLiteral("surface-ly"), QStringLiteral("attention"));
+        c.showsText(QStringLiteral("surface-ly"), QStringLiteral("Wired (non-UTF-8)"));
+        c.showsTextContaining(QStringLiteral("surface-ly"), QStringLiteral("Non-UTF-8 PAM file; inspected lossily"));
+        // Non-UTF-8 unwired surface shows "Not wired (non-UTF-8)" plus the same warning.
+        c.visible(QStringLiteral("surface-sddm"));
+        c.level(QStringLiteral("surface-sddm"), QStringLiteral("attention"));
+        c.showsText(QStringLiteral("surface-sddm"), QStringLiteral("Not wired (non-UTF-8)"));
+        c.showsTextContaining(QStringLiteral("surface-sddm"), QStringLiteral("Non-UTF-8 PAM file; inspected lossily"));
+        // Unknown read_error slug renders distinctly instead of claiming "Not wired".
+        c.visible(QStringLiteral("surface-future-read-err"));
+        c.level(QStringLiteral("surface-future-read-err"), QStringLiteral("attention"));
+        c.showsText(QStringLiteral("surface-future-read-err"), QStringLiteral("Unreadable"));
+        c.showsTextContaining(QStringLiteral("surface-future-read-err"),
+                              QStringLiteral("PAM read error (future-read-error)"));
+        {
+            const QQuickItem *unknownErr = c.item(QStringLiteral("surface-future-read-err"));
+            bool saysNotWired = false;
+            if (unknownErr != nullptr) {
+                for (const QQuickItem *inner : allItems(const_cast<QQuickItem *>(unknownErr))) {
+                    saysNotWired = saysNotWired
+                        || (shown(inner) && textOf(inner) == QLatin1String("Not wired"));
+                }
+            }
+            check(!saysNotWired,
+                  QStringLiteral("surface-future-read-err does not report Not wired on unknown read_error"));
+        }
     } else if (c.set == QLatin1String("empty")) {
         c.visible(QStringLiteral("noSurfaces"));
         c.level(QStringLiteral("managerRow"), QStringLiteral("unknown"));

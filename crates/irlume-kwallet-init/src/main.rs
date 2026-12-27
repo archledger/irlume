@@ -34,7 +34,7 @@ use irlume_common::kwallet_wire::{
 use std::ffi::{CString, OsString};
 use std::io::{Read, Write};
 use std::os::fd::AsFd as _;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -73,6 +73,10 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Option<Invocation> {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Err(e) = harden_process() {
+        eprintln!("irlume-kwallet-init: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
     let invocation = parse_args(std::env::args_os().skip(1));
     let Some(invocation) = invocation else {
         eprintln!("usage: irlume-kwallet-init <username> [--strict-runtime]  (key on stdin)");
@@ -187,7 +191,10 @@ fn run(user: &str) -> Result<PathBuf, RunError> {
     // CVE-2018-10380: chown() follows a final symlink, so a socket path swapped
     // for a link to /etc/shadow between bind() and chown() hands the file to the
     // attacker. Dropping first removes the primitive rather than racing it.
-    drop_privileges(&pw)?;
+    enter_user(&pw)?;
+    // Re-assert non-dumpability after credential transition in case
+    // fs.suid_dumpable reset the dumpable flag during setuid/setgid.
+    harden_process()?;
 
     let listener = bind_listener(&sock_path)?;
     let (read_fd, write_fd) = make_pipe()?;
@@ -205,7 +212,7 @@ fn run(user: &str) -> Result<PathBuf, RunError> {
     // none of it is async-signal-safe, so the old SAFETY comment claimed a
     // property the code did not have and the correctness depended on nobody
     // ever adding a thread above.
-    let plan = LaunchPlan::build(&exe, read_fd, listener, &sock_path)?;
+    let plan = LaunchPlan::build(&exe, read_fd, listener, &sock_path, &pw)?;
 
     // SAFETY: the child touches only async-signal-safe calls, because
     // everything it needs was built above. `plan` outlives the fork, and its
@@ -386,11 +393,53 @@ fn await_exec(status_fd: libc::c_int) -> Result<(), String> {
     }
 }
 
+/// Keep the wallet key out of core dumps and out of reach of same-uid ptrace
+/// or `/proc/<pid>/mem` readers, whatever `fs.suid_dumpable` says.
+fn harden_process() -> Result<(), String> {
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit reads the initialized rlimit struct it is given;
+    // lowering RLIMIT_CORE to zero requires no privilege.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        return Err(format!(
+            "setrlimit(RLIMIT_CORE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: PR_SET_DUMPABLE takes one scalar argument (padded to 4 variadic
+    // c_ulong args for prctl(2)) and updates only this process's dumpable flag.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "prctl(PR_SET_DUMPABLE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_home_dir(home: &[u8], user: &str) -> Result<OsString, String> {
+    if home.is_empty() || home[0] != b'/' {
+        return Err(format!("invalid home directory for {user}"));
+    }
+    Ok(OsString::from_vec(home.to_vec()))
+}
+
 struct User {
     uid: libc::uid_t,
     gid: libc::gid_t,
     name: CString,
-    home: PathBuf,
+    home: OsString,
 }
 
 fn lookup_user(user: &str) -> Result<User, String> {
@@ -401,22 +450,29 @@ fn lookup_user(user: &str) -> Result<User, String> {
     if pw.is_null() {
         return Err(format!("no such user: {user}"));
     }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+    // SAFETY: `pw` is non-null and still points to the static passwd entry from
+    // the immediately preceding `getpwnam` call; `pw_dir` is null-checked before
+    // copying its bytes out.
     let (uid, gid, home) = unsafe {
+        let dir = (*pw).pw_dir;
+        if dir.is_null() {
+            return Err(format!("no home directory for {user}"));
+        }
         (
             (*pw).pw_uid,
             (*pw).pw_gid,
-            std::ffi::CStr::from_ptr((*pw).pw_dir).to_bytes().to_vec(),
+            std::ffi::CStr::from_ptr(dir).to_bytes().to_vec(),
         )
     };
     if uid == 0 {
         return Err("refusing to open a wallet for uid 0".to_string());
     }
+    let home = validate_home_dir(&home, user)?;
     Ok(User {
         uid,
         gid,
         name: cname,
-        home: PathBuf::from(std::ffi::OsStr::from_bytes(&home)),
+        home,
     })
 }
 
@@ -431,7 +487,8 @@ enum SaltReadError {
 fn read_salt_mode(user: &str) -> Result<irlume_common::SecretBytes, SaltReadError> {
     let pw = lookup_salt_user(user, lookup_user)?;
     enter_user(&pw).map_err(|_| SaltReadError::Failed)?;
-    read_salt_at(&pw.home.join(SALT_RELPATH))
+    harden_process().map_err(|_| SaltReadError::Failed)?;
+    read_salt_at(&std::path::Path::new(&pw.home).join(SALT_RELPATH))
 }
 
 fn lookup_salt_user(
@@ -515,10 +572,10 @@ fn clear_capabilities() -> Result<(), String> {
         || unsafe {
             libc::prctl(
                 libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_CLEAR_ALL,
-                0,
-                0,
-                0,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             )
         } != 0
     {
@@ -563,14 +620,14 @@ fn verify_credentials(pw: &User) -> Result<(), String> {
     {
         return Err("capabilities retained".into());
     }
-    for capability in 0..64 {
+    for capability in 0..64u64 {
         let held = unsafe {
             libc::prctl(
                 libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_IS_SET,
-                capability,
-                0,
-                0,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                capability as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             )
         };
         if held > 0 {
@@ -629,12 +686,95 @@ fn verify_groups(pw: &User) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ProcessPrivilege {
+    uids: [libc::uid_t; 3],
+    gids: [libc::gid_t; 3],
+    at_secure: libc::c_ulong,
+    cap_eff: u64,
+    cap_prm: u64,
+    cap_amb: u64,
+}
+
+fn is_privileged_state(state: &ProcessPrivilege) -> bool {
+    state.uids.contains(&0)
+        || state.uids[0] != state.uids[1]
+        || state.uids[0] != state.uids[2]
+        || state.gids.contains(&0)
+        || state.gids[0] != state.gids[1]
+        || state.gids[0] != state.gids[2]
+        || state.at_secure != 0
+        || state.cap_eff != 0
+        || state.cap_prm != 0
+        || state.cap_amb != 0
+}
+
+fn current_process_privilege() -> Option<ProcessPrivilege> {
+    let mut uids = [0 as libc::uid_t; 3];
+    let mut gids = [0 as libc::gid_t; 3];
+    // SAFETY: `uids` points to three writable uid_t slots for getresuid.
+    if unsafe { libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: `gids` points to three writable gid_t slots for getresgid.
+    if unsafe { libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: getauxval takes a scalar auxv key and returns 0 when absent.
+    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) };
+
+    let mut header = CapHeader {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` uses _LINUX_CAPABILITY_VERSION_3 and `data` has 2
+    // CapData elements as required by capget(2).
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let cap_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
+    let cap_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
+
+    let mut cap_amb = 0u64;
+    for capability in 0..64u64 {
+        // SAFETY: PR_CAP_AMBIENT_IS_SET inspects only this process's ambient
+        // capability set for a scalar capability number.
+        let held = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                capability as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if held > 0 {
+            cap_amb |= 1u64 << capability;
+        } else if held < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            return None;
+        }
+    }
+
+    Some(ProcessPrivilege {
+        uids,
+        gids,
+        at_secure,
+        cap_eff,
+        cap_prm,
+        cap_amb,
+    })
+}
+
 /// Whether this process holds privilege that the environment must not steer.
-/// The same check `irlume-gkr-unlock` applies to its two overrides.
+/// Fails closed if credentials or capabilities cannot be inspected.
+/// The same check `irlume-gkr-unlock` applies to its overrides.
 fn privileged() -> bool {
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let (euid, uid) = unsafe { (libc::geteuid(), libc::getuid()) };
-    euid == 0 || uid == 0
+    current_process_privilege().is_none_or(|state| is_privileged_state(&state))
 }
 
 fn wallet_daemon() -> Result<CString, String> {
@@ -760,17 +900,22 @@ struct LaunchPlan {
     envp: Vec<*const libc::c_char>,
 }
 
+fn env_entry(what: &str, key: &[u8], value: &[u8]) -> Result<CString, String> {
+    let mut bytes = Vec::with_capacity(key.len() + 1 + value.len());
+    bytes.extend_from_slice(key);
+    bytes.push(b'=');
+    bytes.extend_from_slice(value);
+    CString::new(bytes).map_err(|e| format!("{what} contains a NUL byte: {e}"))
+}
+
 impl LaunchPlan {
     fn build(
         exe: &CString,
         read_fd: libc::c_int,
         listen_fd: libc::c_int,
         sock_path: &std::path::Path,
+        pw: &User,
     ) -> Result<Self, String> {
-        // The drop already happened, so this is the target user's uid, which is
-        // the one the wallet daemon must see.
-        // SAFETY: getuid() cannot fail and touches no memory we own.
-        let uid = unsafe { libc::getuid() };
         let cstr = |what: &str, v: String| {
             CString::new(v).map_err(|e| format!("{what} contains a NUL byte: {e}"))
         };
@@ -788,14 +933,20 @@ impl LaunchPlan {
         //
         // The rest of the session environment (bus address, display) arrives
         // later over the socket; ksecretd is written to wait for exactly that.
+        // Reuse the already-resolved NSS record and raw Unix HOME bytes instead
+        // of re-querying NSS or lossily converting non-UTF-8 paths.
         let envp_owned = vec![
-            cstr(
+            env_entry(
                 "wallet socket path",
-                format!("{LOGIN_ENV}={}", sock_path.display()),
+                LOGIN_ENV.as_bytes(),
+                sock_path.as_os_str().as_bytes(),
             )?,
-            cstr("runtime dir", format!("XDG_RUNTIME_DIR=/run/user/{uid}"))?,
-            cstr("home directory", format!("HOME={}", home_of(uid)))?,
-            cstr("user name", format!("USER={}", name_of(uid)))?,
+            cstr(
+                "runtime dir",
+                format!("XDG_RUNTIME_DIR=/run/user/{}", pw.uid),
+            )?,
+            env_entry("home directory", b"HOME", pw.home.as_bytes())?,
+            env_entry("user name", b"USER", pw.name.as_bytes())?,
         ];
 
         let mut argv: Vec<*const libc::c_char> = argv_owned.iter().map(|c| c.as_ptr()).collect();
@@ -925,30 +1076,6 @@ fn set_cloexec(fd: libc::c_int, enabled: bool) -> bool {
     };
     // SAFETY: F_SETFD updates flags for this process's descriptor only.
     unsafe { libc::fcntl(fd, libc::F_SETFD, flags) == 0 }
-}
-
-fn name_of(uid: libc::uid_t) -> String {
-    // SAFETY: read straight out of the static buffer before any other libc call.
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return String::new();
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn home_of(uid: libc::uid_t) -> String {
-    // SAFETY: read straight out of the static buffer before any other libc call.
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return String::new();
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn write_all(fd: libc::c_int, mut buf: &[u8]) -> Result<(), String> {
@@ -1083,8 +1210,20 @@ mod tests {
         assert!(high >= 64);
         // SAFETY: high is a fresh descriptor owned by this scope.
         let high = unsafe { OwnedFd::from_raw_fd(high) };
-        let plan =
-            LaunchPlan::build(&exe, read_fd.as_raw_fd(), listener.as_raw_fd(), &socket).unwrap();
+        let test_user = User {
+            uid: 1000,
+            gid: 1000,
+            name: CString::new("tester").unwrap(),
+            home: "/home/tester".into(),
+        };
+        let plan = LaunchPlan::build(
+            &exe,
+            read_fd.as_raw_fd(),
+            listener.as_raw_fd(),
+            &socket,
+            &test_user,
+        )
+        .unwrap();
         // BPF loads seccomp_data.nr (offset 0) and rejects one chosen syscall.
         // Built before fork; neither allocation nor assertion occurs afterward.
         #[cfg(any(
@@ -1201,11 +1340,19 @@ mod tests {
                     | ChildFault::DenySetFd
                     | ChildFault::DenyOpen
                     | ChildFault::DenyDup => {
-                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        if libc::prctl(
+                            libc::PR_SET_NO_NEW_PRIVS,
+                            1 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                        ) != 0
                             || libc::prctl(
                                 libc::PR_SET_SECCOMP,
-                                libc::SECCOMP_MODE_FILTER,
+                                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
                                 &filter_program,
+                                0 as libc::c_ulong,
+                                0 as libc::c_ulong,
                             ) != 0
                         {
                             libc::_exit(120);
@@ -1582,11 +1729,18 @@ mod tests {
     #[test]
     fn the_plan_carries_a_terminated_argv_and_envp() {
         let exe = CString::new("/usr/bin/kwalletd6").unwrap();
+        let user = User {
+            uid: 1042,
+            gid: 1042,
+            name: CString::new("alice").unwrap(),
+            home: "/home/alice".into(),
+        };
         let plan = LaunchPlan::build(
             &exe,
             7,
             9,
-            std::path::Path::new("/run/user/0/kwallet5.socket"),
+            std::path::Path::new("/run/user/1042/kwallet5.socket"),
+            &user,
         )
         .expect("plan builds");
 
@@ -1609,11 +1763,154 @@ mod tests {
             envp.iter().any(|e| e.starts_with(&format!("{LOGIN_ENV}="))),
             "wallet socket path missing from envp: {envp:?}"
         );
-        for key in ["XDG_RUNTIME_DIR=", "HOME=", "USER="] {
-            assert!(
-                envp.iter().any(|e| e.starts_with(key)),
-                "{key} missing from envp: {envp:?}"
-            );
+        assert!(envp.iter().any(|e| e == "XDG_RUNTIME_DIR=/run/user/1042"));
+        assert!(envp.iter().any(|e| e == "HOME=/home/alice"));
+        assert!(envp.iter().any(|e| e == "USER=alice"));
+    }
+
+    #[test]
+    fn launch_plan_preserves_raw_non_utf8_home_bytes_without_nss_relookup() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let exe = CString::new("/usr/bin/ksecretd").unwrap();
+        let raw_home = b"/home/non-utf8-\xff\xfe-dir";
+        let user = User {
+            uid: 4_294_967_290,
+            gid: 4_294_967_290,
+            name: CString::new("unmapped-user").unwrap(),
+            home: OsString::from_vec(raw_home.to_vec()),
+        };
+        let plan = LaunchPlan::build(
+            &exe,
+            5,
+            6,
+            std::path::Path::new("/run/user/4294967290/kwallet5.socket"),
+            &user,
+        )
+        .expect("plan builds from already-resolved User without NSS re-lookup");
+
+        let mut expected_home = b"HOME=".to_vec();
+        expected_home.extend_from_slice(raw_home);
+        let raw_env: Vec<&[u8]> = plan
+            ._envp_owned
+            .iter()
+            .map(|entry| entry.as_bytes())
+            .collect();
+        assert!(
+            raw_env.contains(&expected_home.as_slice()),
+            "HOME must preserve raw non-UTF-8 bytes exactly: {raw_env:?}"
+        );
+        assert!(raw_env.contains(&b"USER=unmapped-user".as_slice()));
+    }
+
+    #[test]
+    fn validate_home_dir_rejects_empty_and_relative_paths() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        assert!(super::validate_home_dir(b"", "alice").is_err());
+        assert!(super::validate_home_dir(b"home/alice", "alice").is_err());
+        assert!(super::validate_home_dir(b"./alice", "alice").is_err());
+        assert_eq!(
+            super::validate_home_dir(b"/home/alice", "alice").unwrap(),
+            std::ffi::OsString::from("/home/alice")
+        );
+        let non_utf8 = b"/home/al\xffce";
+        let resolved = super::validate_home_dir(non_utf8, "alice").unwrap();
+        assert_eq!(resolved.as_bytes(), non_utf8);
+    }
+
+    #[test]
+    #[ignore = "fresh-exec child invoked by harden_process_disables_dumpable_and_core_dumps"]
+    fn harden_process_child() {
+        super::harden_process().expect("harden_process");
+        // SAFETY: PR_GET_DUMPABLE reads only this process's own attribute
+        // (padded to 4 variadic c_ulong args for prctl(2)).
+        let dumpable = unsafe {
+            libc::prctl(
+                libc::PR_GET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        assert_eq!(dumpable, 0, "PR_SET_DUMPABLE must set dumpable to 0");
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: `limit` is a valid writable rlimit for getrlimit.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!(limit.rlim_cur, 0);
+        assert_eq!(limit.rlim_max, 0);
+    }
+
+    #[test]
+    fn harden_process_disables_dumpable_and_core_dumps() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::harden_process_child"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "harden_process_child failed:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "harden_process_child did not run:\n{stdout}"
+        );
+    }
+
+    #[test]
+    fn privilege_detection_catches_saved_ids_at_secure_and_capabilities() {
+        use super::{is_privileged_state, ProcessPrivilege};
+
+        let base = ProcessPrivilege {
+            uids: [1000, 1000, 1000],
+            gids: [1000, 1000, 1000],
+            at_secure: 0,
+            cap_eff: 0,
+            cap_prm: 0,
+            cap_amb: 0,
+        };
+        assert!(!is_privileged_state(&base));
+
+        for case in [
+            ProcessPrivilege {
+                uids: [0, 1000, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 0, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1001, 1001],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1001, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                at_secure: 1,
+                ..base
+            },
+            ProcessPrivilege { cap_eff: 1, ..base },
+            ProcessPrivilege { cap_prm: 2, ..base },
+            ProcessPrivilege { cap_amb: 4, ..base },
+        ] {
+            assert!(is_privileged_state(&case));
         }
     }
 
@@ -1635,8 +1932,20 @@ mod tests {
     #[test]
     fn the_plans_pointers_name_the_strings_it_owns() {
         let exe = CString::new("/usr/bin/kwalletd6").unwrap();
-        let plan = LaunchPlan::build(&exe, 3, 4, std::path::Path::new("/run/user/0/s.socket"))
-            .expect("plan builds");
+        let user = User {
+            uid: 1042,
+            gid: 1042,
+            name: CString::new("alice").unwrap(),
+            home: "/home/alice".into(),
+        };
+        let plan = LaunchPlan::build(
+            &exe,
+            3,
+            4,
+            std::path::Path::new("/run/user/1042/s.socket"),
+            &user,
+        )
+        .expect("plan builds");
 
         assert_eq!(
             plan.argv.len(),

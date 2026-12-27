@@ -413,6 +413,25 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden runtime library loading, unlock helpers, camera qualification reads,
+  PAM wait fallback deadlines, and KCM PAM error display: enforce root-only
+  `O_NOFOLLOW` root-owned non-group/world-writable ancestry validation in
+  `irlume-vision` for `ORT_DYLIB_PATH`, `IRLUME_TFLITE_LIB`, and packaged/system
+  candidates, retain the verified `TrustedLibrary` FD in `tflite::LIB` for
+  `Delegate::xnnpack`, avoid canonicalizing stale `/proc/self/fd/*` strings from
+  `dladdr().dli_fname` while scrubbing fd paths from errors, and refuse bare
+  `dlopen("libonnxruntime.so")` as root; keep transient D-Bus lookup timeouts
+  retryable via `RETRY_AFTER` and gate I/O against a single deadline sample in
+  `irlume-gkr-unlock`; harden `irlume-kwallet-init` with `RLIMIT_CORE=0` and
+  `PR_SET_DUMPABLE=0` before reading stdin, switch `run()` to `enter_user()`,
+  preserve raw non-UTF-8 absolute `pw_dir` bytes without NSS re-lookup, and
+  align `privileged()` and 4-arg `c_ulong` `prctl` calls across both helpers;
+  guard `capture_qualification::read_record()` with `O_NONBLOCK` and regular-file
+  checks; enforce the shared wait deadline on `unseal` + `wait` fallback
+  identity verification in `irlume-pam`; and display PAM `read_error` states
+  (`"unreadable"`, `"non-utf8"`, and unknown values) explicitly in KCM
+  `LoginPage.qml` instead of misreporting unreadable stacks as `"Not wired"`.
+
 - Harden `irlumed`, `irlume-core`, `irlume-common`, `irlume-auth`,
   `irlume-vision`, and `irlume-gkr-unlock` durability, security boundaries, and
   startup/IPC reliability: resolve outstanding secondary-camera intent journals

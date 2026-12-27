@@ -7082,6 +7082,12 @@ struct PairedRateCompletion {
     startup_flush_settled: bool,
 }
 
+#[derive(Debug)]
+struct PairedRateError {
+    role: contracts::StreamRole,
+    error: std::io::Error,
+}
+
 #[cfg(test)]
 fn establish_concurrent_rate_with_obs_hooks<
     A: ValidatedStream + Send,
@@ -7101,6 +7107,7 @@ fn establish_concurrent_rate_with_obs_hooks<
         on_secondary_dequeue,
         false,
     )
+    .map_err(|paired| paired.error)
 }
 
 fn establish_concurrent_rate_with_obs_hooks_and_flush<
@@ -7113,10 +7120,12 @@ fn establish_concurrent_rate_with_obs_hooks_and_flush<
     on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
     on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
     force_secondary_flush: bool,
-) -> std::io::Result<()> {
+) -> Result<(), PairedRateError> {
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
     let started = std::time::Instant::now();
+    let primary_role = primary.rate_config.role();
+    let secondary_role = secondary.rate_config.role();
     let primary_primed_parked = std::mem::take(&mut primary.primed_parked_startup_buffers);
     let secondary_primed_parked = std::mem::take(&mut secondary.primed_parked_startup_buffers);
     primary.parked_startup_buffers = primary_primed_parked;
@@ -7206,9 +7215,17 @@ fn establish_concurrent_rate_with_obs_hooks_and_flush<
         );
         fresh?;
         if fresh_primary_parked != 0 || fresh_secondary_parked != 0 {
-            return Err(std::io::Error::other(
-                "paired startup remained pending after the bounded preparation phase",
-            ));
+            let role = if fresh_primary_parked != 0 {
+                primary_role
+            } else {
+                secondary_role
+            };
+            return Err(PairedRateError {
+                role,
+                error: std::io::Error::other(
+                    "paired startup remained pending after the bounded preparation phase",
+                ),
+            });
         }
         if !primary.current_window_meets_floor() {
             primary.clear_retained_probe_frames();
@@ -7252,7 +7269,9 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     secondary_startup_flush: Option<usize>,
     on_primary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
     on_secondary_dequeue: &mut (dyn FnMut(Option<DequeuePhase>, u64) -> Option<u64> + Send),
-) -> (std::io::Result<()>, u32, u32) {
+) -> (Result<(), PairedRateError>, u32, u32) {
+    let primary_role = primary.rate_config.role();
+    let secondary_role = secondary.rate_config.role();
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
         .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -7309,23 +7328,41 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         match (a, b) {
             (Ok(primary_done), Ok(secondary_done)) => Ok((primary_done, secondary_done)),
-            (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(b),
-            (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(b),
+            (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(PairedRateError {
+                role: secondary_role,
+                error: b,
+            }),
+            (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(PairedRateError {
+                role: secondary_role,
+                error: b,
+            }),
             (Err(a), Err(b))
                 if capture_control::is_first_frame_timed_out(&a)
                     && is_non_recoverable_pair_boundary_error(&b)
                     && !capture_control::is_first_frame_timed_out(&b) =>
             {
-                Err(b)
+                Err(PairedRateError {
+                    role: secondary_role,
+                    error: b,
+                })
             }
             (Err(a), Err(b))
                 if !is_non_recoverable_pair_boundary_error(&a)
                     && is_non_recoverable_pair_boundary_error(&b) =>
             {
-                Err(b)
+                Err(PairedRateError {
+                    role: secondary_role,
+                    error: b,
+                })
             }
-            (Err(a), _) => Err(a),
-            (_, Err(b)) => Err(b),
+            (Err(a), _) => Err(PairedRateError {
+                role: primary_role,
+                error: a,
+            }),
+            (_, Err(b)) => Err(PairedRateError {
+                role: secondary_role,
+                error: b,
+            }),
         }
     });
     // Keep the completed records, but not the clock origin for a later fill.
@@ -8104,6 +8141,14 @@ fn camera_busy_error(device: &str, holders: Holders) -> Error {
 /// Map common io errors to actionable messages (linhello lesson: EBUSY/privacy
 /// are routine and need a clear cause, not a raw errno).
 fn map_io(device: &str, e: std::io::Error) -> Error {
+    map_io_with_holders(device, e, camera_holders)
+}
+
+fn map_io_with_holders(
+    device: &str,
+    e: std::io::Error,
+    holders_for_device: impl FnOnce(&str) -> Holders,
+) -> Error {
     if capture_control::is_expired(&e) {
         return Error::DeadlineExpired;
     }
@@ -8120,7 +8165,7 @@ fn map_io(device: &str, e: std::io::Error) -> Error {
     }
     use std::io::ErrorKind;
     match mmap_capture::source_io(&e).raw_os_error() {
-        Some(libc::EBUSY) => camera_busy_error(device, camera_holders(device)),
+        Some(libc::EBUSY) => camera_busy_error(device, holders_for_device(device)),
         _ if e.kind() == ErrorKind::PermissionDenied => Error::CameraUnavailable(format!(
             "{device}: permission denied; add your user to the 'video' group (camera) and re-login"
         )),
@@ -9341,13 +9386,73 @@ pub fn verify_pinned(device: &str) -> irlume_common::Result<()> {
             "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
         ))
     })?;
+    verify_pinned_sysfs_device(device, &real)
+}
+
+/// Verify an already-opened camera file descriptor against the physical-bus,
+/// `IRLUME_CAMERA_PIN`, and fixed-camera policy enforced by [`verify_pinned`].
+///
+/// Closes the path-vs-fd TOCTOU window between path pinning and `open` by
+/// resolving `fstat(fd)` (`S_ISCHR`, `major:minor`) through
+/// `/sys/dev/char/<major>:<minor>/device`.
+///
+/// # Errors
+/// Returns [`Error::CameraUnavailable`] when `fd` cannot be statted, is not a
+/// character device, does not resolve through sysfs to a physical-bus
+/// `video4linux` camera, or violates `IRLUME_CAMERA_PIN` or fixed-camera
+/// policy, and propagates capture-shutdown faults.
+pub fn verify_pinned_fd(device: &str, fd: std::os::fd::RawFd) -> irlume_common::Result<()> {
+    capture_shutdown::check_capture().map_err(|error| map_io(device, error))?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` provides writable storage for `fstat` and is assumed
+    // initialized only when `fstat` returns 0.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(Error::CameraUnavailable(format!(
+            "{device}: could not stat opened camera fd: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        return Err(Error::CameraUnavailable(format!(
+            "{device}: opened descriptor is not a character device; refusing (anti-injection)"
+        )));
+    }
+    if virtual_camera_allowed(device) {
+        return Ok(());
+    }
+    let major = libc::major(st.st_rdev);
+    let minor = libc::minor(st.st_rdev);
+    let char_entry = hostfs::sys_dev_char_root().join(format!("{major}:{minor}"));
+    let char_node = std::fs::canonicalize(&char_entry).map_err(|_| {
+        Error::CameraUnavailable(format!(
+            "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
+        ))
+    })?;
+    if char_node.parent().and_then(|parent| parent.file_name())
+        != Some(std::ffi::OsStr::new("video4linux"))
+    {
+        return Err(Error::CameraUnavailable(format!(
+            "{device}: opened descriptor is not a video4linux device; refusing (anti-injection)"
+        )));
+    }
+    let real = std::fs::canonicalize(char_node.join("device")).map_err(|_| {
+        Error::CameraUnavailable(format!(
+            "{device}: no physical device in sysfs (virtual camera?); refusing to authenticate"
+        ))
+    })?;
+    verify_pinned_sysfs_device(device, &real)
+}
+
+fn verify_pinned_sysfs_device(device: &str, real: &std::path::Path) -> irlume_common::Result<()> {
     let p = real.to_string_lossy();
     if !is_physical_camera_path(&p) {
         return Err(Error::CameraUnavailable(format!(
             "{device}: '{p}' is not a physical-bus camera; refusing (anti-injection)"
         )));
     }
-    let dev_dir = find_attr_dir(&real, "idVendor");
+    let dev_dir = find_attr_dir(real, "idVendor");
     if let Some(allow) = pin_allowlist() {
         match dev_dir.as_ref().and_then(|d| read_vidpid(d)) {
             Some(g) if allow.contains(&g) => {}
@@ -10078,9 +10183,10 @@ pub(crate) fn uvc_rgb_capture_formats(
         return None;
     }
     let dev = hostfs::open_video(device).ok()?;
-    if lease
-        .require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)
-        .is_err()
+    if verify_pinned_fd(device, dev.handle().fd()).is_err()
+        || lease
+            .require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)
+            .is_err()
     {
         return None;
     }
@@ -10446,6 +10552,7 @@ fn diagnose_concurrent_pair(
     let rgb_open_dur = rgb_open_started.elapsed();
     control.check()?;
     let rgb_controls = rgb_controls::probe_rgb_control_diagnostics(&rgb_cam);
+    control.check()?;
     let ir_open_started = std::time::Instant::now();
     let open_ir = lease
         .require_endpoint(ir)
@@ -11298,6 +11405,34 @@ impl RgbCamera {
         Self::open_uvc_with_format(device, lease, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(device: &str, lease: lease::CameraLease) -> Self {
+        let dev = hostfs::open_video("/dev/null").expect("open /dev/null stand-in");
+        let negotiated = v4l::Format::new(640, 480, v4l::FourCC::new(b"YUYV"));
+        let interval = frame_interval::FrameInterval::new(1, 30).expect("30fps interval");
+        Self {
+            lease,
+            session_active: std::sync::atomic::AtomicBool::new(false),
+            device: device.to_owned(),
+            dev,
+            chosen: *b"YUYV",
+            requested: (640, 480),
+            ae_warmup: 0,
+            width: 640,
+            height: 480,
+            negotiated,
+            requested_interval: interval,
+            accepted_interval: interval,
+            usb_endpoint: None,
+            profile_parallel: None,
+            profile_rgb_blc: None,
+            sensor_mount: sensor_mount::SensorMount {
+                orientation: None,
+                reported_rotation: None,
+            },
+        }
+    }
+
     fn open_uvc_with_format(
         device: &str,
         lease: lease::CameraLease,
@@ -11309,6 +11444,7 @@ impl RgbCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         verify_pinned(device)?;
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+        verify_pinned_fd(device, dev.handle().fd())?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)?;
         // Pick a decodable format the camera actually offers (honoring any
         // applicable schema v2 profile preference with automatic fallback), or
@@ -12027,6 +12163,7 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    verify_pinned_fd(device, dev.handle().fd())?;
     let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
     let usb_open_guard = usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref());
     if matches!(privacy_state(&dev), Ok(Some(true))) {
@@ -15431,6 +15568,7 @@ impl IrCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         verify_pinned(device)?;
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+        verify_pinned_fd(device, dev.handle().fd())?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Ir)?;
         let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
         let usb_open_guard = usb_open_lock::acquire_for_fd(dev.handle().fd(), fd_context.as_ref());
@@ -17751,14 +17889,14 @@ fn is_recoverable_parallel_startup_error(error: &std::io::Error) -> bool {
 }
 
 fn should_fallback_parallel_startup(
-    result: &std::io::Result<()>,
+    result: &Result<(), PairedRateError>,
     both_observed_sound: bool,
     privacy_refused: bool,
 ) -> bool {
-    let Err(error) = result else {
+    let Err(paired) = result else {
         return false;
     };
-    !both_observed_sound && !privacy_refused && is_recoverable_parallel_startup_error(error)
+    !both_observed_sound && !privacy_refused && is_recoverable_parallel_startup_error(&paired.error)
 }
 
 type PairRateStreams<'a, R, I> = (
@@ -17788,13 +17926,16 @@ trait PairRateTarget {
     }
     fn recover_both(&mut self) -> irlume_common::Result<()>;
     fn on_rgb_post_streamon(&mut self) {}
+    fn holders_for_device(&self, device: &str) -> Holders {
+        camera_holders(device)
+    }
     fn settle_brio_ir_reopen(
         &mut self,
         _reopen_started: std::time::Instant,
     ) -> irlume_common::Result<()> {
         Ok(())
     }
-    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+    fn run_concurrent_pair_rate(&mut self) -> Result<(), PairedRateError> {
         let (rgb, ir, ir_meta, ir_uvch) = self.streams_and_meta();
         let mut noop = |_phase: DequeuePhase, _sound_obs: u64| -> Option<u64> { None };
         run_concurrent_pair_rate_with_rgb_hook(rgb, ir, ir_meta, ir_uvch, &mut noop)
@@ -17807,7 +17948,7 @@ fn run_concurrent_pair_rate_with_rgb_hook<A, B>(
     ir_meta: &mut Option<ir_metadata::IlluminationLog>,
     ir_uvch: &mut Option<ir_metadata::UvchTelemetryLog>,
     rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) -> Option<u64> + Send),
-) -> std::io::Result<()>
+) -> Result<(), PairedRateError>
 where
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
@@ -17824,7 +17965,7 @@ fn run_concurrent_pair_rate_with_hooks<A, B>(
     rgb_hook: &mut (dyn FnMut(DequeuePhase, u64) -> Option<u64> + Send),
     ir_first_frame_hook: &mut (dyn FnMut(DequeuePhase, u64) + Send),
     force_ir_startup_flush: bool,
-) -> std::io::Result<()>
+) -> Result<(), PairedRateError>
 where
     A: ValidatedStream + Send,
     B: ValidatedStream + Send,
@@ -17933,7 +18074,7 @@ impl<'r, 'i> PairRateTarget for LivePairRateTarget<'_, '_, 'r, 'i> {
         self.rgb.ensure_post_streamon_rgb_roi_reset();
     }
 
-    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+    fn run_concurrent_pair_rate(&mut self) -> Result<(), PairedRateError> {
         let mut reset_sound_obs: Option<u64> = None;
         let rgb_ae_warmup = self.rgb.cam.ae_warmup as u64;
         let mut rearmed_in_post_flush = false;
@@ -18136,7 +18277,6 @@ fn establish_pair_rate_target<T: PairRateTarget>(
     ) && fresh_pair
         && !is_parallel_startup_blocklisted(&rgb_device, &ir_device);
 
-    let mut ir_start_failed = false;
     let mut result = if !try_non_rgb_first {
         {
             let (rgb, ir, _, _) = target.streams_and_meta();
@@ -18151,10 +18291,10 @@ fn establish_pair_rate_target<T: PairRateTarget>(
         };
         match ir_start {
             Ok(()) => target.run_concurrent_pair_rate(),
-            Err(error) => {
-                ir_start_failed = true;
-                Err(error)
-            }
+            Err(error) => Err(PairedRateError {
+                role: contracts::StreamRole::Ir,
+                error,
+            }),
         }
     } else {
         target.run_concurrent_pair_rate()
@@ -18192,7 +18332,6 @@ fn establish_pair_rate_target<T: PairRateTarget>(
                 start_rgb_before_ir(&rgb_device, rgb, ir, &progress)?;
             }
             target.on_rgb_post_streamon();
-            ir_start_failed = false;
             result = target.run_concurrent_pair_rate();
         }
     }
@@ -18217,14 +18356,22 @@ fn establish_pair_rate_target<T: PairRateTarget>(
         res
     };
     if target.take_ir_privacy_refusal() {
-        return Err(target.stop_ir_after_privacy_refusal(result.err()));
+        return Err(target.stop_ir_after_privacy_refusal(
+            result
+                .err()
+                .filter(|paired| paired.role == contracts::StreamRole::Ir)
+                .map(|paired| paired.error),
+        ));
     }
-    let error_device = if ir_start_failed {
-        &ir_device
-    } else {
-        &rgb_device
-    };
-    result.map_err(|error| map_io(error_device, error))?;
+    result.map_err(|paired| {
+        let error_device = match paired.role {
+            contracts::StreamRole::Rgb => &rgb_device,
+            contracts::StreamRole::Ir => &ir_device,
+        };
+        map_io_with_holders(error_device, paired.error, |dev| {
+            target.holders_for_device(dev)
+        })
+    })?;
     target.settle_brio_ir_reopen(reopen_started)
 }
 
@@ -19128,6 +19275,7 @@ pub mod ir_probe {
         )
         .map_err(|error| Error::Hardware(error.to_string()))?;
         let dev = super::hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+        super::verify_pinned_fd(device, dev.handle().fd())?;
         super::require_ir_privacy_released(device, &dev, "before IR negotiation")?;
         let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
         let mut dec = super::IrDecoder::new(pix, fmt.quantization);
@@ -19594,6 +19742,7 @@ pub fn capture_ir_streaming<B>(
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    verify_pinned_fd(device, dev.handle().fd())?;
     require_ir_privacy_released(device, &dev, "before IR negotiation")?;
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
     let mut dec = IrDecoder::new(pix, fmt.quantization);
@@ -19776,6 +19925,7 @@ pub fn capture_ir_sequence(
     )
     .map_err(|error| Error::Hardware(error.to_string()))?;
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    verify_pinned_fd(device, dev.handle().fd())?;
     require_ir_privacy_released(device, &dev, "before IR negotiation")?;
     let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
     let mut dec = IrDecoder::new(pix, fmt.quantization);
@@ -22566,6 +22716,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // or setup once the shutter is released — the same stance as
     // `IRLUME_IR_EMITTER=off`.
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
+    verify_pinned_fd(device, dev.handle().fd())?;
     privacy_permits_setup(privacy_state(&dev))
         .map_err(|why| Error::Hardware(format!("{device}: {why}")))?;
     // Declared before the stream and the guards below, so it is dropped LAST:
@@ -22959,8 +23110,18 @@ fn warm_up_stream_tracking_parks<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     progress: &Progress,
 ) -> irlume_common::Result<u32> {
+    warm_up_stream_tracking_parks_with_sleep(device, stream, progress, std::thread::sleep)
+}
+
+fn warm_up_stream_tracking_parks_with_sleep<S: ValidatedStream, F: FnMut(std::time::Duration)>(
+    device: &str,
+    stream: &mut TrackedStream<S>,
+    progress: &Progress,
+    mut sleep_fn: F,
+) -> irlume_common::Result<u32> {
     let first_frame_deadline = stream.arm_first_frame_deadline();
     let auth_deadline = stream.control.deadline();
+    let control = stream.control.clone();
     let just_reported_timeout = std::cell::Cell::new(false);
     let mut parked = 0u32;
     warm_up_with_budget(
@@ -22975,13 +23136,14 @@ fn warm_up_stream_tracking_parks<S: ValidatedStream>(
         |gap| {
             let delay = clip_warmup_sleep(gap, first_frame_deadline, auth_deadline);
             if !delay.is_zero() {
-                std::thread::sleep(delay);
+                sleep_fn(delay);
             }
         },
         || {
             progress();
             just_reported_timeout.set(true);
         },
+        || control.check_io(),
     )?;
     Ok(parked)
 }
@@ -23001,20 +23163,43 @@ where
     N: FnMut() -> std::io::Result<()>,
     S: FnMut(std::time::Duration),
 {
-    warm_up_with_budget(device, None, next, sleep, || progress())
+    warm_up_with_budget(device, None, next, sleep, || progress(), || Ok(()))
 }
 
-fn warm_up_with_budget<N, S, P>(
+#[cfg(test)]
+fn warm_up_with_control<N, S>(
+    device: &str,
+    next: N,
+    sleep: S,
+    control: &CaptureControl,
+) -> irlume_common::Result<()>
+where
+    N: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    warm_up_with_budget(
+        device,
+        None,
+        next,
+        sleep,
+        || (control.progress)(),
+        || control.check_io(),
+    )
+}
+
+fn warm_up_with_budget<N, S, P, C>(
     device: &str,
     first_frame_deadline: Option<std::time::Instant>,
     mut next: N,
     mut sleep: S,
     mut on_progress: P,
+    mut check_control: C,
 ) -> irlume_common::Result<()>
 where
     N: FnMut() -> std::io::Result<()>,
     S: FnMut(std::time::Duration),
     P: FnMut(),
+    C: FnMut() -> std::io::Result<()>,
 {
     use std::io::ErrorKind;
     let mut non_timeout_attempts = 0u32;
@@ -23062,6 +23247,9 @@ where
                 // too, for the same reason.
                 if is_timed_out {
                     on_progress();
+                    if let Err(control_err) = check_control() {
+                        return Err(map_io(device, control_err));
+                    }
                     timeout_attempts += 1;
                 } else {
                     non_timeout_attempts += 1;
@@ -23076,6 +23264,11 @@ where
                     non_timeout_attempts + timeout_attempts < WARMUP_TRIES
                 };
                 if retryable && can_retry {
+                    if !is_timed_out {
+                        if let Err(control_err) = check_control() {
+                            return Err(map_io(device, control_err));
+                        }
+                    }
                     if !mmap_capture::parked(&e) {
                         sleep(WARMUP_GAP);
                     }
@@ -35924,6 +36117,236 @@ mod tests {
     }
 
     #[test]
+    fn verify_pinned_fd_rejects_virtual_external_unpinned_and_non_char_fds_even_when_path_passes() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::symlink;
+
+        let _lock = env_lock();
+        let _allow = EnvGuard::unset("IRLUME_TEST_ALLOW_VIRTUAL_CAMERA");
+        let _pin = EnvGuard::unset("IRLUME_CAMERA_PIN");
+        let _fixed = EnvGuard::unset("IRLUME_CAMERA_REQUIRE_FIXED");
+        set_forbid_external_cameras(false);
+
+        // Setup a physical fixed pinned camera at the path level so verify_pinned(path) PASSES.
+        let fixture = hostfs::test::fixture_with(|dev, sys| {
+            let usb = sys.join("devices/pci0000:00/usb1/1-2");
+            let iface = usb.join("1-2:1.0");
+            let class = sys.join("class/video4linux/video0");
+            std::fs::create_dir_all(&iface).unwrap();
+            std::fs::create_dir_all(&class).unwrap();
+            std::fs::write(dev.join("video0"), b"").unwrap();
+            for (attr, value) in [
+                ("idVendor", "1234"),
+                ("idProduct", "5678"),
+                ("removable", "fixed"),
+            ] {
+                std::fs::write(usb.join(attr), value).unwrap();
+            }
+            symlink(&iface, class.join("device")).unwrap();
+        });
+        let path_node = fixture.dev().join("video0");
+        let device = path_node.to_str().unwrap();
+        verify_pinned(device).expect("path check passes for physical fixed camera");
+
+        // 1. Invalid fd fails closed.
+        assert!(verify_pinned_fd(device, -1).is_err());
+
+        // 2. Regular file fd is rejected even though path passed (and even with virtual escape).
+        let regular_file = std::fs::File::open(&path_node).expect("open regular fixture file");
+        let reg_err = verify_pinned_fd(device, regular_file.as_raw_fd())
+            .expect_err("non-char fd must be rejected");
+        assert!(
+            reg_err.to_string().contains("not a character device"),
+            "{reg_err}"
+        );
+        {
+            let _esc = EnvGuard::set("IRLUME_TEST_ALLOW_VIRTUAL_CAMERA", device);
+            assert!(
+                verify_pinned_fd(device, regular_file.as_raw_fd()).is_err(),
+                "virtual-camera escape must never admit a non-character fd"
+            );
+        }
+
+        // Open /dev/null (real S_IFCHR fd with major:minor 1:3) to test fd-bound sysfs pinning.
+        let char_file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let char_fd = char_file.as_raw_fd();
+        let dev_char_entry = fixture.sys().join("dev/char/1:3");
+        std::fs::create_dir_all(dev_char_entry.parent().unwrap()).unwrap();
+
+        // 3. Missing /sys/dev/char/<major>:<minor> fails closed even though verify_pinned passed.
+        let missing_err = verify_pinned_fd(device, char_fd)
+            .expect_err("fd with no sysfs dev/char entry must be rejected");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("no physical device in sysfs"),
+            "{missing_err}"
+        );
+
+        // 4. Non-video4linux physical USB character device (e.g. hidraw) is rejected.
+        let hidraw = fixture
+            .sys()
+            .join("devices/pci0000:00/usb1/1-2/1-2:1.0/hidraw/hidraw0");
+        std::fs::create_dir_all(&hidraw).unwrap();
+        symlink(
+            fixture.sys().join("devices/pci0000:00/usb1/1-2/1-2:1.0"),
+            hidraw.join("device"),
+        )
+        .unwrap();
+        symlink(&hidraw, &dev_char_entry).unwrap();
+        let hid_err = verify_pinned_fd(device, char_fd)
+            .expect_err("non-video4linux character fd must be rejected");
+        assert!(
+            hid_err.to_string().contains("not a video4linux device"),
+            "{hid_err}"
+        );
+
+        // 5. Virtual v4l2loopback video4linux fd is rejected even though path passed.
+        std::fs::remove_file(&dev_char_entry).unwrap();
+        let vloop_dev = fixture.sys().join("devices/platform/v4l2loopback-000");
+        let vloop_node = vloop_dev.join("video4linux/video9");
+        std::fs::create_dir_all(&vloop_node).unwrap();
+        symlink(&vloop_dev, vloop_node.join("device")).unwrap();
+        symlink(&vloop_node, &dev_char_entry).unwrap();
+        let virtual_err = verify_pinned_fd(device, char_fd)
+            .expect_err("virtual v4l2loopback fd must be rejected");
+        assert!(
+            virtual_err
+                .to_string()
+                .contains("not a physical-bus camera"),
+            "{virtual_err}"
+        );
+
+        // 6. Physical USB video4linux fd on a different/unpinned or external device is rejected.
+        std::fs::remove_file(&dev_char_entry).unwrap();
+        let ext_usb = fixture.sys().join("devices/pci0000:00/usb2/2-4");
+        let ext_iface = ext_usb.join("2-4:1.0");
+        let ext_node = ext_iface.join("video4linux/video4");
+        std::fs::create_dir_all(&ext_node).unwrap();
+        symlink(&ext_iface, ext_node.join("device")).unwrap();
+        std::fs::write(ext_usb.join("idVendor"), "9999").unwrap();
+        std::fs::write(ext_usb.join("idProduct"), "8888").unwrap();
+        std::fs::write(ext_usb.join("removable"), "removable").unwrap();
+        symlink(&ext_node, &dev_char_entry).unwrap();
+
+        {
+            let _pin_guard = EnvGuard::set("IRLUME_CAMERA_PIN", "1234:5678");
+            verify_pinned(device).expect("path still matches pinned 1234:5678");
+            let pin_err = verify_pinned_fd(device, char_fd)
+                .expect_err("fd pointing to unpinned 9999:8888 must be rejected");
+            assert!(
+                pin_err.to_string().contains("not in pinned set"),
+                "{pin_err}"
+            );
+        }
+        {
+            let _fixed_guard = EnvGuard::set("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+            verify_pinned(device).expect("path still reads fixed");
+            let ext_err = verify_pinned_fd(device, char_fd)
+                .expect_err("fd pointing to removable camera must be rejected");
+            assert!(ext_err.to_string().contains("want fixed"), "{ext_err}");
+        }
+
+        // 7. Physical fixed pinned USB video4linux fd passes all checks.
+        std::fs::remove_file(&dev_char_entry).unwrap();
+        let good_iface = fixture.sys().join("devices/pci0000:00/usb1/1-2/1-2:1.0");
+        let good_node = good_iface.join("video4linux/video0");
+        std::fs::create_dir_all(&good_node).unwrap();
+        symlink(&good_iface, good_node.join("device")).unwrap();
+        symlink(&good_node, &dev_char_entry).unwrap();
+        {
+            let _pin_guard = EnvGuard::set("IRLUME_CAMERA_PIN", "1234:5678");
+            let _fixed_guard = EnvGuard::set("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+            verify_pinned_fd(device, char_fd)
+                .expect("pinned fixed physical video4linux fd must pass");
+        }
+    }
+
+    #[test]
+    fn ordinary_camera_opens_enforce_verify_pinned_fd_immediately_after_open_video() {
+        let lib = include_str!("lib.rs");
+        let lease_src = include_str!("lease.rs");
+        let method_body = |block: &'static str, sig: &str| -> &'static str {
+            let start = block
+                .find(sig)
+                .unwrap_or_else(|| panic!("{sig} missing from source block"));
+            let end = block[start..]
+                .find("\n    }\n")
+                .unwrap_or(block.len() - start);
+            &block[start..start + end]
+        };
+        let rgb_impl = source_body(lib, "\nimpl RgbCamera {");
+        let ir_impl = source_body(lib, "\nimpl IrCamera {");
+        let probe_mod = source_body(lib, "\npub mod ir_probe {");
+
+        for (name, body, needle) in [
+            (
+                "RgbCamera::open_uvc_with_format",
+                method_body(rgb_impl, "\n    fn open_uvc_with_format("),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "IrCamera::open_uvc",
+                method_body(ir_impl, "\n    fn open_uvc("),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "setup_ir_emitter",
+                source_body(lib, "\npub fn setup_ir_emitter("),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "ir_probe::capture_raw_burst_with_startup",
+                method_body(probe_mod, "\n    pub fn capture_raw_burst_with_startup("),
+                "super::verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "capture_ir_streaming",
+                source_body(lib, "\npub fn capture_ir_streaming<"),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "capture_ir_sequence",
+                source_body(lib, "\npub fn capture_ir_sequence("),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "negotiated_stream",
+                source_body(lib, "\npub fn negotiated_stream("),
+                "verify_pinned_fd(device, dev.handle().fd())?;",
+            ),
+            (
+                "uvc_rgb_capture_formats",
+                source_body(lib, "\npub(crate) fn uvc_rgb_capture_formats("),
+                "verify_pinned_fd(device, dev.handle().fd()).is_err()",
+            ),
+        ] {
+            let open_pos = body
+                .find("hostfs::open_video(device)")
+                .unwrap_or_else(|| panic!("{name} lost hostfs::open_video"));
+            let pin_pos = body
+                .find(needle)
+                .unwrap_or_else(|| panic!("{name} lost {needle}"));
+            assert!(
+                open_pos < pin_pos,
+                "{name} must call verify_pinned_fd after hostfs::open_video"
+            );
+        }
+
+        let split_check = source_body(lease_src, "\n    pub(crate) fn require_split_descriptor(");
+        let fd_pin_pos = split_check
+            .find("crate::verify_pinned_fd(endpoint, device.handle().fd())?;")
+            .expect("lease::require_split_descriptor must enforce verify_pinned_fd");
+        let split_branch_pos = split_check
+            .find("self.inner.split.as_ref()")
+            .expect("lease::require_split_descriptor must branch on split lease");
+        assert!(
+            fd_pin_pos < split_branch_pos,
+            "lease::require_split_descriptor must verify_pinned_fd before returning early for ordinary leases"
+        );
+    }
+
+    #[test]
     fn capture_entrypoints_refuse_a_missing_device_before_any_io() {
         // Every capture path front-doors through verify_pinned, so a missing
         // node fails fast with the same actionable error and no V4L2 calls.
@@ -40240,6 +40663,12 @@ mod tests {
         let conc_probe = conc_compact
             .find("rgb_controls::probe_rgb_control_diagnostics(&rgb_cam)")
             .expect("diagnose_concurrent_pair must probe rgb_controls");
+        let conc_post_probe_check = conc_compact[conc_probe..]
+            .find("control.check()?")
+            .map(|offset| conc_probe + offset)
+            .expect(
+                "diagnose_concurrent_pair must recheck control.check()? after rgb_controls probe",
+            );
         let conc_ir_open_started = conc_compact
             .find("letir_open_started=std::time::Instant::now();")
             .expect("diagnose_concurrent_pair must start ir_open_started timer");
@@ -40252,10 +40681,11 @@ mod tests {
         assert!(
             conc_open_dur < conc_post_open_check
                 && conc_post_open_check < conc_probe
-                && conc_probe < conc_ir_open_started
+                && conc_probe < conc_post_probe_check
+                && conc_post_probe_check < conc_ir_open_started
                 && conc_probe < conc_session_started
                 && conc_session_started < conc_session,
-            "concurrent diagnostics must check control after rgb_open_dur and probe rgb_controls before ir_open_started, rgb_session_started, and session_unamortized_with_control"
+            "concurrent diagnostics must check control after rgb_open_dur and after rgb_controls probe before ir_open_started, rgb_session_started, and session_unamortized_with_control"
         );
     }
 
@@ -43948,6 +44378,7 @@ mod tests {
             || {
                 pings.fetch_add(1, Ordering::SeqCst);
             },
+            || Ok(()),
         );
         assert!(
             result.is_ok(),
@@ -43967,6 +44398,7 @@ mod tests {
             },
             |_| {},
             || {},
+            || Ok(()),
         );
         assert!(
             matches!(fault, Err(Error::CameraUnavailable(_))),

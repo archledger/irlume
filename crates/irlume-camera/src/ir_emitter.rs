@@ -8266,6 +8266,7 @@ mod tests {
             let device = root.join("3-5");
             let interface = device.join("3-5:1.0");
             std::fs::create_dir_all(&interface).unwrap();
+            crate::emitter_journal::create_safe_lock_dir(&root);
             std::fs::write(device.join("bConfigurationValue"), "1\n").unwrap();
             std::fs::write(interface.join("bInterfaceNumber"), "00\n").unwrap();
             Self {
@@ -9080,6 +9081,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
         let _fake = fake_camera::install(a_face_auth_camera());
@@ -9172,6 +9174,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
         let _fake = fake_camera::install(a_face_auth_camera());
@@ -10011,7 +10014,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&lockdir);
-        std::fs::create_dir_all(&lockdir).expect("scratch lock dir");
+        crate::emitter_journal::create_safe_lock_dir(&lockdir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &lockdir);
         let id = identity(0x3277, 0x0059);
         use std::os::unix::fs::PermissionsExt as _;
@@ -10059,7 +10062,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-commit-readback");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -10121,7 +10124,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-verify-order");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let conf = dir.join("ir_emitter.conf");
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
@@ -10180,7 +10183,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-verify-order-ok");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let conf = dir.join("ir_emitter.conf");
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
@@ -10249,7 +10252,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-record-no-owner");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -10308,7 +10311,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-verify-read-fails");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -10371,6 +10374,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let confdir = dir.join("etc");
         std::fs::create_dir_all(&confdir).expect("scratch dirs");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let conf = confdir.join("ir_emitter.conf");
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
@@ -10727,7 +10731,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-recovery-length");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         // Recovery takes the camera lock before any ioctl, so a test that cannot
         // create it never reaches the code under test — and would still see an
@@ -10848,7 +10852,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-recovery-spent-healed");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -10888,7 +10892,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-recovery-spent-changed");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -10992,7 +10996,7 @@ mod tests {
         let dir = std::env::temp_dir().join("irlume-recovery-locked");
         let _ = std::fs::remove_dir_all(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _scratch = Scratch(dir.clone());
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -11155,7 +11159,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-recheck-before-restore");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -12671,6 +12675,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
         let _fake = fake_camera::install(a_working_camera());
@@ -12750,6 +12755,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
         let file = std::fs::File::open("/dev/null").expect("stable fake fd");
@@ -13019,7 +13025,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-misfiled-attempt");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
@@ -13099,7 +13105,7 @@ mod tests {
         let _lock = crate::testenv::env_lock();
         let dir = std::env::temp_dir().join("irlume-attempt-giveback");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        crate::emitter_journal::create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 

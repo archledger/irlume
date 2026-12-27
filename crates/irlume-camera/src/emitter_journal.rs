@@ -645,6 +645,16 @@ pub(crate) fn lock_path_for_test(id: &CameraIdentity) -> PathBuf {
     lock_path(id)
 }
 
+/// Create a test lock directory with non-group/world-writable mode `0o700`, so
+/// tests remain deterministic under permissive umasks such as `0002`.
+#[cfg(test)]
+pub(crate) fn create_safe_lock_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(dir).expect("create safe lock dir");
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict safe lock dir mode");
+}
+
 /// One camera at one physical address, for the purpose of EXCLUDING a second
 /// writer. Deliberately not [`filing_key`].
 ///
@@ -719,49 +729,216 @@ fn lock_path(id: &CameraIdentity) -> PathBuf {
 /// every stream open during authentication; waiting behind a discovery run that
 /// takes tens of seconds would stall a login. A camera whose lock is held is a
 /// camera somebody else is already looking after.
+fn fstat_fd(fd: c_int, label: &str) -> Result<libc::stat, String> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` provides writable storage for `fstat` and is assumed
+    // initialized only when `fstat` returns 0.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(format!("stat {label}: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn validate_lock_dir_meta(
+    dir: &std::path::Path,
+    st: &libc::stat,
+    euid: libc::uid_t,
+) -> Result<(), String> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!(
+            "emitter lock directory {} is not a directory; refusing to create \
+             locks through it (packaged installs: systemd-tmpfiles --create \
+             irlume.conf repairs it)",
+            dir.display()
+        ));
+    }
+    let mode = st.st_mode & 0o7777;
+    if (mode & 0o022) != 0 {
+        return Err(format!(
+            "emitter lock directory {} has writable group/other mode {mode:o}; \
+             refusing untrusted lock directory (packaged installs: \
+             systemd-tmpfiles --create irlume.conf repairs it)",
+            dir.display()
+        ));
+    }
+    if euid == 0 {
+        if st.st_uid != 0 {
+            return Err(format!(
+                "emitter lock directory {} is owned by uid {}, expected root (uid 0); \
+                 refusing untrusted lock directory (packaged installs: \
+                 systemd-tmpfiles --create irlume.conf repairs it)",
+                dir.display(),
+                st.st_uid
+            ));
+        }
+    } else if st.st_uid != 0 && st.st_uid != euid {
+        return Err(format!(
+            "emitter lock directory {} is owned by uid {}, expected root or uid {euid}; \
+             refusing untrusted lock directory",
+            dir.display(),
+            st.st_uid
+        ));
+    }
+    Ok(())
+}
+
+fn validate_lock_file_meta(
+    path: &std::path::Path,
+    st: &libc::stat,
+    euid: libc::uid_t,
+) -> Result<(), String> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "emitter lock {} is not a regular file; refusing untrusted lock target",
+            path.display()
+        ));
+    }
+    if euid == 0 {
+        if st.st_uid != 0 {
+            return Err(format!(
+                "emitter lock {} is owned by uid {}, expected root (uid 0); \
+                 refusing untrusted lock file",
+                path.display(),
+                st.st_uid
+            ));
+        }
+    } else if st.st_uid != 0 && st.st_uid != euid {
+        return Err(format!(
+            "emitter lock {} is owned by uid {}, expected root or uid {euid}; \
+             refusing untrusted lock file",
+            path.display(),
+            st.st_uid
+        ));
+    }
+    Ok(())
+}
+
+fn open_verified_lock_dir(
+    dir: &std::path::Path,
+    euid: libc::uid_t,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        format!(
+            "emitter lock directory {} contains a NUL byte",
+            dir.display()
+        )
+    })?;
+    let open_dir_fd = || -> std::io::Result<OwnedFd> {
+        // SAFETY: `dir_c` is a valid NUL-terminated path and `O_PATH` takes no mode.
+        let raw = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+
+    let dir_fd = match open_dir_fd() {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(dir)
+                .map_err(|create_err| format!("create {}: {create_err}", dir.display()))?;
+            open_dir_fd().map_err(|open_err| {
+                format!(
+                    "emitter lock directory {} is not a safe directory ({open_err}); \
+                     refusing to create locks through it (packaged installs: \
+                     systemd-tmpfiles --create irlume.conf repairs it)",
+                    dir.display()
+                )
+            })?
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(format!(
+                "emitter lock directory {} is not a directory ({e}); refusing to create \
+                 locks through it (packaged installs: systemd-tmpfiles --create \
+                 irlume.conf repairs it)",
+                dir.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "open emitter lock directory {}: {e}",
+                dir.display()
+            ));
+        }
+    };
+
+    let dir_st = fstat_fd(
+        dir_fd.as_raw_fd(),
+        &format!("emitter lock directory {}", dir.display()),
+    )?;
+    validate_lock_dir_meta(dir, &dir_st, euid)?;
+    Ok(dir_fd)
+}
+
 pub(crate) fn lock_camera(
     device_fd: Option<c_int>,
     id: &CameraIdentity,
 ) -> Result<Option<CameraLock>, String> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    use std::os::unix::io::AsRawFd as _;
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
     let path = lock_path(id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        // create_dir_all follows symlinks, and /run/lock is writable by root
-        // only — but the lock directory is created by tmpfiles.d at boot in
-        // the packaged lanes, and a silently-failed rule plus a pre-planted
-        // symlink must not turn the root daemon into a file-creation oracle
-        // inside an attacker-chosen directory. Refuse anything that is not a
-        // real directory (symlink_metadata: the symlink itself, not its
-        // target).
-        match std::fs::symlink_metadata(dir) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "emitter lock directory {} is not a directory; refusing to create \
-                     locks through it (packaged installs: systemd-tmpfiles --create \
-                     irlume.conf repairs it)",
-                    dir.display()
-                ))
-            }
-            Err(e) => {
-                return Err(format!(
-                    "stat emitter lock directory {}: {e}",
-                    dir.display()
-                ))
-            }
-        }
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "emitter lock path {} has no parent directory",
+                path.display()
+            )
+        })?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| format!("emitter lock path {} has no filename", path.display()))?;
+    let leaf_c = CString::new(leaf.as_bytes())
+        .map_err(|_| format!("emitter lock {} contains a NUL byte", path.display()))?;
+
+    // SAFETY: geteuid reads this process's own credentials and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let dir_fd = open_verified_lock_dir(dir, euid)?;
+
+    // Open the leaf relative to the verified directory fd without following
+    // symlinks or blocking on a planted FIFO. A permissive umask must not
+    // create a briefly world-open lock before the device ACL is applied.
+    // SAFETY: `dir_fd` is an open directory fd, `leaf_c` is NUL-terminated,
+    // and `0o600` is passed as `mode_t` for `O_CREAT`.
+    let raw_lock = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if raw_lock < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("open {}: {e}", path.display()));
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        // A permissive process umask must not create a briefly world-open lock
-        // before the device ACL is applied.
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    // SAFETY: `raw_lock` is a newly created descriptor owned exclusively by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(raw_lock) };
+
+    let lock_st = fstat_fd(
+        file.as_raw_fd(),
+        &format!("emitter lock {}", path.display()),
+    )?;
+    validate_lock_file_meta(&path, &lock_st, euid)?;
+
     // Mirror the device's access control (group, mode, extended ACL) onto the
     // lock, so the lock opens to exactly the callers the device opens to, not
     // to a hardcoded video group (#487). Tests that exercise only exclusion
@@ -1514,7 +1691,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-mirror-mode");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let device = dir.join("device");
@@ -1547,7 +1724,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-mirror-acl");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let device = dir.join("device");
@@ -1583,7 +1760,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-remove-stale-acl");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let device = dir.join("device");
@@ -1628,7 +1805,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-world-device");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let device = dir.join("device");
@@ -1653,7 +1830,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-invalid-device-fd");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let err = lock_camera(Some(-1), &identity()).expect_err("an invalid fd must fail closed");
@@ -2223,7 +2400,7 @@ mod tests {
         let dir = std::env::temp_dir().join("irlume-journal-camera-lock");
         let _ = std::fs::remove_dir_all(&dir);
         let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
         let id = identity();
         let path = lock_path(&id);
@@ -2445,7 +2622,7 @@ mod tests {
         let _lock = env_lock();
         let dir = std::env::temp_dir().join("irlume-journal-lock-key");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
+        create_safe_lock_dir(&dir);
         let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
 
         let with_serial = identity();
@@ -3019,5 +3196,290 @@ mod tests {
             ),
             Err(Mismatch::ControlNotPublished)
         );
+    }
+
+    #[test]
+    fn lock_refuses_symlink_directory_without_creating_target_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-symlink-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_target = root.join("target");
+        std::fs::create_dir_all(&real_target).expect("create target dir");
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod target dir");
+        let link_dir = root.join("link");
+        std::os::unix::fs::symlink(&real_target, &link_dir).expect("create dir symlink");
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &link_dir);
+
+        let id = identity();
+        let err = lock_camera(None, &id).expect_err("symlink lock directory must be refused");
+        assert!(
+            err.contains("emitter lock directory"),
+            "unexpected refusal message: {err}"
+        );
+        assert!(
+            !real_target
+                .join(format!("irlume-emitter-{}.lock", synchronization_key(&id)))
+                .exists(),
+            "lock file must not be created inside symlink target"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_refuses_group_or_world_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-writable-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = identity();
+
+        for (label, mode) in [("group-writable", 0o775), ("world-writable", 0o1777)] {
+            let dir = root.join(label);
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
+                .expect("chmod writable dir");
+            let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+            let err = lock_camera(None, &id)
+                .expect_err(&format!("{label} directory ({mode:o}) must be refused"));
+            assert!(
+                err.contains("writable") || err.contains("untrusted"),
+                "{label}: unexpected error: {err}"
+            );
+            assert!(
+                !lock_path(&id).exists(),
+                "{label}: lock file must not be created in writable directory"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_refuses_symlink_leaf_without_modifying_target_mode_or_acl() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-symlink-leaf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let lock_dir = root.join("locks");
+        std::fs::create_dir_all(&lock_dir).expect("create lock dir");
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod lock dir");
+
+        let victim = root.join("victim");
+        let victim_file = std::fs::File::create(&victim).expect("create victim");
+        victim_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .expect("chmod victim");
+        drop(victim_file);
+
+        let device = root.join("device");
+        let device_file = std::fs::File::create(&device).expect("create device stand-in");
+        device_file
+            .set_permissions(std::fs::Permissions::from_mode(0o660))
+            .expect("chmod device");
+
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &lock_dir);
+        let id = identity();
+        let leaf = lock_path(&id);
+        std::os::unix::fs::symlink(&victim, &leaf).expect("plant symlink leaf");
+
+        let err = lock_camera(Some(device_file.as_raw_fd()), &id)
+            .expect_err("symlink lock leaf must be refused");
+        assert!(
+            err.contains("open") || err.contains("symlink") || err.contains("regular"),
+            "unexpected symlink leaf refusal: {err}"
+        );
+        let victim_mode = std::fs::metadata(&victim)
+            .expect("stat victim")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            victim_mode, 0o600,
+            "victim file mode must remain untouched after symlink refusal"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_refuses_directory_planted_at_lock_leaf() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-dir-leaf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create lock dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod lock dir");
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity();
+        std::fs::create_dir(lock_path(&id)).expect("plant directory at lock leaf");
+        let err = lock_camera(None, &id).expect_err("directory at lock leaf must be refused");
+        assert!(err.contains("open"), "unexpected refusal: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_refuses_fifo_leaf_without_hanging_with_or_without_reader() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let _lock = env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-fifo-leaf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let lock_dir = root.join("locks");
+        std::fs::create_dir_all(&lock_dir).expect("create lock dir");
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod lock dir");
+
+        let device = root.join("device");
+        let device_file = std::fs::File::create(&device).expect("create device stand-in");
+        device_file
+            .set_permissions(std::fs::Permissions::from_mode(0o660))
+            .expect("chmod device");
+
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &lock_dir);
+        let id = identity();
+        let fifo = lock_path(&id);
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path.
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        // 1. Without a reader, O_WRONLY | O_NONBLOCK must fail immediately with ENXIO.
+        let err_no_reader = lock_camera(Some(device_file.as_raw_fd()), &id)
+            .expect_err("FIFO lock leaf without reader must fail immediately");
+        assert!(
+            err_no_reader.contains("open"),
+            "unexpected no-reader FIFO refusal: {err_no_reader}"
+        );
+
+        // 2. With a reader held open, O_WRONLY | O_NONBLOCK succeeds and fstat
+        //    must reject the non-regular target before mirror_device_access or flock.
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .expect("open FIFO reader");
+        let err_with_reader = lock_camera(Some(device_file.as_raw_fd()), &id)
+            .expect_err("FIFO lock leaf with reader must be rejected by S_ISREG check");
+        assert!(
+            err_with_reader.contains("not a regular file"),
+            "unexpected with-reader FIFO refusal: {err_with_reader}"
+        );
+        let fifo_mode = std::fs::symlink_metadata(&fifo)
+            .expect("stat fifo")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            fifo_mode, 0o600,
+            "FIFO mode must remain untouched before mirror_device_access"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_meta_policy_enforces_root_and_non_root_ownership_and_mode() {
+        let dir = std::path::Path::new("/run/lock/irlume");
+        let file = std::path::Path::new("/run/lock/irlume/irlume-emitter-test.lock");
+        let stat_with = |mode: libc::mode_t, uid: libc::uid_t| -> libc::stat {
+            // SAFETY: libc::stat is a C POD struct where all-zero is valid.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            st.st_mode = mode;
+            st.st_uid = uid;
+            st
+        };
+
+        // Legitimate tmpfiles.d directory (2751 root:video) passes for both root and non-root.
+        let setgid_dir = stat_with(libc::S_IFDIR | 0o2751, 0);
+        assert!(validate_lock_dir_meta(dir, &setgid_dir, 0).is_ok());
+        assert!(validate_lock_dir_meta(dir, &setgid_dir, 1000).is_ok());
+
+        // Root rejects non-root-owned directory (Debian/Ubuntu /run/lock 1777 pre-creation).
+        let user_dir = stat_with(libc::S_IFDIR | 0o755, 1000);
+        assert!(validate_lock_dir_meta(dir, &user_dir, 0).is_err());
+        // Non-root accepts its own directory, rejects another non-root user's directory.
+        assert!(validate_lock_dir_meta(dir, &user_dir, 1000).is_ok());
+        assert!(validate_lock_dir_meta(dir, &user_dir, 1001).is_err());
+
+        // Group-writable or world-writable directories always fail closed.
+        for bad_mode in [0o775, 0o770, 0o757, 0o1777] {
+            let st = stat_with(libc::S_IFDIR | bad_mode, 0);
+            assert!(validate_lock_dir_meta(dir, &st, 0).is_err(), "{bad_mode:o}");
+            assert!(
+                validate_lock_dir_meta(dir, &st, 1000).is_err(),
+                "{bad_mode:o}"
+            );
+        }
+
+        // Non-directory fails closed.
+        let non_dir = stat_with(libc::S_IFLNK | 0o755, 0);
+        assert!(validate_lock_dir_meta(dir, &non_dir, 0).is_err());
+
+        // Regular root-owned file passes for both root and non-root; user-owned fails for root.
+        let root_reg = stat_with(libc::S_IFREG | 0o660, 0);
+        assert!(validate_lock_file_meta(file, &root_reg, 0).is_ok());
+        assert!(validate_lock_file_meta(file, &root_reg, 1000).is_ok());
+
+        let user_reg = stat_with(libc::S_IFREG | 0o600, 1000);
+        assert!(validate_lock_file_meta(file, &user_reg, 0).is_err());
+        assert!(validate_lock_file_meta(file, &user_reg, 1000).is_ok());
+        assert!(validate_lock_file_meta(file, &user_reg, 1001).is_err());
+
+        // Non-regular targets (FIFO, char device, symlink) always fail closed.
+        for bad_kind in [libc::S_IFIFO, libc::S_IFCHR, libc::S_IFLNK, libc::S_IFDIR] {
+            let st = stat_with(bad_kind | 0o600, 0);
+            assert!(validate_lock_file_meta(file, &st, 0).is_err());
+            assert!(validate_lock_file_meta(file, &st, 1000).is_err());
+        }
+    }
+
+    #[test]
+    fn lock_creates_and_locks_normally_in_safe_non_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-safe-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create safe dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o751)).expect("chmod 0751");
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity();
+        let held = lock_camera(None, &id)
+            .expect("safe 0751 directory must succeed")
+            .expect("lock must not be busy");
+        let meta = std::fs::symlink_metadata(lock_path(&id)).expect("stat created lock");
+        assert!(meta.is_file(), "created lock must be a regular file");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

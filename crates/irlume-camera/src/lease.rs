@@ -734,9 +734,12 @@ impl CameraLease {
         Ok(())
     }
 
-    /// Split-only native admission before any format/control write. Ordinary
-    /// opens keep their existing contract. The fd supplies identity and role;
-    /// a path lookup cannot stand in for the descriptor that will be configured.
+    /// Descriptor admission before any format/control write.
+    ///
+    /// Ordinary leased opens verify the opened file descriptor against the
+    /// physical-bus, pin, and fixed-camera policy (`verify_pinned_fd`). Split
+    /// leases additionally verify the opened USB descriptor identity and
+    /// advertised stream role against the retained split selection.
     pub(crate) fn require_split_descriptor(
         &self,
         endpoint: &str,
@@ -744,6 +747,7 @@ impl CameraLease {
         role: StreamRole,
     ) -> irlume_common::Result<()> {
         use v4l::video::Capture;
+        crate::verify_pinned_fd(endpoint, device.handle().fd())?;
         let Some(_) = self.inner.split.as_ref() else {
             return Ok(());
         };
@@ -2190,6 +2194,44 @@ mod tests {
         session.begin_stop().unwrap();
         session.release().unwrap();
         assert_eq!(session.state(), CameraSessionState::Released);
+    }
+
+    #[test]
+    fn ordinary_lease_descriptor_admission_enforces_fd_pinning() {
+        use std::os::unix::fs::symlink;
+
+        let _env = crate::testenv::env_lock();
+        let _allow = crate::testenv::EnvGuard::unset("IRLUME_TEST_ALLOW_VIRTUAL_CAMERA");
+        let _pin = crate::testenv::EnvGuard::unset("IRLUME_CAMERA_PIN");
+        let _fixed = crate::testenv::EnvGuard::unset("IRLUME_CAMERA_REQUIRE_FIXED");
+        crate::set_forbid_external_cameras(false);
+
+        let fixture = crate::hostfs::test::empty_fixture();
+        let (_authority, _inventory, lease) = lease_fixture();
+        let dev = crate::hostfs::open_video("/dev/null").expect("open /dev/null stand-in");
+
+        let err = lease
+            .require_split_descriptor("/dev/video0", &dev, StreamRole::Rgb)
+            .expect_err("ordinary lease must reject unpinned fd");
+        assert!(
+            matches!(err, irlume_common::Error::CameraUnavailable(_)),
+            "expected CameraUnavailable for unpinned fd, got {err:?}"
+        );
+
+        let usb = fixture.sys().join("devices/pci0000:00/usb1/1-2");
+        let iface = usb.join("1-2:1.0");
+        let video = iface.join("video4linux/video0");
+        std::fs::create_dir_all(&video).unwrap();
+        symlink(&iface, video.join("device")).unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "5678\n").unwrap();
+        std::fs::write(usb.join("removable"), "fixed\n").unwrap();
+        std::fs::create_dir_all(fixture.sys().join("dev/char")).unwrap();
+        symlink(&video, fixture.sys().join("dev/char/1:3")).unwrap();
+
+        lease
+            .require_split_descriptor("/dev/video0", &dev, StreamRole::Rgb)
+            .expect("ordinary lease must admit physical pinned fd");
     }
 }
 

@@ -1603,8 +1603,11 @@ fn deferred_overlapped_batch_holds_ir_owner_past_validation_and_lease_until_call
     {
         let log = events.borrow();
         let pos = |name: &str| log.iter().position(|e| e == name);
-        assert!(pos("rgb close") < pos("ir open"), "RGB closes before IR opens: {log:?}");
-        assert!(pos("RgbRelease") < pos("ir open"), "RgbRelease emitted before IR opens: {log:?}");
+        let ir_open = pos("ir open").expect("ir open event must be recorded");
+        let rgb_close = pos("rgb close").expect("rgb close event must be recorded");
+        let rgb_release = pos("RgbRelease").expect("RgbRelease event must be recorded");
+        assert!(rgb_close < ir_open, "RGB closes before IR opens: {log:?}");
+        assert!(rgb_release < ir_open, "RgbRelease emitted before IR opens: {log:?}");
         assert!(pos("lease check").is_some(), "lease checked before returning deferred batch: {log:?}");
         assert!(pos("ir close").is_none(), "IR owner stays open until caller drops it: {log:?}");
         assert!(pos("IrRelease").is_none(), "IrRelease not emitted before caller drops owner: {log:?}");

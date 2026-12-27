@@ -101,10 +101,12 @@ fn capture_cancellation_stops_warmup_after_a_completed_timeout_and_heartbeat() {
     });
     let control = CaptureControl::new(progress, Arc::new(move || cancelled.load(Ordering::SeqCst)));
     let mut stream = TrackedStream::new(SilentFrames(calls.clone()), test_rate_config(contracts::StreamRole::Rgb)).with_control(&control);
-    let result = warm_up_with("synthetic", || stream.next_discarded(), |_| {}, &control.progress);
+    let mut sleeps = 0usize;
+    let result = warm_up_with_control("synthetic", || stream.next_discarded(), |_| sleeps += 1, &control);
     assert!(matches!(result, Err(Error::Preempted(_))));
     assert_eq!(calls.load(Ordering::SeqCst), 1, "cancelled warmup must not spend another driver window");
     assert_eq!(reports.load(Ordering::SeqCst), 1, "completed timeout must still report watchdog progress");
+    assert_eq!(sleeps, 0, "cancelled warmup must not incur a retry sleep");
 }
 
 #[test]
@@ -135,4 +137,34 @@ fn capture_deadline_is_not_retried_as_a_driver_warmup_timeout() {
     assert!(matches!(result, Err(Error::DeadlineExpired)));
     assert_eq!(calls, 1, "expired request must not be retried as a driver timeout");
     assert_eq!(sleeps, 0);
+}
+
+#[test]
+fn warm_up_stream_stops_without_sleeping_when_cancelled_during_timeout_progress() {
+    struct SilentFrames(Arc<AtomicUsize>);
+    impl ValidatedStream for SilentFrames {
+        fn next_validated(&mut self) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ValidatedDequeueError::Io(std::io::ErrorKind::TimedOut.into()))
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = cancelled.clone();
+    let progress: Progress = Arc::new(move || cancel.store(true, Ordering::SeqCst));
+    let control = CaptureControl::new(progress, Arc::new(move || cancelled.load(Ordering::SeqCst)));
+    let mut stream = TrackedStream::new(SilentFrames(calls.clone()), test_rate_config(contracts::StreamRole::Rgb)).with_control(&control);
+    let mut sleeps = 0usize;
+    let result = warm_up_stream_tracking_parks_with_sleep(
+        "synthetic",
+        &mut stream,
+        &control.progress,
+        |_| sleeps += 1,
+    );
+    assert!(matches!(result, Err(Error::Preempted(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sleeps, 0,
+        "production warm_up_stream_tracking_parks must not sleep when cancelled during timeout progress"
+    );
 }

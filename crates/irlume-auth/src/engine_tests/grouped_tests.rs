@@ -1246,6 +1246,7 @@ fn rgb_only_sample(e: &mut Engine, score: f32) -> DeferredAssessment<PairIdentit
             score: 0.9,
             landmarks: [(0.0, 0.0); 5],
         },
+        rescue_mesh: None,
     });
     DeferredAssessment {
         assessment,

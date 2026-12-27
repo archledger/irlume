@@ -317,6 +317,7 @@ fn synthetic_identity(landmarks: Landmarks5) -> IdentityImage {
             score: 1.0,
             landmarks,
         },
+        rescue_mesh: None,
     }
 }
 

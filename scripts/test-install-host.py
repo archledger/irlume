@@ -216,6 +216,9 @@ class InstallHostTests(unittest.TestCase):
         dest_symlink: str | None = None,
         main_pid: str = "0",
         with_companion_ort: bool = True,
+        existing_unit_state_dir: str | None = None,
+        populate_legacy_state: bool = False,
+        populate_var_lib_state: bool = False,
     ):
         temp = tempfile.TemporaryDirectory(prefix="irlume-install-host-")
         self.addCleanup(temp.cleanup)
@@ -266,6 +269,20 @@ class InstallHostTests(unittest.TestCase):
             (fs / "usr/local/share/irlume").symlink_to(root)
         elif dest_symlink == "var_lib_irlume":
             (fs / "var/lib/irlume").symlink_to(root)
+
+        if existing_unit_state_dir is not None:
+            legacy_dir = root / existing_unit_state_dir
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            if populate_legacy_state:
+                (legacy_dir / "profiles.json").write_text('{"profiles":[]}\n')
+            (fs / "etc/systemd/system/irlumed.service").write_text(
+                "[Unit]\nDescription=legacy irlumed\n[Service]\n"
+                f'Environment="IRLUME_STATE_DIR={legacy_dir}"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            )
+        if populate_var_lib_state:
+            (fs / "var/lib/irlume").mkdir(parents=True, exist_ok=True)
+            (fs / "var/lib/irlume/profiles.json").write_text('{"profiles":[]}\n')
 
         calls_path = root / "calls.json"
         state_path = root / "state.json"
@@ -421,6 +438,39 @@ class InstallHostTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(needle, proc.stderr)
                 self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+    def test_refuses_stranding_non_empty_legacy_state_dir_until_migrated(self):
+        proc, fs, calls, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-home/.local/share/irlume",
+            populate_legacy_state=True,
+            populate_var_lib_state=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("would be stranded", proc.stderr)
+        self.assertIn("Migrate state manually", proc.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls)
+        # Original unit must remain untouched on refusal.
+        unit = (fs / "etc/systemd/system/irlumed.service").read_text()
+        self.assertIn("legacy-home/.local/share/irlume", unit)
+        self.assertNotIn('Environment="IRLUME_STATE_DIR=/var/lib/irlume"', unit)
+
+        # Once /var/lib/irlume contains migrated state, upgrade succeeds.
+        ok, fs_ok, calls_ok, state_ok = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-home/.local/share/irlume",
+            populate_legacy_state=True,
+            populate_var_lib_state=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn(
+            'Environment="IRLUME_STATE_DIR=/var/lib/irlume"\n',
+            (fs_ok / "etc/systemd/system/irlumed.service").read_text(),
+        )
+        self.assertEqual(state_ok["restarts"], 1)
+        self.assertIn(["systemctl", "daemon-reload"], calls_ok)
 
 
 if __name__ == "__main__":

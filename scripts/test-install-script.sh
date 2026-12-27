@@ -594,8 +594,21 @@ printf 'dpkg-query %s\n' "$*" >> "$TEST_LOG"
 case "${TEST_APT:-}" in
   early_HUP|early_INT|early_TERM)
     sig=${TEST_APT#early_}
-    # The command substitution owns our parent; its parent is the script's shell.
-    kill -s "$sig" "$(awk '{print $4}' "/proc/$PPID/stat")"
+    # Walk upward from $PPID to the outermost ancestor running $TEST_DIR/install.sh:
+    # dash execs a single simple command inside $(...) directly (so $PPID is install.sh),
+    # whereas bash forks a command-substitution subshell carrying the same cmdline.
+    pid="$PPID"
+    target=""
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ -r "/proc/$pid/cmdline" ]; do
+      if grep -aqF -- "$TEST_DIR/install.sh" "/proc/$pid/cmdline" 2>/dev/null; then
+        target="$pid"
+      elif [ -n "$target" ]; then
+        break
+      fi
+      pid="$(awk -F ')' '{ split($NF, a, " "); print a[2] }' "/proc/$pid/stat" 2>/dev/null || true)"
+    done
+    [ -n "$target" ] || exit 94
+    kill -s "$sig" "$target"
     sleep 1
     ;;
 esac

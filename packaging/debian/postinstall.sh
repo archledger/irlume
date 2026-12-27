@@ -34,45 +34,74 @@ case "${1:-}" in
             # rule yet.
             systemd-tmpfiles --create irlume.conf || true
         fi
-        # Enable + start ONLY on first configure ($2 empty) against a live
-        # systemd root. On an upgrade, re-enabling would override a unit the
-        # user deliberately disabled; try-restart below picks up the new
-        # binary/unit for a running daemon and is a no-op for a stopped one.
-        if [ -z "${2:-}" ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
-            # The socket first: see packaging/systemd/irlumed.socket (#244).
-            systemctl enable --now irlumed.socket irlumed.service 2>/dev/null || true
-            # Watches greeter PAM files and re-applies irlume wiring after a
-            # distro update strips it. Self-gates on the login.wired marker, so
-            # it stays idle until `irlume login enable` runs.
-            systemctl enable --now irlume-reconcile.path 2>/dev/null || true
-            # Backstop: the path unit does not see a file replaced by rename.
-            systemctl enable --now irlume-reconcile.timer 2>/dev/null || true
-            # The .service runs at boot + on PAM change; --now runs one
-            # reconcile so an upgrade adopts an already-wired install into the
-            # self-heal marker and a same-transaction strip is re-applied.
-            # Self-gates; no-op on a fresh box.
-            systemctl enable --now irlume-reconcile.service 2>/dev/null || true
+        # Enable units ONLY on first configure ($2 empty). On a live systemd
+        # root, enable --now also starts them; on an offline/chroot/DPKG_ROOT
+        # root, enable persistently without starting or touching live services.
+        # On an upgrade, re-enabling would override a unit the user deliberately
+        # disabled; try-restart below picks up the new binary/unit for a running
+        # daemon and is a no-op for a stopped one.
+        if [ -z "${2:-}" ] && command -v systemctl >/dev/null 2>&1; then
+            if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+                # The socket first: see packaging/systemd/irlumed.socket (#244).
+                systemctl enable --now irlumed.socket irlumed.service 2>/dev/null || true
+                # Watches greeter PAM files and re-applies irlume wiring after a
+                # distro update strips it. Self-gates on the login.wired marker, so
+                # it stays idle until `irlume login enable` runs.
+                systemctl enable --now irlume-reconcile.path 2>/dev/null || true
+                # Backstop: the path unit does not see a file replaced by rename.
+                systemctl enable --now irlume-reconcile.timer 2>/dev/null || true
+                # The .service runs at boot + on PAM change; --now runs one
+                # reconcile so an upgrade adopts an already-wired install into the
+                # self-heal marker and a same-transaction strip is re-applied.
+                # Self-gates; no-op on a fresh box.
+                systemctl enable --now irlume-reconcile.service 2>/dev/null || true
+            elif [ -z "${DPKG_ROOT:-}" ]; then
+                systemctl enable irlumed.socket irlumed.service 2>/dev/null || true
+                systemctl enable irlume-reconcile.path 2>/dev/null || true
+                systemctl enable irlume-reconcile.timer 2>/dev/null || true
+                systemctl enable irlume-reconcile.service 2>/dev/null || true
+            else
+                systemctl --root="$DPKG_ROOT" enable irlumed.socket irlumed.service 2>/dev/null || true
+                systemctl --root="$DPKG_ROOT" enable irlume-reconcile.path 2>/dev/null || true
+                systemctl --root="$DPKG_ROOT" enable irlume-reconcile.timer 2>/dev/null || true
+                systemctl --root="$DPKG_ROOT" enable irlume-reconcile.service 2>/dev/null || true
+            fi
         fi
         # The timer is NEW in 0.7.0. Arm it once on first install or an upgrade
         # from before that release, recorded by a marker so a later disable is
         # respected. A newer install from another package lane can lack this
         # marker despite already having the timer; its absence alone must not
-        # undo an admin choice.
+        # undo an admin choice. Only record the marker when systemctl actually
+        # enabled the timer (never when systemctl is absent or fails).
         state_dir="${DPKG_ROOT:-}/var/lib/irlume"
         if [ ! -e "${state_dir}/.reconcile-timer-armed" ] &&
-            { [ -z "${2:-}" ] || dpkg --compare-versions "$2" lt 0.7.0; }; then
-            if [ -z "${DPKG_ROOT:-}" ]; then
-                # /var/lib is system-owned and already exists; only the leaf is ours.
-                # shellcheck disable=SC2174
-                mkdir -p -m 0700 /var/lib/irlume
-                if [ -d /run/systemd/system ]; then
-                    systemctl enable --now irlume-reconcile.timer 2>/dev/null || true
+            { [ -z "${2:-}" ] || dpkg --compare-versions "$2" lt 0.7.0; } &&
+            command -v systemctl >/dev/null 2>&1; then
+            timer_enabled=0
+            if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+                if systemctl enable --now irlume-reconcile.timer 2>/dev/null; then
+                    timer_enabled=1
                 fi
-                : > /var/lib/irlume/.reconcile-timer-armed
+            elif [ -z "${DPKG_ROOT:-}" ]; then
+                if systemctl enable irlume-reconcile.timer 2>/dev/null; then
+                    timer_enabled=1
+                fi
             else
-                # shellcheck disable=SC2174
-                mkdir -p -m 0700 "${DPKG_ROOT}/var/lib/irlume"
-                : > "${DPKG_ROOT}/var/lib/irlume/.reconcile-timer-armed"
+                if systemctl --root="$DPKG_ROOT" enable irlume-reconcile.timer 2>/dev/null; then
+                    timer_enabled=1
+                fi
+            fi
+            if [ "$timer_enabled" -eq 1 ]; then
+                if [ -z "${DPKG_ROOT:-}" ]; then
+                    # /var/lib is system-owned and already exists; only the leaf is ours.
+                    # shellcheck disable=SC2174
+                    mkdir -p -m 0700 /var/lib/irlume
+                    : > /var/lib/irlume/.reconcile-timer-armed
+                else
+                    # shellcheck disable=SC2174
+                    mkdir -p -m 0700 "${DPKG_ROOT}/var/lib/irlume"
+                    : > "${DPKG_ROOT}/var/lib/irlume/.reconcile-timer-armed"
+                fi
             fi
         fi
         # Run one reconcile on UPGRADE too. The block above is fresh-install

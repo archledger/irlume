@@ -86,6 +86,40 @@ if [[ -e "$ORT_COMPANION" || -L "$ORT_COMPANION" ]]; then
     fi
 fi
 
+# Refuse to silently strand enrollments or sealed keyring tokens if an existing
+# unit points at a non-empty legacy IRLUME_STATE_DIR (such as ~/.local/share/irlume)
+# while /var/lib/irlume does not yet hold migrated state.
+existing_state_dir=""
+if [[ -f /etc/systemd/system/irlumed.service && ! -L /etc/systemd/system/irlumed.service ]]; then
+    existing_state_dir="$(
+        sed -nE \
+            -e 's/^[[:space:]]*Environment="IRLUME_STATE_DIR=([^"]+)"[[:space:]]*$/\1/p' \
+            -e 's/^[[:space:]]*Environment=IRLUME_STATE_DIR=([^[:space:]]+)[[:space:]]*$/\1/p' \
+            /etc/systemd/system/irlumed.service | tail -n 1
+    )"
+    existing_state_dir="${existing_state_dir%/}"
+fi
+if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]]; then
+    if [[ -d "$existing_state_dir" ]] \
+       && [[ -n "$(ls -A "$existing_state_dir" 2>/dev/null || true)" ]] \
+       && { [[ ! -d /var/lib/irlume ]] || [[ -z "$(ls -A /var/lib/irlume 2>/dev/null || true)" ]]; }; then
+        cat >&2 <<EOF
+refusing to switch IRLUME_STATE_DIR from existing non-empty state directory
+  $existing_state_dir
+to /var/lib/irlume because existing enrollments or keyring tokens would be stranded.
+
+Migrate state manually before re-running scripts/install-host.sh:
+  1. Stop the daemon:            sudo systemctl stop irlumed.service
+  2. Inspect for symlinks:       sudo find "$existing_state_dir" -type l
+  3. Create /var/lib/irlume:     sudo install -d -m0700 -o root -g root /var/lib/irlume
+  4. Copy regular state files:   sudo cp -a --no-dereference "$existing_state_dir"/. /var/lib/irlume/
+  5. Verify ownership/mode:      sudo chown -R root:root /var/lib/irlume && sudo chmod 0700 /var/lib/irlume
+  6. Re-run scripts/install-host.sh --ort <path-to-libonnxruntime.so.X.Y.Z>
+EOF
+        exit 1
+    fi
+fi
+
 # Stage ONNX Runtime and model weights into root-owned 0755/0644 storage under
 # /usr/local/share/irlume so the root daemon never loads from a user-writable
 # checkout or build directory.

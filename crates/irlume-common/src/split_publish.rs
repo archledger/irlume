@@ -340,12 +340,14 @@ fn sweep_dir(dir: &Path, referenced: Option<u64>) -> std::io::Result<()> {
     if let Some(max_orphan) = orphans.iter().map(|(n, _)| *n).max() {
         let existing = read_high_water_io(dir)?;
         let next_high_water = existing.map_or(max_orphan, |hw| hw.max(max_orphan));
-        if existing != Some(next_high_water) {
-            crate::write_0600_atomic(
-                &dir.join(HIGH_WATER_FILE),
-                format!("{next_high_water}\n").as_bytes(),
-            )?;
-        }
+        // Always rewrite and fsync .high-water before deleting orphans: if a
+        // prior rename succeeded without a durable directory fsync, the value
+        // on disk can already equal `next_high_water` while still lacking
+        // durability.
+        crate::write_0600_atomic(
+            &dir.join(HIGH_WATER_FILE),
+            format!("{next_high_water}\n").as_bytes(),
+        )?;
         for (_, path) in orphans {
             let _ = std::fs::remove_file(path);
         }
@@ -364,15 +366,20 @@ fn retain_only(dir: &Path, keep: &[u64]) {
 }
 
 /// The daemon-start sweep: writer temporaries and unreferenced generations
-/// above the reference, under the writer lock.
+/// above the reference, under a non-blocking writer lock.
 ///
 /// Returns `Ok(())` without creating the config directory or lock sidecar when
-/// the generation directory does not exist yet.
+/// the generation directory does not exist yet. Uses a non-blocking lock so
+/// daemon startup never stalls model readiness if another privileged writer
+/// holds `cameras.conf.lock`; when contended, returns `WouldBlock` and cleanup
+/// retries at the next split publication (ADR-0032 §4.1.5).
 ///
 /// # Errors
-/// When the lock cannot be taken, the high-water marker is unreadable or
-/// cannot be persisted before deleting orphan generations, or the generation
-/// directory path is not a real directory or its metadata cannot be checked.
+/// `ErrorKind::WouldBlock` when another writer currently holds the config lock,
+/// or any error when the lock file cannot be opened, the high-water marker is
+/// unreadable or cannot be persisted before deleting orphan generations, or the
+/// generation directory path is not a real directory or its metadata cannot be
+/// checked.
 pub fn sweep_split_artifacts() -> std::io::Result<()> {
     let dir = generation_dir();
     match std::fs::symlink_metadata(&dir) {
@@ -386,7 +393,12 @@ pub fn sweep_split_artifacts() -> std::io::Result<()> {
             ));
         }
     }
-    let _guard = config::lock_exclusive(config::CAMERAS_CONF)?;
+    let Some(_guard) = config::try_lock_exclusive(config::CAMERAS_CONF)? else {
+        return Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            "cameras.conf lock is currently held by another writer",
+        ));
+    };
     let referenced = split_keys_in(&config::observe_camera_conf()).map(|(g, _, _)| g);
     sweep_dir(&dir, referenced)
 }
@@ -449,13 +461,14 @@ pub fn publish_split(
             .max();
         if let Some(dropped) = dropped_max {
             let next_hw = high_water.map_or(dropped, |hw| hw.max(dropped));
-            if high_water != Some(next_hw) {
-                crate::write_0600_atomic(
-                    &dir.join(HIGH_WATER_FILE),
-                    format!("{next_hw}\n").as_bytes(),
-                )
-                .map_err(PublishError::Io)?;
-            }
+            // Always rewrite and fsync .high-water before unlinking dropped
+            // generations so a previously visible-but-undurable marker cannot
+            // bypass durability.
+            crate::write_0600_atomic(
+                &dir.join(HIGH_WATER_FILE),
+                format!("{next_hw}\n").as_bytes(),
+            )
+            .map_err(PublishError::Io)?;
         }
         config::publish_kv_changes(
             config::CAMERAS_CONF,
@@ -1858,6 +1871,28 @@ mod tests {
             decoy_temp.exists(),
             "sweep must never follow a symlinked split-pairs directory"
         );
+        drop(env);
+    }
+
+    #[test]
+    fn sweep_split_artifacts_returns_would_block_when_lock_is_held() {
+        let env = env();
+        let dir = env.dir.join(GENERATION_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(".9.conf.tmp.1.0");
+        std::fs::write(&temp, b"in-flight").unwrap();
+
+        let _lock = config::lock_exclusive(config::CAMERAS_CONF).expect("hold config lock");
+        let err = sweep_split_artifacts().expect_err("contended sweep must return WouldBlock");
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert!(
+            temp.exists(),
+            "contended startup sweep must leave files untouched for the active writer"
+        );
+        drop(_lock);
+
+        sweep_split_artifacts().expect("uncontended sweep succeeds");
+        assert!(!temp.exists(), "temp file swept once lock is released");
         drop(env);
     }
 }

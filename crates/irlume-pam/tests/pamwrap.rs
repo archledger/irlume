@@ -116,15 +116,7 @@ impl Harness {
             return None;
         }
 
-        // Keep the socket under /tmp when TMPDIR is deep: sun_path caps a Unix
-        // socket path at 108 bytes and CI/scratch TMPDIRs can exceed it.
-        let base = std::env::temp_dir();
-        let base = if base.as_os_str().len() > 60 {
-            PathBuf::from("/tmp")
-        } else {
-            base
-        };
-        let root = base.join(format!("irlume-pamwrap-{}-{name}", std::process::id()));
+        let root = short_temp_dir().join(format!("irlume-pamwrap-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let service_dir = root.join("services");
         std::fs::create_dir_all(&service_dir).unwrap();
@@ -6462,9 +6454,21 @@ fn pamwrap_bounded_run_ends_a_fixture_that_never_exits_with_its_child() {
     assert_fixture_stopped(leader, child);
 }
 
+/// Keep Unix socket test directories under `/tmp` when `TMPDIR` is deep:
+/// `sun_path` caps a Unix socket path at 108 bytes and CI/scratch `TMPDIR`s
+/// can exceed it.
+fn short_temp_dir() -> PathBuf {
+    let base = std::env::temp_dir();
+    if base.as_os_str().len() > 60 {
+        PathBuf::from("/tmp")
+    } else {
+        base
+    }
+}
+
 #[test]
 fn mock_server_records_request_before_responder_panic_and_propagates_it() {
-    let dir = std::env::temp_dir().join(format!("irlume-pam-mock-panic-{}", std::process::id()));
+    let dir = short_temp_dir().join(format!("irlume-pam-mock-panic-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("daemon.sock");
@@ -6514,7 +6518,7 @@ fn mock_server_records_request_before_responder_panic_and_propagates_it() {
 
 #[test]
 fn mock_servers_terminate_threads_and_release_fds_across_repeated_lifecycles() {
-    let dir = std::env::temp_dir().join(format!("irlume-pam-mock-reap-{}", std::process::id()));
+    let dir = short_temp_dir().join(format!("irlume-pam-mock-reap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("daemon.sock");

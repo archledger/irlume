@@ -19,12 +19,19 @@ fn luma(r: u8, g: u8, b: u8) -> f32 {
 const MAX_LUMA_GAIN: f32 = 8.0;
 
 /// Rescale each RGB pixel so its luma becomes `new_y[i]`, preserving hue.
+/// Caps per-pixel gain by RGB channel headroom (`255 / max(r, g, b)`) so bright
+/// channels never clip independently and twist the pixel's hue.
 fn apply_luma_map(chip: &mut [u8], new_y: &[f32]) {
     for (i, px) in chip.chunks_exact_mut(3).enumerate() {
+        let max_ch = px[0].max(px[1]).max(px[2]);
+        if max_ch == 0 {
+            continue;
+        }
         let y = luma(px[0], px[1], px[2]).max(1.0);
-        let gain = (new_y[i] / y).clamp(0.0, MAX_LUMA_GAIN);
+        let headroom = 255.0 / f32::from(max_ch);
+        let gain = (new_y[i] / y).clamp(0.0, MAX_LUMA_GAIN.min(headroom));
         for pc in px.iter_mut() {
-            *pc = ((*pc as f32) * gain).round().clamp(0.0, 255.0) as u8;
+            *pc = (f32::from(*pc) * gain).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -176,28 +183,28 @@ mod tests {
         assert!(c[0] > 40, "gamma>1 should brighten dark pixel: {}", c[0]);
     }
 
+    fn hue_degrees(r: u8, g: u8, b: u8) -> f32 {
+        let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let delta = max - min;
+        assert!(delta > 0.0, "expected non-gray RGB pixel");
+        let raw = if (max - rf).abs() < f32::EPSILON {
+            60.0 * (((gf - bf) / delta) % 6.0)
+        } else if (max - gf).abs() < f32::EPSILON {
+            60.0 * (((bf - rf) / delta) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / delta) + 4.0)
+        };
+        if raw < 0.0 {
+            raw + 360.0
+        } else {
+            raw
+        }
+    }
+
     #[test]
     fn gamma_preserves_hue_on_non_gray_rgb() {
-        fn hue_degrees(r: u8, g: u8, b: u8) -> f32 {
-            let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
-            let max = rf.max(gf).max(bf);
-            let min = rf.min(gf).min(bf);
-            let delta = max - min;
-            assert!(delta > 0.0, "expected non-gray RGB pixel");
-            let raw = if (max - rf).abs() < f32::EPSILON {
-                60.0 * (((gf - bf) / delta) % 6.0)
-            } else if (max - gf).abs() < f32::EPSILON {
-                60.0 * (((bf - rf) / delta) + 2.0)
-            } else {
-                60.0 * (((rf - gf) / delta) + 4.0)
-            };
-            if raw < 0.0 {
-                raw + 360.0
-            } else {
-                raw
-            }
-        }
-
         let mut px = [64u8, 32, 16];
         let before_hue = hue_degrees(px[0], px[1], px[2]);
         gamma(&mut px, 2.2);
@@ -209,6 +216,19 @@ mod tests {
         assert!(
             (after_hue - before_hue).abs() < 1.0,
             "gamma must preserve hue on non-gray RGB: before={before_hue:.2} deg, after={after_hue:.2} deg, px={px:?}"
+        );
+    }
+
+    #[test]
+    fn gamma_preserves_hue_at_clipping_boundary() {
+        let mut px = [240u8, 206, 171];
+        let before_hue = hue_degrees(px[0], px[1], px[2]);
+        gamma(&mut px, 2.2);
+        let after_hue = hue_degrees(px[0], px[1], px[2]);
+        assert_eq!(px, [255, 219, 182]);
+        assert!(
+            (after_hue - before_hue).abs() < 1.0,
+            "gamma must cap gain at RGB headroom to avoid clipping hue shift: before={before_hue:.2} deg, after={after_hue:.2} deg, px={px:?}"
         );
     }
 

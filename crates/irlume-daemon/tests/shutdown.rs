@@ -342,8 +342,10 @@ fn the_socket_is_connectable_before_startup_finishes() {
 
     let first_reply_at =
         first_reply_at.expect("socket never accepted a Ping within 30s of daemon start (#244)");
+    // Model loading alone is over a second on every measured machine, so a bind
+    // moved after startup work cannot answer its first Ping this early.
     assert!(
-        first_reply_at < Duration::from_secs(5),
+        first_reply_at < Duration::from_secs(1),
         "socket took {first_reply_at:?} to answer its first Ping; early bind should serve \
          clients promptly before slow model loading finishes (#244)"
     );

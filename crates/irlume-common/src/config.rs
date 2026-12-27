@@ -270,6 +270,20 @@ pub struct ConfigLock {
     _file: std::fs::File,
 }
 
+fn open_lock_file(file: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = config_path(&format!("{file}.lock"));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+}
+
 /// Take the writer lock for `file` (blocking until free).
 ///
 /// Guards a read-decide-write window against other PROCESSES: `write_kv`'s
@@ -283,22 +297,35 @@ pub struct ConfigLock {
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn lock_exclusive(file: &str) -> std::io::Result<ConfigLock> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = config_path(&format!("{file}.lock"));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)?;
+    let f = open_lock_file(file)?;
     // SAFETY: flock on an owned, open fd; no memory is handed to the kernel.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(ConfigLock { _file: f })
+}
+
+/// Try to take the writer lock for `file` without blocking.
+///
+/// Returns `Ok(None)` immediately when another writer holds the lock. Useful
+/// on startup or best-effort maintenance paths that must not stall waiting on
+/// a contended config lock.
+///
+/// # Errors
+/// When the config directory or sidecar lock file cannot be created or opened,
+/// or when `flock(2)` fails with an error other than `WouldBlock`.
+pub fn try_lock_exclusive(file: &str) -> std::io::Result<Option<ConfigLock>> {
+    use std::os::fd::AsRawFd;
+    let f = open_lock_file(file)?;
+    // SAFETY: flock on an owned, open fd; no memory is handed to the kernel.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(ConfigLock { _file: f }))
 }
 
 /// What one read of a config key established. `Absent` and `Unknown` are
@@ -2479,6 +2506,29 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("dropping the guard must release the lock");
         contender.join().unwrap();
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_lock_exclusive_returns_none_while_held_and_acquires_after_drop() {
+        let _g = testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-cfg-trylock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        let first = lock_exclusive("cameras.conf").unwrap();
+        assert!(
+            try_lock_exclusive("cameras.conf").unwrap().is_none(),
+            "non-blocking try_lock_exclusive must return Ok(None) while lock is held"
+        );
+        drop(first);
+        assert!(
+            try_lock_exclusive("cameras.conf").unwrap().is_some(),
+            "non-blocking try_lock_exclusive must acquire once the holder drops the lock"
+        );
 
         std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);

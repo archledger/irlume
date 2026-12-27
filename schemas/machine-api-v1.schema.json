@@ -1080,7 +1080,7 @@
           ]
         },
         "read_error": {
-          "description": "Present only when the surface exists on disk but could not be read cleanly as UTF-8: `non-utf8` (inspected lossily and byte-scanned for pam_irlume) or `unreadable` (I/O failure or dangling override symlink). Absent when cleanly readable or absent.",
+          "description": "Present only when the surface exists on disk but could not be read cleanly as UTF-8: `non-utf8` (inspected lossily for face or keyring authentication rules, excluding reseal-only rules) or `unreadable` (I/O failure, dangling override symlink, non-regular file, or oversized stack; treat `wired: false` as an inspection failure rather than confirmed absence of wiring). Absent, never null, when cleanly readable or absent.",
           "enum": [
             "non-utf8",
             "unreadable"

@@ -951,6 +951,7 @@ impl App {
             }
         }
         self.retire_obsolete_quit_confirm();
+        self.apply_pending_handoff();
         self.poll_reconnect(now);
         self.expire_observations(now);
         self.prune_expired_toasts();
@@ -1144,6 +1145,9 @@ impl App {
                 #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
                 unsafe {
                     libc::signal(libc::SIGINT, old_int);
+                }
+                if self.quit {
+                    break;
                 }
                 *terminal = ratatui::init();
                 modes.resume(!self.mouse_select);
@@ -1606,7 +1610,11 @@ impl App {
     pub(super) fn run_suspended(&mut self, s: Suspend) {
         let toast_seq = self.toast_seq;
         self.run_suspended_action(s);
-        eprint!("\nPress Enter to return to the TUI… ");
+        if self.quit {
+            eprint!("\nPress Enter to exit… ");
+        } else {
+            eprint!("\nPress Enter to return to the TUI… ");
+        }
         let _ = std::io::Write::flush(&mut std::io::stderr());
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -1937,8 +1945,11 @@ impl App {
             // does the teardown (un-wire PAM, stop daemon, wipe data) as root
             // and prints the package-removal command.
             Suspend::Uninstall => {
-                self.sudo_step("uninstall irlume", &["irlume", "uninstall", "--yes"]);
-                self.quit = true; // irlume is being removed; leave the TUI after
+                if self.sudo_step_ok("uninstall irlume", &["irlume", "uninstall", "--yes"]) {
+                    self.quit = true; // irlume was removed; leave the TUI after confirmed success
+                }
+                // On failure, `sudo_step_ok` already refreshed post-sudo state and raised
+                // the error modal, and `refresh_after_suspend` refreshes on return to the TUI.
             }
             // enable + restart: `enable` makes the unit survive reboots (fresh
             // installs ship disabled under distro preset policy) and `restart`
@@ -2106,26 +2117,68 @@ impl App {
 
     /// Serves pending handoff connections from the single-instance guard's
     /// listener. One message per connection, navigate-only vocabulary,
-    /// same-uid peers only.
+    /// same-uid peers only. Also applies any previously deferred handoff
+    /// destination once foreground sheets, prompts, or confirmations close.
     pub(super) fn drain_handoff(&mut self) {
-        let Some(listener) = self.handoff_listener.take() else {
-            return;
-        };
-        // Lazy so every install site (run, tests) needs no ordering
-        // agreement; repeated calls are cheap no-ops.
-        let _ = listener.set_nonblocking(true);
-        loop {
-            let Ok((stream, _)) = listener.accept() else {
-                break; // EWOULDBLOCK: nothing pending
-            };
-            self.serve_handoff(stream);
+        if let Some(listener) = self.handoff_listener.take() {
+            // Lazy so every install site (run, tests) needs no ordering
+            // agreement; repeated calls are cheap no-ops.
+            let _ = listener.set_nonblocking(true);
+            loop {
+                let Ok((stream, _)) = listener.accept() else {
+                    break; // EWOULDBLOCK: nothing pending
+                };
+                self.serve_handoff(stream);
+            }
+            self.handoff_listener = Some(listener);
         }
-        self.handoff_listener = Some(listener);
+        self.apply_pending_handoff();
+    }
+
+    fn apply_handoff_screen(&mut self, screen: usize) {
+        self.pending_handoff = None;
+        if Self::is_advanced_only_screen(screen) && !self.advanced {
+            self.enable_session_advanced();
+        }
+        if !self.visible.contains(&screen) {
+            let label = launch::page_name(screen).unwrap_or("?");
+            let reason = self.hidden_section_reason(screen);
+            self.log(
+                '·',
+                format!("another irlume launch requested {label}, but {reason}"),
+            );
+            return;
+        }
+        self.show_help = false;
+        self.show_live = false;
+        self.more_actions = None;
+        self.sections = None;
+        self.activity_history_open = false;
+        self.enter_screen(screen);
+        self.log(
+            '·',
+            format!(
+                "another irlume launch switched to {}",
+                launch::page_name(screen).unwrap_or("?")
+            ),
+        );
+    }
+
+    /// Apply a deferred second-instance handoff navigation once no foreground
+    /// camera sheet, operation, enrollment, prompt, or confirmation owns the UI.
+    pub(super) fn apply_pending_handoff(&mut self) {
+        if self.handoff_navigation_deferred() {
+            return;
+        }
+        if let Some(screen) = self.pending_handoff.take() {
+            self.apply_handoff_screen(screen);
+        }
     }
 
     /// One accepted handoff connection: check the peer's credentials, read
-    /// one bounded message, navigate if it parses. Never errors: a bad or
-    /// unreadable peer is dropped, the TUI keeps running.
+    /// one bounded message, navigate if it parses (or defer if a foreground
+    /// camera sheet, prompt, or confirmation currently owns the UI). Never
+    /// errors: a bad or unreadable peer is dropped, the TUI keeps running.
     pub(super) fn serve_handoff(&mut self, mut stream: std::os::unix::net::UnixStream) {
         use std::io::Read;
         if !launch::stream_peer_is_self(&stream) {
@@ -2151,17 +2204,19 @@ impl App {
         };
         match launch::parse_handoff(message) {
             Some(launch::Navigation::Goto(screen)) => {
-                if Self::is_advanced_only_screen(screen) && !self.advanced {
-                    self.enable_session_advanced();
+                if self.handoff_navigation_deferred() {
+                    self.pending_handoff = Some(screen);
+                    self.log(
+                        '·',
+                        format!(
+                            "another irlume launch requested {}; waiting for current sheet or dialog to finish",
+                            launch::page_name(screen).unwrap_or("?")
+                        ),
+                    );
+                } else {
+                    self.pending_handoff = None;
+                    self.apply_handoff_screen(screen);
                 }
-                self.enter_screen(screen);
-                self.log(
-                    '·',
-                    format!(
-                        "another irlume launch switched to {}",
-                        launch::page_name(screen).unwrap_or("?")
-                    ),
-                );
             }
             Some(launch::Navigation::Focus) | None => {}
         }

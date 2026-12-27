@@ -45,6 +45,13 @@ if [[ -e "$target" || -L "$target" ]]; then
     exit 1
 fi
 
+readonly CARGO_TARGET="x86_64-unknown-linux-gnu"
+CARGO_RELEASE_DIR="$REPO/target/$CARGO_TARGET/release"
+if [[ -n "${CARGO_BUILD_TARGET:-}" && "$CARGO_BUILD_TARGET" != "$CARGO_TARGET" ]]; then
+    echo "refusing: unsupported CARGO_BUILD_TARGET=$CARGO_BUILD_TARGET (expected $CARGO_TARGET)" >&2
+    exit 1
+fi
+
 if [[ -n "$donor" ]]; then
     # Only the Hybrid runtime files and models-v2 weights come from the signed
     # 0.20.0 release. Keep the donor path out of the checksum manifest.
@@ -73,14 +80,17 @@ if [[ -n "$donor" ]]; then
     if [[ "$mode" == capable ]]; then
         features=(--features irlume-daemon/litert-backend)
     fi
-    # The packaging manifest consumes this checkout's target directory.
-    CARGO_TARGET_DIR="$REPO/target" cargo build --offline --release --locked "${features[@]}"
+    # Bind Cargo's target directory and triple explicitly so neither
+    # CARGO_TARGET_DIR nor CARGO_BUILD_TARGET / build.target can leave
+    # nfpm.yaml packaging stale flat target/release/ binaries.
+    CARGO_TARGET_DIR="$REPO/target" cargo build --offline --release --locked --target "$CARGO_TARGET" "${features[@]}"
 else
     # Real model weights (from the models-v2 release, not Git LFS).
     bash "$REPO/scripts/fetch-models.sh"
-    # Bind Cargo output explicitly so an inherited CARGO_TARGET_DIR cannot
-    # redirect compilation while nfpm.yaml collects stale binaries from target/.
-    CARGO_TARGET_DIR="$REPO/target" cargo build --release --locked
+    # Bind Cargo's target directory and triple explicitly so neither
+    # CARGO_TARGET_DIR nor CARGO_BUILD_TARGET / build.target can redirect
+    # compilation while nfpm.yaml collects stale binaries from target/.
+    CARGO_TARGET_DIR="$REPO/target" cargo build --release --locked --target "$CARGO_TARGET"
 fi
 
 # The libc6 floor declared in nfpm.yaml must cover what every shipped Rust
@@ -98,7 +108,7 @@ RUST_ARTIFACTS=(
   irlume-gkr-unlock
   irlume-password-verify
 )
-nfpm_artifacts="$(sed -n 's|^[[:space:]]*-[[:space:]]*src:[[:space:]]*\.\./\.\./target/release/\([^[:space:]]*\)$|\1|p' "$REPO/packaging/debian/nfpm.yaml" | sort -u)"
+nfpm_artifacts="$(sed -n "s|^[[:space:]]*-[[:space:]]*src:[[:space:]]*\\.\\./\\.\\./target/${CARGO_TARGET}/release/\\([^[:space:]]*\\)\$|\\1|p" "$REPO/packaging/debian/nfpm.yaml" | sort -u)"
 checked_artifacts="$(printf '%s\n' "${RUST_ARTIFACTS[@]}" | sort -u)"
 if [ "$nfpm_artifacts" != "$checked_artifacts" ]; then
   echo "glibc floor check inventory disagrees with packaging/debian/nfpm.yaml" >&2
@@ -106,7 +116,7 @@ if [ "$nfpm_artifacts" != "$checked_artifacts" ]; then
 fi
 objdump_paths=()
 for artifact in "${RUST_ARTIFACTS[@]}"; do
-  objdump_paths+=("$REPO/target/release/$artifact")
+  objdump_paths+=("$CARGO_RELEASE_DIR/$artifact")
 done
 actual="$(objdump -T "${objdump_paths[@]}" \
   | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1)"
@@ -123,7 +133,9 @@ if [[ -n "$donor" ]]; then
     mv "$STAGE/donor/usr/share/irlume/tflite/libtensorflowlite_c.so" "$STAGE/tflite/lib/"
     mv "$STAGE/donor/usr/share/irlume/tflite/"{LICENSE.tensorflow,PROVENANCE} "$STAGE/tflite/"
 else
-rm -rf "$STAGE"; mkdir -p "$STAGE"
+rm -rf -- "$STAGE"
+mkdir -m 0700 "$STAGE"
+cleanup+=("$STAGE")
 # Bundle onnxruntime.
 if [ "$ORT_VER" = 1.32.0 ]; then
   ort_url="https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ORT_VER}-linux-x64/onnxruntime-linux-x64-${ORT_VER}.tgz"
@@ -185,7 +197,7 @@ partial="$STAGE/irlume.deb"
 cleanup+=("$partial")
 if [[ "$mode" == capable ]]; then
     # Strip only the copy that nFPM will package; leave the Cargo output alone.
-    install -m 0755 "$REPO/target/release/irlumed" "$STAGE/irlumed"
+    install -m 0755 "$CARGO_RELEASE_DIR/irlumed" "$STAGE/irlumed"
     strip --strip-unneeded "$STAGE/irlumed"
     hash() { sha256sum < "$1" | cut -d ' ' -f1; }
     receipt="$STAGE/backend-activation-v1.json"
@@ -195,7 +207,7 @@ EOF
     capability="irlume-backend-activation-v1-$(hash "$receipt")"
     sed -e "/^contents:\$/i provides:\\n  - $capability\\n" \
         -e '/^contents:$/r capable-base-contents.yaml' \
-        -e 's@src: ../../target/release/irlumed$@src: ../../.deb-staging/irlumed@' \
+        -e "s@src: ../../target/${CARGO_TARGET}/release/irlumed\$@src: ../../.deb-staging/irlumed@" \
         nfpm.yaml > "$STAGE/nfpm-capable.yaml"
     (umask 022; nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$partial")
 else

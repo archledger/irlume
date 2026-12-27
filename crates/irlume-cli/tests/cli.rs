@@ -122,7 +122,7 @@ impl Sandbox {
         self.fake_tool(
             "getent",
             &format!(
-                "[ \"$*\" = \"passwd tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
+                "[ \"$*\" = \"passwd -- tester\" ] || exit 2\nprintf '%s\\n' 'tester:x:4242:4242::{}:/bin/sh'",
                 home.display()
             ),
         );
@@ -1189,7 +1189,12 @@ fn a_dangling_user_flag_never_reaches_the_daemon() {
 
 #[test]
 fn doctor_json_keeps_system_probe_output_private() {
-    for (exit, enabled_exit, expected_state) in [(0, 0, "pass"), (1, 0, "warn"), (1, 1, "warn")] {
+    for (exit, enabled_exit, expected_state) in [
+        (0, 0, "pass"),
+        (3, 0, "warn"),
+        (3, 1, "warn"),
+        (1, 0, "unknown"),
+    ] {
         let sb = Sandbox::new(&format!("doctor-quiet-probes-{exit}-{enabled_exit}"));
         let pam = sb.path("pam");
         let vendor = sb.path("vendor-pam");
@@ -3868,8 +3873,19 @@ fn keyring_arm_asks_for_the_login_password_where_oo7_provides_secrets() {
                 _ => Response::Error("unexpected request".into()),
             });
             let args = [command, &["--user", "tester"][..]].concat();
-            let (code, out, err) =
-                run_stdin(with_session_bus(&mut sb.cmd_with_fakes(&args)), "hunter2\n");
+            let mut cmd = support::isolated_user_command(
+                &sb.root,
+                BIN,
+                &args,
+                &["busctl", "getent"],
+                &sb.hidden,
+                &[],
+            );
+            cmd.env("IRLUME_SOCKET", sock(&sb))
+                .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
+                .env("IRLUME_KWALLET_INIT", sb.path("wallet-salt-helper"))
+                .env("IRLUME_PCRLOCK_JSON", sb.path("no-pcrlock.json"));
+            let (code, out, err) = run_stdin(with_session_bus(&mut cmd), "hunter2\n");
             assert_eq!(code, 0, "{label}: {out} {err}");
             let kind = log.lock().unwrap().iter().find_map(|r| match r {
                 Request::SealPassword { kind, .. } => Some(*kind),
@@ -3906,10 +3922,19 @@ fn keyring_arm_keeps_an_armed_token_where_oo7_provides_secrets() {
         },
         _ => Response::Error("unexpected request".into()),
     });
-    let (code, out, err) = run_stdin(
-        with_session_bus(&mut sb.cmd_with_fakes(&["keyring", "arm", "--user", "tester"])),
-        "hunter2\n",
+    let mut cmd = support::isolated_user_command(
+        &sb.root,
+        BIN,
+        &["keyring", "arm", "--user", "tester"],
+        &["busctl", "getent"],
+        &sb.hidden,
+        &[],
     );
+    cmd.env("IRLUME_SOCKET", sock(&sb))
+        .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
+        .env("IRLUME_KWALLET_INIT", sb.path("wallet-salt-helper"))
+        .env("IRLUME_PCRLOCK_JSON", sb.path("no-pcrlock.json"));
+    let (code, out, err) = run_stdin(with_session_bus(&mut cmd), "hunter2\n");
     let sent = log.lock().unwrap().iter().find_map(|r| match r {
         Request::SealPassword { kind, .. } => Some(*kind),
         _ => None,
@@ -4867,6 +4892,9 @@ impl LegacyLogin {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let pam_security = support::stub_pam_security_dir(&self.sb.root);
+        let mut hidden = self.sb.hidden.clone();
+        hidden.extend_from_slice(&support::PAM_SECURITY_DIRS);
         run(support::isolated_root_command(
             &self.sb.root,
             BIN,
@@ -4879,11 +4907,12 @@ impl LegacyLogin {
                 "fprintd-verify",
                 "busctl",
             ],
-            &self.sb.hidden,
+            &hidden,
             &[
                 (&self.etc, "/etc/pam.d"),
                 (&self.vendor, "/usr/lib/pam.d"),
                 (&self.sb.path("cfg"), "/etc/irlume"),
+                (&pam_security, "/usr/lib/security"),
             ],
         )
         .env("IRLUME_OS_RELEASE", self.sb.path("no-os-release"))
@@ -5678,17 +5707,21 @@ session    optional                     pam_irlume.so reseal\n";
     sb.fake_tool("semodule", "exit 0");
     sb.fake_tool("systemctl", "exit 0");
     sb.fake_tool("restorecon", "exit 0");
+    let pam_security = support::stub_pam_security_dir(&sb.root);
+    let mut enable_hidden = sb.hidden.clone();
+    enable_hidden.extend_from_slice(&support::PAM_SECURITY_DIRS);
     let enable = |args: &[&str]| {
         run(support::isolated_root_command(
             &sb.root,
             BIN,
             args,
             &["semodule", "systemctl", "restorecon"],
-            &sb.hidden,
+            &enable_hidden,
             &[
                 (&etc, "/etc/pam.d"),
                 (&vendor, "/usr/lib/pam.d"),
                 (&sb.path("cfg"), "/etc/irlume"),
+                (&pam_security, "/usr/lib/security"),
             ],
         )
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
@@ -5894,17 +5927,21 @@ impl LightdmBed {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let pam_security = support::stub_pam_security_dir(&self.sb.root);
+        let mut hidden = self.sb.hidden.clone();
+        hidden.extend_from_slice(&support::PAM_SECURITY_DIRS);
         run(support::isolated_root_command(
             &self.sb.root,
             BIN,
             args,
             &["semodule", "systemctl", "restorecon"],
-            &self.sb.hidden,
+            &hidden,
             &[
                 (&self.pam, "/etc/pam.d"),
                 (&self.conf, "/etc/lightdm"),
                 (&self.units, "/etc/systemd/system"),
                 (&self.sb.path("cfg"), "/etc/irlume"),
+                (&pam_security, "/usr/lib/security"),
             ],
         )
         .env("IRLUME_OS_RELEASE", self.sb.path("no-os-release"))
@@ -6256,7 +6293,7 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
     sb.fake_tool(
         "getent",
         &format!(
-            "[ \"$*\" = \"passwd tester\" ] || exit 2\necho 'tester:x:4242:4242::{}:/bin/sh'",
+            "[ \"$*\" = \"passwd -- tester\" ] || exit 2\necho 'tester:x:4242:4242::{}:/bin/sh'",
             home.display()
         ),
     );
@@ -6317,11 +6354,12 @@ fn a_token_arm_is_refused_before_sealing_where_gnome_keyring_was_never_initializ
     )
     .unwrap();
     let arm = |owned: &str| {
-        // Namespace root in the host's PID namespace: the session check
-        // reads the fake gnome-keyring's pid from its socket and its argv
-        // from /proc.
+        // Non-root user namespace in the host's PID namespace: the session
+        // check reads the fake gnome-keyring's pid from its socket and its
+        // argv from /proc, and queries the user session bus via fixed-prefix
+        // `/usr/bin/busctl` (root skips user session bus probes).
         let (code, out, err) = run_stdin(
-            support::isolated_root_command_with_host_pids(
+            support::isolated_user_command_with_host_pids(
                 &sb.root,
                 BIN,
                 &["keyring", "arm", "--user", "tester"],
@@ -10560,6 +10598,7 @@ fn root_commands_ignore_hostile_path_entries() {
     for tool in [
         "rpm",
         "dnf",
+        "dpkg",
         "dpkg-query",
         "apt-cache",
         "apt",
@@ -10575,6 +10614,7 @@ fn root_commands_ignore_hostile_path_entries() {
         "semodule",
         "restorecon",
         "pkaction",
+        "busctl",
     ] {
         use std::os::unix::fs::PermissionsExt;
         let path = hostile.join(tool);
@@ -10604,4 +10644,52 @@ fn root_commands_ignore_hostile_path_entries() {
         "root CLI invocations must never execute binaries from PATH (ran: {:?})",
         std::fs::read_to_string(&marker).ok()
     );
+}
+
+/// `[C4-08 A6]`: Human `login` commands validate the complete argument list and
+/// reject unknown or contradictory flags with exit code 2 without side effects.
+#[test]
+fn login_rejects_unknown_and_contradictory_flags_with_exit_2() {
+    let sb = Sandbox::new("login-bad-flags");
+    for argv in [
+        &["login", "enable", "--apply", "--dry-run"][..],
+        &["login", "disable", "--apply", "--dry-run"][..],
+        &["login", "enable", "--bogus-flag"][..],
+        &["login", "status", "--apply"][..],
+        &["login", "reconcile", "--apply"][..],
+    ] {
+        let (code, out, err) = run(&mut sb.cmd(argv));
+        assert_eq!(code, 2, "argv={argv:?} stdout={out} stderr={err}");
+        assert!(out.is_empty(), "argv={argv:?} stdout={out}");
+        assert!(!err.is_empty(), "argv={argv:?} expected diagnostic stderr");
+    }
+}
+
+/// `[C4-10 OC3-A8]`: Non-UTF-8 OS arguments never panic and return structured
+/// usage-error output (exit 2; Contract 1 JSON with empty stderr for Machine
+/// API commands).
+#[test]
+fn non_utf8_cli_arguments_return_usage_error_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let sb = Sandbox::new("non-utf8-argv");
+    let bad = OsStr::from_bytes(b"--bad-\xff");
+
+    // Human command: exit 2, diagnostic on stderr, no panic.
+    let mut human = sb.cmd(&["status"]);
+    human.arg(bad);
+    let (code, _out, err) = run(&mut human);
+    assert_eq!(code, 2, "human stderr={err}");
+    assert!(err.contains("UTF-8"), "human stderr={err}");
+    assert!(!err.contains("panicked"), "human stderr={err}");
+
+    // Machine API command: exit 2, empty stderr, Contract 1 JSON usage-error.
+    let mut machine = sb.cmd(&["login", "status", "--json"]);
+    machine.arg(bad);
+    let (code, out, err) = run(&mut machine);
+    assert_eq!(code, 2, "machine stdout={out} stderr={err}");
+    assert!(err.is_empty(), "machine stderr must stay empty: {err}");
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("valid JSON envelope");
+    assert_eq!(doc["ok"], false, "{doc}");
+    assert_eq!(doc["error"]["code"], "usage-error", "{doc}");
 }

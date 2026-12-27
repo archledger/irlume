@@ -809,10 +809,13 @@ mod tests {
 
     #[test]
     fn environment_review_generation_switch_between_directory_reads_refuses() {
+        use std::os::unix::fs::PermissionsExt as _;
         let root =
             std::env::temp_dir().join(format!("irlume-review-generation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let pid = root.join("42");
         std::fs::create_dir_all(&pid).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let uid = std::fs::metadata(&pid).unwrap().uid();
         std::fs::write(pid.join("comm"), "irlumed\n").unwrap();
         std::os::unix::fs::symlink("/", pid.join("root")).unwrap();

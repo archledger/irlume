@@ -461,6 +461,24 @@ fn remove_source_files() -> Result<String, String> {
         targets.push(exe);
     }
     targets.extend(source_file_targets());
+    // Also sweep any multiarch `/usr/lib/<arch>/security`, `/lib/<arch>/security`,
+    // and `/usr/local/lib/<arch>/security` directories present on this host.
+    for parent in ["/usr/lib", "/lib", "/usr/local/lib"] {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let sec = entry.path().join("security");
+            if sec.is_dir() {
+                for module in ["pam_irlume.so", "pam_irlume_view.so"] {
+                    let candidate = sec.join(module);
+                    if !targets.contains(&candidate) {
+                        targets.push(candidate);
+                    }
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all("/etc/systemd/system/irlumed.service.d");
     // Model share dirs (common source-install prefixes) and the derived
     // host-local prepacked ONNX cache (ADR-0047).
@@ -493,7 +511,17 @@ fn source_file_targets() -> Vec<PathBuf> {
         "/usr/lib/security",
         "/usr/lib64/security",
         "/lib/security",
+        "/lib64/security",
+        "/usr/lib/x86_64-linux-gnu/security",
         "/lib/x86_64-linux-gnu/security",
+        "/usr/lib/aarch64-linux-gnu/security",
+        "/lib/aarch64-linux-gnu/security",
+        "/usr/lib/i386-linux-gnu/security",
+        "/lib/i386-linux-gnu/security",
+        "/usr/local/lib/security",
+        "/usr/local/lib64/security",
+        "/usr/local/lib/x86_64-linux-gnu/security",
+        "/usr/local/lib/aarch64-linux-gnu/security",
     ] {
         targets.push(PathBuf::from(d).join("pam_irlume.so"));
         targets.push(PathBuf::from(d).join("pam_irlume_view.so"));
@@ -542,6 +570,7 @@ fn source_file_targets() -> Vec<PathBuf> {
         targets.push(PathBuf::from(d).join("irlume.conf"));
     }
     targets.push(PathBuf::from("/etc/apparmor.d/usr.bin.irlumed"));
+    targets.push(PathBuf::from("/etc/apparmor.d/usr.local.bin.irlumed"));
     // The privileged-verification helper and irlume's PAM service file.
     targets.push(PathBuf::from("/usr/libexec/irlume-password-verify"));
     targets.push(PathBuf::from("/etc/pam.d/irlume-retry-reset"));
@@ -926,7 +955,10 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     let account_trees: Vec<PathBuf> = accounts.iter().map(|a| home_state_path(&a.home)).collect();
     let snapshot = match runtime_environment::capture() {
         Ok(snapshot) => snapshot,
-        Err(e) => return refused_teardown(keep_data, e),
+        Err(e) => {
+            let _ = retained.rollback_unmutated();
+            return refused_teardown(keep_data, e);
+        }
     };
     let unit_roots = unit_state_roots(&snapshot, &default_root);
     let mut extra_roots = unit_roots.clone();
@@ -961,6 +993,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     let (keyring_dirs, selected_stores, unit_other_overrides) = match selected {
         Ok(selected) => selected,
         Err(e) => {
+            let _ = retained.rollback_unmutated();
             return TeardownReport {
                 pam_unwired: false,
                 service_stopped: false,
@@ -976,7 +1009,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
                 tpm_target: None,
                 kept_keys: KeptKeys::NotChecked,
                 retention: RetentionState::Unverified,
-            }
+            };
         }
     };
     let config_root = irlume_common::config::config_path("");
@@ -986,6 +1019,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         &homes,
         Path::new(retention::PATH),
     ) {
+        let _ = retained.rollback_unmutated();
         return refused_teardown(keep_data, e);
     }
     // Hold a systemd Manager.RefUnit reference across revalidation, stop, wipe,
@@ -996,6 +1030,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     // and removes units.
     let unit_pin = snapshot.pin_for_teardown();
     if let Err(e) = snapshot.revalidate() {
+        let _ = retained.rollback_unmutated();
         return refused_teardown(keep_data, e);
     }
     // 1. PAM FIRST. Un-wire every greeter, the lock screen, sudo, and polkit
@@ -1009,6 +1044,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     // stack it cannot change safely as it is, and says so above.
     let pam_unwired = !pamwire::any_stack_wired();
     if !pam_unwired {
+        let _ = retained.rollback_unmutated();
         return refused_teardown(
             keep_data,
             "PAM still references irlume; data and installation are retained".into(),
@@ -1031,7 +1067,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         return refused_teardown(keep_data, e);
     }
     for unit in runtime_environment::ACTIVATORS {
-        let _ = systemctl(&["stop", unit]);
+        let _ = systemctl_quiet(&["stop", unit]);
     }
     let stop = systemctl(&["stop", "irlumed.service"]);
     if let Err(e) = snapshot.quiescent() {
@@ -1060,7 +1096,14 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         if !disable {
             return false;
         }
+        // Disable socket, timer, path, and auxiliary units BEFORE removing
+        // `/etc/systemd/system/*` unit files so systemd removes `.wants/`
+        // symlinks cleanly (leaving no dangling `sockets.target.wants/irlumed.socket`
+        // or `timers.target.wants/irlume-runner-prune.timer` links). Run quietly
+        // so static or absent units never spam stderr.
         for unit in [
+            "irlumed.socket",
+            "irlume-runner-prune.timer",
             "irlume-reconcile.path",
             "irlume-reconcile.timer",
             "irlume-reconcile.service",
@@ -1069,10 +1112,10 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             "irlume-lightdm-refresh.service",
             "irlume-runner-prune.service",
         ] {
-            let _ = systemctl(&["disable", "--now", unit]);
+            let _ = systemctl_quiet(&["disable", "--now", unit]);
         }
         // `systemctl enable` copies units into /etc/systemd/system/ (Arch's
-        // systemd does this for units with [Install] aliases) — files pacman/apt
+        // systemd does this for units with [Install] aliases) - files pacman/apt
         // do not own, so package removal leaves them behind as the second
         // RC2 audit finding (4 files + a still-enabled timer). Remove exactly the
         // irlume-named units from /etc; package-owned /usr/lib copies are the
@@ -1090,7 +1133,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             "irlume-lightdm-refresh.timer",
             "irlume-lightdm-refresh.service",
         ] {
-            let _ = systemctl(&["reset-failed", unit]);
+            let _ = systemctl_quiet(&["reset-failed", unit]);
             let p = std::path::Path::new("/etc/systemd/system").join(unit);
             if p.exists() {
                 let _ = std::fs::remove_file(&p);
@@ -1100,25 +1143,31 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         // stop LightDM. Keep runtime view files until reboot for sessions that
         // inherited its namespace; ordinary PAM aliases still follow host policy.
         let _ = std::fs::remove_file("/etc/systemd/system/lightdm.service.d/50-irlume-pam.conf");
+        // Best-effort removal of the drop-in directory only when empty so any
+        // administrator-owned LightDM drop-ins are preserved.
+        let _ = std::fs::remove_dir("/etc/systemd/system/lightdm.service.d");
         // Reload so a later `systemctl list-unit-files` reflects the removal.
         let _ = systemctl(&["daemon-reload"]);
         // AppArmor: removing the package deletes /etc/apparmor.d/usr.bin.irlumed
-        // but does NOT unload the profile from the kernel — the daemon binary is
-        // gone, so the residual profile can only cause confusion (and would
-        // silently re-confine a later non-irlume binary at the same path). Unload
-        // it explicitly; absence of apparmor_parser is not an error (non-AA boxes).
-        if std::path::Path::new("/etc/apparmor.d/usr.bin.irlumed").exists()
-            || SystemCommand::ApparmorStatus
-                .command()
-                .ok()
-                .and_then(|mut cmd| cmd.output().ok())
-                .map(|o| {
-                    o.status.success() && String::from_utf8_lossy(&o.stdout).contains("irlumed")
-                })
-                .unwrap_or(false)
-        {
-            if let Ok(mut cmd) = SystemCommand::ApparmorParser.command() {
-                let _ = cmd.args(["-R", "/etc/apparmor.d/usr.bin.irlumed"]).status();
+        // (or /etc/apparmor.d/usr.local.bin.irlumed for source installs) but does
+        // NOT unload the profile from the kernel. Unload both profile locations
+        // explicitly; absence of apparmor_parser is not an error (non-AA boxes).
+        let aa_loaded = SystemCommand::ApparmorStatus
+            .command()
+            .ok()
+            .and_then(|mut cmd| cmd.output().ok())
+            .is_some_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("irlumed")
+            });
+        for profile in APPARMOR_PROFILES {
+            if std::path::Path::new(profile).exists() || aa_loaded {
+                if let Ok(mut cmd) = SystemCommand::ApparmorParser.command() {
+                    let _ = cmd
+                        .args(["-R", profile])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
             }
         }
         // systemd keeps a monotonic stamp per timer under /var/lib/systemd/timers
@@ -1342,25 +1391,46 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
     let (da_exempt_srk, srk_eviction, tpm_target, kept_keys) = if record_ready {
         let target = snapshot.tpm_target();
         let tcti = target.tcti.as_deref();
-        let da_exempt = match irlume_core::tpm::evict_da_exempt_srks_through(tcti) {
-            Ok(handles) => DaExemptSrkOutcome::Evicted(handles),
-            Err(e) => DaExemptSrkOutcome::Failed(e.to_string()),
-        };
-        let handle = irlume_core::tpm::srk_handle_for(target.srk_handle.as_deref());
-        let original = match irlume_core::tpm::evict_persistent_srk_through(tcti, handle) {
-            Ok(irlume_core::tpm::SrkEviction::Evicted) => SrkOutcome::Evicted,
-            Ok(irlume_core::tpm::SrkEviction::Absent) => SrkOutcome::Absent,
-            Ok(irlume_core::tpm::SrkEviction::Foreign) => SrkOutcome::Foreign,
-            Err(e) => SrkOutcome::Failed(e.to_string()),
-        };
-        // Then what the record keeps, on the same TPM: read, never evicted.
-        let (keys, unread) = kept;
-        let kept_keys = KeptKeys::Checked {
-            left: irlume_core::storage_key::still_persisted_through(tcti, &keys)
-                .map_err(|e| e.to_string()),
-            unread,
-        };
-        (da_exempt, original, Some(target), kept_keys)
+        if tcti.is_none() && crate::tpm_device().is_none() {
+            // Avoid probing libtss2 TCTI drivers on hosts with no TPM device
+            // node and no explicit IRLUME_TCTI configured (prevents stderr
+            // `ERROR:tcti:` spam while keeping clean absent outcomes).
+            let (keys, unread) = kept;
+            let kept_keys = KeptKeys::Checked {
+                left: if keys.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err("no TPM device present".into())
+                },
+                unread,
+            };
+            (
+                DaExemptSrkOutcome::Evicted(Vec::new()),
+                SrkOutcome::Absent,
+                Some(target),
+                kept_keys,
+            )
+        } else {
+            let da_exempt = match irlume_core::tpm::evict_da_exempt_srks_through(tcti) {
+                Ok(handles) => DaExemptSrkOutcome::Evicted(handles),
+                Err(e) => DaExemptSrkOutcome::Failed(e.to_string()),
+            };
+            let handle = irlume_core::tpm::srk_handle_for(target.srk_handle.as_deref());
+            let original = match irlume_core::tpm::evict_persistent_srk_through(tcti, handle) {
+                Ok(irlume_core::tpm::SrkEviction::Evicted) => SrkOutcome::Evicted,
+                Ok(irlume_core::tpm::SrkEviction::Absent) => SrkOutcome::Absent,
+                Ok(irlume_core::tpm::SrkEviction::Foreign) => SrkOutcome::Foreign,
+                Err(e) => SrkOutcome::Failed(e.to_string()),
+            };
+            // Then what the record keeps, on the same TPM: read, never evicted.
+            let (keys, unread) = kept;
+            let kept_keys = KeptKeys::Checked {
+                left: irlume_core::storage_key::still_persisted_through(tcti, &keys)
+                    .map_err(|e| e.to_string()),
+                unread,
+            };
+            (da_exempt, original, Some(target), kept_keys)
+        }
     } else {
         (
             DaExemptSrkOutcome::Kept,
@@ -1921,19 +1991,46 @@ impl VerifiedTree {
             .map(|meta| meta.uid())
     }
 
-    /// Where a link at the tree's `keyring` leads, opened, when that is a
-    /// directory `root_uid` owns: a root irlumed's store linked into the
-    /// tree, whose tokens the wipe would strand by removing only the link.
+    /// Where a link at the tree's `keyring` leads, opened, when BOTH the
+    /// symlink itself and its target directory are owned by `root_uid`: a root
+    /// irlumed's store linked into the tree, whose tokens the wipe would strand
+    /// by removing only the link. Pins `keyring` with `openat(..., O_PATH |
+    /// O_NOFOLLOW | O_CLOEXEC)` and reads the link target from that pinned
+    /// descriptor via `readlinkat(fd, "")` so an unprivileged account cannot
+    /// swap the symlink between ownership verification and target opening.
     /// `None` when the link leads nowhere, into a loop, or to anything else;
     /// an error when where it leads cannot be established.
     fn linked_root_store(&self, root_uid: u32) -> Result<Option<std::fs::File>, String> {
         use std::os::unix::fs::MetadataExt as _;
         let shown = self.path.join("keyring");
         let fail = |e: std::io::Error| format!("{}: {e}", shown.display());
-        let tree = fd_path(&self.dir).map_err(fail)?;
-        let dir = match open_dir(&tree.join("keyring")) {
+        let nothing = |e: &std::io::Error| is_absent(e) || e.raw_os_error() == Some(libc::ELOOP);
+        let link_fd = match openat_file(
+            &self.dir,
+            std::ffi::OsStr::new("keyring"),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(fd) => fd,
+            Err(e) if nothing(&e) => return Ok(None),
+            Err(e) => return Err(fail(e)),
+        };
+        let link_meta = link_fd.metadata().map_err(fail)?;
+        if !link_meta.file_type().is_symlink() || link_meta.uid() != root_uid {
+            return Ok(None);
+        }
+        let target = match readlink_pinned(&link_fd) {
+            Ok(target) => target,
+            Err(e) if nothing(&e) => return Ok(None),
+            Err(e) => return Err(fail(e)),
+        };
+        let Some(target_opath) =
+            resolve_trusted_dir_from(&self.dir, Path::new(&target), root_uid).map_err(fail)?
+        else {
+            return Ok(None);
+        };
+        let dir = match reopen_opath_dir(&target_opath) {
             Ok(dir) => dir,
-            Err(e) if is_absent(&e) || e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(e) if nothing(&e) => return Ok(None),
             Err(e) => return Err(fail(e)),
         };
         let owner = dir.metadata().map_err(fail)?.uid();
@@ -2590,6 +2687,219 @@ impl HeldStore {
     }
 }
 
+/// Open `name` relative to `dir` with the given `libc::openat` flags.
+fn openat_file(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path component contains interior NUL",
+        )
+    })?;
+    // SAFETY: `dir` is an open file descriptor owned by the caller and `c_name`
+    // is a valid NUL-terminated string. `flags` never includes `O_CREAT`.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened descriptor returned by `openat`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Open `/` with `O_PATH | O_DIRECTORY | O_CLOEXEC` as an anchor for race-free
+/// component-by-component traversal.
+fn open_root_opath() -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: `"/"` is a static NUL-terminated path and no `O_CREAT` flag is set.
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened descriptor returned by `open`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Read the target of a symbolic link pinned via `O_PATH | O_NOFOLLOW` using
+/// Linux's empty-path `readlinkat(fd, "")` so the symlink cannot be swapped
+/// between ownership verification and target resolution.
+fn readlink_pinned(link_fd: &std::fs::File) -> std::io::Result<std::ffi::OsString> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStringExt as _;
+    const MAX_LINK_BYTES: usize = 65_536;
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `link_fd` is an open `O_PATH | O_NOFOLLOW` symlink descriptor,
+        // `c""` is a valid empty NUL-terminated string (Linux >= 2.6.39), and
+        // `buf` has `buf.len()` writable bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                link_fd.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let Ok(len) = usize::try_from(n) else {
+            return Err(std::io::Error::other("readlinkat returned negative length"));
+        };
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= MAX_LINK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symbolic link target exceeds maximum length",
+            ));
+        }
+        cap = cap.saturating_mul(2).min(MAX_LINK_BYTES);
+    }
+}
+
+/// Reopen a pinned `O_PATH` directory descriptor as a readable directory via
+/// `/proc/self/fd/<fd>`, verifying `(dev, ino)` identity matches the pinned
+/// inode.
+fn reopen_opath_dir(opath: &std::fs::File) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let expected = opath.metadata()?;
+    let proc_path = format!("/proc/self/fd/{}", opath.as_raw_fd());
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(&proc_path)?;
+    let actual = dir.metadata()?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(std::io::Error::other(
+            "/proc/self/fd did not resolve to the pinned directory",
+        ));
+    }
+    Ok(dir)
+}
+
+/// Walk `path` component-by-component from `start` (or `/` when `path` is
+/// absolute) using `openat(..., O_PATH | O_NOFOLLOW | O_CLOEXEC)`, rejecting
+/// any symbolic link not owned by `root_uid` at any depth. Returns `Ok(None)`
+/// when the target does not exist, hits a non-directory, hits a symlink loop,
+/// or traverses a non-root symbolic link; returns `Err` when traversal cannot
+/// be verified (for example `EACCES`), keeping callers fail-closed.
+fn resolve_trusted_dir_from(
+    start: &std::fs::File,
+    path: &Path,
+    root_uid: u32,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
+
+    enum Step {
+        Root,
+        Parent,
+        Normal(OsString),
+    }
+
+    fn push_front_components(queue: &mut VecDeque<Step>, path: &Path) {
+        let mut steps = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => steps.push(Step::Root),
+                Component::CurDir => {}
+                Component::ParentDir => steps.push(Step::Parent),
+                Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
+                Component::Prefix(_) => {}
+            }
+        }
+        for step in steps.into_iter().rev() {
+            queue.push_front(step);
+        }
+    }
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let nothing = |e: &std::io::Error| is_absent(e) || e.raw_os_error() == Some(libc::ELOOP);
+    let mut queue = VecDeque::new();
+    push_front_components(&mut queue, path);
+    let mut owned: Option<std::fs::File> = None;
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Root => {
+                owned = Some(open_root_opath()?);
+            }
+            Step::Parent => {
+                let cur = owned.as_ref().unwrap_or(start);
+                match openat_file(
+                    cur,
+                    std::ffi::OsStr::new(".."),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                ) {
+                    Ok(next) => owned = Some(next),
+                    Err(e) if nothing(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            Step::Normal(name) => {
+                let cur = owned.as_ref().unwrap_or(start);
+                let next = match openat_file(
+                    cur,
+                    &name,
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) if nothing(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                let meta = next.metadata()?;
+                if meta.file_type().is_symlink() {
+                    if meta.uid() != root_uid {
+                        return Ok(None);
+                    }
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Ok(None);
+                    }
+                    let target = match readlink_pinned(&next) {
+                        Ok(target) => target,
+                        Err(e) if nothing(&e) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    if target.is_empty() {
+                        return Ok(None);
+                    }
+                    push_front_components(&mut queue, Path::new(&target));
+                } else if meta.is_dir() {
+                    owned = Some(next);
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    match owned {
+        Some(fd) => Ok(Some(fd)),
+        None => start.try_clone().map(Some),
+    }
+}
+
 /// The keyring store in a per-account tree uninstall skips, when it is a
 /// directory that `root_uid` owns: the uninstall and login guards count its
 /// tokens although the tree is not removed. A link at the store's name is
@@ -2597,43 +2907,76 @@ impl HeldStore {
 /// and the store is then named by where the link leads, as
 /// [`VerifiedTree::linked_root_store`] does for a tree that is removed; a
 /// link to anything else, to nothing or into a loop is no store, and so is a
-/// path that cannot be followed because of a loop above it. The directory is
-/// opened once and its owner is read from the open directory, which is what
-/// the guards then read ([`HeldStore::sealed_kinds`]). `Ok(None)` when there
-/// is no such store; an error when whether there is one cannot be
-/// established, so the guards stay fail-closed.
+/// path that cannot be followed because of a loop or a non-root symlink at
+/// any ancestor depth. The directory is pinned and opened via `openat` and
+/// `/proc/self/fd` without pathname TOCTOU, and its owner is read from the
+/// open directory, which is what the guards then read
+/// ([`HeldStore::sealed_kinds`]). `Ok(None)` when there is no such store; an
+/// error when whether there is one cannot be established, so the guards stay
+/// fail-closed.
 fn skipped_tree_keyring(tree: &Path, root_uid: u32) -> Result<Option<HeldStore>, String> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let keyring = tree.join("keyring");
     let fail = |e: std::io::Error| format!("{}: {e}", keyring.display());
     let nothing = |e: &std::io::Error| is_absent(e) || e.raw_os_error() == Some(libc::ELOOP);
-    let meta = match std::fs::symlink_metadata(&keyring) {
-        Ok(meta) => meta,
+    if !tree.is_absolute() {
+        return Ok(None);
+    }
+    let root_fd = open_root_opath().map_err(fail)?;
+    let Some(tree_fd) = resolve_trusted_dir_from(&root_fd, tree, root_uid).map_err(fail)? else {
+        return Ok(None);
+    };
+    let entry = match openat_file(
+        &tree_fd,
+        std::ffi::OsStr::new("keyring"),
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(fd) => fd,
         Err(e) if nothing(&e) => return Ok(None),
         Err(e) => return Err(fail(e)),
     };
-    let (shown, opened) = if meta.file_type().is_symlink() {
-        let target = match std::fs::canonicalize(&keyring) {
+    let meta = entry.metadata().map_err(fail)?;
+    let (shown, dir) = if meta.file_type().is_symlink() {
+        if meta.uid() != root_uid {
+            return Ok(None);
+        }
+        let target = match readlink_pinned(&entry) {
             Ok(target) => target,
             Err(e) if nothing(&e) => return Ok(None),
             Err(e) => return Err(fail(e)),
         };
-        let opened = open_dir(&target);
-        (target, opened)
+        let Some(target_opath) =
+            resolve_trusted_dir_from(&tree_fd, Path::new(&target), root_uid).map_err(fail)?
+        else {
+            return Ok(None);
+        };
+        let dir = match reopen_opath_dir(&target_opath) {
+            Ok(dir) => dir,
+            Err(e) if nothing(&e) => return Ok(None),
+            Err(e) => return Err(fail(e)),
+        };
+        let shown = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .unwrap_or_else(|_| {
+                if Path::new(&target).is_absolute() {
+                    PathBuf::from(&target)
+                } else {
+                    tree.join(&target)
+                }
+            });
+        (shown, dir)
     } else if meta.is_dir() {
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&keyring);
-        (keyring.clone(), opened)
+        if meta.uid() != root_uid {
+            return Ok(None);
+        }
+        let dir = match reopen_opath_dir(&entry) {
+            Ok(dir) => dir,
+            Err(e) if nothing(&e) => return Ok(None),
+            Err(e) => return Err(fail(e)),
+        };
+        (keyring.clone(), dir)
     } else {
         return Ok(None);
-    };
-    let dir = match opened {
-        Ok(dir) => dir,
-        Err(e) if nothing(&e) => return Ok(None),
-        Err(e) => return Err(fail(e)),
     };
     let owner = dir.metadata().map_err(fail)?.uid();
     Ok((owner == root_uid).then_some(HeldStore { shown, dir }))
@@ -2813,12 +3156,30 @@ pub fn removal_hint(origin: &InstallOrigin, arch_packages: &[String]) -> String 
     }
 }
 
+const APPARMOR_PROFILES: [&str; 2] = [
+    "/etc/apparmor.d/usr.bin.irlumed",
+    "/etc/apparmor.d/usr.local.bin.irlumed",
+];
+
 fn systemctl(args: &[&str]) -> bool {
     let Some(path) = irlume_common::platform::SystemCommand::Systemctl.path() else {
         return false;
     };
     Command::new(path)
         .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn systemctl_quiet(args: &[&str]) -> bool {
+    let Some(path) = irlume_common::platform::SystemCommand::Systemctl.path() else {
+        return false;
+    };
+    Command::new(path)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -4003,12 +4364,38 @@ mod tests {
             Ok(false),
             "no keyring directory"
         );
-        std::os::unix::fs::symlink("/", tree_path.join("keyring")).unwrap();
+        // A symlink owned by the store owner pointing to a directory owned by
+        // the same UID is followed as a trusted store.
+        let owned_target = base.join("trusted-target");
+        std::fs::create_dir_all(&owned_target).unwrap();
+        std::os::unix::fs::symlink(&owned_target, tree_path.join("keyring")).unwrap();
         assert_eq!(
-            tree.keeps_store_of(root_uid),
+            tree.keeps_store_of(alice.uid),
             Ok(true),
-            "a link to a root-owned directory is followed to it"
+            "a link owned by the store owner pointing to that owner's directory is followed"
         );
+        assert_eq!(
+            tree.keeps_store_of(other_uid),
+            Ok(false),
+            "a link to a directory owned by a different UID does not count"
+        );
+        std::fs::remove_file(tree_path.join("keyring")).unwrap();
+        // A non-root-owned symlink pointing to a root-owned directory (e.g. `/`)
+        // must NOT be trusted as a root store (R2-SEC2-01 local DoS prevention).
+        std::os::unix::fs::symlink("/", tree_path.join("keyring")).unwrap();
+        if alice.uid != root_uid {
+            assert_eq!(
+                tree.keeps_store_of(root_uid),
+                Ok(false),
+                "an unprivileged user's symlink to a root-owned directory must not count as a root store"
+            );
+        } else {
+            assert_eq!(
+                tree.keeps_store_of(root_uid),
+                Ok(true),
+                "a root-owned symlink to a root-owned directory still counts"
+            );
+        }
         assert_eq!(
             tree.keeps_store_of(other_uid),
             Ok(false),
@@ -4252,9 +4639,11 @@ mod tests {
 
     #[test]
     fn environment_review2_report_distinguishes_clean_and_unverified_records() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let root = std::env::temp_dir().join(format!("irlume-report-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let owner = std::fs::metadata(&root).unwrap().uid();
         let mut held = retention::Retention::begin(&root.join("record"), owner).unwrap();
         let clean = report_with_retention(&mut held, |held| {
@@ -4282,10 +4671,12 @@ mod tests {
 
     #[test]
     fn environment_review2_successful_retention_warns_about_future_teardown() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let root =
             std::env::temp_dir().join(format!("irlume-report-retained-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let owner = std::fs::metadata(&root).unwrap().uid();
         let mut held = retention::Retention::begin(&root.join("record"), owner).unwrap();
         for keep_data in [true, false] {
@@ -4315,9 +4706,11 @@ mod tests {
 
     #[test]
     fn environment_review2_early_refusal_requires_manual_reconciliation_not_blind_retry() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let root = std::env::temp_dir().join(format!("irlume-report-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let owner = std::fs::metadata(&root).unwrap().uid();
         let mut held = retention::Retention::begin(&root.join("record"), owner).unwrap();
         let early = report_with_retention(&mut held, |_| {
@@ -4368,11 +4761,14 @@ mod tests {
 
     #[test]
     fn environment_unit_tree_keeps_srk_for_linked_pcr_envelopes() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let base = std::env::temp_dir().join(format!("irlume-unit-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         let root = base.join("irlume");
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("alice.json"), PASSWORD_ENVELOPE).unwrap();
         let uid = std::fs::metadata(&root).unwrap().uid();
@@ -5792,13 +6188,14 @@ mod tests {
 
     #[test]
     fn untrusted_home_symlinks_and_loops_cannot_poison_srk_retention() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let base = std::env::temp_dir().join(format!("irlume-retain-dos-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let retention_dir = base.join("var/lib");
         let default_root = retention_dir.join("irlume");
         let config_root = base.join("etc/irlume");
         std::fs::create_dir_all(&default_root).unwrap();
+        std::fs::set_permissions(&retention_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(&config_root).unwrap();
 
         let uid = std::fs::metadata(&retention_dir).unwrap().uid();
@@ -5902,5 +6299,108 @@ mod tests {
 
         drop(retained);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unprivileged_keyring_symlink_does_not_dos_store_discovery_or_dirty_retention() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root_uid = std::fs::metadata("/").unwrap().uid();
+        let base = std::env::temp_dir().join(format!(
+            "irlume-sec2-01-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let alice = test_account(&base, "alice");
+        let tree_path = home_state_path(&alice.home);
+        std::fs::create_dir_all(&tree_path).unwrap();
+        // Plant an unprivileged symlink `keyring -> /etc` (a root-owned directory
+        // containing arbitrary non-envelope files).
+        std::os::unix::fs::symlink("/etc", tree_path.join("keyring")).unwrap();
+        let tree = verified(resolve_home_tree(&alice));
+        if alice.uid != root_uid {
+            assert!(
+                tree.linked_root_store(root_uid).unwrap().is_none(),
+                "unprivileged symlink in VerifiedTree must not be opened as a trusted root store"
+            );
+            assert!(
+                skipped_tree_keyring(&tree_path, root_uid)
+                    .unwrap()
+                    .is_none(),
+                "unprivileged symlink in skipped tree must not be opened as a trusted root store"
+            );
+            // A non-root symlink 4+ levels above `keyring` must also be rejected
+            // by the full component-by-component openat traversal.
+            let deep_link = base.join("deep-link");
+            std::os::unix::fs::symlink("/etc", &deep_link).unwrap();
+            let deep_tree = deep_link.join("a/b/c/irlume");
+            assert!(
+                skipped_tree_keyring(&deep_tree, root_uid)
+                    .unwrap()
+                    .is_none(),
+                "unprivileged ancestor symlink at depth > 3 must not be traversed"
+            );
+        }
+        // Synthetic UID check works even when tests run as root: a symlink
+        // owned by `my_uid` is rejected when `expected_root_uid != my_uid`.
+        let my_uid = std::fs::metadata(&base).unwrap().uid();
+        let synthetic_root = my_uid.wrapping_add(1);
+        let deep_target = base.join("real-a/b/c/irlume/keyring");
+        std::fs::create_dir_all(&deep_target).unwrap();
+        let deep_ancestor_link = base.join("ancestor-link");
+        std::os::unix::fs::symlink(base.join("real-a"), &deep_ancestor_link).unwrap();
+        assert!(
+            skipped_tree_keyring(&deep_ancestor_link.join("b/c/irlume"), synthetic_root)
+                .unwrap()
+                .is_none(),
+            "non-root symlink at any ancestor depth must be rejected"
+        );
+
+        // Verify Retention::rollback_unmutated restores Clean state when
+        // teardown aborts before mutating host state, while never erasing a
+        // prior_uncertain marker.
+        let ret_path = base.join("retention");
+        let mut r1 = retention::Retention::begin(&ret_path, my_uid).unwrap();
+        assert!(!r1.prior_uncertain);
+        r1.rollback_unmutated().unwrap();
+        assert_eq!(r1.state(), RetentionState::Clean);
+        drop(r1);
+        let r_check = retention::Retention::begin(&ret_path, my_uid).unwrap();
+        assert!(
+            !r_check.prior_uncertain,
+            "unmutated preflight abort must leave retention clean for subsequent runs"
+        );
+        drop(r_check); // leaves DIRTY behind (simulating an interrupted teardown)
+
+        // If a prior run left DIRTY retention, rollback_unmutated must preserve it.
+        let mut r3 = retention::Retention::begin(&ret_path, my_uid).unwrap();
+        assert!(r3.prior_uncertain);
+        assert!(r3.rollback_unmutated().is_err());
+        assert_eq!(r3.state(), RetentionState::Retained);
+        drop(r3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn source_targets_and_apparmor_profiles_include_usr_local_bin_irlumed() {
+        let targets = source_file_targets();
+        for expected in [
+            "/etc/apparmor.d/usr.bin.irlumed",
+            "/etc/apparmor.d/usr.local.bin.irlumed",
+            "/lib64/security/pam_irlume.so",
+            "/usr/lib/x86_64-linux-gnu/security/pam_irlume.so",
+            "/usr/local/lib/security/pam_irlume.so",
+            "/usr/local/lib64/security/pam_irlume.so",
+        ] {
+            assert!(
+                targets.iter().any(|p| p == Path::new(expected)),
+                "missing expected source target {expected} in {targets:?}"
+            );
+        }
+        assert!(APPARMOR_PROFILES.contains(&"/etc/apparmor.d/usr.bin.irlumed"));
+        assert!(APPARMOR_PROFILES.contains(&"/etc/apparmor.d/usr.local.bin.irlumed"));
     }
 }

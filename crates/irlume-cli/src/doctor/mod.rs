@@ -20,6 +20,9 @@ pub(crate) enum CaptureModeReport {
     Unmeasured,
     /// This host has no IR endpoint, so RGB+IR qualification does not apply.
     NoIrPair,
+    /// This host has no cameras at all, so capture-mode qualification does not
+    /// apply.
+    NoCamera,
     /// A controlled attempt ran but could not publish authority.
     Inconclusive(String),
     /// Stored capture qualification does not match the live camera, negotiated
@@ -100,6 +103,11 @@ pub(crate) fn capture_mode_report_line(
              qualification does not apply on this host"
                 .to_string(),
         ),
+        CaptureModeReport::NoCamera => (
+            State::Info,
+            "no camera available; capture-mode qualification does not apply on this host"
+                .to_string(),
+        ),
         CaptureModeReport::Inconclusive(reason) => (
             State::Info,
             format!(
@@ -170,7 +178,7 @@ pub(crate) fn capture_mode_report_from_status(
 /// The wording of every case is [`capture_mode_report_line`].
 pub(crate) fn report_capture_mode(report: &mut crate::doctor_report::Report) {
     use irlume_common::{Request, Response};
-    let observed = match daemon_request(&Request::CaptureModeStatus) {
+    let mut observed = match daemon_request(&Request::CaptureModeStatus) {
         Ok(Response::CaptureModeStatus {
             mode,
             source,
@@ -188,9 +196,83 @@ pub(crate) fn report_capture_mode(report: &mut crate::doctor_report::Report) {
         Ok(Response::Error(error)) | Err(error) => CaptureModeReport::Unreadable(error),
         Ok(other) => CaptureModeReport::Unreadable(format!("unexpected response {other:?}")),
     };
+    if matches!(observed, CaptureModeReport::NoIrPair)
+        && matches!(
+            daemon_request(&Request::Health),
+            Ok(Response::Health { ref tier, .. }) if tier == "none"
+        )
+    {
+        observed = CaptureModeReport::NoCamera;
+    }
     let (state, detail) = capture_mode_report_line(&observed);
     report.check_detail("capture-mode", state, detail.clone());
     dout!(report, "[doctor] capture mode: {detail}");
+}
+
+/// Result of a `systemctl is-active <unit>` probe distinguishing an active
+/// unit, a confirmed inactive/failed unit, and a systemd manager query failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemctlActiveState {
+    Active,
+    Inactive,
+    Unknown(String),
+}
+
+pub(crate) fn classify_systemctl_is_active(
+    output: Option<std::process::Output>,
+) -> SystemctlActiveState {
+    let Some(out) = output else {
+        return SystemctlActiveState::Unknown("systemctl could not be executed".into());
+    };
+    if out.status.success() {
+        return SystemctlActiveState::Active;
+    }
+    // `systemctl is-active` (with or without `--quiet`) returns exit code 3
+    // for inactive/failed/deactivating/activating/reloading states and 4 for
+    // unknown/not-found units only after the systemd manager answers. Manager
+    // or D-Bus connection failures (for example containers without systemd PID
+    // 1) exit with code 1 and must report `Unknown`.
+    if matches!(out.status.code(), Some(3 | 4)) {
+        return SystemctlActiveState::Inactive;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = stderr.trim();
+    let token = stdout.lines().next().map(str::trim).unwrap_or("");
+    if !detail.is_empty() {
+        SystemctlActiveState::Unknown(detail.to_string())
+    } else if !token.is_empty() {
+        SystemctlActiveState::Unknown(format!("unexpected systemctl state: {token}"))
+    } else {
+        SystemctlActiveState::Unknown(format!("systemctl is-active exited {}", out.status))
+    }
+}
+
+/// Result of `systemctl cat <unit>` distinguishing a loaded unit file, a
+/// confirmed absent unit, and a systemd manager query failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemctlUnitCat {
+    Content(String),
+    NotFound,
+    Unknown(String),
+}
+
+pub(crate) fn classify_systemctl_cat(output: Option<std::process::Output>) -> SystemctlUnitCat {
+    let Some(out) = output else {
+        return SystemctlUnitCat::Unknown("systemctl could not be executed".into());
+    };
+    if out.status.success() {
+        return SystemctlUnitCat::Content(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stderr.trim();
+    if trimmed.contains("No files found for") || trimmed.contains("could not be found") {
+        SystemctlUnitCat::NotFound
+    } else if !trimmed.is_empty() {
+        SystemctlUnitCat::Unknown(trimmed.to_string())
+    } else {
+        SystemctlUnitCat::Unknown(format!("systemctl cat exited {}", out.status))
+    }
 }
 
 /// Preflight diagnostics ("preparing"): discover + classify cameras, flag the
@@ -202,36 +284,68 @@ pub(crate) fn report_capture_mode(report: &mut crate::doctor_report::Report) {
 /// socket path with a filesystem restriction. Best-effort, informative.
 pub(crate) fn report_polkit_sandbox(report: &mut crate::doctor_report::Report) {
     use crate::doctor_report::State;
-    // No socket-activated helper unit → pre-126 setuid helper (runs unconfined);
-    // nothing to certify.
-    let unit = irlume_common::platform::SystemCommand::Systemctl
+    // No socket-activated helper unit -> pre-126 setuid helper (runs unconfined);
+    // failed systemd manager query -> Unknown rather than silently claiming OK.
+    let cat_out = irlume_common::platform::SystemCommand::Systemctl
         .command()
         .ok()
         .and_then(|mut cmd| {
-            cmd.args(["cat", "polkit-agent-helper@.service"])
+            cmd.env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["cat", "polkit-agent-helper@.service"])
                 .output()
                 .ok()
-        })
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let Some(unit) = unit else {
-        // No socket-activated helper: nothing to certify, and silence would make
-        // the check vanish from the machine report entirely.
-        report.check("polkit-helper-sandbox", State::Info);
-        return;
+        });
+    let unit = match classify_systemctl_cat(cat_out) {
+        SystemctlUnitCat::Content(content) => content,
+        SystemctlUnitCat::NotFound => {
+            // No socket-activated helper: nothing to certify, and silence would
+            // make the check vanish from the machine report entirely.
+            report.check("polkit-helper-sandbox", State::Info);
+            return;
+        }
+        SystemctlUnitCat::Unknown(why) => {
+            report.check_detail(
+                "polkit-helper-sandbox",
+                State::Unknown,
+                format!("could not query polkit-agent-helper@.service: {why}"),
+            );
+            dout!(
+                report,
+                "[doctor] polkit helper sandbox: unknown (could not query systemd: {why})"
+            );
+            return;
+        }
     };
     // If the socket-activated helper is inactive, polkit uses the setuid helper,
     // which runs UNCONFINED: no sandbox applies, so the socket is reachable.
-    let socket_active = irlume_common::platform::SystemCommand::Systemctl
+    // A failed systemd query cannot establish that, so emit Unknown instead of Pass.
+    let active_out = irlume_common::platform::SystemCommand::Systemctl
         .command()
         .ok()
         .and_then(|mut cmd| {
-            cmd.args(["is-active", "polkit-agent-helper.socket"])
+            cmd.env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["is-active", "polkit-agent-helper.socket"])
                 .output()
                 .ok()
-        })
-        .map(|o| o.stdout.starts_with(b"active"))
-        .unwrap_or(false);
+        });
+    let socket_active = match classify_systemctl_is_active(active_out) {
+        SystemctlActiveState::Active => true,
+        SystemctlActiveState::Inactive => false,
+        SystemctlActiveState::Unknown(why) => {
+            report.check_detail(
+                "polkit-helper-sandbox",
+                State::Unknown,
+                format!("could not query polkit-agent-helper.socket: {why}"),
+            );
+            dout!(
+                report,
+                "[doctor] polkit helper sandbox: unknown (could not query systemd: {why})"
+            );
+            return;
+        }
+    };
     // Directives that HIDE /run (and thus /run/irlume.sock) from the sandboxed
     // helper. Note what is NOT here: PrivateDevices/DeviceAllow (they gate
     // devices, not an AF_UNIX socket) and ProtectSystem=strict (it makes /run
@@ -1544,7 +1658,19 @@ pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Rep
     // distro's package hung the daemon, and nothing reported which library
     // had been chosen).
     {
-        let (candidate, verdict) = irlume_vision::runtime_resolution();
+        let (mut candidate, mut verdict) = irlume_vision::runtime_resolution();
+        // Source installs place libonnxruntime.so under /usr/local/share/irlume/onnxruntime/
+        // and pass ORT_DYLIB_PATH only in irlumed.service, so an unconfigured shell
+        // should still discover and probe the source-installed copy before failing,
+        // only after verifying every ancestor directory and the library itself are
+        // root-owned and non-group/world-writable via `openat(..., O_NOFOLLOW)`.
+        if candidate.is_none() && verdict.is_err() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            let source_ort = std::path::Path::new(SOURCE_ORT_PATH);
+            if std::fs::symlink_metadata(source_ort).is_ok() {
+                candidate = Some(source_ort.to_path_buf());
+                verdict = probe_source_ort();
+            }
+        }
         let source = match &candidate {
             Some(path) => path.display().to_string(),
             None => "system libonnxruntime.so".to_string(),
@@ -2373,7 +2499,7 @@ fn doctor_run_inner(
         Some(true) => dout!(
             report,
             "{}",
-            "[doctor] polkit app prompts: wired ✓ (keyboard confirmation required)"
+            polkit_wired_line(crate::preferences::observed().0.privileged_face_consent)
         ),
         Some(false) => dout!(
             report,
@@ -2681,39 +2807,278 @@ pub(crate) fn report_pam_regeneration_guard(report: &mut crate::doctor_report::R
         report.check("pam-regeneration-guard", State::Info);
         return;
     };
-    let watcher_active = irlume_common::platform::SystemCommand::Systemctl
+    let active_out = irlume_common::platform::SystemCommand::Systemctl
         .command()
         .ok()
         .and_then(|mut cmd| {
-            cmd.args(["is-active", "--quiet", "irlume-reconcile.path"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+            cmd.env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["is-active", "--quiet", "irlume-reconcile.path"])
+                .output()
                 .ok()
-        })
-        .map(|s| s.success())
-        .unwrap_or(false);
-    report.check(
-        "pam-regeneration-guard",
-        if watcher_active {
-            State::Pass
-        } else {
-            State::Warn
-        },
-    );
-    if watcher_active {
-        dout!(
-            report,
-            "[doctor] PAM regeneration guard: OK ✓ ({tool} manages this host; \
-             irlume-reconcile.path will re-apply face-auth wiring if it gets stripped)"
-        );
-    } else {
-        dout!(report,
-            "[doctor] ⚠ {tool} manages this host's PAM stacks, but the irlume-reconcile.path\n     \
-             self-heal watcher is not active; a future regeneration could silently drop\n     \
-             face login. Enable it: sudo systemctl enable --now irlume-reconcile.path"
-        );
+        });
+    match classify_systemctl_is_active(active_out) {
+        SystemctlActiveState::Active => {
+            report.check("pam-regeneration-guard", State::Pass);
+            dout!(
+                report,
+                "[doctor] PAM regeneration guard: OK ✓ ({tool} manages this host; \
+                 irlume-reconcile.path will re-apply face-auth wiring if it gets stripped)"
+            );
+        }
+        SystemctlActiveState::Inactive => {
+            report.check("pam-regeneration-guard", State::Warn);
+            dout!(
+                report,
+                "[doctor] ⚠ {tool} manages this host's PAM stacks, but the irlume-reconcile.path\n     \
+                 self-heal watcher is not active; a future regeneration could silently drop\n     \
+                 face login. Enable it: sudo systemctl enable --now irlume-reconcile.path"
+            );
+        }
+        SystemctlActiveState::Unknown(why) => {
+            report.check_detail(
+                "pam-regeneration-guard",
+                State::Unknown,
+                format!("could not query irlume-reconcile.path: {why}"),
+            );
+            dout!(
+                report,
+                "[doctor] PAM regeneration guard: unknown ({tool} manages this host, but systemd \
+                 could not be queried: {why})"
+            );
+        }
     }
+}
+
+/// Source-install ONNX Runtime location placed by `scripts/install-host.sh --ort`.
+pub(crate) const SOURCE_ORT_PATH: &str = "/usr/local/share/irlume/onnxruntime/libonnxruntime.so";
+const SOURCE_ORT_COMPONENTS: [&str; 6] = [
+    "usr",
+    "local",
+    "share",
+    "irlume",
+    "onnxruntime",
+    "libonnxruntime.so",
+];
+
+/// Format the wired polkit-app-prompts doctor line reflecting the effective
+/// `privileged_face_consent` policy (`Some(true)` = keyboard confirmation
+/// required, `Some(false)` = hands-free owner opt-in, `None` = unreadable).
+pub(crate) fn polkit_wired_line(consent: Option<bool>) -> &'static str {
+    match consent {
+        Some(true) => "[doctor] polkit app prompts: wired ✓ (keyboard confirmation required)",
+        Some(false) => {
+            "[doctor] polkit app prompts: wired ✓ (hands-free owner opt-in; no keyboard confirmation)"
+        }
+        None => "[doctor] polkit app prompts: wired ✓ (confirmation policy unreadable; fail-closed to keyboard confirmation)",
+    }
+}
+
+/// Walk `root` through every directory component of `components` using
+/// `openat(..., O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and open the
+/// final shared object with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, requiring
+/// `expected_uid` ownership and `(mode & 0o022) == 0` on EVERY directory and
+/// on the library file itself.
+///
+/// Prevents root `irlume doctor` from executing arbitrary constructors via
+/// `dlopen` when a parent directory (such as Debian/Ubuntu's `2775 root:staff`
+/// `/usr/local` or `/usr/local/share`) or the library itself is writable by
+/// non-root accounts or redirected via symlinks.
+fn open_trusted_source_ort(
+    root: &std::path::Path,
+    components: &[&str],
+    expected_uid: u32,
+) -> Result<std::fs::File, String> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (leaf, dirs) = components
+        .split_last()
+        .ok_or_else(|| "empty ONNX Runtime path".to_string())?;
+    let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| format!("{} contains a NUL byte", root.display()))?;
+    // SAFETY: `root_c` is a valid NUL-terminated path opened read-only as an
+    // `O_PATH | O_DIRECTORY` anchor descriptor.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "cannot open {}: {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `root_fd` is a freshly opened non-negative file descriptor.
+    let mut cur = unsafe { std::fs::File::from_raw_fd(root_fd) };
+    let mut shown = root.to_path_buf();
+    let check_trust = |meta: &std::fs::Metadata, path: &std::path::Path| -> Result<(), String> {
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "refusing to dlopen untrusted {}: owner uid {} is not uid {expected_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "refusing to dlopen untrusted {}: mode {:04o} is group/world-writable",
+                path.display(),
+                meta.mode() & 0o7777
+            ));
+        }
+        Ok(())
+    };
+    let root_meta = cur
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", shown.display()))?;
+    if !root_meta.is_dir() {
+        return Err(format!("{} is not a directory", shown.display()));
+    }
+    check_trust(&root_meta, &shown)?;
+
+    for &comp in dirs {
+        shown.push(comp);
+        let c_comp = std::ffi::CString::new(comp)
+            .map_err(|_| format!("{} contains a NUL byte", shown.display()))?;
+        // SAFETY: `cur` is a live directory fd and `c_comp` is a NUL-terminated
+        // single path component opened with `O_NOFOLLOW | O_DIRECTORY`.
+        let next_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c_comp.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "refusing to dlopen {}: cannot open directory {} without following symlinks: {err}",
+                SOURCE_ORT_PATH,
+                shown.display()
+            ));
+        }
+        // SAFETY: `next_fd` is a freshly opened non-negative file descriptor.
+        cur = unsafe { std::fs::File::from_raw_fd(next_fd) };
+        let meta = cur
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", shown.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", shown.display()));
+        }
+        check_trust(&meta, &shown)?;
+    }
+
+    shown.push(leaf);
+    let c_leaf = std::ffi::CString::new(*leaf)
+        .map_err(|_| format!("{} contains a NUL byte", shown.display()))?;
+    // SAFETY: `cur` is the verified parent directory fd and `c_leaf` is a
+    // NUL-terminated filename opened with `O_NOFOLLOW`.
+    let file_fd = unsafe {
+        libc::openat(
+            cur.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "refusing to dlopen {}: cannot open regular file without following symlinks: {err}",
+            shown.display()
+        ));
+    }
+    // SAFETY: `file_fd` is a freshly opened non-negative file descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", shown.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "refusing to dlopen {}: not a non-empty regular file",
+            shown.display()
+        ));
+    }
+    check_trust(&meta, &shown)?;
+    Ok(file)
+}
+
+/// Probe the source-installed `libonnxruntime.so` via a verified fd path
+/// (`/proc/self/fd/<fd>`) and `OrtGetApiBase` without mutating process
+/// environment variables.
+fn probe_source_ort() -> Result<String, String> {
+    let file = open_trusted_source_ort(std::path::Path::new("/"), &SOURCE_ORT_COMPONENTS, 0)?;
+    probe_source_ort_file(&file)
+}
+
+fn probe_source_ort_file(file: &std::fs::File) -> Result<String, String> {
+    use std::os::fd::AsRawFd as _;
+    #[repr(C)]
+    struct OrtApiBase {
+        get_api: unsafe extern "C" fn(u32) -> *const libc::c_void,
+        get_version_string: unsafe extern "C" fn() -> *const libc::c_char,
+    }
+    const ORT_MIN_API_VERSION: u32 = 24;
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let c_path =
+        std::ffi::CString::new(fd_path).map_err(|_| "invalid /proc/self/fd path".to_string())?;
+    // SAFETY: `c_path` names the already-opened, trust-verified descriptor
+    // held alive by `file` across the `dlopen` call.
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        // SAFETY: `dlerror` returns a thread-local C string or null after a failed `dlopen`.
+        let err = unsafe {
+            let ptr = libc::dlerror();
+            if ptr.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err);
+    }
+    let sym_name = c"OrtGetApiBase";
+    // SAFETY: `handle` is a live dlopen handle and `sym_name` is a static C string.
+    let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+    if sym.is_null() {
+        // SAFETY: `handle` is live and non-null.
+        unsafe { libc::dlclose(handle) };
+        return Err("missing OrtGetApiBase symbol; not a usable ONNX Runtime".to_string());
+    }
+    // SAFETY: `OrtGetApiBase` has C ABI `extern "C" fn() -> *const OrtApiBase`
+    // in every ONNX Runtime shared library, and `handle` stays mapped while
+    // `version_ptr` and `get_api` are inspected.
+    let result = unsafe {
+        let get_base: unsafe extern "C" fn() -> *const OrtApiBase = std::mem::transmute(sym);
+        let base = get_base();
+        if base.is_null() {
+            Err("OrtGetApiBase returned null; not a usable ONNX Runtime".to_string())
+        } else {
+            let version_ptr = ((*base).get_version_string)();
+            let version = if version_ptr.is_null() {
+                "(unknown version)".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(version_ptr)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let api = ((*base).get_api)(ORT_MIN_API_VERSION);
+            if api.is_null() {
+                Err(format!(
+                    "this is ONNX Runtime {version}, which does not provide API level {ORT_MIN_API_VERSION}"
+                ))
+            } else {
+                Ok(version)
+            }
+        }
+    };
+    // SAFETY: `handle` is a live dlopen handle obtained above; strings were copied out.
+    unsafe { libc::dlclose(handle) };
+    result
 }
 
 pub(crate) fn format_model_cache_status(
@@ -2851,5 +3216,132 @@ mod model_cache_report_tests {
             .expect("CAM_ST_EA emits advisory hint");
         assert!(auto_line.contains("CAM_ST_EA"));
         assert!(auto_line.contains("toggle the keyboard camera privacy key or shutter switch"));
+    }
+
+    #[test]
+    fn systemctl_query_classifiers_emit_unknown_on_manager_failures() {
+        use super::{
+            classify_systemctl_cat, classify_systemctl_is_active, SystemctlActiveState,
+            SystemctlUnitCat,
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+        let out = |code: i32, stdout: &str, stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        assert_eq!(
+            classify_systemctl_is_active(Some(out(0, "active\n", ""))),
+            SystemctlActiveState::Active
+        );
+        assert_eq!(
+            classify_systemctl_is_active(Some(out(3, "inactive\n", ""))),
+            SystemctlActiveState::Inactive
+        );
+        assert!(matches!(
+            classify_systemctl_is_active(Some(out(
+                1,
+                "",
+                "System has not been booted with systemd as init system"
+            ))),
+            SystemctlActiveState::Unknown(_)
+        ));
+        assert!(matches!(
+            classify_systemctl_is_active(None),
+            SystemctlActiveState::Unknown(_)
+        ));
+
+        assert_eq!(
+            classify_systemctl_cat(Some(out(0, "[Service]\n", ""))),
+            SystemctlUnitCat::Content("[Service]\n".into())
+        );
+        assert_eq!(
+            classify_systemctl_cat(Some(out(
+                1,
+                "",
+                "No files found for polkit-agent-helper@.service."
+            ))),
+            SystemctlUnitCat::NotFound
+        );
+        assert!(matches!(
+            classify_systemctl_cat(Some(out(1, "", "Failed to connect to bus: No such file"))),
+            SystemctlUnitCat::Unknown(_)
+        ));
+        assert!(matches!(
+            classify_systemctl_cat(None),
+            SystemctlUnitCat::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn polkit_wired_line_reflects_effective_consent_policy() {
+        use super::polkit_wired_line;
+        assert!(polkit_wired_line(Some(true)).contains("keyboard confirmation required"));
+        assert!(polkit_wired_line(Some(false)).contains("hands-free"));
+        assert!(polkit_wired_line(None).contains("policy unreadable"));
+    }
+
+    #[test]
+    fn capture_mode_report_classifies_no_camera_distinctly() {
+        use super::{capture_mode_report_line, CaptureModeReport};
+        let (state, detail) = capture_mode_report_line(&CaptureModeReport::NoCamera);
+        assert_eq!(state, State::Info);
+        assert!(detail.contains("no camera"), "{detail}");
+    }
+
+    #[test]
+    fn open_trusted_source_ort_rejects_writable_parents_symlinks_and_untrusted_files() {
+        use super::{open_trusted_source_ort, SOURCE_ORT_COMPONENTS};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let (root, _guard) = crate::testenv::scratch("trusted-source-ort");
+        let uid = std::fs::metadata(&root).unwrap().uid();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut dir = root.clone();
+        for comp in &SOURCE_ORT_COMPONENTS[..SOURCE_ORT_COMPONENTS.len() - 1] {
+            dir.push(comp);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lib = dir.join("libonnxruntime.so");
+        std::fs::write(&lib, b"\x7fELFstub-ort").unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Clean owner-only-writable path chain succeeds.
+        assert!(open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).is_ok());
+
+        // Wrong expected owner uid (e.g. non-root file when expecting root) is refused.
+        let other_uid = uid.wrapping_add(1);
+        let err = open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, other_uid).unwrap_err();
+        assert!(err.contains("owner uid"), "{err}");
+
+        // Debian/Ubuntu-style 2775 group-writable `/usr/local/share` MUST be refused.
+        let local_share = root.join("usr/local/share");
+        std::fs::set_permissions(&local_share, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let err = open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).unwrap_err();
+        assert!(err.contains("group/world-writable"), "{err}");
+        std::fs::set_permissions(&local_share, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Group/world-writable library file itself MUST be refused.
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).unwrap_err();
+        assert!(err.contains("group/world-writable"), "{err}");
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Symlinked library file MUST be refused (`O_NOFOLLOW`).
+        let real_lib = root.join("real.so");
+        std::fs::rename(&lib, &real_lib).unwrap();
+        std::os::unix::fs::symlink(&real_lib, &lib).unwrap();
+        assert!(open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).is_err());
+        std::fs::remove_file(&lib).unwrap();
+        std::fs::rename(&real_lib, &lib).unwrap();
+
+        // Symlinked ancestor directory MUST be refused (`O_NOFOLLOW`).
+        let real_ort_dir = root.join("real-ort-dir");
+        std::fs::rename(&dir, &real_ort_dir).unwrap();
+        std::os::unix::fs::symlink(&real_ort_dir, &dir).unwrap();
+        assert!(open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).is_err());
     }
 }

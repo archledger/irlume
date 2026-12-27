@@ -1047,7 +1047,11 @@ fn wave1_stacked_toasts_stay_inside_main_pane_and_dismiss_independently() {
                         && rect.bottom() <= activity_area.y,
                     "{w}x{h}: toast {rect:?} must stay strictly inside main_pane {main_pane:?} above activity {activity_area:?}"
                 );
-                assert_eq!(buf[(rect.x, rect.y)].symbol(), "▎");
+                assert_ne!(
+                    buf[(rect.x, rect.y)].symbol(),
+                    "▎",
+                    "elevated toasts must not use a colored left-edge stripe"
+                );
                 assert_eq!(buf[(rect.x, rect.y)].bg, dark.bg_elevated);
             }
         }
@@ -1127,9 +1131,9 @@ fn wave1_elevated_list_selection_uses_calm_surface_without_reversed_patchwork() 
 
 #[test]
 fn wave1_faces_scrollbar_covers_guidance_overflow_and_reaches_bottom() {
-    // Case 1: 1 profile + overflowing trailing guidance rows on an 8-row pane
-    // (as on 80x24): scrollbar must span all rendered rows including visible
-    // guidance, and click targets must cover ONLY selectable rows.
+    // Case 1: 1 profile on an 8-row narrow pane: all selectable face rows fit,
+    // so the list must NOT advertise an unreachable scrollbar for trailing guidance,
+    // and click targets cover ONLY selectable rows.
     let mut app = test_app();
     app.screen = SC_PROFILES;
     app.profiles_loaded = true;
@@ -1140,18 +1144,14 @@ fn wave1_faces_scrollbar_covers_guidance_overflow_and_reaches_bottom() {
     let area = Rect::new(0, 0, 74, 8);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).expect("term");
     term.draw(|f| app.draw_profiles(f, area))
-        .expect("draw 1 profile + guidance");
+        .expect("draw 1 profile");
     let buf = term.backend().buffer();
     let right_col: Vec<&str> = (0..area.height)
         .map(|y| buf[(area.width - 1, y)].symbol())
         .collect();
     assert!(
-        right_col.iter().all(|s| *s == "█" || *s == "│"),
-        "scrollbar must span all 8 rendered rows (including guidance), got {right_col:?}"
-    );
-    assert!(
-        right_col.contains(&"█") && right_col.contains(&"│"),
-        "trailing guidance overflow must show proportional thumb + track, got {right_col:?}"
+        right_col.iter().all(|s| *s != "█" && *s != "│"),
+        "when all selectable rows fit, scrollbar must not advertise unreachable guidance: {right_col:?}"
     );
     let select_targets: Vec<usize> = app
         .click_targets
@@ -1165,7 +1165,7 @@ fn wave1_faces_scrollbar_covers_guidance_overflow_and_reaches_bottom() {
     assert_eq!(
         select_targets,
         (0..rows_len).collect::<Vec<_>>(),
-        "guidance rows must never receive Click::Select targets"
+        "click targets must cover only selectable face rows"
     );
 
     // Case 2: Multiple profiles overflowing the list: selecting the final
@@ -1186,6 +1186,30 @@ fn wave1_faces_scrollbar_covers_guidance_overflow_and_reaches_bottom() {
         buf[(area.width - 1, last_bar_row)].symbol(),
         "█",
         "thumb must reach the bottom of the scrollbar at the final selectable row"
+    );
+
+    // Case 3: Wide Faces Inspector holds enrollment guidance and scrolls cleanly
+    // down to the final guidance sentence.
+    app.profiles = vec![profile("Alice", &["s1"])];
+    app.sel = 0;
+    let wide_area = Rect::new(0, 0, 110, 12);
+    let mut wide_term =
+        Terminal::new(TestBackend::new(wide_area.width, wide_area.height)).expect("wide term");
+    wide_term
+        .draw(|f| app.draw_profiles(f, wide_area))
+        .expect("draw wide faces");
+    let (_, _, _, max_scroll) = app.inspector_view.get();
+    assert!(max_scroll > 0, "short wide Inspector must scroll to guidance");
+    app.inspector_scroll = max_scroll;
+    wide_term
+        .draw(|f| app.draw_profiles(f, wide_area))
+        .expect("draw wide faces scrolled to bottom");
+    let scrolled_text = rendered(&wide_term);
+    assert!(
+        scrolled_text.contains("strong sunlight")
+            && scrolled_text.contains("ambient IR")
+            && scrolled_text.contains("unreliable."),
+        "scrolling Faces Inspector must reach the final guidance sentence:\n{scrolled_text}"
     );
 }
 

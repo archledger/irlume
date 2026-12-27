@@ -504,9 +504,9 @@ impl App {
         }
 
         let bounds = self.modal_bounds(f.area());
-        // Dynamic height: header (2) + list (clamped 4..=16) + preview footer (3) + borders (2).
+        // Dynamic height: header (2) + list (clamped 4..=16) + preview footer (3) + hint (1) + borders (2).
         let desired_list_h = u16::try_from(rows.len()).unwrap_or(16).clamp(4, 16);
-        let desired_h = desired_list_h.saturating_add(7);
+        let desired_h = desired_list_h.saturating_add(8);
         let rect = sheet_bounds(bounds, 78, desired_h);
         let inner = render_sheet_frame(
             self,
@@ -523,7 +523,7 @@ impl App {
         let [search_area, list_area, preview_area, hint_row] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(2),
-            Constraint::Length(if show_preview { 2 } else { 0 }),
+            Constraint::Length(if show_preview { 3 } else { 0 }),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -611,9 +611,9 @@ impl App {
             offset = offset.min(max_off);
             self.palette_scroll.set(offset);
 
-            let show_bar = max_off > 0 && list_area.width > 4;
+            let show_bar = max_off > 0 && list_area.width > 5;
             let text_w = usize::from(if show_bar {
-                list_area.width.saturating_sub(1)
+                list_area.width.saturating_sub(2)
             } else {
                 list_area.width
             });
@@ -710,7 +710,7 @@ impl App {
                     .track_symbol(Some("│"))
                     .thumb_symbol("█")
                     .thumb_style(Style::new().fg(theme.accent))
-                    .track_style(Style::new().dim());
+                    .track_style(theme.muted_style());
                 f.render_stateful_widget(bar, track, &mut sb);
                 self.register_drag(
                     track,
@@ -734,7 +734,7 @@ impl App {
                 }
             }
 
-            // 2-line preview footer for the selected item.
+            // 2-line wrapped preview footer for the selected item.
             if show_preview {
                 let sel_item = &matches[selected].item;
                 let sep = Block::new()
@@ -743,10 +743,11 @@ impl App {
                 let p_inner = sep.inner(preview_area);
                 f.render_widget(sep, preview_area);
                 f.render_widget(
-                    Paragraph::new(clip_line(
-                        Line::from(Span::styled(sel_item.preview.clone(), theme.muted_style())),
-                        usize::from(p_inner.width),
-                    )),
+                    Paragraph::new(Line::from(Span::styled(
+                        sel_item.preview.clone(),
+                        theme.muted_style(),
+                    )))
+                    .wrap(Wrap { trim: true }),
                     p_inner,
                 );
             }

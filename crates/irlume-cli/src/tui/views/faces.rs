@@ -238,7 +238,8 @@ impl App {
         } else {
             self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH)
         };
-        let area = Self::split_left_with_gutter(left_area, inspector_area.is_some());
+        let has_inspector = inspector_area.is_some();
+        let area = Self::split_left_with_gutter(left_area, has_inspector);
         if let Some(right_area) = inspector_area {
             let utc_offset = |at| self.utc_offset(at);
             let spec = self.faces_inspector_spec(rows.get(self.sel).copied(), &utc_offset);
@@ -251,6 +252,7 @@ impl App {
         // selected row once it scrolls), and they stay while the listing
         // reloads after the test or cannot be read. Each wraps under its
         // own start; a bounded footer shows when more text was truncated.
+        let show_readiness = area.height >= 18;
         let inner = area.width.saturating_sub(2);
         let mut footer = Vec::new();
         // Without the added-camera store every profile would look as if
@@ -333,74 +335,64 @@ impl App {
                 "\nProfile list not read yet: irlumed is not reachable, so nothing is known about your enrollment.\n\nStart the daemon from Diagnostics and this list loads by itself."
                     .to_string()
             } else {
-                "\nNo face profiles yet.\n\nPress [e] to enroll; irlume will guide your framing and capture automatically."
-                    .to_string()
+                let msg = "\nNo face profiles yet.\n\nUse Enroll Face to guide your framing and capture automatically.";
+                let msg_h = 4u16.min(area.height);
+                f.render_widget(
+                    Paragraph::new(msg)
+                        .wrap(Wrap { trim: false })
+                        .style(th().muted_style()),
+                    Rect::new(area.x, area.y, area.width, msg_h),
+                );
+                let btn_y = area.y.saturating_add(msg_h).saturating_add(1);
+                if btn_y < area.bottom() {
+                    let buttons = vec![widgets::ActionButton::primary("e", "Enroll Face")];
+                    self.draw_action_bar(
+                        f,
+                        Rect::new(
+                            area.x,
+                            btn_y,
+                            area.width,
+                            area.bottom().saturating_sub(btn_y),
+                        ),
+                        &buttons,
+                        2,
+                        false,
+                    );
+                }
+                return;
             };
-            f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).dim(), area);
+            f.render_widget(
+                Paragraph::new(msg)
+                    .wrap(Wrap { trim: false })
+                    .style(th().muted_style()),
+                area,
+            );
             return;
         }
-        let mut action_lines = Vec::new();
-        let mut action_targets = Vec::new();
-        push_action_row(
-            &mut action_lines,
-            &mut action_targets,
-            &[
-                ("e", "enroll"),
-                ("a", "improve"),
-                ("R", "refresh"),
-                ("n", "rename"),
-                ("d", "delete"),
-                ("t", "test auth"),
-                ("i", "test RGB"),
-            ],
+        let face_buttons = vec![
+            widgets::ActionButton::primary("e", "Enroll Face"),
+            widgets::ActionButton::secondary("a", "Improve"),
+            widgets::ActionButton::secondary("R", "Refresh Scans"),
+            widgets::ActionButton::secondary("n", "Rename"),
+            widgets::ActionButton::secondary("t", "Test Auth"),
+            widgets::ActionButton::secondary("i", "Test RGB"),
+            widgets::ActionButton::destructive("d", "Delete"),
+        ];
+        let action_h = u16::try_from(widgets::measure_action_bar_rows(
+            &face_buttons,
             area.width,
-        );
-        let action_h = u16::try_from(action_lines.len()).unwrap_or(0);
-        let area = if action_h > 0 && area.height >= action_h.saturating_add(14) {
+            2,
+            false,
+        ))
+        .unwrap_or(0);
+        let area = if action_h > 0 && area.height >= action_h.saturating_add(13) {
             let [list, _, actions_area] = Layout::vertical([
                 Constraint::Min(0),
                 Constraint::Length(1),
                 Constraint::Length(action_h),
             ])
             .areas(area);
-            let focused_key = self
-                .focused_action()
-                .and_then(|(key, _)| footer_keycode(key));
-            for (row_idx, line) in action_lines.into_iter().enumerate() {
-                let y = actions_area.y.saturating_add(row_idx as u16);
-                let row_rect = Rect::new(actions_area.x, y, actions_area.width, 1);
-                let line = match action_targets.iter().find(|target| {
-                    target.line == row_idx
-                        && matches!(target.click, Click::Key(k) if Some(k) == focused_key)
-                }) {
-                    Some(PageTarget {
-                        columns: Some(columns),
-                        ..
-                    }) => highlight_columns(line, *columns),
-                    Some(_) => line.style(selected_style()),
-                    None => line,
-                };
-                f.render_widget(Paragraph::new(line), row_rect);
-            }
-            for target in &action_targets {
-                let y = actions_area.y.saturating_add(target.line as u16);
-                if y >= actions_area.bottom() {
-                    continue;
-                }
-                let hit = match target.columns {
-                    Some((start, end)) => Rect::new(
-                        actions_area.x.saturating_add(start),
-                        y,
-                        end.saturating_sub(start)
-                            .min(actions_area.width.saturating_sub(start)),
-                        1,
-                    ),
-                    None => Rect::new(actions_area.x, y, actions_area.width, 1),
-                };
-                if !hit.is_empty() {
-                    self.hit(hit, target.click);
-                }
-            }
+            self.draw_action_bar(f, actions_area, &face_buttons, 2, false);
             list
         } else {
             area
@@ -410,10 +402,10 @@ impl App {
         let filtering = self.active_filter_query().is_some();
         let build_items = |draw_width: usize| -> (Vec<ListItem<'static>>, Vec<u16>) {
             let utc_offset = |at| self.utc_offset(at);
-            let mut items: Vec<ListItem> = if filtering && visible_indices.is_empty() {
+            let items: Vec<ListItem> = if filtering && visible_indices.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  No profiles or scans match the active filter (press Esc to clear).",
-                    Style::new().dim(),
+                    theme.muted_style(),
                 ))]
             } else {
                 visible_indices
@@ -421,7 +413,8 @@ impl App {
                     .map(|&idx| {
                         let row = rows[idx];
                         let selected = idx == self.sel;
-                        let lines = self.face_row_lines(row, draw_width, &utc_offset);
+                        let lines =
+                            self.face_row_lines(row, draw_width, &utc_offset, show_readiness);
                         let lines = lines
                             .into_iter()
                             .enumerate()
@@ -452,37 +445,6 @@ impl App {
                     })
                     .collect()
             };
-            // Windows-Hello-style enrollment guidance (selection never reaches
-            // these: `sel` is clamped to the real rows above). Reflowed to
-            // `draw_width` so prose never clips when the wide Inspector narrows
-            // the left list pane.
-            items.push(ListItem::new(Line::raw("")));
-            let wrap_w = draw_width.max(12);
-            for (text, style) in [
-                (
-                    "  One profile per person sharing this Linux account (up to 3).",
-                    Style::default(),
-                ),
-                (
-                    "  Each enrolled person can authenticate as this account.",
-                    Style::default(),
-                ),
-                (
-                    "  Tips: look different sometimes (glasses, low light)? Add scans with Improve Recognition; same identity, not a second profile.",
-                    Style::new().dim(),
-                ),
-                (
-                    "  Improve after big appearance changes, or where strong sunlight (high ambient IR) makes recognition unreliable.",
-                    Style::new().dim(),
-                ),
-            ] {
-                let wrapped = widgets::inspector_pane::wrap_styled_line(
-                    &Line::from(Span::styled(text, style)),
-                    2,
-                    wrap_w,
-                );
-                items.push(ListItem::new(wrapped));
-            }
             let all_heights: Vec<u16> = items
                 .iter()
                 .map(|item| u16::try_from(item.height()).unwrap_or(u16::MAX))
@@ -492,9 +454,9 @@ impl App {
         let (mut items, mut all_heights) = build_items(usize::from(area.width));
         let mut total_height: usize = items.iter().map(ListItem::height).sum();
         let show_scrollbar =
-            total_height > usize::from(area.height) && area.width > 3 && area.height >= 2;
+            total_height > usize::from(area.height) && area.width > 5 && area.height >= 2;
         let list_area = if show_scrollbar {
-            let narrowed = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+            let narrowed = Rect::new(area.x, area.y, area.width.saturating_sub(2), area.height);
             let rebuilt = build_items(usize::from(narrowed.width));
             items = rebuilt.0;
             all_heights = rebuilt.1;
@@ -531,11 +493,56 @@ impl App {
             row_y = row_y.saturating_add(height);
         }
         let drawn_height = row_y.saturating_sub(list_area.y);
+        // On narrow viewports without the right-hand Inspector, render enrollment
+        // guidance strictly in spare space below the selectable list (never inside
+        // the List widget, so the scrollbar never advertises unreachable rows).
+        if !has_inspector && !show_scrollbar && drawn_height.saturating_add(2) <= area.height {
+            let guide_y = list_area.y.saturating_add(drawn_height).saturating_add(1);
+            let guide_h = area.bottom().saturating_sub(guide_y);
+            if guide_h > 0 && area.width >= 12 {
+                let wrap_w = usize::from(area.width);
+                let max_rows = usize::from(guide_h);
+                let mut shown_lines = Vec::new();
+                for (text, style) in [
+                    (
+                        "  One profile per person sharing this Linux account (up to 3).",
+                        Style::default(),
+                    ),
+                    (
+                        "  Each enrolled person can authenticate as this account.",
+                        Style::default(),
+                    ),
+                    (
+                        "  Tips: look different sometimes (glasses, low light)? Add scans with Improve Recognition; same identity, not a second profile.",
+                        theme.muted_style(),
+                    ),
+                    (
+                        "  Improve after big appearance changes, or where strong sunlight (high ambient IR) makes recognition unreliable.",
+                        theme.muted_style(),
+                    ),
+                ] {
+                    let wrapped = widgets::inspector_pane::wrap_styled_line(
+                        &Line::from(Span::styled(text, style)),
+                        2,
+                        wrap_w,
+                    );
+                    if shown_lines.len().saturating_add(wrapped.len()) <= max_rows {
+                        shown_lines.extend(wrapped);
+                    } else {
+                        break;
+                    }
+                }
+                if !shown_lines.is_empty() {
+                    f.render_widget(
+                        Paragraph::new(shown_lines),
+                        Rect::new(area.x, guide_y, area.width, guide_h),
+                    );
+                }
+            }
+        }
         if show_scrollbar && drawn_height >= 2 {
             // Compute the exact maximum reachable List offset when selecting
             // the final selectable row so the thumb reaches the bottom cleanly.
-            // When all selectable rows fit and only trailing guidance overflows,
-            // size the thumb proportionally to total_height vs viewport height.
             let max_offset = if visible_indices.is_empty() {
                 0
             } else {
@@ -565,7 +572,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(theme.accent))
-                .track_style(Style::new().dim());
+                .track_style(theme.muted_style());
             let bar_area = Rect::new(area.right().saturating_sub(1), list_area.y, 1, drawn_height);
             f.render_stateful_widget(bar, bar_area, &mut bar_state);
             if !visible_indices.is_empty() {
@@ -584,11 +591,12 @@ impl App {
     /// One Faces row's lines within `width` cells where they can be
     /// (ADR-0030 §2): the facts of a row are " · "-separated, and a fact
     /// that does not fit moves whole to an indented line of its own.
-    pub(in crate::tui) fn face_row_lines(
+    fn face_row_lines(
         &self,
         row: Row,
         width: usize,
         utc_offset: &dyn Fn(u64) -> i64,
+        show_readiness: bool,
     ) -> Vec<Line<'static>> {
         match row {
             Row::Profile(pi) => {
@@ -608,43 +616,63 @@ impl App {
                 let mut lines = if Span::raw(format!("{name} · {count}")).width() <= width {
                     vec![Line::from(vec![
                         Span::styled(name, name_style),
-                        Span::styled(format!(" · {count}"), Style::new().dim()),
+                        Span::styled(format!(" · {count}"), th().muted_style()),
                     ])]
                 } else {
                     vec![
                         Line::from(Span::styled(name, name_style)),
-                        Line::from(Span::styled(format!("     {count}"), Style::new().dim())),
+                        Line::from(Span::styled(format!("     {count}"), th().muted_style())),
                     ]
                 };
                 if misleading && live_count == 0 {
                     lines.push(Line::from(Span::styled(
-                        "     none of these match the loaded recognizer; add scans with [a] Improve Recognition",
+                        "     none of these match the loaded recognizer; add scans with Improve Recognition",
                         Style::new().fg(th().warn),
                     )));
+                }
+                // Qualitative capture-readiness progress bar (scan count vs
+                // capture target only; never numeric biometric scores/thresholds).
+                if show_readiness {
+                    let (ready_lbl, ready_tone) = if live_count >= ENROLL_SCANS {
+                        ("Ready", widgets::CardTone::Ok)
+                    } else if live_count > 0 {
+                        ("Building", widgets::CardTone::Accent)
+                    } else {
+                        ("Needs scans", widgets::CardTone::Warn)
+                    };
+                    let bar_w = width.saturating_sub(34).clamp(6, 12);
+                    let mut gauge_spans =
+                        vec![Span::styled("     readiness: ", th().muted_style())];
+                    gauge_spans.extend(widgets::qualitative_gauge_spans(
+                        live_count,
+                        ENROLL_SCANS,
+                        bar_w,
+                        ready_lbl,
+                        ready_tone,
+                    ));
+                    lines.push(Line::from(gauge_spans));
                 }
                 for line in crate::profile_ir::lines(p) {
                     lines.push(Line::from(Span::styled(
                         format!("     {line}"),
-                        Style::new().dim(),
+                        th().muted_style(),
                     )));
                 }
                 if crate::profile_ir::needs_capture(p) {
-                    lines.push(Line::from(
-                        "     [a] Improve Recognition with an IR camera.",
-                    ));
+                    lines.push(Line::from("     Improve Recognition with an IR camera."));
                 }
                 if p.scans.len() >= MAX_SCANS_PER_PROFILE {
                     lines.push(Line::from(Span::styled(
                         format!(
                             "     at {MAX_SCANS_PER_PROFILE}-scan limit; use Refresh to replace oldest scans"
                         ),
-                        Style::new().dim(),
+                        th().muted_style(),
                     )));
                 }
                 if let Some(cov) = &p.coverage {
                     lines.push(Line::from(Span::styled(
                         format!("     {}", format_tui_coverage_badge(cov)),
-                        Style::new().dim(),
+                        th().muted_style(),
                     )));
                     lines.extend(format_tui_pose_heatbar_lines(cov, width));
                 }
@@ -760,7 +788,7 @@ impl App {
             Span::styled(glyph, Style::new().fg(color).add_modifier(Modifier::BOLD)),
             Span::raw("Last recognition test: "),
             Span::styled(printable(text), Style::new().fg(color)),
-            Span::styled(format!(" · {when}"), Style::new().dim()),
+            Span::styled(format!(" · {when}"), th().muted_style()),
         ]))
     }
 
@@ -1026,6 +1054,33 @@ impl App {
                     required: false,
                 });
             }
+        }
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("Enrollment tips".into()));
+        for (text, style) in [
+            (
+                "  One profile per person sharing this Linux account (up to 3).",
+                Style::default(),
+            ),
+            (
+                "  Each enrolled person can authenticate as this account.",
+                Style::default(),
+            ),
+            (
+                "  Tips: look different sometimes (glasses, low light)? Add scans with Improve Recognition; same identity, not a second profile.",
+                theme.muted_style(),
+            ),
+            (
+                "  Improve after big appearance changes, or where strong sunlight (high ambient IR) makes recognition unreliable.",
+                theme.muted_style(),
+            ),
+        ] {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(text, style)),
+                indent: 2,
+                action: None,
+                required: false,
+            });
         }
         widgets::InspectorSpec::new(items).with_label_width(11)
     }

@@ -1454,7 +1454,7 @@ fn inspect_exported_artifact(
     expected_ext_location: &str,
     ort_version: &str,
 ) -> Result<(String, u64, File), CacheError> {
-    let (mut file, len) = open_verified_readonly_file(staging_fd, name, expected_uid, false)?;
+    let (mut file, len) = open_and_harden_staged_file(staging_fd, name, expected_uid)?;
     if len == 0 {
         return Err(CacheError::InvalidArtifact(format!(
             "exported {name} is empty"
@@ -1488,6 +1488,75 @@ fn inspect_exported_artifact(
         digest
     };
     Ok((sha256, len, file))
+}
+
+/// Open a freshly exported staging artifact inside the verified `0700` staging
+/// directory, prove it is a single-link regular file owned by `expected_uid`,
+/// and tighten its permissions to `0400` BEFORE enforcing the private mode
+/// check. ONNX Runtime creates exported files with `0666 & ~umask`, which is
+/// `0664` under a `0002` umask; because the enclosing staging directory is
+/// already exclusive `0700` owned by `expected_uid` and `nlink == 1`, tightening
+/// here is safe and avoids false fallback on cold builds under `umask 0002`.
+fn open_and_harden_staged_file(
+    staging_fd: &File,
+    name: &str,
+    expected_uid: u32,
+) -> Result<(File, u64), CacheError> {
+    let cname = CString::new(name)
+        .map_err(|_| CacheError::UntrustedRoot("filename contains NUL".into()))?;
+    let path_fd = openat_fd(
+        staging_fd.as_raw_fd(),
+        &cname,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
+    let path_meta = path_fd.metadata()?;
+    if !path_meta.is_file() {
+        return Err(CacheError::UntrustedRoot(format!(
+            "{name} is not a regular file"
+        )));
+    }
+    if path_meta.uid() != expected_uid {
+        return Err(CacheError::UntrustedRoot(format!(
+            "{name} owned by uid {}, expected {expected_uid}",
+            path_meta.uid()
+        )));
+    }
+    if path_meta.nlink() != 1 {
+        return Err(CacheError::UntrustedRoot(format!(
+            "{name} has unexpected link count {}",
+            path_meta.nlink()
+        )));
+    }
+    let fd_link = CString::new(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
+        .map_err(|_| CacheError::UntrustedRoot("invalid fd link".into()))?;
+    // SAFETY: `fd_link` points to the live `path_fd` regular file inode.
+    let raw = unsafe { libc::open(fd_link.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(CacheError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a newly opened descriptor owned by this File.
+    let file = unsafe { File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
+    if meta.dev() != path_meta.dev()
+        || meta.ino() != path_meta.ino()
+        || !meta.is_file()
+        || meta.uid() != expected_uid
+        || meta.nlink() != 1
+    {
+        return Err(CacheError::UntrustedRoot(format!(
+            "{name} metadata changed during reopen"
+        )));
+    }
+    fchmod_checked(&file, 0o400)?;
+    let hardened = file.metadata()?;
+    if (hardened.mode() & 0o077) != 0 {
+        return Err(CacheError::UntrustedRoot(format!(
+            "{name} has disallowed mode {:04o}",
+            hardened.mode() & 0o7777
+        )));
+    }
+    Ok((file, hardened.len()))
 }
 
 fn open_verified_readonly_file(
@@ -2073,6 +2142,14 @@ mod tests {
         dir
     }
 
+    fn write_synthetic_export(out_model: &Path, ext_name: &str, proto: &[u8], weights: &[u8]) {
+        fs::write(out_model, proto).unwrap();
+        fs::set_permissions(out_model, fs::Permissions::from_mode(0o640)).unwrap();
+        let data_path = out_model.parent().unwrap().join(ext_name);
+        fs::write(&data_path, weights).unwrap();
+        fs::set_permissions(&data_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
     fn make_trusted_tree(tag: &str) -> (PathBuf, CacheConfig) {
         let base = test_tempdir(tag);
         let var = base.join("var");
@@ -2276,12 +2353,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(source_bytes.to_vec())),
             |_bytes, out_model, ext_name| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(
-                    out_model.parent().unwrap().join(ext_name),
-                    b"rebuilt-weights-blob",
-                )
-                .unwrap();
+                write_synthetic_export(out_model, ext_name, &proto, b"rebuilt-weights-blob");
                 Ok(())
             },
             |_| Ok(100usize),
@@ -2434,8 +2506,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights");
                 Ok(())
             },
             |_| Ok(()),
@@ -2571,8 +2642,7 @@ mod tests {
                 &|| {},
                 || Ok(irlume_common::HashedModel::new(src.to_vec())),
                 |_b, out_model, ext| {
-                    fs::write(out_model, &proto).unwrap();
-                    fs::write(out_model.parent().unwrap().join(ext), b"weights").unwrap();
+                    write_synthetic_export(out_model, ext, &proto, b"weights");
                     Ok(())
                 },
                 |_| Ok(()),
@@ -2734,8 +2804,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights-v1").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights-v1");
                 Ok(())
             },
             |_| Ok(()),
@@ -2753,8 +2822,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights-v2");
                 Ok(())
             },
             |_| -> irlume_common::Result<()> {
@@ -3049,8 +3117,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                write_synthetic_export(out_model, ext, &proto, weights);
                 Ok(())
             },
             |_| Ok(()),
@@ -3336,8 +3403,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &nbits_proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                write_synthetic_export(out_model, ext, &nbits_proto, weights);
                 Ok(())
             },
             |_| -> irlume_common::Result<usize> {
@@ -3371,8 +3437,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(nbits_src.clone())),
             |_b, out_model, ext| {
-                fs::write(out_model, &nbits_proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), weights).unwrap();
+                write_synthetic_export(out_model, ext, &nbits_proto, weights);
                 Ok(())
             },
             |_| Ok(99usize),
@@ -3475,8 +3540,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights-v1").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights-v1");
                 Ok(())
             },
             |_| Ok(1usize),
@@ -3500,8 +3564,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights-v2");
                 Ok(())
             },
             |_| Ok(2usize),
@@ -3542,8 +3605,7 @@ mod tests {
             &|| {},
             || Ok(irlume_common::HashedModel::new(src.to_vec())),
             |_b, out_model, ext| {
-                fs::write(out_model, &proto).unwrap();
-                fs::write(out_model.parent().unwrap().join(ext), b"weights-v2").unwrap();
+                write_synthetic_export(out_model, ext, &proto, b"weights-v2");
                 Ok(())
             },
             |_| Ok(42usize),
@@ -3577,6 +3639,90 @@ mod tests {
             verify_calls.load(Ordering::Relaxed),
             1,
             "warm cache hit must not re-run cold-build self-test"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cold_build_hardens_0664_staged_exports_to_0400_and_rejects_hardlinks() {
+        let (base, cfg) = make_trusted_tree("umask-0002-cold");
+        let proto = synthetic_model_proto(
+            &[
+                ("location", DATA_FILENAME),
+                ("prepacked_0", "Gemm+42|0;16;0"),
+            ],
+            Some(1),
+        );
+        let src = b"umask-0002-source-model";
+        let sha = hex_lower(&Sha256::digest(src));
+
+        // 1. Freshly exported files created at mode 0664 (as ORT writes under
+        //    umask 0002) inside the verified 0700 staging dir must tighten to
+        //    0400 and publish cleanly without falling back to in-memory load.
+        let outcome = load_or_build_cached(
+            &cfg,
+            HeavyRole::Recognizer,
+            &sha,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::set_permissions(out_model, fs::Permissions::from_mode(0o664)).unwrap();
+                let data_path = out_model.parent().unwrap().join(ext);
+                fs::write(&data_path, b"weights-0664").unwrap();
+                fs::set_permissions(&data_path, fs::Permissions::from_mode(0o664)).unwrap();
+                Ok(())
+            },
+            |_| Ok(7usize),
+        )
+        .expect("0664 staging files under verified 0700 dir must harden and publish");
+        assert!(!outcome.cache_hit);
+        let key = compute_cache_key(
+            HeavyRole::Recognizer,
+            &sha,
+            "1.32.0",
+            "b1",
+            &cpu_isa_fingerprint(),
+        );
+        let key_dir = cfg.cache_root.join(ONNX_SUBDIR).join(&key);
+        for file in [MODEL_FILENAME, DATA_FILENAME, RECEIPT_FILENAME] {
+            assert_eq!(
+                fs::metadata(key_dir.join(file)).unwrap().mode() & 0o7777,
+                0o400,
+                "published {file} must be locked to 0400"
+            );
+        }
+
+        // 2. Hardlinked staging file (nlink == 2) must be rejected as UntrustedRoot.
+        let outside = base.join("outside-hardlink-target");
+        fs::write(&outside, b"outside-weights").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let src2 = b"hardlink-reject-source";
+        let sha2 = hex_lower(&Sha256::digest(src2));
+        let err = load_or_build_cached(
+            &cfg,
+            HeavyRole::RgbPad,
+            &sha2,
+            "1.32.0",
+            "b1",
+            &|| {},
+            || Ok(irlume_common::HashedModel::new(src2.to_vec())),
+            |_b, out_model, ext| {
+                fs::write(out_model, &proto).unwrap();
+                fs::set_permissions(out_model, fs::Permissions::from_mode(0o600)).unwrap();
+                let data_path = out_model.parent().unwrap().join(ext);
+                fs::hard_link(&outside, &data_path).unwrap();
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect_err("hardlinked staged artifact must be rejected");
+        assert!(
+            matches!(&err, CacheError::UntrustedRoot(msg) if msg.contains("link count")),
+            "expected UntrustedRoot link count error, got {err:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

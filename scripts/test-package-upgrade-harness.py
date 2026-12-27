@@ -76,7 +76,7 @@ class HarnessTests(unittest.TestCase):
             "/usr/share/polkit-1/actions/org.irlume.recovery-manage.policy": 0o644,
         }
         module = "/usr/lib/x86_64-linux-gnu/security/pam_irlume.so"
-        for lane, wanted, wrong in (("universal", 0o755, 0o644), ("ppa", 0o644, 0o755)):
+        for lane, wanted, wrong in (("universal", 0o644, 0o755), ("ppa", 0o644, 0o755)):
             with self.subTest(lane=lane):
                 payload = {path: {"type": "file", "mode": mode, "uid": 0, "gid": 0}
                            for path, mode in (common | {module: wanted}).items()}

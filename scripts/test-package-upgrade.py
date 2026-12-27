@@ -424,9 +424,9 @@ def check_candidate_payload(payload, kind, *, deb_lane="universal"):
              "/etc/pam.d/irlume-retry-reset": 0o644,
              "/usr/share/polkit-1/actions/org.irlume.enroll.policy": 0o644,
              "/usr/share/polkit-1/actions/org.irlume.recovery-manage.policy": 0o644,
-              # nfpm retains the Rust cdylib's executable bit. The PPA,
-              # Arch and Fedora recipes install the module 0644.
-              pam: 0o755 if kind == "deb" and deb_lane == "universal" else 0o644}
+              # All lanes (universal .deb via nfpm.yaml, PPA, Arch, Fedora)
+              # install the PAM shared module 0644.
+              pam: 0o644}
     if kind == "rpm":
         modes["/usr/share/selinux/packages/irlume.pp"] = 0o644
     for path, mode in modes.items():

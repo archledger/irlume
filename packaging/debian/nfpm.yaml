@@ -43,6 +43,10 @@ depends:
 recommends:
   - fprintd
 
+# Strip group/other write bits from any content entry that inherits source
+# permissions (nFPM defaults to 0002, which preserves 0664/0775 build inputs).
+umask: 0022
+
 contents:
   - src: ../desktop/io.github.archledger.Irlume.desktop
     dst: /usr/share/applications/io.github.archledger.Irlume.desktop
@@ -58,24 +62,56 @@ contents:
       group: root
   - src: ../polkit/org.irlume.enroll.policy
     dst: /usr/share/polkit-1/actions/org.irlume.enroll.policy
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../polkit/org.irlume.recovery-manage.policy
     dst: /usr/share/polkit-1/actions/org.irlume.recovery-manage.policy
-  - src: ../../target/release/irlumed
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/irlumed
     dst: /usr/bin/irlumed
-  - src: ../../target/release/irlume
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/irlume
     dst: /usr/bin/irlume
-  - src: ../../target/release/libpam_irlume.so
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/libpam_irlume.so
     dst: /usr/lib/x86_64-linux-gnu/security/pam_irlume.so
-  - src: ../../target/release/libpam_irlume_view.so
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so
     dst: /usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # KDE wallet handoff helper. libexec, not bin: it is not a command a user
   # runs, it takes a secret on stdin, and it is only meaningful inside a PAM
   # transaction.
-  - src: ../../target/release/irlume-kwallet-init
+  - src: ../../target/x86_64-unknown-linux-gnu/release/irlume-kwallet-init
     dst: /usr/libexec/irlume/irlume-kwallet-init
-  - src: ../../target/release/irlume-gkr-unlock
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/irlume-gkr-unlock
     dst: /usr/libexec/irlume/irlume-gkr-unlock
-  - src: ../../target/release/irlume-password-verify
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ../../target/x86_64-unknown-linux-gnu/release/irlume-password-verify
     dst: /usr/libexec/irlume-password-verify
     file_info:
       mode: 0755
@@ -91,18 +127,46 @@ contents:
   # Bundled models (fetched from the models-v2 release by build-deb.sh)
   - src: ../../models/glintr100.onnx
     dst: /usr/share/irlume/models/glintr100.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/face_detection_yunet_2023mar.onnx
     dst: /usr/share/irlume/models/face_detection_yunet_2023mar.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/face_landmark.onnx
     dst: /usr/share/irlume/models/face_landmark.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/face_landmarks_detector.tflite
     dst: /usr/share/irlume/models/face_landmarks_detector.tflite
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/blaze_face_short_range.onnx
     dst: /usr/share/irlume/models/blaze_face_short_range.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/liveness_vit.onnx
     dst: /usr/share/irlume/models/liveness_vit.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../models/flir.onnx
     dst: /usr/share/irlume/models/flir.onnx
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # Shipped per-camera profiles (ADR-0023): 0755 directory plus any 0644
   # cameras.d/*.toml profiles staged by build-deb.sh (never README.md).
   - src: ../../.deb-staging/cameras.d
@@ -116,71 +180,175 @@ contents:
     dst: /opt/irlume/onnxruntime/lib/
   - src: ../../.deb-staging/onnxruntime/LICENSE
     dst: /opt/irlume/onnxruntime/LICENSE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../.deb-staging/onnxruntime/ThirdPartyNotices.txt
     dst: /opt/irlume/onnxruntime/ThirdPartyNotices.txt
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../.deb-staging/onnxruntime/PROVENANCE
     dst: /opt/irlume/onnxruntime/PROVENANCE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # Bundled TFLite C runtime staged by build-deb.sh (#295); the daemon's
   # resolver probes /usr/share/irlume/tflite, so it ships at the probed path
   # rather than /opt.
   - src: ../../.deb-staging/tflite/lib/libtensorflowlite_c.so
     dst: /usr/share/irlume/tflite/libtensorflowlite_c.so
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../.deb-staging/tflite/LICENSE.tensorflow
     dst: /usr/share/irlume/tflite/LICENSE.tensorflow
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../licenses/THIRD-PARTY-NOTICES.tflite
     dst: /usr/share/irlume/tflite/THIRD-PARTY-NOTICES
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../.deb-staging/tflite/PROVENANCE
     dst: /usr/share/irlume/tflite/PROVENANCE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # systemd unit + an override pointing ORT at the bundled lib
   - src: ../systemd/irlumed.service
     dst: /usr/lib/systemd/system/irlumed.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlumed.socket
     dst: /usr/lib/systemd/system/irlumed.socket
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ./10-ort.conf
     dst: /usr/lib/systemd/system/irlumed.service.d/10-ort.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # Self-heal: re-applies irlume's greeter PAM lines if a distro update
   # (pam-auth-update, a fresh vendor PAM file) strips them. Enabled in
   # postinstall; no-op until `irlume login enable` writes its marker.
   - src: ../systemd/irlume-reconcile.path
     dst: /usr/lib/systemd/system/irlume-reconcile.path
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-reconcile.service
     dst: /usr/lib/systemd/system/irlume-reconcile.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-reconcile.timer
     dst: /usr/lib/systemd/system/irlume-reconcile.timer
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-lightdm-prepare.service
     dst: /usr/lib/systemd/system/irlume-lightdm-prepare.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-lightdm-refresh.service
     dst: /usr/lib/systemd/system/irlume-lightdm-refresh.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-lightdm-refresh.path
     dst: /usr/lib/systemd/system/irlume-lightdm-refresh.path
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../systemd/irlume-lightdm-refresh.timer
     dst: /usr/lib/systemd/system/irlume-lightdm-refresh.timer
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../lightdm/50-irlume-pam.conf
     dst: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # tmpfiles.d: setgid root:video lock directory for the IR-emitter exclusion
   # locks (#542); the daemon's bounding set has no CAP_CHOWN, so the group
   # must be inherited at creation.
   - src: ../tmpfiles.d/irlume.conf
     dst: /usr/lib/tmpfiles.d/irlume.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # udev: descriptor-attested YUYV IR nodes without illumination records lose
   # the seat-user uaccess tag (#1069, ADR-0031 section 4); applies at the next
   # plug or boot.
   - src: ../udev/72-irlume-ir-nodes.rules
     dst: /usr/lib/udev/rules.d/72-irlume-ir-nodes.rules
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # AppArmor profile (enforces by default; see the profile header)
   - src: ../apparmor/usr.bin.irlumed
     dst: /etc/apparmor.d/usr.bin.irlumed
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../LICENSE
     dst: /usr/share/doc/irlume/LICENSE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../README.md
     dst: /usr/share/doc/irlume/README.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # The machine-API contract, beside the engine that implements it.
   - src: ../../schemas/machine-api-v1.schema.json
     dst: /usr/share/irlume/schemas/machine-api-v1.schema.json
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../docs/reference/MACHINE-API.md
     dst: /usr/share/doc/irlume/MACHINE-API.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ../../docs/reference/INTEGRATION.md
     dst: /usr/share/doc/irlume/INTEGRATION.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
 
 scripts:
   postinstall: ./postinstall.sh

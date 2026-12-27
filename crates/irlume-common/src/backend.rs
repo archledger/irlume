@@ -2028,6 +2028,7 @@ mod tests {
     };
 
     struct Fixture {
+        _dir: crate::testenv::ShortSocketDir,
         path: PathBuf,
         base: File,
         uid: u32,
@@ -2035,19 +2036,16 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let template = std::env::temp_dir().join("irlume-backend-XXXXXX");
-            let mut template = CString::new(template.as_os_str().as_bytes())
-                .unwrap()
-                .into_bytes_with_nul();
-            // SAFETY: mkdtemp receives a writable, NUL-terminated template.
-            let result = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-            assert!(!result.is_null(), "{}", io::Error::last_os_error());
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(
-                CStr::from_bytes_with_nul(&template).unwrap().to_bytes(),
-            ));
+            let dir = crate::testenv::short_socket_dir("bk", 48);
+            let path = dir.path().to_path_buf();
             let base = File::open(&path).unwrap();
             let uid = base.metadata().unwrap().uid();
-            let fixture = Self { path, base, uid };
+            let fixture = Self {
+                _dir: dir,
+                path,
+                base,
+                uid,
+            };
             make_dir(&fixture.path.join("etc"));
             make_dir(&fixture.path.join("etc/irlume"));
             fixture
@@ -2068,12 +2066,6 @@ mod tests {
         fn assert_untrusted(&self) {
             assert!(matches!(self.read(), Err(SelectionError::Untrusted)));
             assert!(matches!(self.write(LITERT), Err(SelectionError::Untrusted)));
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
         }
     }
 

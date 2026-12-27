@@ -42,8 +42,10 @@ impl App {
         } else {
             Some(self.daemon_up)
         };
-        // None means not observed yet, never "no". These rows express outcomes
-        // in user language and follow the setup order in the sidebar.
+        // None means not observed yet, never "no". Order places the four primary
+        // Overview subsystem tiles (Faces, Login & Apps, Password Wallet,
+        // Diagnostics) first for the 2x2 interactive tile grid, followed by
+        // Recovery and Fingerprint when visible.
         let all: [(&'static str, Option<bool>, usize); 6] = [
             (
                 "Faces",
@@ -52,6 +54,7 @@ impl App {
             ),
             ("Login & Apps", self.login_wired_known(), SC_PAM),
             ("Password Wallet", self.keyring_armed, SC_KEYRING),
+            (self.screen_title(SC_REPAIR), diagnostics, SC_REPAIR),
             (
                 "Recovery",
                 self.recovery
@@ -65,7 +68,6 @@ impl App {
                 .then_some(self.fp_present && !self.fp.enrolled.is_empty()),
                 SC_FINGERPRINT,
             ),
-            (self.screen_title(SC_REPAIR), diagnostics, SC_REPAIR),
         ];
         all.into_iter()
             .filter(|(_, _, sc)| self.visible.contains(sc))
@@ -77,13 +79,16 @@ impl App {
         if self.is_first_run() && !has_failure {
             return ("e", "Enroll Face");
         }
-        let needs_attention = has_failure || self.repair.iter().any(|c| c.sev == Sev::Warn);
-        if needs_attention {
+        if has_failure {
             ("d", "Open Diagnostics")
-        } else if self.caps.rgb && self.enrolled_known() != Some(true) {
+        } else if self.caps.rgb && self.enrolled_known() == Some(false) {
             ("e", "Enroll Face")
         } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
             ("w", "Connect Login")
+        } else if self.repair.iter().any(|c| c.sev == Sev::Warn) {
+            ("d", "Open Diagnostics")
+        } else if self.enrolled_known().is_none() {
+            ("r", "Refresh Status")
         } else if self.caps.rgb {
             ("i", "Test Recognition (RGB)")
         } else {
@@ -125,7 +130,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ not connected", Style::new().dim()),
+                Some(false) => Span::styled("○ not connected", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_KEYRING => match ok {
@@ -136,7 +141,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ not armed", Style::new().dim()),
+                Some(false) => Span::styled("○ not armed", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_RECOVERY => match self.recovery {
@@ -160,7 +165,7 @@ impl App {
                     };
                     Span::styled(text, Style::new().fg(th().warn))
                 }
-                Some(_) => Span::styled("○ not set", Style::new().dim()),
+                Some(_) => Span::styled("○ not set", th().muted_style()),
             },
             SC_FINGERPRINT => match ok {
                 Some(true) => {
@@ -168,7 +173,7 @@ impl App {
                     let noun = if count == 1 { "finger" } else { "fingers" };
                     Span::styled(format!("● {count} {noun}"), Style::new().fg(th().ok))
                 }
-                Some(false) => Span::styled("○ none enrolled", Style::new().dim()),
+                Some(false) => Span::styled("○ none enrolled", th().muted_style()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
             SC_REPAIR => {
@@ -296,15 +301,26 @@ impl App {
             .is_some_and(|live| {
                 live.stage != irlume_common::live::LiveStage::Ready || !live.tracking_available
             });
-        let (headline, detail, color) = if self.capture_blocked() {
-            ("Camera capture blocked", crate::CAPTURE_BLOCKED, th().err)
+        let (headline, detail, hero_tone, hero_badge_text) = if self.capture_blocked() {
+            (
+                "Camera capture blocked",
+                crate::CAPTURE_BLOCKED,
+                widgets::CardTone::Err,
+                "Action Needed",
+            )
         } else if live_transition {
-            ("Checking daemon readiness", "The daemon responded; its work state is changing or unavailable. F4 shows the current observation.", th().warn)
+            (
+                "Checking daemon readiness",
+                "The daemon responded; its work state is changing or unavailable. F4 shows the current observation.",
+                widgets::CardTone::Neutral,
+                "Checking",
+            )
         } else if !self.daemon_up {
             (
                 "Irlume needs attention",
                 "The background service is not responding.",
-                th().err,
+                widgets::CardTone::Err,
+                "Action Needed",
             )
         } else if !self
             .live
@@ -314,56 +330,74 @@ impl App {
                 live.stage == irlume_common::live::LiveStage::Ready && live.tracking_available
             })
         {
-            ("Checking daemon readiness", "Current daemon work state is unavailable or changing; F4 shows the latest observation.", th().warn)
+            (
+                "Checking daemon readiness",
+                "Current daemon work state is unavailable or changing; F4 shows the latest observation.",
+                widgets::CardTone::Neutral,
+                "Checking",
+            )
         } else if fails > 0 {
             (
                 "Irlume needs attention",
                 "Diagnostics explains what failed and how to repair it.",
-                th().err,
+                widgets::CardTone::Err,
+                "Action Needed",
             )
         } else if self.caps.rgb && self.enrolled_known() == Some(false) {
             (
                 "Set up face unlock",
                 "Your password remains available during and after setup.",
-                th().accent,
+                widgets::CardTone::Accent,
+                "Setup Needed",
             )
         } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
             (
                 "Finish login setup",
                 "Your face is enrolled; connect it to login and the lock screen.",
-                th().warn,
+                widgets::CardTone::Warn,
+                "Setup Needed",
             )
         } else if self.enrolled_known() == Some(true) && self.login_wired_known().is_none() {
             (
                 "Checking login integration",
                 "Your face is enrolled; login wiring has not been observed yet.",
-                th().accent,
+                widgets::CardTone::Neutral,
+                "Checking",
             )
         } else if self.enrolled_known() == Some(true) && self.face_camera_presence() != Some(true) {
-            ("Camera availability unconfirmed", "The saved enrollment remains; current face-camera availability is not established.", th().warn)
+            (
+                "Camera availability unconfirmed",
+                "The saved enrollment remains; current face-camera availability is not established.",
+                widgets::CardTone::Warn,
+                "Setup Needed",
+            )
         } else if !self.source_usable(Source::Machine) {
             (
                 "Checking setup observations",
                 "Current diagnostics are unavailable; previous checks are not a readiness result.",
-                th().warn,
+                widgets::CardTone::Neutral,
+                "Checking",
             )
         } else if warns > 0 {
             (
                 "Setup has advisories",
                 "Diagnostics has an advisory worth reviewing.",
-                th().warn,
+                widgets::CardTone::Warn,
+                "Setup Needed",
             )
         } else if self.enrolled_known() == Some(true) {
             (
                 "Face unlock is ready",
                 "Face unlock active; your password always remains available.",
-                th().ok,
+                widgets::CardTone::Ok,
+                "Ready",
             )
         } else {
             (
                 "Checking your setup",
                 "Status fills in as the local service responds.",
-                th().accent,
+                widgets::CardTone::Neutral,
+                "Checking",
             )
         };
         // ADR-0030 §2: the Overview leads with the account's last face
@@ -411,7 +445,7 @@ impl App {
                     let style = if index == 0 {
                         Style::new()
                     } else {
-                        Style::new().dim()
+                        th().muted_style()
                     };
                     clip_line(Line::from(Span::styled(text, style)), full_width)
                 })
@@ -449,48 +483,180 @@ impl App {
 
         // Recommended method color: never style unknown or unconfirmed hardware
         // green (`th().ok`); pair unknown/unconfirmed states with a `◐` glyph.
+        let theme = th();
         let rec_text = self.recommended();
         let rec_unknown = rec_text.starts_with("Hardware availability unknown")
             || rec_text.contains("availability unconfirmed");
         let rec_line = if rec_unknown {
             Line::from(Span::styled(
-                format!("  ◐ {rec_text}"),
-                Style::new().fg(th().warn),
+                format!("◐ {rec_text}"),
+                Style::new().fg(theme.warn),
             ))
         } else {
             Line::from(Span::styled(
-                format!("  {rec_text}"),
-                Style::new().fg(th().ok),
+                rec_text.to_string(),
+                Style::new().fg(theme.ok),
             ))
         };
 
+        let color = match hero_tone {
+            widgets::CardTone::Neutral => {
+                if headline.contains("login integration") || headline.contains("your setup") {
+                    theme.accent
+                } else {
+                    theme.warn
+                }
+            }
+            _ => hero_tone.color(theme),
+        };
+
+        let (primary_key, primary_label) = self.overview_primary();
+        let mut hero_buttons = vec![widgets::ActionButton::primary(primary_key, primary_label)];
+        if self.caps.rgb
+            && (primary_key == "i" || (primary_key == "d" && self.enrolled_known() == Some(false)))
+        {
+            hero_buttons.push(widgets::ActionButton::secondary("e", "Enroll Face"));
+        } else if primary_key == "w" && self.caps.rgb {
+            hero_buttons.push(widgets::ActionButton::secondary(
+                "i",
+                "Test Recognition (RGB)",
+            ));
+        } else if primary_key != "r" {
+            hero_buttons.push(widgets::ActionButton::secondary("r", "Refresh Status"));
+        }
+
+        // Choose between the full elevated Hero Card + 2x2 Interactive
+        // Subsystem Tile Grid on roomy viewports and a sleek single-column
+        // compact layout on tight/short terminals (`80x24`, `64x18`).
+        let tile_pairs = rows.len().div_ceil(2);
+        let tile_grid_h = (tile_pairs as u16).saturating_mul(4);
+        let checklist_h = if show_checklist { 4u16 } else { 0u16 };
+        let hero_card_h = 6u16;
+        let use_tile_grid = area.width >= 68
+            && area.height
+                >= hero_card_h
+                    .saturating_add(checklist_h)
+                    .saturating_add(tile_grid_h)
+                    .saturating_add(1);
+
+        if use_tile_grid {
+            let mut cur_y = area.y;
+            let hero_rect = Rect::new(area.x, cur_y, area.width, hero_card_h.min(area.height));
+            let hero_blk = widgets::status_card_block(None, hero_tone, false, false)
+                .padding(ratatui::widgets::Padding::horizontal(1));
+            let hero_inner = hero_blk.inner(hero_rect);
+            f.render_widget(hero_blk, hero_rect);
+            if hero_inner.height >= 1 && hero_inner.width > 0 {
+                let badge = widgets::status_badge_span(hero_tone, hero_badge_text);
+                let title_line = clip_line(
+                    Line::from(vec![
+                        badge,
+                        Span::raw("  "),
+                        Span::styled(
+                            headline,
+                            Style::new().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    usize::from(hero_inner.width),
+                );
+                f.render_widget(
+                    Paragraph::new(title_line),
+                    Rect::new(hero_inner.x, hero_inner.y, hero_inner.width, 1),
+                );
+            }
+            if hero_inner.height >= 2 && hero_inner.width > 0 {
+                let detail_line = clip_line(
+                    Line::from(Span::styled(detail, theme.muted_style())),
+                    usize::from(hero_inner.width),
+                );
+                f.render_widget(
+                    Paragraph::new(detail_line),
+                    Rect::new(
+                        hero_inner.x,
+                        hero_inner.y.saturating_add(1),
+                        hero_inner.width,
+                        1,
+                    ),
+                );
+            }
+            if hero_inner.height >= 3 && hero_inner.width > 0 {
+                let rec_clipped = clip_line(rec_line, usize::from(hero_inner.width));
+                f.render_widget(
+                    Paragraph::new(rec_clipped),
+                    Rect::new(
+                        hero_inner.x,
+                        hero_inner.y.saturating_add(2),
+                        hero_inner.width,
+                        1,
+                    ),
+                );
+            }
+            if hero_inner.height >= 4 && hero_inner.width > 0 {
+                self.draw_action_bar_on_card(
+                    f,
+                    Rect::new(
+                        hero_inner.x,
+                        hero_inner.y.saturating_add(3),
+                        hero_inner.width,
+                        1,
+                    ),
+                    &hero_buttons,
+                    0,
+                    false,
+                );
+            }
+            cur_y = cur_y.saturating_add(hero_rect.height);
+
+            if show_checklist && cur_y.saturating_add(4) <= area.bottom() {
+                let cl_rect = Rect::new(area.x, cur_y, area.width, 4);
+                self.draw_overview_checklist(f, cl_rect, overlay_open);
+                cur_y = cur_y.saturating_add(4);
+            }
+            if cur_y < area.bottom() {
+                cur_y = cur_y.saturating_add(1);
+            }
+
+            let grid_avail_h = area.bottom().saturating_sub(cur_y);
+            let grid_rect = Rect::new(area.x, cur_y, area.width, grid_avail_h);
+            self.draw_overview_tile_grid(f, grid_rect, &rows, scans, overlay_open);
+            return;
+        }
+
+        // Compact / narrow fallback (single-column stack; preserves every
+        // hub row, checklist, recommended method, and tactile ActionBar CTA).
         let mut lines = Vec::new();
-        lines.push(Line::from(Span::styled(
-            format!("  {headline}"),
-            Style::new().fg(color).add_modifier(Modifier::BOLD),
-        )));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            widgets::status_badge_span(hero_tone, hero_badge_text),
+            Span::raw("  "),
+            Span::styled(
+                headline,
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
         lines.push(Line::from(Span::styled(
             format!("  {detail}"),
-            Style::new().dim(),
+            theme.muted_style(),
         )));
         if show_checklist {
             let focused_key = self.focused_action().map(|(key, _)| key);
             let hdr_y = area.y.saturating_add(lines.len() as u16);
             let hdr_prefix = Span::styled(
                 "  Setup checklist  ",
-                Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             );
             let dismiss_lbl = "[x] Dismiss";
             let dismiss_x = area.x.saturating_add(hdr_prefix.width() as u16);
-            let dismiss_rect = Rect::new(dismiss_x, hdr_y, dismiss_lbl.len() as u16, 1);
+            let dismiss_w = (dismiss_lbl.len() as u16).min(area.right().saturating_sub(dismiss_x));
+            let dismiss_rect = Rect::new(dismiss_x, hdr_y, dismiss_w, 1);
             let dismiss_style = if focused_key == Some("x") {
                 selected_style()
-            } else if !overlay_open && self.is_hovered(dismiss_rect) {
+            } else if !overlay_open && !dismiss_rect.is_empty() && self.is_hovered(dismiss_rect) {
                 hover_style()
             } else {
-                Style::new().dim()
+                theme.muted_style()
             };
-            if hdr_y < area.y.saturating_add(area.height) {
+            if hdr_y < area.bottom() && !dismiss_rect.is_empty() {
                 self.hit(dismiss_rect, Click::Key(KeyCode::Char('x')));
             }
             lines.push(Line::from(vec![
@@ -498,26 +664,23 @@ impl App {
                 Span::styled(dismiss_lbl, dismiss_style),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("  ● ", Style::new().fg(th().ok)),
+                Span::styled("  ● ", Style::new().fg(theme.ok)),
                 Span::raw("1. Face enrolled"),
             ]));
             let wire_y = area.y.saturating_add(lines.len() as u16);
             let wire_prefix = Span::raw("  ○ 2. Connect login & lock  ");
             let wire_btn = "[w] Connect Login";
-            let wire_rect = Rect::new(
-                area.x.saturating_add(wire_prefix.width() as u16),
-                wire_y,
-                wire_btn.len() as u16,
-                1,
-            );
+            let wire_x = area.x.saturating_add(wire_prefix.width() as u16);
+            let wire_w = (wire_btn.len() as u16).min(area.right().saturating_sub(wire_x));
+            let wire_rect = Rect::new(wire_x, wire_y, wire_w, 1);
             let wire_style = if focused_key == Some("w") {
                 selected_style()
-            } else if !overlay_open && self.is_hovered(wire_rect) {
+            } else if !overlay_open && !wire_rect.is_empty() && self.is_hovered(wire_rect) {
                 button_hover_style()
             } else {
-                Style::new().fg(th().accent).add_modifier(Modifier::BOLD)
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
             };
-            if wire_y < area.y.saturating_add(area.height) {
+            if wire_y < area.bottom() && !wire_rect.is_empty() {
                 self.hit(wire_rect, Click::Key(KeyCode::Char('w')));
             }
             lines.push(Line::from(vec![
@@ -528,7 +691,7 @@ impl App {
             let rec_y = area.y.saturating_add(lines.len() as u16);
             if rec_done {
                 lines.push(Line::from(vec![
-                    Span::styled("  ● ", Style::new().fg(th().ok)),
+                    Span::styled("  ● ", Style::new().fg(theme.ok)),
                     Span::raw("3. Recovery backup set"),
                 ]));
             } else {
@@ -543,20 +706,17 @@ impl App {
                         "[c] Set passphrase",
                     )
                 };
-                let rec_rect = Rect::new(
-                    area.x.saturating_add(rec_prefix.width() as u16),
-                    rec_y,
-                    rec_btn.len() as u16,
-                    1,
-                );
+                let rec_x = area.x.saturating_add(rec_prefix.width() as u16);
+                let rec_w = (rec_btn.len() as u16).min(area.right().saturating_sub(rec_x));
+                let rec_rect = Rect::new(rec_x, rec_y, rec_w, 1);
                 let rec_style = if focused_key == Some("c") {
                     selected_style()
-                } else if !overlay_open && self.is_hovered(rec_rect) {
+                } else if !overlay_open && !rec_rect.is_empty() && self.is_hovered(rec_rect) {
                     button_hover_style()
                 } else {
-                    Style::new().fg(th().accent)
+                    Style::new().fg(theme.accent)
                 };
-                if rec_y < area.y.saturating_add(area.height) {
+                if rec_y < area.bottom() && !rec_rect.is_empty() {
                     self.hit(rec_rect, Click::Key(KeyCode::Char('c')));
                 }
                 lines.push(Line::from(vec![
@@ -571,16 +731,13 @@ impl App {
 
         // Reserve bottom rows for the pinned CTA dock whenever the Overview
         // pane would otherwise clip the primary action (e.g. 80x24 with
-        // expanded Session activity). When all rows fit naturally, keep the
-        // exact top-down flow with zero artificial gap.
-        let cta_tail_rows = usize::from(gap_before_action) + usize::from(method_label) + 2; // recommended value + primary CTA
+        // expanded Session activity).
+        let cta_tail_rows = usize::from(gap_before_action) + usize::from(method_label) + 2;
         let total_if_all = lines.len() + 1 + rows.len() + cta_tail_rows;
         let avail_h = usize::from(area.height);
         let (show_rec_value, visible_hub_count) = if total_if_all <= avail_h {
             (true, rows.len())
         } else {
-            // Always reserve at least 1 row for the primary CTA, plus 1 row
-            // for the recommended method when the pane has >= 7 rows.
             let pinned_cta = if avail_h >= 7 { 2 } else { 1 };
             let room_for_hub = avail_h.saturating_sub(lines.len() + 1 + pinned_cta);
             (pinned_cta == 2, room_for_hub.min(rows.len()))
@@ -620,7 +777,7 @@ impl App {
                 && self.is_hovered(row_rect);
             let mut style = Style::new();
             if selected {
-                style = style.fg(th().accent).add_modifier(Modifier::BOLD);
+                style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
             } else if hovered {
                 style = hover_style();
             }
@@ -637,57 +794,411 @@ impl App {
         if gap_before_action && !hub_scrolled {
             lines.push(Line::raw(""));
         }
-        let (key, label) = self.overview_primary();
         if method_label && !hub_scrolled {
             lines.push(Line::from(Span::styled(
                 "  Recommended method",
-                Style::new().dim(),
+                theme.muted_style(),
             )));
         }
         if show_rec_value {
-            lines.push(rec_line);
+            let mut rec_indented = vec![Span::raw("  ")];
+            rec_indented.extend(rec_line.spans);
+            lines.push(Line::from(rec_indented));
         }
         // Guarantee the primary CTA fits inside `area` even on short panes.
         if avail_h > 0 && lines.len() >= avail_h {
             lines.truncate(avail_h.saturating_sub(1));
         }
         let action_y = area.y.saturating_add(lines.len() as u16);
-        let action_rect = Rect::new(area.x, action_y, area.width, 1);
-        let action_hovered = !overlay_open
-            && action_y < area.y.saturating_add(area.height)
-            && self.is_hovered(action_rect);
-        if action_y < area.y.saturating_add(area.height) {
-            self.hit(
-                action_rect,
-                Click::Key(footer_keycode(key).expect("overview actions use one key")),
-            );
-        }
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {key} "),
-                if action_hovered {
-                    button_hover_style()
-                } else {
-                    th().chip
-                },
-            ),
-            Span::styled(
-                label,
-                if action_hovered {
-                    hover_style()
-                } else {
-                    Style::new().add_modifier(Modifier::BOLD)
-                },
-            ),
-        ]));
-        // The Paragraph does not wrap (the hit rows above rely on one line
-        // per row), so a line wider than the pane ends in an ellipsis rather
-        // than being cut silently (ADR-0030 §1.7).
         let lines: Vec<Line> = lines
             .into_iter()
             .map(|line| clip_line(line, width))
             .collect();
-        f.render_widget(Paragraph::new(lines), area);
+        let text_h = u16::try_from(lines.len()).unwrap_or(0).min(area.height);
+        if text_h > 0 {
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(area.x, area.y, area.width, text_h),
+            );
+        }
+        if action_y < area.bottom() {
+            self.draw_action_bar(
+                f,
+                Rect::new(area.x, action_y, area.width, 1),
+                &hero_buttons,
+                2,
+                false,
+            );
+        }
+    }
+
+    fn draw_overview_checklist(&self, f: &mut Frame, area: Rect, overlay_open: bool) {
+        let theme = th();
+        let focused_key = self.focused_action().map(|(key, _)| key);
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(4);
+        let hdr_y = area.y;
+        let hdr_prefix = Span::styled(
+            "  Setup checklist  ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        );
+        let dismiss_lbl = "[x] Dismiss";
+        let dismiss_x = area.x.saturating_add(hdr_prefix.width() as u16);
+        let dismiss_rect = Rect::new(
+            dismiss_x,
+            hdr_y,
+            (dismiss_lbl.len() as u16).min(area.right().saturating_sub(dismiss_x)),
+            1,
+        );
+        let dismiss_style = if focused_key == Some("x") {
+            selected_style()
+        } else if !overlay_open && self.is_hovered(dismiss_rect) {
+            hover_style()
+        } else {
+            theme.muted_style()
+        };
+        if !dismiss_rect.is_empty() && hdr_y < area.bottom() {
+            self.hit(dismiss_rect, Click::Key(KeyCode::Char('x')));
+        }
+        lines.push(Line::from(vec![
+            hdr_prefix,
+            Span::styled(dismiss_lbl, dismiss_style),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  ● ", Style::new().fg(theme.ok)),
+            Span::raw("1. Face enrolled"),
+        ]));
+        let wire_y = area.y.saturating_add(2);
+        let wire_prefix = Span::raw("  ○ 2. Connect login & lock  ");
+        let wire_btn = "[w] Connect Login";
+        let wire_x = area.x.saturating_add(wire_prefix.width() as u16);
+        let wire_rect = Rect::new(
+            wire_x,
+            wire_y,
+            (wire_btn.len() as u16).min(area.right().saturating_sub(wire_x)),
+            1,
+        );
+        let wire_style = if focused_key == Some("w") {
+            selected_style()
+        } else if !overlay_open && self.is_hovered(wire_rect) {
+            button_hover_style()
+        } else {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        };
+        if !wire_rect.is_empty() && wire_y < area.bottom() {
+            self.hit(wire_rect, Click::Key(KeyCode::Char('w')));
+        }
+        lines.push(Line::from(vec![
+            wire_prefix,
+            Span::styled(wire_btn, wire_style),
+        ]));
+        let rec_done = !self.simple_checklist_recovery_visible();
+        let rec_y = area.y.saturating_add(3);
+        if rec_done {
+            lines.push(Line::from(vec![
+                Span::styled("  ● ", Style::new().fg(theme.ok)),
+                Span::raw("3. Recovery backup set"),
+            ]));
+        } else {
+            let (rec_prefix, rec_btn) = if self.simple_recovery_needs_restore() {
+                (
+                    Span::raw("  ✕ 3. Template key missing  "),
+                    "[c] Restore template key",
+                )
+            } else {
+                (
+                    Span::raw("  ○ 3. Recovery backup (optional)  "),
+                    "[c] Set passphrase",
+                )
+            };
+            let rec_x = area.x.saturating_add(rec_prefix.width() as u16);
+            let rec_rect = Rect::new(
+                rec_x,
+                rec_y,
+                (rec_btn.len() as u16).min(area.right().saturating_sub(rec_x)),
+                1,
+            );
+            let rec_style = if focused_key == Some("c") {
+                selected_style()
+            } else if !overlay_open && self.is_hovered(rec_rect) {
+                button_hover_style()
+            } else {
+                Style::new().fg(theme.accent)
+            };
+            if !rec_rect.is_empty() && rec_y < area.bottom() {
+                self.hit(rec_rect, Click::Key(KeyCode::Char('c')));
+            }
+            lines.push(Line::from(vec![
+                rec_prefix,
+                Span::styled(rec_btn, rec_style),
+            ]));
+        }
+        let clipped: Vec<Line<'static>> = lines
+            .into_iter()
+            .map(|l| clip_line(l, usize::from(area.width)))
+            .collect();
+        f.render_widget(Paragraph::new(clipped), area);
+    }
+
+    /// Render the interactive 2-column subsystem tile grid for Overview.
+    /// Every tile maps directly to `hub_rows()[idx]` (`Click::Hub(idx)`),
+    /// shows live telemetry visuals (pose coverage bar, PAM surface pills,
+    /// TPM arm/tier state, segmented health bar), and preserves keyboard
+    /// selection (`self.hub_sel`) and pointer hover highlights.
+    fn draw_overview_tile_grid(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        rows: &[(&'static str, Option<bool>, usize)],
+        scans: usize,
+        overlay_open: bool,
+    ) {
+        if rows.is_empty() || area.width < 20 || area.height < 4 {
+            return;
+        }
+        let tile_h = 4u16;
+        let row_pairs = rows.chunks(2);
+        let mut y = area.y;
+        for (pair_idx, pair) in row_pairs.enumerate() {
+            if y.saturating_add(tile_h) > area.bottom() {
+                break;
+            }
+            let row_rect = Rect::new(area.x, y, area.width, tile_h);
+            let tile_rects: Vec<(usize, Rect)> = if pair.len() == 2 {
+                let [left, _, right] = Layout::horizontal([
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                ])
+                .areas(row_rect);
+                vec![(pair_idx * 2, left), (pair_idx * 2 + 1, right)]
+            } else {
+                vec![(pair_idx * 2, row_rect)]
+            };
+            for (hub_idx, rect) in tile_rects {
+                let (label, ok, screen) = rows[hub_idx];
+                let selected = hub_idx == self.hub_sel;
+                let hovered = !overlay_open && self.is_hovered(rect);
+                let tone = self.overview_tile_tone(screen, ok);
+                let title = if selected {
+                    format!("▸ {label}")
+                } else {
+                    label.to_string()
+                };
+                let blk = widgets::status_card_block(Some(&title), tone, hovered, selected)
+                    .padding(ratatui::widgets::Padding::horizontal(1));
+                let inner = blk.inner(rect);
+                f.render_widget(blk, rect);
+                self.hit(rect, Click::Hub(hub_idx));
+                if inner.width == 0 || inner.height == 0 {
+                    continue;
+                }
+                let tile_lines =
+                    self.overview_tile_lines(screen, ok, scans, usize::from(inner.width));
+                let clipped: Vec<Line<'static>> = tile_lines
+                    .into_iter()
+                    .take(usize::from(inner.height))
+                    .map(|l| clip_line(l, usize::from(inner.width)))
+                    .collect();
+                f.render_widget(Paragraph::new(clipped), inner);
+            }
+            y = y.saturating_add(tile_h);
+        }
+    }
+
+    fn overview_tile_tone(&self, screen: usize, ok: Option<bool>) -> widgets::CardTone {
+        use widgets::CardTone;
+        match screen {
+            SC_REPAIR => {
+                let fails = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
+                let warns = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
+                if !self.daemon_up || fails > 0 {
+                    CardTone::Err
+                } else if warns > 0 {
+                    CardTone::Warn
+                } else if ok == Some(true) {
+                    CardTone::Ok
+                } else {
+                    CardTone::Neutral
+                }
+            }
+            SC_RECOVERY => match self.recovery {
+                Some(r) if r.encrypted && !r.key_present => CardTone::Err,
+                Some(r) if r.recovery_set && r.encrypted => CardTone::Ok,
+                Some(r) if r.recovery_set => CardTone::Warn,
+                _ => CardTone::Neutral,
+            },
+            _ => match ok {
+                Some(true) => CardTone::Ok,
+                Some(false) => CardTone::Neutral,
+                None => CardTone::Warn,
+            },
+        }
+    }
+
+    fn overview_tile_lines(
+        &self,
+        screen: usize,
+        ok: Option<bool>,
+        scans: usize,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let theme = th();
+        match screen {
+            SC_PROFILES => {
+                let live = self.live_scans();
+                let incompatible = !self.profiles.is_empty() && scans > 0 && live == Some(0);
+                if incompatible {
+                    return vec![
+                        Line::from(Span::styled(
+                            format!("⚠ {} profile(s), 0 usable", self.profiles.len()),
+                            Style::new().fg(theme.warn),
+                        )),
+                        Line::from(Span::styled(
+                            "none for the loaded recognizer",
+                            Style::new().fg(theme.warn),
+                        )),
+                    ];
+                }
+                let line1 = Line::from(count_badge(
+                    self.profiles_loaded,
+                    self.profiles.len(),
+                    scans,
+                    live,
+                ));
+                let combined_yaw = self.combined_yaw_bins();
+                let line2 = if let Some(bins) = combined_yaw {
+                    let mut spans = vec![Span::styled("Pose ", theme.muted_style())];
+                    spans.extend(widgets::pose_heatbar_spans(&bins));
+                    Line::from(spans)
+                } else if !self.profiles_loaded {
+                    Line::from(Span::styled(
+                        "Waiting for profile list",
+                        theme.muted_style(),
+                    ))
+                } else if self.profiles.is_empty() {
+                    Line::from(Span::styled("Enroll a face to start", theme.muted_style()))
+                } else {
+                    Line::from(Span::styled(
+                        "Pose coverage unobserved",
+                        theme.muted_style(),
+                    ))
+                };
+                vec![line1, line2]
+            }
+            SC_PAM => {
+                let line1 = Line::from(self.overview_row_badge(SC_PAM, ok, scans));
+                let present: Vec<(&str, bool)> = self
+                    .pam_cache
+                    .rows
+                    .iter()
+                    .filter(|(_, present, _)| *present)
+                    .map(|(lbl, _, wired)| {
+                        let short = match lbl.as_str() {
+                            "polkit (apps)" => "polkit",
+                            "kde (screenlock)" | "kscreenlocker" => "KDE",
+                            "sddm" => "SDDM",
+                            other => other,
+                        };
+                        (short, *wired)
+                    })
+                    .collect();
+                let line2 = if present.is_empty() {
+                    Line::from(Span::styled(
+                        if self.probes_landed {
+                            "No PAM surfaces detected"
+                        } else {
+                            "Checking login surfaces…"
+                        },
+                        theme.muted_style(),
+                    ))
+                } else {
+                    let mut spans = Vec::new();
+                    for (idx, (name, wired)) in present.into_iter().take(4).enumerate() {
+                        if idx > 0 {
+                            spans.push(Span::raw(" "));
+                        }
+                        if wired {
+                            spans
+                                .push(Span::styled(format!("● {name}"), Style::new().fg(theme.ok)));
+                        } else {
+                            spans.push(Span::styled(format!("○ {name}"), theme.muted_style()));
+                        }
+                    }
+                    Line::from(spans)
+                };
+                vec![line1, line2]
+            }
+            SC_KEYRING => {
+                let line1 = Line::from(self.overview_row_badge(SC_KEYRING, ok, scans));
+                let tpm_span = if !self.source_usable(Source::Machine) {
+                    Span::styled("◐ TPM checking", Style::new().fg(theme.warn))
+                } else if self.probes.tpm_present {
+                    Span::styled("● TPM 2.0 present", Style::new().fg(theme.ok))
+                } else {
+                    Span::styled("✕ No TPM detected", Style::new().fg(theme.err))
+                };
+                vec![line1, Line::from(tpm_span)]
+            }
+            SC_REPAIR => {
+                let ok_n = self.repair.iter().filter(|c| c.sev == Sev::Ok).count();
+                let warn_n = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
+                let fail_n = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
+                let unk_n = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+                let bar_w = width.clamp(8, 28);
+                let line1 = widgets::segmented_health_bar_line(ok_n, warn_n, fail_n, unk_n, bar_w);
+                let line2 = Line::from(self.overview_row_badge(SC_REPAIR, ok, scans));
+                vec![line1, line2]
+            }
+            SC_RECOVERY => {
+                let line1 = Line::from(self.overview_row_badge(SC_RECOVERY, ok, scans));
+                let line2 = match self.recovery {
+                    Some(r) if r.encrypted && r.key_present => Line::from(Span::styled(
+                        "● Templates encrypted",
+                        Style::new().fg(theme.ok),
+                    )),
+                    Some(r) if r.encrypted => Line::from(Span::styled(
+                        "✕ Template key missing",
+                        Style::new().fg(theme.err),
+                    )),
+                    Some(_) => Line::from(Span::styled("○ Plaintext at rest", theme.muted_style())),
+                    None => Line::from(Span::styled(
+                        "◐ Status pending",
+                        Style::new().fg(theme.warn),
+                    )),
+                };
+                vec![line1, line2]
+            }
+            SC_FINGERPRINT => {
+                let line1 = Line::from(self.overview_row_badge(SC_FINGERPRINT, ok, scans));
+                let reader = self
+                    .fp
+                    .device
+                    .as_deref()
+                    .map(printable)
+                    .unwrap_or_else(|| "Companion unlock".into());
+                let line2 = Line::from(Span::styled(reader, theme.muted_style()));
+                vec![line1, line2]
+            }
+            _ => vec![Line::from(self.overview_row_badge(screen, ok, scans))],
+        }
+    }
+
+    fn combined_yaw_bins(&self) -> Option<[usize; 6]> {
+        let mut combined = [0usize; 6];
+        let mut any = false;
+        for p in &self.profiles {
+            if let Some(cov) = &p.coverage {
+                if cov.classified_scans > 0 {
+                    if let Some(bins) = cov.yaw_bins_6 {
+                        any = true;
+                        for (dst, src) in combined.iter_mut().zip(bins) {
+                            *dst = dst.saturating_add(src);
+                        }
+                    }
+                }
+            }
+        }
+        any.then_some(combined)
     }
 
     /// Wide-viewport right-hand System Summary & Recent Activity Inspector for
@@ -732,7 +1243,19 @@ impl App {
             ("hardware unobserved".to_string(), theme.muted_style())
         };
         let profiles_val = if !self.profiles_loaded {
-            ("checking…".to_string(), Style::new().fg(theme.warn))
+            if self.profiles_load.is_some() {
+                ("checking…".to_string(), Style::new().fg(theme.warn))
+            } else if !self.daemon_up {
+                use crate::commands::DaemonReach as R;
+                let label = match self.daemon_reach {
+                    R::Starting => "unknown (daemon starting)",
+                    R::AccessDenied => "unknown (access denied)",
+                    R::Down | R::Running => "unknown (daemon stopped)",
+                };
+                (label.to_string(), theme.muted_style())
+            } else {
+                ("unavailable".to_string(), theme.muted_style())
+            }
         } else if self.profiles.is_empty() {
             ("none enrolled".to_string(), theme.muted_style())
         } else {

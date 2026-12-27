@@ -231,8 +231,8 @@ pub(super) mod shared_greeter {
             engine.set_request_cancel_signal(Arc::new(move || cancelled.load(Ordering::SeqCst)));
             FIXTURE.with(|value| *value.borrow_mut() = Some(case.fixture));
             let _reset = Reset;
-            let socket = self.root.join("pam.sock");
-            let _ = std::fs::remove_file(&socket);
+            let sock_dir = crate::test_support::short_socket_dir("pam");
+            let socket = sock_dir.path().join("pam.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
             let mut command = Command::new(&self.driver);

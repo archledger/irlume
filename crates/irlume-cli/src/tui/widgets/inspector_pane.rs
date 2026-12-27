@@ -39,6 +39,13 @@ pub(in crate::tui) enum InspectorItem {
         action: Option<KeyCode>,
         required: bool,
     },
+    /// Interactive tactile button inside the inspector (e.g. `[y] Copy Command`).
+    Button {
+        key: &'static str,
+        label: String,
+        variant: widgets::ButtonVariant,
+        click: Click,
+    },
     /// Single empty separator row.
     Blank,
 }
@@ -48,6 +55,13 @@ enum FlattenedRow {
     Text {
         line: Line<'static>,
         action: Option<KeyCode>,
+        item_index: usize,
+    },
+    Button {
+        key: &'static str,
+        label: String,
+        variant: widgets::ButtonVariant,
+        click: Click,
         item_index: usize,
     },
     Sparkline {
@@ -453,6 +467,20 @@ fn flatten_items(items: &[InspectorItem], label_width: usize, width: usize) -> V
                     });
                 }
             }
+            InspectorItem::Button {
+                key,
+                label,
+                variant,
+                click,
+            } => {
+                rows.push(FlattenedRow::Button {
+                    key,
+                    label: label.clone(),
+                    variant: *variant,
+                    click: *click,
+                    item_index,
+                });
+            }
             InspectorItem::Blank => {
                 rows.push(FlattenedRow::Text {
                     line: Line::raw(""),
@@ -489,13 +517,13 @@ impl App {
         }
 
         // First layout at full inner width; if overflowing and wide enough for a
-        // 1-column scrollbar, re-layout 1 column narrower so text never touches
-        // the scrollbar thumb.
+        // 1-column blank gutter + 1-column scrollbar, re-layout 2 columns
+        // narrower so text never touches the scrollbar thumb.
         let mut rows = flatten_items(&spec.items, spec.label_width, usize::from(inner.width));
         let needs_scroll = rows.len() > usize::from(inner.height);
-        let has_bar = needs_scroll && inner.width >= 4;
+        let has_bar = needs_scroll && inner.width >= 5;
         let text_w = if has_bar {
-            inner.width.saturating_sub(1)
+            inner.width.saturating_sub(2)
         } else {
             inner.width
         };
@@ -514,7 +542,7 @@ impl App {
         let visible_h = if more_below && spec.show_overflow_ellipsis && inner.height > 1 {
             let room = inner.height.saturating_sub(1);
             f.render_widget(
-                Paragraph::new(Span::styled("  …", Style::new().dim())),
+                Paragraph::new(Span::styled("  …", th().muted_style())),
                 Rect::new(inner.x, inner.y.saturating_add(room), text_w, 1),
             );
             room
@@ -528,7 +556,9 @@ impl App {
         let mut total_per_item = vec![0usize; spec.items.len()];
         let mut drawn_per_item = vec![0usize; spec.items.len()];
         for row in &rows {
-            if let FlattenedRow::Text { item_index, .. } = row {
+            if let FlattenedRow::Text { item_index, .. } | FlattenedRow::Button { item_index, .. } =
+                row
+            {
                 if let Some(slot) = total_per_item.get_mut(*item_index) {
                     *slot += 1;
                 }
@@ -537,7 +567,9 @@ impl App {
         let start = usize::from(scroll);
         let end = (start + usize::from(visible_h)).min(total_rows);
         for row in &rows[start..end] {
-            if let FlattenedRow::Text { item_index, .. } = row {
+            if let FlattenedRow::Text { item_index, .. } | FlattenedRow::Button { item_index, .. } =
+                row
+            {
                 if let Some(slot) = drawn_per_item.get_mut(*item_index) {
                     *slot += 1;
                 }
@@ -596,6 +628,44 @@ impl App {
                     };
                     f.render_widget(Paragraph::new(styled), rect);
                 }
+                FlattenedRow::Button {
+                    key,
+                    label,
+                    variant,
+                    click,
+                    ..
+                } => {
+                    let btn_x = inner.x.saturating_add(2);
+                    let avail_w = text_w.saturating_sub(2);
+                    if avail_w > 0 {
+                        let btn = if key.is_empty() {
+                            widgets::ActionButton::custom(label.clone(), *variant, *click)
+                        } else {
+                            widgets::ActionButton::keyed(key, label.clone(), *variant, *click)
+                        };
+                        let (_, raw_w) = widgets::action_bar::button_spans(
+                            &btn,
+                            false,
+                            false,
+                            usize::from(avail_w),
+                        );
+                        let hit_w = u16::try_from(raw_w).unwrap_or(u16::MAX).min(avail_w);
+                        let btn_rect = Rect::new(btn_x, y, hit_w, 1);
+                        let hovered =
+                            !overlay_open && !btn_rect.is_empty() && self.is_hovered(btn_rect);
+                        let focused = matches!(click, Click::Key(k) if Some(*k) == focused_key);
+                        let (spans, _) = widgets::action_bar::button_spans(
+                            &btn,
+                            hovered,
+                            focused,
+                            usize::from(avail_w),
+                        );
+                        f.render_widget(Paragraph::new(Line::from(spans)), btn_rect);
+                        if !btn_rect.is_empty() {
+                            self.hit(btn_rect, *click);
+                        }
+                    }
+                }
                 FlattenedRow::Sparkline { samples, style } => {
                     let spark_x = inner.x.saturating_add(2);
                     let spark_w = text_w.saturating_sub(2);
@@ -623,7 +693,7 @@ impl App {
                 .track_symbol(Some("│"))
                 .thumb_symbol("█")
                 .thumb_style(Style::new().fg(th().accent))
-                .track_style(Style::new().dim());
+                .track_style(th().muted_style());
             f.render_stateful_widget(bar, track, &mut sb_state);
             self.register_drag(
                 track,

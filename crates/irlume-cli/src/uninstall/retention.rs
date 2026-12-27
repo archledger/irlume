@@ -125,6 +125,16 @@ impl Retention {
         Ok(())
     }
 
+    /// Clear the retention bit when a fresh teardown refused during preflight
+    /// before mutating any host state (services or user data). Never clears
+    /// uncertainty carried over from an earlier incomplete uninstall.
+    pub fn rollback_unmutated(&mut self) -> Result<(), String> {
+        if self.prior_uncertain {
+            return Err("an earlier incomplete uninstall keeps the SRK".into());
+        }
+        self.complete()
+    }
+
     pub fn state(&self) -> super::RetentionState {
         self.state
     }
@@ -155,11 +165,21 @@ impl Drop for Retention {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn private_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("irlume-retain-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Production rejects group/world-writable retention parents (mode & 0o022 != 0);
+        // set 0700 explicitly so tests stay independent of the runner's umask (e.g. 0002).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
 
     #[test]
     fn retention_owner_drop_releases_lock_despite_a_duplicate_descriptor() {
-        let dir = std::env::temp_dir().join(format!("irlume-retain-dup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_test_dir("dup");
         let uid = std::fs::metadata(&dir).unwrap().uid();
         let path = dir.join("retention");
         let first = Retention::begin(&path, uid).unwrap();
@@ -182,8 +202,7 @@ mod tests {
     #[test]
     fn retention_guard_dropped_by_a_fork_child_does_not_unlock_the_parent() {
         use std::os::unix::ffi::OsStrExt as _;
-        let dir = std::env::temp_dir().join(format!("irlume-retain-fork-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_test_dir("fork");
         let uid = std::fs::metadata(&dir).unwrap().uid();
         let path = dir.join("retention");
         let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -249,8 +268,7 @@ mod tests {
 
     #[test]
     fn environment_review_failed_attempt_keeps_srk_across_retry_and_config_change() {
-        let dir = std::env::temp_dir().join(format!("irlume-retain-review-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_test_dir("review");
         let uid = std::fs::metadata(&dir).unwrap().uid();
         let path = dir.join("retention");
         let first = Retention::begin(&path, uid).unwrap();
@@ -276,8 +294,7 @@ mod tests {
 
     #[test]
     fn environment_review_clean_completion_and_invalid_retention_files() {
-        let dir = std::env::temp_dir().join(format!("irlume-retain-clean-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_test_dir("clean");
         let uid = std::fs::metadata(&dir).unwrap().uid();
         let path = dir.join("retention");
         Retention::begin(&path, uid).unwrap().complete().unwrap();

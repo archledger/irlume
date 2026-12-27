@@ -288,7 +288,7 @@ pub fn read_sealed_kind(user: &str) -> Result<Option<SecretKind>> {
             "the sealed secret for '{user}' cannot be read ({e})"
         ))
     };
-    if !path.try_exists().map_err(|e| unreadable(e.to_string()))? {
+    if !crate::path_present(&path).map_err(|e| unreadable(e.to_string()))? {
         return Ok(None);
     }
     SealedEnvelope::load(&path)
@@ -448,7 +448,7 @@ pub fn unseal_secret(user: &str) -> Result<Unsealed> {
 /// resolved, is not released.
 fn unseal_secret_as(user: &str, account: &mut Account<'_>) -> Result<Unsealed> {
     let path = envelope_path(user);
-    if !path.exists() {
+    if !crate::path_present(&path).map_err(|e| Error::Io(e.to_string()))? {
         return Err(Error::Policy(format!(
             "no sealed password for '{user}': run `irlume keyring arm`"
         )));
@@ -545,7 +545,8 @@ pub fn reseal_password(user: &str, password: &[u8], wallet_salt: Option<&[u8]>) 
             "refusing to reseal an empty password".into(),
         ));
     }
-    if !has_sealed_password(user) {
+    let path = envelope_path(user);
+    if !sealed_password_present(user)? {
         return Ok(Reseal::NotArmed);
     }
     // Reseal whatever kind is already armed. Deriving the wrong kind here would
@@ -554,7 +555,7 @@ pub fn reseal_password(user: &str, password: &[u8], wallet_salt: Option<&[u8]>) 
     // propagate rather than default the kind: defaulting an unreadable token
     // envelope to `LoginPassword` would overwrite it with a password seal
     // below, and the keyring it was re-keyed to would be stranded.
-    let env = SealedEnvelope::load(&envelope_path(user))?;
+    let env = SealedEnvelope::load(&path)?;
     // An envelope recorded for another uid is left as it is: re-sealing it
     // would record this account's uid on it.
     let mut account = Account::new(user);
@@ -795,7 +796,7 @@ fn reseal_token(
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn release_token_with_password(user: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let path = envelope_path(user);
-    if !path.exists() {
+    if !crate::path_present(&path).map_err(|e| Error::Io(e.to_string()))? {
         return Err(Error::Policy(format!("no sealed secret for '{user}'")));
     }
     let env = SealedEnvelope::load(&path)?;
@@ -849,10 +850,12 @@ fn token_disarm_unavailable() -> Error {
 /// # Errors
 /// Refuses a token or an unreadable envelope, or reports a failed removal.
 pub fn forget_non_token(user: &str) -> Result<()> {
-    let path = envelope_path(user);
-    if !path.try_exists().map_err(|e| Error::Io(e.to_string()))? {
-        return Ok(());
+    if !sealed_password_present(user)? {
+        // Sync the keyring directory on retries where an earlier attempt
+        // already unlinked the envelope and failed before syncing.
+        return forget_password(user);
     }
+    let path = envelope_path(user);
     let env = SealedEnvelope::load(&path)?;
     if env.secret == SecretKind::GnomeKeyringToken {
         return Err(token_disarm_unavailable());
@@ -860,18 +863,32 @@ pub fn forget_non_token(user: &str) -> Result<()> {
     forget_password(user)
 }
 
+/// Fallible presence check for `user`'s sealed password envelope.
+///
+/// Unlike [`has_sealed_password`], metadata errors propagate rather than
+/// reading as unarmed.
+///
+/// # Errors
+/// Returns [`Error::Io`] when metadata inspection fails for a reason other
+/// than absence.
+pub fn sealed_password_present(user: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(envelope_path(user)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Io(e.to_string())),
+    }
+}
+
 /// Whether `user` has a sealed password armed.
 pub fn has_sealed_password(user: &str) -> bool {
-    envelope_path(user).exists()
+    matches!(sealed_password_present(user), Ok(true))
 }
 
 /// Erase `user`'s sealed password (disarms keyring unlock). Idempotent.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn forget_password(user: &str) -> Result<()> {
     let path = envelope_path(user);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
-    }
+    let _ = crate::storage::remove_file_and_sync_dir(&path, &mut crate::storage::sync_directory)?;
     Ok(())
 }
 
@@ -883,9 +900,7 @@ pub fn forget_password(user: &str) -> Result<()> {
 /// [`forget_password`]).
 pub fn forget_password_in(state_root: &Path, user: &str) -> Result<()> {
     let path = state_root.join("keyring").join(format!("{user}.json"));
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
-    }
+    let _ = crate::storage::remove_file_and_sync_dir(&path, &mut crate::storage::sync_directory)?;
     Ok(())
 }
 
@@ -1306,6 +1321,12 @@ mod tests {
         std::env::set_var("IRLUME_KEYRING_DIR", envelope_path("garbage"));
         let err = read_sealed_kind("tok").expect_err("no answer");
         assert!(err.to_string().contains("cannot be read"), "{err}");
+        let reseal_err = reseal_password("tok", b"hunter2", None)
+            .expect_err("metadata error must not report NotArmed");
+        assert!(
+            matches!(reseal_err, Error::Io(_)),
+            "expected Io error, got {reseal_err:?}"
+        );
 
         std::env::remove_var("IRLUME_KEYRING_DIR");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1984,5 +2005,38 @@ mod tests {
 
         forget_password("rt").expect("forget");
         std::env::remove_var("IRLUME_KEYRING_DIR");
+    }
+
+    #[test]
+    fn dangling_keyring_envelope_symlink_is_not_treated_as_absent() {
+        let _g = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::path::PathBuf::from(crate::test_tmp_dir("kr-dangling-link"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_KEYRING_DIR", &dir);
+
+        let link = envelope_path("alice");
+        std::os::unix::fs::symlink(dir.join("missing-target"), &link).unwrap();
+
+        assert!(
+            matches!(read_sealed_kind("alice"), Err(Error::Policy(_))),
+            "dangling envelope symlink must fail read_sealed_kind instead of returning None"
+        );
+        let unseal_err = unseal_password("alice").expect_err("dangling symlink must fail unseal");
+        assert!(
+            !unseal_err.to_string().contains("no sealed password"),
+            "dangling symlink must not be misreported as absent: {unseal_err}"
+        );
+        let token_err = release_token_with_password("alice", b"pw")
+            .expect_err("dangling symlink must fail release_token_with_password");
+        assert!(
+            !token_err.to_string().contains("no sealed secret"),
+            "dangling symlink must not be misreported as absent: {token_err}"
+        );
+
+        std::env::remove_var("IRLUME_KEYRING_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

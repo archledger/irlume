@@ -382,8 +382,16 @@ class ShippedArtifactCoverage(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         for recipe in self.RECIPES:
             with self.subTest(recipe=recipe):
-                installed = set(re.findall(r"target/release/([A-Za-z0-9_.-]+)",
-                                           (root / recipe).read_text()))
+                uncommented = "\n".join(
+                    line.split("#", 1)[0]
+                    for line in (root / recipe).read_text().splitlines()
+                )
+                installed = set(
+                    re.findall(
+                        r"target/(?:x86_64-unknown-linux-gnu/)?release/([A-Za-z0-9_.-]+)",
+                        uncommented,
+                    )
+                )
                 self.assertEqual(installed, set(self.ARTIFACT_CRATE))
         self.assertEqual(sorted(self.ARTIFACT_CRATE.values()), sorted(GENERATOR.CRATES))
         for short in GENERATOR.CRATES:

@@ -846,9 +846,11 @@ impl App {
             }
             KeyCode::Esc if self.screen == SC_CAMERA_CONTROLS && self.cam_ctrl_details_expanded => {
                 self.cam_ctrl_details_expanded = false;
+                self.inspector_scroll = 0;
             }
             KeyCode::Esc if self.screen == SC_SETTINGS && self.settings_details_expanded => {
                 self.settings_details_expanded = false;
+                self.inspector_scroll = 0;
             }
             KeyCode::Esc => self.go_home(),
             KeyCode::Char('/') => self.open_filter_bar(),
@@ -1190,9 +1192,8 @@ impl App {
         }
         self.filter_bar_scroll.set(0);
         match self.screen {
-            SC_REPAIR if self.repair_sel >= self.repair.len() && !self.repair.is_empty() => {
-                self.repair_sel = 0;
-                self.repair_reveal.set(true);
+            SC_REPAIR => {
+                self.clamp_selection_to_filter();
             }
             SC_CAMERAS if self.cam_sel >= self.pairs.len() && !self.pairs.is_empty() => {
                 self.cam_sel = 0;
@@ -1207,22 +1208,37 @@ impl App {
         }
     }
 
-    /// Matching underlying indices into `self.repair` under the active filter.
+    /// Matching underlying indices into `self.repair` under the active category
+    /// tab (`self.repair_tab`) and any inline `/` / `Ctrl+F` filter query.
     pub(super) fn filtered_repair_indices(&self) -> Vec<usize> {
-        let Some(query) = self
+        let query = self
             .active_filter_query()
-            .filter(|_| self.screen == SC_REPAIR)
-        else {
-            return (0..self.repair.len()).collect();
-        };
+            .filter(|_| self.screen == SC_REPAIR);
         self.repair
             .iter()
             .enumerate()
             .filter(|(_, check)| {
-                Self::filter_matches(query, &format!("{} {}", check.label, check.detail))
+                self.repair_tab.matches(check.sev)
+                    && query.is_none_or(|q| {
+                        Self::filter_matches(q, &format!("{} {}", check.label, check.detail))
+                    })
             })
             .map(|(idx, _)| idx)
             .collect()
+    }
+
+    /// Number of selectable rows on Login & Apps (`SC_PAM`): one per installed
+    /// PAM surface plus one collapsible disclosure row when uninstalled
+    /// surfaces exist.
+    pub(super) fn pam_selectable_row_count(&self) -> usize {
+        let installed = self
+            .pam_cache
+            .rows
+            .iter()
+            .filter(|(_, present, _)| *present)
+            .count();
+        let has_uninstalled = self.pam_cache.rows.iter().any(|(_, present, _)| !*present);
+        installed + usize::from(has_uninstalled)
     }
 
     /// Matching underlying indices into `self.pairs` under the active filter.
@@ -1355,9 +1371,12 @@ impl App {
             SC_REPAIR => {
                 let visible = self.filtered_repair_indices();
                 if !visible.contains(&self.repair_sel) {
-                    self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    let new_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    if self.repair_sel != new_sel {
+                        self.repair_sel = new_sel;
+                        self.repair_reveal.set(true);
+                    }
                 }
-                self.repair_reveal.set(true);
             }
             SC_CAMERAS => {
                 let visible = self.filtered_camera_indices();
@@ -1382,6 +1401,7 @@ impl App {
                     self.cam_ctrl_sel.min(len.saturating_sub(1))
                 };
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             SC_SETTINGS => {
                 let len = self.settings_section_row_count();
@@ -1391,6 +1411,7 @@ impl App {
                     self.settings_sel.min(len.saturating_sub(1))
                 };
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             _ => {}
         }
@@ -1404,11 +1425,15 @@ impl App {
             self.repair_reveal.set(true);
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
+        } else if self.screen == SC_PAM {
+            self.pam_reveal.set(true);
         }
-        // When an inline filter is active on Diagnostics, Cameras, or Faces,
-        // step through the visible filtered underlying indices directly.
-        if self.active_filter_query().is_some()
-            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        // When an inline filter (or Diagnostics category tab) is active on
+        // Diagnostics, Cameras, or Faces, step through the visible filtered
+        // underlying indices directly.
+        if (self.screen == SC_REPAIR && self.repair_tab != DiagnosticsTab::All)
+            || (self.active_filter_query().is_some()
+                && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES))
         {
             let visible = match self.screen {
                 SC_REPAIR => self.filtered_repair_indices(),
@@ -1441,6 +1466,7 @@ impl App {
             SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
+            SC_PAM => self.pam_selectable_row_count(),
             _ => return,
         };
         let n = len.max(1) as i32;
@@ -1450,6 +1476,7 @@ impl App {
             SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
             SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
+            SC_PAM => &mut self.pam_sel,
             _ => &mut self.sel,
         };
         *cur = if *cur >= len {
@@ -1489,18 +1516,20 @@ impl App {
     }
 
     /// First (`last == false`) or last row of the current page's list.
-    /// Pages without a selectable list (wallet, recovery, fingerprint,
-    /// Login & Apps, preferences) are left alone: the Faces selection is
-    /// not theirs to move.
+    /// Pages without a selectable list (wallet, recovery, fingerprint)
+    /// are left alone: the Faces selection is not theirs to move.
     pub(super) fn move_sel_to_end(&mut self, last: bool) {
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
+        } else if self.screen == SC_PAM {
+            self.pam_reveal.set(true);
         }
-        if self.active_filter_query().is_some()
-            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        if (self.screen == SC_REPAIR && self.repair_tab != DiagnosticsTab::All)
+            || (self.active_filter_query().is_some()
+                && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES))
         {
             let visible = match self.screen {
                 SC_REPAIR => self.filtered_repair_indices(),
@@ -1530,6 +1559,7 @@ impl App {
             SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
+            SC_PAM => self.pam_selectable_row_count(),
             _ => return,
         };
         let cur = match self.screen {
@@ -1538,6 +1568,7 @@ impl App {
             SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
             SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
+            SC_PAM => &mut self.pam_sel,
             _ => &mut self.sel,
         };
         *cur = if last { len.saturating_sub(1) } else { 0 };
@@ -1749,11 +1780,20 @@ impl App {
                 self.refresh_keyring_diagnostic();
             }
             (SC_REPAIR, KeyCode::Char('f')) => self.apply_fix(self.repair_sel),
+            (SC_REPAIR, KeyCode::Char('y')) => self.copy_selected_diagnostic_command(),
+            (SC_REPAIR, KeyCode::Char('c')) => {
+                self.repair_tab = self.repair_tab.next();
+                let visible = self.filtered_repair_indices();
+                self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                self.repair_reveal.set(true);
+                self.inspector_scroll = 0;
+            }
             // Enter opens or closes the selected check in place (ADR-0030
             // §1.1, §1.7): its full diagnosis and its fix's action row. It
             // never runs the fix; that is `f`, with its confirmation.
             (SC_REPAIR, KeyCode::Enter) => {
-                let visible = self.active_filter_query().is_none()
+                let visible = (self.active_filter_query().is_none()
+                    && self.repair_tab == DiagnosticsTab::All)
                     || self.filtered_repair_indices().contains(&self.repair_sel);
                 if visible && self.repair.get(self.repair_sel).is_some() {
                     self.repair_expanded = !self.repair_expanded;
@@ -1889,6 +1929,7 @@ impl App {
                 self.cam_ctrl_tab = self.cam_ctrl_tab.next();
                 self.cam_ctrl_sel = 0;
                 self.cam_ctrl_scroll.set(0);
+                self.inspector_scroll = 0;
             }
             (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
             (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
@@ -1911,6 +1952,11 @@ impl App {
             }
             (SC_CAMERA_CONTROLS, KeyCode::Enter) => {
                 self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+                self.inspector_scroll = if self.cam_ctrl_details_expanded {
+                    u16::MAX
+                } else {
+                    0
+                };
             }
             // Profiles.
             (SC_PROFILES, KeyCode::Char('e')) => self.begin_enroll(),
@@ -2097,6 +2143,22 @@ impl App {
                 }
                 None => self.log('·', "Bitwarden is not installed on this system"),
             },
+            (SC_PAM, KeyCode::Enter | KeyCode::Char(' ')) => {
+                let installed = self
+                    .pam_cache
+                    .rows
+                    .iter()
+                    .filter(|(_, present, _)| *present)
+                    .count();
+                let has_uninstalled = self.pam_cache.rows.iter().any(|(_, present, _)| !*present);
+                let total = self.pam_selectable_row_count();
+                let clamped = self.pam_sel.min(total.saturating_sub(1));
+                if has_uninstalled && clamped == installed {
+                    self.pam_sel = clamped;
+                    self.pam_show_uninstalled = !self.pam_show_uninstalled;
+                    self.pam_reveal.set(true);
+                }
+            }
             (SC_PAM, KeyCode::Char('a')) if self.simple_pam_wallet_visible() => {
                 self.trigger_simple_wallet_action();
             }
@@ -2186,8 +2248,15 @@ impl App {
                 if !self.guard_settings_writable("enforce_biopolicy") {
                     return;
                 }
-                if self.preference_state().biopolicy_overridden || std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some() {
-                    self.log('·', "An environment override controls biopolicy; remove it before changing the saved setting.");
+                if self.biopolicy_override_active() {
+                    self.log(
+                        '·',
+                        "An environment override controls biopolicy; remove it before changing the saved setting.",
+                    );
+                    self.show_toast_kind(
+                        "Environment override controls biopolicy; remove it first",
+                        ToastKind::Warn,
+                    );
                     return;
                 }
                 let Some(on) = self.preference_state().enforce_biopolicy else {
@@ -2220,6 +2289,7 @@ impl App {
                 self.settings_tab = self.settings_tab.next();
                 self.settings_sel = 0;
                 self.settings_reveal.set(true);
+                self.inspector_scroll = 0;
             }
             (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
@@ -2241,6 +2311,11 @@ impl App {
             }
             (SC_SETTINGS, KeyCode::Enter) => {
                 self.settings_details_expanded = !self.settings_details_expanded;
+                self.inspector_scroll = if self.settings_details_expanded {
+                    u16::MAX
+                } else {
+                    0
+                };
                 if self.settings_details_expanded {
                     self.settings_reveal.set(true);
                 }
@@ -3365,20 +3440,30 @@ impl App {
                     ScrollbarKind::CameraControls => {
                         let total = self.camera_controls_row_count();
                         if total > 0 {
+                            let next = pos.min(total.saturating_sub(1));
                             self.cam_ctrl_scroll.set(pos.min(max));
-                            self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                            if self.cam_ctrl_sel != next {
+                                self.cam_ctrl_sel = next;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::CamerasList => {
                         let visible = self.filtered_camera_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.cam_sel = real;
+                            if self.cam_sel != real {
+                                self.cam_sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::FacesList => {
                         let visible = self.filtered_face_row_indices();
                         if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            self.sel = real;
+                            if self.sel != real {
+                                self.sel = real;
+                                self.inspector_scroll = 0;
+                            }
                         }
                     }
                     ScrollbarKind::Inspector => {
@@ -3961,8 +4046,7 @@ impl App {
                 }
                 Some(Click::LogsLevel(level)) if !self.dialog_open() => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
-                        drawer.level_filter = level;
-                        drawer.clamp_view();
+                        drawer.set_level_filter(level);
                     }
                 }
                 Some(Click::LogsRow(idx)) if !self.dialog_open() => {
@@ -4182,6 +4266,28 @@ impl App {
                 self.action_focus = None;
                 self.action_reveal.set(false);
             }
+            // End inline filter editing before dispatching pointer-selected
+            // page actions so letter hotkeys execute instead of typing into
+            // the filter box, while preserving the active filter query and
+            // keeping filter text-field clicks and clearing separate.
+            if self.filter_bar_editing()
+                && !matches!(
+                    c,
+                    Click::TextField {
+                        kind: TextFieldKind::FilterBar,
+                        ..
+                    } | Click::ClearFilter
+                )
+            {
+                if let Some(fb) = self.filter_bar.as_mut() {
+                    if fb.input.is_empty() {
+                        self.filter_bar = None;
+                    } else {
+                        fb.editing = false;
+                    }
+                }
+                self.clamp_selection_to_filter();
+            }
             match c {
                 Click::Key(kc) => self.on_key(kc),
                 Click::DialogKey(_)
@@ -4219,8 +4325,12 @@ impl App {
                 Click::ScrollCameraControls(pos) => {
                     let total = self.camera_controls_row_count();
                     if total > 0 {
+                        let next = pos.min(total.saturating_sub(1));
                         self.cam_ctrl_scroll.set(pos);
-                        self.cam_ctrl_sel = pos.min(total.saturating_sub(1));
+                        if self.cam_ctrl_sel != next {
+                            self.cam_ctrl_sel = next;
+                            self.inspector_scroll = 0;
+                        }
                     }
                 }
                 Click::TextField {
@@ -4233,15 +4343,53 @@ impl App {
                 Click::ClearFilter => {
                     self.clear_filter_bar();
                 }
+                Click::DiagnosticsTab(tab) => {
+                    self.repair_tab = tab;
+                    let visible = self.filtered_repair_indices();
+                    self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    self.repair_reveal.set(true);
+                    self.inspector_scroll = 0;
+                }
+                Click::FixCheck(idx) => {
+                    let visible = !self.diagnostics_filtered()
+                        || self.filtered_repair_indices().contains(&idx);
+                    if idx < self.repair.len() && visible {
+                        self.repair_sel = idx;
+                        self.inspector_scroll = 0;
+                        self.apply_fix(idx);
+                    }
+                }
+                Click::PamRow(idx) => {
+                    let count = self.pam_selectable_row_count();
+                    if idx < count {
+                        self.pam_sel = idx;
+                        self.pam_reveal.set(true);
+                    }
+                }
+                Click::TogglePamUninstalled => {
+                    let installed = self
+                        .pam_cache
+                        .rows
+                        .iter()
+                        .filter(|(_, present, _)| *present)
+                        .count();
+                    if self.pam_cache.rows.iter().any(|(_, present, _)| !*present) {
+                        self.pam_sel = installed;
+                        self.pam_show_uninstalled = !self.pam_show_uninstalled;
+                        self.pam_reveal.set(true);
+                    }
+                }
                 Click::CameraTab(tab) => {
                     self.cam_ctrl_tab = tab;
                     self.cam_ctrl_sel = 0;
                     self.cam_ctrl_scroll.set(0);
+                    self.inspector_scroll = 0;
                 }
                 Click::SettingsTab(tab) => {
                     self.settings_tab = tab;
                     self.settings_sel = 0;
                     self.settings_reveal.set(true);
+                    self.inspector_scroll = 0;
                 }
                 Click::SettingSelect(idx) => match self.screen {
                     SC_CAMERA_CONTROLS => {
@@ -4249,8 +4397,14 @@ impl App {
                         if idx < len {
                             if self.cam_ctrl_sel == idx {
                                 self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
+                                self.inspector_scroll = if self.cam_ctrl_details_expanded {
+                                    u16::MAX
+                                } else {
+                                    0
+                                };
                             } else {
                                 self.cam_ctrl_sel = idx;
+                                self.inspector_scroll = 0;
                             }
                         }
                     }
@@ -4259,11 +4413,17 @@ impl App {
                         if idx < len {
                             if self.settings_sel == idx {
                                 self.settings_details_expanded = !self.settings_details_expanded;
+                                self.inspector_scroll = if self.settings_details_expanded {
+                                    u16::MAX
+                                } else {
+                                    0
+                                };
                                 if self.settings_details_expanded {
                                     self.settings_reveal.set(true);
                                 }
                             } else {
                                 self.settings_sel = idx;
+                                self.inspector_scroll = 0;
                             }
                         }
                     }
@@ -4489,25 +4649,55 @@ impl App {
                     ("U", "Uninstall…"),
                 ],
             },
-            SC_REPAIR if self.advanced => &[
-                ("f", "Fix Selected Issue…"),
-                ("r", "Recheck"),
-                ("d", "Full Diagnostics"),
-                ("D", "Full Diagnostics as Administrator…"),
-                ("a", "TPM Diagnostics"),
-                ("T", "Record Trace (60s)"),
-                ("s", "Create Support Report"),
-                ("l", "Test Infrared Camera"),
-                ("w", "Show Logs"),
-                ("t", "Toggle Debug Logs"),
-                ("enter", "Show or Hide Details"),
-            ],
-            SC_REPAIR => &[
-                ("f", "Fix Selected Issue…"),
-                ("r", "Recheck"),
-                ("s", "Create Support Report"),
-                ("enter", "Show or Hide Details"),
-            ],
+            SC_REPAIR => match (
+                self.advanced,
+                self.selected_diagnostic_copy_command().is_some(),
+            ) {
+                (true, true) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("y", "Copy Command"),
+                    ("d", "Full Diagnostics"),
+                    ("D", "Full Diagnostics as Administrator…"),
+                    ("a", "TPM Diagnostics"),
+                    ("T", "Record Trace (60s)"),
+                    ("s", "Create Support Report"),
+                    ("l", "Test Infrared Camera"),
+                    ("w", "Show Logs"),
+                    ("t", "Toggle Debug Logs"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (true, false) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("d", "Full Diagnostics"),
+                    ("D", "Full Diagnostics as Administrator…"),
+                    ("a", "TPM Diagnostics"),
+                    ("T", "Record Trace (60s)"),
+                    ("s", "Create Support Report"),
+                    ("l", "Test Infrared Camera"),
+                    ("w", "Show Logs"),
+                    ("t", "Toggle Debug Logs"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (false, true) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("y", "Copy Command"),
+                    ("s", "Create Support Report"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (false, false) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("s", "Create Support Report"),
+                    ("enter", "Show or Hide Details"),
+                ],
+            },
             SC_CAMERAS => &[
                 ("enter", "Camera Details"),
                 ("u", "Use This Camera…"),
@@ -4659,50 +4849,96 @@ impl App {
                     ("s", "Show Status"),
                 ],
             },
-            SC_SETTINGS if self.consent_override_active() && self.restart_needed => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("x", "Restart irlumed…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS if self.consent_override_active() => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS if self.restart_needed => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("p", "Privileged consent…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("x", "Restart irlumed…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_SETTINGS => &[
-                ("o", "IR-only…"),
-                ("c", "Readiness…"),
-                ("s", "Inference backend…"),
-                ("p", "Privileged consent…"),
-                ("b", "Biopolicy…"),
-                ("f", "Filter Category"),
-                ("R", "Reset Defaults…"),
-                ("space", "Toggle Selected…"),
-                ("enter", "Toggle Details"),
-            ],
+            SC_SETTINGS => match (
+                self.consent_override_active(),
+                self.biopolicy_override_active(),
+                self.restart_needed,
+            ) {
+                (true, true, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, true, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, false, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (true, false, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, true, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, true, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, false, true) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("x", "Restart irlumed…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+                (false, false, false) => &[
+                    ("o", "IR-only…"),
+                    ("c", "Readiness…"),
+                    ("s", "Inference backend…"),
+                    ("p", "Privileged consent…"),
+                    ("b", "Biopolicy…"),
+                    ("f", "Filter Category"),
+                    ("R", "Reset Defaults…"),
+                    ("space", "Toggle Selected…"),
+                    ("enter", "Toggle Details"),
+                ],
+            },
             _ => &[("r", "Refresh Status")],
         }
     }

@@ -1371,6 +1371,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("IRLUME_STATE_DIR", &dir);
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
@@ -1649,6 +1650,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("IRLUME_STATE_DIR", &dir);
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };

@@ -284,11 +284,11 @@ fn simple_login_and_apps_surfaces_wallet_and_recovery_and_health_hides_raw_tools
         "Simple Health hides raw PCR policy line: {simple_health}"
     );
     assert!(
-        !simple_health.contains("doctor as administrator"),
+        !simple_health.contains("Doctor (sudo)"),
         "Simple Health hides raw developer doctor flags: {simple_health}"
     );
     assert!(
-        simple_health.contains("Create Support Report"),
+        simple_health.contains("Support Report"),
         "Simple Health keeps plain Support Report: {simple_health}"
     );
 
@@ -297,7 +297,7 @@ fn simple_login_and_apps_surfaces_wallet_and_recovery_and_health_hides_raw_tools
     health.recompute_visible();
     let adv_diag = draw_text_at(&health, 120, 40);
     assert!(adv_diag.contains("PCR policy"), "{adv_diag}");
-    assert!(adv_diag.contains("doctor as administrator"), "{adv_diag}");
+    assert!(adv_diag.contains("Doctor (sudo)"), "{adv_diag}");
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn simple_health_screen_actions_and_handlers_omit_developer_diagnostics_tools() 
     assert!(!app.advanced);
 
     let simple_keys: Vec<&str> = app.screen_actions().iter().map(|(k, _)| *k).collect();
-    assert_eq!(simple_keys, vec!["f", "r", "s", "enter"]);
+    assert_eq!(simple_keys, vec!["f", "r", "c", "s", "enter"]);
     for dev_key in ['d', 'D', 'a', 'T', 'l', 'w', 't'] {
         assert!(!simple_keys.contains(&dev_key.to_string().as_str()));
         app.on_key(KeyCode::Char(dev_key));

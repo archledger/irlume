@@ -1583,19 +1583,17 @@ fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
     app.pairs[0].identity = Some("3277:0059".into());
     app.pairs[0].name = Some("\x1b[31mA very long camera product string that keeps going".into());
     let text = render(&mut app);
-    assert!(text.contains("[31mA very long camera pr…"), "{text}");
+    assert!(text.contains("[31mA very long camera"), "{text}");
     assert!(text.contains("Primary camera"), "{text}");
     assert!(!text.contains('\x1b'), "{text}");
     // A wide-character name is clipped by terminal cells, so the role
-    // column still lands in place.
-    app.pairs[0].name = Some("摄像头摄像头摄像头摄像头摄像头摄像头摄像头摄像头".into());
+    // badge and status still land cleanly on the card's first row.
+    app.pairs[0].name = Some("摄像头".repeat(16));
     let text = render(&mut app);
-    // 12 wide glyphs (24 cells) + the ellipsis fit the 26-cell slot; the
-    // test backend pads each wide glyph with a spacer cell.
     let row = text.lines().find(|l| l.contains("Primary camera")).unwrap();
     assert!(row.contains('…'), "{row}");
-    assert_eq!(row.matches('摄').count(), 4, "{row}");
-    assert!(row.contains("Primary camera        built-in"), "{row}");
+    assert!(row.contains("[Primary camera]") && row.contains("ready"), "{row}");
+    assert!(text.contains("built-in"), "{text}");
     // A serial with control characters never reaches the terminal.
     app.pairs[0].identity = Some("3277:0059:\x1b[2Jsn".into());
     app.pairs[0].serial_present = true;
@@ -1938,7 +1936,7 @@ fn diagnostics_offers_only_the_read_only_support_report() {
     app.screen = SC_REPAIR;
     // The 50-column list beside the details column wraps the row.
     let text = joined(&diagnostics_panes(&app, 120, 50).0);
-    assert!(text.contains("Create Support Report"));
+    assert!(text.contains("Support Report"));
     assert!(text.contains("read-only; captures no camera data"));
 
     app.on_key(KeyCode::Char('s'));

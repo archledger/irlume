@@ -1351,6 +1351,7 @@ fn record_of(applied: &[AppliedSurface]) -> crate::logintx::Transaction {
         wired_marker_before: None,
         wired_marker_after: None,
         login_recipes_before: None,
+        login_recipes_after: None,
     }
 }
 

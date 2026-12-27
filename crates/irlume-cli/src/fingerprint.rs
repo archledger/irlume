@@ -547,19 +547,19 @@ fn unwire_omarchy() -> bool {
             return false;
         }
     };
+    let Some(pending) = plan_omarchy_unwire(std::path::Path::new(PAM_DIR)) else {
+        return false;
+    };
     let mut ok = true;
-    for name in ["sudo", "polkit-1"] {
-        let path = format!("{PAM_DIR}/{name}");
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let next = omarchy_unwire_stack(&content);
-            if next != content && !write_pam_edit(&path, &next) {
-                eprintln!("[fingerprint] omarchy: could not unwire {path}");
-                ok = false;
-            }
+    for (path, next) in pending {
+        let path_str = path.to_string_lossy();
+        if !write_pam_edit(&path_str, &next) {
+            eprintln!("[fingerprint] omarchy: could not unwire {path_str}");
+            ok = false;
         }
     }
-    let lane = format!("{PAM_DIR}/omarchy-lock-fingerprint");
-    match remove_omarchy_lane(&lane) {
+    let lane = std::path::Path::new(PAM_DIR).join("omarchy-lock-fingerprint");
+    match remove_omarchy_lane(&lane.to_string_lossy()) {
         Ok(true) => println!("[fingerprint] omarchy: lock lane removed"),
         Ok(false) => {}
         Err(e) => {
@@ -568,6 +568,47 @@ fn unwire_omarchy() -> bool {
         }
     }
     ok
+}
+
+fn read_optional_omarchy_stack(path: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+/// Preflight-read and validate both Omarchy `sudo` and `polkit-1` stacks (and
+/// their `.pre-irlume` backup paths) under `pam_dir` before editing either so
+/// an unreadable, non-UTF-8, symlinked, or hard-linked stack fails closed
+/// (`None`) without leaving a partial edit on `sudo`.
+fn plan_omarchy_unwire(pam_dir: &std::path::Path) -> Option<Vec<(std::path::PathBuf, String)>> {
+    let mut pending = Vec::new();
+    for name in ["sudo", "polkit-1"] {
+        let path = pam_dir.join(name);
+        let content = match read_optional_omarchy_stack(&path) {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[fingerprint] omarchy: {e}");
+                return None;
+            }
+        };
+        let next = omarchy_unwire_stack(&content);
+        if next != content {
+            if let Err(e) = crate::pamwire::inspect_target(&path) {
+                eprintln!("[fingerprint] omarchy: {e}");
+                return None;
+            }
+            let backup_path = std::path::PathBuf::from(format!("{}.pre-irlume", path.display()));
+            if let Err(e) = crate::pamwire::inspect_target(&backup_path) {
+                eprintln!("[fingerprint] omarchy: {e}");
+                return None;
+            }
+            pending.push((path, next));
+        }
+    }
+    Some(pending)
 }
 
 /// One PAM edit: keep the original once beside the file as
@@ -2989,5 +3030,56 @@ auth        include       postlogin\n",
         if !fp::fprintd_present() || !fp::reader_present() {
             assert!(!enroll_one("irlume-nonexistent-test-user"));
         }
+    }
+
+    #[test]
+    fn unwire_omarchy_fails_closed_on_non_utf8_stack_without_partial_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-omarchy-nonutf8-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sudo = format!("{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\nauth include system-auth\n");
+        std::fs::write(dir.join("sudo"), &sudo).unwrap();
+        // Absent polkit-1 is fine: only sudo is planned.
+        let planned = plan_omarchy_unwire(&dir).expect("absent polkit-1 is allowed");
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].0, dir.join("sudo"));
+        // Non-UTF-8 polkit-1 must fail closed before editing sudo.
+        std::fs::write(
+            dir.join("polkit-1"),
+            b"# \xff\xfe\nauth sufficient pam_fprintd.so\n",
+        )
+        .unwrap();
+        assert!(
+            plan_omarchy_unwire(&dir).is_none(),
+            "non-UTF-8 polkit-1 must fail closed instead of looking absent"
+        );
+        // Unreadable (directory in place of file) also fails closed.
+        std::fs::remove_file(dir.join("polkit-1")).unwrap();
+        std::fs::create_dir(dir.join("polkit-1")).unwrap();
+        assert!(
+            plan_omarchy_unwire(&dir).is_none(),
+            "non-NotFound read error on polkit-1 must fail closed"
+        );
+        // Symlinked polkit-1 target must fail preflight before editing sudo.
+        std::fs::remove_dir(dir.join("polkit-1")).unwrap();
+        let target = dir.join("real-polkit");
+        std::fs::write(&target, &sudo).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("polkit-1")).unwrap();
+        assert!(
+            plan_omarchy_unwire(&dir).is_none(),
+            "symlinked polkit-1 must fail preflight before editing sudo"
+        );
+        // Regular polkit-1 with a symlinked `.pre-irlume` backup must also fail preflight.
+        std::fs::remove_file(dir.join("polkit-1")).unwrap();
+        std::fs::write(dir.join("polkit-1"), &sudo).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("polkit-1.pre-irlume")).unwrap();
+        assert!(
+            plan_omarchy_unwire(&dir).is_none(),
+            "symlinked backup at polkit-1.pre-irlume must fail preflight before editing sudo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

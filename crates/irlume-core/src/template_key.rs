@@ -297,9 +297,10 @@ pub mod test_support {
     }
 }
 
-/// Whether a sealed template key exists for `user`.
+/// Whether a sealed template key exists for `user` (fails closed on dangling
+/// symlinks or unreadable metadata rather than reporting absence).
 pub fn has_key(user: &str) -> bool {
-    key_path(user).exists()
+    crate::path_present(&key_path(user)).unwrap_or(true)
 }
 
 /// Why the next enrollment write for an account could not seal the new
@@ -343,9 +344,10 @@ impl EnrollmentStore {
         if !tpm_reachable() {
             return Ok(None);
         }
+        let key_present =
+            crate::path_present(&self.key_path(user)).map_err(|e| Error::Io(e.to_string()))?;
         new_key_seal_blocked_with(
-            self.key_path(user).exists()
-                && !key_is_for_another_account(self, user, &mut Account::new(user)),
+            key_present && !key_is_for_another_account(self, user, &mut Account::new(user)),
             || tpm::pcrlock_seals_here().unwrap_or(true),
             tpm::unsupported_policy_pcrs,
             tpm::pcr_bank_readiness,
@@ -587,7 +589,7 @@ fn camera_store_key_in(
     move_kept: impl FnOnce(&str, &[u8]),
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if !store.key_path(user).exists() {
+    if !crate::path_present(&store.key_path(user)).map_err(|e| Error::Io(e.to_string()))? {
         return ensure_key_in(store, user, account, None, load, |_, _| {}, reseal)
             .map(|key| key.key);
     }
@@ -729,7 +731,7 @@ fn ensure_key_in(
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<WriteKey> {
     let mut replaced = None;
-    if store.key_path(user).exists() {
+    if crate::path_present(&store.key_path(user)).map_err(|e| Error::Io(e.to_string()))? {
         match (load(user, account), replace_other) {
             (Ok(key), Some(is_other)) => {
                 if !is_other(user, &key, account)? {
@@ -1101,8 +1103,10 @@ impl EnrollmentStore {
     /// As [`move_to_stronger_policy`].
     pub fn move_template_key(self, user: &str) -> Result<Option<tpm::MoveGain>> {
         self.require_available(user)?;
-        if !self.key_path(user).exists() {
-            return Ok(None);
+        match std::fs::symlink_metadata(self.key_path(user)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::Io(e.to_string())),
         }
         let _state = UserStateLock::acquire_in(self, user, false)?;
         move_at(
@@ -1292,10 +1296,14 @@ fn load_at(
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let path = store.key_path(user);
-    if !path.exists() {
-        return Err(Error::Policy(format!(
-            "no template key sealed for '{user}'"
-        )));
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Policy(format!(
+                "no template key sealed for '{user}'"
+            )));
+        }
+        Err(e) => return Err(Error::Io(e.to_string())),
     }
     let env = SealedEnvelope::load(&path)?;
     if store != HYBRID && env.uid.is_none() {
@@ -1419,10 +1427,16 @@ pub(crate) fn forget_key_unlocked(user: &str) -> Result<()> {
 }
 
 pub(crate) fn forget_key_in(store: EnrollmentStore, user: &str) -> Result<()> {
+    forget_key_in_with(store, user, &mut crate::storage::sync_directory)
+}
+
+pub(crate) fn forget_key_in_with(
+    store: EnrollmentStore,
+    user: &str,
+    sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let path = store.key_path(user);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
-    }
+    let _ = crate::storage::remove_file_and_sync_dir(&path, sync_dir)?;
     Ok(())
 }
 
@@ -1548,10 +1562,14 @@ fn restore_in(
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<()> {
     let path = store.recovery_path(user);
-    if !path.exists() {
-        return Err(Error::Policy(format!(
-            "no recovery passphrase set for '{user}'; run `irlume recovery setup`"
-        )));
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Policy(format!(
+                "no recovery passphrase set for '{user}'; run `irlume recovery setup`"
+            )));
+        }
+        Err(e) => return Err(Error::Io(e.to_string())),
     }
     let env = stored_recovery(store, user)?
         .ok_or_else(|| Error::Policy("no recovery passphrase set".into()))?;
@@ -1617,12 +1635,16 @@ pub(crate) fn forget_recovery_unlocked(user: &str) -> Result<()> {
 }
 
 pub(crate) fn forget_recovery_in(store: EnrollmentStore, user: &str) -> Result<()> {
+    forget_recovery_in_with(store, user, &mut crate::storage::sync_directory)
+}
+
+pub(crate) fn forget_recovery_in_with(
+    store: EnrollmentStore,
+    user: &str,
+    sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let path = store.recovery_path(user);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::Io(e.to_string())),
-    }
+    let _ = crate::storage::remove_file_and_sync_dir(&path, sync_dir)?;
     Ok(())
 }
 
@@ -3506,5 +3528,52 @@ mod tests {
         );
         forget_key("rt").unwrap();
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+    }
+
+    #[test]
+    fn dangling_template_key_symlink_is_not_treated_as_absent() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::path::PathBuf::from(crate::test_tmp_dir("tk-dangling-link"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &dir);
+
+        let link = key_path("alice");
+        std::os::unix::fs::symlink(dir.join("missing-key"), &link).unwrap();
+
+        assert!(
+            has_key("alice"),
+            "has_key must fail closed on a dangling template-key symlink"
+        );
+        let mut account = Account::new("alice");
+        let load_err = ensure_key_in(
+            HYBRID,
+            "alice",
+            &mut account,
+            None,
+            |u, _| load_key(u),
+            |_, _| {},
+            |_, _, _| panic!("must not mint a replacement key over a dangling symlink"),
+        );
+        assert!(
+            load_err.is_err(),
+            "ensure_key_in must fail instead of minting over a dangling symlink"
+        );
+        let cam_err = camera_store_key_in(
+            HYBRID,
+            "alice",
+            &mut account,
+            &|_, _, _| Ok(false),
+            |u, _| load_key(u),
+            |_, _| {},
+            |_, _, _| panic!("must not mint a camera key over a dangling symlink"),
+        );
+        assert!(
+            cam_err.is_err(),
+            "camera_store_key_in must fail instead of minting over a dangling symlink"
+        );
+
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

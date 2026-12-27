@@ -15,7 +15,7 @@
 //! caller's own session bus, so it is meaningful only for the current user.
 
 use crate::dout;
-use std::path::PathBuf;
+use irlume_common::platform::SystemCommand;
 use std::process::Command;
 
 /// The service can exist without a default collection (ReadAlias returns `/`).
@@ -27,11 +27,32 @@ const SECRETS_BUS: &str = "org.freedesktop.secrets";
 /// through `pam_oo7`.
 const OO7_DAEMON: &str = "oo7-daemon";
 
+/// Resolve `busctl` strictly from trusted system prefixes via
+/// [`SystemCommand::Busctl`] (never searching `PATH`). Unit tests may inject a
+/// fake `busctl` binary via `IRLUME_TEST_BUSCTL`.
+fn busctl_command() -> Option<Command> {
+    #[cfg(test)]
+    if let Some(override_path) = std::env::var_os("IRLUME_TEST_BUSCTL") {
+        return Some(Command::new(override_path));
+    }
+    SystemCommand::Busctl.command().ok()
+}
+
 /// Locale-pinned `busctl --user` that activates nothing and waits at most
-/// `timeout_secs` for a reply, or `None` when busctl is not installed.
+/// `timeout_secs` for a reply, or `None` when running as root (matching
+/// [`have_session_bus`]) or when trusted `busctl` is not installed.
 fn busctl_user_within(timeout_secs: u32) -> Option<Command> {
-    let path = which_busctl()?;
-    let mut c = Command::new(path);
+    busctl_user_within_for(timeout_secs, crate::is_root())
+}
+
+fn busctl_user_within_for(timeout_secs: u32, is_root: bool) -> Option<Command> {
+    // Never probe a user's session bus when running as root (including direct
+    // root shells via `su` / `systemd-run` or `sudo -E`), even if
+    // DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR survived in the environment.
+    if is_root {
+        return None;
+    }
+    let mut c = busctl_command()?;
     c.env("LC_ALL", "C")
         .env("LANG", "C")
         .arg("--user")
@@ -40,19 +61,14 @@ fn busctl_user_within(timeout_secs: u32) -> Option<Command> {
     Some(c)
 }
 
-/// Resolve `busctl` on PATH without assuming a fixed location (it lives in
-/// /usr/bin on most distros but /bin elsewhere).
-fn which_busctl() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("busctl"))
-        .find(|p| p.exists())
-}
-
-/// Whether the current process has a session bus to talk to at all. Under
-/// `sudo irlume doctor` there is none, so the probe stays silent instead of
-/// reporting a misleading "keyring unavailable".
+/// Whether the current non-root process has a session bus to talk to at all.
+/// Under `sudo irlume doctor` (including `sudo -E`) root never probes an
+/// inherited user session bus, so the probe stays silent instead of talking to
+/// another user's socket or reporting a misleading "keyring unavailable".
 fn have_session_bus() -> bool {
+    if crate::is_root() {
+        return false;
+    }
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         || std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|r| std::path::Path::new(&r).join("bus").exists())
@@ -484,7 +500,7 @@ esac
                     "secrets::tests::secret_service_fixture_child",
                     "--nocapture",
                 ])
-                .env("PATH", &dir)
+                .env("IRLUME_TEST_BUSCTL", &busctl)
                 .env(
                     "DBUS_SESSION_BUS_ADDRESS",
                     "unix:path=/nonexistent-irlume-test-bus",
@@ -574,7 +590,7 @@ esac
                     "secrets::tests::secret_service_fixture_child",
                     "--nocapture",
                 ])
-                .env("PATH", &dir)
+                .env("IRLUME_TEST_BUSCTL", &busctl)
                 .env(
                     "DBUS_SESSION_BUS_ADDRESS",
                     "unix:path=/nonexistent-irlume-test-bus",
@@ -666,5 +682,21 @@ esac
         assert_eq!(unlock_module_for("oo7-daemon"), Some("pam_oo7"));
         // An unknown provider yields no hint rather than a wrong one.
         assert_eq!(unlock_module_for("keepassxc"), None);
+    }
+
+    #[test]
+    fn root_skips_user_session_bus_probe_and_uses_fixed_busctl() {
+        assert!(
+            super::busctl_user_within_for(3, true).is_none(),
+            "elevated root must skip user-session busctl probe"
+        );
+        if let Some(cmd) = super::busctl_user_within_for(3, false) {
+            let prog = std::path::PathBuf::from(cmd.get_program());
+            assert!(
+                prog.is_absolute(),
+                "busctl must resolve to a fixed absolute path, not PATH: {}",
+                prog.display()
+            );
+        }
     }
 }

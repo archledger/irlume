@@ -58,11 +58,12 @@
       ]
     },
     "restored": {
-      "description": "A login.rollback failure that stopped partway or failed to clear progress: completed restore steps recorded in progress order.",
+      "description": "A login.rollback failure that stopped partway or failed to clear progress: completed surface IDs recorded in progress order (no internal progress keys or ASCII control characters).",
       "type": "array",
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "pattern": "^[^\u0000-\u001f]+$"
       }
     },
     "stopped_at": {
@@ -1077,6 +1078,13 @@
             "keyring",
             "verify"
           ]
+        },
+        "read_error": {
+          "description": "Present only when the surface exists on disk but could not be read cleanly as UTF-8: `non-utf8` (inspected lossily for face or keyring authentication rules, excluding reseal-only rules) or `unreadable` (I/O failure, dangling override symlink, non-regular file, or oversized stack; treat `wired: false` as an inspection failure rather than confirmed absence of wiring). Absent, never null, when cleanly readable or absent.",
+          "enum": [
+            "non-utf8",
+            "unreadable"
+          ]
         }
       },
       "if": {
@@ -1844,7 +1852,7 @@
     },
     "rollbackProgress": {
       "type": "object",
-      "description": "Durable progress recorded by an interrupted rollback.",
+      "description": "Durable progress recorded by an interrupted rollback, projected to public surface IDs.",
       "required": [
         "started",
         "done"
@@ -1854,14 +1862,16 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^\u0000-\u001f]+$"
           }
         },
         "done": {
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^\u0000-\u001f]+$"
           }
         }
       }
@@ -1897,15 +1907,17 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^\u0000-\u001f]+$"
           }
         },
         "restored": {
-          "description": "Completed restore steps recorded in progress order (applied only, when `applied` is true).",
+          "description": "Completed surface IDs recorded in progress order (applied only, when `applied` is true; no internal progress keys or ASCII control characters).",
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[^\u0000-\u001f]+$"
           }
         },
         "snapshot": {

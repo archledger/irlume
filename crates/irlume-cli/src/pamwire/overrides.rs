@@ -1996,7 +1996,11 @@ pub(super) fn decide(i: &Input<'_>) -> Result<Decision, String> {
     let etc = i.etc;
     let Some(current) = i.current else {
         return Ok(match (i.enable, i.vendor) {
-            (false, _) => keep(PlannedChange::NotWired, format!("· {etc}: not wired")),
+            (false, None) => keep(
+                PlannedChange::NotInstalled,
+                format!("· {etc}: not installed (skipped)"),
+            ),
+            (false, Some(_)) => keep(PlannedChange::NotWired, format!("· {etc}: not wired")),
             (true, None) => keep(
                 PlannedChange::NotInstalled,
                 format!("· {etc}: not installed (skipped)"),

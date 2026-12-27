@@ -38,7 +38,7 @@ B="$TREE/target/release/irlume"
 D="$TREE/target/release/irlumed"
 XU_SET="$TREE/target/release/examples/xu_set"
 READY_WAIT="$TREE/scripts/hardware/wait-camera-ready.sh"
-OUT=/tmp/emitter-stream-record-hw
+OUT=""
 SOCK=/run/irlume-srtest.sock
 STATE=/var/lib/irlume-srtest
 STORE="$STATE/ir-emitter-stream"
@@ -91,18 +91,64 @@ source "$READY_WAIT"
 }
 
 daemon_pid=""
+irlumed_was_active=""
 cleanup() {
     [ -n "$daemon_pid" ] && kill -KILL "$daemon_pid" 2>/dev/null
     rm -f "$SOCK"
-    if [ "$irlumed_was_active" = active ]; then
+    if [ "${irlumed_was_active:-}" = active ]; then
         systemctl start irlumed 2>/dev/null
         echo "  (packaged irlumed: $(systemctl is-active irlumed))"
     fi
 }
 trap cleanup EXIT
 
-rm -rf "$OUT" "$STATE"
-mkdir -p "$OUT" "$STATE" "$LOCKS"
+prepare_private_dir() {
+    local dir="$1" label="${2:-private directory}" mode owner expected_uid
+    expected_uid="$(id -u)" || {
+        echo "refusing: failed to determine effective uid for $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+        echo "refusing: $label $dir is not a real directory" >&2
+        return 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        mkdir -m 0700 "$dir" || {
+            echo "refusing: failed to create $label $dir" >&2
+            return 1
+        }
+    fi
+    chmod 0700 "$dir" || {
+        echo "refusing: failed to tighten permissions on $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo "refusing: $label $dir is not a real directory after setup" >&2
+        return 1
+    fi
+    mode="$(stat -c %a "$dir")" || {
+        echo "refusing: failed to stat $label $dir" >&2
+        return 1
+    }
+    owner="$(stat -c %u "$dir")" || {
+        echo "refusing: failed to stat owner of $label $dir" >&2
+        return 1
+    }
+    if [[ "$mode" != "700" || "$owner" != "$expected_uid" ]]; then
+        echo "refusing: $label $dir has mode $mode owner $owner (expected 700 uid $expected_uid)" >&2
+        return 1
+    fi
+}
+
+OUT="$(mktemp -d /tmp/irlume-hw.XXXXXX)" || exit 2
+prepare_private_dir "$OUT" "transcript directory" || exit 2
+if [[ -L "$STATE" ]]; then
+    echo "refusing: private state path $STATE is a symlink" >&2
+    exit 2
+fi
+rm -rf "$STATE"
+prepare_private_dir "$STATE" "private state directory" || exit 2
+prepare_private_dir "$LOCKS" "emitter lock directory" || exit 2
 if [ -d /var/lib/irlume/models-thirdparty ]; then
     ln -sfn /var/lib/irlume/models-thirdparty "$STATE/models-thirdparty"
 fi
@@ -115,7 +161,12 @@ sleep 1
 # value is a refused malformed override, not an absent one.
 start_daemon() {
     local tag="$1"
+    local -a ort_env=()
+    prepare_private_dir "$LOCKS" "emitter lock directory" || return 1
     rm -f "$SOCK"
+    if [[ -n "$ORT" ]]; then
+        ort_env=(ORT_DYLIB_PATH="$ORT")
+    fi
     env IRLUME_SOCKET="$SOCK" \
         IRLUME_STATE_DIR="$STATE" \
         IRLUME_IR_EMITTER_CONF="$STATE/ir_emitter.conf" \
@@ -127,7 +178,7 @@ start_daemon() {
         IRLUME_MODEL="$MODELS/glintr100.onnx" \
         IRLUME_MESH_MODEL="$MODELS/face_landmark.onnx" \
         IRLUME_BLAZE_MODEL="$MODELS/blaze_face_short_range.onnx" \
-        ${ORT:+ORT_DYLIB_PATH="$ORT"} \
+        "${ort_env[@]}" \
         "$D" >"$OUT/daemon-$tag.log" 2>&1 &
     daemon_pid=$!
     # v0.10 binds and serves the socket before model loading finishes so early
@@ -339,4 +390,5 @@ fi
 
 echo
 echo "$pass passed, $fail failed, $skipped not exercised"
+echo "transcripts in $OUT"
 [ "$fail" -eq 0 ]

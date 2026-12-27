@@ -632,13 +632,42 @@ fn acquire_guard_in(
     page: Option<usize>,
     new_instance: bool,
 ) -> GuardOutcome {
-    acquire_guard_with_elevation(runtime_dir, euid, false, user, page, new_instance)
+    let allowed_root = runtime_dir.unwrap_or_else(|| std::path::Path::new("/run/user/0"));
+    acquire_guard_with_policy(
+        runtime_dir,
+        euid,
+        false,
+        allowed_root,
+        user,
+        page,
+        new_instance,
+    )
 }
 
 fn acquire_guard_with_elevation(
     runtime_dir: Option<&std::path::Path>,
     euid: libc::uid_t,
     elevated_env: bool,
+    user: &str,
+    page: Option<usize>,
+    new_instance: bool,
+) -> GuardOutcome {
+    acquire_guard_with_policy(
+        runtime_dir,
+        euid,
+        elevated_env,
+        std::path::Path::new("/run/user/0"),
+        user,
+        page,
+        new_instance,
+    )
+}
+
+fn acquire_guard_with_policy(
+    runtime_dir: Option<&std::path::Path>,
+    euid: libc::uid_t,
+    elevated_env: bool,
+    allowed_root_runtime: &std::path::Path,
     user: &str,
     page: Option<usize>,
     new_instance: bool,
@@ -661,9 +690,9 @@ fn acquire_guard_with_elevation(
     }
     // When running as root (including `su` without `-`, where `SUDO_USER` is
     // absent), never honour an arbitrary `XDG_RUNTIME_DIR` such as `/root` or
-    // `/var/lib/irlume`: restrict strictly to `/run/user/0`, and still verify
-    // every ancestor component with `O_NOFOLLOW` below.
-    if euid == 0 && runtime_dir != std::path::Path::new("/run/user/0") {
+    // `/var/lib/irlume`: production restricts strictly to `/run/user/0`, and
+    // still verifies every ancestor component with `O_NOFOLLOW` below.
+    if euid == 0 && runtime_dir != allowed_root_runtime {
         return GuardOutcome::Disabled;
     }
 
@@ -934,13 +963,49 @@ mod tests {
         assert!(!peer_is_self(self_uid, self_uid.wrapping_add(1)));
     }
 
+    /// RAII guard restoring an environment variable even if a test panics.
+    struct EnvVarGuard {
+        name: &'static str,
+        saved: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let saved = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.saved {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
     fn private_runtime_dir(tag: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
+        let unique = format!(
             "irlume-tui-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
+        );
+        // When running `cargo test` as UID 0, `/tmp` is world-writable (1777)
+        // and rejected by root's strict ancestor mode check; prefer a private
+        // 0700 subdir under root-owned 0755 `/run` when writable so root runs
+        // exercise the full guard/handoff paths.
+        if current_euid() == 0 {
+            let run_dir = std::path::Path::new("/run").join(&unique);
+            let _ = std::fs::remove_dir_all(&run_dir);
+            if std::fs::create_dir(&run_dir).is_ok() {
+                std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                return run_dir;
+            }
+        }
+        let dir = std::env::temp_dir().join(&unique);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -949,12 +1014,37 @@ mod tests {
 
     #[test]
     fn guard_hands_off_to_the_running_instance() {
-        let _env = crate::testenv::ENV_LOCK.lock().unwrap();
-        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = private_runtime_dir("guard");
-        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", &dir);
+        let euid = current_euid();
 
-        let first = match acquire_guard("test-user", None, false) {
+        let acquire = |user: &str, page: Option<usize>| {
+            if euid == 0 {
+                // Production `acquire_guard` must refuse non-/run/user/0 under UID 0.
+                assert!(matches!(
+                    acquire_guard(user, page, false),
+                    GuardOutcome::Disabled
+                ));
+                acquire_guard_in(Some(&dir), euid, user, page, false)
+            } else {
+                acquire_guard(user, page, false)
+            }
+        };
+
+        if euid == 0 && open_owned_dir(&dir, 0, 0o077).is_err() {
+            // Read-only `/run` sandbox under root: production Disabled check already verified.
+            assert!(matches!(
+                acquire_guard("test-user", None, false),
+                GuardOutcome::Disabled
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let first = match acquire("test-user", None) {
             GuardOutcome::Acquired(g) => g,
             other => panic!("first acquire must succeed: {other:?}"),
         };
@@ -962,12 +1052,12 @@ mod tests {
         // A TUI for a DIFFERENT target account is a separate instance: no
         // handoff, its own guard.
         assert!(matches!(
-            acquire_guard("other-user", Some(SC_PROFILES), false),
+            acquire("other-user", Some(SC_PROFILES)),
             GuardOutcome::Acquired(_)
         ));
 
         // The second instance for the SAME account hands its page off.
-        match acquire_guard("test-user", Some(SC_PROFILES), false) {
+        match acquire("test-user", Some(SC_PROFILES)) {
             GuardOutcome::HandedOff(msg) => {
                 assert!(msg.contains("faces"), "{msg}");
             }
@@ -984,22 +1074,20 @@ mod tests {
         assert_eq!(msg, "goto:faces\n");
         let _ = client.write_all(b"ok");
 
-        match saved {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
         drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn guard_falls_back_when_the_lock_is_held_without_a_listener() {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
-        let _env = crate::testenv::ENV_LOCK.lock().unwrap();
-        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = private_runtime_dir("stale");
-        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", &dir);
+        let euid = current_euid();
 
         // Hold ONLY the flock (a predecessor that never bound a listener).
         let guard_dir = dir.join("irlume");
@@ -1017,29 +1105,34 @@ mod tests {
             0
         );
 
-        match acquire_guard("test-user", None, false) {
+        let outcome = if euid == 0 {
+            assert!(matches!(
+                acquire_guard("test-user", None, false),
+                GuardOutcome::Disabled
+            ));
+            acquire_guard_in(Some(&dir), euid, "test-user", None, false)
+        } else {
+            acquire_guard("test-user", None, false)
+        };
+        match outcome {
             GuardOutcome::ProceedWithoutLock(msg) => {
                 assert!(!msg.is_empty());
             }
             other => panic!("held lock without listener must fall back: {other:?}"),
         }
 
-        match saved {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
-        }
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn guard_disabled_by_new_or_missing_runtime_dir() {
-        let _env = crate::testenv::ENV_LOCK.lock().unwrap();
-        // Restore whatever the runner had: removing the variable without
-        // restoring leaks "no runtime dir" into every later test.
-        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = private_runtime_dir("off");
-        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        // Restore whatever the runner had even on unwind.
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", &dir);
 
         // --new never touches the filesystem.
         assert!(matches!(
@@ -1058,10 +1151,6 @@ mod tests {
             GuardOutcome::Disabled
         ));
 
-        match saved {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1439,18 +1528,24 @@ mod tests {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         let euid = current_euid();
-        if euid == 0 {
+        let base = private_runtime_dir("deep");
+        if euid == 0 && open_owned_dir(&base, 0, 0o077).is_err() {
+            let _ = std::fs::remove_dir_all(&base);
             return;
         }
-        let base = private_runtime_dir("deep");
-        // Exceed Linux's 108-byte `sun_path` limit cleanly.
-        let deep_rt = base
-            .join("segment-alpha-0123456789abcdef")
-            .join("segment-beta-0123456789abcdef")
-            .join("segment-gamma-0123456789abcdef")
-            .join("rt");
-        std::fs::create_dir_all(&deep_rt).unwrap();
-        std::fs::set_permissions(&deep_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Exceed Linux's 108-byte `sun_path` limit cleanly; pin intermediate
+        // segment permissions to 0700 so permissive umasks cannot fail root mode checks.
+        let mut deep_rt = base.clone();
+        for seg in [
+            "segment-alpha-0123456789abcdef",
+            "segment-beta-0123456789abcdef",
+            "segment-gamma-0123456789abcdef",
+            "rt",
+        ] {
+            deep_rt = deep_rt.join(seg);
+            std::fs::create_dir(&deep_rt).unwrap();
+            std::fs::set_permissions(&deep_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert!(
             deep_rt.as_os_str().len() > 110,
             "test path must exceed sun_path limit: {deep_rt:?}"
@@ -1492,9 +1587,6 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::{symlink, PermissionsExt};
         let euid = current_euid();
-        if euid == 0 {
-            return;
-        }
         let rt = private_runtime_dir("non-sock-leaf");
         let sub = rt.join("irlume");
         std::fs::create_dir(&sub).unwrap();

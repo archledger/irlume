@@ -362,6 +362,12 @@ class InstallHostTests(unittest.TestCase):
                     ort_dir / "libonnxruntime_providers_shared.so",
                     staged_dir / "libonnxruntime_providers_shared.so",
                 )
+        elif ort_mode == "dest_symlink_to_dir":
+            staged_dir = fs / "usr/local/share/irlume/onnxruntime"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            decoy_dir = root / "ort-decoy-dir"
+            decoy_dir.mkdir(parents=True, exist_ok=True)
+            (staged_dir / "libonnxruntime.so").symlink_to(decoy_dir)
 
         if dest_symlink == "usr_local_share_irlume":
             (fs / "usr/local/share/irlume").symlink_to(root)
@@ -676,7 +682,8 @@ class InstallHostTests(unittest.TestCase):
         self.assertNotEqual(proc_partial.returncode, 0)
         self.assertIn("directory keyring not migrated", proc_partial.stderr)
 
-        # Diverged content between legacy state and destination must refuse.
+        # Diverged content between legacy state and destination must refuse with a
+        # non-destructive reconciliation warning (NEVER a blind cp -a hint).
         proc_diverged, _, _, _ = self._run_installer(
             already_active=True,
             apparmor_enabled=False,
@@ -686,6 +693,41 @@ class InstallHostTests(unittest.TestCase):
         )
         self.assertNotEqual(proc_diverged.returncode, 0)
         self.assertIn("profiles.json differs", proc_diverged.stderr)
+        self.assertIn("Do NOT blindly copy", proc_diverged.stderr)
+        self.assertIn("Reconcile state manually", proc_diverged.stderr)
+        self.assertNotIn("cp -a", proc_diverged.stderr)
+
+        # Mixed missing + diverged entries must still emit the conflict warning
+        # (never cp -a) regardless of traversal order.
+        proc_mixed, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-mixed",
+            legacy_files={
+                "a_missing.json": "missing\n",
+                "z_profiles.json": '{"profiles":["legacy"]}\n',
+            },
+            var_lib_files={
+                "z_profiles.json": '{"profiles":["newer"]}\n',
+            },
+        )
+        self.assertNotEqual(proc_mixed.returncode, 0)
+        self.assertIn("z_profiles.json differs", proc_mixed.stderr)
+        self.assertIn("Do NOT blindly copy", proc_mixed.stderr)
+        self.assertNotIn("cp -a", proc_mixed.stderr)
+
+        # Type conflict (regular file vs directory) must also emit conflict warning.
+        proc_type, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-type-conflict",
+            legacy_files={"keyring": "file-not-dir\n"},
+            var_lib_files={"keyring/alice.sealed": "sealed\n"},
+        )
+        self.assertNotEqual(proc_type.returncode, 0)
+        self.assertIn("conflicts with non-regular", proc_type.stderr)
+        self.assertIn("Do NOT blindly copy", proc_type.stderr)
+        self.assertNotIn("cp -a", proc_type.stderr)
 
         # Complete verified migration succeeds even with extra marker in /var/lib/irlume.
         proc_complete, _, _, _ = self._run_installer(
@@ -828,6 +870,22 @@ class InstallHostTests(unittest.TestCase):
                 self.assertEqual(comp_dest.stat().st_nlink, 1)
                 leftovers = list((fs / "usr/local/share/irlume/onnxruntime").glob(".irlume-stage.*"))
                 self.assertEqual(leftovers, [])
+
+        # Symlink-to-directory at destination must be replaced atomically via mv -fT
+        # rather than moving the staged file inside the symlink target directory.
+        proc_sym, fs_sym, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            with_companion_ort=False,
+            ort_mode="dest_symlink_to_dir",
+        )
+        self.assertEqual(proc_sym.returncode, 0, proc_sym.stderr)
+        ort_dest_sym = fs_sym / "usr/local/share/irlume/onnxruntime/libonnxruntime.so"
+        self.assertTrue(ort_dest_sym.is_file() and not ort_dest_sym.is_symlink())
+        self.assertEqual(ort_dest_sym.read_bytes(), b"synthetic onnxruntime\n")
+        self.assertEqual(stat.S_IMODE(ort_dest_sym.stat().st_mode), 0o644)
+        decoy_dir = fs_sym.parent / "ort-decoy-dir"
+        self.assertEqual(list(decoy_dir.iterdir()), [])
 
     def test_main_pid_verification_handles_zero_query_failure_and_systemd_executor(self):
         # MainPID=0 must never silently pass.

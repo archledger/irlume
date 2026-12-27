@@ -84,9 +84,10 @@ def run(subject, cli, arguments, receipt):
         compiler = shutil.which("cc")
         if not compiler:
             raise RuntimeError("a C compiler is required; no host fallback")
-        compiler = checked_file(compiler)
+        resolved_compiler = checked_file(compiler)
         subprocess.run([str(compiler), "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                        str(HERE / "isolated-cli-probe.c"), "-o", str(probe)], check=True,
+                        str(HERE / "isolated-cli-probe.c"), "-o", str(probe)],
+                       executable=str(resolved_compiler), check=True,
                        env={"PATH": os.defpath, "LANG": "C", "TMPDIR": str(root)},
                        stdin=subprocess.DEVNULL, capture_output=True, close_fds=True, timeout=60)
         os.chmod(probe, 0o700)

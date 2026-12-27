@@ -1718,7 +1718,7 @@ if ! (
   cd "$work"
   TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing \
     install 'ID=arch' lists good active ok reltmp
-  [ "$rc" = 0 ]
+  [ "$rc" = 0 ] && [ "$failed" = 0 ]
 ); then
   fail "$label: Arch release installation failed with relative TMPDIR"
 fi

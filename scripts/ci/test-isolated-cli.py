@@ -144,6 +144,51 @@ class IsolationTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, "unresolved or forbidden test dependency"):
                 runner.run(Path(shutil.which("true")), None, [], temp_dir / "receipt.json")
 
+    def test_ccache_style_compiler_symlink_preserves_argv0(self):
+        real_cc = shutil.which("cc")
+        self.assertIsNotNone(real_cc, "host C compiler required")
+        with tempfile.TemporaryDirectory() as temporary:
+            temp_dir = Path(temporary)
+            marker = temp_dir / "wrapper-ran"
+            src = temp_dir / "fake-ccache.c"
+            wrapper = temp_dir / "fake-ccache"
+            src.write_text(
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                "#include <unistd.h>\n"
+                "int main(int argc, char **argv) {\n"
+                "    (void)argc;\n"
+                "    const char *base = strrchr(argv[0], '/');\n"
+                "    base = base ? base + 1 : argv[0];\n"
+                "    if (strcmp(base, \"cc\") != 0) {\n"
+                "        fprintf(stderr, \"unexpected argv0: %s\\n\", argv[0]);\n"
+                "        return 97;\n"
+                "    }\n"
+                f"    FILE *f = fopen({json.dumps(str(marker))}, \"w\");\n"
+                "    if (f) { fputs(\"ok\\n\", f); fclose(f); }\n"
+                f"    argv[0] = {json.dumps(real_cc)};\n"
+                f"    execv({json.dumps(real_cc)}, argv);\n"
+                "    perror(\"execv\");\n"
+                "    return 98;\n"
+                "}\n"
+            )
+            subprocess.run([real_cc, "-std=c11", "-O2", str(src), "-o", str(wrapper)], check=True)
+            wrapper.chmod(0o755)
+            cc_link = temp_dir / "cc"
+            cc_link.symlink_to(wrapper)
+
+            real_which = shutil.which
+
+            def fake_which(cmd, *args, **kwargs):
+                if cmd == "cc":
+                    return str(cc_link)
+                return real_which(cmd, *args, **kwargs)
+
+            with patch.object(runner.shutil, "which", fake_which):
+                result = runner.run(Path(real_which("true")), None, [], temp_dir / "receipt.json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(marker.is_file(), "masquerade wrapper was not executed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -538,6 +538,27 @@ EOF
     exit 1
 }
 
+print_conflict_refusal() {
+    local legacy_dir="$1" reason="$2"
+    cat >&2 <<EOF
+refusing to switch IRLUME_STATE_DIR from existing non-empty state directory
+  $legacy_dir
+to /var/lib/irlume because existing enrollments or keyring tokens would be stranded
+or overwritten ($reason).
+
+Do NOT blindly copy "$legacy_dir" over /var/lib/irlume, as that can overwrite
+newer state already in /var/lib/irlume. Reconcile state manually before
+re-running scripts/install-host.sh:
+  1. Stop the daemon:            sudo systemctl stop irlumed.service
+  2. Back up both directories:   save root-only copies of "$legacy_dir" and /var/lib/irlume
+  3. Inspect and diff:           compare files, symlinks, and types between "$legacy_dir" and /var/lib/irlume
+  4. Reconcile authoritative state into root-owned 0700 /var/lib/irlume
+  5. Verify ownership/mode:      sudo chown -R root:root /var/lib/irlume && sudo chmod 0700 /var/lib/irlume
+  6. Re-run scripts/install-host.sh --ort <path-to-libonnxruntime.so.X.Y.Z>
+EOF
+    exit 1
+}
+
 if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]]; then
     if [[ -e "$existing_state_dir" || -L "$existing_state_dir" ]]; then
         if [[ -L "$existing_state_dir" || ! -d "$existing_state_dir" || ! -r "$existing_state_dir" || ! -x "$existing_state_dir" ]]; then
@@ -562,6 +583,8 @@ if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]];
                     echo "refusing to switch IRLUME_STATE_DIR: /var/lib/irlume is not readable" >&2
                     exit 1
                 fi
+                first_missing_reason=""
+                first_conflict_reason=""
                 while IFS= read -r -d '' entry; do
                     if [[ "$existing_state_dir" == "/" ]]; then
                         rel="${entry#/}"
@@ -570,26 +593,38 @@ if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]];
                     fi
                     dst="/var/lib/irlume/$rel"
                     if [[ -L "$entry" ]]; then
-                        print_migration_refusal "$existing_state_dir" "unexpected symlink $rel in legacy state directory"
+                        [[ -n "$first_conflict_reason" ]] || first_conflict_reason="unexpected symlink $rel in legacy state directory"
                     elif [[ -d "$entry" ]]; then
-                        if [[ -L "$dst" || ! -d "$dst" || ! -r "$dst" || ! -x "$dst" ]]; then
-                            print_migration_refusal "$existing_state_dir" "directory $rel not migrated to /var/lib/irlume"
+                        if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+                            [[ -n "$first_missing_reason" ]] || first_missing_reason="directory $rel not migrated to /var/lib/irlume"
+                        elif [[ -L "$dst" || ! -d "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="directory $rel conflicts with non-directory /var/lib/irlume/$rel"
+                        elif [[ ! -r "$dst" || ! -x "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="directory /var/lib/irlume/$rel is not readable"
                         fi
                     elif [[ -f "$entry" ]]; then
                         if [[ ! -r "$entry" ]]; then
                             echo "refusing to switch IRLUME_STATE_DIR: unreadable legacy state file $entry" >&2
                             exit 1
                         fi
-                        if [[ -L "$dst" || ! -f "$dst" || ! -r "$dst" ]]; then
-                            print_migration_refusal "$existing_state_dir" "state file $rel not migrated to /var/lib/irlume"
-                        fi
-                        if ! cmp -s "$entry" "$dst"; then
-                            print_migration_refusal "$existing_state_dir" "state file $rel differs from /var/lib/irlume/$rel"
+                        if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+                            [[ -n "$first_missing_reason" ]] || first_missing_reason="state file $rel not migrated to /var/lib/irlume"
+                        elif [[ -L "$dst" || ! -f "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file $rel conflicts with non-regular /var/lib/irlume/$rel"
+                        elif [[ ! -r "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file /var/lib/irlume/$rel is not readable"
+                        elif ! cmp -s "$entry" "$dst"; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file $rel differs from /var/lib/irlume/$rel"
                         fi
                     else
-                        print_migration_refusal "$existing_state_dir" "non-regular entry $rel in legacy state directory"
+                        [[ -n "$first_conflict_reason" ]] || first_conflict_reason="non-regular entry $rel in legacy state directory"
                     fi
                 done < "$legacy_list"
+                if [[ -n "$first_conflict_reason" ]]; then
+                    print_conflict_refusal "$existing_state_dir" "$first_conflict_reason"
+                elif [[ -n "$first_missing_reason" ]]; then
+                    print_migration_refusal "$existing_state_dir" "$first_missing_reason"
+                fi
             fi
         fi
     fi
@@ -625,7 +660,7 @@ stage_regular_file() {
     if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
         chown root:root "$tmp"
     fi
-    mv -f "$tmp" "$dst"
+    mv -fT -- "$tmp" "$dst"
     unset 'TEMP_FILES[${#TEMP_FILES[@]}-1]'
 }
 

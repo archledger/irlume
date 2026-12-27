@@ -227,8 +227,8 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         minimal = root / "minimal-bin"
         minimal.mkdir(exist_ok=True)
         for name in (
-            "awk", "basename", "bash", "cat", "cmp", "cp", "dirname", "grep",
-            "install", "ls", "mktemp", "mv", "rm", "sed", "sh", "sleep",
+            "awk", "basename", "bash", "cat", "chmod", "cmp", "cp", "dirname", "grep",
+            "install", "ls", "mktemp", "mv", "rm", "sed", "sh", "sha256sum", "sleep", "tail",
         ):
             if name in exclude:
                 continue
@@ -532,6 +532,138 @@ class DeployKeyringUnlockTests(unittest.TestCase):
                     res = self._run(root, repo, fs, *cli_args)
                     self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                     self.assertIn("refusing non-regular file", res.stderr)
+
+    def test_pre_commit_drift_aborts_before_overwriting_concurrent_edits(self):
+        # Case 1: custom greeter edited concurrently during step 3 (systemctl restart).
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        backup = fs / "etc/pam.d/plasmalogin.pre-irlume"
+        greeter.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        concurrent_edit = CUSTOM_ADMIN_PLASMALOGIN + "# concurrent admin edit\n"
+        (fs / "shims/systemctl").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = restart ]; then\n"
+            "  printf '# concurrent admin edit\\n' >> /etc/pam.d/plasmalogin\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        (fs / "shims/systemctl").chmod(0o755)
+
+        res = self._run(root, repo, fs)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("changed between preflight and commit", res.stderr)
+        self.assertEqual(greeter.read_text(), concurrent_edit)
+        self.assertFalse(backup.exists())
+
+        # Case 2: vendor-mode deploy where /etc/pam.d/plasmalogin appears mid-run.
+        root2, repo2, fs2 = self._setup_env()
+        greeter2 = fs2 / "etc/pam.d/plasmalogin"
+        (fs2 / "shims/systemctl").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = restart ]; then\n"
+            "  printf '%s\\n' '#%PAM-1.0' '# concurrent new file' > /etc/pam.d/plasmalogin\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        (fs2 / "shims/systemctl").chmod(0o755)
+
+        res2 = self._run(root2, repo2, fs2)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("appeared between preflight and commit", res2.stderr)
+        self.assertIn("concurrent new file", greeter2.read_text())
+
+        # Case 3: lock file edited concurrently during step 3 (systemctl restart).
+        root3, repo3, fs3 = self._setup_env()
+        lock3 = fs3 / "etc/pam.d/kde-fingerprint"
+        lock_backup3 = fs3 / "etc/pam.d/kde-fingerprint.pre-irlume"
+        concurrent_lock = LOCK_PAM + "# concurrent lock edit\n"
+        (fs3 / "shims/systemctl").write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = restart ]; then\n"
+            "  printf '# concurrent lock edit\\n' >> /etc/pam.d/kde-fingerprint\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        (fs3 / "shims/systemctl").chmod(0o755)
+
+        res3 = self._run(root3, repo3, fs3)
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn("changed between preflight and commit", res3.stderr)
+        self.assertEqual(lock3.read_text(), concurrent_lock)
+        self.assertFalse(lock_backup3.exists())
+
+    def test_interrupted_identical_backup_recovers_on_retry_and_revert(self):
+        # Part A: --revert cleans up redundant identical backups from an interrupted deploy.
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        greeter_backup = fs / "etc/pam.d/plasmalogin.pre-irlume"
+        lock = fs / "etc/pam.d/kde-fingerprint"
+        lock_backup = fs / "etc/pam.d/kde-fingerprint.pre-irlume"
+        greeter.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        greeter_backup.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        lock_backup.write_text(LOCK_PAM)
+
+        rev = self._run(root, repo, fs, "--revert")
+        self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
+        self.assertEqual(greeter.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertFalse(greeter_backup.exists())
+        self.assertEqual(lock.read_text(), LOCK_PAM)
+        self.assertFalse(lock_backup.exists())
+
+        # Part B: retry deploy reuses identical untouched backups and wires cleanly.
+        root2, repo2, fs2 = self._setup_env()
+        greeter2 = fs2 / "etc/pam.d/plasmalogin"
+        greeter_backup2 = fs2 / "etc/pam.d/plasmalogin.pre-irlume"
+        lock2 = fs2 / "etc/pam.d/kde-fingerprint"
+        lock_backup2 = fs2 / "etc/pam.d/kde-fingerprint.pre-irlume"
+        greeter2.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        greeter_backup2.write_text(CUSTOM_ADMIN_PLASMALOGIN)
+        lock_backup2.write_text(LOCK_PAM)
+
+        res2 = self._run(root2, repo2, fs2)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(greeter_backup2.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertIn("pam_irlume.so unseal defer_wallet", greeter2.read_text())
+        self.assertEqual(lock_backup2.read_text(), LOCK_PAM)
+        self.assertIn("pam_irlume.so wait", lock2.read_text())
+
+        rev2 = self._run(root2, repo2, fs2, "--revert")
+        self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
+        self.assertEqual(greeter2.read_text(), CUSTOM_ADMIN_PLASMALOGIN)
+        self.assertFalse(greeter_backup2.exists())
+        self.assertEqual(lock2.read_text(), LOCK_PAM)
+        self.assertFalse(lock_backup2.exists())
+
+    def test_vendor_greeter_revert_survives_distro_vendor_update_and_keeps_legacy_fallback(self):
+        # Deploy vendor-backed greeter -> update vendor file -> --revert still succeeds.
+        root, repo, fs = self._setup_env()
+        greeter = fs / "etc/pam.d/plasmalogin"
+        vendor = fs / "usr/lib/pam.d/plasmalogin"
+        res = self._run(root, repo, fs)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        first_line = greeter.read_text().splitlines()[0]
+        self.assertIn("; body-sha256=", first_line)
+
+        # Simulate a distro package update to /usr/lib/pam.d/plasmalogin.
+        updated_vendor = VENDOR_PLASMALOGIN + "# Fedora package update\n"
+        vendor.write_text(updated_vendor)
+
+        rev = self._run(root, repo, fs, "--revert")
+        self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
+        self.assertFalse(greeter.exists())
+        self.assertEqual(vendor.read_text(), updated_vendor)
+
+        # Legacy unhashed vendor marker still reverts via vendor re-render fallback.
+        root2, repo2, fs2 = self._setup_env()
+        greeter2 = fs2 / "etc/pam.d/plasmalogin"
+        self.assertEqual(self._run(root2, repo2, fs2).returncode, 0)
+        lines2 = greeter2.read_text().splitlines(keepends=True)
+        lines2[0] = "# irlume: face-unlock wiring; delete this file to restore the vendor copy\n"
+        greeter2.write_text("".join(lines2))
+
+        rev2 = self._run(root2, repo2, fs2, "--revert")
+        self.assertEqual(rev2.returncode, 0, rev2.stdout + rev2.stderr)
+        self.assertFalse(greeter2.exists())
 
 
 if __name__ == "__main__":

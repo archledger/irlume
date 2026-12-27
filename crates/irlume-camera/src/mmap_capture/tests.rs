@@ -656,14 +656,16 @@ fn cancellation_after_a_timeout_precedes_another_kernel_operation() {
         Arc::new(move || cancelled.load(Ordering::SeqCst)),
     );
     let mut tracked = tracked(&fake, &control);
-    let result = crate::warm_up_with(
+    let mut sleeps = 0usize;
+    let result = crate::warm_up_with_control(
         "fake",
         || tracked.next_discarded(),
-        |_| {},
-        &control.progress,
+        |_| sleeps += 1,
+        &control,
     );
     assert!(matches!(result, Err(irlume_common::Error::Preempted(_))));
     assert_eq!(calls(&fake, "poll"), 1);
+    assert_eq!(sleeps, 0, "cancelled warmup must not incur a retry sleep");
     assert_eq!(calls(&fake, "QBUF"), 4);
     drop(tracked);
     assert_eq!(calls(&fake, "STREAMOFF"), 1);
@@ -984,6 +986,7 @@ fn first_frame_watchdog_waits_across_early_silent_windows_and_reports_every_hear
         || tracked_many.next_discarded(),
         |_| {},
         || (control.progress)(),
+        || control.check_io(),
     )
     .expect("deadline-governed warmup must deliver on attempt 11 inside budget");
     assert_eq!(calls(&fake, "poll"), 11);

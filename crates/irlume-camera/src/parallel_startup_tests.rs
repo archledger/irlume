@@ -155,6 +155,8 @@ impl ValidatedStream for ScriptedStartupFixture {
     }
 }
 
+type HoldersLookup = Box<dyn Fn(&str) -> Holders>;
+
 struct TestPairRateTarget {
     rgb_device: String,
     ir_device: String,
@@ -170,6 +172,7 @@ struct TestPairRateTarget {
     recover_error: Option<Error>,
     rgb_post_streamon_obs: Vec<u64>,
     concurrent_rgb_hook_obs: Vec<u64>,
+    holders_override: Option<HoldersLookup>,
 }
 
 impl TestPairRateTarget {
@@ -198,6 +201,7 @@ impl TestPairRateTarget {
             recover_error: None,
             rgb_post_streamon_obs: Vec::new(),
             concurrent_rgb_hook_obs: Vec::new(),
+            holders_override: None,
         }
     }
 }
@@ -275,7 +279,15 @@ impl PairRateTarget for TestPairRateTarget {
         self.rgb_post_streamon_obs.push(self.rgb.observations);
     }
 
-    fn run_concurrent_pair_rate(&mut self) -> std::io::Result<()> {
+    fn holders_for_device(&self, device: &str) -> Holders {
+        if let Some(lookup) = &self.holders_override {
+            lookup(device)
+        } else {
+            camera_holders(device)
+        }
+    }
+
+    fn run_concurrent_pair_rate(&mut self) -> Result<(), PairedRateError> {
         let mut seen = Vec::new();
         let rgb = &mut self.rgb;
         let ir = &mut self.ir;
@@ -1190,8 +1202,11 @@ fn explicit_parallel_order_still_honors_split_and_env_zero_guards() {
             establish_pair_rate_target(&mut target, PairStartupOrder::ParallelWithRgbFallback)
                 .expect_err("RgbBeforeIr path must propagate IR ENOSPC without parallel fallback");
         assert!(
-            matches!(&err, Error::CameraUnavailable(_)),
-            "expected CameraUnavailable, got {err:?}"
+            matches!(
+                &err,
+                Error::CameraUnavailable(msg) if msg.contains(ir_node) && !msg.contains(rgb_node)
+            ),
+            "expected CameraUnavailable attributed to {ir_node}, got {err:?}"
         );
         assert_eq!(
             target.recover_calls, 0,
@@ -1224,8 +1239,11 @@ fn explicit_parallel_order_still_honors_split_and_env_zero_guards() {
         )
         .expect_err("split pair must force RgbBeforeIr without parallel fallback");
         assert!(
-            matches!(&err, Error::CameraUnavailable(_)),
-            "expected CameraUnavailable, got {err:?}"
+            matches!(
+                &err,
+                Error::CameraUnavailable(msg) if msg.contains(ir_node) && !msg.contains(rgb_node)
+            ),
+            "expected CameraUnavailable attributed to {ir_node}, got {err:?}"
         );
         assert_eq!(
             split_target.recover_calls, 0,
@@ -2254,5 +2272,129 @@ fn post_roi_reset_preserves_settled_probe_suffix_and_prunes_pre_reset_frames() {
         "below-floor newest retained RGB frame must not be reported consumable"
     );
 
+    clear_parallel_startup_blocklist();
+}
+
+#[test]
+fn paired_rate_ir_ebusy_attributes_to_ir_node_and_classifies_camera_busy() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _lock = crate::testenv::env_lock();
+    let _amort = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    clear_parallel_startup_blocklist();
+
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-paired-ebusy-attr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let rgb_file = dir.join("rgb-node");
+    let ir_file = dir.join("ir-node");
+    std::fs::write(&rgb_file, b"").expect("create rgb stand-in");
+    std::fs::write(&ir_file, b"").expect("create ir stand-in");
+    let rgb_path = rgb_file.to_string_lossy().into_owned();
+    let ir_path = ir_file.to_string_lossy().into_owned();
+
+    // Hold RGB in this process while an external child process holds IR.
+    let _rgb_self_hold = std::fs::File::open(&rgb_file).expect("hold rgb in self");
+    let ir_child_stdin = std::fs::File::open(&ir_file).expect("open ir for child");
+    let _ir_holder = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::from(ir_child_stdin))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external IR holder"),
+    );
+
+    assert!(
+        matches!(camera_holders(&ir_path), Holders::Other(_)),
+        "precondition: IR stand-in must be held by the external child process"
+    );
+
+    // 1. Live /proc holder scan: IR EBUSY must attribute to IR and name the external
+    //    holder rather than scanning RGB.
+    let mut live_ir_busy = TestPairRateTarget::new(
+        &rgb_path,
+        &ir_path,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::fail_immediately(std::io::Error::from_raw_os_error(libc::EBUSY)),
+    );
+    let live_err = establish_pair_rate_target(&mut live_ir_busy, PairStartupOrder::RgbBeforeIr)
+        .expect_err("IR EBUSY must fail paired rate establishment");
+    assert!(
+        matches!(
+            &live_err,
+            Error::CameraBusy(msg)
+                if msg.contains(&ir_path) && msg.contains("sleep") && !msg.contains(&rgb_path)
+        ),
+        "expected CameraBusy naming {ir_path} and external holder sleep, got {live_err:?}"
+    );
+
+    // 2. Deterministic root-visibility holder table: RGB held exclusively by self
+    //    (Holders::SelfOnly -> Error::Hardware) while IR is held by an external
+    //    process (Holders::Other -> Error::CameraBusy).
+    let rgb_for_closure = rgb_path.clone();
+    let ir_for_closure = ir_path.clone();
+    let holders_table = move |dev: &str| {
+        if dev == rgb_for_closure {
+            Holders::SelfOnly
+        } else if dev == ir_for_closure {
+            Holders::Other("external-app (pid 4242)".to_owned())
+        } else {
+            Holders::None
+        }
+    };
+
+    let mut ir_busy_target = TestPairRateTarget::new(
+        &rgb_path,
+        &ir_path,
+        ScriptedStartupFixture::healthy(120),
+        ScriptedStartupFixture::fail_immediately(std::io::Error::from_raw_os_error(libc::EBUSY)),
+    );
+    ir_busy_target.holders_override = Some(Box::new(holders_table.clone()));
+    let ir_err = establish_pair_rate_target(&mut ir_busy_target, PairStartupOrder::RgbBeforeIr)
+        .expect_err("IR EBUSY must fail paired rate establishment");
+    assert!(
+        matches!(
+            &ir_err,
+            Error::CameraBusy(msg)
+                if msg.contains(&ir_path)
+                    && msg.contains("external-app (pid 4242)")
+                    && !msg.contains(&rgb_path)
+        ),
+        "expected CameraBusy naming {ir_path} (not self-held RGB Hardware), got {ir_err:?}"
+    );
+
+    // 3. RGB EBUSY during paired rate establishment keeps RGB attribution and
+    //    self-held Error::Hardware classification.
+    let mut rgb_busy_target = TestPairRateTarget::new(
+        &rgb_path,
+        &ir_path,
+        ScriptedStartupFixture::fail_after(1, std::io::Error::from_raw_os_error(libc::EBUSY)),
+        ScriptedStartupFixture::healthy(120),
+    );
+    rgb_busy_target.holders_override = Some(Box::new(holders_table));
+    let rgb_err = establish_pair_rate_target(&mut rgb_busy_target, PairStartupOrder::RgbBeforeIr)
+        .expect_err("RGB EBUSY must fail paired rate establishment");
+    assert!(
+        matches!(
+            &rgb_err,
+            Error::Hardware(msg) if msg.contains(&rgb_path) && !msg.contains(&ir_path)
+        ),
+        "expected self-held Hardware naming {rgb_path} (not {ir_path}), got {rgb_err:?}"
+    );
+
+    drop(_ir_holder);
+    drop(_rgb_self_hold);
+    let _ = std::fs::remove_dir_all(&dir);
     clear_parallel_startup_blocklist();
 }

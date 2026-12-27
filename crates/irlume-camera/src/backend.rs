@@ -1085,6 +1085,8 @@ pub(crate) mod tests {
         /// Runs once inside the next scan, discovery or pairing call, after
         /// the supervisor's first inventory read and before its second.
         during_classification: Arc<Mutex<Option<ClassificationHook>>>,
+        /// When true, `open_rgb` returns a synthetic `/dev/null`-backed `RgbCamera`.
+        synthetic_rgb_open: bool,
     }
 
     impl RecordingBackend {
@@ -1095,7 +1097,13 @@ pub(crate) mod tests {
                 other: Vec::new(),
                 pairs: None,
                 during_classification: Arc::default(),
+                synthetic_rgb_open: false,
             }
+        }
+
+        fn with_synthetic_rgb_open(mut self) -> Self {
+            self.synthetic_rgb_open = true;
+            self
         }
 
         fn discovering(mut self, nodes: &[(&str, Role)]) -> Self {
@@ -1184,6 +1192,42 @@ pub(crate) mod tests {
         assert!(
             calls.lock().unwrap().is_empty(),
             "status called a discovery/open delegate"
+        );
+    }
+
+    #[test]
+    fn diagnose_concurrent_pair_rechecks_cancellation_after_rgb_control_probe_before_opening_ir() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let rgb_path = "/dev/video94";
+        let ir_path = "/dev/video95";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let supervisor = Arc::new(CameraSupervisor::new(
+            RecordingBackend::new(calls.clone()).with_synthetic_rgb_open(),
+        ));
+        seed_test_endpoints(&supervisor, &[rgb_path, ir_path]);
+        let _installed = install_test_supervisor(supervisor);
+
+        // Checks: entry (0), post-lease (1), post-RGB-open before control probe (2).
+        // Cancellation arrives during probe_rgb_control_diagnostics so the checkpoint
+        // immediately after the probe (3) must return Preempted without opening IR.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checks_cb = Arc::clone(&checks);
+        let control = crate::CaptureControl::new(
+            crate::no_progress(),
+            Arc::new(move || checks_cb.fetch_add(1, Ordering::SeqCst) >= 3),
+        );
+        let err = crate::diagnose_concurrent_pair(rgb_path, ir_path, None, false, &control)
+            .expect_err("cancellation during RGB control probe must return Preempted");
+        assert!(
+            matches!(err, irlume_common::Error::Preempted(_)),
+            "expected Preempted, got {err:?}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![format!("open_rgb:{rgb_path}")],
+            "cancellation during RGB control probe must stop before opening IR"
         );
     }
 
@@ -1520,8 +1564,11 @@ pub(crate) mod tests {
             (scan, pairs)
         }
 
-        fn open_rgb(&self, device: &str, _: CameraLease) -> irlume_common::Result<RgbCamera> {
+        fn open_rgb(&self, device: &str, lease: CameraLease) -> irlume_common::Result<RgbCamera> {
             self.record(format!("open_rgb:{device}"));
+            if self.synthetic_rgb_open {
+                return Ok(RgbCamera::synthetic_for_test(device, lease));
+            }
             Err(irlume_common::Error::Hardware("spy RGB refusal".into()))
         }
 

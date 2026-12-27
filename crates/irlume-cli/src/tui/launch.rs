@@ -228,30 +228,34 @@ fn target_key(user: &str) -> String {
     key
 }
 
-/// The lock file path under the (per-user, 0700) runtime directory, keyed
-/// by the target account.
-fn guard_paths(runtime_dir: &std::path::Path, user: &str) -> std::path::PathBuf {
-    runtime_dir
-        .join("irlume")
-        .join(format!("tui-{}.lock", target_key(user)))
+/// Lock file leaf name under `$XDG_RUNTIME_DIR/irlume`, keyed by the target
+/// account.
+fn lock_file_name(user: &str) -> String {
+    format!("tui-{}.lock", target_key(user))
 }
 
-/// The abstract socket name carrying the current uid and the target
-/// account, so neither users nor target accounts collide. Abstract names
-/// have no permission bits; `peer_is_self` on accept is the access control.
-fn abstract_name(user: &str) -> String {
-    // SAFETY: getuid cannot fail and touches no memory.
-    let uid = unsafe { libc::getuid() };
-    format!("irlume-tui-{uid}-{}", target_key(user))
+/// Effective uid of this process, used for both directory/lock ownership
+/// checks and abstract-socket access control (`SO_PEERCRED` reports euid).
+fn current_euid() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments, reads only this process's own
+    // credentials, and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
-fn connect_handoff_listener(user: &str) -> std::io::Result<std::os::unix::net::UnixStream> {
+/// The abstract socket name carrying the effective uid and the target account,
+/// so neither users nor target accounts collide. Abstract names have no
+/// permission bits; `peer_is_self` on accept is the access control.
+fn abstract_name_for(euid: libc::uid_t, user: &str) -> String {
+    format!("irlume-tui-{euid}-{}", target_key(user))
+}
+
+fn connect_handoff_listener(
+    euid: libc::uid_t,
+    user: &str,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixStream};
-    // SAFETY: getuid cannot fail and touches no memory.
-    let uid = unsafe { libc::getuid() };
-    let _ = uid;
-    let addr = SocketAddr::from_abstract_name(abstract_name(user).as_bytes())
+    let addr = SocketAddr::from_abstract_name(abstract_name_for(euid, user).as_bytes())
         .map_err(std::io::Error::other)?;
     let stream = UnixStream::connect_addr(&addr)?;
     // The listener accepts only same-uid peers; that check lives there.
@@ -262,10 +266,10 @@ fn connect_handoff_listener(user: &str) -> std::io::Result<std::os::unix::net::U
 /// Sends the handoff message to the running instance for this same target
 /// account, retrying briefly: the holder may be between taking the lock
 /// and binding the listener.
-fn try_handoff(user: &str, message: &str) -> Result<(), ()> {
+fn try_handoff(euid: libc::uid_t, user: &str, message: &str) -> Result<(), ()> {
     use std::io::Write;
     for attempt in 0..3 {
-        if let Ok(mut stream) = connect_handoff_listener(user) {
+        if let Ok(mut stream) = connect_handoff_listener(euid, user) {
             if stream.write_all(message.as_bytes()).is_ok() {
                 let _ = stream.flush();
                 return Ok(());
@@ -278,55 +282,262 @@ fn try_handoff(user: &str, message: &str) -> Result<(), ()> {
     Err(())
 }
 
+/// Validate that `$XDG_RUNTIME_DIR` is a clean absolute path naming a concrete
+/// directory leaf: no empty string, no root `"/"`, no trailing `'/'`, and no
+/// `.` or `..` or empty (`//`) segments that could force symlink traversal
+/// past `O_NOFOLLOW`.
+fn is_clean_absolute_runtime_dir(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.ends_with(b"/") {
+        return false;
+    }
+    let Some(rest) = bytes.strip_prefix(b"/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest
+            .split(|&b| b == b'/')
+            .any(|seg| seg.is_empty() || seg == b"." || seg == b"..")
+    {
+        return false;
+    }
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return false;
+    }
+    let mut normal_count = 0usize;
+    for component in components {
+        match component {
+            Component::Normal(_) => normal_count += 1,
+            _ => return false,
+        }
+    }
+    normal_count > 0
+}
+
+/// Mirror `tui/ui_prefs.rs`: detect privilege-elevation wrappers (`sudo`,
+/// `doas`, `pkexec`) where an effective uid of 0 may inherit another user's
+/// `$XDG_RUNTIME_DIR`.
+fn has_elevated_invoker_env() -> bool {
+    ["SUDO_USER", "DOAS_USER", "PKEXEC_UID"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
+/// Open `path` as a directory without following a final symlink, and verify via
+/// `fstat` that it is a directory owned by `euid` with no forbidden permission
+/// bits set (`(mode & forbidden_bits) == 0`).
+fn open_owned_dir(
+    path: &std::path::Path,
+    euid: libc::uid_t,
+    forbidden_bits: u32,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("{error}"))?;
+    verify_owned_dir(&dir, euid, forbidden_bits)?;
+    Ok(dir)
+}
+
+fn verify_owned_dir(
+    dir: &std::fs::File,
+    euid: libc::uid_t,
+    forbidden_bits: u32,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata().map_err(|error| format!("{error}"))?;
+    if !meta.is_dir() {
+        return Err("not a directory".into());
+    }
+    if meta.uid() != euid {
+        return Err(format!("owned by uid {}, expected uid {euid}", meta.uid()));
+    }
+    if meta.mode() & forbidden_bits != 0 {
+        return Err(format!(
+            "directory permissions {:04o} violate strict owner-only mode",
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Create (if absent) and open `irlume` inside `runtime_dir` via `mkdirat` +
+/// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, verifying ownership and
+/// strict `0700` (`(mode & 0o077) == 0`) permissions via `fstat`.
+fn open_guard_subdir(
+    runtime_dir: &std::fs::File,
+    euid: libc::uid_t,
+) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let name = CString::new("irlume").map_err(|_| "invalid guard subdirectory name".to_string())?;
+    // SAFETY: `runtime_dir` is an open directory descriptor owned by this scope
+    // and `name` is a valid NUL-terminated C string.
+    let mk_rc = unsafe { libc::mkdirat(runtime_dir.as_raw_fd(), name.as_ptr(), 0o700) };
+    if mk_rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("{error}"));
+        }
+    }
+    // SAFETY: `runtime_dir` is an open directory descriptor, `name` is a valid
+    // NUL-terminated C string, and `O_CREAT` is not set.
+    let fd = unsafe {
+        libc::openat(
+            runtime_dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!("{}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` succeeded and returned a newly created, owned fd.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let dir = std::fs::File::from(owned);
+    verify_owned_dir(&dir, euid, 0o077)?;
+    Ok(dir)
+}
+
+/// Open `lock_name` relative to `guard_dir` with `O_CREAT | O_WRONLY |
+/// O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (mode `0o600`), verify via `fstat`
+/// that it is a regular file owned by `euid`, and pin its mode via `fchmod`
+/// (`file.set_permissions`), never via a path.
+fn open_lock_file(
+    guard_dir: &std::fs::File,
+    lock_name: &str,
+    euid: libc::uid_t,
+) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let cname = CString::new(lock_name).map_err(|_| "invalid lock filename".to_string())?;
+    // SAFETY: `guard_dir` is an open directory descriptor, `cname` is a valid
+    // NUL-terminated C string, and mode `0o600` is passed for `O_CREAT`.
+    let fd = unsafe {
+        libc::openat(
+            guard_dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(format!("{}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` succeeded and returned a newly created, owned fd.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let file = std::fs::File::from(owned);
+    let meta = file.metadata().map_err(|error| format!("{error}"))?;
+    if !meta.is_file() {
+        return Err("guard lock is not a regular file".into());
+    }
+    if meta.uid() != euid {
+        return Err(format!(
+            "guard lock owned by uid {}, expected uid {euid}",
+            meta.uid()
+        ));
+    }
+    // The lock file holds no secrets; pin its mode via fchmod on the verified
+    // regular-file descriptor so a permissive umask cannot expose it.
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
 /// Tries to become the single TUI instance for `user` (the TARGET ACCOUNT
 /// the TUI manages, not just the invoking uid) under
 /// `$XDG_RUNTIME_DIR/irlume`.
 pub(crate) fn acquire_guard(user: &str, page: Option<usize>, new_instance: bool) -> GuardOutcome {
+    let euid = current_euid();
+    let elevated_env = has_elevated_invoker_env();
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    acquire_guard_with_elevation(
+        runtime_dir.as_deref(),
+        euid,
+        elevated_env,
+        user,
+        page,
+        new_instance,
+    )
+}
+
+#[cfg(test)]
+fn acquire_guard_in(
+    runtime_dir: Option<&std::path::Path>,
+    euid: libc::uid_t,
+    user: &str,
+    page: Option<usize>,
+    new_instance: bool,
+) -> GuardOutcome {
+    acquire_guard_with_elevation(runtime_dir, euid, false, user, page, new_instance)
+}
+
+fn acquire_guard_with_elevation(
+    runtime_dir: Option<&std::path::Path>,
+    euid: libc::uid_t,
+    elevated_env: bool,
+    user: &str,
+    page: Option<usize>,
+    new_instance: bool,
+) -> GuardOutcome {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::MetadataExt;
     if new_instance {
         return GuardOutcome::Disabled;
     }
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
-    else {
+    if euid == 0 && elevated_env {
+        return GuardOutcome::Disabled;
+    }
+    let Some(runtime_dir) = runtime_dir else {
         return GuardOutcome::Disabled;
     };
-
-    let guard_dir = guard_paths(&runtime_dir, user)
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| runtime_dir.clone());
-    let made = std::fs::DirBuilder::new().mode(0o700).create(&guard_dir);
-    if let Err(error) = made {
-        // An existing directory (created by an earlier run at 0700) is the
-        // ordinary case, not a failure.
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return GuardOutcome::ProceedWithoutLock(format!(
-                "guard directory unavailable ({error}); starting without the single-instance guard"
-            ));
+    // The XDG base directory specification requires a clean absolute directory
+    // path; reject empty, root "/", trailing-slash, and `.`/`..` forms before
+    // any syscall so trailing `/` or `/.` cannot bypass `O_NOFOLLOW`.
+    if !is_clean_absolute_runtime_dir(runtime_dir) {
+        return GuardOutcome::Disabled;
+    }
+    // When running as root (for example `su` without `-`), refuse an
+    // `$XDG_RUNTIME_DIR` owned by another account without touching it.
+    if euid == 0 {
+        match std::fs::symlink_metadata(runtime_dir) {
+            Ok(meta) if meta.uid() != 0 => return GuardOutcome::Disabled,
+            _ => {}
         }
     }
 
-    let lock_path = guard_paths(&runtime_dir, user);
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-    {
-        Ok(file) => file,
-        Err(error) => {
+    let runtime_fd = match open_owned_dir(runtime_dir, euid, 0o077) {
+        Ok(dir) => dir,
+        Err(reason) => {
             return GuardOutcome::ProceedWithoutLock(format!(
-                "guard lock unavailable ({error}); starting without the single-instance guard"
+                "runtime directory unavailable ({reason}); starting without the single-instance guard"
             ));
         }
     };
-    // The lock file holds no secrets; pin its mode anyway so a permissive
-    // umask cannot advertise an irlume-owned writable file.
-    let _ = std::fs::set_permissions(
-        &lock_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    );
+
+    let guard_dir = match open_guard_subdir(&runtime_fd, euid) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            return GuardOutcome::ProceedWithoutLock(format!(
+                "guard directory unavailable ({reason}); starting without the single-instance guard"
+            ));
+        }
+    };
+
+    let lock_name = lock_file_name(user);
+    let file = match open_lock_file(&guard_dir, &lock_name, euid) {
+        Ok(file) => file,
+        Err(reason) => {
+            return GuardOutcome::ProceedWithoutLock(format!(
+                "guard lock unavailable ({reason}); starting without the single-instance guard"
+            ));
+        }
+    };
 
     // SAFETY: fd is owned by `file` and outlives the call.
     let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -335,7 +546,7 @@ pub(crate) fn acquire_guard(user: &str, page: Option<usize>, new_instance: bool)
         // account: hand off to it.
         drop(file);
         let message = handoff_message(page);
-        let handed = try_handoff(user, &message);
+        let handed = try_handoff(euid, user, &message);
         let target = page.and_then(page_name).unwrap_or("the running instance");
         return match handed {
             Ok(()) => GuardOutcome::HandedOff(format!(
@@ -347,7 +558,7 @@ pub(crate) fn acquire_guard(user: &str, page: Option<usize>, new_instance: bool)
         };
     }
 
-    match bind_listener(user) {
+    match bind_listener(euid, user) {
         Ok(listener) => GuardOutcome::Acquired(Guard {
             listener,
             _file: file,
@@ -358,10 +569,10 @@ pub(crate) fn acquire_guard(user: &str, page: Option<usize>, new_instance: bool)
     }
 }
 
-fn bind_listener(user: &str) -> std::io::Result<UnixListener> {
+fn bind_listener(euid: libc::uid_t, user: &str) -> std::io::Result<UnixListener> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::SocketAddr;
-    let addr = SocketAddr::from_abstract_name(abstract_name(user).as_bytes())
+    let addr = SocketAddr::from_abstract_name(abstract_name_for(euid, user).as_bytes())
         .map_err(std::io::Error::other)?;
     UnixListener::bind_addr(&addr)
 }
@@ -375,7 +586,7 @@ pub(crate) fn peer_is_self(uid: libc::uid_t, creds_uid: libc::uid_t) -> bool {
 
 /// Reads a connected peer's uid with `SO_PEERCRED` (the same kernel answer
 /// the daemon's socket authorization uses; std's `UCred` fields are not
-/// stable) and reports whether it is the current user.
+/// stable) and reports whether it is the current effective user.
 pub(crate) fn stream_peer_is_self(stream: &std::os::unix::net::UnixStream) -> bool {
     use std::os::unix::io::AsRawFd;
     let mut ucred = libc::ucred {
@@ -397,9 +608,7 @@ pub(crate) fn stream_peer_is_self(stream: &std::os::unix::net::UnixStream) -> bo
     if rc != 0 {
         return false;
     }
-    // SAFETY: takes no arguments, reads only this process's own
-    // credentials, and is specified as always succeeding.
-    let self_uid = unsafe { libc::getuid() };
+    let self_uid = current_euid();
     peer_is_self(self_uid, ucred.uid)
 }
 
@@ -543,18 +752,29 @@ mod tests {
 
     #[test]
     fn peer_credentials_must_match_the_current_user() {
-        // SAFETY: getuid cannot fail and touches no memory.
-        let self_uid = unsafe { libc::getuid() };
+        let self_uid = current_euid();
         assert!(peer_is_self(self_uid, self_uid));
         assert!(!peer_is_self(self_uid, self_uid.wrapping_add(1)));
+    }
+
+    fn private_runtime_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-tui-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
     }
 
     #[test]
     fn guard_hands_off_to_the_running_instance() {
         let _env = crate::testenv::ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("irlume-tui-guard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        let dir = private_runtime_dir("guard");
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
 
         let first = match acquire_guard("test-user", None, false) {
@@ -580,13 +800,17 @@ mod tests {
         // The running instance received exactly the navigate-only message.
         use std::io::{Read, Write};
         let (mut client, _meta) = first.listener().accept().unwrap();
+        assert!(stream_peer_is_self(&client));
         let mut buf = [0u8; 64];
         let n = client.read(&mut buf).unwrap();
         let msg = std::str::from_utf8(&buf[..n]).unwrap();
         assert_eq!(msg, "goto:faces\n");
         let _ = client.write_all(b"ok");
 
-        std::env::remove_var("XDG_RUNTIME_DIR");
+        match saved {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
         drop(first);
     }
@@ -594,19 +818,21 @@ mod tests {
     #[test]
     fn guard_falls_back_when_the_lock_is_held_without_a_listener() {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
         let _env = crate::testenv::ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("irlume-tui-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        let dir = private_runtime_dir("stale");
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
 
         // Hold ONLY the flock (a predecessor that never bound a listener).
-        std::fs::create_dir_all(dir.join("irlume")).unwrap();
+        let guard_dir = dir.join("irlume");
+        std::fs::create_dir_all(&guard_dir).unwrap();
+        std::fs::set_permissions(&guard_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("irlume").join("tui-test-user.lock"))
+            .open(guard_dir.join("tui-test-user.lock"))
             .unwrap();
         assert_eq!(
             // SAFETY: fd is owned by `file` and outlives the call.
@@ -621,7 +847,10 @@ mod tests {
             other => panic!("held lock without listener must fall back: {other:?}"),
         }
 
-        std::env::remove_var("XDG_RUNTIME_DIR");
+        match saved {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -632,9 +861,7 @@ mod tests {
         // Restore whatever the runner had: removing the variable without
         // restoring leaks "no runtime dir" into every later test.
         let saved = std::env::var_os("XDG_RUNTIME_DIR");
-        let dir = std::env::temp_dir().join(format!("irlume-tui-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = private_runtime_dir("off");
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
 
         // --new never touches the filesystem.
@@ -659,5 +886,321 @@ mod tests {
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_rejects_relative_and_foreign_owner_runtime_dirs_without_touching_them() {
+        let euid = current_euid();
+        for invalid in [
+            std::path::Path::new(""),
+            std::path::Path::new("relative/runtime"),
+        ] {
+            assert!(
+                matches!(
+                    acquire_guard_in(Some(invalid), euid, "test-user", None, false),
+                    GuardOutcome::Disabled
+                ),
+                "relative or empty XDG_RUNTIME_DIR must disable guard: {invalid:?}"
+            );
+        }
+
+        // Foreign owner check (including simulated root over a non-root dir).
+        let dir = private_runtime_dir("foreign-owner");
+        let simulated_uid = if euid == 0 { 1000 } else { 0 };
+        let outcome = acquire_guard_in(Some(&dir), simulated_uid, "test-user", None, false);
+        assert!(
+            matches!(
+                outcome,
+                GuardOutcome::Disabled | GuardOutcome::ProceedWithoutLock(_)
+            ),
+            "foreign-owned runtime dir must be refused: {outcome:?}"
+        );
+        assert!(
+            !dir.join("irlume").exists(),
+            "refused foreign runtime dir must not be mutated"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_rejects_symlink_runtime_and_guard_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let euid = current_euid();
+        let base = private_runtime_dir("symlink-dir");
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rt_link = base.join("rt-link");
+        symlink(&target, &rt_link).unwrap();
+
+        assert!(matches!(
+            acquire_guard_in(Some(&rt_link), euid, "test-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert!(
+            !target.join("irlume").exists(),
+            "symlinked runtime dir must not be followed"
+        );
+
+        let real_rt = private_runtime_dir("symlink-guard-sub");
+        let sub_target = base.join("sub-target");
+        std::fs::create_dir(&sub_target).unwrap();
+        std::fs::set_permissions(&sub_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&sub_target, real_rt.join("irlume")).unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&real_rt), euid, "test-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert!(
+            !sub_target.join("tui-test-user.lock").exists(),
+            "symlinked irlume subdir must not be followed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&real_rt);
+    }
+
+    #[test]
+    fn guard_rejects_group_or_world_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let euid = current_euid();
+        let rt = private_runtime_dir("writable-rt");
+        for mode in [0o720, 0o702, 0o777] {
+            std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    acquire_guard_in(Some(&rt), euid, "test-user", None, false),
+                    GuardOutcome::ProceedWithoutLock(_)
+                ),
+                "runtime dir mode {mode:o} must be rejected"
+            );
+            assert!(
+                !rt.join("irlume").exists(),
+                "writable runtime dir must not be populated"
+            );
+        }
+
+        // Strict runtime dir, but group/world-writable irlume subdir.
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sub = rt.join("irlume");
+        std::fs::create_dir(&sub).unwrap();
+        for mode in [0o720, 0o702, 0o777] {
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    acquire_guard_in(Some(&rt), euid, "test-user", None, false),
+                    GuardOutcome::ProceedWithoutLock(_)
+                ),
+                "guard subdir mode {mode:o} must be rejected"
+            );
+            assert!(
+                !sub.join("tui-test-user.lock").exists(),
+                "writable guard subdir must not get a lock file"
+            );
+        }
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn guard_rejects_symlink_lock_leaf_without_creating_or_chmodding_target() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let euid = current_euid();
+        let rt = private_runtime_dir("symlink-leaf");
+        let sub = rt.join("irlume");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Dangling symlink: target must not be created.
+        let missing_target = rt.join("must-not-exist");
+        let lock = sub.join("tui-dangling.lock");
+        symlink(&missing_target, &lock).unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "dangling", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert!(std::fs::symlink_metadata(&missing_target).is_err());
+
+        // 2. Existing target file: permissions must remain unchanged (no chmod 0600).
+        let victim = rt.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let victim_lock = sub.join("tui-existing.lock");
+        symlink(&victim, &victim_lock).unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "existing", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        let mode = std::fs::symlink_metadata(&victim).unwrap().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o644,
+            "symlink target permissions must never be altered"
+        );
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn guard_rejects_fifo_lock_leaf_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let euid = current_euid();
+        let rt = private_runtime_dir("fifo-leaf");
+        let sub = rt.join("irlume");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fifo = sub.join("tui-fifo-user.lock");
+        let cfifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `cfifo` is a valid NUL-terminated path for creating a test FIFO.
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o644) }, 0);
+        let initial_mode = std::fs::symlink_metadata(&fifo).unwrap().mode() & 0o777;
+
+        // 1. Without a reader: O_NONBLOCK must return ENXIO immediately instead of hanging.
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "fifo-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert_eq!(
+            std::fs::symlink_metadata(&fifo).unwrap().mode() & 0o777,
+            initial_mode,
+            "FIFO permissions must remain untouched"
+        );
+
+        // 2. Even with a live reader open on the FIFO, fstat S_ISREG rejects it.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "fifo-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert_eq!(
+            std::fs::symlink_metadata(&fifo).unwrap().mode() & 0o777,
+            initial_mode,
+            "FIFO permissions must remain untouched even when open succeeds"
+        );
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn guard_rejects_root_dir_mode_0755_and_trailing_slash_or_dot_symlink_bypasses() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let euid = current_euid();
+
+        // 1. Root directory "/" is rejected without touching the filesystem.
+        assert!(matches!(
+            acquire_guard_in(
+                Some(std::path::Path::new("/")),
+                euid,
+                "test-user",
+                None,
+                false
+            ),
+            GuardOutcome::Disabled
+        ));
+
+        // 2. Mode 0o755 on runtime_dir or guard subdir violates strict XDG 0700.
+        let rt = private_runtime_dir("mode-0755");
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "test-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert!(
+            !rt.join("irlume").exists(),
+            "0755 runtime dir must not be populated"
+        );
+
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sub = rt.join("irlume");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            acquire_guard_in(Some(&rt), euid, "test-user", None, false),
+            GuardOutcome::ProceedWithoutLock(_)
+        ));
+        assert!(
+            !sub.join("tui-test-user.lock").exists(),
+            "0755 guard subdir must not get a lock file"
+        );
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 3. Trailing-slash `symlink/`, `symlink/.`, and `symlink/..` forms must
+        // be rejected lexically before open(O_NOFOLLOW) so Linux never follows
+        // the symlink prior to O_NOFOLLOW.
+        let target = private_runtime_dir("symlink-suffix-target");
+        let link = rt.join("link");
+        symlink(&target, &link).unwrap();
+        for suffix in ["/", "/.", "/.."] {
+            let mut raw = link.as_os_str().to_os_string();
+            raw.push(suffix);
+            let candidate = std::path::PathBuf::from(raw);
+            assert!(
+                matches!(
+                    acquire_guard_in(Some(&candidate), euid, "test-user", None, false),
+                    GuardOutcome::Disabled
+                ),
+                "path suffix {suffix:?} must be refused: {candidate:?}"
+            );
+            assert!(
+                !target.join("irlume").exists(),
+                "suffix {suffix:?} must not traverse symlink into target"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn guard_refuses_elevated_root_with_sudo_doas_or_pkexec_env() {
+        let _env = crate::testenv::ENV_LOCK.lock().unwrap();
+        let vars = ["SUDO_USER", "DOAS_USER", "PKEXEC_UID"];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect();
+        for &name in &vars {
+            std::env::remove_var(name);
+        }
+        assert!(!has_elevated_invoker_env());
+
+        let rt = private_runtime_dir("elevated-env");
+        for (var, val) in [
+            ("SUDO_USER", "alice"),
+            ("DOAS_USER", "alice"),
+            ("PKEXEC_UID", "1000"),
+        ] {
+            std::env::set_var(var, val);
+            assert!(has_elevated_invoker_env(), "{var} must be detected");
+            let outcome = acquire_guard_with_elevation(
+                Some(&rt),
+                0,
+                has_elevated_invoker_env(),
+                "test-user",
+                None,
+                false,
+            );
+            assert!(
+                matches!(outcome, GuardOutcome::Disabled),
+                "euid=0 with {var}={val} must disable guard: {outcome:?}"
+            );
+            assert!(
+                !rt.join("irlume").exists(),
+                "euid=0 with {var} must not touch XDG_RUNTIME_DIR"
+            );
+            std::env::remove_var(var);
+        }
+
+        for (name, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&rt);
     }
 }

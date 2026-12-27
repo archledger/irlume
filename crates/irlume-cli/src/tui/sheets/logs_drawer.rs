@@ -16,7 +16,7 @@ use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -798,20 +798,23 @@ fn run_journalctl_worker(
         let _ = tx.try_send(LogStreamMsg::Ended);
         return;
     }
-    let spawned = Command::new("journalctl")
-        .args([
-            "--no-pager",
-            "-b",
-            "-f",
-            "-n",
-            "200",
-            "-g",
-            crate::logs::PATTERN,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawned = irlume_common::platform::SystemCommand::Journalctl
+        .command()
+        .and_then(|mut cmd| {
+            cmd.args([
+                "--no-pager",
+                "-b",
+                "-f",
+                "-n",
+                "200",
+                "-g",
+                crate::logs::PATTERN,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        });
 
     let mut child = match spawned {
         Ok(c) => c,

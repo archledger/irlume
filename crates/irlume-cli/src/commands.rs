@@ -34,8 +34,47 @@ fn version_base(v: &str) -> &str {
     }
 }
 
+const SOURCE_UPDATE_BUILD_CMD: &str = "bash scripts/fetch-models.sh && cargo build --release && cargo build --release --package irlume-vision --example tflite_runtime_probe && sudo bash scripts/install-host.sh --ort <libonnxruntime.so>";
+
+fn parse_update_args(args: &[String]) -> Result<bool, String> {
+    let opts = if args.first().map(String::as_str) == Some("update") {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut check_only = false;
+    for arg in opts {
+        match arg.as_str() {
+            "--check" | "-n" => check_only = true,
+            other => {
+                return Err(format!(
+                    "[update] unknown option '{other}' (usage: irlume update [--check|-n])"
+                ));
+            }
+        }
+    }
+    Ok(check_only)
+}
+
+/// Resolve a [`SystemCommand`] for execution in `commands`: when running as
+/// root (`geteuid() == 0`), always require a fixed system prefix and never
+/// consult `PATH`; when unprivileged, allow `PATH` lookup by basename.
+fn system_command(cmd: SystemCommand) -> std::io::Result<std::process::Command> {
+    if crate::is_root() {
+        cmd.command()
+    } else {
+        Ok(std::process::Command::new(cmd.basename()))
+    }
+}
+
 pub fn update(args: &[String]) -> ExitCode {
-    let check_only = args.iter().any(|a| a == "--check" || a == "-n");
+    let check_only = match parse_update_args(args) {
+        Ok(check_only) => check_only,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
     let origin = install_origin();
     // The version the package manager actually has installed (the source of
     // truth for "is a newer one out?"), not just this binary's compiled version
@@ -100,7 +139,7 @@ pub fn update(args: &[String]) -> ExitCode {
                 println!("  would run: sudo dnf upgrade --refresh irlume");
             } else {
                 println!("[update] updating from the Copr (the channel this was installed from):");
-                return run_pkg_steps(&[&["dnf", "upgrade", "--refresh", "irlume"]]);
+                return run_pkg_steps(&[(SystemCommand::Dnf, &["upgrade", "--refresh", "irlume"])]);
             }
         }
         InstallOrigin::Ppa => {
@@ -109,8 +148,8 @@ pub fn update(args: &[String]) -> ExitCode {
             } else {
                 println!("[update] updating from the PPA (the channel this was installed from):");
                 return run_pkg_steps(&[
-                    &["apt", "update"],
-                    &["apt", "install", "--only-upgrade", "irlume"],
+                    (SystemCommand::Apt, &["update"]),
+                    (SystemCommand::Apt, &["install", "--only-upgrade", "irlume"]),
                 ]);
             }
         }
@@ -159,7 +198,7 @@ pub fn update(args: &[String]) -> ExitCode {
                 "    git -C <clone> fetch --tags && git checkout {}",
                 latest.as_deref().unwrap_or("<latest>")
             );
-            println!("    bash scripts/fetch-models.sh && cargo build --release && sudo bash scripts/install-host.sh --ort <libonnxruntime.so>");
+            println!("    {SOURCE_UPDATE_BUILD_CMD}");
         }
     }
     println!("  Release notes: https://github.com/archledger/irlume/releases");
@@ -179,7 +218,7 @@ fn nightly_update(origin: &InstallOrigin, check_only: bool) -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 println!("[update] updating from the nightly Copr (the channel this was installed from):");
-                run_pkg_steps(&[&["dnf", "upgrade", "--refresh", "irlume"]])
+                run_pkg_steps(&[(SystemCommand::Dnf, &["upgrade", "--refresh", "irlume"])])
             };
             println!("  Back to releases: sudo dnf copr disable archledger/irlume-nightly");
             println!("    && sudo dnf copr enable archledger/irlume");
@@ -200,8 +239,8 @@ fn nightly_update(origin: &InstallOrigin, check_only: bool) -> ExitCode {
                     "[update] updating from the nightly PPA (the channel this was installed from):"
                 );
                 run_pkg_steps(&[
-                    &["apt", "update"],
-                    &["apt", "install", "--only-upgrade", "irlume"],
+                    (SystemCommand::Apt, &["update"]),
+                    (SystemCommand::Apt, &["install", "--only-upgrade", "irlume"]),
                 ])
             };
             // Where the nightly PPA shares a stanza with a repository that is
@@ -303,11 +342,11 @@ pub fn install_origin() -> InstallOrigin {
     use irlume_common::platform::{distro_family, DistroFamily};
     match distro_family() {
         DistroFamily::Fedora => {
-            if !cmd_ok("rpm", &["-q", "irlume"]) {
+            if !cmd_ok(SystemCommand::Rpm, &["-q", "irlume"]) {
                 return InstallOrigin::Source;
             }
             let repo = cmd_stdout(
-                "dnf",
+                SystemCommand::Dnf,
                 &[
                     "repoquery",
                     "--installed",
@@ -328,12 +367,16 @@ pub fn install_origin() -> InstallOrigin {
             }
         }
         DistroFamily::Debian => {
-            let status =
-                cmd_stdout("dpkg-query", &["-W", "-f", "${Status}", "irlume"]).unwrap_or_default();
+            let status = cmd_stdout(
+                SystemCommand::DpkgQuery,
+                &["-W", "-f", "${Status}", "irlume"],
+            )
+            .unwrap_or_default();
             if !status.contains("ok installed") {
                 return InstallOrigin::Source;
             }
-            let policy = cmd_stdout("apt-cache", &["policy", "irlume"]).unwrap_or_default();
+            let policy =
+                cmd_stdout(SystemCommand::AptCache, &["policy", "irlume"]).unwrap_or_default();
             match ppa_lane(&policy) {
                 Some(PpaLane::Release) => InstallOrigin::Ppa,
                 Some(PpaLane::Nightly) => InstallOrigin::PpaNightly,
@@ -342,7 +385,7 @@ pub fn install_origin() -> InstallOrigin {
         }
         // `-Qq` resolves what a package provides and prints its own name, so
         // the AUR's irlume-git answers as itself (ADR-0037 §4).
-        DistroFamily::Arch => match cmd_stdout("pacman", &["-Qq", "irlume"]) {
+        DistroFamily::Arch => match cmd_stdout(SystemCommand::Pacman, &["-Qq", "irlume"]) {
             Some(name) => arch_origin(&name),
             None => InstallOrigin::Source,
         },
@@ -1045,7 +1088,7 @@ fn ubuntu_codename(os_release: &str) -> Option<String> {
 /// Does the PPA publish for this Ubuntu series? HTTP 200 on the series
 /// Release file means yes. None = couldn't check (offline / no curl).
 fn ppa_serves(codename: &str) -> Option<bool> {
-    ppa_serves_via(std::process::Command::new("curl"), codename)
+    ppa_serves_via(system_command(SystemCommand::Curl).ok()?, codename)
 }
 
 /// [`ppa_serves`] with the curl COMMAND injected. The seam exists for #194,
@@ -1096,7 +1139,9 @@ fn ppa_serves_via(mut curl: std::process::Command, codename: &str) -> Option<boo
 /// index is tiny (one package), so writing it to gzip's stdin can't deadlock.
 fn gz_lists_irlume(gz: &[u8]) -> Option<bool> {
     use std::io::Write;
-    let mut child = std::process::Command::new("gzip")
+    let mut child = SystemCommand::Gzip
+        .command()
+        .ok()?
         .arg("-dc")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1123,21 +1168,34 @@ fn gz_lists_irlume(gz: &[u8]) -> Option<bool> {
     )
 }
 
-/// Run each package-manager step with root: directly if we already are, else
-/// through interactive sudo so dnf/apt keep their own transaction prompt (the
-/// user still confirms the actual change). Stops at the first failure.
-fn run_pkg_steps(steps: &[&[&str]]) -> ExitCode {
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let root = unsafe { libc::geteuid() } == 0;
-    for step in steps {
-        let display = step.join(" ");
+/// Resolve the package-manager executable handed to `sudo`: prefer the fixed
+/// system prefix via [`SystemCommand::path`] so hosts without `sudoers`
+/// `secure_path` do not search a caller's `PATH`, falling back to the basename
+/// only when the tool is absent from every fixed prefix.
+fn pkg_step_sudo_program(tool: SystemCommand) -> std::path::PathBuf {
+    tool.path()
+        .unwrap_or_else(|| std::path::PathBuf::from(tool.basename()))
+}
+
+/// Run each package-manager step with root: directly via fixed-prefix
+/// [`SystemCommand`] if we already are root, else through interactive sudo so
+/// dnf/apt keep their own transaction prompt (the user still confirms the
+/// actual change). Stops at the first failure.
+fn run_pkg_steps(steps: &[(SystemCommand, &[&str])]) -> ExitCode {
+    let root = crate::is_root();
+    for (tool, args) in steps {
+        let display = if args.is_empty() {
+            tool.basename().to_string()
+        } else {
+            format!("{} {}", tool.basename(), args.join(" "))
+        };
         println!("  $ {}{display}", if root { "" } else { "sudo " });
         let status = if root {
-            std::process::Command::new(step[0])
-                .args(&step[1..])
-                .status()
+            tool.command().and_then(|mut cmd| cmd.args(*args).status())
         } else {
-            std::process::Command::new("sudo").args(*step).status()
+            let target = pkg_step_sudo_program(*tool);
+            system_command(SystemCommand::Sudo)
+                .and_then(|mut cmd| cmd.arg(&target).args(*args).status())
         };
         match status {
             Ok(s) if s.success() => {}
@@ -1161,39 +1219,49 @@ fn run_pkg_steps(steps: &[&[&str]]) -> ExitCode {
 /// carry distro suffixes (`…-1.fc44`, `…-0ppa1~resolute1`, `…-1`); `version_gt`
 /// compares the numeric upstream prefix, so they still compare against a tag.
 fn installed_version(origin: &InstallOrigin) -> String {
-    use std::process::Command;
-    installed_version_via(
+    installed_version_opt(
         origin,
-        Command::new("rpm"),
-        Command::new("dpkg-query"),
-        Command::new("pacman"),
+        system_command(SystemCommand::Rpm).ok(),
+        system_command(SystemCommand::DpkgQuery).ok(),
+        system_command(SystemCommand::Pacman).ok(),
     )
 }
 
 /// [`installed_version`] with the package-manager commands injected, the same
 /// #194 seam as [`ppa_serves_via`]: values, not paths to files a test wrote.
+#[cfg(test)]
 fn installed_version_via(
     origin: &InstallOrigin,
     rpm: std::process::Command,
     dpkg_query: std::process::Command,
     pacman: std::process::Command,
 ) -> String {
+    installed_version_opt(origin, Some(rpm), Some(dpkg_query), Some(pacman))
+}
+
+fn installed_version_opt(
+    origin: &InstallOrigin,
+    rpm: Option<std::process::Command>,
+    dpkg_query: Option<std::process::Command>,
+    pacman: Option<std::process::Command>,
+) -> String {
     let pkg = match origin {
         InstallOrigin::Copr | InstallOrigin::LocalRpm(_) => {
-            cmd_output(rpm, &["-q", "--qf", "%{VERSION}", "irlume"])
+            rpm.and_then(|c| cmd_output(c, &["-q", "--qf", "%{VERSION}", "irlume"]))
         }
         // A nightly RPM keeps the release's Version; Packit's Release suffix
         // is what names the build (ADR-0037 §2).
         InstallOrigin::CoprNightly => {
-            cmd_output(rpm, &["-q", "--qf", "%{VERSION}-%{RELEASE}", "irlume"])
+            rpm.and_then(|c| cmd_output(c, &["-q", "--qf", "%{VERSION}-%{RELEASE}", "irlume"]))
         }
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => {
-            cmd_output(dpkg_query, &["-W", "-f", "${Version}", "irlume"])
+            dpkg_query.and_then(|c| cmd_output(c, &["-W", "-f", "${Version}", "irlume"]))
         }
         InstallOrigin::ArchPkg | InstallOrigin::ArchGit => {
             // `pacman -Q irlume` → "irlume 0.1.3-1" (or, through what it
             // provides, "irlume-git 0.15.0.r139.g3c162b83-1"); the version.
-            cmd_output(pacman, &["-Q", "irlume"])
+            pacman
+                .and_then(|c| cmd_output(c, &["-Q", "irlume"]))
                 .and_then(|s| s.split_whitespace().nth(1).map(str::to_string))
         }
         InstallOrigin::Source => None,
@@ -1203,9 +1271,11 @@ fn installed_version_via(
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
-fn cmd_ok(prog: &str, args: &[&str]) -> bool {
-    std::process::Command::new(prog)
-        .args(args)
+fn cmd_ok(prog: SystemCommand, args: &[&str]) -> bool {
+    let Ok(mut cmd) = system_command(prog) else {
+        return false;
+    };
+    cmd.args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -1225,8 +1295,9 @@ fn cmd_output(mut c: std::process::Command, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn cmd_stdout(prog: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(prog)
+fn cmd_stdout(prog: SystemCommand, args: &[&str]) -> Option<String> {
+    let mut cmd = system_command(prog).ok()?;
+    let out = cmd
         .args(args)
         .stderr(std::process::Stdio::null())
         .output()
@@ -1264,7 +1335,13 @@ struct LatestRelease {
 /// Best-effort fetch of the releases/latest API via curl, parsed for both the
 /// tag and the asset names, so one call serves the whole `update` run.
 fn latest_release() -> LatestRelease {
-    latest_release_via(std::process::Command::new("curl"))
+    match system_command(SystemCommand::Curl) {
+        Ok(curl) => latest_release_via(curl),
+        Err(_) => LatestRelease {
+            tag: None,
+            assets: Vec::new(),
+        },
+    }
 }
 
 /// [`latest_release`] with curl injected, the #194 seam again.
@@ -2134,10 +2211,10 @@ pub fn selinux(sub: Option<&str>, _args: &[String]) -> ExitCode {
                         .any(|l| l.trim() == "irlume")
                 })
                 .unwrap_or(false);
-            let label = std::process::Command::new("ls")
-                .args(["-Z", irlume_common::SOCKET_PATH])
-                .output()
+            let label = SystemCommand::Ls
+                .command()
                 .ok()
+                .and_then(|mut cmd| cmd.args(["-Z", irlume_common::SOCKET_PATH]).output().ok())
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             let labeled = label.contains("irlume_runtime_t");
@@ -4826,6 +4903,54 @@ mod policy_tests {
             match prev {
                 Some(v) => std::env::set_var(var, v),
                 None => std::env::remove_var(var),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_update_args_accepts_only_known_preview_flags() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(super::parse_update_args(&s(&[])), Ok(false));
+        assert_eq!(super::parse_update_args(&s(&["update"])), Ok(false));
+        assert_eq!(
+            super::parse_update_args(&s(&["update", "--check"])),
+            Ok(true)
+        );
+        assert_eq!(super::parse_update_args(&s(&["update", "-n"])), Ok(true));
+        for bad in [
+            &["update", "--dryrun"][..],
+            &["update", "--check-only"][..],
+            &["update", "--check=1"][..],
+            &["update", "extra"][..],
+        ] {
+            let err = super::parse_update_args(&s(bad))
+                .expect_err("unknown update flag must be rejected");
+            assert!(err.contains("unknown option"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn source_update_instructions_build_tflite_runtime_probe_example() {
+        assert!(
+            super::SOURCE_UPDATE_BUILD_CMD.contains(
+                "cargo build --release --package irlume-vision --example tflite_runtime_probe"
+            ),
+            "source update command must include mandatory tflite_runtime_probe build: {}",
+            super::SOURCE_UPDATE_BUILD_CMD
+        );
+    }
+
+    #[test]
+    fn pkg_step_sudo_program_prefers_fixed_prefix_path_when_present() {
+        use irlume_common::platform::SystemCommand;
+        for tool in [SystemCommand::Ls, SystemCommand::Dnf, SystemCommand::Apt] {
+            let resolved = super::pkg_step_sudo_program(tool);
+            match tool.path() {
+                Some(fixed) => {
+                    assert_eq!(resolved, fixed);
+                    assert!(resolved.is_absolute());
+                }
+                None => assert_eq!(resolved, std::path::PathBuf::from(tool.basename())),
             }
         }
     }

@@ -331,20 +331,10 @@ fn wait_op_done(app: &mut App) {
     drain_loads(app);
 }
 
-/// Drive poll() until the live-status worker a refresh started has
-/// answered. `drain_loads` leaves it running, and it reads IRLUME_SOCKET
-/// at request time, so without this it can take the next mock socket's
-/// only connection, or reach a real daemon once the guard is dropped.
+/// Drive poll() until every in-flight background load (including `live_load`
+/// and `qualification_load`) has answered so no worker outlives the test's
+/// `IRLUME_SOCKET` / `ENV_LOCK` guard.
 fn wait_live_done(app: &mut App) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while app.live_load.is_some() && std::time::Instant::now() < deadline {
-        app.poll();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        app.live_load.is_none(),
-        "the live poll must finish before the next socket"
-    );
     drain_loads(app);
 }
 
@@ -374,7 +364,9 @@ fn drain_loads(app: &mut App) {
         sheet.cancel.store(true, Ordering::Relaxed);
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while (app.light_load.is_some()
+    while (app.live_load.is_some()
+        || app.qualification_load.is_some()
+        || app.light_load.is_some()
         || app.backend.load.is_some()
         || app.backend.tier_load.is_some()
         || app.probes_load.is_some()
@@ -405,7 +397,9 @@ fn drain_loads(app: &mut App) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        app.light_load.is_none()
+        app.live_load.is_none()
+            && app.qualification_load.is_none()
+            && app.light_load.is_none()
             && app.backend.load.is_none()
             && app.backend.tier_load.is_none()
             && app.probes_load.is_none()
@@ -430,7 +424,9 @@ fn drain_loads(app: &mut App) {
                 .is_none_or(|s| s.rx.is_none())
             && app.support_report_bg.is_none()
             && app.auth_test_sheet.as_ref().is_none_or(|s| s.rx.is_none()),
-        "background loads must finish before releasing the test socket (light={} backend={} tier={} probes={} profiles={} camera={} heavy={} keyring={} attempts={} settings={} v4l2={} reconnect={} pam_plan={} doctor={} doctor_bg={} cam_diag={} sr={} sr_bg={} auth={})",
+        "background loads must finish before releasing the test socket (live={} qual={} light={} backend={} tier={} probes={} profiles={} camera={} heavy={} keyring={} attempts={} settings={} v4l2={} reconnect={} pam_plan={} doctor={} doctor_bg={} cam_diag={} sr={} sr_bg={} auth={})",
+        app.live_load.is_some(),
+        app.qualification_load.is_some(),
         app.light_load.is_some(),
         app.backend.load.is_some(),
         app.backend.tier_load.is_some(),

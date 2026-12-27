@@ -204,10 +204,14 @@ pub(crate) fn report_polkit_sandbox(report: &mut crate::doctor_report::Report) {
     use crate::doctor_report::State;
     // No socket-activated helper unit → pre-126 setuid helper (runs unconfined);
     // nothing to certify.
-    let unit = std::process::Command::new("systemctl")
-        .args(["cat", "polkit-agent-helper@.service"])
-        .output()
+    let unit = irlume_common::platform::SystemCommand::Systemctl
+        .command()
         .ok()
+        .and_then(|mut cmd| {
+            cmd.args(["cat", "polkit-agent-helper@.service"])
+                .output()
+                .ok()
+        })
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     let Some(unit) = unit else {
@@ -218,9 +222,14 @@ pub(crate) fn report_polkit_sandbox(report: &mut crate::doctor_report::Report) {
     };
     // If the socket-activated helper is inactive, polkit uses the setuid helper,
     // which runs UNCONFINED: no sandbox applies, so the socket is reachable.
-    let socket_active = std::process::Command::new("systemctl")
-        .args(["is-active", "polkit-agent-helper.socket"])
-        .output()
+    let socket_active = irlume_common::platform::SystemCommand::Systemctl
+        .command()
+        .ok()
+        .and_then(|mut cmd| {
+            cmd.args(["is-active", "polkit-agent-helper.socket"])
+                .output()
+                .ok()
+        })
         .map(|o| o.stdout.starts_with(b"active"))
         .unwrap_or(false);
     // Directives that HIDE /run (and thus /run/irlume.sock) from the sandboxed
@@ -1341,9 +1350,9 @@ pub(crate) fn report_faillock_state(report: &mut crate::doctor_report::Report, u
     if !is_root() {
         return;
     }
-    let output = match std::process::Command::new("faillock")
-        .args(["--user", user])
-        .output()
+    let output = match irlume_common::platform::SystemCommand::Faillock
+        .command()
+        .and_then(|mut cmd| cmd.args(["--user", user]).output())
     {
         Ok(o) if o.status.success() => o,
         // Absent binary (no pam_faillock on this box) or a refused read:
@@ -2639,11 +2648,16 @@ fn doctor_run_inner(
 pub(crate) fn pam_regenerator() -> Option<&'static str> {
     // authselect only "manages" a host when a profile is selected; `current`
     // exits non-zero on a host that opted out (e.g. custom /etc/pam.d).
-    let authselect_active = std::process::Command::new("authselect")
-        .arg("current")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let authselect_active = irlume_common::platform::SystemCommand::Authselect
+        .command()
+        .ok()
+        .and_then(|mut cmd| {
+            cmd.arg("current")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()
+        })
         .map(|s| s.success())
         .unwrap_or(false);
     if authselect_active {
@@ -2667,11 +2681,16 @@ pub(crate) fn report_pam_regeneration_guard(report: &mut crate::doctor_report::R
         report.check("pam-regeneration-guard", State::Info);
         return;
     };
-    let watcher_active = std::process::Command::new("systemctl")
-        .args(["is-active", "--quiet", "irlume-reconcile.path"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let watcher_active = irlume_common::platform::SystemCommand::Systemctl
+        .command()
+        .ok()
+        .and_then(|mut cmd| {
+            cmd.args(["is-active", "--quiet", "irlume-reconcile.path"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()
+        })
         .map(|s| s.success())
         .unwrap_or(false);
     report.check(

@@ -34,6 +34,7 @@
 //! polkitd watches the actions directory (GFileMonitor), so a newly written
 //! file is live immediately; no service restart.
 
+use irlume_common::platform::SystemCommand;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -143,7 +144,13 @@ fn observation_home(deadline: std::time::Instant) -> std::io::Result<Option<Path
     if crate::is_root() {
         if let Ok(user) = std::env::var("SUDO_USER") {
             if !user.is_empty() {
-                return passwd_home_until(Path::new("getent"), &user, deadline).map(Some);
+                let getent = SystemCommand::Getent.path().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "trusted getent executable not found",
+                    )
+                })?;
+                return passwd_home_until(&getent, &user, deadline).map(Some);
             }
         }
     }
@@ -204,11 +211,16 @@ fn detection_home() -> Option<PathBuf> {
 
 /// The home directory (passwd field 6) for `user`, via `getent passwd`, or
 /// `None` when getent is absent or the user is unknown.
+///
+/// When running as root, resolves `getent` strictly from fixed system prefixes
+/// via [`SystemCommand::Getent`], never through `PATH`.
 pub(crate) fn passwd_home(user: &str) -> Option<PathBuf> {
-    let out = std::process::Command::new("getent")
-        .args(["passwd", user])
-        .output()
-        .ok()?;
+    let mut cmd = if crate::is_root() {
+        SystemCommand::Getent.command().ok()?
+    } else {
+        std::process::Command::new(SystemCommand::Getent.basename())
+    };
+    let out = cmd.args(["passwd", user]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -419,9 +431,9 @@ fn setup(apply: bool) -> ExitCode {
     // moved into place keeps its old label, which makes polkitd skip it).
     // Failure or absence (non-SELinux hosts) is fine, unlike Bitwarden's own
     // setup whose hard-chained `chcon` breaks there (clients#16671).
-    let _ = std::process::Command::new("restorecon")
-        .arg(&target)
-        .status();
+    if let Ok(mut cmd) = SystemCommand::Restorecon.command() {
+        let _ = cmd.arg(&target).status();
+    }
     println!(
         "[bitwarden] polkit action installed ✓ ({}). polkit picks it up immediately \
          (no restart needed).",
@@ -434,9 +446,10 @@ fn setup(apply: bool) -> ExitCode {
     // fired immediately can miss a just-written file; poll for up to ~1s before
     // warning, so a correct install does not print a false "not registered".
     let probe = || {
-        std::process::Command::new("pkaction")
-            .args(["--action-id", "com.bitwarden.Bitwarden.unlock"])
-            .output()
+        SystemCommand::Pkaction.command().and_then(|mut cmd| {
+            cmd.args(["--action-id", "com.bitwarden.Bitwarden.unlock"])
+                .output()
+        })
     };
     // Err => pkaction not installed; skip the verification quietly.
     if let Ok(mut out) = probe() {

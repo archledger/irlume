@@ -19,6 +19,7 @@
 //! `gkr-pam`), and `pam_oo7` with the `oo7-daemon` it starts.
 
 use crate::is_root;
+use irlume_common::platform::SystemCommand;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -163,7 +164,17 @@ fn view(opts: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = if is_root() {
+        match SystemCommand::Journalctl.command() {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                eprintln!("[logs] could not run journalctl: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        Command::new(&argv[0])
+    };
     cmd.args(&argv[1..]);
     if !is_root() {
         eprintln!("[logs] note: without root (or the systemd-journal group) the system journal may be hidden; re-run with sudo if this looks empty");
@@ -354,11 +365,14 @@ fn restart_daemon_and_wait_with(
 }
 
 fn restart_daemon() -> Result<DebugDaemonState, String> {
+    let systemctl = SystemCommand::Systemctl.path().ok_or_else(|| {
+        "could not run systemctl: trusted systemctl executable not found".to_owned()
+    })?;
     for args in [
         &["daemon-reload"][..],
         &["try-restart", "irlumed.service"][..],
     ] {
-        let status = Command::new("systemctl")
+        let status = Command::new(&systemctl)
             .args(args)
             .status()
             .map_err(|error| format!("could not run systemctl {}: {error}", args.join(" ")))?;
@@ -366,7 +380,7 @@ fn restart_daemon() -> Result<DebugDaemonState, String> {
             return Err(format!("systemctl {} failed ({status})", args.join(" ")));
         }
     }
-    let output = Command::new("systemctl")
+    let output = Command::new(&systemctl)
         .args([
             "show",
             "--property=ActiveState",

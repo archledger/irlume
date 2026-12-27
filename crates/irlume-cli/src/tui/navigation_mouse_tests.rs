@@ -692,12 +692,22 @@ fn full_diagnostics_as_administrator_asks_first_then_runs_doctor_as_root() {
     app.on_key(KeyCode::Char('y'));
     assert!(matches!(app.suspend, Some(Suspend::DoctorAsRoot)));
     let args = ["irlume", "doctor", "--user", "carol"];
-    let command = App::privileged_cmd(&args, false);
-    assert_eq!(command.get_program(), "sudo");
+    let command = App::privileged_cmd(&args, false).expect("trusted privileged command");
+    let program = std::path::Path::new(command.get_program());
+    assert!(
+        program.is_absolute() && program.file_name() == Some(std::ffi::OsStr::new("sudo")),
+        "sudo must resolve to a fixed absolute path: {program:?}"
+    );
+    let self_exe = App::self_exe();
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
-        ["irlume", "doctor", "--user", "carol"]
+        [self_exe.as_str(), "doctor", "--user", "carol"]
     );
+    for already_root in [false, true] {
+        let err = App::privileged_cmd(&["sh", "-c", "true"], already_root)
+            .expect_err("untrusted relative command must be refused without fallback");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
     assert!(app
         .screen_actions()
         .iter()

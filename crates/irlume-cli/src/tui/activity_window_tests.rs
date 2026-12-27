@@ -240,7 +240,8 @@ fn enter_never_mutates_on_any_page() {
     // restart, so a running but outdated daemon is replaced.
     let (text, _, _) = app.confirm.as_ref().unwrap();
     assert!(
-        text.contains("systemctl enable irlumed; systemctl restart irlumed"),
+        text.contains("systemctl enable irlumed; systemctl restart irlumed")
+            && !text.contains("sh -c"),
         "{text}"
     );
     // The fprintd fix discloses its fallback too (reached by [f]).
@@ -254,7 +255,7 @@ fn enter_never_mutates_on_any_page() {
     app.on_key(KeyCode::Char('f'));
     let (text, _, _) = app.confirm.as_ref().expect("the fix confirms first");
     assert!(
-        text.contains("systemctl restart fprintd || pkill fprintd"),
+        text.contains("systemctl restart fprintd || pkill fprintd") && !text.contains("sh -c"),
         "{text}"
     );
 }

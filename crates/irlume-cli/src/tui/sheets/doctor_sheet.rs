@@ -387,10 +387,11 @@ pub(in crate::tui) fn rows_from_report(
 
 pub(in crate::tui) struct DoctorSheet {
     pub loading: bool,
+    pub error: Option<String>,
     pub checks: Vec<DoctorCheckRow>,
     pub filter: DoctorFilter,
     pub selected: usize,
-    pub scroll: usize,
+    pub scroll: Cell<usize>,
     pub expanded: bool,
     pub detail_scroll: u16,
     pub detail_max_scroll: Cell<u16>,
@@ -420,13 +421,37 @@ impl DoctorSheet {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_user = user.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("tui-doctor-sheet".into())
             .spawn(move || {
                 let rows = collector(worker_user);
                 let _ = tx.send(rows);
-            });
+            })
+        {
+            return Self::from_failure(
+                user,
+                format!("Diagnostics worker could not start ({err}). Press r to retry."),
+            );
+        }
         Self::from_in_flight(user, rx)
+    }
+
+    pub(in crate::tui) fn from_failure(user: String, message: String) -> Self {
+        Self {
+            loading: false,
+            error: Some(message),
+            checks: Vec::new(),
+            filter: DoctorFilter::All,
+            selected: 0,
+            scroll: Cell::new(0),
+            expanded: false,
+            detail_scroll: 0,
+            detail_max_scroll: Cell::new(0),
+            detail_rect: Cell::new(Rect::default()),
+            rx: None,
+            list_height: Cell::new(8),
+            user,
+        }
     }
 
     pub(in crate::tui) fn from_in_flight(
@@ -435,10 +460,11 @@ impl DoctorSheet {
     ) -> Self {
         Self {
             loading: true,
+            error: None,
             checks: Vec::new(),
             filter: DoctorFilter::All,
             selected: 0,
-            scroll: 0,
+            scroll: Cell::new(0),
             expanded: false,
             detail_scroll: 0,
             detail_max_scroll: Cell::new(0),
@@ -456,10 +482,11 @@ impl DoctorSheet {
     ) -> Self {
         Self {
             loading: false,
+            error: None,
             checks,
             filter: DoctorFilter::All,
             selected: 0,
-            scroll: 0,
+            scroll: Cell::new(0),
             expanded: false,
             detail_scroll: 0,
             detail_max_scroll: Cell::new(0),
@@ -477,6 +504,7 @@ impl DoctorSheet {
         match rx.try_recv() {
             Ok(rows) => {
                 self.checks = rows;
+                self.error = None;
                 self.loading = false;
                 self.rx = None;
                 self.clamp_selection();
@@ -485,6 +513,10 @@ impl DoctorSheet {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.loading = false;
                 self.rx = None;
+                self.error = Some(
+                    "Diagnostics collection ended without returning results. Press r to retry."
+                        .into(),
+                );
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -516,9 +548,37 @@ impl DoctorSheet {
         if self.filter != filter {
             self.filter = filter;
             self.selected = 0;
-            self.scroll = 0;
+            self.scroll.set(0);
             self.detail_scroll = 0;
         }
+    }
+
+    /// Recompute the visible list scroll offset for `list_h` rows so the
+    /// current selection stays inside the viewport across expansion toggles
+    /// and terminal resizes.
+    pub(in crate::tui) fn sync_scroll_for_height(&self, len: usize, list_h: usize) -> usize {
+        if len == 0 {
+            self.scroll.set(0);
+            return 0;
+        }
+        let h = list_h.max(1);
+        let sel = self.selected.min(len.saturating_sub(1));
+        let max_off = len.saturating_sub(h);
+        let mut off = self.scroll.get().min(max_off);
+        if sel < off {
+            off = sel;
+        } else if sel >= off + h {
+            off = sel + 1 - h;
+        }
+        off = off.min(max_off);
+        self.scroll.set(off);
+        off
+    }
+
+    pub(in crate::tui) fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+        self.detail_scroll = 0;
+        self.clamp_selection();
     }
 
     pub(in crate::tui) fn clamp_selection(&mut self) {
@@ -526,16 +586,10 @@ impl DoctorSheet {
         let len = self.filtered_indices().len();
         if len == 0 {
             self.selected = 0;
-            self.scroll = 0;
+            self.scroll.set(0);
         } else {
             self.selected = self.selected.min(len.saturating_sub(1));
-            let h = self.list_height.get().max(1);
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + h {
-                self.scroll = self.selected + 1 - h;
-            }
-            self.scroll = self.scroll.min(len.saturating_sub(h));
+            self.sync_scroll_for_height(len, self.list_height.get());
         }
         if self.selected != prev {
             self.detail_scroll = 0;
@@ -566,17 +620,17 @@ impl DoctorSheet {
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
-        if delta < 0 {
-            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        let cur = self.scroll.get();
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
         } else {
-            self.scroll = self.scroll.saturating_add(delta as usize).min(max_off);
-        }
-        if self.selected < self.scroll {
-            self.selected = self.scroll;
-        } else if self.selected >= self.scroll + h {
-            self.selected = (self.scroll + h)
-                .saturating_sub(1)
-                .min(len.saturating_sub(1));
+            cur.saturating_add(delta as usize).min(max_off)
+        };
+        self.scroll.set(next);
+        if self.selected < next {
+            self.selected = next;
+        } else if self.selected >= next + h {
+            self.selected = (next + h).saturating_sub(1).min(len.saturating_sub(1));
         }
         if self.selected != prev {
             self.detail_scroll = 0;
@@ -729,7 +783,7 @@ impl App {
                         sheet.detail_scroll = 0;
                     }
                     sheet.selected = 0;
-                    sheet.scroll = 0;
+                    sheet.scroll.set(0);
                 }
             }
             KeyCode::End => {
@@ -746,8 +800,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    sheet.expanded = !sheet.expanded;
-                    sheet.detail_scroll = 0;
+                    sheet.toggle_expanded();
                 }
             }
             KeyCode::Tab | KeyCode::Right => {
@@ -886,6 +939,11 @@ impl App {
                 format!("{spin} Collecting full platform diagnostics (read-only)…"),
                 Style::new().fg(theme.accent),
             ))
+        } else if sheet.error.is_some() {
+            Line::from(Span::styled(
+                "✕ Diagnostics collection failed",
+                Style::new().fg(theme.err),
+            ))
         } else {
             Line::from(vec![
                 Span::styled(format!("{pass} pass"), Style::new().fg(theme.ok)),
@@ -911,6 +969,12 @@ impl App {
                 )),
                 list_area,
             );
+        } else if let Some(err) = &sheet.error {
+            f.render_widget(
+                Paragraph::new(Span::styled(err.as_str(), Style::new().fg(theme.err)))
+                    .wrap(Wrap { trim: false }),
+                list_area,
+            );
         } else if filtered.is_empty() {
             f.render_widget(
                 Paragraph::new(Span::styled(
@@ -921,7 +985,7 @@ impl App {
             );
         } else {
             let max_off = filtered.len().saturating_sub(list_h);
-            let offset = sheet.scroll.min(max_off);
+            let offset = sheet.sync_scroll_for_height(filtered.len(), list_h);
             let show_bar = max_off > 0 && list_area.width > 4;
             let text_w = usize::from(if show_bar {
                 list_area.width.saturating_sub(1)

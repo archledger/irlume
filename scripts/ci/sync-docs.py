@@ -81,6 +81,7 @@ PRIVATE_OPTIONS = {
 SCOPED_HANDLERS = {
     ("bitwarden.rs", "run"): "bitwarden",
     ("camera_diagnostics.rs", "parse_args"): "camera diagnostics",
+    ("commands.rs", "parse_update_args"): "update",
     ("commands.rs", "update"): "update",
     ("fingerprint.rs", "enable"): "fingerprint",
     ("fingerprint.rs", "reset"): "fingerprint reset",
@@ -101,6 +102,7 @@ SCOPED_HANDLERS = {
     ("enroll_cmd.rs", "enrollment_split_camera_choice_flag"): "enroll",
     ("enroll_cmd.rs", "ir_setup"): "ir-setup",
     ("enroll_cmd.rs", "parse_enroll_improve_args"): "enroll",
+    ("enroll_cmd.rs", "parse_ir_setup_args"): "ir-setup",
     ("enroll_cmd.rs", "profiles"): "profiles",
     ("enroll_cmd.rs", "scans_flag"): "enroll",
     ("retry.rs", "valid_arguments"): "retry",

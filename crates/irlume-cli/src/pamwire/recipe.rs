@@ -79,7 +79,25 @@ pub(super) fn recorded_entry(service: &str, flags: Flags) -> RecordedRecipe {
 /// # Errors
 /// The file could not be written or removed.
 pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> Result<(), String> {
-    let before = std::fs::read_to_string(path).ok();
+    let any_write = updates.iter().any(|(_, flags)| flags.is_some());
+    let before = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            None
+        }
+        Err(e) => {
+            let verb = if any_write { "write" } else { "remove" };
+            return Err(format!(
+                "could not {verb} {} (existing record unreadable: {e})",
+                path.display()
+            ));
+        }
+    };
     let mut entries = before
         .as_deref()
         .and_then(parse_recipes)
@@ -92,11 +110,7 @@ pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> 
     }
     entries.sort_by(|a, b| a.service.cmp(&b.service));
     if entries.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("could not remove {}: {e}", path.display())),
-        };
+        return remove_login_recipes_at(path);
     }
     let mut text = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
     text.push('\n');
@@ -166,7 +180,23 @@ pub(super) fn restore_recipes(
     sorted.sort_by(|a, b| a.service.cmp(&b.service));
     let mut text = serde_json::to_string(&sorted).map_err(|e| e.to_string())?;
     text.push('\n');
-    let before = std::fs::read_to_string(path).ok();
+    let before = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            None
+        }
+        Err(e) => {
+            return Err(format!(
+                "could not write {} (existing record unreadable: {e})",
+                path.display()
+            ));
+        }
+    };
     if before.as_deref() == Some(text.as_str()) && written_as_recorded(path) {
         return Ok(());
     }
@@ -191,10 +221,11 @@ pub(crate) fn remove_login_recipes() -> Result<(), String> {
 }
 
 /// [`remove_login_recipes`] for the record at `path`: one that is not there
-/// is already removed.
+/// is already removed. Synchronizes the parent directory after unlinking and
+/// propagates durability failures.
 pub(super) fn remove_login_recipes_at(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => super::files::sync_after_change(path).map_err(String::from),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("could not remove {}: {e}", path.display())),
     }

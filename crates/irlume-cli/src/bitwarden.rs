@@ -130,6 +130,8 @@ pub(crate) enum TuiState {
 
 pub(crate) fn tui_state() -> Option<TuiState> {
     tui_state_for_home(detection_home().as_deref())
+        .ok()
+        .flatten()
 }
 
 /// A bounded observation for the background TUI worker. A failed NSS lookup
@@ -137,7 +139,7 @@ pub(crate) fn tui_state() -> Option<TuiState> {
 pub(crate) fn tui_observation() -> std::io::Result<Option<TuiState>> {
     let home =
         observation_home(std::time::Instant::now() + std::time::Duration::from_millis(1500))?;
-    Ok(tui_state_for_home(home.as_deref()))
+    tui_state_for_home(home.as_deref())
 }
 
 fn observation_home(deadline: std::time::Instant) -> std::io::Result<Option<PathBuf>> {
@@ -174,19 +176,21 @@ fn passwd_home_until(
     Err(std::io::Error::other("invoking user's home is unavailable"))
 }
 
-fn tui_state_for_home(home: Option<&Path>) -> Option<TuiState> {
+fn tui_state_for_home(home: Option<&Path>) -> std::io::Result<Option<TuiState>> {
     let flavors = detect_flavors(Path::new("/"), home);
     if flavors.is_empty() {
-        return None;
+        return Ok(None);
     }
     let actions = Path::new(ACTIONS_DIR);
-    match read_policy_state(actions) {
+    match read_policy_state(actions)? {
         // A differing file is Bitwarden's own (possibly newer) install; from
         // the user's seat that is just as ready as ours.
-        PolicyState::Installed | PolicyState::Differs => Some(TuiState::Ready),
-        PolicyState::Absent if actions.join(SNAPD_POLICY_FILE).exists() => Some(TuiState::Ready),
-        PolicyState::Absent if flavors == [Flavor::Snap] => Some(TuiState::SnapMissing),
-        PolicyState::Absent => Some(TuiState::NeedsSetup),
+        PolicyState::Installed | PolicyState::Differs => Ok(Some(TuiState::Ready)),
+        PolicyState::Absent if actions.join(SNAPD_POLICY_FILE).exists() => {
+            Ok(Some(TuiState::Ready))
+        }
+        PolicyState::Absent if flavors == [Flavor::Snap] => Ok(Some(TuiState::SnapMissing)),
+        PolicyState::Absent => Ok(Some(TuiState::NeedsSetup)),
     }
 }
 
@@ -252,17 +256,84 @@ enum PolicyState {
     Differs,
 }
 
-fn classify_policy(existing: Option<&str>) -> PolicyState {
+fn classify_policy(existing: Option<&[u8]>) -> PolicyState {
     match existing {
         None => PolicyState::Absent,
-        Some(s) if s == POLICY => PolicyState::Installed,
+        Some(bytes) if bytes == POLICY.as_bytes() => PolicyState::Installed,
         Some(_) => PolicyState::Differs,
     }
 }
 
-fn read_policy_state(actions_dir: &Path) -> PolicyState {
-    let existing = std::fs::read_to_string(actions_dir.join(POLICY_FILE)).ok();
-    classify_policy(existing.as_deref())
+fn read_policy_state(actions_dir: &Path) -> std::io::Result<PolicyState> {
+    match std::fs::read(actions_dir.join(POLICY_FILE)) {
+        Ok(bytes) => Ok(classify_policy(Some(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PolicyState::Absent),
+        Err(e) => Err(e),
+    }
+}
+
+/// Publish `content` as `POLICY_FILE` inside `actions_dir` with mode 0644
+/// without ever replacing an existing destination.
+fn write_policy_exclusively(actions_dir: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let target = actions_dir.join(POLICY_FILE);
+    let mut staged = None;
+    for _ in 0..8 {
+        let candidate = actions_dir.join(format!(
+            ".{POLICY_FILE}.irlume-tmp.{}.{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = staged.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary policy file",
+        )
+    })?;
+    // polkitd runs unprivileged (User=polkitd) and silently skips files it
+    // cannot read, so 0644 is a requirement, set explicitly rather than
+    // trusting the caller's umask; set it on the temp before publishing so the
+    // file is never briefly mode-0600 at its final path.
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(content)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.sync_all()?;
+        drop(file);
+        match crate::pamwire::renameat2_noreplace(&tmp, &target) {
+            Ok(()) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                std::fs::hard_link(&tmp, &target)?;
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e) => return Err(e),
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(actions_dir)?
+            .sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// True when a host-side polkit action for Bitwarden's unlock is already present
@@ -296,15 +367,16 @@ fn status() -> ExitCode {
         println!("[bitwarden] app: {label} ✓");
     }
     let actions = Path::new(ACTIONS_DIR);
+    let mut exit = ExitCode::SUCCESS;
     match read_policy_state(actions) {
-        PolicyState::Installed => {
+        Ok(PolicyState::Installed) => {
             println!("[bitwarden] polkit action: installed ✓ (matches the copy irlume ships)")
         }
-        PolicyState::Differs => println!(
+        Ok(PolicyState::Differs) => println!(
             "[bitwarden] polkit action: installed ✓ (content differs from the copy irlume \
              ships; Bitwarden's own setup may have written a newer one; leaving it alone)"
         ),
-        PolicyState::Absent if flavors.contains(&Flavor::Snap) => {
+        Ok(PolicyState::Absent) if flavors.contains(&Flavor::Snap) => {
             if actions.join(SNAPD_POLICY_FILE).exists() {
                 println!("[bitwarden] polkit action: installed by snapd ✓");
             } else {
@@ -314,10 +386,17 @@ fn status() -> ExitCode {
                 );
             }
         }
-        PolicyState::Absent => println!(
+        Ok(PolicyState::Absent) => println!(
             "[bitwarden] polkit action: not installed (biometric unlock will not work); \
              run: sudo irlume bitwarden setup --apply"
         ),
+        Err(e) => {
+            eprintln!(
+                "[bitwarden] polkit action: could not read {}/{POLICY_FILE}: {e}",
+                actions.display()
+            );
+            exit = ExitCode::FAILURE;
+        }
     }
     match crate::pamwire::polkit_wired() {
         Some(true) => println!("[bitwarden] polkit face auth: wired ✓"),
@@ -327,7 +406,7 @@ fn status() -> ExitCode {
         ),
         None => {}
     }
-    ExitCode::SUCCESS
+    exit
 }
 
 // ---- setup -------------------------------------------------------------------
@@ -364,12 +443,12 @@ fn setup(apply: bool) -> ExitCode {
     }
 
     match read_policy_state(Path::new(ACTIONS_DIR)) {
-        PolicyState::Installed => {
+        Ok(PolicyState::Installed) => {
             println!("[bitwarden] polkit action already installed ✓ (nothing to change)");
             print_app_steps();
             return ExitCode::SUCCESS;
         }
-        PolicyState::Differs => {
+        Ok(PolicyState::Differs) => {
             println!(
                 "[bitwarden] a polkit action file is already present with different content; \
                  leaving it alone (Bitwarden's own setup may have written a newer version). \
@@ -378,7 +457,13 @@ fn setup(apply: bool) -> ExitCode {
             print_app_steps();
             return ExitCode::SUCCESS;
         }
-        PolicyState::Absent => {}
+        Ok(PolicyState::Absent) => {}
+        Err(e) => {
+            eprintln!(
+                "[bitwarden] reading {ACTIONS_DIR}/{POLICY_FILE} failed: {e}; refusing to overwrite"
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     // ostree: /usr is read-only and polkitd reads actions ONLY from
@@ -409,20 +494,10 @@ fn setup(apply: bool) -> ExitCode {
     }
 
     let target = Path::new(ACTIONS_DIR).join(POLICY_FILE);
-    // Write to a sibling temp then rename, so polkitd's directory monitor never
-    // sees a half-written (invalid) policy and a mid-write ENOSPC cannot leave a
-    // truncated file in place. Same directory keeps the rename atomic.
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = Path::new(ACTIONS_DIR).join(".com.bitwarden.Bitwarden.policy.irlume-tmp");
-    // polkitd runs unprivileged (User=polkitd) and silently skips files it
-    // cannot read, so 0644 is a requirement, set explicitly rather than
-    // trusting the caller's umask; set it on the temp before the rename so the
-    // file is never briefly mode-0600 at its final path.
-    if let Err(e) = std::fs::write(&tmp, POLICY)
-        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)))
-        .and_then(|_| std::fs::rename(&tmp, &target))
-    {
-        let _ = std::fs::remove_file(&tmp);
+    // Write to a unique sibling temp and publish with RENAME_NOREPLACE so
+    // polkitd's directory monitor never sees a half-written policy and a
+    // concurrent or pre-existing file is never overwritten.
+    if let Err(e) = write_policy_exclusively(Path::new(ACTIONS_DIR), POLICY.as_bytes()) {
         eprintln!("[bitwarden] writing {} failed: {e}", target.display());
         return ExitCode::FAILURE;
     }
@@ -546,11 +621,67 @@ mod tests {
     #[test]
     fn policy_state_classification() {
         assert_eq!(classify_policy(None), PolicyState::Absent);
-        assert_eq!(classify_policy(Some(POLICY)), PolicyState::Installed);
         assert_eq!(
-            classify_policy(Some("<policyconfig/>")),
+            classify_policy(Some(POLICY.as_bytes())),
+            PolicyState::Installed
+        );
+        assert_eq!(
+            classify_policy(Some(b"<policyconfig/>")),
             PolicyState::Differs
         );
+        assert_eq!(
+            classify_policy(Some(&[0xff, 0xfe, b'x'])),
+            PolicyState::Differs
+        );
+    }
+
+    #[test]
+    fn non_utf8_and_unreadable_policies_are_not_absent_and_publish_never_overwrites() {
+        use super::{read_policy_state, write_policy_exclusively, POLICY_FILE};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base =
+            std::env::temp_dir().join(format!("irlume-bw-policy-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Missing policy is Absent.
+        assert_eq!(read_policy_state(&base).unwrap(), PolicyState::Absent);
+
+        // Fresh exclusive publish installs with 0644 and matches Installed.
+        write_policy_exclusively(&base, POLICY.as_bytes()).unwrap();
+        assert_eq!(read_policy_state(&base).unwrap(), PolicyState::Installed);
+        let mode = std::fs::metadata(base.join(POLICY_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+
+        // Exclusive publish refuses to replace an existing file.
+        let err = write_policy_exclusively(&base, b"overwrite").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(base.join(POLICY_FILE)).unwrap(),
+            POLICY.as_bytes()
+        );
+
+        // Non-UTF-8 existing policy is classified as Differs, not Absent, and
+        // exclusive publish refuses to clobber it.
+        let non_utf8 = b"\xff\xfe<policyconfig/>custom";
+        std::fs::write(base.join(POLICY_FILE), non_utf8).unwrap();
+        assert_eq!(read_policy_state(&base).unwrap(), PolicyState::Differs);
+        let err = write_policy_exclusively(&base, POLICY.as_bytes()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(base.join(POLICY_FILE)).unwrap(), non_utf8);
+
+        // A directory at the policy path causes a read I/O error (EISDIR), not Absent.
+        std::fs::remove_file(base.join(POLICY_FILE)).unwrap();
+        std::fs::create_dir(base.join(POLICY_FILE)).unwrap();
+        assert!(read_policy_state(&base).is_err());
+        assert!(write_policy_exclusively(&base, POLICY.as_bytes()).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

@@ -246,10 +246,19 @@ fn open_lock(path: &Path, uid: u32) -> Result<File, String> {
 /// goes on without this lock.
 fn take_legacy_lock(path: &Path, uid: u32, wait: Duration) -> Result<Vec<File>, String> {
     let deadline = Instant::now() + wait;
-    let wait_for = |file| wait_for_legacy_lock(path, file, uid, wait, deadline);
     match open_legacy_lock(path, uid)? {
-        LegacyLock::Own(file) => Ok(wait_for(file)?.into_iter().collect()),
-        LegacyLock::Foreign(found) => replace_legacy_lock(path, &found, wait_for),
+        LegacyLock::Own(file) => Ok(
+            wait_for_legacy_lock(path, file, uid, wait, deadline, false)?
+                .into_iter()
+                .collect(),
+        ),
+        LegacyLock::Foreign(found) => replace_legacy_lock(path, &found, uid, |file| {
+            let is_foreign = file
+                .metadata()
+                .map(|meta| meta.uid() != uid)
+                .unwrap_or(false);
+            wait_for_legacy_lock(path, file, uid, wait, deadline, is_foreign)
+        }),
     }
 }
 
@@ -394,6 +403,67 @@ fn open_legacy_lock(path: &Path, uid: u32) -> Result<LegacyLock, String> {
     ))
 }
 
+/// Opens `found`, a regular file opened with `O_PATH`, for reading without
+/// blocking on a write lease (`O_NONBLOCK`), so callers can detect an active
+/// `F_WRLCK` lease (`EWOULDBLOCK`) before deciding whether to wait for the
+/// kernel's 45s lease-break timeout.
+fn open_for_reading_nonblock(found: &File) -> std::io::Result<File> {
+    let at = Path::new("/proc/self/fd").join(found.as_raw_fd().to_string());
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&at)
+}
+
+/// Read the kernel's `fs.protected_regular` sysctl (`None` when unreadable).
+fn read_protected_regular() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/fs/protected_regular")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether the kernel's `fs.protected_regular` policy blocks an earlier
+/// `opener_uid` process from opening the foreign regular file `path` with
+/// `O_CREAT` in a sticky directory:
+/// - `protected_regular == 1`: blocks on world-writable sticky directories
+///   (`0o1002`) when `file_uid != parent_uid && file_uid != opener_uid`.
+/// - `protected_regular >= 2`: blocks on group- or world-writable sticky
+///   directories (`0o1000` with `0o022`) when `file_uid != parent_uid && file_uid != opener_uid`.
+/// - `protected_regular == 0` or `None`: returns `false` (fail-closed).
+fn protected_regular_blocks_legacy_open(
+    path: &Path,
+    file_meta: &std::fs::Metadata,
+    opener_uid: u32,
+    protected_regular: Option<u32>,
+) -> bool {
+    let Some(level) = protected_regular else {
+        return false;
+    };
+    if level == 0 {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    let parent_mode = parent_meta.mode();
+    if parent_mode & 0o1000 == 0 {
+        return false;
+    }
+    if file_meta.uid() == parent_meta.uid() || file_meta.uid() == opener_uid {
+        return false;
+    }
+    if level >= 2 {
+        parent_mode & 0o022 != 0
+    } else {
+        parent_mode & 0o002 != 0
+    }
+}
+
 /// Opens `found`, a regular file opened with `O_PATH`, for reading, through
 /// that descriptor. Without `O_NONBLOCK`, so a lease on the file is waited for
 /// as [`open_legacy_lock`] says.
@@ -442,6 +512,40 @@ fn open_to_lock(path: &Path, found: &File) -> Result<File, String> {
     }
 }
 
+/// Open a foreign regular file or FIFO for waiting: tries `O_NONBLOCK` first on
+/// regular files so an unprivileged `F_WRLCK` lease on a sticky directory under
+/// `fs.protected_regular >= 1` does not stall 45s on lease break (returning
+/// `Ok(None)` to reclaim immediately); falls back to blocking
+/// [`open_for_reading`] when `protected_regular == 0` or the directory is not
+/// protected.
+fn open_foreign_to_lock(
+    path: &Path,
+    found: &File,
+    meta: &std::fs::Metadata,
+    uid: u32,
+) -> Result<Option<File>, String> {
+    use std::os::unix::fs::FileTypeExt as _;
+    if meta.file_type().is_fifo() {
+        return open_fifo(path, found).map(Some);
+    }
+    match open_for_reading_nonblock(found) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == Some(libc::EWOULDBLOCK) => {
+            if protected_regular_blocks_legacy_open(path, meta, uid, read_protected_regular()) {
+                eprintln!(
+                    "irlume: {} is another account's file with an active write lease in a \
+                     protected sticky directory; reclaiming it immediately",
+                    path.display()
+                );
+                Ok(None)
+            } else {
+                open_for_reading(path, found).map(Some)
+            }
+        }
+        Err(error) => Err(format!("open {}: {error}", path.display())),
+    }
+}
+
 /// Takes the lock of earlier releases at `path` where another account owns
 /// `found`, what is at the name, opened with `O_PATH`. Returns the files whose
 /// lock this operation then holds.
@@ -455,16 +559,23 @@ fn open_to_lock(path: &Path, found: &File) -> Result<File, String> {
 fn replace_legacy_lock(
     path: &Path,
     found: &File,
+    uid: u32,
     mut wait_for: impl FnMut(File) -> Result<Option<File>, String>,
 ) -> Result<Vec<File>, String> {
     let meta = found
         .metadata()
         .map_err(|error| format!("stat {}: {error}", path.display()))?;
     let mut held = Vec::new();
+    let mut found_locked = false;
     if waited_for(&meta) {
-        held.extend(wait_for(open_to_lock(path, found)?)?);
+        if let Some(opened) = open_foreign_to_lock(path, found, &meta, uid)? {
+            if let Some(locked) = wait_for(opened)? {
+                found_locked = true;
+                held.push(locked);
+            }
+        }
     }
-    held.extend(claim_legacy_name(path, &meta, wait_for)?);
+    held.extend(claim_legacy_name(path, &meta, uid, found_locked, wait_for)?);
     Ok(held)
 }
 
@@ -508,6 +619,8 @@ fn replace_legacy_lock(
 fn claim_legacy_name(
     path: &Path,
     found: &std::fs::Metadata,
+    uid: u32,
+    found_locked: bool,
     wait_for: impl FnOnce(File) -> Result<Option<File>, String>,
 ) -> Result<Vec<File>, String> {
     let (file, temp) = create_claim_file(path)?;
@@ -557,6 +670,33 @@ fn claim_legacy_name(
     let waited = match came_out(path, &temp, found) {
         Ok(CameOut::Gone) => return Ok(vec![file]),
         Ok(CameOut::Done) => Ok(None),
+        Ok(CameOut::Same(_)) if found_locked => Ok(None),
+        Ok(CameOut::Same(same)) => {
+            // Defense-in-depth after fast-reclaim (when `found` was not held
+            // with flock before RENAME_EXCHANGE): re-verify no `uid` process
+            // acquired or waited on `found` during the narrow pre-exchange
+            // window (especially when `fs.protected_regular == 0`).
+            let same_meta = same.metadata().map_err(|error| {
+                format!(
+                    "stat {}, taken off {}: {error}",
+                    temp.display(),
+                    path.display()
+                )
+            });
+            match same_meta.and_then(|meta| {
+                open_foreign_to_lock(path, &same, &meta, uid).map(|opened| (meta, opened))
+            }) {
+                Ok((_, None)) => Ok(None),
+                Ok((meta, Some(opened))) => {
+                    let users = settled_lock_users(&opened);
+                    match earlier_irlumes(users, |pid| has_open_as(pid, uid, &meta)) {
+                        Ok(own) if own.holders.is_empty() && own.waiters.is_empty() => Ok(None),
+                        _ => wait_for(opened),
+                    }
+                }
+                Err(why) => Err(why),
+            }
+        }
         Ok(CameOut::Other(other)) => open_to_lock(path, &other).and_then(wait_for),
         Err(why) => Err(why),
     };
@@ -637,9 +777,12 @@ fn remove_claim_file(temp: &Path, file: &File) {
 enum CameOut {
     /// Nothing is there: its owner has moved it since.
     Gone,
-    /// `found` itself, or neither a regular file nor a FIFO: nothing more to
-    /// wait for.
+    /// Neither a regular file nor a FIFO: nothing more to wait for.
     Done,
+    /// `found` itself (a regular file or FIFO), opened with `O_PATH` so
+    /// post-exchange recheck can verify no `uid` process slipped in during a
+    /// fast-reclaim window.
+    Same(File),
     /// A regular file or a FIFO other than `found`, opened with `O_PATH`.
     Other(File),
 }
@@ -671,10 +814,12 @@ fn came_out(path: &Path, temp: &Path, found: &std::fs::Metadata) -> Result<CameO
             path.display()
         )
     })?;
-    if waited_for(&meta) && (meta.dev(), meta.ino()) != (found.dev(), found.ino()) {
+    if !waited_for(&meta) {
+        Ok(CameOut::Done)
+    } else if (meta.dev(), meta.ino()) != (found.dev(), found.ino()) {
         Ok(CameOut::Other(out))
     } else {
-        Ok(CameOut::Done)
+        Ok(CameOut::Same(out))
     }
 }
 
@@ -722,13 +867,17 @@ fn before_exchange_for_test(path: &Path, temp: &Path) -> Option<std::io::Error> 
 
 /// Lock `file`, the lock of earlier releases at `path`, waiting until
 /// `deadline`, `wait` after the wait began, for a process that holds it, as
-/// [`take_legacy_lock`] says.
+/// [`take_legacy_lock`] says. When `foreign` is true (the file is owned by
+/// another account), `/proc/locks` and [`has_open_as`] are checked immediately
+/// before sleeping so a non-`uid` holder cannot stall the operation for `wait`
+/// and deny service to time-bounded callers such as token delivery.
 fn wait_for_legacy_lock(
     path: &Path,
     file: File,
     uid: u32,
     wait: Duration,
     deadline: Instant,
+    foreign: bool,
 ) -> Result<Option<File>, String> {
     let meta = file
         .metadata()
@@ -755,7 +904,7 @@ fn wait_for_legacy_lock(
                 .unwrap_or_default()
         };
         let now = Instant::now();
-        if now >= deadline {
+        if foreign || now >= deadline {
             let users = settled_lock_users(&file);
             let listed = users
                 .as_ref()
@@ -763,17 +912,26 @@ fn wait_for_legacy_lock(
                 .map(|who| format!(" by {who}"))
                 .unwrap_or_default();
             let verdict = earlier_irlumes(users, |pid| has_open_as(pid, uid, &meta));
-            let detail = match verdict {
+            match verdict {
                 Ok(own) if own.holders.is_empty() && own.waiters.is_empty() => {
-                    eprintln!(
-                        "irlume: {} is still held{listed}; no process holding or waiting for it \
-                         runs as uid {uid} with it open, so none is an earlier irlume, and this \
-                         operation goes on without it",
-                        path.display()
-                    );
+                    if foreign && now < deadline {
+                        eprintln!(
+                            "irlume: {} is owned and held by another account{listed}; no process \
+                             holding or waiting for it runs as uid {uid} with it open, so \
+                             reclaiming it immediately",
+                            path.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "irlume: {} is still held{listed}; no process holding or waiting for it \
+                             runs as uid {uid} with it open, so none is an earlier irlume, and this \
+                             operation goes on without it",
+                            path.display()
+                        );
+                    }
                     return Ok(None);
                 }
-                Ok(own) => {
+                Ok(own) if now >= deadline => {
                     let mut detail = processes(&own.holders)
                         .map(|who| format!(" by {who}, running as uid {uid}"))
                         .unwrap_or_default();
@@ -783,16 +941,27 @@ fn wait_for_legacy_lock(
                             ", and {who}, running as uid {uid} with it open, {verb} waiting for it"
                         ));
                     }
-                    detail
+                    return Err(format!(
+                        "{}, the PAM lock of earlier irlume releases, is still held after {} s{detail}; \
+                         an earlier irlume may still be changing PAM, so try again once it has finished",
+                        path.display(),
+                        wait.as_secs()
+                    ));
                 }
-                Err(why) => format!(", and {why}"),
-            };
-            return Err(format!(
-                "{}, the PAM lock of earlier irlume releases, is still held after {} s{detail}; \
-                 an earlier irlume may still be changing PAM, so try again once it has finished",
-                path.display(),
-                wait.as_secs()
-            ));
+                Err(why) if now >= deadline => {
+                    return Err(format!(
+                        "{}, the PAM lock of earlier irlume releases, is still held after {} s, and {why}; \
+                         an earlier irlume may still be changing PAM, so try again once it has finished",
+                        path.display(),
+                        wait.as_secs()
+                    ));
+                }
+                Ok(_) | Err(_) => {
+                    // An earlier process of `uid` holds or waits for the foreign
+                    // lock, or /proc could not rule one out yet: wait until
+                    // `deadline` before refusing.
+                }
+            }
         }
         if !waiting {
             eprintln!(
@@ -1206,8 +1375,8 @@ mod tests {
             LegacyLock::Foreign(found) => found,
             other => panic!("{} was not another account's: {other:?}", path.display()),
         };
-        replace_legacy_lock(path, &found, |file| {
-            wait_for_legacy_lock(path, file, uid(), wait, deadline)
+        replace_legacy_lock(path, &found, uid(), |file| {
+            wait_for_legacy_lock(path, file, uid(), wait, deadline, true)
         })
     }
 
@@ -1659,7 +1828,7 @@ mod tests {
         let other = uid().wrapping_add(1);
         let limit = Duration::from_millis(300);
         let started = Instant::now();
-        let past = wait_for_legacy_lock(&legacy, file, other, limit, started + limit)
+        let past = wait_for_legacy_lock(&legacy, file, other, limit, started + limit, false)
             .expect("stopped beside a holder that runs as another account");
         let waited = started.elapsed();
         assert!(
@@ -2070,11 +2239,13 @@ mod tests {
         std::fs::hard_link(&foreign, &kept).unwrap();
         let holder = Holder::new(&kept);
         let started = Instant::now();
-        let taken = take_legacy_lock(&foreign, other, Duration::from_millis(300));
+        // A foreign-owned lock held only by another account must be reclaimed
+        // immediately rather than stalling for the full legacy wait window.
+        let taken = take_legacy_lock(&foreign, other, Duration::from_secs(10));
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
-            "waited {waited:?} for a limit of 300 ms"
+            waited < Duration::from_secs(2),
+            "foreign-owned lock held by non-owner stalled for {waited:?}"
         );
         let taken = taken.expect("stopped at another account's process");
         assert_eq!(taken.len(), 1, "{taken:?}");
@@ -2236,7 +2407,7 @@ mod tests {
                 other => panic!("not another account's: {other:?}"),
             };
             let (path, elsewhere) = (foreign.clone(), scratch.path("later.moved"));
-            let refused = replace_legacy_lock(&foreign, &found, |file| {
+            let refused = replace_legacy_lock(&foreign, &found, uid(), |file| {
                 if file.metadata().unwrap().ino() != later_ino {
                     return Ok(Some(file));
                 }
@@ -2343,8 +2514,15 @@ mod tests {
         // O_PATH descriptor fails with EBADF.
         let file = unsafe { File::from_raw_fd(fd) };
         let deadline = Instant::now() + Duration::from_millis(200);
-        let error = wait_for_legacy_lock(&path, file, uid(), Duration::from_millis(200), deadline)
-            .unwrap_err();
+        let error = wait_for_legacy_lock(
+            &path,
+            file,
+            uid(),
+            Duration::from_millis(200),
+            deadline,
+            false,
+        )
+        .unwrap_err();
         assert!(
             error.starts_with(&format!("lock {}", path.display())),
             "{error}"
@@ -2771,7 +2949,7 @@ mod tests {
             kept_name
         });
         let started = Instant::now();
-        let taken = take_legacy_lock(&fifo, uid().wrapping_add(1), Duration::from_secs(30));
+        let taken = take_foreign(&fifo, Duration::from_secs(30));
         let waited = started.elapsed();
         assert!(
             release.join().unwrap(),
@@ -2857,9 +3035,16 @@ mod tests {
         assert_eq!(ino(&fifo), before, "the FIFO lost its name");
         assert_eq!(entries(&scratch.0), ["foreign.lock", "kept"]);
 
-        let taken =
-            unless_unlisted(|| timed(&|| take_legacy_lock(&fifo, uid().wrapping_add(1), limit)))
-                .expect("stopped beside a holder that runs as another account");
+        let started = Instant::now();
+        let taken = unless_unlisted(|| {
+            take_legacy_lock(&fifo, uid().wrapping_add(1), Duration::from_secs(10))
+        })
+        .expect("stopped beside a holder that runs as another account");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(2),
+            "foreign-owned FIFO held by another account stalled for {waited:?}"
+        );
         assert_eq!(taken.len(), 1, "{taken:?}");
         assert!(
             std::fs::symlink_metadata(&fifo).unwrap().is_file(),
@@ -2876,5 +3061,113 @@ mod tests {
             "a lock the operation took was left on the FIFO"
         );
         assert!(released(&fifo), "the file at the name was not released");
+    }
+
+    #[test]
+    fn protected_regular_blocks_legacy_open_and_nonblock_detects_write_lease() {
+        let scratch = Scratch::new("protected-regular");
+        let sticky_world = scratch.path("sticky-world");
+        let sticky_group = scratch.path("sticky-group");
+        let plain_dir = scratch.path("plain");
+        for (dir, mode_bits) in [
+            (&sticky_world, 0o1777),
+            (&sticky_group, 0o1775),
+            (&plain_dir, 0o755),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode_bits)).unwrap();
+        }
+        let world_file = sticky_world.join("foreign.lock");
+        let group_file = sticky_group.join("foreign.lock");
+        let plain_file = plain_dir.join("foreign.lock");
+        for f in [&world_file, &group_file, &plain_file] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let wmeta = std::fs::metadata(&world_file).unwrap();
+        let gmeta = std::fs::metadata(&group_file).unwrap();
+        let pmeta = std::fs::metadata(&plain_file).unwrap();
+        let other_uid = wmeta.uid().wrapping_add(1);
+
+        // Same owner as parent dir (in unprivileged tests parent_uid == file_uid):
+        // never claims protected_regular blocks O_CREAT.
+        assert!(!protected_regular_blocks_legacy_open(
+            &world_file,
+            &wmeta,
+            other_uid,
+            Some(2)
+        ));
+        // Non-sticky dir or protected_regular == 0 / None always returns false.
+        assert!(!protected_regular_blocks_legacy_open(
+            &plain_file,
+            &pmeta,
+            other_uid,
+            Some(2)
+        ));
+        assert!(!protected_regular_blocks_legacy_open(
+            &group_file,
+            &gmeta,
+            other_uid,
+            Some(0)
+        ));
+        assert!(!protected_regular_blocks_legacy_open(
+            &world_file,
+            &wmeta,
+            other_uid,
+            None
+        ));
+
+        // Real sticky world-writable `/tmp` (owned by uid 0 on Linux) vs a
+        // non-root file owned by `uid()` verifies protected_regular >= 1 logic
+        // end-to-end when running unprivileged.
+        let tmp_file = std::env::temp_dir().join(format!(
+            "irlume-preg-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::write(&tmp_file, b"").unwrap();
+        let tmp_meta = std::fs::metadata(&tmp_file).unwrap();
+        let tmp_parent = std::fs::metadata(tmp_file.parent().unwrap()).unwrap();
+        if tmp_parent.mode() & 0o1002 == 0o1002 && tmp_meta.uid() != tmp_parent.uid() {
+            assert!(protected_regular_blocks_legacy_open(
+                &tmp_file,
+                &tmp_meta,
+                tmp_parent.uid(),
+                Some(1)
+            ));
+            assert!(protected_regular_blocks_legacy_open(
+                &tmp_file,
+                &tmp_meta,
+                tmp_parent.uid(),
+                Some(2)
+            ));
+            assert!(!protected_regular_blocks_legacy_open(
+                &tmp_file,
+                &tmp_meta,
+                tmp_parent.uid(),
+                Some(0)
+            ));
+            assert!(!protected_regular_blocks_legacy_open(
+                &tmp_file,
+                &tmp_meta,
+                tmp_parent.uid(),
+                None
+            ));
+        }
+
+        // Non-blocking open detects an active F_WRLCK lease immediately with
+        // EWOULDBLOCK instead of blocking 45s on lease break.
+        let lease = LeaseHolder::new(&tmp_file);
+        let opath = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_file)
+            .unwrap();
+        let started = Instant::now();
+        let err = open_for_reading_nonblock(&opath)
+            .expect_err("O_NONBLOCK open must fail immediately on active F_WRLCK lease");
+        assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(lease);
+        let _ = std::fs::remove_file(&tmp_file);
     }
 }

@@ -284,6 +284,7 @@ fn nightly_update(origin: &InstallOrigin, check_only: bool) -> ExitCode {
 }
 
 /// How this irlume install got onto the system; decides the update channel.
+#[derive(Debug, PartialEq, Eq)]
 pub enum InstallOrigin {
     /// Fedora Copr repo, the recommended Fedora channel.
     Copr,
@@ -335,17 +336,165 @@ impl InstallOrigin {
     }
 }
 
-/// Detect the install origin. Cheap local probes only: the owning package
-/// manager, and for owned packages the repo it came from (dnf's `from_repo`,
-/// apt's policy table).
-pub fn install_origin() -> InstallOrigin {
-    use irlume_common::platform::{distro_family, DistroFamily};
-    match distro_family() {
+/// Outcome of querying the distro package manager for `irlume`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PkgQueryOutcome {
+    /// Query succeeded (exit 0) and confirmed `irlume` is installed.
+    Installed(String),
+    /// Package manager cleanly confirmed `irlume` is not installed.
+    Absent,
+    /// Query failed (missing binary, exec error, corrupt DB, or unexpected status).
+    Failed(String),
+}
+
+/// Classify raw `(exit_code, stdout, stderr)` from a `LC_ALL=C` package-manager
+/// query into installed, conclusively absent, or query failure so transient DB
+/// or command errors are never mistaken for a source installation.
+pub(crate) fn classify_pkg_query(
+    family: irlume_common::platform::DistroFamily,
+    raw: Result<(Option<i32>, String, String), String>,
+) -> PkgQueryOutcome {
+    use irlume_common::platform::DistroFamily;
+    let (code, stdout, stderr) = match raw {
+        Ok(parts) => parts,
+        Err(err) => return PkgQueryOutcome::Failed(err),
+    };
+    let detail = |tool: &str| {
+        let err_msg = stderr.trim();
+        let out_msg = stdout.trim();
+        let msg = if !err_msg.is_empty() {
+            err_msg
+        } else if !out_msg.is_empty() {
+            out_msg
+        } else {
+            "no diagnostic output"
+        };
+        match code {
+            Some(c) => format!("{tool} exited with status {c} ({msg})"),
+            None => format!("{tool} terminated by signal ({msg})"),
+        }
+    };
+    match family {
         DistroFamily::Fedora => {
-            if !cmd_ok(SystemCommand::Rpm, &["-q", "irlume"]) {
-                return InstallOrigin::Source;
+            if code == Some(0) {
+                PkgQueryOutcome::Installed(stdout)
+            } else if code == Some(1)
+                && stdout.contains("package irlume is not installed")
+                && !stderr.to_ascii_lowercase().contains("error:")
+            {
+                PkgQueryOutcome::Absent
+            } else {
+                PkgQueryOutcome::Failed(detail("rpm -q irlume"))
             }
-            let repo = cmd_stdout(
+        }
+        DistroFamily::Debian => {
+            if code == Some(0) {
+                if stdout.contains("ok installed") {
+                    PkgQueryOutcome::Installed(stdout)
+                } else if stdout.trim().ends_with("not-installed") {
+                    PkgQueryOutcome::Absent
+                } else {
+                    PkgQueryOutcome::Failed(format!(
+                        "dpkg-query reported non-clean package state '{}'",
+                        stdout.trim()
+                    ))
+                }
+            } else if code == Some(1) {
+                let lines: Vec<&str> = stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let has_not_found = lines
+                    .iter()
+                    .any(|l| l.contains("no packages found matching irlume"));
+                let has_other_error = lines.iter().any(|l| {
+                    l.starts_with("dpkg-query: error:")
+                        || l.to_ascii_lowercase().contains("parsing file")
+                });
+                if has_not_found && !has_other_error {
+                    PkgQueryOutcome::Absent
+                } else {
+                    PkgQueryOutcome::Failed(detail("dpkg-query"))
+                }
+            } else {
+                PkgQueryOutcome::Failed(detail("dpkg-query"))
+            }
+        }
+        DistroFamily::Arch => {
+            if code == Some(0) && !stdout.trim().is_empty() {
+                PkgQueryOutcome::Installed(stdout)
+            } else if code == Some(1) {
+                let lines: Vec<&str> = stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let has_not_found = lines.contains(&"error: package 'irlume' was not found");
+                let has_other_error = lines.iter().any(|l| {
+                    l.starts_with("error:") && *l != "error: package 'irlume' was not found"
+                });
+                if has_not_found && !has_other_error {
+                    PkgQueryOutcome::Absent
+                } else {
+                    PkgQueryOutcome::Failed(detail("pacman -Qq irlume"))
+                }
+            } else {
+                PkgQueryOutcome::Failed(detail("pacman -Qq irlume"))
+            }
+        }
+        DistroFamily::Other => PkgQueryOutcome::Absent,
+    }
+}
+
+/// Run a package-manager query under `LC_ALL=C` and capture exit status,
+/// stdout, and stderr without discarding failures.
+fn cmd_query_output(
+    prog: SystemCommand,
+    args: &[&str],
+) -> Result<(Option<i32>, String, String), String> {
+    let mut cmd =
+        system_command(prog).map_err(|e| format!("could not resolve {}: {e}", prog.basename()))?;
+    let out = cmd
+        .args(args)
+        .env("LC_ALL", "C")
+        .env_remove("LANGUAGE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {}: {e}", prog.basename()))?;
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// Detect the install origin conclusively, returning `Err` when the distro's
+/// package manager cannot be queried or reports an error instead of silently
+/// misclassifying the install as [`InstallOrigin::Source`].
+pub(crate) fn detect_install_origin() -> Result<InstallOrigin, String> {
+    use irlume_common::platform::distro_family;
+    detect_install_origin_with(distro_family(), cmd_query_output, cmd_stdout)
+}
+
+pub(crate) fn detect_install_origin_with<Q, S>(
+    family: irlume_common::platform::DistroFamily,
+    mut query: Q,
+    mut probe_stdout: S,
+) -> Result<InstallOrigin, String>
+where
+    Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
+    S: FnMut(SystemCommand, &[&str]) -> Option<String>,
+{
+    use irlume_common::platform::DistroFamily;
+    match family {
+        DistroFamily::Fedora => {
+            match classify_pkg_query(family, query(SystemCommand::Rpm, &["-q", "irlume"])) {
+                PkgQueryOutcome::Absent => return Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Failed(reason) => return Err(reason),
+                PkgQueryOutcome::Installed(_) => {}
+            }
+            let repo = probe_stdout(
                 SystemCommand::Dnf,
                 &[
                     "repoquery",
@@ -358,39 +507,54 @@ pub fn install_origin() -> InstallOrigin {
             .unwrap_or_default()
             .trim()
             .to_string();
-            if is_copr_repo(&repo) {
+            Ok(if is_copr_repo(&repo) {
                 InstallOrigin::Copr
             } else if is_nightly_copr_repo(&repo) {
                 InstallOrigin::CoprNightly
             } else {
                 InstallOrigin::LocalRpm(repo)
-            }
+            })
         }
         DistroFamily::Debian => {
-            let status = cmd_stdout(
-                SystemCommand::DpkgQuery,
-                &["-W", "-f", "${Status}", "irlume"],
-            )
-            .unwrap_or_default();
-            if !status.contains("ok installed") {
-                return InstallOrigin::Source;
+            match classify_pkg_query(
+                family,
+                query(
+                    SystemCommand::DpkgQuery,
+                    &["-W", "-f", "${Status}", "irlume"],
+                ),
+            ) {
+                PkgQueryOutcome::Absent => return Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Failed(reason) => return Err(reason),
+                PkgQueryOutcome::Installed(_) => {}
             }
             let policy =
-                cmd_stdout(SystemCommand::AptCache, &["policy", "irlume"]).unwrap_or_default();
-            match ppa_lane(&policy) {
+                probe_stdout(SystemCommand::AptCache, &["policy", "irlume"]).unwrap_or_default();
+            Ok(match ppa_lane(&policy) {
                 Some(PpaLane::Release) => InstallOrigin::Ppa,
                 Some(PpaLane::Nightly) => InstallOrigin::PpaNightly,
                 None => InstallOrigin::LocalDeb,
-            }
+            })
         }
         // `-Qq` resolves what a package provides and prints its own name, so
         // the AUR's irlume-git answers as itself (ADR-0037 §4).
-        DistroFamily::Arch => match cmd_stdout(SystemCommand::Pacman, &["-Qq", "irlume"]) {
-            Some(name) => arch_origin(&name),
-            None => InstallOrigin::Source,
-        },
-        DistroFamily::Other => InstallOrigin::Source,
+        DistroFamily::Arch => {
+            match classify_pkg_query(family, query(SystemCommand::Pacman, &["-Qq", "irlume"])) {
+                PkgQueryOutcome::Installed(name) => Ok(arch_origin(&name)),
+                PkgQueryOutcome::Absent => Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Failed(reason) => Err(reason),
+            }
+        }
+        DistroFamily::Other => Ok(InstallOrigin::Source),
     }
+}
+
+/// Detect the install origin. Cheap local probes only: the owning package
+/// manager, and for owned packages the repo it came from (dnf's `from_repo`,
+/// apt's policy table). Best-effort wrapper for non-destructive informational
+/// callers; destructive paths (such as `uninstall`) call
+/// [`detect_install_origin`] directly and refuse on query failure.
+pub fn install_origin() -> InstallOrigin {
+    detect_install_origin().unwrap_or(InstallOrigin::Source)
 }
 
 /// dnf5 `from_repo` for a Copr install looks like
@@ -1269,18 +1433,6 @@ fn installed_version_opt(
     pkg.map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-}
-
-fn cmd_ok(prog: SystemCommand, args: &[&str]) -> bool {
-    let Ok(mut cmd) = system_command(prog) else {
-        return false;
-    };
-    cmd.args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// [`cmd_stdout`] over an already-built `Command` (the #194 injection seam).
@@ -4963,5 +5115,115 @@ mod policy_tests {
         assert!(super::ort_on_disk(|p| {
             p == "/usr/local/share/irlume/onnxruntime/libonnxruntime.so"
         }));
+    }
+
+    #[test]
+    fn detect_install_origin_distinguishes_confirmed_absence_from_query_failures() {
+        use super::{detect_install_origin_with, InstallOrigin};
+        use irlume_common::platform::{DistroFamily, SystemCommand};
+
+        let no_stdout = |_cmd: SystemCommand, _args: &[&str]| None;
+
+        // Fedora: confirmed absent -> Source; rpmdb/exec failure -> Err.
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Fedora,
+                |_, _| Ok((
+                    Some(1),
+                    "package irlume is not installed\n".into(),
+                    String::new()
+                )),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::Source)
+        );
+        assert!(detect_install_origin_with(
+            DistroFamily::Fedora,
+            |_, _| Ok((
+                Some(1),
+                String::new(),
+                "error: cannot open Packages index using sqlite\n".into()
+            )),
+            no_stdout,
+        )
+        .is_err());
+        assert!(detect_install_origin_with(
+            DistroFamily::Fedora,
+            |_, _| Err("could not run rpm: ENOENT".into()),
+            no_stdout,
+        )
+        .is_err());
+
+        // Debian: confirmed absent -> Source; half-installed / dpkg error -> Err.
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Debian,
+                |_, _| Ok((
+                    Some(1),
+                    String::new(),
+                    "dpkg-query: no packages found matching irlume\n".into()
+                )),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::Source)
+        );
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Debian,
+                |_, _| Ok((Some(0), "unknown ok not-installed".into(), String::new())),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::Source)
+        );
+        assert!(detect_install_origin_with(
+            DistroFamily::Debian,
+            |_, _| Ok((Some(0), "install ok half-installed".into(), String::new())),
+            no_stdout,
+        )
+        .is_err());
+        assert!(detect_install_origin_with(
+            DistroFamily::Debian,
+            |_, _| Ok((
+                Some(2),
+                String::new(),
+                "dpkg-query: error: parsing file '/var/lib/dpkg/status'".into()
+            )),
+            no_stdout,
+        )
+        .is_err());
+
+        // Arch: confirmed absent (including benign warning) -> Source; alpm error -> Err.
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Arch,
+                |_, _| {
+                    Ok((
+                    Some(1),
+                    String::new(),
+                    "warning: config file /etc/pacman.conf, line 1\nerror: package 'irlume' was not found\n".into()
+                ))
+                },
+                no_stdout,
+            ),
+            Ok(InstallOrigin::Source)
+        );
+        assert_eq!(
+            detect_install_origin_with(
+                DistroFamily::Arch,
+                |_, _| Ok((Some(0), "irlume-git\n".into(), String::new())),
+                no_stdout,
+            ),
+            Ok(InstallOrigin::ArchGit)
+        );
+        assert!(detect_install_origin_with(
+            DistroFamily::Arch,
+            |_, _| Ok((
+                Some(1),
+                String::new(),
+                "error: failed to initialize alpm library\n".into()
+            )),
+            no_stdout,
+        )
+        .is_err());
     }
 }

@@ -133,9 +133,35 @@ fn report_strays(report: &mut crate::doctor_report::Report) -> bool {
          backups\n     from a manual install; safe to remove once you no longer need them):"
     );
     for p in &strays {
-        dout!(report, "       {p}");
+        dout!(report, "       {}", format_display_path(p));
     }
     true
+}
+
+/// Sanitize a filesystem path for doctor prose: keep ordinary safe path
+/// characters verbatim and escape control characters, whitespace, backticks,
+/// shell metacharacters, and non-ASCII characters so untrusted filenames
+/// (e.g. under `/usr/local/bin`) cannot inject forged doctor lines, terminal
+/// escape sequences, or misleading commands.
+fn format_display_path(path: &str) -> String {
+    let is_safe = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '+' | '@' | ':' | ',')
+    };
+    if path.chars().all(is_safe) {
+        return path.to_owned();
+    }
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(path.len() + 8);
+    for c in path.chars() {
+        if is_safe(c) {
+            out.push(c);
+        } else if c.is_ascii() {
+            let _ = write!(out, "\\x{:02x}", c as u32);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        }
+    }
+    out
 }
 
 /// Push every regular file in `dir` whose name starts with `prefix` but is not
@@ -238,9 +264,10 @@ fn report_overlay(report: &mut crate::doctor_report::Report, origin: &InstallOri
         return false;
     }
     for path in &modified {
+        let safe_path = format_display_path(path);
         dout!(
             report,
-            "[doctor] ⚠ {path} differs from the packaged file: a hand-installed build is\n     \
+            "[doctor] ⚠ {safe_path} differs from the packaged file: a hand-installed build is\n     \
              overlaying the package, and the next package update will silently replace it.\n     \
              Restore the packaged build with: {reinstall}"
         );
@@ -508,5 +535,30 @@ mod tests {
         assert!(overlaid_paths(line).is_empty());
         let nested = "S.5....T.    /opt/x/irlume\n";
         assert_eq!(overlaid_paths(nested), vec!["/opt/x/irlume"]);
+    }
+
+    #[test]
+    fn format_display_path_keeps_normal_paths_and_escapes_spoofing_chars() {
+        use super::format_display_path;
+        assert_eq!(
+            format_display_path("/usr/local/bin/irlume.rpm-0.5.0"),
+            "/usr/local/bin/irlume.rpm-0.5.0"
+        );
+        assert_eq!(
+            format_display_path("/usr/lib64/security/pam_irlume.so.bak"),
+            "/usr/lib64/security/pam_irlume.so.bak"
+        );
+        let hostile = "/usr/local/bin/irlume\n[doctor] \x1b[31m`rm -rf /`$(id);evil\u{202e}txt";
+        let escaped = format_display_path(hostile);
+        assert!(!escaped.contains('\n'), "newline leaked: {escaped}");
+        assert!(!escaped.contains('\x1b'), "ESC leaked: {escaped}");
+        assert!(!escaped.contains('`'), "backtick leaked: {escaped}");
+        assert!(!escaped.contains('$'), "dollar leaked: {escaped}");
+        assert!(!escaped.contains(';'), "semicolon leaked: {escaped}");
+        assert!(!escaped.contains('\u{202e}'), "BiDi RLO leaked: {escaped}");
+        assert!(escaped.contains("\\x0a"), "{escaped}");
+        assert!(escaped.contains("\\x1b"), "{escaped}");
+        assert!(escaped.contains("\\x60"), "{escaped}");
+        assert!(escaped.contains("\\u{202e}"), "{escaped}");
     }
 }

@@ -535,6 +535,30 @@ fn read_salt_at(path: &std::path::Path) -> Result<irlume_common::SecretBytes, Sa
     Ok(irlume_common::SecretBytes::new(raw))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnterUserAction {
+    DropPrivileges,
+    AlreadyTarget,
+    Reject,
+}
+
+fn classify_enter_user(
+    ruid: libc::uid_t,
+    euid: libc::uid_t,
+    rgid: libc::gid_t,
+    egid: libc::gid_t,
+    target_uid: libc::uid_t,
+    target_gid: libc::gid_t,
+) -> EnterUserAction {
+    if ruid == 0 && euid == 0 {
+        EnterUserAction::DropPrivileges
+    } else if ruid == target_uid && euid == target_uid && rgid == target_gid && egid == target_gid {
+        EnterUserAction::AlreadyTarget
+    } else {
+        EnterUserAction::Reject
+    }
+}
+
 fn enter_user(pw: &User) -> Result<(), String> {
     // SAFETY: these calls take no arguments and only return the process's IDs.
     let (ruid, euid, rgid, egid) = unsafe {
@@ -545,10 +569,10 @@ fn enter_user(pw: &User) -> Result<(), String> {
             libc::getegid(),
         )
     };
-    if ruid == 0 && euid == 0 && rgid == 0 && egid == 0 {
-        drop_privileges(pw)?;
-    } else if ruid != pw.uid || euid != pw.uid || rgid != pw.gid || egid != pw.gid {
-        return Err("mixed or wrong credentials".into());
+    match classify_enter_user(ruid, euid, rgid, egid, pw.uid, pw.gid) {
+        EnterUserAction::DropPrivileges => drop_privileges(pw)?,
+        EnterUserAction::AlreadyTarget => {}
+        EnterUserAction::Reject => return Err("mixed or wrong credentials".into()),
     }
     clear_capabilities()?;
     verify_credentials(pw)
@@ -1818,6 +1842,47 @@ mod tests {
         let non_utf8 = b"/home/al\xffce";
         let resolved = super::validate_home_dir(non_utf8, "alice").unwrap();
         assert_eq!(resolved.as_bytes(), non_utf8);
+    }
+
+    #[test]
+    fn enter_user_classification_drops_root_even_with_nonzero_gid() {
+        use super::{classify_enter_user, EnterUserAction};
+
+        assert_eq!(
+            classify_enter_user(0, 0, 0, 0, 1000, 1000),
+            EnterUserAction::DropPrivileges
+        );
+        // Root UID with target user's nonzero GID already set must still drop
+        // privileges cleanly instead of failing with mixed credentials.
+        assert_eq!(
+            classify_enter_user(0, 0, 1000, 1000, 1000, 1000),
+            EnterUserAction::DropPrivileges
+        );
+        assert_eq!(
+            classify_enter_user(0, 0, 0, 1000, 1000, 1000),
+            EnterUserAction::DropPrivileges
+        );
+        assert_eq!(
+            classify_enter_user(1000, 1000, 1000, 1000, 1000, 1000),
+            EnterUserAction::AlreadyTarget
+        );
+        // Mixed UIDs or wrong non-root credentials must be rejected.
+        assert_eq!(
+            classify_enter_user(0, 1000, 1000, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
+        assert_eq!(
+            classify_enter_user(1000, 0, 1000, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
+        assert_eq!(
+            classify_enter_user(1000, 1000, 0, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
+        assert_eq!(
+            classify_enter_user(1001, 1001, 1000, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
     }
 
     #[test]

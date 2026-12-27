@@ -30,10 +30,13 @@ use edgefirst_tflite::{Delegate, Interpreter, Library, Model, TensorType};
 /// Retains the verified [`crate::trusted_lib::TrustedLibrary`] descriptor for
 /// the lifetime of the process alongside the loaded [`Library`].
 ///
-/// `edgefirst_tflite::Library::from_path` records its path string and later
-/// calls `lib.reopen()` (for example from `Delegate::xnnpack`). Keeping the
-/// descriptor open guarantees `/proc/self/fd/<fd>` never becomes closed or
-/// recycled while the loaded runtime is live.
+/// Keeping `_trusted` open pins `/proc/self/fd/<fd>` for process lifetime so
+/// glibc's `link_map` never encounters a recycled FD number colliding with the
+/// initial descriptor-backed `dlopen`. Note that `edgefirst-tflite` 0.11.2's
+/// `Library::from_path` canonicalizes the stored path used by
+/// `Delegate::xnnpack`'s `pub(crate) fn reopen()`, and that resolved path has
+/// already been verified under root-owned non-writable ancestors by
+/// [`crate::trusted_lib::open_trusted_library_in`].
 #[derive(Debug)]
 struct LoadedTflite {
     library: Library,
@@ -76,9 +79,11 @@ pub enum TfliteUnavailable {
     /// The explicit override was set but did not load. Named separately
     /// because the fix ("your IRLUME_TFLITE_LIB points at a bad library")
     /// differs from "install the runtime".
-    #[error("IRLUME_TFLITE_LIB={path:?}: {source}")]
+    #[error("IRLUME_TFLITE_LIB={path:?}: {detail}")]
     OverrideFailed {
         path: PathBuf,
+        detail: String,
+        #[source]
         source: edgefirst_tflite::Error,
     },
     /// No override, and no packaged candidate loaded. Each attempt keeps its
@@ -149,19 +154,28 @@ fn load_override_in(
                 reason: err.message(),
             })?;
         let fd_path = trusted.fd_path();
-        let library =
-            Library::from_path(&fd_path).map_err(|source| TfliteUnavailable::OverrideFailed {
+        let library = Library::from_path(&fd_path).map_err(|source| {
+            let detail = source
+                .to_string()
+                .replace(&fd_path.display().to_string(), &path.display().to_string());
+            TfliteUnavailable::OverrideFailed {
                 path: path.to_path_buf(),
+                detail,
                 source,
-            })?;
+            }
+        })?;
         return Ok(LoadedTflite {
             library,
             _trusted: Some(trusted),
         });
     }
-    let library = Library::from_path(path).map_err(|source| TfliteUnavailable::OverrideFailed {
-        path: path.to_path_buf(),
-        source,
+    let library = Library::from_path(path).map_err(|source| {
+        let detail = source.to_string();
+        TfliteUnavailable::OverrideFailed {
+            path: path.to_path_buf(),
+            detail,
+            source,
+        }
     })?;
     Ok(LoadedTflite {
         library,
@@ -709,11 +723,16 @@ mod tests {
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Clean root-owned file passes the trust gate and reaches dlopen (OverrideFailed).
-        assert!(matches!(
-            load_override_in(root, &lib, Some(uid)),
-            Err(TfliteUnavailable::OverrideFailed { .. })
-        ));
+        // Clean root-owned file passes the trust gate and reaches dlopen
+        // (OverrideFailed), scrubbing /proc/self/fd/<fd> back to `lib`.
+        let err = load_override_in(root, &lib, Some(uid)).unwrap_err();
+        assert!(matches!(err, TfliteUnavailable::OverrideFailed { .. }));
+        let formatted = err.to_string();
+        assert!(!formatted.contains("/proc/self/fd/"), "{formatted}");
+        assert!(
+            formatted.contains(&lib.display().to_string()),
+            "{formatted}"
+        );
 
         // Unprivileged callers (None) bypass the root-only check and reach dlopen.
         std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o666)).unwrap();

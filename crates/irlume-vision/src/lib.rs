@@ -613,7 +613,36 @@ mod onnx {
         description: String,
     }
 
+    struct ProbeFailure {
+        message: String,
+        still_mapped: bool,
+    }
+
+    /// Close `handle` and report whether `name` remains mapped in the dynamic
+    /// linker afterward (for example because the DSO carries `DF_1_NODELETE`
+    /// or was already resident in-process).
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a live non-null handle returned by `libc::dlopen` that
+    /// has not yet been closed, and `name` must be a valid NUL-terminated C
+    /// string.
+    unsafe fn dlclose_and_check_resident(handle: *mut libc::c_void, name: &std::ffi::CStr) -> bool {
+        libc::dlclose(handle);
+        let check = libc::dlopen(name.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LOCAL);
+        if !check.is_null() {
+            libc::dlclose(check);
+            true
+        } else {
+            false
+        }
+    }
+
     fn probe_runtime(name: &std::ffi::CStr) -> Result<OrtIdentity, String> {
+        probe_runtime_detailed(name).map_err(|failure| failure.message)
+    }
+
+    fn probe_runtime_detailed(name: &std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure> {
         // SAFETY: dlopen/dlerror/dlsym/dlclose with valid NUL-terminated
         // strings; the handle is non-null when dlsym runs, retained on
         // success, and closed on the failures past it. The two OrtApiBase
@@ -629,7 +658,10 @@ mod onnx {
                 } else {
                     std::ffi::CStr::from_ptr(why).to_string_lossy().into_owned()
                 };
-                return Err(why);
+                return Err(ProbeFailure {
+                    message: why,
+                    still_mapped: false,
+                });
             }
             let sym = libc::dlsym(handle, c"OrtGetApiBase".as_ptr());
             if sym.is_null() {
@@ -637,12 +669,13 @@ mod onnx {
                 // used again. A future test exercising this path under
                 // LeakSanitizer will see that library's own initializer
                 // allocations; that is this close, not a defect in the probe.
-                libc::dlclose(handle);
-                return Err(
-                    "the library loads but exports no OrtGetApiBase; it is not an \
-                     ONNX Runtime"
+                let still_mapped = dlclose_and_check_resident(handle, name);
+                return Err(ProbeFailure {
+                    message: "the library loads but exports no OrtGetApiBase; it is not an \
+                              ONNX Runtime"
                         .to_string(),
-                );
+                    still_mapped,
+                });
             }
             // The FILE the loader mapped, not the soname it was asked for.
             // The two diverge exactly when it matters: on the #187 reporter's
@@ -671,16 +704,19 @@ mod onnx {
             let get_base: unsafe extern "system" fn() -> *const ort::sys::OrtApiBase =
                 std::mem::transmute(sym);
             let verdict = inspect_api_base(get_base());
-            if verdict.is_err() {
-                libc::dlclose(handle);
-            }
             match verdict {
                 Ok((version, build_info)) => Ok(OrtIdentity {
                     description: describe_runtime(&version, &mapped),
                     version,
                     build_info,
                 }),
-                Err(why) => Err(format!("{why} (the loader mapped {mapped})")),
+                Err(why) => {
+                    let still_mapped = dlclose_and_check_resident(handle, name);
+                    Err(ProbeFailure {
+                        message: format!("{why} (the loader mapped {mapped})"),
+                        still_mapped,
+                    })
+                }
             }
         }
     }
@@ -790,25 +826,27 @@ mod onnx {
     }
 
     /// Probe a verified ONNX Runtime descriptor and retain its
-    /// [`crate::trusted_lib::TrustedLibrary`] for process lifetime as soon as
-    /// `probe` succeeds.
+    /// [`crate::trusted_lib::TrustedLibrary`] for process lifetime whenever
+    /// the mapping remains resident in glibc (on success, or on a post-`dlopen`
+    /// failure where `dlclose` did not unload the DSO, such as `DF_1_NODELETE`
+    /// or an already-resident library).
     ///
-    /// Because [`probe_runtime`] intentionally keeps its `dlopen` handle open
-    /// for process lifetime, glibc retains the `/proc/self/fd/<N>` string in
-    /// `link_map->l_name` / `l_libname`. Closing FD `N` afterward lets a later
-    /// `open()` (such as `tflite_runtime()`) recycle FD `N`, causing glibc's
-    /// `dlopen("/proc/self/fd/N")` name lookup to return the already-loaded
-    /// ONNX Runtime handle instead of the newly opened library. Retaining the
-    /// winning descriptor keyed by `(dev, ino)` pins FD `N` forever, prevents
-    /// concurrent duplicate `/proc/self/fd/<N>` aliases for the same inode,
-    /// reuses the pinned FD across repeated probes without leaking descriptors,
-    /// and drops failing descriptors cleanly.
+    /// Because glibc retains the `/proc/self/fd/<N>` string in
+    /// `link_map->l_name` / `l_libname` for as long as the DSO stays mapped,
+    /// closing FD `N` afterward lets a later `open()` (such as
+    /// `tflite_runtime()`) recycle FD `N`, causing glibc's
+    /// `dlopen("/proc/self/fd/N")` name lookup to return the resident library
+    /// handle instead of the newly opened library. Retaining the descriptor
+    /// keyed by `(dev, ino)` pins FD `N` forever, prevents concurrent duplicate
+    /// `/proc/self/fd/<N>` aliases for the same inode, reuses the pinned FD
+    /// across repeated probes without leaking descriptors, and drops unmapped
+    /// failing descriptors cleanly.
     fn probe_and_retain_trusted_in(
         retained: &std::sync::Mutex<
             std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
         >,
         trusted: crate::trusted_lib::TrustedLibrary,
-        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, String>,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure>,
     ) -> Result<(std::path::PathBuf, OrtIdentity), (std::path::PathBuf, String)> {
         let key = trusted.dev_ino();
         let mut map = retained
@@ -827,7 +865,7 @@ mod onnx {
             drop(map);
             return match probe(&fd_cstr) {
                 Ok(identity) => Ok((fd_path, identity)),
-                Err(why) => Err((fd_path, why)),
+                Err(failure) => Err((fd_path, failure.message)),
             };
         }
         let fd_path = trusted.fd_path();
@@ -840,7 +878,12 @@ mod onnx {
                 map.insert(key, trusted);
                 Ok((fd_path, identity))
             }
-            Err(why) => Err((fd_path, why)),
+            Err(failure) => {
+                if failure.still_mapped {
+                    map.insert(key, trusted);
+                }
+                Err((fd_path, failure.message))
+            }
         }
     }
 
@@ -850,7 +893,7 @@ mod onnx {
         >,
         path: &std::path::Path,
         trusted: crate::trusted_lib::TrustedLibrary,
-        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, String>,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, ProbeFailure>,
         load: impl FnOnce(&std::path::Path) -> Result<OrtIdentity, String>,
     ) -> Result<OrtIdentity, String> {
         // Probe and retain `trusted` BEFORE calling `load` (`load_ort`) so that
@@ -882,7 +925,7 @@ mod onnx {
             retained_trusted_ort_libs(),
             path,
             trusted,
-            probe_runtime,
+            probe_runtime_detailed,
             load_ort,
         )
     }
@@ -891,7 +934,11 @@ mod onnx {
         path: &std::path::Path,
         trusted: crate::trusted_lib::TrustedLibrary,
     ) -> Result<OrtIdentity, String> {
-        match probe_and_retain_trusted_in(retained_trusted_ort_libs(), trusted, probe_runtime) {
+        match probe_and_retain_trusted_in(
+            retained_trusted_ort_libs(),
+            trusted,
+            probe_runtime_detailed,
+        ) {
             Ok((fd_path, mut identity)) => {
                 identity.description = scrub_fd_path(identity.description, &fd_path, path);
                 Ok(identity)
@@ -5346,18 +5393,54 @@ mod onnx {
 
             let cache = Mutex::new(HashMap::new());
 
-            // 1. A failed probe must NOT retain the descriptor in the cache.
+            // 1. An unmapped failed probe (dlopen failed or dlclose unloaded
+            // the DSO) must NOT retain the descriptor in the cache.
             let trusted_fail =
                 crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
             let (_, fail_msg) = probe_and_retain_trusted_in(&cache, trusted_fail, |_| {
-                Err("invalid ELF header".to_string())
+                Err(ProbeFailure {
+                    message: "invalid ELF header".to_string(),
+                    still_mapped: false,
+                })
             })
             .unwrap_err();
             assert_eq!(fail_msg, "invalid ELF header");
             assert!(
                 cache.lock().unwrap().is_empty(),
-                "failed probe must drop TrustedLibrary instead of leaking into cache"
+                "unmapped failed probe must drop TrustedLibrary instead of leaking into cache"
             );
+
+            // 1b. A failed probe whose DSO stayed resident after dlclose (e.g.
+            // DF_1_NODELETE or an already-resident library) MUST retain the
+            // descriptor so `/proc/self/fd/<N>` cannot be recycled.
+            let resident_cache = Mutex::new(HashMap::new());
+            let trusted_resident =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let resident_fd = trusted_resident.raw_fd();
+            let resident_key = trusted_resident.dev_ino();
+            let (_, resident_msg) =
+                probe_and_retain_trusted_in(&resident_cache, trusted_resident, |_| {
+                    Err(ProbeFailure {
+                        message: "exports no OrtGetApiBase".to_string(),
+                        still_mapped: true,
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(resident_msg, "exports no OrtGetApiBase");
+            assert_eq!(resident_cache.lock().unwrap().len(), 1);
+            assert_eq!(
+                resident_cache.lock().unwrap()[&resident_key].raw_fd(),
+                resident_fd
+            );
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(resident_fd, libc::F_GETFD) } >= 0);
+            let probe_after_resident = std::fs::File::open(&lib).unwrap();
+            assert_ne!(
+                probe_after_resident.as_raw_fd(),
+                resident_fd,
+                "FD retained after resident dlclose must not be recyclable"
+            );
+            drop(probe_after_resident);
 
             // 2. A successful probe retains the descriptor so its FD stays open
             // and cannot be recycled by a subsequent open().

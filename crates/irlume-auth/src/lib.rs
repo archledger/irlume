@@ -7223,6 +7223,18 @@ impl Engine {
         })
     }
 
+    /// Whether `assessment` is eligible for single-call RGB OFIQ/`Pose3D`
+    /// telemetry: strictly `Verdict::Live` with a finite settled RGB PAD score
+    /// (`self.vit_scores.len() >= VIT_PAD_VOTE_N`). Matches
+    /// [`Self::qualify_rgb_pad_evidence`] so PAD-pending samples (`0..3`),
+    /// `Unavailable`, `InferenceFailed`, `Pending`, `NotApplicable`, and
+    /// non-finite scores never invoke `FaceMesh` telemetry.
+    fn rgb_ofiq_eligible(&self, assessment: &Assessment) -> bool {
+        assessment.verdict == Verdict::Live
+            && matches!(assessment.rgb_pad, PadEvidence::Score(p) if p.is_finite())
+            && self.vit_scores.len() >= VIT_PAD_VOTE_N
+    }
+
     /// Compute strictly in-memory MIT BSI OFIQ quality covariates and optional
     /// `oDLT+LOST` 3D head pose on a materialized RGB frame. Reuses
     /// `rescue_mesh` when BlazeFace rescue already ran `FaceMesh`, otherwise
@@ -7798,7 +7810,7 @@ impl Engine {
                     .emb
                     .embed_tta(&align::align_to_arcface(&view, &image.face.landmarks)?)?;
                 self.check_request_active()?;
-                if assessment.verdict == Verdict::Live {
+                if self.rgb_ofiq_eligible(&assessment) {
                     assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
                         &view,
                         &image.face,
@@ -9974,7 +9986,7 @@ impl Engine {
                 rgb_for_ofiq
             }
         };
-        if assessment.verdict == Verdict::Live {
+        if self.rgb_ofiq_eligible(&assessment) {
             if let Some(rgb_image) = rgb_for_ofiq {
                 self.check_request_active()?;
                 let rgb_view = align::RgbView {
@@ -13351,6 +13363,12 @@ impl Engine {
                         ENROLL_MIN_LAPLACIAN_VAR
                     );
                     return Ok(None);
+                }
+                if irlume_common::dbglog::on() {
+                    if let Some(ref ofiq) = a.ofiq_quality {
+                        let line = format_ofiq_telemetry_log(ofiq, "saved");
+                        irlume_common::dlog!("[enroll] {line}");
+                    }
                 }
                 return Ok(Some(CapturedScan {
                     rgb: e.to_vec(),
@@ -24812,8 +24830,22 @@ mod engine_tests {
 
     #[test]
     fn deferred_pad_samples_do_not_populate_ofiq_until_materialized() {
+        struct RestoreVit<'a> {
+            engine: &'a mut Engine,
+            scores: Vec<f32>,
+        }
+        impl Drop for RestoreVit<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.scores);
+            }
+        }
         let _g = env_guard();
         let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let guard = RestoreVit {
+            engine: &mut s.engine,
+            scores: saved_vit,
+        };
         let (w, h) = (112u32, 112u32);
         let rgb = synthetic_ofiq_rgb(w, h);
         let now = std::time::Instant::now();
@@ -24821,7 +24853,7 @@ mod engine_tests {
             start: now,
             end: now,
         };
-        let deferred = s
+        let deferred = guard
             .engine
             .assess_rgb_only_view_deferred_with_half(rgb.clone(), w, h, captured, None, &())
             .expect("deferred RGB assessment");
@@ -24842,10 +24874,67 @@ mod engine_tests {
             rescue_mesh: None,
         };
 
-        // Non-Live spoof refusal must skip OFIQ telemetry.
+        // PAD-pending Live samples (vit_scores.len() < VIT_PAD_VOTE_N, i.e. 0..4)
+        // must skip FaceMesh/OFIQ telemetry completely.
+        for pending_len in [0, VIT_PAD_VOTE_N - 1] {
+            guard.engine.vit_scores = vec![0.2; pending_len];
+            let (_, mut pending_a) = pad_matching_fixture(0.2, false);
+            pending_a.embedding = None;
+            assert!(!guard.engine.rgb_ofiq_eligible(&pending_a));
+            let pending_out = guard
+                .engine
+                .materialize_pair_identity(
+                    DeferredAssessment {
+                        assessment: pending_a,
+                        identity: (Some(make_identity()), None),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    &(),
+                )
+                .expect("pending materialization");
+            assert!(
+                pending_out.ofiq_quality.is_none(),
+                "PAD-pending sample (len={pending_len}) must not populate ofiq_quality"
+            );
+        }
+
+        // Complete the 5-score window; non-score/non-finite/spoof cases must still skip OFIQ.
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
+        for bad_pad in [
+            PadEvidence::Unavailable,
+            PadEvidence::InferenceFailed,
+            PadEvidence::Pending,
+            PadEvidence::NotApplicable,
+            PadEvidence::Score(f32::NAN),
+        ] {
+            let (_, mut bad_a) = pad_matching_fixture(0.2, false);
+            bad_a.embedding = None;
+            bad_a.rgb_pad = bad_pad;
+            assert!(!guard.engine.rgb_ofiq_eligible(&bad_a));
+            let bad_out = guard
+                .engine
+                .materialize_pair_identity(
+                    DeferredAssessment {
+                        assessment: bad_a,
+                        identity: (Some(make_identity()), None),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    &(),
+                )
+                .expect("bad pad materialization");
+            assert!(
+                bad_out.ofiq_quality.is_none(),
+                "non-settled RGB PAD {bad_pad:?} must not populate ofiq_quality"
+            );
+        }
+
+        // Non-Live spoof refusal must skip OFIQ telemetry even with a full window.
         let (_, mut spoof_a) = pad_matching_fixture(0.95, true);
         spoof_a.embedding = None;
-        let spoof_out = s
+        assert!(!guard.engine.rgb_ofiq_eligible(&spoof_a));
+        let spoof_out = guard
             .engine
             .materialize_pair_identity(
                 DeferredAssessment {
@@ -24862,12 +24951,14 @@ mod engine_tests {
             "non-Live refusal must not populate ofiq_quality"
         );
 
-        // Live materialized RGB assessment populates ofiq_quality and emits
-        // privacy-bounded dlog! covariates only when debug logging is enabled.
+        // Settled Live materialized RGB assessment (complete 5-score window and
+        // finite Score) populates ofiq_quality and emits privacy-bounded dlog!
+        // covariates only when debug logging is enabled.
         let (_, mut live_a) = pad_matching_fixture(0.2, false);
         live_a.embedding = None;
+        assert!(guard.engine.rgb_ofiq_eligible(&live_a));
         let jout_before = irlume_common::journal_out::emitted_lines();
-        let live_out = s
+        let mut live_out = guard
             .engine
             .materialize_pair_identity(
                 DeferredAssessment {
@@ -24881,7 +24972,7 @@ mod engine_tests {
             .expect("live materialization");
         let q = live_out
             .ofiq_quality
-            .expect("materialized Live RGB assessment must populate ofiq_quality");
+            .expect("settled Live RGB assessment must populate ofiq_quality");
         assert!(q.luminance_mean_q <= 100);
         assert!(q.under_exposure_q <= 100);
         assert!(q.over_exposure_q <= 100);
@@ -24907,6 +24998,28 @@ mod engine_tests {
             );
         }
 
+        // Saved enrollment scan emits one privacy-bounded [enroll] OFIQ line
+        // when debug logging is enabled, without retaining raw RGB frames.
+        live_out.rgb_sharpness = Some(ENROLL_MIN_LAPLACIAN_VAR);
+        let enroll_jout_before = irlume_common::journal_out::emitted_lines();
+        let saved_scan = guard
+            .engine
+            .enrollment_scan_observed(live_out, false, None, None)
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(saved_scan.is_some(), "settled sharp live scan must admit");
+        assert_eq!(
+            irlume_common::journal_out::emitted_lines() - enroll_jout_before,
+            u64::from(irlume_common::dbglog::on())
+        );
+        let saved_line = format_ofiq_telemetry_log(&q, "saved");
+        assert!(saved_line.starts_with("ofiq(rgb): src=saved "));
+        for forbidden in ["embedding", "similarity", "cosine", "match", "score"] {
+            assert!(
+                !saved_line.to_ascii_lowercase().contains(forbidden),
+                "unexpected {forbidden} in: {saved_line}"
+            );
+        }
+
         // Framing guide (position_report) and deferred RGB assessment must
         // never invoke compute_rgb_ofiq_telemetry or mesh.landmarks.
         let src = include_str!("lib.rs");
@@ -24928,6 +25041,13 @@ mod engine_tests {
             .expect("end of assess_rgb_only_view_deferred_with_half");
         let def_body = &src[def_start..def_end];
         assert!(!def_body.contains("compute_rgb_ofiq_telemetry"));
+
+        // Both production materialization call sites must gate OFIQ on rgb_ofiq_eligible.
+        let prod = src.split("\nmod tests {").next().expect("production code");
+        assert_eq!(
+            prod.matches("self.rgb_ofiq_eligible(&assessment)").count(),
+            2
+        );
     }
 
     #[test]

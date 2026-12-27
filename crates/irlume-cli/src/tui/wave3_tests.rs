@@ -4011,6 +4011,40 @@ fn wave3_doctor_sheet_synthesizes_selinux_load_command() {
 }
 
 #[test]
+fn wave3_doctor_sheet_footer_renders_untruncated_esc_close() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let mut app = test_app();
+    app.doctor_sheet = Some(DoctorSheet::from_checks(
+        "alice",
+        vec![DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform",
+            state: DoctorState::Pass,
+            detail: Some("Arch Linux".into()),
+        })],
+    ));
+
+    let wide = draw_text_at(&app, 120, 40);
+    assert!(
+        wide.contains(
+            "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close"
+        ),
+        "120x40 DoctorSheet footer must render full untruncated hint:\n{wide}"
+    );
+    assert!(
+        wide.contains("Esc close") && !wide.contains("Esc clo…"),
+        "120x40 DoctorSheet footer must not clip Esc close:\n{wide}"
+    );
+
+    let narrow = draw_text_at(&app, 80, 24);
+    assert!(
+        narrow.contains("Esc close") && !narrow.contains("Esc clo…"),
+        "80x24 DoctorSheet footer must keep Esc close untruncated:\n{narrow}"
+    );
+}
+
+#[test]
 fn wave3_camera_diag_sheet_requests_structured_errors_with_legacy_fallback_and_renders_illumination_and_parked(
 ) {
     use irlume_common::{

@@ -814,7 +814,7 @@ impl App {
         self.drag_regions.borrow_mut().clear();
 
         let bounds = self.modal_bounds(f.area());
-        let rect = sheet_bounds(bounds, 92, 28);
+        let rect = sheet_bounds(bounds, 96, 28);
         let title = format!("Full Diagnostics ({})", printable(&sheet.user));
         let inner = render_sheet_frame(self, f, rect, &title, Some(Click::CloseSheet));
         if inner.width < 12 || inner.height < 4 {
@@ -1096,11 +1096,16 @@ impl App {
         }
 
         // Footer bar.
+        const FOOTER_FULL: &str = "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close";
+        const FOOTER_COMPACT: &str =
+            "↑↓ select · Enter expand · 1-3 filter · y copy · r re-run · Esc close";
+        let footer_text = if usize::from(footer_row.width) >= FOOTER_FULL.chars().count() {
+            FOOTER_FULL
+        } else {
+            FOOTER_COMPACT
+        };
         let footer = clip_line(
-            Line::from(Span::styled(
-                "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close",
-                theme.muted_style(),
-            )),
+            Line::from(Span::styled(footer_text, theme.muted_style())),
             usize::from(footer_row.width),
         );
         f.render_widget(Paragraph::new(footer), footer_row);

@@ -2986,3 +2986,177 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     );
     assert!(!obs4.env_overridden);
 }
+
+#[test]
+fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvRestoreGuard::capture(&[
+        "IRLUME_ENFORCE_BIOPOLICY",
+        "IRLUME_PRIVILEGED_FACE_CONSENT",
+    ]);
+    std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+    std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    let t0 = app.now();
+    let t_settings = t0 + Duration::from_secs(10);
+    let t_light = t0 + Duration::from_secs(15);
+    app.clock_override = Some(t_light);
+
+    // 1. Worker::Settings (Daemon) delivers daemon env overrides shadowing
+    //    saved settings.conf entries for EnforceBiopolicy and PrivilegedFaceConsent.
+    let mut daemon_snap = synthetic_settings_snapshot();
+    if let Some(obs) = daemon_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::EnforceBiopolicy.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.file_invalid = false;
+        obs.fail_closed = false;
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+    }
+    if let Some(obs) = daemon_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::PrivilegedFaceConsent.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("0".to_owned());
+        obs.file_value = Some("1".to_owned());
+        obs.file_invalid = true;
+        obs.fail_closed = true;
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
+    }
+    let gen = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx, rx) = mpsc::channel();
+    app.settings_load = Some(rx);
+    tx.send(SettingsPollOutcome {
+        generation: gen,
+        snapshot: daemon_snap,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: t_settings,
+    })
+    .unwrap();
+    app.poll();
+
+    // 2. Strictly newer Worker::Light ticks with matching overridden values.
+    let mut prefs = preference_fixture(false);
+    prefs.enforce_biopolicy = Some(true);
+    prefs.biopolicy_overridden = true;
+    prefs.privileged_face_consent = Some(false);
+    prefs.consent_overridden = true;
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light), None, None],
+    });
+
+    let bio = app.setting_observation(SettingKey::EnforceBiopolicy);
+    assert_eq!(bio.source, SettingSource::EnvOverride);
+    assert!(bio.env_overridden);
+    assert_eq!(bio.effective_value.as_deref(), Some("1"));
+    assert_eq!(
+        bio.file_value.as_deref(),
+        Some("0"),
+        "overridden EnforceBiopolicy must preserve saved settings.conf file_value after Worker::Light"
+    );
+
+    let consent = app.setting_observation(SettingKey::PrivilegedFaceConsent);
+    assert_eq!(consent.source, SettingSource::EnvOverride);
+    assert!(consent.env_overridden);
+    assert_eq!(consent.effective_value.as_deref(), Some("0"));
+    assert_eq!(
+        consent.file_value.as_deref(),
+        Some("1"),
+        "overridden PrivilegedFaceConsent must preserve saved settings.conf file_value after Worker::Light"
+    );
+    assert!(consent.file_invalid);
+    assert!(consent.fail_closed);
+
+    // 3. Selecting EnforceBiopolicy on SC_SETTINGS renders `enforce_biopolicy=0`
+    //    in the right-hand Inspector, never `(not set in settings.conf)`.
+    let bio_idx = app
+        .settings_section_keys()
+        .iter()
+        .position(|&k| k == SettingKey::EnforceBiopolicy)
+        .expect("EnforceBiopolicy row in Settings");
+    app.settings_sel = bio_idx;
+    let rendered = draw_text_at(&app, 140, 38);
+    assert!(
+        rendered.contains("enforce_biopolicy=0"),
+        "Inspector must show shadowed settings.conf value:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("(not set in settings.conf)"),
+        "Inspector must not claim shadowed entry is absent:\n{rendered}"
+    );
+
+    // 4. Non-Daemon settings_origin must NOT preserve stale snapshot file_value.
+    let t_settings2 = t0 + Duration::from_secs(20);
+    let t_light2 = t0 + Duration::from_secs(25);
+    app.clock_override = Some(t_light2);
+    let mut local_snap = synthetic_settings_snapshot();
+    if let Some(obs) = local_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::EnforceBiopolicy.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+    }
+    let gen2 = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx2, rx2) = mpsc::channel();
+    app.settings_load = Some(rx2);
+    tx2.send(SettingsPollOutcome {
+        generation: gen2,
+        snapshot: local_snap,
+        origin: SettingsOrigin::LocalDaemonUnavailable,
+        read_only: None,
+        observed_at: t_settings2,
+    })
+    .unwrap();
+    app.poll();
+
+    let mut prefs2 = preference_fixture(false);
+    prefs2.enforce_biopolicy = Some(true);
+    prefs2.biopolicy_overridden = true;
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs2),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light2), None, None],
+    });
+    let bio_local = app.setting_observation(SettingKey::EnforceBiopolicy);
+    assert_eq!(
+        bio_local.file_value, None,
+        "non-Daemon settings_origin must not preserve stale file_value on overridden EnforceBiopolicy"
+    );
+}

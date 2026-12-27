@@ -655,10 +655,13 @@ impl App {
             // `PreferencesState` cannot distinguish:
             // 1. An explicit default-valued entry saved in `settings.conf`
             //    (e.g. `privileged_face_consent=1` or `forbid_external_cameras=0`)
-            //    from an unset built-in default; or
+            //    from an unset built-in default;
             // 2. A daemon `EnvOverride` on `ForbidExternalCameras` (since
             //    `PreferencesState` carries no override flag or `active_env_var`
-            //    for `IRLUME_CAMERA_REQUIRE_FIXED` / `IRLUME_FORBID_EXTERNAL_CAMERAS`).
+            //    for `IRLUME_CAMERA_REQUIRE_FIXED` / `IRLUME_FORBID_EXTERNAL_CAMERAS`); or
+            // 3. The underlying shadowed `settings.conf` value (`file_value`,
+            //    `file_invalid`, `fail_closed`) when `PrivilegedFaceConsent` or
+            //    `EnforceBiopolicy` is overridden by a daemon env var.
             // When the fresh effective value still matches `settings_snapshot`,
             // preserve the snapshot's richer provenance instead of clobbering it.
             if let Some(snap_obs) = self
@@ -674,6 +677,18 @@ impl App {
                     obs.source = SettingSource::EnvOverride;
                     obs.env_overridden = snap_obs.env_overridden;
                     obs.active_env_var = snap_obs.active_env_var.clone();
+                    obs.file_value = snap_obs.file_value.clone();
+                    obs.file_invalid = snap_obs.file_invalid;
+                    obs.fail_closed = snap_obs.fail_closed;
+                } else if obs.env_overridden
+                    && matches!(
+                        key,
+                        SettingKey::PrivilegedFaceConsent | SettingKey::EnforceBiopolicy
+                    )
+                    && self.settings_origin == Some(SettingsOrigin::Daemon)
+                    && snap_obs.source == SettingSource::EnvOverride
+                    && snap_obs.effective_value == obs.effective_value
+                {
                     obs.file_value = snap_obs.file_value.clone();
                     obs.file_invalid = snap_obs.file_invalid;
                     obs.fail_closed = snap_obs.fail_closed;

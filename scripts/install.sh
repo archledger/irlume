@@ -195,6 +195,7 @@ on_exit() {
     fi
   fi
   if [ -n "${job_report:-}" ]; then rm -f "$job_report" || true; fi
+  if [ -n "${ppa_index:-}" ]; then rm -f "$ppa_index" || true; ppa_index=""; fi
   if [ "$rc" -ne 0 ]; then report_block || true; fi
   exit "$rc"
 }
@@ -444,6 +445,13 @@ fetch_verified() {
   if [ -z "$tmp" ]; then
     auto_tmp=1
     tmp="$(mktemp -d)" || die "could not create a temporary directory for the download."
+    case "$tmp" in
+      /*) ;;
+      *)
+        tmp="$(cd -- "$tmp" && pwd)" \
+          || die "could not resolve the temporary download directory."
+        ;;
+    esac
   fi
   fetch_sums "$tmp"
   # Anchored patterns: a future .sig/.sha256 sibling must never be selected
@@ -489,6 +497,18 @@ fetch_release() {
     printf '\033[1;31m[irlume]\033[0m %s\n' "could not create a temporary directory for the download." >&2
     return 1
   }
+  case "$download_dir" in
+    /*) ;;
+    *)
+      if ! abs_download_dir="$(cd -- "$download_dir" && pwd)"; then
+        rm -rf -- "$download_dir" 2>/dev/null || true
+        download_dir=""
+        printf '\033[1;31m[irlume]\033[0m %s\n' "could not resolve the temporary download directory." >&2
+        return 1
+      fi
+      download_dir="$abs_download_dir"
+      ;;
+  esac
   fetch_done="${download_dir}/.fetch-complete"
   fetch_job_report="${download_dir}/.fetch-jobs"
   fetch_rc=0
@@ -519,6 +539,11 @@ fetch_release() {
 # --- Channel-resilience helpers ---------------------------------------------
 # The release lane is the fallback for every distro lane. Guards make the
 # fallback upgrade-only: no downgrade, no flip-flop when a lane recovers.
+
+deb_status_from_query() {
+  printf '%s\n' "$1" \
+    | awk -F '\t' 'NR == 1 && NF == 2 && $1 != "" { s = $1 } END { if (NR == 1 && s != "") print s }'
+}
 
 deb_version_from_query() {
   printf '%s\n' "$1" \
@@ -580,6 +605,7 @@ install_verified() {
 }
 
 install_deb_release() {
+  deb_recover="${1:-}"
   # The archive's lists must be present for the .deb's dependencies
   # (libtss2-tctildr0 and friends come from the Ubuntu repositories), so
   # refresh what this machine already has configured - never the unserved
@@ -592,16 +618,44 @@ install_deb_release() {
   [ -n "$cand" ] || die "could not parse the release .deb filename: $(basename "$deb")"
   deb_query_rc=0
   deb_query_out="$(dpkg-query -W -f '${Status}\t${Version}\n' irlume 2>/dev/null)" || deb_query_rc=$?
+  deb_status=""
+  have=""
   case "$deb_query_rc" in
-    0) have="$(deb_version_from_query "$deb_query_out")" ;;
-    1) have="" ;;
-    *) die "could not query installed Debian package state via dpkg-query (exit ${deb_query_rc})." ;;
+    0)
+      deb_status="$(deb_status_from_query "$deb_query_out")"
+      [ -n "$deb_status" ] || die "could not parse installed Debian package state from dpkg-query."
+      have="$(deb_version_from_query "$deb_query_out")"
+      ;;
+    1)
+      deb_status=""
+      have=""
+      ;;
+    *)
+      die "could not query installed Debian package state via dpkg-query (exit ${deb_query_rc})."
+      ;;
   esac
   if ! should_install_deb "$cand" "$have"; then
     say "release .deb ${cand} is not newer than the installed ${have}; already current."
     download_dir=""
     rm -rf "$(dirname "$deb")"
     return 0
+  fi
+  if [ "$deb_status" = "hold ok installed" ]; then
+    die "irlume ${have} is held by apt/dpkg; refusing automatic upgrade to ${cand}. Unhold it first with: sudo apt-mark unhold irlume"
+  fi
+  if [ "$deb_recover" = "recover" ]; then
+    # Restrict destructive recovery strictly to explicitly recognized broken
+    # installation states, and only after the verified replacement .deb is
+    # already on disk. Never purge residual config-files, healthy or held
+    # packages, or failed/empty dpkg-query results.
+    case "$deb_status" in
+      "install ok half-installed"|"install reinstreq half-installed"|\
+      "install ok half-configured"|"install reinstreq half-configured"|\
+      "install ok unpacked"|"install reinstreq unpacked")
+        warn "cleaning up broken Debian package state (${deb_status}) before installing verified .deb."
+        $SUDO apt-get purge -y irlume >/dev/null 2>&1 || true
+        ;;
+    esac
   fi
   install_verified apt-get install -y "$deb"
 }
@@ -698,14 +752,14 @@ update_from_release() {
 # way: a machine the PPA does not serve must not be left a source apt cannot
 # use.
 ppa_serves() {
-  index="$(mktemp)"
+  ppa_index="$(mktemp)"
   answer=2
   curl_status=0
-  http_status=$(curl -fsS --max-time 15 -w '%{http_code}' -o "$index" \
+  http_status=$(curl -fsS --max-time 15 -w '%{http_code}' -o "$ppa_index" \
       "https://ppa.launchpadcontent.net/${REPO}/ubuntu/dists/$1/main/binary-amd64/Packages.gz" 2>/dev/null) || curl_status=$?
   if [ "$curl_status" -eq 0 ]; then
-    if gzip -t "$index" 2>/dev/null; then
-      if gzip -dc "$index" | grep -qx 'Package: irlume'; then answer=0; else answer=1; fi
+    if gzip -t "$ppa_index" 2>/dev/null; then
+      if gzip -dc "$ppa_index" | grep -qx 'Package: irlume'; then answer=0; else answer=1; fi
     fi
   elif [ "$curl_status" -eq 22 ]; then
     # A reported 404 is the PPA itself saying the series is absent. A reported
@@ -717,7 +771,8 @@ ppa_serves() {
       answer=1
     fi
   fi
-  rm -f "$index"
+  rm -f "$ppa_index"
+  ppa_index=""
   return "$answer"
 }
 
@@ -730,6 +785,7 @@ main() {
   fetch_result=""
   fetch_done=""
   fetch_job_report=""
+  ppa_index=""
   # Next, so every later ordinary exit runs it. A $(...) subshell does not.
   trap on_exit EXIT
   # Route signals through it too. install_verified resets dispositions only
@@ -797,16 +853,7 @@ main() {
       say "installed from the signed PPA."
     else
       warn "PPA path unavailable (outage or no add-apt-repository); using the checksum-verified .deb."
-      # Only a HALF-CONFIGURED package can block the .deb; a working install
-      # must never be purged (the guard below needs its version, and purging a
-      # PAM-facing package on a network blip is exactly the churn the
-      # upgrade-only promise exists to prevent).
-      status="$(dpkg-query -W -f '${Status}' irlume 2>/dev/null || true)"
-      case "$status" in
-        "install ok installed"|"hold ok installed") : ;;  # healthy: leave it; guard compares versions
-        *) $SUDO apt-get purge -y irlume >/dev/null 2>&1 || true ;;
-      esac
-      install_deb_release
+      install_deb_release recover
     fi
   else
     case "$family" in

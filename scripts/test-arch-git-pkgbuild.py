@@ -186,8 +186,9 @@ class ArchGitRecipe(unittest.TestCase):
                             )
 
     def test_build_binds_cargo_target_dir_over_inherited_override(self) -> None:
-        # An externally inherited CARGO_TARGET_DIR must not redirect cargo build
-        # while package_* collects stale binaries from $srcdir/irlume/target/release.
+        # Externally inherited CARGO_TARGET_DIR and CARGO_BUILD_TARGET must not
+        # redirect cargo build while package_* collects stale flat target/release/
+        # binaries. Both build() and package_* use target/x86_64-unknown-linux-gnu/release.
         for recipe, pkg_fn in ((RELEASE, "package_irlume"), (NIGHTLY, "package_irlume-git")):
             with self.subTest(nightly=recipe == NIGHTLY), tempfile.TemporaryDirectory() as tmp:
                 srcdir = Path(tmp) / "src"
@@ -199,8 +200,15 @@ class ArchGitRecipe(unittest.TestCase):
                 stub = (
                     'cargo() {\n'
                     '  printf "TARGET=%s\\n" "${CARGO_TARGET_DIR-<unset>}"\n'
-                    '  mkdir -p "$CARGO_TARGET_DIR/release"\n'
-                    '  printf "fresh\\n" > "$CARGO_TARGET_DIR/release/irlumed"\n'
+                    '  printf "ARGS=%s\\n" "$*"\n'
+                    '  local triple="${CARGO_BUILD_TARGET:-}" prev="" arg\n'
+                    '  for arg in "$@"; do\n'
+                    '    if [[ "$prev" == "--target" ]]; then triple="$arg"; prev="";\n'
+                    '    elif [[ "$arg" == "--target" ]]; then prev="--target"; fi\n'
+                    '  done\n'
+                    '  local outdir="$CARGO_TARGET_DIR/${triple:+$triple/}release"\n'
+                    '  mkdir -p "$outdir"\n'
+                    '  printf "fresh\\n" > "$outdir/irlumed"\n'
                     '}\n'
                     "cmake() { :; }\n"
                 )
@@ -211,15 +219,39 @@ class ArchGitRecipe(unittest.TestCase):
                         "PATH": os.environ.get("PATH", ""),
                         "HOME": tmp,
                         "CARGO_TARGET_DIR": str(external),
+                        "CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu",
                     },
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, f"TARGET={checkout / 'target'}\n")
-                self.assertEqual((stale / "irlumed").read_text(), "fresh\n")
+                self.assertIn(f"TARGET={checkout / 'target'}\n", result.stdout)
+                self.assertIn("--target x86_64-unknown-linux-gnu", result.stdout)
+                self.assertEqual(
+                    (checkout / "target/x86_64-unknown-linux-gnu/release/irlumed").read_text(),
+                    "fresh\n",
+                )
+                self.assertEqual((stale / "irlumed").read_text(), "stale\n")
                 self.assertFalse(external.exists())
-                # Confirm package_* collects from that same relative target/release tree.
-                self.assertIn('install -Dm0755 target/release/irlumed ', function(recipe, pkg_fn))
+                # Confirm package_* collects from that same explicit target tree.
+                self.assertIn(
+                    'install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlumed ',
+                    function(recipe, pkg_fn),
+                )
+
+                # An incompatible CARGO_BUILD_TARGET must fail before invoking cargo.
+                bad = subprocess.run(
+                    ["bash", "-ec", 'source /dev/stdin; build', "bash"],
+                    input=stub + f"srcdir={shlex.quote(str(srcdir))}\n" + recipe,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "HOME": tmp,
+                        "CARGO_BUILD_TARGET": "aarch64-unknown-linux-gnu",
+                    },
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("unsupported CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu", bad.stderr)
+                self.assertEqual(bad.stdout, "")
 
     def test_only_nightly_accepts_litert_opt_in(self) -> None:
         for recipe, capable, expected_options in (

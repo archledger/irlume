@@ -29,6 +29,7 @@ SHIM_BODY = r'''
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 log_path = Path(os.environ["TEST_CALLS"])
@@ -41,11 +42,57 @@ log_path.write_text(json.dumps(calls))
 state_path = Path(os.environ["TEST_STATE"])
 state = json.loads(state_path.read_text())
 rc = 0
+
+
+def spawn_detached(exe: str) -> str:
+    proc = subprocess.Popen(
+        [exe, "60"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+    return str(proc.pid)
+
+
+def resolve_pid_token(token: str) -> str:
+    if token == "auto":
+        if not state.get("daemon_pid"):
+            state["daemon_pid"] = spawn_detached("/usr/local/bin/irlumed")
+        return state["daemon_pid"]
+    if token == "executor":
+        if not state.get("executor_pid"):
+            state["executor_pid"] = spawn_detached("/usr/local/libexec/systemd-executor")
+        return state["executor_pid"]
+    if token == "systemd":
+        if not state.get("systemd_pid"):
+            state["systemd_pid"] = spawn_detached("/usr/local/libexec/systemd")
+        return state["systemd_pid"]
+    if token == "executor_deleted":
+        if not state.get("executor_deleted_pid"):
+            import shutil
+            tmp_exe = Path("/tmp/systemd-executor")
+            shutil.copy2("/usr/local/libexec/systemd-executor", tmp_exe)
+            tmp_exe.chmod(0o755)
+            state["executor_deleted_pid"] = spawn_detached(str(tmp_exe))
+            tmp_exe.unlink()
+        return state["executor_deleted_pid"]
+    return token
+
+
 if name == "systemctl":
     if args == ["is-active", "--quiet", "irlumed.service"]:
         rc = 0 if state["active"] else 3
     elif args == ["is-active", "irlumed.service"]:
-        if state["active"]:
+        aseq = state.get("active_sequence")
+        if aseq:
+            aidx = state.get("active_index", 0)
+            st = aseq[min(aidx, len(aseq) - 1)]
+            state["active_index"] = aidx + 1
+            print(st)
+            rc = 0 if st == "active" else 3
+        elif state["active"]:
             print("active")
         else:
             print("inactive")
@@ -58,13 +105,24 @@ if name == "systemctl":
     elif args == ["restart", "irlumed.service"]:
         state["active"] = True
         state["restarts"] += 1
+        state["daemon_pid"] = ""
     elif args == ["show", "-p", "MainPID", "--value", "irlumed.service"]:
-        print(state.get("main_pid", "0"))
+        if state.get("show_fails", False):
+            rc = 1
+        else:
+            seq = state.get("main_pid_sequence")
+            if seq:
+                idx = state.get("show_index", 0)
+                token = seq[min(idx, len(seq) - 1)]
+                state["show_index"] = idx + 1
+            else:
+                token = state.get("main_pid", "auto")
+            print(resolve_pid_token(token))
     elif args == ["daemon-reload"]:
         state["reloads"] += 1
     else:
         rc = 99
-elif name in ("systemd-tmpfiles", "apparmor_parser", "journalctl"):
+elif name in ("systemd-tmpfiles", "apparmor_parser", "journalctl", "sleep"):
     pass
 else:
     rc = 99
@@ -194,9 +252,14 @@ class InstallHostTests(unittest.TestCase):
         (repo / "cameras.d/README.md").write_text("docs\n")
         (repo / "cameras.d/04f2-b6bf.toml").write_text("schema_version = 1\n")
         (repo / "target/release/examples").mkdir(parents=True)
+        real_sleep = shutil.which("sleep")
+        assert real_sleep is not None, "sleep executable required for MainPID exe fixture"
         for name in BINS:
             p = repo / "target/release" / name
-            p.write_bytes(f"synthetic {name}\n".encode())
+            if name == "irlumed":
+                shutil.copy2(real_sleep, p)
+            else:
+                p.write_bytes(f"synthetic {name}\n".encode())
             p.chmod(0o755)
         probe = repo / "target/release/examples/tflite_runtime_probe"
         probe.write_text("#!/bin/sh\nexit 1\n")
@@ -214,11 +277,21 @@ class InstallHostTests(unittest.TestCase):
         ort_symlink: bool = False,
         model_symlink: bool = False,
         dest_symlink: str | None = None,
-        main_pid: str = "0",
+        main_pid: str = "auto",
+        main_pid_sequence: list[str] | None = None,
+        active_sequence: list[str] | None = None,
+        show_fails: bool = False,
         with_companion_ort: bool = True,
         existing_unit_state_dir: str | None = None,
+        existing_unit_text: str | None = None,
+        existing_unit_rel: str = "etc/systemd/system/irlumed.service",
+        dropin_files: dict[str, str] | None = None,
+        env_files: dict[str, str] | None = None,
         populate_legacy_state: bool = False,
+        legacy_files: dict[str, str] | None = None,
         populate_var_lib_state: bool = False,
+        var_lib_files: dict[str, str] | None = None,
+        ort_mode: str = "external",
     ):
         temp = tempfile.TemporaryDirectory(prefix="irlume-install-host-")
         self.addCleanup(temp.cleanup)
@@ -252,6 +325,7 @@ class InstallHostTests(unittest.TestCase):
             "etc/pam.d",
             "etc/apparmor.d",
             "usr/local/bin",
+            "usr/local/libexec",
             "usr/local/share",
             "usr/libexec",
             "usr/share/polkit-1/actions",
@@ -264,6 +338,30 @@ class InstallHostTests(unittest.TestCase):
             (fs / rel).mkdir(parents=True, exist_ok=True)
         (fs / "usr/lib64/security/pam_permit.so").write_bytes(b"synthetic pam_permit\n")
         (fs / "sys-aa/enabled").write_text("Y\n" if apparmor_enabled else "N\n")
+        real_sleep = shutil.which("sleep")
+        assert real_sleep is not None
+        shutil.copy2(real_sleep, fs / "usr/local/libexec/systemd-executor")
+        (fs / "usr/local/libexec/systemd-executor").chmod(0o755)
+        shutil.copy2(real_sleep, fs / "usr/local/libexec/systemd")
+        (fs / "usr/local/libexec/systemd").chmod(0o755)
+
+        if ort_mode == "inplace":
+            staged_dir = fs / "usr/local/share/irlume/onnxruntime"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            (staged_dir / "libonnxruntime.so").write_bytes(b"synthetic onnxruntime\n")
+            if with_companion_ort:
+                (staged_dir / "libonnxruntime_providers_shared.so").write_bytes(b"synthetic providers\n")
+            ort_arg = Path("/usr/local/share/irlume/onnxruntime/libonnxruntime.so")
+        elif ort_mode == "hardlink":
+            staged_dir = fs / "usr/local/share/irlume/onnxruntime"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            staged_ort = staged_dir / "libonnxruntime.so"
+            os.link(ort_real, staged_ort)
+            if with_companion_ort:
+                os.link(
+                    ort_dir / "libonnxruntime_providers_shared.so",
+                    staged_dir / "libonnxruntime_providers_shared.so",
+                )
 
         if dest_symlink == "usr_local_share_irlume":
             (fs / "usr/local/share/irlume").symlink_to(root)
@@ -275,14 +373,42 @@ class InstallHostTests(unittest.TestCase):
             legacy_dir.mkdir(parents=True, exist_ok=True)
             if populate_legacy_state:
                 (legacy_dir / "profiles.json").write_text('{"profiles":[]}\n')
-            (fs / "etc/systemd/system/irlumed.service").write_text(
-                "[Unit]\nDescription=legacy irlumed\n[Service]\n"
-                f'Environment="IRLUME_STATE_DIR={legacy_dir}"\n'
-                "ExecStart=/usr/local/bin/irlumed\n"
-            )
+            if legacy_files:
+                for rel_name, content in legacy_files.items():
+                    dest_p = legacy_dir / rel_name
+                    dest_p.parent.mkdir(parents=True, exist_ok=True)
+                    dest_p.write_text(content)
+            if existing_unit_text is None:
+                unit_target = fs / existing_unit_rel
+                unit_target.parent.mkdir(parents=True, exist_ok=True)
+                unit_target.write_text(
+                    "[Unit]\nDescription=legacy irlumed\n[Service]\n"
+                    f'Environment="IRLUME_STATE_DIR={legacy_dir}"\n'
+                    "ExecStart=/usr/local/bin/irlumed\n"
+                )
+        if existing_unit_text is not None:
+            unit_target = fs / existing_unit_rel
+            unit_target.parent.mkdir(parents=True, exist_ok=True)
+            unit_target.write_text(existing_unit_text.format(root=root))
+        if dropin_files:
+            dropin_dir = fs / "etc/systemd/system/irlumed.service.d"
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            for fname, content in dropin_files.items():
+                (dropin_dir / fname).write_text(content.format(root=root))
+        if env_files:
+            for rel_name, content in env_files.items():
+                ef = root / rel_name
+                ef.parent.mkdir(parents=True, exist_ok=True)
+                ef.write_text(content.format(root=root))
         if populate_var_lib_state:
             (fs / "var/lib/irlume").mkdir(parents=True, exist_ok=True)
             (fs / "var/lib/irlume/profiles.json").write_text('{"profiles":[]}\n')
+        if var_lib_files:
+            (fs / "var/lib/irlume").mkdir(parents=True, exist_ok=True)
+            for rel_name, content in var_lib_files.items():
+                dest_p = fs / "var/lib/irlume" / rel_name
+                dest_p.parent.mkdir(parents=True, exist_ok=True)
+                dest_p.write_text(content)
 
         calls_path = root / "calls.json"
         state_path = root / "state.json"
@@ -294,6 +420,11 @@ class InstallHostTests(unittest.TestCase):
                     "restarts": 0,
                     "reloads": 0,
                     "main_pid": main_pid,
+                    "main_pid_sequence": main_pid_sequence,
+                    "active_sequence": active_sequence,
+                    "show_fails": show_fails,
+                    "show_index": 0,
+                    "active_index": 0,
                 }
             )
         )
@@ -301,6 +432,9 @@ class InstallHostTests(unittest.TestCase):
             shim = fs / "shims" / cmd
             shim.write_text(f"#!{sys.executable}\n{SHIM_BODY}")
             shim.chmod(0o755)
+        sleep_shim = fs / "shims" / "sleep"
+        sleep_shim.write_text("#!/bin/sh\nexit 0\n")
+        sleep_shim.chmod(0o755)
 
         bwrap_cmd = _build_bwrap_sandbox(root, fs) + [
             "bash", str(repo / "scripts/install-host.sh"), "--ort", str(ort_arg),
@@ -471,6 +605,285 @@ class InstallHostTests(unittest.TestCase):
         )
         self.assertEqual(state_ok["restarts"], 1)
         self.assertIn(["systemctl", "daemon-reload"], calls_ok)
+
+    def test_legacy_state_guard_handles_multi_assignment_dropins_envfile_and_marker_only_dest(self):
+        # Multi-assignment Environment= line must not slip past the guard.
+        proc_multi, _, calls_multi, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-multi",
+            populate_legacy_state=True,
+            existing_unit_text=(
+                "[Unit]\nDescription=legacy\n[Service]\n"
+                'Environment="IRLUME_LOG=debug" "IRLUME_STATE_DIR={root}/legacy-multi"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertNotEqual(proc_multi.returncode, 0)
+        self.assertIn("would be stranded", proc_multi.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_multi)
+
+        # Systemd drop-in overriding IRLUME_STATE_DIR must not slip past the guard.
+        proc_dropin, _, calls_dropin, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-dropin",
+            populate_legacy_state=True,
+            existing_unit_text="[Service]\nExecStart=/usr/local/bin/irlumed\n",
+            dropin_files={
+                "10-state.conf": '[Service]\nEnvironment="IRLUME_STATE_DIR={root}/legacy-dropin"\n',
+            },
+        )
+        self.assertNotEqual(proc_dropin.returncode, 0)
+        self.assertIn("would be stranded", proc_dropin.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_dropin)
+
+        # EnvironmentFile= supplying IRLUME_STATE_DIR must not slip past the guard.
+        proc_envf, _, calls_envf, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-envfile",
+            populate_legacy_state=True,
+            existing_unit_text="[Service]\nEnvironmentFile={root}/irlume.env\nExecStart=/usr/local/bin/irlumed\n",
+            env_files={"irlume.env": 'IRLUME_STATE_DIR="{root}/legacy-envfile"\n'},
+        )
+        self.assertNotEqual(proc_envf.returncode, 0)
+        self.assertIn("would be stranded", proc_envf.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_envf)
+
+        # Destination containing ONLY .reconcile-timer-armed is NOT migrated state.
+        proc_marker, _, calls_marker, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-marker",
+            populate_legacy_state=True,
+            populate_var_lib_state=False,
+            var_lib_files={".reconcile-timer-armed": ""},
+        )
+        self.assertNotEqual(proc_marker.returncode, 0)
+        self.assertIn("would be stranded", proc_marker.stderr)
+        self.assertIn("profiles.json", proc_marker.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_marker)
+
+        # Partial migration (missing keyring dir or missing file inside keyring/) must refuse.
+        proc_partial, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-partial",
+            legacy_files={"profiles.json": '{"profiles":[]}\n', "keyring/alice.sealed": "sealed\n"},
+            var_lib_files={"profiles.json": '{"profiles":[]}\n', ".reconcile-timer-armed": ""},
+        )
+        self.assertNotEqual(proc_partial.returncode, 0)
+        self.assertIn("directory keyring not migrated", proc_partial.stderr)
+
+        # Diverged content between legacy state and destination must refuse.
+        proc_diverged, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-diverged",
+            legacy_files={"profiles.json": '{"profiles":["alice"]}\n'},
+            var_lib_files={"profiles.json": '{"profiles":[]}\n'},
+        )
+        self.assertNotEqual(proc_diverged.returncode, 0)
+        self.assertIn("profiles.json differs", proc_diverged.stderr)
+
+        # Complete verified migration succeeds even with extra marker in /var/lib/irlume.
+        proc_complete, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-complete",
+            legacy_files={"profiles.json": '{"profiles":[]}\n', "keyring/alice.sealed": "sealed\n"},
+            var_lib_files={
+                "profiles.json": '{"profiles":[]}\n',
+                "keyring/alice.sealed": "sealed\n",
+                ".reconcile-timer-armed": "",
+            },
+        )
+        self.assertEqual(proc_complete.returncode, 0, proc_complete.stderr)
+
+    def test_legacy_state_guard_hardening_globs_dropin_overrides_paths_and_usr_local_unit(self):
+        # Optional globbed EnvironmentFile= must fail closed BEFORE optional skip.
+        for pattern in ("{root}/*.env", "{root}/env?.conf", "{root}/env[0-9].conf"):
+            with self.subTest(glob_pattern=pattern):
+                proc_glob, _, calls_glob, _ = self._run_installer(
+                    already_active=True,
+                    apparmor_enabled=False,
+                    existing_unit_text=(
+                        "[Service]\n"
+                        f"EnvironmentFile=-{pattern}\n"
+                        "ExecStart=/usr/local/bin/irlumed\n"
+                    ),
+                )
+                self.assertNotEqual(proc_glob.returncode, 0)
+                self.assertIn("globbed EnvironmentFile=", proc_glob.stderr)
+                self.assertNotIn(["systemctl", "daemon-reload"], calls_glob)
+
+        # Drop-in overriding IRLUME_STATE_DIR must fail closed even after state is migrated
+        # (or empty) because systemd would re-apply the drop-in over the new unit on restart.
+        proc_dropin_migrated, _, calls_dm, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-dropin-migrated",
+            populate_legacy_state=True,
+            populate_var_lib_state=True,
+            existing_unit_text="[Service]\nExecStart=/usr/local/bin/irlumed\n",
+            dropin_files={
+                "10-state.conf": '[Service]\nEnvironment="IRLUME_STATE_DIR={root}/legacy-dropin-migrated"\n',
+            },
+        )
+        self.assertNotEqual(proc_dropin_migrated.returncode, 0)
+        self.assertIn("Remove or update that drop-in", proc_dropin_migrated.stderr)
+        self.assertIn("10-state.conf", proc_dropin_migrated.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_dm)
+
+        # Drop-in EnvironmentFile= overriding IRLUME_STATE_DIR must also fail closed when migrated.
+        proc_dropin_envf, _, calls_de, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-dropin-envf",
+            populate_legacy_state=True,
+            populate_var_lib_state=True,
+            existing_unit_text="[Service]\nExecStart=/usr/local/bin/irlumed\n",
+            dropin_files={
+                "20-envfile.conf": "[Service]\nEnvironmentFile={root}/dropin.env\n",
+            },
+            env_files={"dropin.env": "IRLUME_STATE_DIR={root}/legacy-dropin-envf\n"},
+        )
+        self.assertNotEqual(proc_dropin_envf.returncode, 0)
+        self.assertIn("Remove or update that drop-in", proc_dropin_envf.stderr)
+        self.assertIn("20-envfile.conf", proc_dropin_envf.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_de)
+
+        # Non-absolute IRLUME_STATE_DIR must fail closed.
+        proc_rel, _, calls_rel, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="IRLUME_STATE_DIR=relative/state"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertNotEqual(proc_rel.returncode, 0)
+        self.assertIn("non-absolute", proc_rel.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_rel)
+
+        # Multiple trailing slashes on /var/lib/irlume/// normalize cleanly and succeed.
+        proc_slashes_ok, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="IRLUME_STATE_DIR=/var/lib/irlume///"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertEqual(proc_slashes_ok.returncode, 0, proc_slashes_ok.stderr)
+
+        # Multiple trailing slashes on a legacy path still trip the migration guard cleanly.
+        proc_slashes_legacy, _, calls_sl, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-slashes",
+            populate_legacy_state=True,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="IRLUME_STATE_DIR={root}/legacy-slashes///"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertNotEqual(proc_slashes_legacy.returncode, 0)
+        self.assertIn("would be stranded", proc_slashes_legacy.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_sl)
+
+        # Legacy unit installed under /usr/local/lib/systemd/system is also discovered.
+        proc_usr_local, _, calls_ul, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_state_dir="legacy-usr-local",
+            existing_unit_rel="usr/local/lib/systemd/system/irlumed.service",
+            populate_legacy_state=True,
+        )
+        self.assertNotEqual(proc_usr_local.returncode, 0)
+        self.assertIn("would be stranded", proc_usr_local.stderr)
+        self.assertNotIn(["systemctl", "daemon-reload"], calls_ul)
+
+    def test_reinstall_with_inplace_or_hardlinked_ort_does_not_self_delete(self):
+        for mode in ("inplace", "hardlink"):
+            with self.subTest(ort_mode=mode):
+                proc, fs, _, _ = self._run_installer(
+                    already_active=True,
+                    apparmor_enabled=False,
+                    with_companion_ort=True,
+                    ort_mode=mode,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ort_dest = fs / "usr/local/share/irlume/onnxruntime/libonnxruntime.so"
+                comp_dest = fs / "usr/local/share/irlume/onnxruntime/libonnxruntime_providers_shared.so"
+                self.assertEqual(ort_dest.read_bytes(), b"synthetic onnxruntime\n")
+                self.assertEqual(comp_dest.read_bytes(), b"synthetic providers\n")
+                self.assertEqual(stat.S_IMODE(ort_dest.stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(comp_dest.stat().st_mode), 0o644)
+                self.assertEqual(ort_dest.stat().st_nlink, 1)
+                self.assertEqual(comp_dest.stat().st_nlink, 1)
+                leftovers = list((fs / "usr/local/share/irlume/onnxruntime").glob(".irlume-stage.*"))
+                self.assertEqual(leftovers, [])
+
+    def test_main_pid_verification_handles_zero_query_failure_and_systemd_executor(self):
+        # MainPID=0 must never silently pass.
+        proc_zero, _, _, _ = self._run_installer(already_active=True, apparmor_enabled=False, main_pid="0")
+        self.assertNotEqual(proc_zero.returncode, 0)
+        self.assertIn("MainPID=0", proc_zero.stderr)
+
+        # Empty MainPID must fail closed immediately.
+        proc_empty, _, _, _ = self._run_installer(already_active=True, apparmor_enabled=False, main_pid="")
+        self.assertNotEqual(proc_empty.returncode, 0)
+        self.assertIn("invalid MainPID", proc_empty.stderr)
+
+        # Failed systemctl show query must fail closed immediately.
+        proc_err, _, _, _ = self._run_installer(already_active=True, apparmor_enabled=False, show_fails=True)
+        self.assertNotEqual(proc_err.returncode, 0)
+        self.assertIn("failed to query irlumed.service MainPID", proc_err.stderr)
+
+        # Transient MainPID=0 and systemd-executor transitioning to /usr/local/bin/irlumed succeeds.
+        proc_trans, _, _, state_trans = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            main_pid_sequence=["0", "executor", "executor", "auto"],
+        )
+        self.assertEqual(proc_trans.returncode, 0, proc_trans.stderr)
+        self.assertEqual(state_trans["show_index"], 4)
+
+        # Stuck in systemd-executor past timeout fails with diagnostic.
+        proc_stuck, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            main_pid_sequence=["executor"],
+        )
+        self.assertNotEqual(proc_stuck.returncode, 0)
+        self.assertIn("systemd-executor", proc_stuck.stderr)
+
+        # Transient activating state + systemd (<255) and deleted systemd-executor pre-exec
+        # variants transition cleanly to active /usr/local/bin/irlumed.
+        proc_variants, _, _, state_variants = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            active_sequence=["activating", "activating", "activating", "active"],
+            main_pid_sequence=["0", "systemd", "executor_deleted", "auto"],
+        )
+        self.assertEqual(proc_variants.returncode, 0, proc_variants.stderr)
+        self.assertEqual(state_variants["show_index"], 4)
+        self.assertEqual(state_variants["active_index"], 4)
+
+        # Stuck in activating state even with expected exe must fail closed on timeout.
+        proc_activating_stuck, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            active_sequence=["activating"],
+            main_pid="auto",
+        )
+        self.assertNotEqual(proc_activating_stuck.returncode, 0)
+        self.assertIn("did not reach active state", proc_activating_stuck.stderr)
 
 
 if __name__ == "__main__":

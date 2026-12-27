@@ -528,6 +528,12 @@ if [ "${1:-}" = install ]; then
     esac
   done
   case "$TEST_APT" in signal_shell|report_io_failure|post_launch|child_int) : > "$TEST_DIR/apt-done" ;; esac
+  case "${TEST_DEB_STATE:-missing}" in
+    hold_same|hold_older)
+      printf 'E: Held packages were changed and -y was used without --allow-change-held-packages.\n' >&2
+      exit 100
+      ;;
+  esac
   [ "$TEST_APT" != fail ] || exit 100
 fi
 EOF
@@ -633,6 +639,20 @@ case "${TEST_DEB_STATE:-missing}" in
     case "$fmt" in
       '${Status}\t${Version}\n') printf 'install ok half-configured\t0.99.0\n' ;;
       '${Status}') printf 'install ok half-configured' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  half_installed)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install reinstreq half-installed\t0.99.0\n' ;;
+      '${Status}') printf 'install reinstreq half-installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  unpacked)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok unpacked\t0.99.0\n' ;;
+      '${Status}') printf 'install ok unpacked' ;;
       *) exit 98 ;;
     esac
     ;;
@@ -1544,14 +1564,80 @@ want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already cu
 if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged a held package"; fi
 if grep -q '^apt-get install -y .*/irlume_' "$work/log"; then fail "$label: apt-get reinstalled an equal held version"; fi
 
-label="Debian hold ok installed older version is preserved (not purged) and upgraded"
+label="Debian hold ok installed older version is preserved and requires administrator unhold"
 mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
 TEST_DEB_STATE=hold_older install "$ubuntu" lists good
 mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
-want_ready
+want_rc 1
+want_err 'irlume 0.98.0 is held by apt/dpkg; refusing automatic upgrade to 0.99.0. Unhold it first with: sudo apt-mark unhold irlume'
 if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged an older held package"; fi
+if grep -q '^apt-get install -y .*/irlume_' "$work/log"; then fail "$label: apt-get attempted to overwrite a held package"; fi
+want_block
+want_no_download
+
+label="Direct Debian hold ok installed older version also preserves hold without calling apt-get install"
+TEST_DEB_STATE=hold_older install "$debian" lists good
+want_rc 1
+want_err 'sudo apt-mark unhold irlume'
+if grep -q '^apt-get install -y .*/irlume_' "$work/log"; then fail "$label: apt-get attempted to overwrite a held package"; fi
+want_block
+want_no_download
+
+label="Ubuntu PPA fallback preserves residual deinstall ok config-files without purging"
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_DEB_STATE=residual_same install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_ready
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged retained config-files"; fi
 grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
-  || fail "$label: older held package was not upgraded"
+  || fail "$label: fallback did not install verified .deb over residual config-files"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Ubuntu PPA fallback aborts on dpkg-query error without purging"
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_DEB_STATE=query_error install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_rc 1
+want_err 'could not query installed Debian package state via dpkg-query (exit 2).'
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged despite dpkg-query error"; fi
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get installed despite dpkg-query error"; fi
+want_block
+want_no_download
+
+label="Ubuntu PPA fallback never purges broken package before replacement is downloaded and verified"
+for bad_rel in none bad_sum no_sig; do
+  mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+  TEST_DEB_STATE=half_configured install "$ubuntu" lists "$bad_rel"
+  mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+  want_rc 1
+  if grep -q '^apt-get purge ' "$work/log"; then
+    fail "$label ($bad_rel): apt-get purged before verified replacement was available"
+  fi
+  want_no_download
+done
+
+label="Ubuntu PPA fallback purges explicitly broken states only AFTER downloading and verifying replacement"
+for broken_state in half_configured half_installed unpacked; do
+  mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+  TEST_DEB_STATE="$broken_state" install "$ubuntu" lists good
+  mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+  want_ready
+  dl_line="$(grep -n '^curl .*/irlume_0.99.0_amd64.deb$' "$work/log" | head -n1 | cut -d: -f1)"
+  purge_line="$(grep -n '^apt-get purge -y irlume$' "$work/log" | head -n1 | cut -d: -f1)"
+  inst_line="$(grep -n '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" | head -n1 | cut -d: -f1)"
+  if [ -z "$dl_line" ] || [ -z "$purge_line" ] || [ -z "$inst_line" ] \
+     || [ "$dl_line" -ge "$purge_line" ] || [ "$purge_line" -ge "$inst_line" ]; then
+    fail "$label ($broken_state): expected download ($dl_line) < purge ($purge_line) < install ($inst_line)"
+  fi
+  want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+done
+
+label="Ubuntu PPA fallback does not purge when package is simply absent"
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_DEB_STATE=missing install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_ready
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged an absent package"; fi
 want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
 
 label="Debian dpkg-query fatal error fails closed without installing"
@@ -1625,6 +1711,21 @@ want_err 'could not parse installed Arch package version from pacman -Q irlume.'
 if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U ran despite malformed query output"; fi
 want_block
 want_no_download
+
+label="Arch release package works with a relative TMPDIR"
+mkdir -p "$work/reltmp"
+if ! (
+  cd "$work"
+  TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing \
+    install 'ID=arch' lists good active ok reltmp
+  [ "$rc" = 0 ]
+); then
+  fail "$label: Arch release installation failed with relative TMPDIR"
+fi
+grep -q '^pacman -U --noconfirm /.*/reltmp/.*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: pacman -U did not receive an absolute package path"
+want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
+[ -z "$(ls -A "$work/reltmp")" ] || fail "$label: relative TMPDIR was not cleaned up"
 
 [ "$failed" = 0 ] || exit 1
 echo "test-install-script: every channel choice and message held (sh is $(readlink -f "$work/bin/sh"))"

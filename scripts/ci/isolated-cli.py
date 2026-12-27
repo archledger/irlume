@@ -50,6 +50,31 @@ def dependencies(binary):
     return paths[1:]
 
 
+def _read_private_regular_file(path, *, max_bytes=1024 * 1024):
+    flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"refusing unsafe preflight file {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError("sandbox preflight file must be an owned regular file")
+        if info.st_size > max_bytes:
+            raise RuntimeError("sandbox preflight file exceeds maximum allowed size")
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError("sandbox preflight file exceeds maximum allowed size")
+    return data.decode("utf-8")
+
+
 def run(subject, cli, arguments, receipt):
     name = Path(subject).name
     subject = checked_file(subject)
@@ -59,17 +84,23 @@ def run(subject, cli, arguments, receipt):
         compiler = shutil.which("cc")
         if not compiler:
             raise RuntimeError("a C compiler is required; no host fallback")
-        subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        compiler = checked_file(compiler)
+        subprocess.run([str(compiler), "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                         str(HERE / "isolated-cli-probe.c"), "-o", str(probe)], check=True,
+                       env={"PATH": os.defpath, "LANG": "C", "TMPDIR": str(root)},
                        stdin=subprocess.DEVNULL, capture_output=True, close_fds=True, timeout=60)
+        os.chmod(probe, 0o700)
         files = {"/work/subject": subject, "/work/probe": checked_file(probe)}
         if cli:
             files["/work/irlume"] = checked_file(cli)
         for binary in list(files.values()):
             for path in dependencies(binary):
-                if not Path(path).is_absolute() or any(word in path.lower() for word in FORBIDDEN):
+                if not Path(path).is_absolute():
                     raise RuntimeError("unresolved or forbidden test dependency")
-                files[path] = checked_file(path)
+                resolved = checked_file(path)
+                if any(word in path.lower() or word in str(resolved).lower() for word in FORBIDDEN):
+                    raise RuntimeError("unresolved or forbidden test dependency")
+                files[path] = resolved
         state = root / "state"
         state.mkdir(mode=0o700)
         for directory in ["config", "data", "tmp"]:
@@ -80,7 +111,8 @@ def run(subject, cli, arguments, receipt):
         bwrap = shutil.which("bwrap")
         if not bwrap:
             raise RuntimeError("bubblewrap is required; no host fallback")
-        command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        bwrap = checked_file(bwrap)
+        command = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
                    "--cap-drop", "ALL", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev",
                    "--dir", "/sys", "--dir", "/run", "--dir", "/etc", "--dir", "/var",
                    "--dir", "/home/fixture", "--dir", "/tmp", "--dir", "/work",
@@ -102,8 +134,8 @@ def run(subject, cli, arguments, receipt):
         evidence = {"returncode": result.returncode, "mounts": {
             dest: {"source": str(src), "sha256": hashlib.sha256(src.read_bytes()).hexdigest()}
             for dest, src in files.items()}}
-        preflight = state / "preflight.json"
-        evidence["preflight"] = json.loads(preflight.read_text()) if preflight.exists() else None
+        preflight_text = _read_private_regular_file(state / "preflight.json")
+        evidence["preflight"] = json.loads(preflight_text) if preflight_text is not None else None
         receipt.write_text(json.dumps(evidence, indent=2) + "\n")
         if evidence["preflight"] is None:
             raise RuntimeError(

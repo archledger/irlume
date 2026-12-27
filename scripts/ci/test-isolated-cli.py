@@ -103,6 +103,47 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.checked_file(path)
 
+    def test_compiled_probe_succeeds_under_umask_0002(self):
+        old_umask = os.umask(0o002)
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "receipt.json"
+                result = runner.run(Path(shutil.which("true")), None, [], path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            os.umask(old_umask)
+
+    def test_symlinked_preflight_json_is_refused(self):
+        original = subprocess.run
+        with tempfile.TemporaryDirectory() as temporary:
+            temp_dir = Path(temporary)
+            target = temp_dir / "outside-preflight.json"
+            target.write_text('{"clean": true}\n')
+
+            def plant_symlink(command, *args, **kwargs):
+                if Path(command[0]).name == "bwrap":
+                    bind_idx = command.index("--bind")
+                    state_dir = Path(command[bind_idx + 1])
+                    (state_dir / "preflight.json").symlink_to(target)
+                    return subprocess.CompletedProcess(command, 0, b"", b"")
+                return original(command, *args, **kwargs)
+
+            with patch.object(runner.subprocess, "run", plant_symlink), \
+                    self.assertRaisesRegex(RuntimeError, "refusing unsafe preflight file"):
+                runner.run(Path(shutil.which("true")), None, [], temp_dir / "receipt.json")
+
+    def test_symlinked_forbidden_dependency_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temp_dir = Path(temporary)
+            forbidden_real = temp_dir / "libonnxruntime.so.1.32.0"
+            forbidden_real.write_bytes(b"synthetic\n")
+            forbidden_real.chmod(0o644)
+            benign_alias = temp_dir / "libbenign.so"
+            benign_alias.symlink_to(forbidden_real)
+            with patch.object(runner, "dependencies", return_value=[str(benign_alias)]), \
+                    self.assertRaisesRegex(RuntimeError, "unresolved or forbidden test dependency"):
+                runner.run(Path(shutil.which("true")), None, [], temp_dir / "receipt.json")
+
 
 if __name__ == "__main__":
     unittest.main()

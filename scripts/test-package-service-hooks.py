@@ -189,7 +189,7 @@ class PackageServiceHookTests(unittest.TestCase):
     def run_hook(self, family, service, socket, old="0.11.3", reconcile=("enabled", False),
                  timer_armed=True, hook="postinstall", action="configure", systemd=True,
                  fail_systemctl=False, dpkg_root=False, parser_fails=False,
-                 cache_present=False, has_systemctl=True):
+                 apparmor_enabled=True, cache_present=False, has_systemctl=True):
         # reconcile is one (enabled, active) pair for all three units, or a
         # dict giving each unit its own. timer_armed=False leaves out the
         # one-time timer marker, as on an install from before 0.7.0 or an
@@ -218,6 +218,10 @@ class PackageServiceHookTests(unittest.TestCase):
             runtime = directory / "run/systemd/system"
             if systemd:
                 runtime.mkdir(parents=True)
+            apparmor_param = directory / "sys/module/apparmor/parameters/enabled"
+            if apparmor_enabled is not None:
+                apparmor_param.parent.mkdir(parents=True, exist_ok=True)
+                apparmor_param.write_text("Y\n" if apparmor_enabled else "N\n")
             marker = fixture_state / ".reconcile-timer-armed"
             if timer_armed:
                 marker.touch()
@@ -227,7 +231,10 @@ class PackageServiceHookTests(unittest.TestCase):
                 text = (ROOT / (f"packaging/debian/{hook}.sh" if family == "debian"
                                 else "packaging/arch/irlume.install")).read_text()
             script = directory / "hook.sh"
-            relocated = text.replace("/run/systemd/system", str(runtime))
+            relocated = (
+                text.replace("/run/systemd/system", str(runtime))
+                .replace("/sys/module/apparmor/parameters/enabled", str(apparmor_param))
+            )
             if not dpkg_root:
                 relocated = (
                     relocated.replace("/var/lib/irlume", str(fixture_state))
@@ -718,6 +725,26 @@ class PackageServiceHookTests(unittest.TestCase):
                 # Not fatal: the daemon still starts on a first install and
                 # restarts on an upgrade.
                 self.assert_unit(state, DAEMON, "enabled", True, starts=int(old is None), restarts=1)
+
+    def test_arch_apparmor_parser_failure_warns_only_when_apparmor_enabled(self):
+        for old in (None, "0.11.3-1"):
+            service = ("disabled", False) if old is None else ("enabled", True)
+            with self.subTest(enabled=True, old=old):
+                state = self.run_hook(
+                    "arch", service, service, old, parser_fails=True, apparmor_enabled=True
+                )
+                stderr = state["stderr"]
+                self.assertIn("synthetic AppArmor parser failure", stderr)
+                self.assertEqual(stderr.count("WARNING:"), 1, stderr)
+                self.assertIn("the AppArmor profile did not load", stderr)
+                self.assertIn(f"Report the parser error above at\nirlume: {CHOOSER_URL}\n", stderr)
+                self.assertNotIn(SECURITY_URL, stderr)
+            for disabled_mode in (False, None):
+                with self.subTest(enabled=disabled_mode, old=old):
+                    state = self.run_hook(
+                        "arch", service, service, old, parser_fails=True, apparmor_enabled=disabled_mode
+                    )
+                    self.assertEqual(state["stderr"], "")
 
 
 if __name__ == "__main__":

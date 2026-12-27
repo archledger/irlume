@@ -55,7 +55,7 @@ D="$TREE/target/release/irlumed"
 # apart on the NexiGo and a shell poll loop cannot interpose. This writes the
 # camera's OWN GET_DEF, read from the device at run time.
 XU_SET="$TREE/target/release/examples/xu_set"
-OUT=/tmp/emitter-journal-hw
+OUT=""
 SOCK=/run/irlume-hwtest.sock
 STATE=/var/lib/irlume-hwtest
 STORE="$STATE/ir-emitter-journal"
@@ -115,18 +115,59 @@ skip() {
 # runs in, the machine's face authentication was off and nothing said so. What
 # the operator wants back is the configured state, so that is what is restored.
 daemon_pid=""
+irlumed_was_active=""
 cleanup() {
     [ -n "$daemon_pid" ] && kill -KILL "$daemon_pid" 2>/dev/null
     rm -f "$SOCK"
-    if [ "$irlumed_was_active" = active ]; then
+    if [ "${irlumed_was_active:-}" = active ]; then
         systemctl start irlumed 2>/dev/null
         echo "  (packaged irlumed: $(systemctl is-active irlumed))"
     fi
 }
 trap cleanup EXIT
 
-rm -rf "$OUT"
-mkdir -p "$OUT" "$STATE" "$LOCKS"
+prepare_private_dir() {
+    local dir="$1" label="${2:-private directory}" mode owner expected_uid
+    expected_uid="$(id -u)" || {
+        echo "refusing: failed to determine effective uid for $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+        echo "refusing: $label $dir is not a real directory" >&2
+        return 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        mkdir -m 0700 "$dir" || {
+            echo "refusing: failed to create $label $dir" >&2
+            return 1
+        }
+    fi
+    chmod 0700 "$dir" || {
+        echo "refusing: failed to tighten permissions on $label $dir" >&2
+        return 1
+    }
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo "refusing: $label $dir is not a real directory after setup" >&2
+        return 1
+    fi
+    mode="$(stat -c %a "$dir")" || {
+        echo "refusing: failed to stat $label $dir" >&2
+        return 1
+    }
+    owner="$(stat -c %u "$dir")" || {
+        echo "refusing: failed to stat owner of $label $dir" >&2
+        return 1
+    }
+    if [[ "$mode" != "700" || "$owner" != "$expected_uid" ]]; then
+        echo "refusing: $label $dir has mode $mode owner $owner (expected 700 uid $expected_uid)" >&2
+        return 1
+    fi
+}
+
+OUT="$(mktemp -d /tmp/irlume-hw.XXXXXX)" || exit 2
+prepare_private_dir "$OUT" "transcript directory" || exit 2
+prepare_private_dir "$STATE" "private state directory" || exit 2
+prepare_private_dir "$LOCKS" "emitter lock directory" || exit 2
 if [ -d /var/lib/irlume/models-thirdparty ]; then
     ln -sfn /var/lib/irlume/models-thirdparty "$STATE/models-thirdparty"
 fi
@@ -142,10 +183,12 @@ sleep 1
 # nothing at startup, which is what leaves a parked control alone.
 start_daemon() {
     local tag="$1" override="${2:-off}"
+    local -a ort_env=()
+    prepare_private_dir "$LOCKS" "emitter lock directory" || return 1
     rm -f "$SOCK"
-    # `env`, not bare assignments: `${ORT:+VAR=val}` expands to a WORD, and a
-    # word in a prefix-assignment list is taken as the command to run, not as an
-    # assignment. Bash duly tried to execute it.
+    if [[ -n "$ORT" ]]; then
+        ort_env=(ORT_DYLIB_PATH="$ORT")
+    fi
     env IRLUME_SOCKET="$SOCK" \
         IRLUME_STATE_DIR="$STATE" \
         IRLUME_IR_EMITTER_CONF="$CONF" \
@@ -158,7 +201,7 @@ start_daemon() {
         IRLUME_MODEL="$MODELS/glintr100.onnx" \
         IRLUME_MESH_MODEL="$MODELS/face_landmark.onnx" \
         IRLUME_BLAZE_MODEL="$MODELS/blaze_face_short_range.onnx" \
-        ${ORT:+ORT_DYLIB_PATH="$ORT"} \
+        "${ort_env[@]}" \
         "$D" >"$OUT/daemon-$tag.log" 2>&1 &
     daemon_pid=$!
     # Four ONNX models load before it listens, which on a laptop takes longer

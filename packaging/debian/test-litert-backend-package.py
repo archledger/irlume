@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import unittest
+import yaml
 
 DEBIAN = Path(__file__).resolve().parent
 REPO = DEBIAN.parent.parent
@@ -97,6 +98,38 @@ class PackageContract(unittest.TestCase):
         self.assertNotIn("/litert-v1/", normal)
         self.assertNotIn(CAPABILITY, normal)
 
+    def test_base_nfpm_manifest_pins_umask_and_explicit_non_writable_modes(self):
+        manifest = yaml.safe_load((DEBIAN / "nfpm.yaml").read_text())
+        self.assertEqual(manifest.get("umask"), 0o022)
+        executables = {
+            "/usr/bin/irlumed",
+            "/usr/bin/irlume",
+            "/usr/libexec/irlume/irlume-kwallet-init",
+            "/usr/libexec/irlume/irlume-gkr-unlock",
+            "/usr/libexec/irlume-password-verify",
+        }
+        for entry in manifest["contents"]:
+            dst = entry["dst"]
+            if entry.get("type") == "tree" or dst.endswith("/"):
+                continue
+            info = entry.get("file_info") or {}
+            mode = info.get("mode")
+            self.assertIsInstance(mode, int, f"{dst} missing explicit file_info.mode")
+            self.assertEqual(mode & 0o022, 0, f"{dst} has group/world writable mode {oct(mode)}")
+            expected = 0o755 if dst in executables else 0o644
+            self.assertEqual(mode, expected, f"{dst} expected mode {oct(expected)}, got {oct(mode)}")
+            self.assertEqual(info.get("owner"), "root", dst)
+            self.assertEqual(info.get("group"), "root", dst)
+
+        addon = yaml.safe_load((DEBIAN / "nfpm-litert-backend.yaml").read_text())
+        self.assertEqual(addon.get("umask"), 0o022)
+        for entry in addon["contents"]:
+            dst = entry["dst"]
+            info = entry.get("file_info") or {}
+            self.assertEqual(info.get("mode"), 0o644, dst)
+            self.assertEqual(info.get("owner"), "root", dst)
+            self.assertEqual(info.get("group"), "root", dst)
+
     def test_backend_legacy_downgrade_guard(self):
         guard = DEBIAN / "check-legacy-downgrade"
         self.assertTrue(guard.is_file(), "missing read-only legacy downgrade guard")
@@ -131,6 +164,7 @@ can() { /usr/bin/sh /guard; }
 cannot() { if can; then exit 9; fi; }
 can
 mkdir -p /var/lib/irlume/litert-v1/cameras
+chmod 700 /var/lib/irlume/litert-v1 /var/lib/irlume/litert-v1/cameras
 marker=/var/lib/irlume/litert-v1/.ir-retag-space
 printf 'raw\\n' >"$marker"
 chmod 600 "$marker"

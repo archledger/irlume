@@ -5,6 +5,8 @@
 include /usr/share/dpkg/architecture.mk
 
 export CARGO_HOME = $(CURDIR)/debian/cargo_home
+CARGO_TARGET := x86_64-unknown-linux-gnu
+export CARGO_TARGET_DIR = $(CURDIR)/target
 
 %:
 	dh $@
@@ -16,7 +18,14 @@ override_dh_auto_build:
 	# format-v4 lock fine. (Older LTSs like noble ship cargo 1.75, which can't
 	# parse v4 AND can't compile our ort/edition-2024 deps anyway; those users
 	# get the universal .deb from the GitHub release, not the PPA.)
-	cargo build --release --frozen --offline
+	@if [ -n "$$CARGO_BUILD_TARGET" ] && [ "$$CARGO_BUILD_TARGET" != "$(CARGO_TARGET)" ]; then \
+		echo "ERROR: unsupported CARGO_BUILD_TARGET=$$CARGO_BUILD_TARGET (expected $(CARGO_TARGET))" >&2; \
+		exit 1; \
+	fi
+	# Bind Cargo's output directory and target triple explicitly so neither an
+	# inherited CARGO_TARGET_DIR nor CARGO_BUILD_TARGET / build.target can
+	# redirect compilation while override_dh_auto_install collects stale binaries.
+	CARGO_TARGET_DIR="$(CURDIR)/target" cargo build --release --frozen --offline --target $(CARGO_TARGET)
 	# Plasma System Settings module (binary package irlume-kcm).
 	cmake -S kcm -B debian/kcm-build
 	cmake --build debian/kcm-build
@@ -52,19 +61,19 @@ override_dh_auto_install:
 		debian/irlume/usr/share/polkit-1/actions/org.irlume.enroll.policy
 	install -D -m0644 packaging/polkit/org.irlume.recovery-manage.policy \
 		debian/irlume/usr/share/polkit-1/actions/org.irlume.recovery-manage.policy
-	install -D -m0755 target/release/irlumed debian/irlume/usr/bin/irlumed
-	install -D -m0755 target/release/irlume debian/irlume/usr/bin/irlume
-	install -D -m0644 target/release/libpam_irlume.so \
+	install -D -m0755 target/x86_64-unknown-linux-gnu/release/irlumed debian/irlume/usr/bin/irlumed
+	install -D -m0755 target/x86_64-unknown-linux-gnu/release/irlume debian/irlume/usr/bin/irlume
+	install -D -m0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume.so \
 		debian/irlume/usr/lib/$(DEB_HOST_MULTIARCH)/security/pam_irlume.so
-	install -D -m0644 target/release/libpam_irlume_view.so \
+	install -D -m0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so \
 		debian/irlume/usr/lib/$(DEB_HOST_MULTIARCH)/security/pam_irlume_view.so
 	# KDE wallet handoff helper; libexec because it takes a secret on stdin
 	# and is only meaningful inside a PAM transaction.
-	install -D -m0755 target/release/irlume-kwallet-init \
+	install -D -m0755 target/x86_64-unknown-linux-gnu/release/irlume-kwallet-init \
 		debian/irlume/usr/libexec/irlume/irlume-kwallet-init
-	install -D -m0755 target/release/irlume-gkr-unlock \
+	install -D -m0755 target/x86_64-unknown-linux-gnu/release/irlume-gkr-unlock \
 		debian/irlume/usr/libexec/irlume/irlume-gkr-unlock
-	install -D -m0755 target/release/irlume-password-verify \
+	install -D -m0755 target/x86_64-unknown-linux-gnu/release/irlume-password-verify \
 		debian/irlume/usr/libexec/irlume-password-verify
 	install -D -m0644 packaging/pam/irlume-retry-reset \
 		debian/irlume/etc/pam.d/irlume-retry-reset

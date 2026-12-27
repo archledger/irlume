@@ -83,9 +83,14 @@ class Packaging(unittest.TestCase):
             module_dir = Path(temp) / "usr/lib64/security"
             module_dir.mkdir(parents=True)
             (module_dir / "pam_permit.so").write_bytes(b"synthetic installed PAM directory")
-            module = Path(temp) / "module.so"
-            module.write_bytes(b"synthetic module payload")
-            block = block.replace('"$REPO/target/release/libpam_irlume_view.so"', shlex.quote(str(module)))
+            artifacts = Path(temp) / "artifacts"
+            artifacts.mkdir()
+            work_dir = Path(temp) / "work"
+            work_dir.mkdir()
+            pam_auth = artifacts / "libpam_irlume.so"
+            pam_auth.write_bytes(b"synthetic auth module payload")
+            pam_view = artifacts / "libpam_irlume_view.so"
+            pam_view.write_bytes(b"synthetic view module payload")
             # No network namespace: this lane does not load the runner's
             # bwrap AppArmor profile, and Ubuntu 24.04 denies unprivileged
             # loopback setup (RTM_NEWADDR EPERM) inside a new net namespace.
@@ -93,8 +98,11 @@ class Packaging(unittest.TestCase):
             subprocess.run(["bwrap", "--die-with-parent", "--unshare-user", "--uid", "0", "--gid", "0",
                             "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
                             "--ro-bind", "/", "/", "--bind", temp, temp,
-                            "--dev", "/dev", "bash", "-eu", "-c", block], env={**os.environ, "REPO": str(ROOT)}, check=True)
-            self.assertEqual((module_dir / "pam_irlume_view.so").read_bytes(), module.read_bytes())
+                            "--dev", "/dev", "bash", "-eu", "-c", block],
+                           env={**os.environ, "REPO": str(ROOT), "CARGO_RELEASE_DIR": str(artifacts), "WORK_DIR": str(work_dir)},
+                           check=True)
+            self.assertEqual((module_dir / "pam_irlume.so").read_bytes(), pam_auth.read_bytes())
+            self.assertEqual((module_dir / "pam_irlume_view.so").read_bytes(), pam_view.read_bytes())
             units = Path(temp) / "etc/systemd/system"
             for name in EXPECTED:
                 actual = (units / name).read_text()
@@ -110,9 +118,9 @@ class Packaging(unittest.TestCase):
 
     def test_session_module_is_installed_in_every_fhs_lane(self):
         for lane, expected_src, relative in (
-            ("packaging/fedora/irlume.spec", "target/release/libpam_irlume_view.so", "usr/lib64/security/pam_irlume_view.so"),
+            ("packaging/fedora/irlume.spec", "target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so", "usr/lib64/security/pam_irlume_view.so"),
             ("packaging/arch/PKGBUILD", "target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so", "usr/lib/security/pam_irlume_view.so"),
-            ("packaging/ppa/debian/rules", "target/release/libpam_irlume_view.so", "usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so"),
+            ("packaging/ppa/debian/rules", "target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so", "usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so"),
         ):
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as temp:
                 payload = Path(temp) / "module.so"

@@ -6,6 +6,7 @@ Name:           irlume
 Version:        0.20.0
 Release:        1%{?dist}
 Summary:        Face authentication for Linux
+ExclusiveArch:  x86_64
 
 # Main RPM bundles irlume (GPL-3.0-or-later), statically linked Rust crates
 # (Apache-2.0, BSD-3-Clause, ISC, MIT, Zlib), ONNX Runtime and TFLite C
@@ -146,7 +147,15 @@ echo 'bd97ec01fc990f22b825f51005c883a5f073cdd6c78bcd2a688b3493cf261cbd  %{SOURCE
 echo 'df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72  %{SOURCE9}' | sha256sum -c -
 
 %build
-cargo build --release --locked
+cargo_target="x86_64-unknown-linux-gnu"
+if [ -n "${CARGO_BUILD_TARGET:-}" ] && [ "$CARGO_BUILD_TARGET" != "$cargo_target" ]; then
+    echo "ERROR: unsupported CARGO_BUILD_TARGET=$CARGO_BUILD_TARGET (expected $cargo_target)" >&2
+    exit 1
+fi
+# Bind Cargo's output directory and target triple explicitly so neither an
+# inherited CARGO_TARGET_DIR nor CARGO_BUILD_TARGET / build.target can
+# redirect compilation while %%install collects stale flat binaries.
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --target "$cargo_target"
 # Compile the SELinux policy module from source (the .pp is a build artifact,
 # not committed to git).
 make -f %{_datadir}/selinux/devel/Makefile -C packaging/selinux irlume.pp
@@ -160,19 +169,19 @@ cmake --build kcm-build --parallel
 DESTDIR=%{buildroot} %__cmake --install kcm-build
 install -Dm0644 packaging/polkit/org.irlume.enroll.policy %{buildroot}%{_datadir}/polkit-1/actions/org.irlume.enroll.policy
 install -Dm0644 packaging/polkit/org.irlume.recovery-manage.policy %{buildroot}%{_datadir}/polkit-1/actions/org.irlume.recovery-manage.policy
-install -Dm0755 target/release/irlumed %{buildroot}%{_bindir}/irlumed
-install -Dm0755 target/release/irlume  %{buildroot}%{_bindir}/irlume
+install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlumed %{buildroot}%{_bindir}/irlumed
+install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume  %{buildroot}%{_bindir}/irlume
 install -Dm0644 packaging/desktop/io.github.archledger.Irlume.desktop %{buildroot}%{_datadir}/applications/io.github.archledger.Irlume.desktop
 install -Dm0644 packaging/desktop/io.github.archledger.Irlume.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.archledger.Irlume.desktop
-install -Dm0644 target/release/libpam_irlume.so %{buildroot}%{_libdir}/security/pam_irlume.so
-install -Dm0644 target/release/libpam_irlume_view.so %{buildroot}%{_libdir}/security/pam_irlume_view.so
+install -Dm0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume.so %{buildroot}%{_libdir}/security/pam_irlume.so
+install -Dm0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so %{buildroot}%{_libdir}/security/pam_irlume_view.so
 # The KDE wallet handoff helper. libexec, not bindir: it is not a command a
 # user runs, it takes a secret on stdin, and it is only meaningful inside a
 # PAM transaction.
-install -Dm0755 target/release/irlume-kwallet-init %{buildroot}%{_libexecdir}/%{name}/irlume-kwallet-init
-install -Dm0755 target/release/irlume-gkr-unlock %{buildroot}%{_libexecdir}/%{name}/irlume-gkr-unlock
-install -Dm0755 target/release/irlume-password-verify %{buildroot}%{_libexecdir}/irlume-password-verify
+install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-kwallet-init %{buildroot}%{_libexecdir}/%{name}/irlume-kwallet-init
+install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-gkr-unlock %{buildroot}%{_libexecdir}/%{name}/irlume-gkr-unlock
+install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-password-verify %{buildroot}%{_libexecdir}/irlume-password-verify
 install -Dm0644 packaging/pam/irlume-retry-reset %{buildroot}%{_sysconfdir}/pam.d/irlume-retry-reset
 # Bundled models (release assets, verified in %prep) → /usr/share/irlume/models
 install -Dm0644 %{SOURCE2} %{buildroot}%{_datadir}/%{name}/models/glintr100.onnx

@@ -66,11 +66,68 @@ fn fstat_fd(fd: libc::c_int) -> Option<libc::stat> {
     Some(unsafe { st.assume_init() })
 }
 
+/// Parse `/proc/self/uid_map` and return true ONLY when `uid` is unmapped in
+/// the current user namespace AND host root (`outside == 0`) is NOT mapped into
+/// the namespace. Fails closed (`false`) on empty, malformed, zero-length, or
+/// overflowing maps, so `nobody` (65534) is never trusted on normal hosts or
+/// root-mapped namespaces.
+fn is_unmapped_userns_root_in_map(uid: u32, uid_map: &str) -> bool {
+    let mut saw_entry = false;
+    let mut uid_is_mapped = false;
+    let mut host_root_is_mapped = false;
+    for line in uid_map.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let (Some(inside), Some(outside), Some(len), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let (Ok(inside), Ok(outside), Ok(len)) = (
+            inside.parse::<u32>(),
+            outside.parse::<u32>(),
+            len.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        let inside_end = u64::from(inside) + u64::from(len);
+        let outside_end = u64::from(outside) + u64::from(len);
+        if inside_end > u64::from(u32::MAX) + 1 || outside_end > u64::from(u32::MAX) + 1 {
+            return false;
+        }
+        saw_entry = true;
+        let uid64 = u64::from(uid);
+        if uid64 >= u64::from(inside) && uid64 < inside_end {
+            uid_is_mapped = true;
+        }
+        if outside == 0 {
+            host_root_is_mapped = true;
+        }
+    }
+    saw_entry && !uid_is_mapped && !host_root_is_mapped
+}
+
+fn is_unmapped_userns_root(uid: libc::uid_t) -> bool {
+    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    is_unmapped_userns_root_in_map(uid, &uid_map)
+}
+
 /// Walk `/` -> `home` -> `.local` -> `share` -> `keyrings` component-by-component
-/// without following any symlink (including trailing-slash symlinks on `home`),
-/// verifying every ancestor above `home` is owned by root or `home`'s owner and
-/// not non-sticky group/world-writable, and every directory at and below `home`
-/// is owned by `expected_uid` (or `home`'s owner when `expected_uid` is `None`).
+/// without following any symlink (including trailing-slash symlinks on `home`):
+/// - `/` and root-owned system ancestors above `home` must be owned by root
+///   (or unmapped host root in an unprivileged user namespace) and not
+///   group/world-writable unless sticky (e.g. `/tmp`);
+/// - user-owned ancestors above `home` (e.g. UPG test sandboxes), `home`, and
+///   `.local` / `share` / `keyrings` below `home` must be owned by `owner_uid`
+///   and not world-writable (allowing UPG `0775`).
 fn open_verified_keyrings_dir(
     home: &Path,
     expected_uid: Option<u32>,
@@ -108,15 +165,16 @@ fn open_verified_keyrings_dir(
     // SAFETY: `raw_root` is a newly created descriptor owned exclusively here.
     let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
     let root_st = fstat_fd(cur_fd.as_raw_fd())?;
+    let root_owner_ok = root_st.st_uid == 0 || is_unmapped_userns_root(root_st.st_uid);
     if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-        || root_st.st_uid != 0
+        || !root_owner_ok
         || (root_st.st_mode & 0o022) != 0
     {
         return None;
     }
 
     let last_idx = parts.len() - 1;
-    let mut ancestor_uids = Vec::with_capacity(last_idx);
+    let mut ancestors = Vec::with_capacity(last_idx);
     let mut home_st = None;
     for (idx, part) in parts.into_iter().enumerate() {
         let comp_c = CString::new(part.as_bytes()).ok()?;
@@ -141,12 +199,7 @@ fn open_verified_keyrings_dir(
         if idx == last_idx {
             home_st = Some(st);
         } else {
-            let writable = (st.st_mode & 0o022) != 0;
-            let sticky = (st.st_mode & libc::S_ISVTX) != 0;
-            if writable && !sticky {
-                return None;
-            }
-            ancestor_uids.push(st.st_uid);
+            ancestors.push((st.st_uid, st.st_mode));
         }
         cur_fd = next_fd;
     }
@@ -161,11 +214,22 @@ fn open_verified_keyrings_dir(
         }
         None => home_st.st_uid,
     };
-    if ancestor_uids
-        .into_iter()
-        .any(|uid| uid != 0 && uid != owner_uid)
-    {
+    if (home_st.st_mode & 0o002) != 0 {
         return None;
+    }
+    for (anc_uid, anc_mode) in ancestors {
+        let sticky = (anc_mode & libc::S_ISVTX) != 0;
+        if anc_uid == owner_uid {
+            if (anc_mode & 0o002) != 0 && !sticky {
+                return None;
+            }
+        } else if anc_uid == 0 || is_unmapped_userns_root(anc_uid) {
+            if (anc_mode & 0o022) != 0 && !sticky {
+                return None;
+            }
+        } else {
+            return None;
+        }
     }
 
     for comp in [c".local", c"share", c"keyrings"] {
@@ -184,7 +248,10 @@ fn open_verified_keyrings_dir(
         // SAFETY: `raw_next` is a newly created descriptor owned exclusively here.
         let next_fd = unsafe { OwnedFd::from_raw_fd(raw_next) };
         let st = fstat_fd(next_fd.as_raw_fd())?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != owner_uid {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != owner_uid
+            || (st.st_mode & 0o002) != 0
+        {
             return None;
         }
         cur_fd = next_fd;
@@ -638,18 +705,27 @@ mod tests {
             SecretKind::LoginPassword
         );
 
-        // 7. Symlinked ancestor above `home`, non-sticky writable ancestor, and
-        //    relative / `..` paths must be refused.
+        // 7. Symlinked ancestor above `home`, world-writable user dirs/ancestors,
+        //    and relative / `..` paths must be refused, while UPG `0775` on
+        //    user-owned directories (Ubuntu/Fedora `umask 0002`) is accepted.
         let ancestor_real = base.join("ancestor-real");
         let nested_home = ancestor_real.join("nested-home");
-        std::fs::create_dir_all(nested_home.join(".local/share/keyrings")).unwrap();
-        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(
-            nested_home.join(".local/share/keyrings/login.keyring"),
-            b"x",
-        )
-        .unwrap();
-        assert!(has_gnome_login_keyring_for_uid(&nested_home, my_uid));
+        let nested_kr = nested_home.join(".local/share/keyrings");
+        std::fs::create_dir_all(&nested_kr).unwrap();
+        std::fs::write(nested_kr.join("login.keyring"), b"x").unwrap();
+        for dir in [
+            &ancestor_real,
+            &nested_home,
+            &nested_home.join(".local"),
+            &nested_home.join(".local/share"),
+            &nested_kr,
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        assert!(
+            has_gnome_login_keyring_for_uid(&nested_home, my_uid),
+            "UPG 0775 user-owned directories must be accepted"
+        );
 
         let ancestor_link = base.join("ancestor-link");
         symlink(&ancestor_real, &ancestor_link).unwrap();
@@ -657,9 +733,16 @@ mod tests {
             &ancestor_link.join("nested-home"),
             my_uid
         ));
-        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(!has_gnome_login_keyring_for_uid(&nested_home, my_uid));
-        std::fs::set_permissions(&ancestor_real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // World-writable (non-sticky) ancestor, home, or keyrings dir must be refused.
+        for target in [&ancestor_real, &nested_home, &nested_kr] {
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(
+                !has_gnome_login_keyring_for_uid(&nested_home, my_uid),
+                "world-writable {} must be refused",
+                target.display()
+            );
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
 
         assert!(!has_gnome_login_keyring_for_uid(
             Path::new("relative-home"),
@@ -671,5 +754,42 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unmapped_userns_root_parser_fails_closed_on_normal_hosts_and_malformed_maps() {
+        // Normal host mapping: host root (0) is mapped, so 65534 (nobody) is never trusted.
+        assert!(!is_unmapped_userns_root_in_map(65534, "0 0 4294967295\n"));
+        // Container/userns with host root mapped: never trust unmapped UIDs.
+        assert!(!is_unmapped_userns_root_in_map(65534, "0 0 65536\n"));
+        // Unprivileged single-UID userns (bwrap --unshare-user --uid 0):
+        // host root (outside 0) is unmapped, so overflowuid (65534) is accepted
+        // while mapped UID 0 is not considered unmapped.
+        assert!(is_unmapped_userns_root_in_map(
+            65534,
+            "         0       1000          1\n"
+        ));
+        assert!(!is_unmapped_userns_root_in_map(
+            0,
+            "         0       1000          1\n"
+        ));
+        // Multi-UID unprivileged userns: mapped UID 500 is rejected, unmapped 65534 accepted.
+        assert!(!is_unmapped_userns_root_in_map(500, "0 100000 1000\n"));
+        assert!(is_unmapped_userns_root_in_map(65534, "0 100000 1000\n"));
+        // Empty, malformed, zero-length, or overflowing maps must fail closed.
+        for bad in [
+            "",
+            "   \n",
+            "0 1000\n",
+            "0 1000 1 extra\n",
+            "0 1000 0\n",
+            "abc 1000 1\n",
+            "4294967295 1000 2\n",
+        ] {
+            assert!(
+                !is_unmapped_userns_root_in_map(65534, bad),
+                "malformed uid_map {bad:?} must fail closed"
+            );
+        }
     }
 }

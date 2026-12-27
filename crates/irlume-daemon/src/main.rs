@@ -2537,7 +2537,7 @@ fn main() {
     }
 
     let mut consecutive_accept_errors: u32 = 0;
-    loop {
+    let fatal_listener_error = loop {
         match accept_next(&listener) {
             Ok(stream) => {
                 consecutive_accept_errors = 0;
@@ -2603,7 +2603,7 @@ fn main() {
             Err(e) => {
                 if is_fatal_accept_error(&e) {
                     jout_err!("irlumed: listener socket fatal accept error: {e}; stopping");
-                    break;
+                    break true;
                 }
                 consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
                 if consecutive_accept_errors == 1 || consecutive_accept_errors % 100 == 0 {
@@ -2614,12 +2614,23 @@ fn main() {
                 std::thread::sleep(accept_error_backoff(consecutive_accept_errors));
             }
         }
-    }
+    };
     diagnostic_state
         .live()
         .set_stage(irlume_common::live::LiveStage::Stopping);
     arbiter.close();
+    if let Some(code) = listener_exit_code(fatal_listener_error) {
+        std::process::exit(code);
+    }
     // The accept loop above only ends if the listener dies; nothing to join.
+}
+
+const fn listener_exit_code(fatal_listener_error: bool) -> Option<i32> {
+    if fatal_listener_error {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 const MAIN_ACCEPT_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(50);
@@ -25565,6 +25576,8 @@ mod tests {
             is_fatal_accept_error(&err),
             "shutdown listener must produce fatal accept errno, got: {err:?}"
         );
+        assert_eq!(listener_exit_code(false), None);
+        assert_eq!(listener_exit_code(true), Some(1));
     }
 
     #[test]

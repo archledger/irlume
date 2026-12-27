@@ -237,6 +237,7 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   # when a conversation starts, removed on normal exit; a leftover marker
   # scopes the crash-recovery sweep to irlume's own leaked handles.
   /run/lock/irlume/tpm-raw-conversation rw,
+  /run/lock/irlume/.tpm-raw-conversation.tmp-[0-9]*-[0-9]* rw,
   /run/lock/irlume-emitter-*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,
@@ -281,6 +282,16 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /etc/irlume/*.lock rwk,
   /home/*/.local/share/irlume/ rw,
   /home/*/.local/share/irlume/** rw,
+  # Verified O_PATH/fstat GNOME keyring backend detection (kwallet.rs):
+  # strictly read-only directory walk and leaf stat on the three fixed markers.
+  /home/ r,
+  /home/*/ r,
+  /home/*/.local/ r,
+  /home/*/.local/share/ r,
+  /home/*/.local/share/keyrings/ r,
+  /home/*/.local/share/keyrings/login.keyring r,
+  /home/*/.local/share/keyrings/login.keyring.migrated r,
+  /home/*/.local/share/keyrings/v1/ r,
   # Retry accounting verifies its fixed ancestors, reads the boot identity,
   # and flocks the private directory inode before publishing account records.
   / r,

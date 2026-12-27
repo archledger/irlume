@@ -106,17 +106,6 @@ fn dialog_button_style(index: usize, count: usize) -> Style {
     }
 }
 
-/// A setting state always has a readable word and glyph, including NO_COLOR.
-/// Styled as an inline toggle switch badge when paired with a click target.
-fn setting_badge(state: Option<bool>) -> Span<'static> {
-    let (label, color) = match state {
-        Some(true) => ("[ ● ON ]", th().ok),
-        Some(false) => ("[ ○ OFF ]", Color::Reset),
-        None => ("[ ◐ UNKNOWN ]", th().warn),
-    };
-    Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD))
-}
-
 const MIN_WINDOW_COLS: u16 = 80;
 const MIN_WINDOW_ROWS: u16 = 24;
 
@@ -248,7 +237,7 @@ enum SidebarRow {
 
 /// A clickable content region, recorded during render and consulted by
 /// `on_click`. `Key` replays a keypress from a footer chip or button.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Click {
     Key(KeyCode),
     DialogKey(KeyCode),
@@ -335,6 +324,14 @@ enum Click {
     ScrollLogsDrawer(usize),
     /// Jump the `Ctrl+K` Command Palette scroll offset via its scrollbar track.
     ScrollCommandPalette(usize),
+    /// Switch active severity category filter pill on Diagnostics (`SC_REPAIR`).
+    DiagnosticsTab(DiagnosticsTab),
+    /// Trigger the inline `[ Fix ]` badge for diagnostic check `idx`.
+    FixCheck(usize),
+    /// Select a row in the Login & Apps PAM integration matrix.
+    PamRow(usize),
+    /// Toggle the collapsible uninstalled PAM services disclosure row.
+    TogglePamUninstalled,
 }
 
 /// Identifies which inline text input field owns a click-to-place target.
@@ -674,6 +671,57 @@ impl SettingsControlsTab {
             ),
             Self::GeneralSecurity => cat == SettingCategory::GeneralSecurity,
             Self::PerformanceCache => cat == SettingCategory::PerformanceCache,
+        }
+    }
+}
+
+/// Category filter pills on the Diagnostics (`SC_REPAIR`) screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiagnosticsTab {
+    #[default]
+    All,
+    Failed,
+    Advisory,
+    Unknown,
+    Passed,
+}
+
+impl DiagnosticsTab {
+    pub(super) const ALL: [Self; 5] = [
+        Self::All,
+        Self::Failed,
+        Self::Advisory,
+        Self::Unknown,
+        Self::Passed,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Failed => "Failed",
+            Self::Advisory => "Advisory",
+            Self::Unknown => "Unknown",
+            Self::Passed => "Passed",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::All => Self::Failed,
+            Self::Failed => Self::Advisory,
+            Self::Advisory => Self::Unknown,
+            Self::Unknown => Self::Passed,
+            Self::Passed => Self::All,
+        }
+    }
+
+    fn matches(self, sev: Sev) -> bool {
+        match self {
+            Self::All => true,
+            Self::Failed => sev == Sev::Fail,
+            Self::Advisory => sev == Sev::Warn,
+            Self::Unknown => sev == Sev::Unknown,
+            Self::Passed => sev == Sev::Ok,
         }
     }
 }
@@ -1774,10 +1822,17 @@ struct App {
     /// Repair-tab diagnostics + selection.
     repair: Vec<Check>,
     repair_sel: usize,
+    repair_tab: DiagnosticsTab,
     /// The selected Diagnostics check is open in place (ADR-0030 §1.7):
     /// its full diagnosis and its fix under the row. Enter, a second click
     /// and Esc change it; it follows the selection, like the Cameras panel.
     repair_expanded: bool,
+    /// Selected row index in the Login & Apps PAM integration matrix.
+    pam_sel: usize,
+    /// Bring the selected Login & Apps row into view on the next frame, once.
+    pam_reveal: std::cell::Cell<bool>,
+    /// Whether the collapsible uninstalled PAM surfaces section is expanded.
+    pam_show_uninstalled: bool,
     /// Bring the selected Diagnostics check into view on the next frame,
     /// once. Set when the selection or the expansion changes, so the wheel
     /// stays free to read the page in between.
@@ -2221,7 +2276,11 @@ impl App {
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
+            repair_tab: DiagnosticsTab::All,
             repair_expanded: false,
+            pam_sel: 0,
+            pam_reveal: std::cell::Cell::new(false),
+            pam_show_uninstalled: false,
             repair_reveal: std::cell::Cell::new(false),
             repair_click: None,
             cam_sel: 0,
@@ -2970,4 +3029,5 @@ mod tests {
     include!("tui/wave2_tests.rs");
     include!("tui/wave3_tests.rs");
     include!("tui/camera_controls_tests.rs");
+    include!("tui/batch_c6_tests.rs");
 }

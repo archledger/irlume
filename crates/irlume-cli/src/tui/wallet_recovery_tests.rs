@@ -551,7 +551,7 @@ fn keyring_screen_states_render_distinctly() {
     assert!(row_with(&text, "binding").contains("Tier 2 · pcrlock"));
     assert!(!text.contains("0x1a2b"));
     assert!(
-        text.contains("[p] refresh pcrlock")
+        text.contains("[p] Refresh pcrlock")
             && text.contains("refreshing the pcrlock")
             && !text.contains("press ["),
         "Tier 2 offers the [p] pcrlock-refresh action, not the re-arm warning"
@@ -702,7 +702,7 @@ fn recovery_screen_states_render_distinctly() {
     let text = draw_text(&app);
     assert!(text.contains("● encrypted"));
     assert!(text.contains("No backstop"));
-    assert!(text.contains("[s] set passphrase"));
+    assert!(text.contains("[s] Set Passphrase"));
     // Fully set: both badges green, no warning.
     app.recovery = Some(RecoveryInfo {
         encrypted: true,
@@ -942,17 +942,17 @@ fn pam_screen_describes_what_each_tier_actually_does() {
     let mut app = test_app();
     app.screen = SC_PAM;
     let text = draw_text(&app);
-    assert!(text.contains("PAM services"));
+    assert!(text.contains("PAM integration matrix"));
     assert!(
         text.contains("tier unknown (observation unavailable)"),
         "no tier claim without the daemon"
     );
-    // The aligned action list retains its current head-gated actions.
-    assert!(text.contains("[w]") && text.contains("Wire login + lock"));
-    assert!(text.contains("[u]") && text.contains("Wire face-sudo"));
-    assert!(text.contains("[p]") && text.contains("Wire app prompts"));
-    assert!(text.contains("[s]") && text.contains("Show full status"));
-    assert!(text.contains("[x]") && text.contains("Un-wire everything"));
+    // The tactile ActionBar retains its current head-gated actions.
+    assert!(text.contains("[w]") && text.contains("Connect Login"));
+    assert!(text.contains("[u]") && text.contains("Wire Sudo"));
+    assert!(text.contains("[p]") && text.contains("Wire Apps"));
+    assert!(text.contains("[s]") && text.contains("Show Full Status"));
+    assert!(text.contains("[x]") && text.contains("Unwire All"));
     assert!(!text.contains("type yes for one face attempt"), "{text}");
     for retired in [
         "Calibrate gesture",

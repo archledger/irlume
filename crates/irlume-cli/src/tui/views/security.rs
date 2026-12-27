@@ -326,21 +326,128 @@ impl App {
     }
 
     pub(in crate::tui) fn draw_recovery(&self, f: &mut Frame, area: Rect) {
+        let (left_area, inspector_area) =
+            self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH);
+        let wide = inspector_area.is_some();
+        let area = Self::split_left_with_gutter(left_area, wide);
+        if let Some(right_area) = inspector_area {
+            let spec = self.recovery_inspector_spec();
+            self.draw_inspector_pane(f, right_area, spec);
+        }
+
+        let theme = th();
+        let vault_tone = match self.recovery {
+            Some(r) if !r.tpm_present || (r.encrypted && !r.key_present) => widgets::CardTone::Err,
+            Some(r) if r.encrypted && !r.recovery_set => widgets::CardTone::Warn,
+            Some(r) if r.encrypted && r.recovery_set && r.key_present => widgets::CardTone::Ok,
+            _ => widgets::CardTone::Neutral,
+        };
+
+        // Render the single-layer elevated Recovery Vault Card with a 3-slot
+        // status strip (Passphrase | Encryption | Password Fallback) when
+        // vertical room permits; fall back cleanly on ultra-short panes.
+        let card_h = if area.width >= 54 { 5u16 } else { 6u16 };
+        let body_area = if area.height >= card_h.saturating_add(5) && area.width >= 30 {
+            let card_rect = Rect::new(area.x, area.y, area.width, card_h);
+            let blk = widgets::status_card_block(Some("Recovery Vault"), vault_tone, false, false)
+                .padding(ratatui::widgets::Padding::horizontal(1));
+            let inner = blk.inner(card_rect);
+            f.render_widget(blk, card_rect);
+            if inner.width > 0 && inner.height > 0 {
+                let pass_slot = match self.recovery {
+                    Some(r) if r.recovery_set => (
+                        "● Set",
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(_) => ("○ Not set", theme.muted_style()),
+                    None => ("◐ Unknown", Style::new().fg(theme.warn)),
+                };
+                let enc_slot = match self.recovery {
+                    Some(r) if r.encrypted && r.key_present => (
+                        "● Active",
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(r) if r.encrypted => (
+                        "✕ Key Missing",
+                        Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
+                    ),
+                    Some(_) => ("○ Plaintext", theme.muted_style()),
+                    None => ("◐ Unknown", Style::new().fg(theme.warn)),
+                };
+                let fb_slot = (
+                    "● Always Available",
+                    Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                );
+                if inner.width >= 50 && inner.height >= 2 {
+                    let [c1, c2, c3] = Layout::horizontal([
+                        Constraint::Fill(1),
+                        Constraint::Fill(1),
+                        Constraint::Fill(1),
+                    ])
+                    .areas(inner);
+                    for (col, title, (val, style)) in [
+                        (c1, "Passphrase", pass_slot),
+                        (c2, "Encryption", enc_slot),
+                        (c3, "Password Fallback", fb_slot),
+                    ] {
+                        let slot_lines = vec![
+                            clip_line(
+                                Line::from(Span::styled(title, theme.muted_style())),
+                                usize::from(col.width),
+                            ),
+                            clip_line(Line::from(Span::styled(val, style)), usize::from(col.width)),
+                        ];
+                        f.render_widget(Paragraph::new(slot_lines), col);
+                    }
+                } else {
+                    let stacked = vec![
+                        clip_line(
+                            Line::from(vec![
+                                Span::styled("Passphrase        ", theme.muted_style()),
+                                Span::styled(pass_slot.0, pass_slot.1),
+                            ]),
+                            usize::from(inner.width),
+                        ),
+                        clip_line(
+                            Line::from(vec![
+                                Span::styled("Encryption        ", theme.muted_style()),
+                                Span::styled(enc_slot.0, enc_slot.1),
+                            ]),
+                            usize::from(inner.width),
+                        ),
+                        clip_line(
+                            Line::from(vec![
+                                Span::styled("Password Fallback ", theme.muted_style()),
+                                Span::styled(fb_slot.0, fb_slot.1),
+                            ]),
+                            usize::from(inner.width),
+                        ),
+                    ];
+                    f.render_widget(Paragraph::new(stacked), inner);
+                }
+            }
+            let skip = card_h.saturating_add(1).min(area.height);
+            Rect::new(
+                area.x,
+                area.y.saturating_add(skip),
+                area.width,
+                area.height.saturating_sub(skip),
+            )
+        } else {
+            area
+        };
+
         let mut targets = Vec::new();
-        // None = RecoveryStatus never answered. The old default here claimed
-        // "plaintext at rest" and "No TPM" about templates that are encrypted
-        // on a TPM machine, one Tab away from the Keyring tab saying "TPM
-        // ● present"; a failed read establishes nothing (docs/reference/MACHINE-API.md).
         let unknown = || {
             Span::styled(
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Recovery)),
-                Style::new().fg(th().warn),
+                Style::new().fg(theme.warn),
             )
         };
         let enc = match self.recovery {
             Some(r) if r.encrypted && r.key_present => Span::styled(
                 "● encrypted",
-                Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
             ),
             Some(r) if r.encrypted => Span::styled(
                 if r.recovery_set {
@@ -348,17 +455,17 @@ impl App {
                 } else {
                     "⚠ encrypted, TEMPLATE KEY MISSING (re-enroll; no recovery set)"
                 },
-                Style::new().fg(th().err).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
             ),
-            Some(_) => Span::styled("○ plaintext at rest", th().muted_style()),
+            Some(_) => Span::styled("○ plaintext at rest", theme.muted_style()),
             None => unknown(),
         };
         let rec = match self.recovery {
             Some(r) if r.recovery_set => Span::styled(
                 "● set",
-                Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
             ),
-            Some(_) => Span::styled("○ not set", th().muted_style()),
+            Some(_) => Span::styled("○ not set", theme.muted_style()),
             None => unknown(),
         };
         let mut lines = vec![
@@ -369,27 +476,24 @@ impl App {
         ];
         // An unanswered status reads unknown with its reason in the rows
         // above; the remedy is this action row (ADR-0030 §1.6).
-        self.push_unanswered_remedy(&mut lines, &mut targets, area.width);
-        lines.extend([
-            Line::raw(""),
-            Line::from(Span::styled(
-                "  A recovery passphrase backs up the face-template key, the manual",
-                th().muted_style(),
-            )),
-            Line::from(Span::styled(
-                "  backstop after a TPM clear, firmware/dbx update, or disk move.",
-                th().muted_style(),
-            )),
-            Line::raw(""),
-        ]);
+        self.push_unanswered_remedy(&mut lines, &mut targets, body_area.width);
+        if !wide {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  A recovery passphrase backs up the face-template key after a TPM clear, firmware/dbx update, or disk move.",
+                theme.muted_style(),
+            )));
+        }
         match self.recovery {
             Some(r) if !r.tpm_present => {
+                lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
                     "  No TPM on this host: templates stay plaintext; recovery N/A.",
-                    Style::new().fg(th().err),
+                    Style::new().fg(theme.err),
                 )));
             }
             Some(r) if r.encrypted && !r.key_present => {
+                lines.push(Line::raw(""));
                 lines.push(Line::raw(if r.recovery_set {
                     "  Restore the existing backup; the passphrase is entered privately."
                 } else {
@@ -397,21 +501,99 @@ impl App {
                 }));
             }
             Some(r) if r.encrypted && !r.recovery_set => {
+                lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
                     "  ⚠ No backstop: set one now, or a broken seal means re-enrolling.",
-                    Style::new().fg(th().err),
+                    Style::new().fg(theme.err),
                 )));
             }
             Some(_) | None => {}
         }
         lines.push(Line::raw(""));
-        push_action_row(
-            &mut lines,
-            &mut targets,
-            &[("s", "set passphrase"), ("t", "restore"), ("f", "forget")],
-            area.width,
-        );
-        self.draw_page_paragraph(f, area, lines, &targets, None);
+        let needs_restore = self
+            .recovery
+            .is_some_and(|r| r.encrypted && !r.key_present && r.recovery_set);
+        let buttons = vec![
+            if needs_restore {
+                widgets::ActionButton::secondary("s", "Set Passphrase")
+            } else {
+                widgets::ActionButton::primary("s", "Set Passphrase")
+            },
+            if needs_restore {
+                widgets::ActionButton::primary("t", "Restore")
+            } else {
+                widgets::ActionButton::secondary("t", "Restore")
+            },
+            widgets::ActionButton::destructive("f", "Forget"),
+        ];
+        let bar_w = if wide && body_area.width > 8 {
+            body_area.width.saturating_sub(2)
+        } else {
+            body_area.width
+        };
+        self.push_action_bar_lines(&mut lines, &mut targets, &buttons, bar_w, 2, false);
+        self.draw_page_paragraph(f, body_area, lines, &targets, None);
+    }
+
+    /// Wide-viewport right-hand Recovery & Template Encryption Guide Inspector.
+    fn recovery_inspector_spec(&self) -> widgets::InspectorSpec {
+        use widgets::InspectorItem;
+        let theme = th();
+        let mut items = vec![
+            InspectorItem::Section("Recovery Guide".into()),
+            InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  A recovery passphrase backs up the TPM-sealed face-template key so you can restore access without re-enrolling.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            },
+            InspectorItem::Blank,
+            InspectorItem::Section("When Recovery Helps".into()),
+            InspectorItem::Kv {
+                label: "TPM clear".into(),
+                value: "Re-seals the template key after a TPM reset or motherboard swap.".into(),
+                value_style: Style::new(),
+            },
+            InspectorItem::Kv {
+                label: "Firmware".into(),
+                value: "Recovers access if a BIOS or Secure Boot dbx update invalidates the seal."
+                    .into(),
+                value_style: Style::new(),
+            },
+            InspectorItem::Kv {
+                label: "Disk move".into(),
+                value: "Lets your encrypted templates open on a new host TPM.".into(),
+                value_style: Style::new(),
+            },
+            InspectorItem::Blank,
+            InspectorItem::Section("Password Fallback".into()),
+            InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Your Linux login password always remains available even if the template key is lost.",
+                    Style::new().fg(theme.ok),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            },
+        ];
+        if let Some(r) = self.recovery {
+            items.push(InspectorItem::Blank);
+            items.push(InspectorItem::Section("Hardware".into()));
+            items.push(InspectorItem::Kv {
+                label: "TPM 2.0".into(),
+                value: if r.tpm_present {
+                    "● present".into()
+                } else {
+                    "✕ not detected".into()
+                },
+                value_style: Style::new().fg(if r.tpm_present { theme.ok } else { theme.err }),
+            });
+        }
+        widgets::InspectorSpec::new(items).with_label_width(11)
     }
 
     /// The release's upgrade notice when the daemon reports a GNOME keyring
@@ -426,28 +608,174 @@ impl App {
     }
 
     pub(in crate::tui) fn draw_keyring(&self, f: &mut Frame, area: Rect) {
-        let mut targets = Vec::new();
         let armed = self.keyring_armed.unwrap_or(false);
+        let tier2 = self
+            .keyring_policy
+            .as_deref()
+            .is_some_and(|p| p.contains("Tier 2"));
+        let (left_area, inspector_area) =
+            self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH);
+        let wide = inspector_area.is_some();
+        let area = Self::split_left_with_gutter(left_area, wide);
+        if let Some(right_area) = inspector_area {
+            let spec = self.keyring_inspector_spec(armed, tier2);
+            self.draw_inspector_pane(f, right_area, spec);
+        }
+
+        let theme = th();
+        let tpm = self.probes.tpm_present;
+        let machine_usable = self.source_usable(Source::Machine);
+        let pipe_tone = if !machine_usable || self.keyring_armed.is_none() {
+            widgets::CardTone::Neutral
+        } else if !tpm {
+            widgets::CardTone::Err
+        } else if armed && self.keyring_drift == Some(true) {
+            widgets::CardTone::Warn
+        } else if armed {
+            widgets::CardTone::Ok
+        } else {
+            widgets::CardTone::Neutral
+        };
+
+        // Render live 3-Node TPM Unlock Pipeline Card (horizontal on wide >= 58,
+        // vertically stacked on narrow) reflecting live sensor/TPM/wallet state.
+        let horiz_pipe = area.width >= 58;
+        let pipe_card_h = if horiz_pipe { 3u16 } else { 7u16 };
+        let body_area = if area.height >= pipe_card_h.saturating_add(6) && area.width >= 30 {
+            let card_rect = Rect::new(area.x, area.y, area.width, pipe_card_h);
+            let blk =
+                widgets::status_card_block(Some("TPM Unlock Pipeline"), pipe_tone, false, false)
+                    .padding(ratatui::widgets::Padding::horizontal(1));
+            let inner = blk.inner(card_rect);
+            f.render_widget(blk, card_rect);
+            if inner.width > 0 && inner.height > 0 {
+                let (n1_txt, n1_style) = if self.caps.ir_pair {
+                    (
+                        "● IR Face Login".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    )
+                } else if self.fp_present {
+                    (
+                        "● Fingerprint Login".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("◐ Biometric Login".to_string(), theme.muted_style())
+                };
+                let tier_short = self.keyring_policy.as_deref().and_then(|p| {
+                    ["Tier 1", "Tier 2", "Tier 3"]
+                        .into_iter()
+                        .find(|t| p.contains(t))
+                });
+                let (n2_txt, n2_style) = if !machine_usable {
+                    ("◐ TPM Checking".to_string(), Style::new().fg(theme.warn))
+                } else if !tpm {
+                    (
+                        "✕ No TPM 2.0".to_string(),
+                        Style::new().fg(theme.err).add_modifier(Modifier::BOLD),
+                    )
+                } else if let Some(tier) = tier_short {
+                    (
+                        format!("● TPM 2.0 · {tier}"),
+                        Style::new()
+                            .fg(if self.keyring_drift == Some(true) {
+                                theme.warn
+                            } else {
+                                theme.ok
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (
+                        "● TPM 2.0".to_string(),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    )
+                };
+                let (n3_txt, n3_style) = match self.keyring_armed {
+                    Some(true) => {
+                        use irlume_common::KeyringSecretKind as K;
+                        let lbl = match self.keyring_kind {
+                            Some(K::LoginPassword) => "● Login Password",
+                            Some(K::KdeWalletKey) => "● KDE Wallet Key",
+                            Some(K::GnomeKeyringToken) => "● GNOME Token",
+                            None => "● Wallet Armed",
+                        };
+                        (
+                            lbl.to_string(),
+                            Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                        )
+                    }
+                    Some(false) => ("○ Not Armed".to_string(), theme.muted_style()),
+                    None => ("◐ Unknown".to_string(), Style::new().fg(theme.warn)),
+                };
+
+                if horiz_pipe {
+                    let arrow = Span::styled(" ──▶ ", theme.muted_style());
+                    let line = clip_line(
+                        Line::from(vec![
+                            Span::styled("[", theme.muted_style()),
+                            Span::styled(n1_txt, n1_style),
+                            Span::styled("]", theme.muted_style()),
+                            arrow.clone(),
+                            Span::styled("[", theme.muted_style()),
+                            Span::styled(n2_txt, n2_style),
+                            Span::styled("]", theme.muted_style()),
+                            arrow,
+                            Span::styled("[", theme.muted_style()),
+                            Span::styled(n3_txt, n3_style),
+                            Span::styled("]", theme.muted_style()),
+                        ]),
+                        usize::from(inner.width),
+                    );
+                    f.render_widget(Paragraph::new(line), inner);
+                } else {
+                    let stacked = vec![
+                        clip_line(
+                            Line::from(Span::styled(n1_txt, n1_style)),
+                            usize::from(inner.width),
+                        ),
+                        Line::from(Span::styled("  ▼", theme.muted_style())),
+                        clip_line(
+                            Line::from(Span::styled(n2_txt, n2_style)),
+                            usize::from(inner.width),
+                        ),
+                        Line::from(Span::styled("  ▼", theme.muted_style())),
+                        clip_line(
+                            Line::from(Span::styled(n3_txt, n3_style)),
+                            usize::from(inner.width),
+                        ),
+                    ];
+                    f.render_widget(Paragraph::new(stacked), inner);
+                }
+            }
+            let skip = pipe_card_h.saturating_add(1).min(area.height);
+            Rect::new(
+                area.x,
+                area.y.saturating_add(skip),
+                area.width,
+                area.height.saturating_sub(skip),
+            )
+        } else {
+            area
+        };
+
+        let mut targets = Vec::new();
         let status = match self.keyring_armed {
             Some(true) => Span::styled(
                 "● armed",
-                Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+                Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
             ),
-            Some(false) => Span::styled("○ not armed", th().muted_style()),
+            Some(false) => Span::styled("○ not armed", theme.muted_style()),
             None => Span::styled(
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Wallet)),
-                Style::new().fg(th().warn),
+                Style::new().fg(theme.warn),
             ),
         };
-        let tpm = self.probes.tpm_present;
         let mut lines = vec![
             section("TPM keyring unlock"),
             Line::raw(format!("  wallet {}", self.source_status(Source::Wallet))),
-            Line::from(vec![Span::raw("  state     "), status]),
+            state_row("state", 10, status),
         ];
-        // WHAT is sealed, not just whether something is. A GNOME token means
-        // this user's password no longer opens that keyring on its own, which
-        // is not a thing to leave them to discover at a prompt.
         if armed {
             use irlume_common::KeyringSecretKind as K;
             let (what, note) = match self.keyring_kind {
@@ -455,8 +783,6 @@ impl App {
                 Some(K::KdeWalletKey) => ("KDE wallet key", " (a typed password still opens it)"),
                 Some(K::GnomeKeyringToken) => (
                     "GNOME keyring token",
-                    // `[f]` runs the CLI's `keyring forget`, which refuses
-                    // this kind.
                     " (after a completed arm your password alone does not open it; token disarm \
                      is currently unavailable)",
                 ),
@@ -465,12 +791,12 @@ impl App {
             lines.push(Line::from(vec![
                 Span::raw("  sealed    "),
                 Span::raw(what.to_string()),
-                Span::styled(note.to_string(), th().muted_style()),
+                Span::styled(note.to_string(), theme.muted_style()),
             ]));
             if let Some(notice) = self.token_upgrade_notice() {
                 lines.push(Line::from(Span::styled(
                     format!("  ⚠ {}", notice.advice(&self.user)),
-                    Style::new().fg(th().warn),
+                    Style::new().fg(theme.warn),
                 )));
             }
         }
@@ -487,169 +813,217 @@ impl App {
                     },
                     now.saturating_duration_since(at).as_secs(),
                 ),
-                // The check ran and the daemon gave no verdict.
                 (Some(at), None) => format!(
                     "unknown (the check {}s ago gave no verdict)",
                     now.saturating_duration_since(at).as_secs()
                 ),
                 (None, _) => "unknown (not checked yet)".into(),
             };
-            lines.push(Line::from(vec![
-                Span::raw("  PCR check "),
-                Span::styled(drift, th().muted_style()),
-            ]));
+            lines.push(state_row(
+                "PCR check",
+                10,
+                Span::styled(drift, theme.muted_style()),
+            ));
         }
-        // The envelope's policy tier when the daemon reports it, in words:
-        // its text also carries the pcrlock NV index, an identifier, which
-        // F4 lists instead (ADR-0030 §1.10). The static text is the
-        // pre-KeyringInfo default; it only applies once the daemon has
-        // ANSWERED (an old daemon, or a fresh arm landing on the literal
-        // tier). Unanswered, it read as this machine's binding.
         let binding = match (&self.keyring_policy, self.keyring_armed) {
             (Some(p), _) => Span::styled(
                 seal_tier_label(p).unwrap_or_else(|| {
                     "tier not recognized; full text under current observations".into()
                 }),
-                th().muted_style(),
+                theme.muted_style(),
             ),
             (None, None) => Span::styled(
                 format!("◐ unknown ({})", self.unanswered_reason(Source::Wallet)),
-                Style::new().fg(th().warn),
+                Style::new().fg(theme.warn),
             ),
-            (None, Some(true)) => Span::styled("policy unreported by daemon", th().muted_style()),
+            (None, Some(true)) => Span::styled("policy unreported by daemon", theme.muted_style()),
             (None, Some(false)) => {
-                Span::styled("not armed; tier decided at arm time", th().muted_style())
+                Span::styled("not armed; tier decided at arm time", theme.muted_style())
             }
         };
-        lines.extend([
-            Line::from(vec![
-                Span::raw("  TPM       "),
-                if !self.source_usable(Source::Machine) {
-                    Span::styled(
-                        if self
-                            .freshness
-                            .observation(Source::Machine)
-                            .last_request_failed()
-                        {
-                            "◐ unknown (system checks did not finish)"
-                        } else if self.probes_landed {
-                            "◐ unknown (system checks out of date)"
-                        } else {
-                            "◐ unknown (system checks pending)"
-                        },
-                        Style::new().fg(th().warn),
-                    )
-                } else if tpm {
-                    Span::styled("● present", Style::new().fg(th().ok))
+        let tpm_val = if !machine_usable {
+            Span::styled(
+                if self
+                    .freshness
+                    .observation(Source::Machine)
+                    .last_request_failed()
+                {
+                    "◐ unknown (system checks did not finish)"
+                } else if self.probes_landed {
+                    "◐ unknown (system checks out of date)"
                 } else {
-                    Span::styled("✕ none", Style::new().fg(th().err))
+                    "◐ unknown (system checks pending)"
                 },
-            ]),
-            Line::from(vec![Span::raw("  binding   "), binding]),
-        ]);
-        // A fact above that reads unknown says why; its remedy is this
-        // action row (ADR-0030 §1.6). `r` here re-reads the wallet and the
-        // machine checks and re-runs the PCR check.
-        self.push_unanswered_remedy(&mut lines, &mut targets, area.width);
-        lines.push(Line::raw(""));
-        // The unlock trigger depends on this box's hardware.
-        if self.caps.ir_pair {
-            lines.push(Line::from(Span::styled(
-                "  At a face login the daemon unseals that secret and delivers it,",
-                th().muted_style(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  so your wallet opens with no prompt.",
-                th().muted_style(),
-            )));
-        } else if self.fp_present {
-            lines.push(Line::from(Span::styled(
-                "  At a fingerprint login the daemon unseals that secret (ADR-0003)",
-                th().muted_style(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  and delivers it, so your wallet opens with no prompt.",
-                th().muted_style(),
-            )));
-        }
-        lines.push(Line::raw(""));
-        let tier2 = self
-            .keyring_policy
-            .as_deref()
-            .is_some_and(|p| p.contains("Tier 2"));
-        if armed {
-            if tier2 {
+                Style::new().fg(theme.warn),
+            )
+        } else if tpm {
+            Span::styled("● present", Style::new().fg(theme.ok))
+        } else {
+            Span::styled("✕ none", Style::new().fg(theme.err))
+        };
+        lines.push(state_row("TPM", 10, tpm_val));
+        lines.push(state_row("binding", 10, binding));
+        self.push_unanswered_remedy(&mut lines, &mut targets, body_area.width);
+        if !wide {
+            lines.push(Line::raw(""));
+            if self.caps.ir_pair {
                 lines.push(Line::from(Span::styled(
-                    "  Tier 2 seal (survives kernel updates). After a firmware or Secure",
-                    th().muted_style(),
+                    "  At a face login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
+                    theme.muted_style(),
                 )));
+            } else if self.fp_present {
                 lines.push(Line::from(Span::styled(
-                    "  Boot change, the boot measurements move; refreshing the pcrlock",
-                    th().muted_style(),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  policy keeps face unlock working (no re-arm needed).",
-                    th().muted_style(),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  Resealing re-binds the same password to the current TPM state.",
-                    th().muted_style(),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    "  ⚠ if a firmware/dbx update moves the bound PCRs, unseal fails;",
-                    Style::new().fg(th().warn),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "    resealing re-binds to the current PCRs with the same password.",
-                    th().muted_style(),
+                    "  At a fingerprint login the daemon unseals your TPM-protected secret so your wallet opens without a second prompt.",
+                    theme.muted_style(),
                 )));
             }
-            // The action row's labels are short; the prose says what re-arm
-            // is for. Only a sealed login password goes stale when it changes.
-            if self.keyring_kind == Some(irlume_common::KeyringSecretKind::LoginPassword) {
+            if armed {
+                if tier2 {
+                    lines.push(Line::from(Span::styled(
+                        "  Tier 2 seal survives kernel updates; refreshing the pcrlock policy updates boot measurements without re-arming. Resealing re-binds to the current PCRs.",
+                        theme.muted_style(),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        "  ⚠ A firmware/dbx update can move bound PCRs; resealing re-binds to the current PCRs with the same password.",
+                        Style::new().fg(theme.warn),
+                    )));
+                }
+                if self.keyring_kind == Some(irlume_common::KeyringSecretKind::LoginPassword) {
+                    lines.push(Line::from(Span::styled(
+                        "  Re-arm after a login password change so the new password is sealed.",
+                        theme.muted_style(),
+                    )));
+                }
+            } else if self.keyring_armed == Some(false) {
+                let how = if self.caps.ir_pair {
+                    "face"
+                } else {
+                    "fingerprint"
+                };
                 lines.push(Line::from(Span::styled(
-                    "  Re-arm after a login password change so the new password is sealed.",
-                    th().muted_style(),
+                    format!("  Not armed; {how} login won't open your wallet yet."),
+                    theme.muted_style(),
                 )));
             }
         } else if self.keyring_armed == Some(false) {
-            // Only an OBSERVED not-armed earns this line; with the daemon
-            // unreachable the state row above already says unknown, and
-            // "won't open your wallet" would contradict it.
             let how = if self.caps.ir_pair {
                 "face"
             } else {
                 "fingerprint"
             };
+            lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
                 format!("  Not armed; {how} login won't open your wallet yet."),
-                th().muted_style(),
+                theme.muted_style(),
             )));
         }
         lines.push(Line::raw(""));
-        // One action row (ADR-0030 §1.4), in `screen_actions`' order so the
-        // F6 walk moves left to right. Reseal and the PCR check need a seal
-        // that exists, so `b` and `d` show once armed; `p` refreshes the
-        // policy a Tier 2 seal is bound to. The handlers keep their guards.
-        let actions: &[(&str, &str)] = match (armed, tier2) {
-            (true, true) => &[
-                ("a", "re-arm"),
-                ("b", "reseal"),
-                ("f", "forget"),
-                ("p", "refresh pcrlock"),
-                ("d", "check PCRs"),
+        let buttons = match (armed, tier2) {
+            (true, true) => vec![
+                widgets::ActionButton::secondary("a", "Re-arm"),
+                widgets::ActionButton::secondary("b", "Reseal"),
+                widgets::ActionButton::destructive("f", "Forget"),
+                widgets::ActionButton::secondary("p", "Refresh pcrlock"),
+                widgets::ActionButton::secondary("d", "Check PCRs"),
             ],
-            (true, false) => &[
-                ("a", "re-arm"),
-                ("b", "reseal"),
-                ("f", "forget"),
-                ("d", "check PCRs"),
+            (true, false) => vec![
+                widgets::ActionButton::secondary("a", "Re-arm"),
+                widgets::ActionButton::secondary("b", "Reseal"),
+                widgets::ActionButton::destructive("f", "Forget"),
+                widgets::ActionButton::secondary("d", "Check PCRs"),
             ],
-            (false, _) => &[("a", "arm with your login password"), ("f", "forget")],
+            (false, _) => vec![
+                widgets::ActionButton::primary("a", "Arm Wallet"),
+                widgets::ActionButton::destructive("f", "Forget"),
+            ],
         };
-        push_action_row(&mut lines, &mut targets, actions, area.width);
-        self.draw_page_paragraph(f, area, lines, &targets, None);
+        let bar_w = if wide && body_area.width > 8 {
+            body_area.width.saturating_sub(2)
+        } else {
+            body_area.width
+        };
+        self.push_action_bar_lines(&mut lines, &mut targets, &buttons, bar_w, 2, false);
+        self.draw_page_paragraph(f, body_area, lines, &targets, None);
+    }
+
+    /// Wide-viewport right-hand Password Wallet Guide Inspector ("How Automatic
+    /// Unlock Works"), keeping the primary pane focused on live pipeline status.
+    fn keyring_inspector_spec(&self, armed: bool, tier2: bool) -> widgets::InspectorSpec {
+        use widgets::InspectorItem;
+        let theme = th();
+        let trigger_copy = if self.caps.ir_pair {
+            "  At a face login the daemon unseals your TPM-protected secret and delivers it to PAM, so your desktop wallet opens with no extra prompt."
+        } else if self.fp_present {
+            "  At a fingerprint login the daemon unseals your TPM-protected secret (ADR-0003) and delivers it, so your wallet opens with no extra prompt."
+        } else {
+            "  On hosts with an IR face camera or fingerprint reader, biometric login unseals the TPM-bound wallet secret automatically."
+        };
+        let mut items = vec![
+            InspectorItem::Section("How Automatic Unlock Works".into()),
+            InspectorItem::Text {
+                line: Line::from(Span::styled(trigger_copy, theme.muted_style())),
+                indent: 2,
+                action: None,
+                required: false,
+            },
+            InspectorItem::Blank,
+            InspectorItem::Section("Seal Tiers & Maintenance".into()),
+        ];
+        if armed && tier2 {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Tier 2 pcrlock seal survives kernel updates automatically. After a firmware/dbx update, refreshing the pcrlock policy keeps automatic unlock working without re-arming.",
+                    Style::new().fg(theme.ok),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Resealing re-binds the same sealed secret to the current TPM boot measurements.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else if armed {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  If a firmware/dbx update moves bound PCRs, unseal fails cleanly and falls back to your password; resealing re-binds to the current PCRs.",
+                    Style::new().fg(theme.warn),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        } else {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Seal tier is chosen automatically when you arm the wallet (preferring Tier 2 pcrlock when provisioned).",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        }
+        if armed && self.keyring_kind == Some(irlume_common::KeyringSecretKind::LoginPassword) {
+            items.push(InspectorItem::Blank);
+            items.push(InspectorItem::Section("Password Changes".into()));
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Re-arm after a login password change so the updated password is sealed into the TPM.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        }
+        widgets::InspectorSpec::new(items).with_label_width(11)
     }
 
     /// Diagnostics (ADR-0030 §2): the counts, one row per check (●/⚠/✕/◐)
@@ -680,7 +1054,8 @@ impl App {
         };
         let reveal_selected = self.repair_reveal.replace(false);
         let visible_checks = self.filtered_repair_indices();
-        let filtering = self.active_filter_query().is_some();
+        let filtering =
+            self.active_filter_query().is_some() || self.repair_tab != DiagnosticsTab::All;
         let selected = if filtering {
             visible_checks
                 .contains(&self.repair_sel)
@@ -694,6 +1069,7 @@ impl App {
         let fail = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
         let warn = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
         let unknown = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+        let theme = th();
 
         // ---- details column ---------------------------------------------
         // Drawn first via the scrollable InspectorPane so the page knows
@@ -701,7 +1077,7 @@ impl App {
         // under its row instead, so the fix's action row is drawn once.
         let column_holds_fix = match details_area {
             Some(column) => {
-                use widgets::{InspectorItem, InspectorSpec};
+                use widgets::{ButtonVariant, InspectorItem, InspectorSpec};
                 let mut items = Vec::new();
                 match check {
                     Some(c) => {
@@ -721,12 +1097,21 @@ impl App {
                                 required,
                             });
                         }
+                        if diagnostic_copy_command(c, &self.user).is_some() {
+                            items.push(InspectorItem::Blank);
+                            items.push(InspectorItem::Button {
+                                key: "y",
+                                label: "Copy Command".into(),
+                                variant: ButtonVariant::Secondary,
+                                click: Click::Key(KeyCode::Char('y')),
+                            });
+                        }
                     }
                     None => {
                         items.push(InspectorItem::Text {
                             line: Line::from(Span::styled(
                                 "  no check selected",
-                                th().muted_style(),
+                                theme.muted_style(),
                             )),
                             indent: 2,
                             action: None,
@@ -741,14 +1126,96 @@ impl App {
             None => false,
         };
 
-        // ---- counts and checklist ---------------------------------------
-        let mut lines = vec![Line::from(vec![
-            Span::styled(format!("  {ok} ok"), Style::new().fg(th().ok)),
-            Span::styled(format!("   {warn} warn"), Style::new().fg(th().warn)),
-            Span::styled(format!("   {fail} fail"), Style::new().fg(th().err)),
-            Span::styled(format!("   {unknown} unknown"), Style::new().fg(th().warn)),
-        ])];
-        // The line under the counts is always there, and the refresh note
+        // ---- segmented health bar, category tabs, and checklist ---------
+        let bar_w = width.saturating_sub(4).clamp(10, 44);
+        let mut bar_spans = vec![Span::raw("  ")];
+        bar_spans.extend(widgets::segmented_health_bar_line(ok, warn, fail, unknown, bar_w).spans);
+        let mut lines = vec![
+            Line::from(bar_spans),
+            Line::from(vec![
+                Span::styled(format!("  ● {ok} ok"), Style::new().fg(theme.ok)),
+                Span::styled(format!("   ▲ {warn} advisory"), Style::new().fg(theme.warn)),
+                Span::styled(format!("   ✕ {fail} fail"), Style::new().fg(theme.err)),
+                Span::styled(
+                    format!("   ◐ {unknown} unknown"),
+                    Style::new().fg(theme.warn),
+                ),
+            ]),
+        ];
+
+        // Clickable category filter pills (`All`, `Failed`, `Advisory`, `Unknown`, `Passed`),
+        // wrapping cleanly onto a second line on narrow or 120-col split panes so
+        // every category stays visible and clickable.
+        let mut targets = Vec::new();
+        let tab_count = |tab: DiagnosticsTab| -> usize {
+            match tab {
+                DiagnosticsTab::All => self.repair.len(),
+                DiagnosticsTab::Failed => fail,
+                DiagnosticsTab::Advisory => warn,
+                DiagnosticsTab::Unknown => unknown,
+                DiagnosticsTab::Passed => ok,
+            }
+        };
+        let mut tab_line_idx = lines.len();
+        let mut tab_spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+        let mut tab_col = 2usize;
+        for &tab in DiagnosticsTab::ALL.iter() {
+            let count = tab_count(tab);
+            let active = self.repair_tab == tab;
+            let lbl = match (active, width >= 66) {
+                (true, true) => format!("[ {} ({count}) ]", tab.label()),
+                (false, true) => format!(" {} ({count}) ", tab.label()),
+                (true, false) => format!("[ {} ]", tab.label()),
+                (false, false) => format!(" {} ", tab.label()),
+            };
+            let w = Line::raw(&lbl).width();
+            let has_items_on_row = tab_spans.len() > 1;
+            let needed = if has_items_on_row { 1 + w } else { w };
+            if has_items_on_row && tab_col + needed > width {
+                lines.push(Line::from(std::mem::take(&mut tab_spans)));
+                tab_line_idx = lines.len();
+                tab_spans.push(Span::raw("  "));
+                tab_col = 2;
+            }
+            if tab_spans.len() > 1 {
+                tab_spans.push(Span::raw(" "));
+                tab_col += 1;
+            }
+            let avail_w = width.saturating_sub(tab_col);
+            if avail_w == 0 {
+                continue;
+            }
+            let drawn_lbl = if w > avail_w {
+                clip_columns(&lbl, avail_w)
+            } else {
+                lbl
+            };
+            let drawn_w = Line::raw(&drawn_lbl).width();
+            let style = if active {
+                theme.pill_active_style()
+            } else {
+                theme.pill_inactive_style()
+            };
+            let start = tab_col;
+            let end = tab_col + drawn_w;
+            tab_spans.push(Span::styled(drawn_lbl, style));
+            if drawn_w > 0 {
+                targets.push(PageTarget {
+                    line: tab_line_idx,
+                    columns: Some((
+                        u16::try_from(start).unwrap_or(u16::MAX),
+                        u16::try_from(end).unwrap_or(u16::MAX),
+                    )),
+                    click: Click::DiagnosticsTab(tab),
+                });
+            }
+            tab_col = end;
+        }
+        if tab_spans.len() > 1 {
+            lines.push(Line::from(tab_spans));
+        }
+
+        // The line under the tabs is always there, and the refresh note
         // fits one row beside the details column: the periodic refresh
         // never moves the rows under the pointer.
         lines.push(if !self.probes_landed {
@@ -758,18 +1225,21 @@ impl App {
         } else {
             Line::raw("")
         });
-        let mut targets = Vec::new();
         let mut check_line_rows: Vec<(usize, usize)> = Vec::new();
         let mut reveal = None;
         if self.repair.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  No checks have run yet.",
-                th().muted_style(),
+                theme.muted_style(),
             )));
         } else if filtering && visible_checks.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  No checks match the active filter (press Esc to clear).",
-                th().muted_style(),
+                if self.repair_tab != DiagnosticsTab::All {
+                    "  No checks in this category (click All or press c to switch)."
+                } else {
+                    "  No checks match the active filter (press Esc to clear)."
+                },
+                theme.muted_style(),
             )));
         }
         for &i in &visible_checks {
@@ -777,9 +1247,17 @@ impl App {
             let start = lines.len();
             let is_selected = selected == Some(i);
             let open = is_selected && self.repair_expanded;
+            let (row_line, fix_cols) = repair_row_with_fix_cols(c, width, open, is_selected);
+            if let Some(cols) = fix_cols {
+                targets.push(PageTarget {
+                    line: start,
+                    columns: Some(cols),
+                    click: Click::FixCheck(i),
+                });
+            }
             targets.push(PageTarget::whole(start, Click::Select(i)));
             check_line_rows.push((start, i));
-            lines.push(repair_row(c, width, open, is_selected));
+            lines.push(row_line);
             if open {
                 // The diagnosis under the row is explanatory text and never
                 // acts; only the fix's action row does.
@@ -793,7 +1271,7 @@ impl App {
                 );
             }
             if is_selected && reveal_selected {
-                // The first check also brings the counts into view.
+                // The first check also brings the summary bar into view.
                 let first = if i == 0 { 0 } else { start };
                 reveal = Some(first..lines.len());
             }
@@ -857,61 +1335,60 @@ impl App {
                 ),
             ]));
         }
+        lines.push(Line::from(Span::styled(
+            "  Support reports are read-only; captures no camera data.",
+            theme.muted_style(),
+        )));
+        if self.advanced {
+            lines.push(Line::from(Span::styled(
+                "  IR self-test runs the IR PAD self-test with sudo; look at the camera.",
+                theme.muted_style(),
+            )));
+        }
         lines.push(Line::raw(""));
 
-        // ---- actions ----------------------------------------------------
-        let mut page_actions = Vec::new();
-        if self.advanced {
-            push_page_action(
-                &mut lines,
-                &mut page_actions,
-                "l",
-                "IR test",
-                "runs the IR PAD self-test with sudo; look at the camera",
-            );
-        }
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "s",
-            "Create Support Report",
-            "read-only; captures no camera data",
-        );
-        // The selected check's details carry its fix row, or say what to
-        // do when nothing runs, wherever they show: under the open row, or
-        // in a details column that drew the fix row, or the manual
-        // instruction, whole.
+        // ---- tactile action bar -----------------------------------------
         let fix_shown = check.is_some() && (self.repair_expanded || column_holds_fix);
+        let has_actionable = check.is_some_and(|c| !matches!(c.fix, Fix::None));
+        let mut buttons = Vec::new();
         if !fix_shown {
-            push_page_action(&mut lines, &mut page_actions, "f", "fix selected", "");
+            buttons.push(if has_actionable {
+                widgets::ActionButton::primary("f", "Fix Selected")
+            } else {
+                widgets::ActionButton::secondary("f", "Fix Selected")
+            });
         }
+        buttons.push(if fix_shown {
+            widgets::ActionButton::primary("r", "Re-check")
+        } else {
+            widgets::ActionButton::secondary("r", "Re-check")
+        });
+        buttons.push(widgets::ActionButton::secondary("s", "Support Report"));
+        buttons.push(widgets::ActionButton::secondary("c", "Filter"));
         if self.advanced {
             let debug_lbl = match self.probes.debug_tracing {
-                DebugTracingState::Active => "debug logs (ON)",
-                DebugTracingState::Inactive => "debug logs (OFF)",
-                DebugTracingState::Unreadable => "debug logs (unreadable)",
-                DebugTracingState::Unprobed => "debug logs",
+                DebugTracingState::Active => "Debug Logs (ON)",
+                DebugTracingState::Inactive => "Debug Logs (OFF)",
+                DebugTracingState::Unreadable => "Debug Logs (?)",
+                DebugTracingState::Unprobed => "Debug Logs",
             };
-            push_page_actions(
-                &mut lines,
-                &mut page_actions,
-                &[
-                    ("r", "re-check"),
-                    ("d", "doctor"),
-                    ("D", "doctor as administrator"),
-                    ("a", "TPM diagnostics"),
-                    ("T", "record 60s trace"),
-                    ("w", "watch logs"),
-                    ("t", debug_lbl),
-                ],
-            );
-        } else {
-            push_page_actions(&mut lines, &mut page_actions, &[("r", "re-check")]);
+            buttons.extend([
+                widgets::ActionButton::secondary("d", "Doctor"),
+                widgets::ActionButton::secondary("D", "Doctor (sudo)"),
+                widgets::ActionButton::secondary("w", "Watch Logs"),
+                widgets::ActionButton::secondary("l", "IR Self-Test"),
+                widgets::ActionButton::secondary("a", "TPM Diagnostics"),
+                widgets::ActionButton::secondary("T", "Record 60s Trace"),
+                widgets::ActionButton::secondary("t", debug_lbl),
+            ]);
         }
-        targets.extend(
-            page_actions
-                .into_iter()
-                .map(|(row, key)| PageTarget::whole(row, Click::Key(key))),
+        self.push_action_bar_lines(
+            &mut lines,
+            &mut targets,
+            &buttons,
+            u16::try_from(width).unwrap_or(u16::MAX),
+            2,
+            false,
         );
         let rects = self.draw_page_paragraph_rects(f, area, lines, &targets, reveal);
         for (line_idx, check_idx) in check_line_rows {
@@ -933,31 +1410,156 @@ impl App {
     pub(in crate::tui) fn draw_pam(&self, f: &mut Frame, area: Rect) {
         let (left_area, inspector_area) =
             self.wide_split_layout(area, 94, Self::DETAILS_COLUMN_WIDTH);
-        let area = Self::split_left_with_gutter(left_area, inspector_area.is_some());
+        let wide = inspector_area.is_some();
+        let area = Self::split_left_with_gutter(left_area, wide);
         if let Some(right_area) = inspector_area {
             let spec = self.pam_plan_inspector_spec();
             self.draw_inspector_pane(f, right_area, spec);
         }
-        let mut page_actions = Vec::new();
-        let mut switch_targets = Vec::new();
+
+        let theme = th();
+        let row_w = if wide && area.width > 8 {
+            usize::from(area.width.saturating_sub(2))
+        } else {
+            usize::from(area.width)
+        };
+        let secure_face = self.observed_ir_pair();
+        let webcam_only = self.observed_webcam_only();
+        let mut targets: Vec<PageTarget> = Vec::new();
         let mut lines = vec![
-            section("PAM services (face auth wiring)"),
+            section("PAM integration matrix"),
             Line::raw(format!("  {}", self.source_status(Source::Machine))),
         ];
-        // Everything below renders `self.pam_cache`, computed with the
-        // diagnostics: draw used to re-read every PAM service file and probe
-        // the LSM on EVERY FRAME, which is I/O in a render loop.
-        let mut absent = Vec::new();
+
+        let mut installed: Vec<(&str, bool)> = Vec::new();
+        let mut absent: Vec<&str> = Vec::new();
         for (label, present, wired) in &self.pam_cache.rows {
-            if !present {
+            if *present {
+                installed.push((label.as_str(), *wired));
+            } else {
                 absent.push(label.as_str());
-                continue;
             }
-            let prefix = Span::raw(format!("  {label:<16}"));
-            let val = if *wired {
+        }
+
+        let pam_role = |label: &str| -> &'static str {
+            let lower = label.to_ascii_lowercase();
+            if lower.contains("sudo") {
+                "Elevation"
+            } else if lower.contains("polkit") {
+                "App prompts"
+            } else if lower.contains("kde")
+                || lower.contains("lock")
+                || lower.contains("screensaver")
+            {
+                "Lock screen"
+            } else if lower.contains("sddm")
+                || lower.contains("gdm")
+                || lower.contains("lightdm")
+                || lower.contains("greetd")
+            {
+                "Greeter"
+            } else {
+                "Login"
+            }
+        };
+        let pam_mode = |label: &str, wired: bool| -> &'static str {
+            if !wired {
+                return "Password";
+            }
+            let lower = label.to_ascii_lowercase();
+            let is_lock =
+                lower.contains("kde") || lower.contains("lock") || lower.contains("screensaver");
+            if secure_face {
+                if is_lock {
+                    "IR verify"
+                } else {
+                    "IR + PW"
+                }
+            } else if webcam_only {
+                if is_lock {
+                    "RGB lock"
+                } else {
+                    "PW only"
+                }
+            } else {
+                "Auto"
+            }
+        };
+
+        let show_mode = row_w >= 54;
+        let show_role = row_w >= 64;
+        let surf_w = if row_w >= 64 { 18 } else { 16 };
+        let stat_w = 16usize;
+        let mode_w = 11usize;
+
+        // Crisp column header row for the PAM Integration Matrix.
+        let mut hdr_spans = vec![
+            Span::styled(
+                format!("  {:<surf_w$}", "Surface"),
+                theme.muted_style().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<stat_w$}", "Status"),
+                theme.muted_style().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if show_mode {
+            hdr_spans.push(Span::styled(
+                format!("{:<mode_w$}", "Mode"),
+                theme.muted_style().add_modifier(Modifier::BOLD),
+            ));
+        }
+        if show_role {
+            hdr_spans.push(Span::styled(
+                "Role",
+                theme.muted_style().add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(hdr_spans));
+
+        let reveal_selected = self.pam_reveal.replace(false);
+        let mut reveal = None;
+        let total_sel = installed.len() + usize::from(!absent.is_empty());
+        let clamped_sel = if total_sel == 0 {
+            usize::MAX
+        } else {
+            self.pam_sel.min(total_sel.saturating_sub(1))
+        };
+
+        if installed.is_empty() && absent.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No PAM services observed yet.",
+                theme.muted_style(),
+            )));
+        }
+
+        for (idx, &(label, wired)) in installed.iter().enumerate() {
+            let is_sel = idx == clamped_sel;
+            let row_line_idx = lines.len();
+            let lead = if is_sel {
+                if theme.uses_surface_elevation() {
+                    Span::styled(
+                        "▎ ",
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled("› ", Style::new().add_modifier(Modifier::BOLD))
+                }
+            } else {
+                Span::raw("  ")
+            };
+            let surf_span = Span::styled(
+                fit_columns(label, surf_w),
+                if is_sel {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                },
+            );
+            let status_span = if wired {
                 Span::styled(
-                    "[ ● wired ]",
-                    Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+                    fit_columns("[ ● wired ]", stat_w),
+                    Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
                 )
             } else {
                 let lower = label.to_ascii_lowercase();
@@ -968,28 +1570,121 @@ impl App {
                 } else {
                     KeyCode::Char('w')
                 };
-                let badge = Span::styled("[ ○ not wired ]", th().muted_style());
-                let start = prefix.width() as u16;
-                let end = start.saturating_add(badge.width() as u16);
-                switch_targets.push(PageTarget {
-                    line: lines.len(),
+                let badge = "[ ○ not wired ]";
+                let start = (2 + surf_w) as u16;
+                let end = start.saturating_add(Line::raw(badge).width() as u16);
+                targets.push(PageTarget {
+                    line: row_line_idx,
                     columns: Some((start, end)),
                     click: Click::Key(key),
                 });
-                badge
+                Span::styled(fit_columns(badge, stat_w), theme.muted_style())
             };
-            lines.push(Line::from(vec![prefix, val]));
+            let mut spans = vec![lead, surf_span, status_span];
+            if show_mode {
+                spans.push(Span::styled(
+                    fit_columns(pam_mode(label, wired), mode_w),
+                    if wired {
+                        Style::new().fg(theme.accent)
+                    } else {
+                        theme.muted_style()
+                    },
+                ));
+            }
+            if show_role {
+                spans.push(Span::styled(pam_role(label), theme.muted_style()));
+            }
+            let mut line = clip_line(Line::from(spans), row_w);
+            if is_sel {
+                let pad = row_w.saturating_sub(line.width());
+                line.spans.push(Span::raw(" ".repeat(pad)));
+                line = line.style(list_selection_style());
+            }
+            targets.push(PageTarget::whole(row_line_idx, Click::PamRow(idx)));
+            lines.push(line);
+            if reveal_selected && is_sel {
+                reveal = Some(row_line_idx..lines.len());
+            }
         }
+
+        // Interactive collapsible uninstalled surfaces disclosure row
+        // (`▸ N uninstalled hidden` / `▾ N uninstalled shown`).
         if !absent.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  Not installed: {}", absent.join(", ")),
-                th().muted_style(),
-            )));
+            let toggle_idx = installed.len();
+            let is_sel = toggle_idx == clamped_sel;
+            let row_line_idx = lines.len();
+            let glyph = if self.pam_show_uninstalled {
+                "▾"
+            } else {
+                "▸"
+            };
+            let state_word = if self.pam_show_uninstalled {
+                "shown"
+            } else {
+                "hidden"
+            };
+            let lead = if is_sel && theme.uses_surface_elevation() {
+                Span::styled(
+                    "▎ ",
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                )
+            } else if is_sel {
+                Span::styled("› ", Style::new().add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw("  ")
+            };
+            let mut toggle_line = clip_line(
+                Line::from(vec![
+                    lead,
+                    Span::styled(
+                        format!("{glyph} {} uninstalled {state_word}", absent.len()),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if self.pam_show_uninstalled {
+                            "  (Enter or click to collapse)"
+                        } else {
+                            "  (Enter or click to inspect)"
+                        },
+                        theme.muted_style(),
+                    ),
+                ]),
+                row_w,
+            );
+            if is_sel {
+                let pad = row_w.saturating_sub(toggle_line.width());
+                toggle_line.spans.push(Span::raw(" ".repeat(pad)));
+                toggle_line = toggle_line.style(list_selection_style());
+            }
+            targets.push(PageTarget::whole(row_line_idx, Click::TogglePamUninstalled));
+            lines.push(toggle_line);
+
+            if self.pam_show_uninstalled {
+                for name in &absent {
+                    let mut spans = vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            fit_columns(name, surf_w.saturating_sub(2)),
+                            theme.muted_style(),
+                        ),
+                        Span::styled(fit_columns("○ not installed", stat_w), theme.muted_style()),
+                    ];
+                    if show_mode {
+                        spans.push(Span::styled(fit_columns("-", mode_w), theme.muted_style()));
+                    }
+                    if show_role {
+                        spans.push(Span::styled(pam_role(name), theme.muted_style()));
+                    }
+                    lines.push(clip_line(Line::from(spans), row_w));
+                }
+            }
+            if reveal_selected && is_sel {
+                reveal = Some(row_line_idx..lines.len());
+            }
         }
+
         // The #200 advisory, same walk as `login status`: a wired greeter
-        // whose released password nothing turns into an open wallet is the
-        // one failure the user sees as "KWallet prompts anyway", and every
-        // other row here says wired ✓ while it happens.
+        // whose released password nothing turns into an open wallet.
         for w in &self.pam_cache.handoffs {
             let detail = match w.auth_only {
                 Some(m) => format!(
@@ -1001,52 +1696,46 @@ impl App {
                     w.service
                 ),
             };
-            lines.push(Line::from(Span::styled(detail, Style::new().fg(th().err))));
+            lines.push(Line::from(Span::styled(detail, Style::new().fg(theme.err))));
         }
-        // LSM row is distro-aware: SELinux (Fedora-family), AppArmor
-        // (Debian/Ubuntu-family), or nothing (e.g. Arch default); showing a
-        // SELinux row on a non-SELinux system reads as a fault that isn't one.
+
+        // LSM row is distro-aware: SELinux or AppArmor.
         if self.pam_cache.selinux_present {
             let sel = match self.pam_cache.selinux {
-                Some(true) => Span::styled("● loaded", Style::new().fg(th().ok)),
-                Some(false) => Span::styled("✕ not loaded", Style::new().fg(th().err)),
-                None => Span::styled("unknown (needs root)", th().muted_style()),
+                Some(true) => Span::styled("● loaded", Style::new().fg(theme.ok)),
+                Some(false) => Span::styled("✕ not loaded", Style::new().fg(theme.err)),
+                None => Span::styled("unknown (needs root)", theme.muted_style()),
             };
             lines.push(Line::from(vec![
                 Span::raw(format!("  {:<16}", "SELinux module")),
                 sel,
             ]));
         } else {
-            // AppArmor row: prefer the daemon's real confinement (Health.apparmor
-            // from its /proc/self/attr). The on-disk profile existing does not
-            // prove the daemon is confined (apparmor_parser can fail silently at
-            // install). Fall back to the on-disk-profile heuristic only for an
-            // older daemon that doesn't report the field.
             let aa = self.health.as_ref().and_then(|h| h.apparmor.as_deref());
             let val = match aa {
                 Some(l) if l.contains("unconfined") => Some(Span::styled(
                     "⚠ daemon UNCONFINED (profile installed but not loaded)",
-                    Style::new().fg(th().err),
+                    Style::new().fg(theme.err),
                 )),
                 Some(l) if l.contains("(complain)") => Some(Span::styled(
                     "◐ profile loaded in complain mode (not enforcing)",
-                    th().muted_style(),
+                    theme.muted_style(),
                 )),
                 Some(_) => Some(Span::styled(
                     "● daemon confined (enforce)",
-                    Style::new().fg(th().ok),
+                    Style::new().fg(theme.ok),
                 )),
                 None if self.pam_cache.apparmor_enabled => {
                     Some(if self.pam_cache.apparmor_profiled {
-                        Span::styled("● irlume profile installed", Style::new().fg(th().ok))
+                        Span::styled("● irlume profile installed", Style::new().fg(theme.ok))
                     } else {
                         Span::styled(
                             "active; irlume unconfined (profile optional)",
-                            th().muted_style(),
+                            theme.muted_style(),
                         )
                     })
                 }
-                None => None, // AppArmor not enabled this boot: no row
+                None => None,
             };
             if let Some(val) = val {
                 lines.push(Line::from(vec![
@@ -1055,102 +1744,67 @@ impl App {
                 ]));
             }
         }
-        lines.push(Line::raw(""));
-        lines.push(section("What each does"));
-        let secure_face = self.observed_ir_pair();
-        if secure_face {
-            lines.push(Line::from(Span::styled(
-                "  supported greeter: face can TPM-unseal password for a configured wallet",
-                th().muted_style(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  lock screen: face verification only, no wallet release",
-                th().muted_style(),
-            )));
-        } else if self.observed_webcam_only() {
-            lines.push(Line::from(Span::styled(
-                "  greeter (RGB-only): face is not accepted for login",
-                th().muted_style(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  face is only for supported lock screens after you sign in",
-                th().muted_style(),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "  tier unknown (observation unavailable); password remains the fallback",
-                th().muted_style(),
-            )));
+
+        if !wide {
+            lines.push(Line::raw(""));
+            if secure_face {
+                lines.push(Line::from(Span::styled(
+                    "  IR greeter can TPM-unseal password; at sudo/apps type yes for one face attempt (unless hands-free). Services always fail-safe to the password.",
+                    theme.muted_style(),
+                )));
+            } else if webcam_only {
+                lines.push(Line::from(Span::styled(
+                    "  RGB-only: face is not accepted for login.",
+                    theme.muted_style(),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "  Works on supported lock screens after you sign in; password remains the fallback.",
+                    theme.muted_style(),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  Hardware tier unknown (observation unavailable); password remains the fallback.",
+                    theme.muted_style(),
+                )));
+            }
         }
-        lines.push(Line::from(Span::styled(
-            "  always fail-safe to the password: no lockout.",
-            th().muted_style(),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(section("Change (root)"));
-        // One consistent shape per action: [key] in a fixed accent column, a
-        // verb-first label padded to a common width, then a dim detail column.
-        // Scannable as a command list instead of a paragraph; the key never
-        // wanders into the middle of a sentence.
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "w",
-            "Wire login + lock",
-            "connect login and lock screen where supported",
-        );
-        let extra_wiring_hint = if secure_face {
-            "optional; if prompted, type yes for one face attempt"
-        } else {
-            "optional; connects the current method where supported"
-        };
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "u",
-            "Wire face-sudo",
-            extra_wiring_hint,
-        );
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "p",
-            "Wire app prompts",
-            extra_wiring_hint,
-        );
-        // [b] is an ACTION only when Bitwarden is installed without its polkit
-        // action; otherwise its state shows as a status line below.
+
         if !self.heavy_known {
             lines.push(Line::from(Span::styled(
                 "  Bitwarden status unknown (background observation pending)",
-                th().muted_style(),
+                theme.muted_style(),
             )));
+        } else if self.bitwarden_setup_needed() {
+            lines.push(Line::from(vec![
+                Span::raw("  Bitwarden   "),
+                Span::styled("○ Set up Bitwarden", Style::new().fg(theme.accent)),
+                Span::styled(
+                    "  (installs its polkit action for system authentication)",
+                    theme.muted_style(),
+                ),
+            ]));
         }
+
+        lines.push(Line::raw(""));
+        let mut buttons = vec![
+            widgets::ActionButton::primary("w", "Connect Login"),
+            widgets::ActionButton::secondary("u", "Wire Sudo"),
+            widgets::ActionButton::secondary("p", "Wire Apps"),
+        ];
         if self.bitwarden_setup_needed() {
-            push_page_action(
-                &mut lines,
-                &mut page_actions,
-                "b",
-                "Set up Bitwarden",
-                "installs its polkit action for system authentication",
-            );
+            buttons.push(widgets::ActionButton::secondary("b", "Set up Bitwarden"));
         }
-        push_page_action(
+        buttons.push(widgets::ActionButton::secondary("s", "Show Full Status"));
+        buttons.push(widgets::ActionButton::destructive("x", "Unwire All"));
+        self.push_action_bar_lines(
             &mut lines,
-            &mut page_actions,
-            "x",
-            "Un-wire everything",
-            "removes face auth from login/lock/sudo/apps; asks first",
+            &mut targets,
+            &buttons,
+            u16::try_from(row_w).unwrap_or(u16::MAX),
+            2,
+            false,
         );
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "s",
-            "Show full status",
-            "opens the detailed console status view",
-        );
-        // Bitwarden status line (not an action): only when installed and the
-        // action is present or snapd owns it. Set apart by a blank line.
+
         match &self.heavy {
             Some(crate::bitwarden::TuiState::Ready) => {
                 let hint = if secure_face {
@@ -1161,26 +1815,25 @@ impl App {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
                     Span::raw("  Bitwarden   "),
-                    Span::styled("● polkit action installed", Style::new().fg(th().ok)),
-                    Span::styled(hint, th().muted_style()),
+                    Span::styled("● polkit action installed", Style::new().fg(theme.ok)),
+                    Span::styled(hint, theme.muted_style()),
                 ]));
             }
             Some(crate::bitwarden::TuiState::SnapMissing) => {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
                     Span::raw("  Bitwarden   "),
-                    Span::styled("○ snap action missing", Style::new().fg(th().warn)),
+                    Span::styled("○ snap action missing", Style::new().fg(theme.warn)),
                     Span::styled(
                         "  run: sudo snap connect bitwarden:polkit",
-                        th().muted_style(),
+                        theme.muted_style(),
                     ),
                 ]));
             }
             _ => {}
         }
-        // In Simple Mode, surface Password Wallet and Recovery essentials
-        // inline so everyday users never need to switch to Advanced Mode for
-        // routine setup while keeping full PCR/TPM controls in Advanced.
+
+        // In Simple Mode, surface Password Wallet and Recovery essentials inline.
         let show_wallet = self.simple_pam_wallet_visible();
         let show_recovery = self.simple_pam_recovery_visible();
         if show_wallet || show_recovery {
@@ -1188,9 +1841,9 @@ impl App {
             lines.push(section("Wallet & recovery"));
             if show_wallet {
                 let wallet_state = match self.keyring_armed {
-                    Some(true) => Span::styled("● armed", Style::new().fg(th().ok)),
-                    Some(false) => Span::styled("○ not armed", th().muted_style()),
-                    None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+                    Some(true) => Span::styled("● armed", Style::new().fg(theme.ok)),
+                    Some(false) => Span::styled("○ not armed", theme.muted_style()),
+                    None => Span::styled("◐ unknown", Style::new().fg(theme.warn)),
                 };
                 let btn_lbl = if self.keyring_armed == Some(true) {
                     "[a] Manage Wallet"
@@ -1201,7 +1854,7 @@ impl App {
                 let sep = Span::raw("  ");
                 let start = (prefix.width() + wallet_state.width() + sep.width()) as u16;
                 let end = start.saturating_add(btn_lbl.len() as u16);
-                switch_targets.push(PageTarget {
+                targets.push(PageTarget {
                     line: lines.len(),
                     columns: Some((start, end)),
                     click: Click::Key(KeyCode::Char('a')),
@@ -1210,7 +1863,7 @@ impl App {
                     prefix,
                     wallet_state,
                     sep,
-                    Span::styled(btn_lbl, Style::new().fg(th().accent)),
+                    Span::styled(btn_lbl, Style::new().fg(theme.accent)),
                 ]));
             }
             if show_recovery {
@@ -1219,17 +1872,17 @@ impl App {
                     .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present);
                 let rec_state = match self.recovery {
                     Some(_) if rec_set => {
-                        Span::styled("● passphrase set", Style::new().fg(th().ok))
+                        Span::styled("● passphrase set", Style::new().fg(theme.ok))
                     }
                     Some(r) if r.encrypted && !r.key_present => {
-                        Span::styled("✕ key missing", Style::new().fg(th().err))
+                        Span::styled("✕ key missing", Style::new().fg(theme.err))
                     }
                     Some(r) if r.recovery_set => Span::styled(
                         "⚠ passphrase set · not encrypted",
-                        Style::new().fg(th().warn),
+                        Style::new().fg(theme.warn),
                     ),
-                    Some(_) => Span::styled("○ not set", th().muted_style()),
-                    None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+                    Some(_) => Span::styled("○ not set", theme.muted_style()),
+                    None => Span::styled("◐ unknown", Style::new().fg(theme.warn)),
                 };
                 let btn_lbl = if self.simple_recovery_needs_restore() {
                     "[c] Restore template key"
@@ -1242,7 +1895,7 @@ impl App {
                 let sep = Span::raw("  ");
                 let start = (prefix.width() + rec_state.width() + sep.width()) as u16;
                 let end = start.saturating_add(btn_lbl.len() as u16);
-                switch_targets.push(PageTarget {
+                targets.push(PageTarget {
                     line: lines.len(),
                     columns: Some((start, end)),
                     click: Click::Key(KeyCode::Char('c')),
@@ -1251,16 +1904,11 @@ impl App {
                     prefix,
                     rec_state,
                     sep,
-                    Span::styled(btn_lbl, Style::new().fg(th().accent)),
+                    Span::styled(btn_lbl, Style::new().fg(theme.accent)),
                 ]));
             }
         }
-        let mut targets: Vec<PageTarget> = page_actions
-            .into_iter()
-            .map(|(row, key)| PageTarget::whole(row, Click::Key(key)))
-            .collect();
-        targets.extend(switch_targets);
-        self.draw_page_paragraph(f, area, lines, &targets, None);
+        self.draw_page_paragraph(f, area, lines, &targets, reveal);
         self.register_page_row_hit(area, PageRowHit::LoginService);
     }
 
@@ -1300,16 +1948,32 @@ impl App {
                     required: false,
                 });
             } else {
-                let writes = plan.surfaces.iter().filter(|s| s.change.writes()).count();
-                let installed = plan
+                let surface_present = |s: &crate::pamwire::PlannedSurface| -> bool {
+                    if matches!(s.change, PlannedChange::NotInstalled) {
+                        return false;
+                    }
+                    if matches!(s.change, PlannedChange::NotWired)
+                        && !s.state.is_empty()
+                        && s.state
+                            .split_whitespace()
+                            .all(|part| part == crate::logintx::ABSENT)
+                    {
+                        return false;
+                    }
+                    true
+                };
+                let writes = plan
                     .surfaces
                     .iter()
-                    .filter(|s| !matches!(s.change, PlannedChange::NotInstalled))
+                    .filter(|s| surface_present(s) && s.change.writes())
                     .count();
+                let installed = plan.surfaces.iter().filter(|s| surface_present(s)).count();
                 let already_correct = plan
                     .surfaces
                     .iter()
-                    .filter(|s| matches!(s.change, PlannedChange::AlreadyCorrect))
+                    .filter(|s| {
+                        surface_present(s) && matches!(s.change, PlannedChange::AlreadyCorrect)
+                    })
                     .count();
                 let unreadable = plan.unreadable.len();
 
@@ -1363,7 +2027,7 @@ impl App {
                 }
                 items.push(InspectorItem::Blank);
                 for surface in &plan.surfaces {
-                    if matches!(surface.change, PlannedChange::NotInstalled) {
+                    if !surface_present(surface) {
                         continue;
                     }
                     let (label, style) = match surface.change {
@@ -1440,6 +2104,48 @@ impl App {
             items.push(InspectorItem::Text {
                 line: Line::from(Span::styled(
                     "  PAM preview pending; read-only and never modifies files.",
+                    theme.muted_style(),
+                )),
+                indent: 2,
+                action: None,
+                required: false,
+            });
+        }
+
+        items.push(InspectorItem::Blank);
+        items.push(InspectorItem::Section("How Surfaces Work".into()));
+        if self.observed_ir_pair() {
+            items.push(InspectorItem::Kv {
+                label: "Greeter".into(),
+                value: "Face can TPM-unseal password for your configured wallet.".into(),
+                value_style: Style::new(),
+            });
+            items.push(InspectorItem::Kv {
+                label: "Sudo & apps".into(),
+                value: "Type yes for one face attempt at sudo/polkit prompts (unless hands-free)."
+                    .into(),
+                value_style: Style::new(),
+            });
+            items.push(InspectorItem::Kv {
+                label: "Lock screen".into(),
+                value: "Face verification only; no wallet release.".into(),
+                value_style: Style::new(),
+            });
+        } else if self.observed_webcam_only() {
+            items.push(InspectorItem::Kv {
+                label: "Greeter".into(),
+                value: "RGB-only is not accepted for initial sign-in.".into(),
+                value_style: Style::new().fg(theme.warn),
+            });
+            items.push(InspectorItem::Kv {
+                label: "Lock screen".into(),
+                value: "Supported after you sign in with your password.".into(),
+                value_style: Style::new(),
+            });
+        } else {
+            items.push(InspectorItem::Text {
+                line: Line::from(Span::styled(
+                    "  Hardware tier unknown (observation unavailable); password remains the fallback.",
                     theme.muted_style(),
                 )),
                 indent: 2,

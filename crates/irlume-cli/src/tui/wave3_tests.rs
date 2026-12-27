@@ -4675,7 +4675,7 @@ fn c5_04_preferences_biopolicy_override_hides_controls_warns_and_ignores_empty_e
     app.toasts.clear();
     let text_empty = draw_text_at(&app, 120, 54);
     assert!(
-        text_empty.contains("[b] turn it off"),
+        text_empty.contains("[b] Biopolicy"),
         "empty IRLUME_ENFORCE_BIOPOLICY=\"\" must not disable biopolicy action:\n{text_empty}"
     );
     app.on_key(KeyCode::Char('b'));
@@ -5426,7 +5426,9 @@ fn c5_08_p2_interactions_and_polish_regressions() {
         .collect();
     let diag_text = draw_text_at(&diag_app, 120, 24);
     assert!(
-        diag_text.lines().any(|l| l.contains("Check 00") && l.contains("· fix (sudo)")),
+        diag_text
+            .lines()
+            .any(|l| l.contains("Check 00") && l.contains("[ Fix (sudo) ]")),
         "wide overflowing Diagnostics check row must keep fix tag on a single line:\n{diag_text}"
     );
 

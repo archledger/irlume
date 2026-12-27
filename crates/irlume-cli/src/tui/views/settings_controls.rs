@@ -79,8 +79,8 @@ pub(in crate::tui) fn setting_label(key: SettingKey) -> &'static str {
         SettingKey::IgnoreLidState => "Ignore Laptop Lid State",
         SettingKey::ParallelStreamStart => "Parallel Stream Start",
         SettingKey::FaceSensorPolicy => "Face Sensor Policy",
-        SettingKey::PrivilegedFaceConsent => "Privileged Face Consent",
-        SettingKey::EnforceBiopolicy => "Biopolicy Operation Gate",
+        SettingKey::PrivilegedFaceConsent => "Require Confirmation",
+        SettingKey::EnforceBiopolicy => "Enforce Biopolicy",
         SettingKey::PrivilegedGroupedPadEvidence => "Grouped PAD Evidence",
         SettingKey::AllowExternalSplitCameras => "Allow External Split Cameras",
         SettingKey::GraceMs => "Auth Grace Window",
@@ -121,9 +121,11 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
             "Stream startup order: Auto, RGB-first safe, or Parallel"
         }
         SettingKey::FaceSensorPolicy => "Dual RGB+IR (default) or experimental IR-only login",
-        SettingKey::PrivilegedFaceConsent => "Require 'yes' confirmation on sudo/polkit prompts",
+        SettingKey::PrivilegedFaceConsent => {
+            "Require 'yes' confirmation at sudo/polkit prompts (OFF = hands-free)"
+        }
         SettingKey::EnforceBiopolicy => {
-            "Restrict keyring release and verify-only surfaces by service"
+            "Restrict keyring release to login/elevation; password always stays available"
         }
         SettingKey::PrivilegedGroupedPadEvidence => {
             "Use grouped PAD collection & grace window on privileged prompts"
@@ -160,13 +162,13 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
             "Escape hatch for faulty ACPI lid switches. Takes effect live on checks; restart irlumed so the logind D-Bus monitor matches."
         }
         SettingKey::FaceSensorPolicy => {
-            "Experimental IR-only skips RGB liveness checks and is not qualified; run IR-only preflight before enabling."
+            "Experimental IR-only skips RGB liveness checks and is not qualified; run IR-only preflight before enabling. Enabled policy does not guarantee readiness or a successful login."
         }
         SettingKey::PrivilegedFaceConsent => {
-            "Both pam_irlume and irlumed evaluate this policy and must agree; an environment override on only one side will not waive the prompt."
+            "Machine-wide for sudo/polkit: both pam_irlume and irlumed evaluate this policy and must agree. ON requires typing 'yes' before one face attempt; OFF enables hands-free prompts. An environment override (IRLUME_PRIVILEGED_FACE_CONSENT) locks the saved setting."
         }
         SettingKey::EnforceBiopolicy => {
-            "Opt-in operation-class gate: restricts keyring release on non-login surfaces; password always remains available."
+            "Opt-in operation-class gate: restricts keyring release to Login/Elevation while lock screens stay verify-only; password always remains available. An environment override (IRLUME_ENFORCE_BIOPOLICY) locks the saved setting."
         }
         SettingKey::PrivilegedGroupedPadEvidence => {
             "When ON (default), privileged prompts use grouped concurrent PAD collection and the longer grace window."
@@ -2801,13 +2803,13 @@ impl App {
         }
     }
 
-    /// Upgraded Settings (`SC_SETTINGS`) view: preserves ALL existing legacy
-    /// controls (`[o]`, `[c]`, `[s]`, `[p]`, `[b]`, Inference Backend + LiteRT
-    /// tier notes, `IR-only:`, `Hands-free:`, `[ ● ON ] · ENFORCING`, Match
-    /// thresholds) while integrating ALL 7 `SettingSection::Settings` keys from
-    /// `ALL_SETTINGS`, sub-tabs (`All`, `General & Security`, `Performance &
-    /// Cache`), NixOS/restart banners, toggle/segmented controls, and the
-    /// wide-viewport right-side Inspector pane.
+    /// Upgraded Preferences (`SC_SETTINGS`) view: unifies ALL 7
+    /// `SettingSection::Settings` keys (including Face Sensor Policy,
+    /// Require Confirmation, and Enforce Biopolicy) onto Camera Controls'
+    /// crisp 2-line `bg_selected` and right-aligned segmented/toggle grammar,
+    /// while preserving `[o]`, `[c]`, `[s]`, `[p]`, `[b]`, Inference Backend
+    /// and LiteRT tier notes, NixOS/restart banners, env-override locks, and
+    /// the wide-viewport right-side Inspector pane.
     pub(in crate::tui) fn draw_settings_upgraded(&self, f: &mut Frame, area: Rect) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -2840,24 +2842,29 @@ impl App {
 
         let muted = th().muted_style();
         let state = self.preference_state();
-        let bio = state.enforce_biopolicy;
-        let consent = state.privileged_face_consent;
+        let compact_hdr = main_area.height < 20;
 
-        lines.push(Line::raw(
-            if (self.preferences.is_some()
-                || (self.settings_origin == Some(SettingsOrigin::Daemon)
-                    && self.settings_snapshot.is_some()))
-                && self.source_usable(Source::Preferences)
-            {
-                "  State: daemon observed (refreshes automatically)"
-            } else {
-                "  State: daemon preferences unavailable"
-            },
-        ));
-        lines.push(Line::raw(format!(
-            "  {}",
-            self.source_status(Source::Preferences)
-        )));
+        let state_text = if (self.preferences.is_some()
+            || (self.settings_origin == Some(SettingsOrigin::Daemon)
+                && self.settings_snapshot.is_some()))
+            && self.source_usable(Source::Preferences)
+        {
+            "State: daemon observed (refreshes automatically)"
+        } else {
+            "State: daemon preferences unavailable"
+        };
+        if compact_hdr {
+            lines.push(Line::raw(format!(
+                "  {state_text} · {}",
+                self.source_status(Source::Preferences)
+            )));
+        } else {
+            lines.push(Line::raw(format!("  {state_text}")));
+            lines.push(Line::raw(format!(
+                "  {}",
+                self.source_status(Source::Preferences)
+            )));
+        }
 
         // In wide split mode, `draw_page_paragraph_rects` reserves 2 cols at
         // the right of `main_area` when scrolling (1 blank gap + 1 scrollbar
@@ -2907,17 +2914,16 @@ impl App {
             });
         }
 
-        let show_general = matches!(
-            self.settings_tab,
-            SettingsControlsTab::All | SettingsControlsTab::GeneralSecurity
-        );
         let show_perf = matches!(
             self.settings_tab,
             SettingsControlsTab::All | SettingsControlsTab::PerformanceCache
         );
+        let filter_q = self.active_filter_query();
+        let show_backend = show_perf
+            && filter_q
+                .is_none_or(|q| Self::filter_matches(q, "inference backend onnx litert hybrid"));
 
         let mut row_key_lines: Vec<(usize, usize, Option<SettingKey>, usize)> = Vec::new();
-        let key_index = |k: SettingKey| keys.iter().position(|&x| x == k);
         let push_narrow_inline_detail =
             |lines: &mut Vec<Line<'static>>, key: SettingKey| -> usize {
                 let obs = self.setting_observation(key);
@@ -2938,274 +2944,90 @@ impl App {
                 lines.len()
             };
 
-        let filter_q = self.active_filter_query();
-        let show_fsp =
-            show_general && (filter_q.is_none() || keys.contains(&SettingKey::FaceSensorPolicy));
-        let show_backend = show_perf
-            && filter_q
-                .is_none_or(|q| Self::filter_matches(q, "inference backend onnx litert hybrid"));
-        let show_consent = show_general
-            && (filter_q.is_none() || keys.contains(&SettingKey::PrivilegedFaceConsent));
-        let show_biopolicy =
-            show_general && (filter_q.is_none() || keys.contains(&SettingKey::EnforceBiopolicy));
-
-        if show_fsp {
-            lines.push(section("Face sensor policy"));
-            let ir_only = state.face_sensor_policy.resolve().ok().map(|policy| {
-                policy == irlume_common::config::FaceSensorPolicy::IrOnlyExperimental
-            });
-            let sel_fsp = selected_key == Some(SettingKey::FaceSensorPolicy);
-            let fsp_obs = self.setting_observation(SettingKey::FaceSensorPolicy);
-            let (fsp_badge, fsp_color, fsp_bold) = source_badge_parts(fsp_obs.source);
-            let mut fsp_b_style = Style::new().fg(fsp_color);
-            if fsp_bold {
-                fsp_b_style = fsp_b_style.add_modifier(Modifier::BOLD);
-            }
-            let lead = if sel_fsp { "▎ " } else { "  " };
-            let ir_prefix = Span::raw(format!("{lead}IR-only: "));
-            let ir_badge = setting_badge(ir_only);
-            let ir_start = ir_prefix.width() as u16;
-            let ir_end = ir_start.saturating_add(ir_badge.width() as u16);
-            let fsp_row = lines.len();
-            inline_targets.push(PageTarget {
-                line: fsp_row,
-                columns: Some((ir_start, ir_end)),
-                click: Click::Key(KeyCode::Char('o')),
-            });
-            lines.push(Line::from(vec![
-                ir_prefix,
-                ir_badge,
-                Span::raw("  "),
-                Span::styled(fsp_badge, fsp_b_style),
-            ]));
-            let mut fsp_end = lines.len();
-            if !wide && self.settings_details_expanded && sel_fsp {
-                fsp_end = push_narrow_inline_detail(&mut lines, SettingKey::FaceSensorPolicy);
-            }
-            if let Some(idx) = key_index(SettingKey::FaceSensorPolicy) {
-                row_key_lines.push((fsp_row, fsp_end, Some(SettingKey::FaceSensorPolicy), idx));
-            }
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "    {}",
-                    crate::sensor_policy::state_label(state.face_sensor_policy)
-                ),
-                muted,
-            )));
-            push_page_actions(
-                &mut lines,
-                &mut page_actions,
-                &[
-                    (
-                        "o",
-                        match ir_only {
-                            Some(true) => "turn IR-only off (use dual cameras)",
-                            Some(false) => "turn IR-only on (experimental; asks first)",
-                            None => "IR-only unavailable (inspect settings)",
-                        },
-                    ),
-                    ("c", "check IR-only readiness for this account"),
-                ],
-            );
-            lines.push(Line::raw(
-                "  Enabled policy does not guarantee readiness or a successful login.",
-            ));
-        }
-
-        // Inference backend stays in position on `All` and `Performance & Cache` so
-        // 80x24 tests see Configured/Active/LiteRT without scrolling.
-        if show_backend {
-            self.push_backend_preferences(&mut lines, &mut page_actions);
-        }
-
-        if show_consent {
-            lines.push(Line::raw(""));
-            lines.push(section("Face authentication at privileged prompts"));
-            let sel_con = selected_key == Some(SettingKey::PrivilegedFaceConsent);
-            let con_obs = self.setting_observation(SettingKey::PrivilegedFaceConsent);
-            let (con_badge, con_color, con_bold) = source_badge_parts(con_obs.source);
-            let mut con_b_style = Style::new().fg(con_color);
-            if con_bold {
-                con_b_style = con_b_style.add_modifier(Modifier::BOLD);
-            }
-            let lead = if sel_con { "▎ " } else { "  " };
-            let hf_prefix = Span::raw(format!("{lead}Hands-free: "));
-            let hf_badge = setting_badge(consent.map(|required| !required));
-            let hf_row = lines.len();
-            if !self.consent_override_active() {
-                let hf_start = hf_prefix.width() as u16;
-                let hf_end = hf_start.saturating_add(hf_badge.width() as u16);
-                inline_targets.push(PageTarget {
-                    line: hf_row,
-                    columns: Some((hf_start, hf_end)),
-                    click: Click::Key(KeyCode::Char('p')),
-                });
-            }
-            lines.push(Line::from(vec![
-                hf_prefix,
-                hf_badge,
-                Span::raw(format!(" · {}", crate::consent::state_label(consent))),
-                Span::raw("  "),
-                Span::styled(con_badge, con_b_style),
-            ]));
-            let mut hf_end = lines.len();
-            if !wide && self.settings_details_expanded && sel_con {
-                hf_end = push_narrow_inline_detail(&mut lines, SettingKey::PrivilegedFaceConsent);
-            }
-            if let Some(idx) = key_index(SettingKey::PrivilegedFaceConsent) {
-                row_key_lines.push((hf_row, hf_end, Some(SettingKey::PrivilegedFaceConsent), idx));
-            }
-            lines.push(Line::raw(
-                "  Machine-wide for sudo/polkit; pam_irlume and irlumed must agree.",
-            ));
-            if self.consent_override_active() {
-                lines.push(Line::raw(if state.consent_overridden {
-                    "  Daemon environment override controls this setting."
-                } else {
-                    "  Local environment override; daemon policy may differ."
-                }));
-                lines.push(Line::raw(
-                    "  Remove IRLUME_PRIVILEGED_FACE_CONSENT before changing this setting.",
-                ));
-            } else {
-                let unavailable = format!(
-                    "state unavailable; open {} to check the daemon",
-                    self.screen_title(SC_REPAIR)
-                );
-                let action = match consent {
-                    Some(true) => "enable hands-free (asks first)",
-                    Some(false) => "restore required confirmation",
-                    None => unavailable.as_str(),
-                };
-                push_page_actions(&mut lines, &mut page_actions, &[("p", action)]);
-            }
-        }
-
-        if show_biopolicy {
-            lines.push(Line::raw(""));
-            lines.push(section("Biopolicy operation-class gate"));
-            let sel_bio = selected_key == Some(SettingKey::EnforceBiopolicy);
-            let bio_obs = self.setting_observation(SettingKey::EnforceBiopolicy);
-            let (bio_badge_src, bio_color, bio_bold) = source_badge_parts(bio_obs.source);
-            let mut bio_b_style = Style::new().fg(bio_color);
-            if bio_bold {
-                bio_b_style = bio_b_style.add_modifier(Modifier::BOLD);
-            }
-            let lead = if sel_bio { "▎ " } else { "  " };
-            let detail = match bio {
-                Some(true) => " · ENFORCING",
-                Some(false) => " · off (default)",
-                None => " · settings unavailable",
-            };
-            let bio_overridden = self.biopolicy_override_active();
-            let bio_prefix = Span::raw(format!("{lead}state  "));
-            let bio_badge = setting_badge(bio);
-            let bio_row = lines.len();
-            if !bio_overridden {
-                let bio_start = bio_prefix.width() as u16;
-                let bio_end = bio_start.saturating_add(bio_badge.width() as u16);
-                inline_targets.push(PageTarget {
-                    line: bio_row,
-                    columns: Some((bio_start, bio_end)),
-                    click: Click::Key(KeyCode::Char('b')),
-                });
-            }
-            lines.push(Line::from(vec![
-                bio_prefix,
-                bio_badge,
-                Span::raw(detail),
-                Span::raw("  "),
-                Span::styled(bio_badge_src, bio_b_style),
-            ]));
-            let mut bio_end_line = lines.len();
-            if !wide && self.settings_details_expanded && sel_bio {
-                bio_end_line = push_narrow_inline_detail(&mut lines, SettingKey::EnforceBiopolicy);
-            }
-            if let Some(idx) = key_index(SettingKey::EnforceBiopolicy) {
-                row_key_lines.push((
-                    bio_row,
-                    bio_end_line,
-                    Some(SettingKey::EnforceBiopolicy),
-                    idx,
-                ));
-            }
-            lines.push(Line::from(Span::styled(
-                "  Restricts keyring release to Login/Elevation; password always stays available.",
-                muted,
-            )));
-            if bio_overridden {
-                lines.push(Line::raw(if state.biopolicy_overridden {
-                    "  Daemon environment override controls biopolicy; the saved value has no effect."
-                } else {
-                    "  Local environment override; daemon policy may differ. Remove it before changing this setting."
-                }));
-            } else {
-                let bio_unavailable = format!(
-                    "state unavailable; open {} to check the daemon",
-                    self.screen_title(SC_REPAIR)
-                );
-                push_page_actions(
-                    &mut lines,
-                    &mut page_actions,
-                    &[(
-                        "b",
-                        match bio {
-                            Some(true) => "turn it off (sudo)",
-                            Some(false) => "turn it on (sudo; asks first)",
-                            None => bio_unavailable.as_str(),
-                        },
-                    )],
-                );
-            }
-        }
-
-        // Dynamic registry rows for all remaining `SettingSection::Settings` keys
-        // (currently `privileged_grouped_pad_evidence`, `allow_external_split_cameras`,
-        // `grace_ms`, `model_cache`, plus any future key added to `ALL_SETTINGS`).
-        let extra_registry_keys: Vec<(usize, SettingKey)> = keys
+        let general_keys: Vec<(usize, SettingKey)> = keys
             .iter()
             .enumerate()
             .filter(|(_, k)| {
-                !matches!(
-                    k,
-                    SettingKey::FaceSensorPolicy
-                        | SettingKey::PrivilegedFaceConsent
-                        | SettingKey::EnforceBiopolicy
-                )
+                k.def().category == irlume_common::settings::SettingCategory::GeneralSecurity
+            })
+            .map(|(i, &k)| (i, k))
+            .collect();
+        let perf_keys: Vec<(usize, SettingKey)> = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| {
+                k.def().category == irlume_common::settings::SettingCategory::PerformanceCache
             })
             .map(|(i, &k)| (i, k))
             .collect();
 
-        if !extra_registry_keys.is_empty() || !extra_obs.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(section(match self.settings_tab {
-                SettingsControlsTab::GeneralSecurity => {
-                    "Additional security settings (settings.conf)"
+        let render_unified_group =
+            |lines: &mut Vec<Line<'static>>,
+             inline_targets: &mut Vec<PageTarget>,
+             row_key_lines: &mut Vec<(usize, usize, Option<SettingKey>, usize)>,
+             heading: &str,
+             group_keys: &[(usize, SettingKey)]| {
+                if group_keys.is_empty() {
+                    return;
                 }
-                SettingsControlsTab::PerformanceCache => "Performance & cache (settings.conf)",
-                SettingsControlsTab::All => "Additional settings (settings.conf)",
-            }));
-            for (idx, key) in extra_registry_keys {
-                let row = lines.len();
-                let is_sel = selected_key == Some(key);
-                let (line, ctrl_hits) =
-                    self.build_inline_settings_registry_line(key, row_w, is_sel);
-                lines.push(line);
-                for (s, e, click) in ctrl_hits {
-                    inline_targets.push(PageTarget {
-                        line: row,
-                        columns: Some((s, e)),
-                        click,
-                    });
+                lines.push(Line::raw(""));
+                lines.push(section(heading));
+                for &(idx, key) in group_keys {
+                    let row = lines.len();
+                    let is_sel = selected_key == Some(key);
+                    let env_locked = (key == SettingKey::PrivilegedFaceConsent
+                        && self.consent_override_active())
+                        || (key == SettingKey::EnforceBiopolicy
+                            && self.biopolicy_override_active());
+                    let (line1, line2, ctrl_hits) =
+                        self.build_unified_settings_row_pair(key, row_w, is_sel, env_locked, state);
+                    lines.push(line1);
+                    if !env_locked {
+                        for (s, e, click) in ctrl_hits {
+                            inline_targets.push(PageTarget {
+                                line: row,
+                                columns: Some((s, e)),
+                                click,
+                            });
+                        }
+                    }
+                    inline_targets.push(PageTarget::whole(row, Click::SettingSelect(idx)));
+                    let row2 = lines.len();
+                    lines.push(line2);
+                    inline_targets.push(PageTarget::whole(row2, Click::SettingSelect(idx)));
+                    let mut end_line = lines.len();
+                    if !wide && self.settings_details_expanded && is_sel {
+                        end_line = push_narrow_inline_detail(lines, key);
+                    }
+                    row_key_lines.push((row, end_line, Some(key), idx));
                 }
-                inline_targets.push(PageTarget::whole(row, Click::SettingSelect(idx)));
-                let mut end_line = lines.len();
-                if !wide && self.settings_details_expanded && is_sel {
-                    end_line = push_narrow_inline_detail(&mut lines, key);
-                }
-                row_key_lines.push((row, end_line, Some(key), idx));
-            }
+            };
+
+        // Inference backend stays near the top on `All` and `Performance & Cache`
+        // so 80x24 viewports always display Configured/Active/LiteRT without scrolling.
+        if show_backend {
+            self.push_backend_preferences(&mut lines, &mut page_actions);
+        }
+
+        render_unified_group(
+            &mut lines,
+            &mut inline_targets,
+            &mut row_key_lines,
+            "General & Security",
+            &general_keys,
+        );
+        render_unified_group(
+            &mut lines,
+            &mut inline_targets,
+            &mut row_key_lines,
+            "Performance & Cache",
+            &perf_keys,
+        );
+
+        if !extra_obs.is_empty() {
             let theme = th();
+            lines.push(Line::raw(""));
+            lines.push(section("Additional daemon settings (read-only)"));
             for (extra_i, obs) in extra_obs.iter().enumerate() {
                 let idx = keys.len() + extra_i;
                 let row = lines.len();
@@ -3277,12 +3099,7 @@ impl App {
                 }
                 row_key_lines.push((row, end_line, None, idx));
             }
-        } else if filter_q.is_some()
-            && !show_fsp
-            && !show_backend
-            && !show_consent
-            && !show_biopolicy
-        {
+        } else if filter_q.is_some() && keys.is_empty() && !show_backend {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
                 "  No preferences match the active filter (press Esc to clear).",
@@ -3291,6 +3108,29 @@ impl App {
         }
 
         if filter_q.is_none() {
+            lines.push(Line::raw(""));
+            let mut pref_buttons = vec![
+                widgets::ActionButton::secondary("c", "IR-only Readiness"),
+                widgets::ActionButton::secondary("o", "Sensor Policy"),
+            ];
+            if !self.consent_override_active() {
+                pref_buttons.push(widgets::ActionButton::secondary("p", "Confirmation"));
+            }
+            if !self.biopolicy_override_active() {
+                pref_buttons.push(widgets::ActionButton::secondary("b", "Biopolicy"));
+            }
+            pref_buttons.push(widgets::ActionButton::secondary("R", "Reset Defaults"));
+            if self.restart_needed {
+                pref_buttons.push(widgets::ActionButton::primary("x", "Restart irlumed"));
+            }
+            self.push_action_bar_lines(
+                &mut lines,
+                &mut inline_targets,
+                &pref_buttons,
+                row_w,
+                2,
+                false,
+            );
             lines.push(Line::raw(""));
             lines.push(section("Match thresholds (read-only)"));
             lines.push(Line::from(Span::styled(
@@ -3304,8 +3144,15 @@ impl App {
                 .iter()
                 .find(|(_, _, _, idx)| *idx == selected_idx)
                 .map(|(line_idx, end_idx, _, _)| {
-                    let first = if selected_idx == 0 { 0 } else { *line_idx };
-                    let padded_end = if selected_idx > 0 {
+                    let first = if selected_idx == 0
+                        && !self.settings_details_expanded
+                        && *end_idx <= usize::from(main_area.height)
+                    {
+                        0
+                    } else {
+                        *line_idx
+                    };
+                    let padded_end = if selected_idx > 0 || self.settings_details_expanded {
                         end_idx.saturating_add(1).min(lines.len())
                     } else {
                         *end_idx
@@ -3342,12 +3189,17 @@ impl App {
         }
     }
 
-    fn build_inline_settings_registry_line(
+    /// Build a unified 2-line setting row pair matching Camera Controls' visual
+    /// grammar (`▎ Label  [source / env locked] ... [ right-aligned control ]`
+    /// + `  short description`) for all 7 Preferences keys.
+    fn build_unified_settings_row_pair(
         &self,
         key: SettingKey,
         width: u16,
         is_selected: bool,
-    ) -> (Line<'static>, Vec<(u16, u16, Click)>) {
+        env_locked: bool,
+        pref_state: irlume_common::PreferencesState,
+    ) -> (Line<'static>, Line<'static>, Vec<(u16, u16, Click)>) {
         let theme = th();
         let def = key.def();
         let obs = self.setting_observation(key);
@@ -3357,9 +3209,13 @@ impl App {
             key,
             &obs,
             row_bg,
-            Some(w.saturating_sub(12)),
+            Some(w.saturating_sub(14)),
         );
-        let (badge_txt, badge_color, badge_bold) = source_badge_parts(obs.source);
+        let (badge_txt, badge_color, badge_bold) = if env_locked {
+            ("[env locked]", theme.warn, true)
+        } else {
+            source_badge_parts(obs.source)
+        };
         let mut badge_style = Style::new().fg(badge_color);
         if badge_bold {
             badge_style = badge_style.add_modifier(Modifier::BOLD);
@@ -3370,13 +3226,17 @@ impl App {
         let restart_pill =
             (def.apply_mode == SettingApplyMode::RestartRequired).then_some("restart");
         let lead = if is_selected {
+            let mut st = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+            if let Some(bg) = row_bg {
+                st = st.bg(bg);
+            }
             Span::styled(
                 if theme.uses_surface_elevation() {
                     "▎ "
                 } else {
                     "› "
                 },
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                st,
             )
         } else {
             Span::raw("  ")
@@ -3385,11 +3245,12 @@ impl App {
         let restart_w = restart_pill.map_or(0, |r| r.len() + 2);
         let min_gap = usize::from(w > ctrl_w.saturating_add(2));
         let avail_left = w.saturating_sub(ctrl_w.saturating_add(2).saturating_add(min_gap));
-        let show_badge = avail_left >= 20 + badge_w;
+        let show_badge = env_locked || avail_left >= 20 + badge_w;
         let show_restart = restart_pill.is_some() && avail_left >= 18 + badge_w + restart_w;
         let lbl_w = avail_left
             .saturating_sub(if show_badge { badge_w } else { 0 })
-            .saturating_sub(if show_restart { restart_w } else { 0 });
+            .saturating_sub(if show_restart { restart_w } else { 0 })
+            .max(avail_left.min(8));
         let mut lbl_style = if is_selected {
             if theme.uses_surface_elevation() {
                 Style::new().add_modifier(Modifier::BOLD)
@@ -3397,7 +3258,7 @@ impl App {
                 theme.selected_style()
             }
         } else {
-            Style::new()
+            Style::new().add_modifier(Modifier::BOLD)
         };
         if let Some(bg) = row_bg {
             lbl_style = lbl_style.bg(bg);
@@ -3407,16 +3268,22 @@ impl App {
             Span::styled(fit_columns(setting_label(key), lbl_w), lbl_style),
         ];
         if show_badge {
-            spans.push(Span::raw("  "));
+            let mut gap_style = Style::new();
+            if let Some(bg) = row_bg {
+                gap_style = gap_style.bg(bg);
+            }
+            spans.push(Span::styled("  ", gap_style));
             spans.push(Span::styled(badge_txt, badge_style));
         }
         if show_restart {
             if let Some(pill) = restart_pill {
                 let mut st = Style::new().fg(theme.warn);
+                let mut gap_style = Style::new();
                 if let Some(bg) = row_bg {
                     st = st.bg(bg);
+                    gap_style = gap_style.bg(bg);
                 }
-                spans.push(Span::raw("  "));
+                spans.push(Span::styled("  ", gap_style));
                 spans.push(Span::styled(pill, st));
             }
         }
@@ -3432,21 +3299,110 @@ impl App {
         }
         spans.extend(ctrl_spans);
 
-        let mut line = clip_line(Line::from(spans), w);
+        let mut line1 = clip_line(Line::from(spans), w);
         if let Some(bg) = row_bg {
-            line = line.style(Style::new().bg(bg));
+            line1 = line1.style(Style::new().bg(bg));
         }
+
+        // Line 2: concise subtitle matching Camera Controls' 2-line row rhythm,
+        // surfacing live state notes (env-locked notice or policy state).
+        let sub_text = match key {
+            SettingKey::FaceSensorPolicy => {
+                crate::sensor_policy::state_label(pref_state.face_sensor_policy).to_string()
+            }
+            SettingKey::PrivilegedFaceConsent => {
+                let mode = match pref_state.privileged_face_consent {
+                    Some(true) => "required",
+                    Some(false) => "hands-free",
+                    None => "unknown",
+                };
+                if env_locked {
+                    let src = if pref_state.consent_overridden
+                        && self.source_usable(Source::Preferences)
+                    {
+                        "Daemon environment override"
+                    } else {
+                        "Local environment override"
+                    };
+                    format!("{src}: privileged {mode}")
+                } else {
+                    match pref_state.privileged_face_consent {
+                        Some(true) => {
+                            "Confirmation required (pam_irlume and irlumed must agree)".to_string()
+                        }
+                        Some(false) => {
+                            "Hands-free privileged (pam_irlume and irlumed must agree)".to_string()
+                        }
+                        None => {
+                            "Require confirmation (pam_irlume and irlumed must agree)".to_string()
+                        }
+                    }
+                }
+            }
+            SettingKey::EnforceBiopolicy => {
+                if env_locked {
+                    let src = if pref_state.biopolicy_overridden
+                        && self.source_usable(Source::Preferences)
+                    {
+                        "Daemon environment override"
+                    } else {
+                        "Local environment override"
+                    };
+                    let tag = if pref_state.enforce_biopolicy == Some(true) {
+                        " (ENFORCING)"
+                    } else {
+                        ""
+                    };
+                    format!("{src} controls biopolicy{tag}")
+                } else {
+                    match pref_state.enforce_biopolicy {
+                        Some(true) => "ENFORCING: restricts keyring release to login/elevation; password stays available".to_string(),
+                        Some(false) => "OFF: all wired surfaces may verify; password stays available".to_string(),
+                        None => "Restrict keyring release to login/elevation; password stays available".to_string(),
+                    }
+                }
+            }
+            _ => setting_short_desc(key).to_string(),
+        };
+        let lead2 = if is_selected && theme.uses_surface_elevation() {
+            let mut st = Style::new().fg(theme.accent);
+            if let Some(bg) = row_bg {
+                st = st.bg(bg);
+            }
+            Span::styled("▎ ", st)
+        } else {
+            let mut st = Style::new();
+            if let Some(bg) = row_bg {
+                st = st.bg(bg);
+            }
+            Span::styled("  ", st)
+        };
+        let mut sub_style = if env_locked {
+            Style::new().fg(theme.warn)
+        } else {
+            theme.muted_style()
+        };
+        if let Some(bg) = row_bg {
+            sub_style = sub_style.bg(bg);
+        }
+        let fitted_sub = fit_columns(&sub_text, w.saturating_sub(2));
+        let mut line2 = clip_line(
+            Line::from(vec![lead2, Span::styled(fitted_sub, sub_style)]),
+            w,
+        );
+        if let Some(bg) = row_bg {
+            line2 = line2.style(Style::new().bg(bg));
+        }
+
         let clicks = ctrl_clicks
             .into_iter()
             .filter_map(|(s, e, c)| {
                 let start = ctrl_start.saturating_add(s);
                 let end = ctrl_start.saturating_add(e);
-                // Register only complete visible segments; never attach a click
-                // region to a clipped tail or ellipsis.
                 (end <= width && end > start).then_some((start, end, c))
             })
             .collect();
-        (line, clicks)
+        (line1, line2, clicks)
     }
 
     /// Elevated shadow modal for the `Ctrl+K` Command Palette (delegates to the

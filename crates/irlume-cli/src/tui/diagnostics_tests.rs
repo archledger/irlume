@@ -19,10 +19,10 @@ fn repair_screen_renders_checks_counts_and_fix_hints() {
     app.repair_sel = 0;
     let text = draw_text(&app);
     assert!(text.contains("1 ok"));
-    assert!(text.contains("1 warn"));
+    assert!(text.contains("1 advisory"));
     assert!(text.contains("1 fail"));
     assert!(text.contains("Daemon (irlumed)"));
-    assert!(text.contains("· fix (sudo)"), "root fixes are tagged");
+    assert!(text.contains("[ Fix (sudo) ]"), "root fixes are tagged");
     assert!(
         !text.contains("[f] fix (sudo)"),
         "a row tag names no key (ADR-0030 §1.4)"
@@ -497,7 +497,7 @@ fn diagnostics_fix_action_row_is_drawn_once() {
     };
     let mut app = diagnostics_fixture();
     for (width, height, open, label) in [
-        (80, 30, false, "[f] fix selected"),
+        (80, 30, false, "[f] Fix Selected"),
         (80, 30, true, "[f] load the SELinux policy"),
         (120, 40, false, "[f] load the SELinux policy"),
         (120, 40, true, "[f] load the SELinux policy"),
@@ -552,8 +552,8 @@ fn diagnostics_fix_action_row_is_drawn_once() {
     scroll_to_end(&mut app);
     let rows = fix_rows(&app, 120, 24);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].1.contains("[f] fix selected"), "{rows:?}");
-    assert!(joined(&diagnostics_panes(&app, 120, 24).0).contains("[f] fix selected"));
+    assert!(rows[0].1.contains("[f] Fix Selected"), "{rows:?}");
+    assert!(joined(&diagnostics_panes(&app, 120, 24).0).contains("[f] Fix Selected"));
     // A manual fix's instruction is its remedy: a column that shows it
     // whole needs no `f` row, and one that cuts it leaves the page's,
     // which echoes the instruction.
@@ -572,7 +572,7 @@ fn diagnostics_fix_action_row_is_drawn_once() {
     scroll_to_end(&mut app);
     let rows = fix_rows(&app, 120, 24);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].1.contains("[f] fix selected"), "{rows:?}");
+    assert!(rows[0].1.contains("[f] Fix Selected"), "{rows:?}");
 }
 
 /// ADR-0030 §1.4: keys are on action rows and in the bottom bar, never
@@ -606,17 +606,34 @@ fn diagnostics_prose_names_no_keys() {
             app.repair_expanded = open;
             app.repair_reveal.set(true);
             let (list, details) = diagnostics_panes(&app, width, height);
-            for row in list.iter().chain(&details) {
-                if let Some(&first) = keys(row).first() {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let targets = app.click_targets.borrow().clone();
+            let (list_rect, details_rect) = diagnostics_rects(&app, width, height);
+            let check_rows = |rows: &[String], origin_x: u16, origin_y: u16| {
+                for (row_idx, row) in rows.iter().enumerate() {
+                    for byte_off in keys(row) {
+                        let col = row[..byte_off].chars().count() as u16;
+                        let pt = (origin_x + col, origin_y + row_idx as u16).into();
+                        let key_ch = row.as_bytes()[byte_off + 1] as char;
+                        let is_clickable_key = targets.iter().any(|(r, c)| {
+                            r.contains(pt)
+                                && matches!(c, Click::Key(KeyCode::Char(k)) if *k == key_ch)
+                        });
+                        assert!(
+                            is_clickable_key,
+                            "a key outside a clickable action control: {row:?}"
+                        );
+                    }
                     assert!(
-                        keys(row).len() == 1 && row[..first].trim().is_empty(),
-                        "a key outside an action row: {row:?}"
+                        !row.contains("press ") && !row.contains("↑↓"),
+                        "a key in prose: {row:?}"
                     );
                 }
-                assert!(
-                    !row.contains("press ") && !row.contains("↑↓"),
-                    "a key in prose: {row:?}"
-                );
+            };
+            check_rows(&list, list_rect.x, list_rect.y);
+            if let Some(d_rect) = details_rect {
+                check_rows(&details, d_rect.x + 1, d_rect.y);
             }
         }
     }
@@ -1308,13 +1325,36 @@ fn an_unanswered_profile_list_renders_unknown_not_none() {
         enroll.detail
     );
 
-    // Overview: the three unanswered rows carry the unknown badge.
+    // Overview: the three unanswered tiles carry the unknown badge.
     app.screen = SC_WELCOME;
     app.visible = (0..SCREENS.len()).collect();
-    let text = draw_text(&app);
-    assert!(text.contains("Faces               ◐ unknown"), "{text}");
-    assert!(text.contains("Password Wallet     ◐ unknown"), "{text}");
-    assert!(text.contains("Recovery            ◐ unknown"), "{text}");
+    let mut term = Terminal::new(TestBackend::new(120, 50)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    let hub_rows = app.hub_rows();
+    let targets = app.click_targets.borrow().clone();
+    for title in ["Faces", "Password Wallet", "Recovery"] {
+        let idx = hub_rows
+            .iter()
+            .position(|(lbl, _, _)| *lbl == title)
+            .unwrap_or_else(|| panic!("missing hub row {title}"));
+        let tile_rect = targets
+            .iter()
+            .find_map(|(r, c)| matches!(c, Click::Hub(i) if *i == idx).then_some(*r))
+            .unwrap_or_else(|| panic!("missing tile rect for {title}"));
+        let tile_text: String = (tile_rect.y..tile_rect.bottom())
+            .map(|y| {
+                (tile_rect.x..tile_rect.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            tile_text.contains(title) && tile_text.contains("◐ unknown"),
+            "{title} tile must carry ◐ unknown:\n{tile_text}"
+        );
+    }
 }
 
 /// The store is encrypted and its key is gone, which is what a lost

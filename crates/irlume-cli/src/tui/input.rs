@@ -1209,22 +1209,37 @@ impl App {
         }
     }
 
-    /// Matching underlying indices into `self.repair` under the active filter.
+    /// Matching underlying indices into `self.repair` under the active category
+    /// tab (`self.repair_tab`) and any inline `/` / `Ctrl+F` filter query.
     pub(super) fn filtered_repair_indices(&self) -> Vec<usize> {
-        let Some(query) = self
+        let query = self
             .active_filter_query()
-            .filter(|_| self.screen == SC_REPAIR)
-        else {
-            return (0..self.repair.len()).collect();
-        };
+            .filter(|_| self.screen == SC_REPAIR);
         self.repair
             .iter()
             .enumerate()
             .filter(|(_, check)| {
-                Self::filter_matches(query, &format!("{} {}", check.label, check.detail))
+                self.repair_tab.matches(check.sev)
+                    && query.is_none_or(|q| {
+                        Self::filter_matches(q, &format!("{} {}", check.label, check.detail))
+                    })
             })
             .map(|(idx, _)| idx)
             .collect()
+    }
+
+    /// Number of selectable rows on Login & Apps (`SC_PAM`): one per installed
+    /// PAM surface plus one collapsible disclosure row when uninstalled
+    /// surfaces exist.
+    pub(super) fn pam_selectable_row_count(&self) -> usize {
+        let installed = self
+            .pam_cache
+            .rows
+            .iter()
+            .filter(|(_, present, _)| *present)
+            .count();
+        let has_uninstalled = self.pam_cache.rows.iter().any(|(_, present, _)| !*present);
+        installed + usize::from(has_uninstalled)
     }
 
     /// Matching underlying indices into `self.pairs` under the active filter.
@@ -1408,11 +1423,15 @@ impl App {
             self.repair_reveal.set(true);
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
+        } else if self.screen == SC_PAM {
+            self.pam_reveal.set(true);
         }
-        // When an inline filter is active on Diagnostics, Cameras, or Faces,
-        // step through the visible filtered underlying indices directly.
-        if self.active_filter_query().is_some()
-            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        // When an inline filter (or Diagnostics category tab) is active on
+        // Diagnostics, Cameras, or Faces, step through the visible filtered
+        // underlying indices directly.
+        if (self.screen == SC_REPAIR && self.repair_tab != DiagnosticsTab::All)
+            || (self.active_filter_query().is_some()
+                && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES))
         {
             let visible = match self.screen {
                 SC_REPAIR => self.filtered_repair_indices(),
@@ -1445,6 +1464,7 @@ impl App {
             SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
+            SC_PAM => self.pam_selectable_row_count(),
             _ => return,
         };
         let n = len.max(1) as i32;
@@ -1454,6 +1474,7 @@ impl App {
             SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
             SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
+            SC_PAM => &mut self.pam_sel,
             _ => &mut self.sel,
         };
         *cur = if *cur >= len {
@@ -1493,18 +1514,20 @@ impl App {
     }
 
     /// First (`last == false`) or last row of the current page's list.
-    /// Pages without a selectable list (wallet, recovery, fingerprint,
-    /// Login & Apps, preferences) are left alone: the Faces selection is
-    /// not theirs to move.
+    /// Pages without a selectable list (wallet, recovery, fingerprint)
+    /// are left alone: the Faces selection is not theirs to move.
     pub(super) fn move_sel_to_end(&mut self, last: bool) {
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
         } else if self.screen == SC_SETTINGS {
             self.settings_reveal.set(true);
+        } else if self.screen == SC_PAM {
+            self.pam_reveal.set(true);
         }
-        if self.active_filter_query().is_some()
-            && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES)
+        if (self.screen == SC_REPAIR && self.repair_tab != DiagnosticsTab::All)
+            || (self.active_filter_query().is_some()
+                && matches!(self.screen, SC_REPAIR | SC_CAMERAS | SC_PROFILES))
         {
             let visible = match self.screen {
                 SC_REPAIR => self.filtered_repair_indices(),
@@ -1534,6 +1557,7 @@ impl App {
             SC_SETTINGS => self.settings_section_row_count(),
             SC_WELCOME => self.hub_rows().len(),
             SC_PROFILES => self.rows().len(),
+            SC_PAM => self.pam_selectable_row_count(),
             _ => return,
         };
         let cur = match self.screen {
@@ -1542,6 +1566,7 @@ impl App {
             SC_CAMERA_CONTROLS => &mut self.cam_ctrl_sel,
             SC_SETTINGS => &mut self.settings_sel,
             SC_WELCOME => &mut self.hub_sel,
+            SC_PAM => &mut self.pam_sel,
             _ => &mut self.sel,
         };
         *cur = if last { len.saturating_sub(1) } else { 0 };
@@ -1753,11 +1778,20 @@ impl App {
                 self.refresh_keyring_diagnostic();
             }
             (SC_REPAIR, KeyCode::Char('f')) => self.apply_fix(self.repair_sel),
+            (SC_REPAIR, KeyCode::Char('y')) => self.copy_selected_diagnostic_command(),
+            (SC_REPAIR, KeyCode::Char('c')) => {
+                self.repair_tab = self.repair_tab.next();
+                let visible = self.filtered_repair_indices();
+                self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                self.repair_reveal.set(true);
+                self.inspector_scroll = 0;
+            }
             // Enter opens or closes the selected check in place (ADR-0030
             // §1.1, §1.7): its full diagnosis and its fix's action row. It
             // never runs the fix; that is `f`, with its confirmation.
             (SC_REPAIR, KeyCode::Enter) => {
-                let visible = self.active_filter_query().is_none()
+                let visible = (self.active_filter_query().is_none()
+                    && self.repair_tab == DiagnosticsTab::All)
                     || self.filtered_repair_indices().contains(&self.repair_sel);
                 if visible && self.repair.get(self.repair_sel).is_some() {
                     self.repair_expanded = !self.repair_expanded;
@@ -2107,6 +2141,22 @@ impl App {
                 }
                 None => self.log('·', "Bitwarden is not installed on this system"),
             },
+            (SC_PAM, KeyCode::Enter | KeyCode::Char(' ')) => {
+                let installed = self
+                    .pam_cache
+                    .rows
+                    .iter()
+                    .filter(|(_, present, _)| *present)
+                    .count();
+                let has_uninstalled = self.pam_cache.rows.iter().any(|(_, present, _)| !*present);
+                let total = self.pam_selectable_row_count();
+                let clamped = self.pam_sel.min(total.saturating_sub(1));
+                if has_uninstalled && clamped == installed {
+                    self.pam_sel = clamped;
+                    self.pam_show_uninstalled = !self.pam_show_uninstalled;
+                    self.pam_reveal.set(true);
+                }
+            }
             (SC_PAM, KeyCode::Char('a')) if self.simple_pam_wallet_visible() => {
                 self.trigger_simple_wallet_action();
             }
@@ -4291,6 +4341,42 @@ impl App {
                 Click::ClearFilter => {
                     self.clear_filter_bar();
                 }
+                Click::DiagnosticsTab(tab) => {
+                    self.repair_tab = tab;
+                    let visible = self.filtered_repair_indices();
+                    self.repair_sel = visible.first().copied().unwrap_or(self.repair.len());
+                    self.repair_reveal.set(true);
+                    self.inspector_scroll = 0;
+                }
+                Click::FixCheck(idx) => {
+                    let visible = !self.diagnostics_filtered()
+                        || self.filtered_repair_indices().contains(&idx);
+                    if idx < self.repair.len() && visible {
+                        self.repair_sel = idx;
+                        self.inspector_scroll = 0;
+                        self.apply_fix(idx);
+                    }
+                }
+                Click::PamRow(idx) => {
+                    let count = self.pam_selectable_row_count();
+                    if idx < count {
+                        self.pam_sel = idx;
+                        self.pam_reveal.set(true);
+                    }
+                }
+                Click::TogglePamUninstalled => {
+                    let installed = self
+                        .pam_cache
+                        .rows
+                        .iter()
+                        .filter(|(_, present, _)| *present)
+                        .count();
+                    if self.pam_cache.rows.iter().any(|(_, present, _)| !*present) {
+                        self.pam_sel = installed;
+                        self.pam_show_uninstalled = !self.pam_show_uninstalled;
+                        self.pam_reveal.set(true);
+                    }
+                }
                 Click::CameraTab(tab) => {
                     self.cam_ctrl_tab = tab;
                     self.cam_ctrl_sel = 0;
@@ -4561,25 +4647,55 @@ impl App {
                     ("U", "Uninstall…"),
                 ],
             },
-            SC_REPAIR if self.advanced => &[
-                ("f", "Fix Selected Issue…"),
-                ("r", "Recheck"),
-                ("d", "Full Diagnostics"),
-                ("D", "Full Diagnostics as Administrator…"),
-                ("a", "TPM Diagnostics"),
-                ("T", "Record Trace (60s)"),
-                ("s", "Create Support Report"),
-                ("l", "Test Infrared Camera"),
-                ("w", "Show Logs"),
-                ("t", "Toggle Debug Logs"),
-                ("enter", "Show or Hide Details"),
-            ],
-            SC_REPAIR => &[
-                ("f", "Fix Selected Issue…"),
-                ("r", "Recheck"),
-                ("s", "Create Support Report"),
-                ("enter", "Show or Hide Details"),
-            ],
+            SC_REPAIR => match (
+                self.advanced,
+                self.selected_diagnostic_copy_command().is_some(),
+            ) {
+                (true, true) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("y", "Copy Command"),
+                    ("d", "Full Diagnostics"),
+                    ("D", "Full Diagnostics as Administrator…"),
+                    ("a", "TPM Diagnostics"),
+                    ("T", "Record Trace (60s)"),
+                    ("s", "Create Support Report"),
+                    ("l", "Test Infrared Camera"),
+                    ("w", "Show Logs"),
+                    ("t", "Toggle Debug Logs"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (true, false) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("d", "Full Diagnostics"),
+                    ("D", "Full Diagnostics as Administrator…"),
+                    ("a", "TPM Diagnostics"),
+                    ("T", "Record Trace (60s)"),
+                    ("s", "Create Support Report"),
+                    ("l", "Test Infrared Camera"),
+                    ("w", "Show Logs"),
+                    ("t", "Toggle Debug Logs"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (false, true) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("y", "Copy Command"),
+                    ("s", "Create Support Report"),
+                    ("enter", "Show or Hide Details"),
+                ],
+                (false, false) => &[
+                    ("f", "Fix Selected Issue…"),
+                    ("r", "Recheck"),
+                    ("c", "Filter Category"),
+                    ("s", "Create Support Report"),
+                    ("enter", "Show or Hide Details"),
+                ],
+            },
             SC_CAMERAS => &[
                 ("enter", "Camera Details"),
                 ("u", "Use This Camera…"),

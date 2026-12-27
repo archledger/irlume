@@ -252,6 +252,7 @@ impl App {
         // selected row once it scrolls), and they stay while the listing
         // reloads after the test or cannot be read. Each wraps under its
         // own start; a bounded footer shows when more text was truncated.
+        let show_readiness = area.height >= 18;
         let inner = area.width.saturating_sub(2);
         let mut footer = Vec::new();
         // Without the added-camera store every profile would look as if
@@ -334,8 +335,31 @@ impl App {
                 "\nProfile list not read yet: irlumed is not reachable, so nothing is known about your enrollment.\n\nStart the daemon from Diagnostics and this list loads by itself."
                     .to_string()
             } else {
-                "\nNo face profiles yet.\n\nPress [e] to enroll; irlume will guide your framing and capture automatically."
-                    .to_string()
+                let msg = "\nNo face profiles yet.\n\nUse Enroll Face to guide your framing and capture automatically.";
+                let msg_h = 4u16.min(area.height);
+                f.render_widget(
+                    Paragraph::new(msg)
+                        .wrap(Wrap { trim: false })
+                        .style(th().muted_style()),
+                    Rect::new(area.x, area.y, area.width, msg_h),
+                );
+                let btn_y = area.y.saturating_add(msg_h).saturating_add(1);
+                if btn_y < area.bottom() {
+                    let buttons = vec![widgets::ActionButton::primary("e", "Enroll Face")];
+                    self.draw_action_bar(
+                        f,
+                        Rect::new(
+                            area.x,
+                            btn_y,
+                            area.width,
+                            area.bottom().saturating_sub(btn_y),
+                        ),
+                        &buttons,
+                        2,
+                        false,
+                    );
+                }
+                return;
             };
             f.render_widget(
                 Paragraph::new(msg)
@@ -345,68 +369,30 @@ impl App {
             );
             return;
         }
-        let mut action_lines = Vec::new();
-        let mut action_targets = Vec::new();
-        push_action_row(
-            &mut action_lines,
-            &mut action_targets,
-            &[
-                ("e", "enroll"),
-                ("a", "improve"),
-                ("R", "refresh"),
-                ("n", "rename"),
-                ("d", "delete"),
-                ("t", "test auth"),
-                ("i", "test RGB"),
-            ],
+        let face_buttons = vec![
+            widgets::ActionButton::primary("e", "Enroll Face"),
+            widgets::ActionButton::secondary("a", "Improve"),
+            widgets::ActionButton::secondary("R", "Refresh Scans"),
+            widgets::ActionButton::secondary("n", "Rename"),
+            widgets::ActionButton::secondary("t", "Test Auth"),
+            widgets::ActionButton::secondary("i", "Test RGB"),
+            widgets::ActionButton::destructive("d", "Delete"),
+        ];
+        let action_h = u16::try_from(widgets::measure_action_bar_rows(
+            &face_buttons,
             area.width,
-        );
-        let action_h = u16::try_from(action_lines.len()).unwrap_or(0);
-        let area = if action_h > 0 && area.height >= action_h.saturating_add(14) {
+            2,
+            false,
+        ))
+        .unwrap_or(0);
+        let area = if action_h > 0 && area.height >= action_h.saturating_add(13) {
             let [list, _, actions_area] = Layout::vertical([
                 Constraint::Min(0),
                 Constraint::Length(1),
                 Constraint::Length(action_h),
             ])
             .areas(area);
-            let focused_key = self
-                .focused_action()
-                .and_then(|(key, _)| footer_keycode(key));
-            for (row_idx, line) in action_lines.into_iter().enumerate() {
-                let y = actions_area.y.saturating_add(row_idx as u16);
-                let row_rect = Rect::new(actions_area.x, y, actions_area.width, 1);
-                let line = match action_targets.iter().find(|target| {
-                    target.line == row_idx
-                        && matches!(target.click, Click::Key(k) if Some(k) == focused_key)
-                }) {
-                    Some(PageTarget {
-                        columns: Some(columns),
-                        ..
-                    }) => highlight_columns(line, *columns),
-                    Some(_) => line.style(selected_style()),
-                    None => line,
-                };
-                f.render_widget(Paragraph::new(line), row_rect);
-            }
-            for target in &action_targets {
-                let y = actions_area.y.saturating_add(target.line as u16);
-                if y >= actions_area.bottom() {
-                    continue;
-                }
-                let hit = match target.columns {
-                    Some((start, end)) => Rect::new(
-                        actions_area.x.saturating_add(start),
-                        y,
-                        end.saturating_sub(start)
-                            .min(actions_area.width.saturating_sub(start)),
-                        1,
-                    ),
-                    None => Rect::new(actions_area.x, y, actions_area.width, 1),
-                };
-                if !hit.is_empty() {
-                    self.hit(hit, target.click);
-                }
-            }
+            self.draw_action_bar(f, actions_area, &face_buttons, 2, false);
             list
         } else {
             area
@@ -427,7 +413,8 @@ impl App {
                     .map(|&idx| {
                         let row = rows[idx];
                         let selected = idx == self.sel;
-                        let lines = self.face_row_lines(row, draw_width, &utc_offset);
+                        let lines =
+                            self.face_row_lines(row, draw_width, &utc_offset, show_readiness);
                         let lines = lines
                             .into_iter()
                             .enumerate()
@@ -604,11 +591,12 @@ impl App {
     /// One Faces row's lines within `width` cells where they can be
     /// (ADR-0030 §2): the facts of a row are " · "-separated, and a fact
     /// that does not fit moves whole to an indented line of its own.
-    pub(in crate::tui) fn face_row_lines(
+    fn face_row_lines(
         &self,
         row: Row,
         width: usize,
         utc_offset: &dyn Fn(u64) -> i64,
+        show_readiness: bool,
     ) -> Vec<Line<'static>> {
         match row {
             Row::Profile(pi) => {
@@ -641,6 +629,28 @@ impl App {
                         "     none of these match the loaded recognizer; add scans with Improve Recognition",
                         Style::new().fg(th().warn),
                     )));
+                }
+                // Qualitative capture-readiness progress bar (scan count vs
+                // capture target only; never numeric biometric scores/thresholds).
+                if show_readiness {
+                    let (ready_lbl, ready_tone) = if live_count >= ENROLL_SCANS {
+                        ("Ready", widgets::CardTone::Ok)
+                    } else if live_count > 0 {
+                        ("Building", widgets::CardTone::Accent)
+                    } else {
+                        ("Needs scans", widgets::CardTone::Warn)
+                    };
+                    let bar_w = width.saturating_sub(34).clamp(6, 12);
+                    let mut gauge_spans =
+                        vec![Span::styled("     readiness: ", th().muted_style())];
+                    gauge_spans.extend(widgets::qualitative_gauge_spans(
+                        live_count,
+                        ENROLL_SCANS,
+                        bar_w,
+                        ready_lbl,
+                        ready_tone,
+                    ));
+                    lines.push(Line::from(gauge_spans));
                 }
                 for line in crate::profile_ir::lines(p) {
                     lines.push(Line::from(Span::styled(

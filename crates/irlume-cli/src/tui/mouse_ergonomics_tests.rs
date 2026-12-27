@@ -88,23 +88,30 @@ fn inline_preference_and_pam_switches_open_confirmation_without_mutating() {
     });
     app.mark_fixture_observations_fresh(app.now());
 
-    // Clicking the inline `[ ○ OFF ]` switch badge on IR-only opens the confirmation modal.
+    // Clicking the inline `IR-only` segment on Face Sensor Policy opens the confirmation modal.
     let area = Rect::new(0, 0, 120, 45);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     let text = rendered(&term);
     assert!(
-        text.contains("[ ○ OFF ]"),
-        "Preferences renders inline switch badge: {text}"
+        text.contains("[ Dual | IR-only ]") && text.contains("[ ○ OFF ]"),
+        "Preferences renders inline segmented and toggle controls: {text}"
     );
     let ir_switch = app
         .click_targets
         .borrow()
         .iter()
         .find_map(|(rect, click)| {
-            (matches!(click, Click::Key(KeyCode::Char('o'))) && rect.width <= 12).then_some(*rect)
+            matches!(
+                click,
+                Click::SettingSet(
+                    irlume_common::settings::SettingKey::FaceSensorPolicy,
+                    "ir-only-experimental"
+                )
+            )
+            .then_some(*rect)
         })
-        .expect("IR-only inline switch badge must register a click target");
+        .expect("IR-only inline segment must register a click target");
     app.on_click(ir_switch.x, ir_switch.y, area);
     assert!(
         app.confirm.is_some(),

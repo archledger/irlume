@@ -891,21 +891,21 @@ fn wave2_diagnostics_passive_probes_profiles_smbios_mipi_and_action_rows() {
     app.screen = SC_REPAIR;
     let repair_text = draw_text_at(&app, 120, 48);
     assert!(
-        repair_text.contains("[a] TPM diagnostics"),
+        repair_text.contains("[a] TPM Diagnostics"),
         "{repair_text}"
     );
     assert!(
-        repair_text.contains("[T] record 60s trace"),
+        repair_text.contains("[T] Record 60s Trace"),
         "{repair_text}"
     );
     assert!(
-        repair_text.contains("[t] debug logs (ON)"),
+        repair_text.contains("[t] Debug Logs (ON)"),
         "expected live debug ON state on Diagnostics:\n{repair_text}"
     );
     app.probes.debug_tracing = observations::DebugTracingState::Inactive;
     let repair_off = draw_text_at(&app, 120, 48);
     assert!(
-        repair_off.contains("[t] debug logs (OFF)"),
+        repair_off.contains("[t] Debug Logs (OFF)"),
         "expected live debug OFF state on Diagnostics:\n{repair_off}"
     );
 }
@@ -928,8 +928,8 @@ fn wave2_faces_refresh_scans_and_cameras_add_secondary_confirmations() {
 
     let faces_text = draw_text_at(&app, 110, 32);
     assert!(
-        faces_text.contains("[R] refresh") && faces_text.contains("at 30-scan limit"),
-        "Faces must advertise [R] refresh and 30-scan limit:\n{faces_text}"
+        faces_text.contains("[R] Refresh Scans") && faces_text.contains("at 30-scan limit"),
+        "Faces must advertise [R] Refresh Scans and 30-scan limit:\n{faces_text}"
     );
     app.on_key_event(KeyCode::Char('R'), KeyModifiers::NONE);
     assert!(

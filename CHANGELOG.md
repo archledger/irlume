@@ -272,6 +272,28 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Upgrade `irlume tui` across all major screens to a cohesive desktop-GUI-grade
+  visual system built on calm elevated surfaces (`bg_elevated`/`bg_selected`,
+  zero left-edge stripes, WCAG AA dark/light button and chrome tokens, zero
+  `Modifier::DIM` in `--high-contrast`, and zero new dependencies): add shared
+  wrapping tactile `ActionBar` (`Primary` / `Secondary` / `Destructive` buttons
+  with exact per-button hitboxes and `F6` focus parity) and single-layer
+  elevated `status_card` widgets; upgrade **Overview** with a Hero Readiness
+  Card and clickable 2x2 Interactive Subsystem Tile Grid (Faces pose coverage
+  heatbar, Login & Apps surface pills, Wallet arm/tier state, and Diagnostics
+  segmented health bar); upgrade **Faces** with qualitative capture-readiness
+  gauges and a tactile toolbar; add a live 3-node **TPM Unlock Pipeline** card
+  and wide Inspector guide to **Password Wallet**, a 3-slot **Recovery Vault**
+  card and wide Inspector guide to **Recovery**, a structured **PAM integration
+  matrix** with an interactive collapsible uninstalled-surfaces disclosure row
+  to **Login & Apps**, a proportional segmented Health Summary Bar with
+  clickable category filter pills (`c`), inline `[ Fix ]` badges, and Inspector
+  `Copy Command` button to **Diagnostics**, 2-line **Camera Pair Topology
+  Cards** and labeled Capture Latency Sparkline (`latest`, `avg`, sample count)
+  to **Cameras**, and unify all 7 **Preferences** controls onto **Camera
+  Controls**' 2-line row grammar including positive **Require Confirmation**
+  and env-locked **Enforce Biopolicy**.
+
 - Point repository entry points, Cargo workspace and member crate metadata,
   packaging recipes (Arch, Fedora, Debian/PPA, Nix, `nix/package-kcm.nix`,
   `nix/module.nix`), Polkit policy `<vendor_url>` entries, systemd unit

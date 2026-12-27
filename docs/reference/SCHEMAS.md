@@ -8,10 +8,11 @@ the current doctor check ID registry.
 ## Machine API envelope
 
 [machine-api-v1.schema.json](../../schemas/machine-api-v1.schema.json)
-<!-- canonical JSON sha256: d13365b65a26d47640e70ff8cb15b10847014ee5e4fc016d7f541092914ab8ee -->
+<!-- canonical JSON sha256: dcae0422d4b144208bb85948a1424f167fd5ae5383ce1d0d9f997c9566ed96eb -->
 
 | Field | Unconditionally required | Schema |
 |---|---|---|
+| `applied` | no | `boolean` |
 | `changes` | no | `array` of `#/$defs/loginApplyChange` |
 | `command` | yes | `string` |
 | `contract_version` | yes | `1` |
@@ -20,6 +21,10 @@ the current doctor check ID registry.
 | `error` | no | `#/$defs/error` |
 | `failed` | no | `integer` |
 | `ok` | yes | `boolean` |
+| `restored` | no | `array` |
+| `snapshot` | no | `['string', 'null']` |
+| `status` | no | `"prepared"` |
+| `stopped_at` | no | `string` |
 | `transaction_id` | no | `string` |
 
 | Envelope state | Required | Forbidden |
@@ -41,6 +46,8 @@ the current doctor check ID registry.
 | `camera.diagnostics` | `#/$defs/cameraDiagnosticsData` |
 | `login.plan` | `#/$defs/loginPlanData` |
 | `login.apply` | `#/$defs/loginApplyData` |
+| `login.verify` | `#/$defs/loginVerifyData` |
+| `login.rollback` | `#/$defs/loginRollbackData` |
 | `support-report` | `#/$defs/supportReportData` |
 | `config.list` | `#/$defs/configListData` |
 | `config.get` | `#/$defs/configGetData` |

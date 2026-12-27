@@ -29,7 +29,7 @@ const MAX_VIEW: u64 = 32 * 1024 * 1024;
 // storage. Each observation remains bounded inside the unit's 90 s budget.
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
     version: u32,
@@ -76,7 +76,7 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("another LightDM view preparation is active; refusing to wait".into());
         }
-        let policy = if action == "lightdm-prestart" {
+        let (previous_policy, policy, allow_retire) = if action == "lightdm-prestart" {
             let unit = args
                 .iter()
                 .position(|arg| arg == action)
@@ -95,19 +95,18 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
                 }
                 policy.permit = permit.into();
             }
-            match read_regular(&Path::new(RUN).join("policy.json"))? {
-                Some(previous) => carry_forward(
-                    serde_json::from_str(&previous).map_err(|e| e.to_string())?,
-                    policy,
-                    unit_stopped,
-                )?,
-                None => policy,
-            }
+            let prev = read_regular(&Path::new(RUN).join("policy.json"))?
+                .map(|previous| {
+                    serde_json::from_str::<Policy>(&previous).map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            prepare_policy(prev, policy, unit_stopped)?
         } else {
             let Some(text) = read_regular(&Path::new(RUN).join("policy.json"))? else {
                 return Ok(());
             };
-            serde_json::from_str::<Policy>(&text).map_err(|e| e.to_string())?
+            let current = serde_json::from_str::<Policy>(&text).map_err(|e| e.to_string())?;
+            (Some(current.clone()), current, false)
         };
         if policy.version != 1
             || policy.services.is_empty()
@@ -120,7 +119,7 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
         {
             return Err("invalid LightDM view policy".into());
         }
-        publish(&policy)?;
+        publish(&policy, previous_policy.as_ref(), allow_retire)?;
         let text = serde_json::to_string(&policy).map_err(|e| e.to_string())?;
         write(&Path::new(RUN).join("policy.json"), &text, None)?;
         Ok(())
@@ -135,20 +134,29 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
 }
 
 fn directory(path: &Path) -> Result<(), String> {
+    directory_as(path, 0)
+}
+
+fn directory_as(path: &Path, trusted_uid: u32) -> Result<(), String> {
     match fs::create_dir(path) {
         Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.to_string()),
     }
-    trusted(
+    trusted_as(
         &fs::symlink_metadata(path).map_err(|e| e.to_string())?,
         true,
+        trusted_uid,
     )
 }
 
 fn trusted(meta: &fs::Metadata, directory: bool) -> Result<(), String> {
-    if meta.uid() != 0
+    trusted_as(meta, directory, 0)
+}
+
+fn trusted_as(meta: &fs::Metadata, directory: bool, trusted_uid: u32) -> Result<(), String> {
+    if meta.uid() != trusted_uid
         || meta.mode() & 0o022 != 0
         || if directory {
             !meta.is_dir()
@@ -163,7 +171,11 @@ fn trusted(meta: &fs::Metadata, directory: bool) -> Result<(), String> {
 
 /// Pin the resolved inode before opening it for data: never open a FIFO/device.
 fn read_regular(path: &Path) -> Result<Option<String>, String> {
-    let Some(file) = open_regular(path)? else {
+    read_regular_as(path, 0)
+}
+
+fn read_regular_as(path: &Path, trusted_uid: u32) -> Result<Option<String>, String> {
+    let Some(file) = open_regular_as(path, trusted_uid)? else {
         return Ok(None);
     };
     let mut text = String::new();
@@ -177,6 +189,10 @@ fn read_regular(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn open_regular(path: &Path) -> Result<Option<File>, String> {
+    open_regular_as(path, 0)
+}
+
+fn open_regular_as(path: &Path, trusted_uid: u32) -> Result<Option<File>, String> {
     let pin = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
@@ -187,14 +203,18 @@ fn open_regular(path: &Path) -> Result<Option<File>, String> {
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
     let meta = pin.metadata().map_err(|e| e.to_string())?;
-    trusted(&meta, false)?;
+    trusted_as(&meta, false, trusted_uid)?;
     let fd_path = format!("/proc/self/fd/{}", pin.as_raw_fd());
     let file = File::open(fd_path).map_err(|e| e.to_string())?;
     Ok(Some(file))
 }
 
 fn security_label(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let file = open_regular(path)?.ok_or("PAM label source disappeared")?;
+    security_label_as(path, 0)
+}
+
+fn security_label_as(path: &Path, trusted_uid: u32) -> Result<Option<Vec<u8>>, String> {
+    let file = open_regular_as(path, trusted_uid)?.ok_or("PAM label source disappeared")?;
     let mut bytes = vec![0u8; 4096];
     // SAFETY: the descriptor is live; both the NUL-terminated name and writable
     // buffer are valid for the passed lengths until this call returns.
@@ -298,6 +318,29 @@ fn prospective(unit: &str) -> Result<Policy, String> {
     let mut policy = observe_configuration(executable, &argv[1..])?;
     policy.unit = unit.into();
     Ok(policy)
+}
+
+/// Combine a newly observed LightDM policy with the previously persisted one,
+/// running at most one stopped-unit check when relaxing `blocked` or retiring
+/// previously managed PAM services.
+fn prepare_policy(
+    previous: Option<Policy>,
+    policy: Policy,
+    stopped: impl FnOnce(&str) -> bool,
+) -> Result<(Option<Policy>, Policy, bool), String> {
+    match previous {
+        Some(prev) => {
+            let needs_stopped = (prev.blocked && !policy.blocked)
+                || prev
+                    .services
+                    .iter()
+                    .any(|name| !policy.services.contains(name));
+            let is_stopped = needs_stopped && stopped(&prev.unit);
+            let next = carry_forward(prev.clone(), policy, |_| is_stopped)?;
+            Ok((Some(prev), next, is_stopped))
+        }
+        None => Ok((None, policy, false)),
+    }
 }
 
 /// The policy to publish from a new observation and the one already there.
@@ -451,8 +494,10 @@ fn parse_configuration(text: &str) -> Result<Policy, String> {
     Ok(policy)
 }
 
-#[derive(Default)]
 struct Graph {
+    etc_pam: PathBuf,
+    vendor_pam: PathBuf,
+    trusted_uid: u32,
     text: BTreeMap<String, String>,
     source: BTreeMap<PathBuf, String>,
     active: BTreeSet<String>,
@@ -460,6 +505,18 @@ struct Graph {
 }
 
 impl Graph {
+    fn new(etc_pam: &Path, vendor_pam: &Path, trusted_uid: u32) -> Self {
+        Self {
+            etc_pam: etc_pam.to_path_buf(),
+            vendor_pam: vendor_pam.to_path_buf(),
+            trusted_uid,
+            text: BTreeMap::new(),
+            source: BTreeMap::new(),
+            active: BTreeSet::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+
     fn load(&mut self, name: &str) -> Result<(), String> {
         if !service_name(name) {
             return Err("unsupported PAM include target".into());
@@ -473,13 +530,13 @@ impl Graph {
         if self.text.len() + self.active.len() >= MAX_FILES || self.active.len() >= 32 {
             return Err("PAM include graph exceeds limit".into());
         }
-        let machine = Path::new("/etc/pam.d").join(name);
-        let (path, text) = match read_regular(&machine)? {
+        let machine = self.etc_pam.join(name);
+        let (path, text) = match read_regular_as(&machine, self.trusted_uid)? {
             Some(text) => (machine, text),
             None => {
-                let vendor = Path::new("/usr/lib/pam.d").join(name);
-                let text =
-                    read_regular(&vendor)?.ok_or_else(|| format!("missing PAM service {name}"))?;
+                let vendor = self.vendor_pam.join(name);
+                let text = read_regular_as(&vendor, self.trusted_uid)?
+                    .ok_or_else(|| format!("missing PAM service {name}"))?;
                 (vendor, text)
             }
         };
@@ -501,12 +558,11 @@ impl Graph {
 
     fn verify(&self) -> Result<(), String> {
         for (path, text) in &self.source {
-            if read_regular(path)?.as_ref() != Some(text) {
+            if read_regular_as(path, self.trusted_uid)?.as_ref() != Some(text) {
                 return Err("PAM source changed during preparation".into());
             }
-            if path.starts_with("/usr/lib/pam.d")
-                && fs::symlink_metadata(Path::new("/etc/pam.d").join(path.file_name().unwrap()))
-                    .is_ok()
+            if path.starts_with(&self.vendor_pam)
+                && fs::symlink_metadata(self.etc_pam.join(path.file_name().unwrap())).is_ok()
             {
                 return Err("PAM precedence changed during preparation".into());
             }
@@ -549,23 +605,136 @@ fn render(text: &str, names: &BTreeMap<String, String>, permit: &str) -> Result<
 }
 
 fn write(path: &Path, text: &str, label: Option<&[u8]>) -> Result<(), String> {
-    let old = read_regular(path)?;
+    write_as(path, text, label, 0, 0)
+}
+
+fn write_as(
+    path: &Path,
+    text: &str,
+    label: Option<&[u8]>,
+    uid: u32,
+    gid: u32,
+) -> Result<(), String> {
+    let old = read_regular_as(path, uid)?;
     if old.as_deref() == Some(text) {
         return Ok(());
     }
-    files::write_private_checked(path, text, old.as_deref(), label).map_err(String::from)
+    files::write_private_checked_as(path, text, old.as_deref(), label, uid, gid)
+        .map_err(String::from)
 }
 
-fn publish(policy: &Policy) -> Result<(), String> {
-    let view = Path::new(VIEW);
-    directory(view)?;
-    let mut graph = Graph::default();
+/// Whether `destination` is a managed root file published by `previous` for
+/// service `name` that is now retired (not in the new policy's service set).
+/// Unexpected files, symlinks, multiply-linked files, and tampered files whose
+/// first line does not match `previous.session_module` return `Ok(false)`.
+fn is_retired_managed_root(
+    destination: &Path,
+    name: &str,
+    previous: Option<&Policy>,
+    trusted_uid: u32,
+) -> Result<bool, String> {
+    let Some(prev) = previous else {
+        return Ok(false);
+    };
+    if !prev.services.contains(name) {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.file_type().is_file()
+        || meta.nlink() != 1
+        || trusted_as(&meta, false, trusted_uid).is_err()
+    {
+        return Ok(false);
+    }
+    let Some(text) = read_regular_as(destination, trusted_uid)? else {
+        return Ok(false);
+    };
+    let expected_first = format!(
+        "session [success=ignore default=die] {}",
+        prev.session_module
+    );
+    Ok(text.lines().next() == Some(expected_first.as_str()))
+}
+
+/// Atomically replace a retired managed root file with the host mirror symlink
+/// so there is no window in which the service name is absent from the view.
+fn replace_with_mirror_symlink(destination: &Path, target: &Path) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let fname = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pam");
+    let tmp = parent.join(format!(
+        ".{fname}.irlume-mirror.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, destination) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn publish(policy: &Policy, previous: Option<&Policy>, allow_retire: bool) -> Result<(), String> {
+    publish_in(
+        Path::new(VIEW),
+        Path::new("/etc/pam.d"),
+        Path::new("/usr/lib/pam.d"),
+        policy,
+        previous,
+        allow_retire,
+        Path::new("/sys/fs/selinux/enforce").exists(),
+        0,
+        0,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parameterized view root and owner for unprivileged unit testing"
+)]
+fn publish_in(
+    view: &Path,
+    etc_pam: &Path,
+    vendor_pam: &Path,
+    policy: &Policy,
+    previous: Option<&Policy>,
+    allow_retire: bool,
+    selinux_enforcing: bool,
+    trusted_uid: u32,
+    trusted_gid: u32,
+) -> Result<(), String> {
+    // Fail closed before touching the view if the service set retired a
+    // previously managed root while LightDM is not positively confirmed
+    // stopped: converting a live managed root back into a host mirror symlink
+    // would expose host PAM (including biometrics) to active remote seats.
+    let has_retired = previous.is_some_and(|prev| {
+        prev.services
+            .iter()
+            .any(|name| !policy.services.contains(name))
+    });
+    if has_retired && !allow_retire {
+        return Err(
+            "refusing to retire previously managed LightDM PAM service while LightDM is not stopped"
+                .into(),
+        );
+    }
+    directory_as(view, trusted_uid)?;
+    let mut graph = Graph::new(etc_pam, vendor_pam, trusted_uid);
     for name in &policy.services {
         graph.load(name)?;
     }
     let first = policy.services.first().ok_or("no LightDM PAM service")?;
-    let label = security_label(&graph.paths[first])?;
-    if label.is_none() && Path::new("/sys/fs/selinux/enforce").exists() {
+    let label = security_label_as(&graph.paths[first], trusted_uid)?;
+    if label.is_none() && selinux_enforcing {
         return Err("cannot preserve PAM SELinux labeling".into());
     }
     let encoded = serde_json::to_vec(&(policy, &graph.text, &label)).map_err(|e| e.to_string())?;
@@ -601,14 +770,20 @@ fn publish(policy: &Policy) -> Result<(), String> {
     graph.verify()?;
     if policy.blocked {
         for (name, text) in &prepared {
-            write(&view.join(&names[name]), text, label.as_deref())?;
+            write_as(
+                &view.join(&names[name]),
+                text,
+                label.as_deref(),
+                trusted_uid,
+                trusted_gid,
+            )?;
         }
     }
     // Mirror ordinary names through a host-directory bind, not frozen copies.
     // This also preserves local fingerprint use in desktop descendants that
     // inherit LightDM's mount namespace.
     let mut count = 0;
-    for entry in fs::read_dir("/etc/pam.d").map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(etc_pam).map_err(|e| e.to_string())? {
         count += 1;
         if count > 1024 {
             return Err("too many PAM service entries".into());
@@ -627,7 +802,30 @@ fn publish(policy: &Policy) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::os::unix::fs::symlink(target, destination).map_err(|e| e.to_string())?;
             }
+            _ if allow_retire
+                && is_retired_managed_root(&destination, name, previous, trusted_uid)? =>
+            {
+                // Reconcile a service root owned by the previous policy now
+                // that LightDM is confirmed stopped and switched PAM services.
+                replace_with_mirror_symlink(&destination, &target)?;
+            }
             _ => return Err("unexpected entry in LightDM PAM view".into()),
+        }
+    }
+    // If a retired managed service was also removed from the host `/etc/pam.d`,
+    // remove its stale root file so it cannot shadow a vendor file or linger.
+    if allow_retire {
+        if let Some(prev) = previous {
+            for retired in prev
+                .services
+                .iter()
+                .filter(|name| !policy.services.contains(*name))
+            {
+                let destination = view.join(retired);
+                if is_retired_managed_root(&destination, retired, Some(prev), trusted_uid)? {
+                    fs::remove_file(&destination).map_err(|e| e.to_string())?;
+                }
+            }
         }
     }
     graph.verify()?;
@@ -638,7 +836,23 @@ fn publish(policy: &Policy) -> Result<(), String> {
             "session [success=ignore default=die] {}\n{}",
             policy.session_module, prepared[name]
         );
-        write(&view.join(name), &root, label.as_deref())?;
+        let destination = view.join(name);
+        // When a newly selected LightDM PAM service was previously mirrored as
+        // an ordinary host symlink, remove ONLY that exact mirror symlink
+        // before writing the new managed root file. Any unexpected symlink is
+        // left for `write_as` to refuse.
+        if fs::read_link(&destination)
+            .is_ok_and(|existing| existing == Path::new(SOURCE).join(name))
+        {
+            fs::remove_file(&destination).map_err(|e| e.to_string())?;
+        }
+        write_as(
+            &destination,
+            &root,
+            label.as_deref(),
+            trusted_uid,
+            trusted_gid,
+        )?;
     }
     Ok(())
 }
@@ -1113,5 +1327,259 @@ mod tests {
         assert_eq!(taken.services, observed.services);
         assert_eq!(taken.unit, observed.unit);
         assert!(!taken.blocked);
+    }
+
+    #[test]
+    fn successive_publications_reconcile_changed_service_names_and_keep_guards() {
+        let (root, _guard) = crate::testenv::scratch("lightdm-service-change");
+        let view = root.join("view");
+        let etc_pam = root.join("etc-pam");
+        let vendor_pam = root.join("vendor-pam");
+        fs::create_dir_all(&etc_pam).unwrap();
+        fs::create_dir_all(&vendor_pam).unwrap();
+
+        // SAFETY: geteuid/getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+        for (name, body) in [
+            ("common-auth", "auth required pam_unix.so\n"),
+            (
+                "lightdm",
+                "auth sufficient pam_fprintd.so\n@include common-auth\n",
+            ),
+            ("lightdm-greeter", "auth required pam_permit.so\n"),
+            ("custom-login", "@include common-auth\n"),
+            ("sudo", "auth required pam_unix.so\n"),
+        ] {
+            let p = etc_pam.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Retired service that will later disappear from /etc/pam.d.
+        let old_absent = etc_pam.join("legacy-lightdm");
+        fs::write(&old_absent, "auth required pam_unix.so\n").unwrap();
+        fs::set_permissions(&old_absent, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let first = policy(
+            "lightdm.service",
+            &["lightdm", "lightdm-greeter", "legacy-lightdm"],
+            true,
+        );
+        publish_in(
+            &view,
+            &etc_pam,
+            &vendor_pam,
+            &first,
+            None,
+            false,
+            false,
+            uid,
+            gid,
+        )
+        .expect("first publish");
+
+        assert!(fs::symlink_metadata(view.join("lightdm"))
+            .unwrap()
+            .file_type()
+            .is_file());
+        let first_lightdm_body = fs::read_to_string(view.join("lightdm")).unwrap();
+        assert_eq!(
+            fs::read_link(view.join("custom-login")).unwrap(),
+            Path::new(SOURCE).join("custom-login")
+        );
+        let gen_files_before: Vec<_> = fs::read_dir(&view)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            !gen_files_before.is_empty(),
+            "blocked first publish writes generation copies"
+        );
+
+        // Remove legacy-lightdm from host /etc/pam.d and switch service set to custom-login.
+        fs::remove_file(&old_absent).unwrap();
+        let second = policy(
+            "lightdm.service",
+            &["custom-login", "lightdm-greeter"],
+            true,
+        );
+
+        // When LightDM is NOT confirmed stopped (`allow_retire = false`),
+        // retiring `lightdm` / `legacy-lightdm` must fail closed without
+        // touching the live managed roots or promoting `custom-login`.
+        let live_err = publish_in(
+            &view,
+            &etc_pam,
+            &vendor_pam,
+            &second,
+            Some(&first),
+            false,
+            false,
+            uid,
+            gid,
+        )
+        .expect_err("retiring managed roots while LightDM is not stopped must fail closed");
+        assert!(live_err.contains("not stopped"), "{live_err}");
+        assert!(
+            fs::symlink_metadata(view.join("lightdm"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "live managed root must stay a protected file"
+        );
+        assert_eq!(
+            fs::read_to_string(view.join("lightdm")).unwrap(),
+            first_lightdm_body
+        );
+        assert!(
+            fs::symlink_metadata(view.join("legacy-lightdm"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "retired root must stay untouched while running"
+        );
+        assert_eq!(
+            fs::read_link(view.join("custom-login")).unwrap(),
+            Path::new(SOURCE).join("custom-login"),
+            "view must not partially update on refused retirement"
+        );
+
+        // Once LightDM IS confirmed stopped (`allow_retire = true`), retirement succeeds.
+        publish_in(
+            &view,
+            &etc_pam,
+            &vendor_pam,
+            &second,
+            Some(&first),
+            true,
+            false,
+            uid,
+            gid,
+        )
+        .expect("second publish with changed service names must succeed once stopped");
+
+        // Former managed root `lightdm` is now mirrored to the host source bind.
+        assert_eq!(
+            fs::read_link(view.join("lightdm")).unwrap(),
+            Path::new(SOURCE).join("lightdm")
+        );
+        // Former managed root `legacy-lightdm` absent from /etc/pam.d was cleaned up.
+        assert!(!view.join("legacy-lightdm").exists());
+        // Newly selected service `custom-login` is now a regular managed root file.
+        let custom_meta = fs::symlink_metadata(view.join("custom-login")).unwrap();
+        assert!(custom_meta.file_type().is_file());
+        let custom_text = fs::read_to_string(view.join("custom-login")).unwrap();
+        assert!(
+            custom_text.starts_with(&format!(
+                "session [success=ignore default=die] {}\n",
+                second.session_module
+            )),
+            "{custom_text}"
+        );
+        // Prior generation copies remain intact for any live libpam load.
+        for gen_name in &gen_files_before {
+            assert!(
+                view.join(gen_name).is_file(),
+                "retained generation copy {gen_name:?} must stay",
+            );
+        }
+
+        // Guard 1: an unexpected regular file at an ordinary service name is still refused.
+        fs::remove_file(view.join("sudo")).unwrap();
+        fs::write(view.join("sudo"), "rogue file\n").unwrap();
+        fs::set_permissions(view.join("sudo"), fs::Permissions::from_mode(0o600)).unwrap();
+        let err = publish_in(
+            &view,
+            &etc_pam,
+            &vendor_pam,
+            &second,
+            Some(&second),
+            false,
+            false,
+            uid,
+            gid,
+        )
+        .expect_err("unexpected regular file must still be refused");
+        assert!(err.contains("unexpected entry"), "{err}");
+
+        // Restore sudo mirror and test Guard 2: unexpected symlink at a newly promoted root.
+        fs::remove_file(view.join("sudo")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), view.join("lightdm-other")).unwrap();
+        fs::write(etc_pam.join("lightdm-other"), "auth required pam_unix.so\n").unwrap();
+        fs::set_permissions(
+            etc_pam.join("lightdm-other"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let third = policy("lightdm.service", &["lightdm-other"], false);
+        assert!(
+            publish_in(
+                &view,
+                &etc_pam,
+                &vendor_pam,
+                &third,
+                Some(&second),
+                true,
+                false,
+                uid,
+                gid,
+            )
+            .is_err(),
+            "symlink pointing outside host mirror source must be refused"
+        );
+    }
+
+    #[test]
+    fn prepare_policy_queries_stopped_once_for_retirement_or_relaxation() {
+        let prev = policy("lightdm.service", &["lightdm", "lightdm-greeter"], true);
+
+        // Same services and still blocked: no stopped query needed, allow_retire false.
+        let mut calls = 0usize;
+        let (_, next, allow_retire) = prepare_policy(
+            Some(prev.clone()),
+            policy("lightdm.service", &["lightdm", "lightdm-greeter"], true),
+            |_| {
+                calls += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(next.blocked);
+        assert!(!allow_retire);
+
+        // Service retired while unit is NOT stopped: queried once, allow_retire false, blocked kept.
+        let mut calls = 0usize;
+        let (_, next, allow_retire) = prepare_policy(
+            Some(prev.clone()),
+            policy("lightdm.service", &["custom-login"], false),
+            |unit| {
+                assert_eq!(unit, "lightdm.service");
+                calls += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(next.blocked, "blocked must be carried forward when running");
+        assert!(!allow_retire, "retirement must be denied when running");
+
+        // Service retired while unit IS stopped: queried once, allow_retire true, blocked relaxed.
+        let mut calls = 0usize;
+        let (_, next, allow_retire) = prepare_policy(
+            Some(prev),
+            policy("lightdm.service", &["custom-login"], false),
+            |unit| {
+                assert_eq!(unit, "lightdm.service");
+                calls += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(!next.blocked);
+        assert!(allow_retire);
     }
 }

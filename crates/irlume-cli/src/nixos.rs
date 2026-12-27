@@ -22,6 +22,14 @@ pub(crate) const LOGIN_REFUSAL: &str = "[login] refusing: on NixOS the system co
      the PAM stacks, so irlume does not edit them. Add or remove services under \
      `services.irlume.pam.services` and rebuild (docs/user/NIXOS.md). Nothing was changed.";
 
+/// Machine API error code when an imperative login transaction is invoked on
+/// NixOS.
+pub(crate) const LOGIN_UNSUPPORTED_CODE: &str = "unsupported-platform";
+
+/// Machine API action message for [`LOGIN_UNSUPPORTED_CODE`].
+pub(crate) const LOGIN_UNSUPPORTED_MESSAGE: &str =
+    "NixOS manages PAM declaratively; configure services.irlume.pam.services and rebuild.";
+
 /// Why `irlume login reconcile` has nothing to do on NixOS.
 pub(crate) const RECONCILE_NOTICE: &str = "[login] reconcile: nothing to do on NixOS: the system \
      configuration owns the PAM stacks, and `services.irlume.pam.services` sets irlume's rules \

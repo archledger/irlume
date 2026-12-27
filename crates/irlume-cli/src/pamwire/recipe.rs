@@ -131,6 +131,44 @@ fn written_as_recorded(path: &Path) -> bool {
     })
 }
 
+/// Snapshot the currently recorded recipes at `path`: `None` when the file is
+/// absent or does not parse, `Some(entries)` when present and valid.
+pub(super) fn snapshot_recipes(path: &Path) -> Option<Vec<RecordedRecipe>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_recipes(&text)
+}
+
+/// Restore `path` to an earlier recipe snapshot (`None` or empty removes the
+/// file; `Some(entries)` writes them atomically at mode `0644`).
+///
+/// # Errors
+/// The file could not be written or removed.
+pub(super) fn restore_recipes(
+    path: &Path,
+    entries: Option<&[RecordedRecipe]>,
+) -> Result<(), String> {
+    let Some(entries) = entries.filter(|e| !e.is_empty()) else {
+        return remove_login_recipes_at(path);
+    };
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.service.cmp(&b.service));
+    let mut text = serde_json::to_string(&sorted).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let before = std::fs::read_to_string(path).ok();
+    if before.as_deref() == Some(text.as_str()) && written_as_recorded(path) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    irlume_common::write_atomic_mode(path, text.as_bytes(), 0o644)
+        .and_then(|()| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        })
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 /// Remove the recipe record, as `irlume uninstall` removes irlume's
 /// configuration once no stack is wired.
 ///

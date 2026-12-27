@@ -170,8 +170,9 @@ pub fn available() -> bool {
 
 /// Observe tooling and reader availability within a shared deadline.
 ///
-/// `None` means the reader could not be observed (timeout, execution failure,
-/// invalid output or D-Bus error); it must not be treated as confirmed absence.
+/// `None` means the reader could not be observed (missing `busctl`, timeout,
+/// execution failure, invalid output or D-Bus error); it must not be treated
+/// as confirmed absence.
 pub fn available_until(deadline: std::time::Instant) -> Option<bool> {
     if std::time::Instant::now() >= deadline {
         return None;
@@ -179,9 +180,7 @@ pub fn available_until(deadline: std::time::Instant) -> Option<bool> {
     if !fprintd_present() {
         return Some(false);
     }
-    let Some(busctl) = busctl() else {
-        return Some(false);
-    };
+    let busctl = busctl()?;
     let output = irlume_common::process::output_until(
         helper(busctl).args(["--system", "tree", FPRINT_BUS]),
         deadline,
@@ -248,7 +247,29 @@ fn classify_list(exit_ok: bool, stdout: &str, stderr: &str) -> ListOutcome {
     ListOutcome::Fingers(parse_enrolled_lines(stdout))
 }
 
-/// List the fingers `user` has enrolled with fprintd (empty when none/unavailable).
+/// Why enrollment listing could not establish the current finger set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    /// fprintd answered but has no reader ("No devices available").
+    NoDevice,
+    /// The listing itself failed (stale claim, polkit refusal, daemon error).
+    Error(String),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDevice => f.write_str("fprintd reports no reader"),
+            Self::Error(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ListError {}
+
+/// List the fingers `user` has enrolled with fprintd (lossy convenience helper:
+/// collapses listing failures to empty; use [`list_fingers`], [`has_enrollment`]
+/// or [`free_finger`] when acting on enrollment state).
 pub fn enrolled_fingers(user: &str) -> Vec<String> {
     match list_fingers(user) {
         ListOutcome::Fingers(v) => v,
@@ -308,9 +329,27 @@ fn parse_enrolled_lines(text: &str) -> Vec<String> {
     out
 }
 
-/// True when `user` has at least one enrolled finger.
-pub fn has_enrollment(user: &str) -> bool {
-    !enrolled_fingers(user).is_empty()
+/// Whether `user` has at least one enrolled finger, preserving listing failures
+/// instead of collapsing them to `false`.
+///
+/// # Errors
+/// Returns [`ListError::NoDevice`] when fprintd reports no reader, or
+/// [`ListError::Error`] when `fprintd-list` fails or cannot run.
+pub fn has_enrollment(user: &str) -> Result<bool, ListError> {
+    has_enrollment_from(&list_fingers(user))
+}
+
+/// Pure enrollment check over an already-obtained [`ListOutcome`].
+///
+/// # Errors
+/// Returns [`ListError::NoDevice`] or [`ListError::Error`] when `outcome` is
+/// not [`ListOutcome::Fingers`].
+pub fn has_enrollment_from(outcome: &ListOutcome) -> Result<bool, ListError> {
+    match outcome {
+        ListOutcome::Fingers(v) => Ok(!v.is_empty()),
+        ListOutcome::NoDevice => Err(ListError::NoDevice),
+        ListOutcome::Error(msg) => Err(ListError::Error(msg.clone())),
+    }
 }
 
 /// The ten fprintd finger slots, in offer order.
@@ -327,9 +366,31 @@ pub const FINGERS: [&str; 10] = [
     "left-little-finger",
 ];
 
-/// The first finger slot `user` has NOT enrolled, or `None` when all ten are taken.
-pub fn free_finger(user: &str) -> Option<&'static str> {
-    first_free(&enrolled_fingers(user))
+/// The first finger slot `user` has NOT enrolled, or `Ok(None)` when all ten
+/// are taken.
+///
+/// Preserves [`ListOutcome`] failures so an unavailable reader or failed
+/// listing never falls back to `right-index-finger` and enrolls over an
+/// occupied slot.
+///
+/// # Errors
+/// Returns [`ListError::NoDevice`] when fprintd reports no reader, or
+/// [`ListError::Error`] when `fprintd-list` fails or cannot run.
+pub fn free_finger(user: &str) -> Result<Option<&'static str>, ListError> {
+    free_finger_from(&list_fingers(user))
+}
+
+/// Pure free-slot selection over an already-obtained [`ListOutcome`].
+///
+/// # Errors
+/// Returns [`ListError::NoDevice`] or [`ListError::Error`] when `outcome` is
+/// not [`ListOutcome::Fingers`].
+pub fn free_finger_from(outcome: &ListOutcome) -> Result<Option<&'static str>, ListError> {
+    match outcome {
+        ListOutcome::Fingers(taken) => Ok(first_free(taken)),
+        ListOutcome::NoDevice => Err(ListError::NoDevice),
+        ListOutcome::Error(msg) => Err(ListError::Error(msg.clone())),
+    }
 }
 
 fn first_free(taken: &[String]) -> Option<&'static str> {
@@ -908,6 +969,19 @@ mod tests {
             available_until(std::time::Instant::now() + Duration::from_secs(1)),
             Some(false)
         );
+        // When fprintd tooling exists but busctl is missing, reader presence
+        // cannot be observed and must return None rather than confirmed absence.
+        std::fs::remove_file(ft.dir.join("busctl")).unwrap();
+        assert_eq!(
+            available_until(std::time::Instant::now() + Duration::from_secs(1)),
+            None
+        );
+        // Without fprintd tooling itself, availability is confirmed absent.
+        std::fs::remove_file(ft.dir.join("fprintd-list")).unwrap();
+        assert_eq!(
+            available_until(std::time::Instant::now() + Duration::from_secs(1)),
+            Some(false)
+        );
     }
 
     #[test]
@@ -921,15 +995,19 @@ mod tests {
             list_fingers("tester"),
             ListOutcome::Fingers(vec!["right-index-finger".into()])
         );
-        assert!(has_enrollment("tester"));
-        assert_eq!(free_finger("tester"), Some("left-index-finger"));
+        assert_eq!(has_enrollment("tester"), Ok(true));
+        assert_eq!(free_finger("tester"), Ok(Some("left-index-finger")));
         ft.script("fprintd-list", "echo 'No devices available'");
         assert_eq!(list_fingers("tester"), ListOutcome::NoDevice);
+        assert_eq!(has_enrollment("tester"), Err(ListError::NoDevice));
+        assert_eq!(free_finger("tester"), Err(ListError::NoDevice));
         ft.script(
             "fprintd-list",
             "echo 'failed to claim device: Error.AlreadyInUse' >&2",
         );
         assert!(reader_stuck("tester"));
+        assert!(matches!(has_enrollment("tester"), Err(ListError::Error(_))));
+        assert!(matches!(free_finger("tester"), Err(ListError::Error(_))));
 
         // busctl fakes: device tree, per-device name, bus owner unit.
         ft.script(
@@ -948,6 +1026,62 @@ esac"#,
         // fprintd tooling presence check through the same seam.
         ft.script("fprintd-verify", "exit 0");
         assert!(fprintd_present());
+    }
+
+    #[test]
+    fn listing_failures_never_select_a_slot_or_invoke_enroll() {
+        let ft = FakeTools::new("list-fail-no-enroll");
+        let sentinel = ft.dir.join("enroll-called");
+        ft.script(
+            "fprintd-enroll",
+            &format!(
+                "echo \"$*\" > '{}'\necho 'Enroll result: enroll-completed'",
+                sentinel.display()
+            ),
+        );
+
+        let try_enroll = |user: &str| -> Result<Option<EnrollOutcome>, ListError> {
+            let Some(slot) = free_finger(user)? else {
+                return Ok(None);
+            };
+            Ok(Some(enroll_finger(user, slot)))
+        };
+
+        // Unavailable reader must return NoDevice without invoking fprintd-enroll.
+        ft.script("fprintd-list", "echo 'No devices available'");
+        assert_eq!(try_enroll("tester"), Err(ListError::NoDevice));
+        assert!(!sentinel.exists(), "enroll must not run when no reader");
+
+        // Claim conflict must return Error without invoking fprintd-enroll.
+        ft.script(
+            "fprintd-list",
+            "echo 'failed to claim device: Error.AlreadyInUse' >&2\nexit 1",
+        );
+        assert!(matches!(
+            try_enroll("tester"),
+            Err(ListError::Error(ref msg)) if msg.contains("claimed")
+        ));
+        assert!(!sentinel.exists(), "enroll must not run on claim error");
+
+        // Non-zero exit from fprintd-list must return Error without invoking fprintd-enroll.
+        ft.script("fprintd-list", "echo 'daemon fault' >&2\nexit 1");
+        assert!(matches!(
+            try_enroll("tester"),
+            Err(ListError::Error(ref msg)) if msg.contains("daemon fault")
+        ));
+        assert!(!sentinel.exists(), "enroll must not run on list error");
+
+        // Successful listing with one occupied slot enrolls the next free slot.
+        ft.script(
+            "fprintd-list",
+            "echo 'Fingerprints for user tester:'\necho ' - #0: right-index-finger'",
+        );
+        assert_eq!(try_enroll("tester"), Ok(Some(EnrollOutcome::Enrolled)));
+        let args = std::fs::read_to_string(&sentinel).expect("enroll invoked");
+        assert!(
+            args.contains("-f left-index-finger tester"),
+            "must skip occupied slot: {args}"
+        );
     }
 
     #[test]

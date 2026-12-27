@@ -421,7 +421,7 @@ fn insert_verify_stanza(content: &str, stanza: &str) -> (String, bool) {
 /// the password (legacy daemons produced that decline from a head shake;
 /// current daemons cancel only via the wire's explicit-cancel arm). Migration of an
 /// older plain-`sufficient` install to the abort=die control is handled UPSTREAM by
-/// [`super::wire_service`], which strips every irlume line with [`unwire_lines`] and
+/// [`super::wire_service_with`], which strips every irlume line with [`unwire_lines`] and
 /// then calls this on the clean base, so this only ever INSERTS (in an override
 /// with an administrator's lines above the anchor, `overrides.rs` then puts the
 /// new stanza in the old one's place instead of above those lines). There is

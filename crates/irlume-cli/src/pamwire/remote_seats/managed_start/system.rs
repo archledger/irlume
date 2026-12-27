@@ -116,7 +116,10 @@ impl Source for SystemSource {
 }
 
 pub(crate) fn systemctl_show(unit: &str) -> Result<String, String> {
-    let mut command = Command::new("systemctl");
+    let systemctl = irlume_common::platform::SystemCommand::Systemctl
+        .path()
+        .ok_or_else(|| format!("systemctl show {unit}: systemctl not found"))?;
+    let mut command = Command::new(systemctl);
     command.args(["show", unit, "--no-pager"]);
     for property in PROPERTIES {
         command.args(["-p", property]);
@@ -132,7 +135,10 @@ pub(crate) fn systemctl_show(unit: &str) -> Result<String, String> {
 /// `systemctl show` for the producer's launch sample: state, sub-state,
 /// identity, `Type=` and `BusName=` together, bounded like every query.
 pub(crate) fn systemctl_show_launch(unit: &str) -> Result<String, String> {
-    let mut command = Command::new("systemctl");
+    let systemctl = irlume_common::platform::SystemCommand::Systemctl
+        .path()
+        .ok_or_else(|| format!("systemctl show {unit}: systemctl not found"))?;
+    let mut command = Command::new(systemctl);
     command.args(["show", unit, "--no-pager"]);
     for property in super::producer::LAUNCH_PROPERTIES {
         command.args(["-p", property]);

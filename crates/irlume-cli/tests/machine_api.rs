@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
+#[expect(
+    dead_code,
+    reason = "machine_api uses a subset of the shared namespace support helpers"
+)]
+mod support;
+
 use serde_json::Value;
 use std::process::Command;
 
@@ -713,7 +719,8 @@ fn login_status_json_lists_every_surface_by_service_name() {
     let surfaces = document["data"]["surfaces"]
         .as_array()
         .expect("surfaces must be an array");
-    // Public API: this list may grow, but an id is never renamed or reused.
+    // Public API: static services always appear, and the single `lock-screen`
+    // entry matches the desktop lock service selected for this host.
     for required in [
         "gdm-password",
         "sddm",
@@ -721,8 +728,8 @@ fn login_status_json_lists_every_surface_by_service_name() {
         "plasmalogin",
         "cosmic-greeter",
         "greetd",
+        "ly",
         "gdm-fingerprint",
-        "kde",
         "sudo",
         "polkit-1",
     ] {
@@ -731,6 +738,26 @@ fn login_status_json_lists_every_surface_by_service_name() {
             "surface `{required}` is missing from the array"
         );
     }
+    let expected_lock = if std::path::Path::new("/usr/share/omarchy").exists() {
+        "omarchy-lock-password"
+    } else if std::path::Path::new("/etc/pam.d/cinnamon-screensaver").exists() {
+        "cinnamon-screensaver"
+    } else {
+        "kde"
+    };
+    let lock_surfaces: Vec<&Value> = surfaces
+        .iter()
+        .filter(|s| s["role"] == "lock-screen")
+        .collect();
+    assert_eq!(
+        lock_surfaces.len(),
+        1,
+        "expected exactly one lock-screen surface: {lock_surfaces:?}"
+    );
+    assert_eq!(
+        lock_surfaces[0]["id"], expected_lock,
+        "lock-screen surface must match the detected desktop environment"
+    );
 
     for surface in surfaces {
         assert!(surface["present"].is_boolean(), "{surface}");
@@ -928,10 +955,11 @@ fn login_plan_answers_for_both_actions() {
                 }
             }
         }
-        // requires_root must agree with the write count rather than being an
-        // independent claim a consumer could act on wrongly.
+        // `login apply` unconditionally requires root for the PAM lock,
+        // root-only transaction store, marker, and recipes, even when `writes`
+        // is 0.
         let writes = document["data"]["writes"].as_u64().expect("writes");
-        assert_eq!(document["data"]["requires_root"], writes > 0);
+        assert_eq!(document["data"]["requires_root"], serde_json::json!(true));
         let counted = changes
             .iter()
             .filter(|c| c["writes"] == serde_json::json!(true))
@@ -2846,4 +2874,690 @@ fn camera_diagnostics_rejects_contract_value_injection_and_equals_contract_consi
     let valid_doc: Value = serde_json::from_slice(&valid.stdout).expect("valid JSON");
     assert_eq!(valid_doc["command"], "camera.diagnostics");
     assert_eq!(valid_doc["error"]["code"], "daemon-unavailable");
+}
+
+struct MachineLoginFixture {
+    root: std::path::PathBuf,
+    etc_pam: std::path::PathBuf,
+    vendor_pam: std::path::PathBuf,
+    etc_irlume: std::path::PathBuf,
+    sock: std::path::PathBuf,
+    os_release: std::path::PathBuf,
+    tools: Vec<&'static str>,
+}
+
+impl MachineLoginFixture {
+    const SDDM_STOCK: &'static str = "auth required pam_nologin.so\nauth include system-auth\naccount include system-auth\nsession include system-auth\n";
+    const SYSTEM_AUTH: &'static str = "auth required pam_unix.so\naccount required pam_permit.so\nsession optional pam_permit.so\n";
+
+    fn new(tag: &str) -> Self {
+        use std::io::{BufRead as _, Write as _};
+        let nonce: u64 = rand::random();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-machine-{tag}-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let etc_pam = root.join("etc-pam");
+        let vendor_pam = root.join("vendor-pam");
+        let etc_irlume = root.join("etc-irlume");
+        for dir in [
+            root.join("work"),
+            root.join("bin"),
+            root.join("cfg"),
+            root.join("state"),
+            root.join("keyring"),
+            etc_pam.clone(),
+            vendor_pam.clone(),
+            etc_irlume.clone(),
+        ] {
+            std::fs::create_dir_all(&dir).expect("create sandbox dir");
+        }
+        let os_release = root.join("os-release");
+        std::fs::write(&os_release, "NAME=\"Arch Linux\"\nID=arch\n").expect("os-release");
+        std::fs::write(etc_pam.join("system-auth"), Self::SYSTEM_AUTH).expect("system-auth");
+        std::fs::write(etc_pam.join("sddm"), Self::SDDM_STOCK).expect("sddm");
+
+        let mut fixture = Self {
+            root: root.clone(),
+            etc_pam,
+            vendor_pam,
+            etc_irlume,
+            sock: root.join("daemon.sock"),
+            os_release,
+            tools: Vec::new(),
+        };
+        fixture.fake_tool("semodule", "exit 0");
+        fixture.fake_tool("systemctl", "exit 0");
+        fixture.fake_tool("restorecon", "exit 0");
+        fixture.fake_tool("fprintd-list", "exit 0");
+        fixture.fake_tool("fprintd-verify", "exit 0");
+        fixture.fake_tool("busctl", "exit 1");
+
+        // Serve a healthy secure-tier IR+RGB daemon on the fixture socket so
+        // `wants().face_login` is true and `reconcile` can run cleanly.
+        let listener = std::os::unix::net::UnixListener::bind(&fixture.sock).expect("bind sock");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<irlume_common::Request>(&line) else {
+                    continue;
+                };
+                let resp = match req {
+                    irlume_common::Request::Health => irlume_common::Response::Health {
+                        tier: "secure".into(),
+                        rgb_dev: Some("/dev/video91".into()),
+                        ir_dev: Some("/dev/video92".into()),
+                        mesh: true,
+                        adapter: false,
+                        rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+                        ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        apparmor: None,
+                        split_trust: None,
+                        model_cache: None,
+                        capture_blocked: None,
+                    },
+                    _ => irlume_common::Response::Error("unexpected request".into()),
+                };
+                let mut reply = serde_json::to_string(&resp).expect("serialize reply");
+                reply.push('\n');
+                let _ = (&stream).write_all(reply.as_bytes());
+            }
+        });
+        fixture
+    }
+
+    fn fake_tool(&mut self, name: &'static str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.root.join("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake tool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if !self.tools.contains(&name) {
+            self.tools.push(name);
+        }
+    }
+
+    fn run(&self, args: &[&str], extra_binds: &[(&std::path::Path, &str)]) -> std::process::Output {
+        let mut binds = vec![
+            (self.etc_pam.as_path(), "/etc/pam.d"),
+            (self.vendor_pam.as_path(), "/usr/lib/pam.d"),
+            (self.etc_irlume.as_path(), "/etc/irlume"),
+        ];
+        binds.extend_from_slice(extra_binds);
+        support::isolated_root_command(
+            &self.root,
+            env!("CARGO_BIN_EXE_irlume"),
+            args,
+            &self.tools,
+            &[
+                "/etc/pam.d",
+                "/usr/lib/pam.d",
+                "/etc/systemd/system.control",
+                "/etc/systemd/system",
+                "/etc/systemd/system.attached",
+                "/usr/local/lib/systemd/system",
+                "/usr/lib/systemd/system",
+                "/usr/share/omarchy",
+            ],
+            &binds,
+        )
+        .env("IRLUME_SOCKET", &self.sock)
+        .env("IRLUME_OS_RELEASE", &self.os_release)
+        .env("IRLUME_PAM_LOCK", self.root.join("pam-lock/pam.lock"))
+        .output()
+        .expect("run isolated irlume")
+    }
+}
+
+impl Drop for MachineLoginFixture {
+    fn drop(&mut self) {
+        support::cleanup_sandbox(&self.root);
+    }
+}
+
+/// `[T5-P2-06]`: `login status --json` selects the desktop's single `lock-screen`
+/// surface dynamically across KDE fallback, Cinnamon, and Omarchy.
+#[test]
+fn login_status_json_selects_dynamic_lock_screen_surface_by_desktop() {
+    let fixture = MachineLoginFixture::new("lock-desktops");
+
+    let lock_id = |extra_binds: &[(&std::path::Path, &str)]| -> String {
+        let out = fixture.run(&["login", "status", "--json"], extra_binds);
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        let locks: Vec<&Value> = doc["data"]["surfaces"]
+            .as_array()
+            .expect("surfaces")
+            .iter()
+            .filter(|s| s["role"] == "lock-screen")
+            .collect();
+        assert_eq!(locks.len(), 1, "exactly one lock-screen surface: {locks:?}");
+        locks[0]["id"].as_str().expect("id").to_string()
+    };
+
+    // 1. Default (neither Omarchy nor Cinnamon): `kde`.
+    assert_eq!(lock_id(&[]), "kde");
+
+    // 2. Cinnamon lock PAM present: `cinnamon-screensaver`.
+    std::fs::write(
+        fixture.etc_pam.join("cinnamon-screensaver"),
+        "auth include common-auth\n",
+    )
+    .expect("cinnamon");
+    assert_eq!(lock_id(&[]), "cinnamon-screensaver");
+
+    // 3. Omarchy directory present takes precedence: `omarchy-lock-password`.
+    let omarchy_dir = fixture.root.join("omarchy-share");
+    std::fs::create_dir_all(&omarchy_dir).expect("omarchy dir");
+    assert_eq!(
+        lock_id(&[(omarchy_dir.as_path(), "/usr/share/omarchy")]),
+        "omarchy-lock-password"
+    );
+}
+
+/// `[T5-P2-01]`: a zero-write plan still reports `requires_root: true`, matching
+/// `login apply`'s actual non-root `not-authorized` refusal.
+#[test]
+fn login_plan_zero_write_requires_root_matches_non_root_apply_refusal() {
+    let fixture = MachineLoginFixture::new("zero-write-root");
+    // Unwired fixture: `disable` plans zero writes, yet still requires root.
+    let plan_out = fixture.run(&["login", "plan", "--action", "disable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    assert!(plan_out.stderr.is_empty());
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("valid JSON");
+    assert_eq!(plan["data"]["writes"], 0);
+    assert_eq!(plan["data"]["requires_root"], true);
+
+    // As a non-root caller, applying a zero-write plan must fail `not-authorized`
+    // (skip only if tests are actually running as uid 0).
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if !is_root {
+        let host_plan_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["login", "plan", "--action", "disable", "--json"])
+            .output()
+            .expect("host plan");
+        assert!(host_plan_out.status.success());
+        let host_plan: Value = serde_json::from_slice(&host_plan_out.stdout).expect("valid JSON");
+        assert_eq!(host_plan["data"]["requires_root"], true);
+        let plan_id = host_plan["data"]["plan_id"].as_str().expect("plan_id");
+        let apply_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args([
+                "login",
+                "apply",
+                "--action",
+                "disable",
+                "--plan-id",
+                plan_id,
+                "--json",
+            ])
+            .output()
+            .expect("non-root apply");
+        assert_eq!(apply_out.status.code(), Some(1));
+        assert!(apply_out.stderr.is_empty());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("valid JSON");
+        assert_eq!(apply_doc["ok"], false);
+        assert_eq!(apply_doc["error"]["code"], "not-authorized");
+    }
+}
+
+/// `[T5-P1-03]`: imperative machine login transactions (`plan`, `apply`,
+/// `rollback`) refuse on NixOS with `unsupported-platform`, while read-only
+/// `login status` and `login verify` stay available.
+#[test]
+fn login_transactions_refuse_on_nixos_while_read_only_commands_succeed() {
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-machine-nixos-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let os_release = dir.join("os-release");
+    let lock_path = dir.join("pam.lock");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::write(&os_release, "NAME=NixOS\nID=nixos\nVERSION_ID=\"25.11\"\n")
+        .expect("os-release");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(args)
+            .env("IRLUME_OS_RELEASE", &os_release)
+            .env("IRLUME_PAM_LOCK", &lock_path)
+            .env("IRLUME_STATE_DIR", &state_dir)
+            .output()
+            .expect("run irlume")
+    };
+
+    let fake_id = "0123456789abcdef0123456789abcdef";
+    for (args, expected_cmd) in [
+        (
+            vec!["login", "plan", "--action", "enable", "--json"],
+            "login.plan",
+        ),
+        (
+            vec!["login", "plan", "--action", "disable", "--json"],
+            "login.plan",
+        ),
+        (
+            vec![
+                "login",
+                "apply",
+                "--action",
+                "enable",
+                "--plan-id",
+                fake_id,
+                "--json",
+            ],
+            "login.apply",
+        ),
+        (
+            vec!["login", "rollback", "--transaction-id", fake_id, "--json"],
+            "login.rollback",
+        ),
+        (
+            vec![
+                "login",
+                "rollback",
+                "--transaction-id",
+                fake_id,
+                "--apply",
+                "--json",
+            ],
+            "login.rollback",
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "args={args:?} out={out:?}");
+        assert!(out.stderr.is_empty(), "args={args:?} stderr not empty");
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["command"], expected_cmd);
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "unsupported-platform");
+        assert_eq!(doc["error"]["retryable"], false);
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("NixOS")),
+            "{doc}"
+        );
+    }
+    assert!(
+        !lock_path.exists(),
+        "NixOS refusal must happen before acquiring the PAM lock"
+    );
+
+    // Read-only `login status` and `login verify` still operate on NixOS.
+    let status_out = run(&["login", "status", "--json"]);
+    assert!(status_out.status.success(), "{status_out:?}");
+    assert!(status_out.stderr.is_empty());
+    let status_doc: Value = serde_json::from_slice(&status_out.stdout).expect("valid JSON");
+    assert_eq!(status_doc["ok"], true);
+
+    let verify_out = run(&["login", "verify", "--transaction-id", fake_id, "--json"]);
+    assert_eq!(verify_out.status.code(), Some(1));
+    assert!(verify_out.stderr.is_empty());
+    let verify_doc: Value = serde_json::from_slice(&verify_out.stdout).expect("valid JSON");
+    assert_eq!(
+        verify_doc["error"]["code"], "not-found",
+        "verify must not refuse as unsupported-platform on NixOS"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `[T5-P2-02]`: dry-run `login rollback --json` consults `.progress` and omits
+/// surfaces whose live and sidecar halves are already restored.
+#[test]
+fn login_rollback_dry_run_omits_already_restored_surfaces() {
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-machine-rb-dryrun-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let tx_dir = dir.join("state/login-transactions");
+    std::fs::create_dir_all(&tx_dir).expect("tx dir");
+    let first = dir.join("sddm");
+    let second = dir.join("kde");
+    std::fs::write(&first, "before\n").expect("first");
+    std::fs::write(&second, "wired\n").expect("second");
+
+    use sha2::{Digest as _, Sha256};
+    let wired_digest: String = Sha256::digest(b"wired\n")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let tx_id = "abcdef0123456789abcdef0123456789";
+    let tx = serde_json::json!({
+        "id": tx_id,
+        "schema_version": 2,
+        "status": "applied",
+        "action": "enable",
+        "plan_id": "f".repeat(32),
+        "engine_version": "0.18.0",
+        "surfaces": [
+            {
+                "id": "sddm",
+                "path": first.display().to_string(),
+                "change": "wire",
+                "before": "before\n",
+                "after_sha256": wired_digest,
+            },
+            {
+                "id": "kde",
+                "path": second.display().to_string(),
+                "change": "wire",
+                "before": "before\n",
+                "after_sha256": wired_digest,
+            }
+        ]
+    });
+    std::fs::write(
+        tx_dir.join(format!("{tx_id}.json")),
+        serde_json::to_vec(&tx).unwrap(),
+    )
+    .expect("tx json");
+    let progress = serde_json::json!({
+        "started": ["sddm", "sddm\u{0}sidecar"],
+        "done": ["sddm", "sddm\u{0}sidecar"]
+    });
+    std::fs::write(
+        tx_dir.join(format!("{tx_id}.progress")),
+        serde_json::to_vec(&progress).unwrap(),
+    )
+    .expect("progress");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["login", "rollback", "--transaction-id", tx_id, "--json"])
+        .env("IRLUME_STATE_DIR", dir.join("state"))
+        .output()
+        .expect("run rollback preview");
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["applied"], false);
+    assert_eq!(doc["data"]["would_restore"], serde_json::json!(["kde"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `[T5-P1-01]` + `[T5-P1-04]`: full machine `plan -> apply -> verify -> rollback -> reconcile`
+/// lifecycle proves machine apply writes `login-recipes.json` and `login.wired`,
+/// and rolling back removes both so a subsequent `login reconcile` leaves the
+/// stacks unwired instead of silently re-wiring them.
+#[test]
+fn login_machine_enable_persists_recipes_and_rollback_disarms_marker_for_reconcile() {
+    let fixture = MachineLoginFixture::new("lifecycle");
+    let marker_path = fixture.root.join("state/login.wired");
+    let recipes_path = fixture.etc_irlume.join("login-recipes.json");
+    assert!(!marker_path.exists());
+    assert!(!recipes_path.exists());
+
+    // 1. Plan enable.
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    assert!(plan_out.stderr.is_empty());
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+    assert!(plan["data"]["writes"].as_u64().unwrap() >= 1);
+
+    // 2. Apply enable.
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    assert!(apply_out.stderr.is_empty(), "{apply_out:?}");
+    let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(apply_doc["ok"], true);
+    let tx_id = apply_doc["data"]["transaction_id"]
+        .as_str()
+        .expect("transaction_id");
+
+    // Stack is wired, self-heal marker is armed, and login-recipes.json matches sddm.
+    let wired_sddm = std::fs::read_to_string(fixture.etc_pam.join("sddm")).expect("read sddm");
+    assert!(wired_sddm.contains("pam_irlume.so"), "{wired_sddm}");
+    assert!(marker_path.is_file(), "login.wired must be armed on enable");
+    let recipes: Value =
+        serde_json::from_str(&std::fs::read_to_string(&recipes_path).expect("recipes file"))
+            .expect("valid recipes json");
+    assert_eq!(
+        recipes,
+        serde_json::json!([
+            { "service": "sddm", "face": true, "keyring": false, "ondemand": true }
+        ])
+    );
+
+    // 3. Verify reports no drift and rollback available.
+    let verify_out = fixture.run(
+        &["login", "verify", "--transaction-id", tx_id, "--json"],
+        &[],
+    );
+    assert!(verify_out.status.success(), "{verify_out:?}");
+    assert!(verify_out.stderr.is_empty());
+    let verify_doc: Value = serde_json::from_slice(&verify_out.stdout).expect("verify json");
+    assert_eq!(verify_doc["data"]["drifted"], 0);
+    assert_eq!(verify_doc["data"]["rollback_available"], true);
+
+    // 4. Rollback --apply restores sddm, removes backup, disarms login.wired, and removes recipes.
+    let rb_out = fixture.run(
+        &[
+            "login",
+            "rollback",
+            "--transaction-id",
+            tx_id,
+            "--apply",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(rb_out.status.success(), "{rb_out:?}");
+    assert!(rb_out.stderr.is_empty(), "{rb_out:?}");
+    let rb_doc: Value = serde_json::from_slice(&rb_out.stdout).expect("rollback json");
+    assert_eq!(rb_doc["ok"], true);
+    assert_eq!(rb_doc["data"]["applied"], true);
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK
+    );
+    assert!(!fixture.etc_pam.join("sddm.pre-irlume").exists());
+    assert!(
+        !marker_path.exists(),
+        "rollback of enable must remove login.wired"
+    );
+    assert!(
+        !recipes_path.exists(),
+        "rollback of enable must remove newly written login-recipes.json"
+    );
+
+    // 5. Reconcile afterwards must leave the stacks unwired and login.wired absent.
+    let rec_out = fixture.run(&["login", "reconcile"], &[]);
+    assert!(rec_out.status.success(), "{rec_out:?}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "reconcile must not re-wire stacks after an enable rollback"
+    );
+    assert!(!marker_path.exists());
+}
+
+/// `[T5-P1-05]`: machine `login plan` and `login apply` stay silent on stderr
+/// even when an existing `.pre-irlume` backup differs from the current stack.
+#[test]
+fn login_machine_plan_and_apply_keep_stderr_empty_with_differing_backup() {
+    let fixture = MachineLoginFixture::new("silent-backup");
+    // Pre-existing differing .pre-irlume backup triggers the human stderr notice
+    // unless `silent: true` is propagated through both plan and apply.
+    std::fs::write(
+        fixture.etc_pam.join("sddm.pre-irlume"),
+        "auth required pam_unix.so\n",
+    )
+    .expect("backup");
+
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    assert!(
+        plan_out.stderr.is_empty(),
+        "login plan must keep stderr empty: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    assert!(
+        apply_out.stderr.is_empty(),
+        "login apply must keep stderr empty: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+}
+
+/// `[T5-P1-04]`: if `login-recipes.json` cannot be persisted during machine
+/// `login apply`, the failure is reported cleanly via the JSON envelope with
+/// empty stderr and a rollbackable `transaction_id`.
+#[test]
+fn login_machine_apply_reports_unwritable_recipes_via_json_envelope() {
+    let fixture = MachineLoginFixture::new("unwritable-recipes");
+    // Planting a directory at `/etc/irlume/login-recipes.json` makes recipe
+    // persistence fail cleanly even as root inside the sandbox.
+    std::fs::create_dir_all(fixture.etc_irlume.join("login-recipes.json")).expect("blocker dir");
+
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success());
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(apply_out.status.code(), Some(1));
+    assert!(apply_out.stderr.is_empty(), "{apply_out:?}");
+    let doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "operation-failed");
+    assert!(
+        doc["transaction_id"]
+            .as_str()
+            .is_some_and(|s| s.len() == 32),
+        "failure envelope must carry rollbackable transaction_id: {doc}"
+    );
+}
+
+/// `[T5-P0-01]`: machine `login apply` refuses before writing any PAM file when
+/// a pre-existing `.pre-irlume` backup contains non-UTF-8 bytes, preserving both
+/// the PAM file and the raw backup bytes.
+#[test]
+fn login_machine_apply_refuses_non_utf8_pre_existing_backup_before_writing() {
+    let fixture = MachineLoginFixture::new("non-utf8-backup");
+    let raw_backup = b"# non-utf8 backup \xff\xfe\xfd\nauth required pam_unix.so\n";
+    let backup_path = fixture.etc_pam.join("sddm.pre-irlume");
+    std::fs::write(&backup_path, raw_backup).expect("raw backup");
+
+    let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    assert!(plan_out.stderr.is_empty());
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = fixture.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(apply_out.status.code(), Some(1));
+    assert!(apply_out.stderr.is_empty());
+    let doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "operation-failed");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "PAM file must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(&backup_path).unwrap(),
+        raw_backup,
+        "non-UTF-8 backup must remain untouched"
+    );
+}
+
+/// `[T5-P2-04]` + `[T5-P2-05]`: published schema keeps `authTestGuidanceData`
+/// open to additive fields and defines command-specific payloads for
+/// `login.verify` and `login.rollback`.
+#[test]
+fn published_schema_allows_open_guidance_and_defines_verify_and_rollback() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/machine-api-v1.schema.json"
+    ))
+    .expect("read schema");
+    let schema: Value = serde_json::from_str(&raw).expect("valid JSON schema");
+    assert!(
+        schema["$defs"]["authTestGuidanceData"]
+            .get("additionalProperties")
+            .is_none(),
+        "authTestGuidanceData must remain open in the published schema"
+    );
+    let all_of = schema["allOf"].as_array().expect("root allOf");
+    for (cmd, def_ref) in [
+        ("login.verify", "#/$defs/loginVerifyData"),
+        ("login.rollback", "#/$defs/loginRollbackData"),
+    ] {
+        assert!(
+            all_of.iter().any(|branch| {
+                branch["if"]["properties"]["command"]["const"] == cmd
+                    && branch["then"]["properties"]["data"]["$ref"] == def_ref
+            }),
+            "missing root allOf dispatch for {cmd} -> {def_ref}"
+        );
+    }
+    assert!(schema["$defs"]["loginVerifyData"].is_object());
+    assert!(schema["$defs"]["loginRollbackData"]["if"].is_object());
+    assert!(schema["$defs"]["loginRollbackData"]["then"].is_object());
+    assert!(schema["$defs"]["loginRollbackData"]["else"].is_object());
 }

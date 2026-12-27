@@ -122,6 +122,39 @@ pub(crate) fn file_metadata(path: &Path) -> Option<(u32, u32, u32)> {
     Some((meta.mode() & 0o7777, meta.uid(), meta.gid()))
 }
 
+/// What `login.wired` held before a transaction ran.
+///
+/// Recorded so rollback restores the self-heal marker under the PAM lock
+/// instead of leaving reconcile armed after rolling back an enable (or
+/// disarmed after rolling back a disable). `Option::None` on [`Transaction`]
+/// means the record predates this field and rollback leaves the marker alone.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub(crate) enum WiredMarkerBefore {
+    Absent,
+    Present {
+        sudo: bool,
+        polkit: bool,
+        lock: bool,
+        #[serde(default)]
+        face_lock_intent: bool,
+    },
+}
+
+/// What `/etc/irlume/login-recipes.json` held before a transaction ran.
+///
+/// Recorded so rollback restores the LiteRT admission recipe file alongside
+/// the PAM stacks. `Option::None` on [`Transaction`] means the record predates
+/// this field.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub(crate) enum LoginRecipesBefore {
+    Absent,
+    Present {
+        entries: Vec<crate::pamwire::RecordedRecipe>,
+    },
+}
+
 /// What one `login apply` did.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Transaction {
@@ -156,6 +189,14 @@ pub(crate) struct Transaction {
     /// is still readable, but the difference is worth surfacing.
     pub(crate) engine_version: String,
     pub(crate) surfaces: Vec<SurfaceRecord>,
+    /// Original `login.wired` self-heal marker state before this transaction.
+    /// Absent on records written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wired_marker_before: Option<WiredMarkerBefore>,
+    /// Original `login-recipes.json` state before this transaction.
+    /// Absent on records written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_recipes_before: Option<LoginRecipesBefore>,
 }
 
 /// How far a transaction got before the process stopped writing.
@@ -731,10 +772,24 @@ mod tests {
                 Some("old\n"),
                 "deadbeef",
             )],
+            wired_marker_before: Some(WiredMarkerBefore::Absent),
+            login_recipes_before: Some(LoginRecipesBefore::Absent),
         };
         let path = tx.save().expect("save");
         assert!(path.exists());
         assert_eq!(Transaction::load(&tx.id).expect("load"), tx);
+
+        // Existing transaction JSON files written without wired_marker_before
+        // or login_recipes_before still load cleanly with both defaulted to None.
+        let legacy_id = "fedcba9876543210fedcba9876543210";
+        let legacy_json = format!(
+            r#"{{"id":"{legacy_id}","schema_version":{SCHEMA_VERSION},"status":"applied","action":"enable","plan_id":"{}","engine_version":"0.20.0","surfaces":[]}}"#,
+            "a".repeat(32)
+        );
+        std::fs::write(store_dir().join(format!("{legacy_id}.json")), legacy_json).unwrap();
+        let loaded = Transaction::load(legacy_id).expect("legacy load");
+        assert_eq!(loaded.wired_marker_before, None);
+        assert_eq!(loaded.login_recipes_before, None);
     }
 
     /// Confirming a transaction must never be able to destroy the record that
@@ -775,6 +830,8 @@ mod tests {
             plan_id: "1".repeat(32),
             engine_version: "0.0.0".into(),
             surfaces: vec![record(&greeter, Some("the original\n"), "deadbeef")],
+            wired_marker_before: None,
+            login_recipes_before: None,
         };
         tx.surfaces[0].sidecar = Some(SidecarRecord {
             path: sidecar.display().to_string(),
@@ -915,6 +972,8 @@ mod tests {
             plan_id: "1".repeat(32),
             engine_version: "0.0.0".into(),
             surfaces: vec![record(&greeter, Some("the original\n"), "deadbeef")],
+            wired_marker_before: None,
+            login_recipes_before: None,
         };
 
         let dir = snapshot_before_rollback(&tx).expect("first snapshot");
@@ -1011,6 +1070,8 @@ mod tests {
                 Some("the only copy of what was there before\n"),
                 "deadbeef",
             )],
+            wired_marker_before: None,
+            login_recipes_before: None,
         };
         let path = tx.save().expect("save prepared");
         let prepared_inode = std::fs::metadata(&path).expect("stat").ino();
@@ -1056,6 +1117,8 @@ mod tests {
             plan_id: "0".repeat(32),
             engine_version: "0.0.0".into(),
             surfaces: vec![],
+            wired_marker_before: None,
+            login_recipes_before: None,
         };
         let path = tx.save().expect("save");
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;

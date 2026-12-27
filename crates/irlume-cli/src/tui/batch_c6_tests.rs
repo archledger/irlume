@@ -1634,6 +1634,7 @@ fn d4_reconnect_cancels_parked_enrollment_on_navigation_or_interaction() {
     //    hijacks the active screen or starts capture.
     app.enter_screen(SC_WELCOME);
     assert!(app.resume_enroll.is_none());
+    drain_loads(&mut app);
     let (tx, rx) = mpsc::channel();
     app.freshness.cycle_mut(Worker::Reconnect).begin();
     app.reconnect_load = Some(rx);
@@ -1756,6 +1757,7 @@ fn d4_enrollment_result_suppresses_hidden_faces_actions_and_permits_navigation()
     app.on_key(KeyCode::Char('h'));
     assert_eq!(app.screen, SC_WELCOME);
     assert!(app.enrollment_result.is_none());
+    drain_loads(&mut app);
 
     // 3. Enter and Esc dismiss the result in place; q quits.
     let mut app_enter = make_result_app();
@@ -1863,6 +1865,7 @@ fn d4_diagnostics_context_menu_binds_stable_check_identity_across_refresh() {
         app.page_context_menu.is_none(),
         "reconcile must dismiss Diagnostics context menu when bound check is filtered out"
     );
+    drain_loads(&mut app);
 }
 
 #[test]
@@ -2314,6 +2317,7 @@ fn d4_faces_uses_recognizer_aware_30_scan_cap_everywhere() {
             .any(|i| i.label.contains("30-scan cap")),
         "30 active scans must show (at 30-scan cap) in context menu"
     );
+    drain_loads(&mut app);
 }
 
 #[test]
@@ -2466,10 +2470,14 @@ fn d4_f6_action_focus_clears_on_navigation_and_screen_changing_dispatch() {
     app.on_key(KeyCode::Char('1'));
     assert_eq!(app.screen, SC_WELCOME);
     assert!(app.action_focus.is_none());
+    drain_loads(&mut app);
 
     app.on_key(KeyCode::Char('2'));
     assert_eq!(app.screen, SC_PROFILES);
     assert!(app.action_focus.is_none());
+    drain_loads(&mut app);
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["s1"])];
     app.confirm = None;
     app.on_key(KeyCode::Enter);
     assert!(
@@ -2479,6 +2487,7 @@ fn d4_f6_action_focus_clears_on_navigation_and_screen_changing_dispatch() {
 
     // 2. Activating an F6 action that transitions screens must not restore stale focus.
     app.enter_screen(SC_CAMERAS);
+    drain_loads(&mut app);
     assert!(
         app.screen_actions().iter().any(|(k, _)| *k == "o"),
         "Camera Controls action on Cameras"
@@ -2490,6 +2499,7 @@ fn d4_f6_action_focus_clears_on_navigation_and_screen_changing_dispatch() {
         app.action_focus.is_none(),
         "screen-changing F6 dispatch must not restore action_focus on the destination screen"
     );
+    drain_loads(&mut app);
 }
 
 #[test]

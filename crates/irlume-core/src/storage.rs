@@ -413,7 +413,14 @@ impl FaceProfile {
         cov
     }
 
-    fn has_untagged_ir_in(&self, space: &str) -> bool {
+    /// Whether any scan in `space` carries an IR embedding without `ir_space`
+    /// provenance (`ir.is_some()` and `ir_space.is_none()`).
+    ///
+    /// ADR-0004 provenance guard: when true for a recognizer space, cached or
+    /// derived IR calibrations for that space are withheld without mutating
+    /// stored scans.
+    #[must_use]
+    pub fn has_untagged_ir_in(&self, space: &str) -> bool {
         self.scans.iter().any(|s| {
             s.ir.is_some()
                 && s.ir_space.is_none()

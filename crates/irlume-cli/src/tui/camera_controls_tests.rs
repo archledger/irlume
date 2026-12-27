@@ -139,6 +139,7 @@ fn camera_controls_renders_all_registry_keys_future_keys_and_navigation() {
 
 #[test]
 fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     assert_eq!(app.cam_ctrl_tab, CameraControlsTab::All);
     assert_eq!(app.camera_control_keys().len(), 16);
@@ -171,6 +172,7 @@ fn camera_controls_subtabs_filter_by_keyboard_and_mouse() {
 
 #[test]
 fn camera_controls_toggle_and_segmented_interactions_respect_enter_non_mutation() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::SettingKey;
     let mut app = camera_controls_app();
 
@@ -436,18 +438,33 @@ fn security_and_reset_modals_show_exact_yes_commands_and_delegate_to_config_cli(
 
 #[test]
 fn nixos_readonly_symlink_banner_blocks_mutations_with_warning_toast() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.settings_read_only = Some(
         "refusing: /etc/irlume/settings.conf is a declaratively managed symlink (NixOS)"
             .to_owned(),
     );
 
-    // Banner visible on Camera Controls and Settings.
+    // Banner visible on Camera Controls and Settings, citing the real NixOS option.
     let cam_text = draw_text_at(&app, 140, 38);
-    assert!(cam_text.contains("services.irlume.settings"), "{cam_text}");
+    assert!(
+        cam_text.contains("environment.etc.\"irlume/settings.conf\""),
+        "{cam_text}"
+    );
+    assert!(
+        !cam_text.contains("services.irlume.settings"),
+        "{cam_text}"
+    );
     app.screen = SC_SETTINGS;
     let set_text = draw_text_at(&app, 140, 38);
-    assert!(set_text.contains("services.irlume.settings"), "{set_text}");
+    assert!(
+        set_text.contains("environment.etc.\"irlume/settings.conf\""),
+        "{set_text}"
+    );
+    assert!(
+        !set_text.contains("services.irlume.settings"),
+        "{set_text}"
+    );
     app.screen = SC_CAMERA_CONTROLS;
 
     // Attempting Space toggle or R reset is blocked with a warning toast and no confirm modal.
@@ -465,7 +482,7 @@ fn nixos_readonly_symlink_banner_blocks_mutations_with_warning_toast() {
 fn env_override_locks_local_mutations_and_guides_daemon_dropin_overrides() {
     use irlume_common::settings::{SettingKey, SettingSource};
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var_os("IRLUME_RGB_BLC");
+    let blc_guard = EnvRestoreGuard::capture(&["IRLUME_RGB_BLC"]);
     std::env::set_var("IRLUME_RGB_BLC", "0");
 
     let mut app = camera_controls_app();
@@ -488,10 +505,9 @@ fn env_override_locks_local_mutations_and_guides_daemon_dropin_overrides() {
     assert_eq!(toast.kind, ToastKind::Warn);
     assert!(toast.message.contains("IRLUME_RGB_BLC"), "{}", toast.message);
 
-    match prev {
-        Some(v) => std::env::set_var("IRLUME_RGB_BLC", v),
-        None => std::env::remove_var("IRLUME_RGB_BLC"),
-    }
+    drop(blc_guard);
+    let _blc_cleared = EnvRestoreGuard::capture(&["IRLUME_RGB_BLC"]);
+    std::env::remove_var("IRLUME_RGB_BLC");
 
     // Daemon-only systemd drop-in override (no local env var): Inspector labels
     // DAEMON DROP-IN and confirmation modal includes systemctl edit + restart guidance.
@@ -584,6 +600,7 @@ fn restart_banner_appears_for_restart_keys_and_clears_after_restart_daemon() {
 
 #[test]
 fn settings_screen_integrates_all_registry_keys_subtabs_and_inspector() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::SettingKey;
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
@@ -978,6 +995,7 @@ fn v4l2_inspect_is_on_demand_only_and_renders_spinner_loaded_empty_and_error() {
 
 #[test]
 fn responsive_layouts_140x38_90x24_80x24_keep_controls_scrollbar_and_bounds_clean() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.restart_needed = true;
 
@@ -1021,6 +1039,7 @@ fn responsive_layouts_140x38_90x24_80x24_keep_controls_scrollbar_and_bounds_clea
 
 #[test]
 fn camera_controls_and_settings_meet_wcag_aa_and_no_color_zero_color_leak() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fn channel_linear(c: u8) -> f64 {
         let s = f64::from(c) / 255.0;
         if s <= 0.03928 {
@@ -1173,7 +1192,7 @@ fn settings_origin_observation_handles_daemon_older_daemon_and_unreachable() {
     use irlume_common::client::SettingsOrigin;
     use std::io::{BufRead, Write};
     let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let old_sock = std::env::var_os("IRLUME_SOCKET");
+    let _sock_guard = EnvRestoreGuard::capture(&["IRLUME_SOCKET"]);
 
     // 1. Live daemon returning SettingsStatus -> SettingsOrigin::Daemon.
     let path = std::env::temp_dir().join(format!(
@@ -1231,15 +1250,11 @@ fn settings_origin_observation_handles_daemon_older_daemon_and_unreachable() {
     );
     let unavail_text = draw_text_at(&app, 140, 38);
     assert!(unavail_text.contains("Daemon unreachable"), "{unavail_text}");
-
-    match old_sock {
-        Some(v) => std::env::set_var("IRLUME_SOCKET", v),
-        None => std::env::remove_var("IRLUME_SOCKET"),
-    }
 }
 
 #[test]
 fn camera_controls_footer_renders_space_cta_and_f6_enter_opens_confirmation() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     let text = draw_text_at(&app, 140, 38);
     assert!(
@@ -1267,6 +1282,7 @@ fn camera_controls_footer_renders_space_cta_and_f6_enter_opens_confirmation() {
 
 #[test]
 fn unknown_and_unreadable_observations_never_guess_toggle_direction() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{SettingKey, SettingSource};
 
     // 1. Unknown state (no snapshot and no preferences loaded yet) on SC_SETTINGS.
@@ -1347,6 +1363,7 @@ fn unknown_and_unreadable_observations_never_guess_toggle_direction() {
 
 #[test]
 fn daemon_env_override_blocks_consent_and_biopolicy_via_space_and_reset() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{SettingKey, SettingSource};
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
@@ -1391,10 +1408,13 @@ fn daemon_env_override_blocks_consent_and_biopolicy_via_space_and_reset() {
 
 #[test]
 fn nixos_readonly_lock_blocks_legacy_settings_hotkeys_o_p_b() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
-    app.settings_read_only =
-        Some("settings.conf is a read-only symlink (NixOS services.irlume.settings)".into());
+    app.settings_read_only = Some(
+        "settings.conf is a read-only symlink (NixOS environment.etc.\"irlume/settings.conf\")"
+            .into(),
+    );
     for key in ['o', 'p', 'b'] {
         app.confirm = None;
         app.toasts.clear();
@@ -1406,8 +1426,15 @@ fn nixos_readonly_lock_blocks_legacy_settings_hotkeys_o_p_b() {
         let toast = app.toasts.back().expect("read-only warning toast");
         assert_eq!(toast.kind, ToastKind::Warn);
         assert!(
-            toast.message.contains("services.irlume.settings"),
+            toast
+                .message
+                .contains("environment.etc.\"irlume/settings.conf\""),
             "hotkey [{key}] toast: {}",
+            toast.message
+        );
+        assert!(
+            !toast.message.contains("services.irlume.settings"),
+            "hotkey [{key}] toast must not cite nonexistent option: {}",
             toast.message
         );
     }
@@ -1415,6 +1442,7 @@ fn nixos_readonly_lock_blocks_legacy_settings_hotkeys_o_p_b() {
 
 #[test]
 fn settings_right_click_hits_track_wrapped_visual_rows_when_scrolled() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::SettingKey;
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
@@ -1464,6 +1492,7 @@ fn settings_right_click_hits_track_wrapped_visual_rows_when_scrolled() {
 
 #[test]
 fn post_mutation_settings_load_abort_and_invalidation_do_not_stall_or_apply_stale() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::process::ExitStatusExt;
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::{SettingKey, SettingSource};
@@ -1545,6 +1574,7 @@ fn post_mutation_settings_load_abort_and_invalidation_do_not_stall_or_apply_stal
 
 #[test]
 fn daemon_settings_snapshot_synchronizes_preference_state_without_contradiction() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::{SettingKey, SettingSource};
 
@@ -1596,6 +1626,7 @@ fn daemon_settings_snapshot_synchronizes_preference_state_without_contradiction(
 
 #[test]
 fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{
         SettingApplyMode, SettingCategory, SettingObservation, SettingSafety, SettingSection,
         SettingSource, SettingValueKindWire,
@@ -1643,6 +1674,7 @@ fn extra_daemon_camera_keys_are_selectable_scrollable_and_readonly_on_80x24() {
 
 #[test]
 fn v4l2_inspect_generation_drops_stale_results_on_invalidation_hotplug_and_capture_block() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     let stale_gen = app.v4l2_inspect_gen;
     let (tx, rx) = mpsc::channel();
@@ -1711,6 +1743,7 @@ fn v4l2_inspect_generation_drops_stale_results_on_invalidation_hotplug_and_captu
 
 #[test]
 fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::SettingKey;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -1886,6 +1919,7 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
 
 #[test]
 fn unobserved_settings_stay_unknown_and_refuse_toggle_until_snapshot_arrives() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{SettingKey, SettingSource};
 
     let mut app = test_app();
@@ -1940,6 +1974,7 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::SettingKey;
 
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
     let t0 = app.now();
@@ -2017,7 +2052,6 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     //     must retain their daemon env-override provenance after the newer
     //     light poll so Inspector and confirmation warnings stay accurate.
     {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvRestoreGuard::capture(&["IRLUME_RGB_BLC", "IRLUME_MODEL_CACHE"]);
         std::env::remove_var("IRLUME_RGB_BLC");
         std::env::remove_var("IRLUME_MODEL_CACHE");
@@ -2076,6 +2110,7 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
 
 #[test]
 fn settings_category_switch_resets_scroll_to_top() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_SETTINGS;
     let area = Rect::new(0, 0, 80, 24);
@@ -2122,6 +2157,7 @@ fn settings_category_switch_resets_scroll_to_top() {
 
 #[test]
 fn extra_daemon_settings_keys_are_selectable_scrollable_and_readonly() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{
         SettingApplyMode, SettingCategory, SettingObservation, SettingSafety, SettingSection,
         SettingSource, SettingValueKindWire,
@@ -2176,6 +2212,7 @@ fn extra_daemon_settings_keys_are_selectable_scrollable_and_readonly() {
 
 #[test]
 fn daemon_override_veto_preserved_on_local_settings_fallback() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::SettingKey;
 
@@ -2216,6 +2253,7 @@ fn daemon_override_veto_preserved_on_local_settings_fallback() {
 
 #[test]
 fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_CAMERA_CONTROLS;
     app.cam_ctrl_sel = 0; // rgb_blc (has detailed multi-sentence safety note)
@@ -2261,6 +2299,7 @@ fn wide_inspector_enter_toggles_expanded_details_without_clipping() {
 
 #[test]
 fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{
         SettingApplyMode, SettingCategory, SettingObservation, SettingSafety, SettingSection,
         SettingSource, SettingValueKindWire,
@@ -2354,6 +2393,7 @@ fn selection_clamps_to_last_compiled_key_when_extra_daemon_rows_disappear() {
 
 #[test]
 fn fresher_light_preferences_preserve_saved_file_provenance_when_value_matches() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::{SettingKey, SettingSource};
 
@@ -2417,6 +2457,7 @@ fn fresher_light_preferences_preserve_saved_file_provenance_when_value_matches()
 
 #[test]
 fn compact_inspector_enter_wraps_full_rgb_blc_safety_note_at_80x24_and_90x24() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_CAMERA_CONTROLS;
     app.cam_ctrl_sel = 0; // rgb_blc
@@ -2452,6 +2493,7 @@ fn compact_inspector_enter_wraps_full_rgb_blc_safety_note_at_80x24_and_90x24() {
 
 #[test]
 fn compact_inspector_enter_wraps_full_profile_rgb_blc_safety_note_at_80x24_and_90x24() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     app.screen = SC_CAMERA_CONTROLS;
     let idx = app
@@ -2490,6 +2532,7 @@ fn compact_inspector_enter_wraps_full_profile_rgb_blc_safety_note_at_80x24_and_9
 
 #[test]
 fn daemon_unavailable_blocks_consent_and_biopolicy_set_and_single_key_reset() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::SettingKey;
 
@@ -2541,6 +2584,7 @@ fn daemon_unavailable_blocks_consent_and_biopolicy_set_and_single_key_reset() {
 
 #[test]
 fn v4l2_inspect_in_flight_gates_actions_surfaces_task_footer_and_allows_quit() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = camera_controls_app();
     let (_tx, rx) = mpsc::channel();
     app.v4l2_inspect = V4l2InspectState::Probing;
@@ -2573,6 +2617,7 @@ fn v4l2_inspect_in_flight_gates_actions_surfaces_task_footer_and_allows_quit() {
 
 #[test]
 fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::client::SettingsOrigin;
     use irlume_common::settings::{SettingKey, SettingSource};
 
@@ -2631,6 +2676,7 @@ fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
 
 #[test]
 fn rgb_blc_policy_compact_details_render_full_guidance_at_80x24_and_90x24() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::SettingKey;
 
     let mut app = camera_controls_app();
@@ -2664,6 +2710,7 @@ fn rgb_blc_policy_compact_details_render_full_guidance_at_80x24_and_90x24() {
 
 #[test]
 fn rgb_blc_policy_default_auto_allows_explicit_save_while_saved_auto_is_noop() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use irlume_common::settings::{SettingKey, SettingSource};
 
     let mut app = camera_controls_app();
@@ -2720,4 +2767,396 @@ fn rgb_blc_policy_default_auto_allows_explicit_save_while_saved_auto_is_noop() {
         .back()
         .expect("expected already-set toast for saved rgb_blc_policy=auto");
     assert_eq!(toast.message, "rgb_blc_policy is already set to auto");
+}
+
+#[test]
+fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvRestoreGuard::capture(&[
+        "IRLUME_FORBID_EXTERNAL_CAMERAS",
+        "IRLUME_CAMERA_REQUIRE_FIXED",
+    ]);
+    std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+    std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+
+    let mut app = camera_controls_app();
+    app.screen = SC_CAMERA_CONTROLS;
+    let t0 = app.now();
+    let t_settings = t0 + Duration::from_secs(10);
+    let t_light = t0 + Duration::from_secs(15);
+    app.clock_override = Some(t_light);
+
+    // 1. Worker::Settings delivers ForbidExternalCameras with EnvOverride
+    //    (e.g. IRLUME_CAMERA_REQUIRE_FIXED=1 overriding settings.conf=0).
+    let mut daemon_snap = synthetic_settings_snapshot();
+    if let Some(obs) = daemon_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::ForbidExternalCameras.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_CAMERA_REQUIRE_FIXED".to_owned());
+    }
+    let gen = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx, rx) = mpsc::channel();
+    app.settings_load = Some(rx);
+    tx.send(SettingsPollOutcome {
+        generation: gen,
+        snapshot: daemon_snap,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: t_settings,
+    })
+    .unwrap();
+    app.poll();
+
+    // 2. Worker::Light polls afterward with matching forbid_external_cameras=Some(true).
+    let mut prefs = preference_fixture(false);
+    prefs.forbid_external_cameras = Some(true);
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light), None, None],
+    });
+
+    let obs = app.setting_observation(SettingKey::ForbidExternalCameras);
+    assert_eq!(
+        obs.source,
+        SettingSource::EnvOverride,
+        "Worker::Light must not clobber ForbidExternalCameras EnvOverride provenance"
+    );
+    assert!(obs.env_overridden);
+    assert_eq!(
+        obs.active_env_var.as_deref(),
+        Some("IRLUME_CAMERA_REQUIRE_FIXED")
+    );
+    assert_eq!(obs.file_value.as_deref(), Some("0"));
+    assert_eq!(
+        app.daemon_env_override(SettingKey::ForbidExternalCameras, &obs)
+            .as_deref(),
+        Some("IRLUME_CAMERA_REQUIRE_FIXED"),
+        "daemon_env_override must remain active for ForbidExternalCameras after Worker::Light"
+    );
+
+    // 3. Same check when IRLUME_FORBID_EXTERNAL_CAMERAS=0 overrides settings.conf=1.
+    let t_settings2 = t0 + Duration::from_secs(20);
+    let t_light2 = t0 + Duration::from_secs(25);
+    app.clock_override = Some(t_light2);
+    let mut daemon_snap2 = synthetic_settings_snapshot();
+    if let Some(obs) = daemon_snap2
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::ForbidExternalCameras.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("0".to_owned());
+        obs.file_value = Some("1".to_owned());
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_FORBID_EXTERNAL_CAMERAS".to_owned());
+    }
+    let gen2 = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx2, rx2) = mpsc::channel();
+    app.settings_load = Some(rx2);
+    tx2.send(SettingsPollOutcome {
+        generation: gen2,
+        snapshot: daemon_snap2,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: t_settings2,
+    })
+    .unwrap();
+    app.poll();
+
+    let mut prefs2 = preference_fixture(false);
+    prefs2.forbid_external_cameras = Some(false);
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs2),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light2), None, None],
+    });
+    let obs2 = app.setting_observation(SettingKey::ForbidExternalCameras);
+    assert_eq!(obs2.source, SettingSource::EnvOverride);
+    assert!(obs2.env_overridden);
+    assert_eq!(
+        obs2.active_env_var.as_deref(),
+        Some("IRLUME_FORBID_EXTERNAL_CAMERAS")
+    );
+    assert_eq!(obs2.file_value.as_deref(), Some("1"));
+
+    // 4. If Worker::Light observes a genuinely DIFFERENT effective value (e.g.
+    //    daemon restarted without the env override), the fresh value wins.
+    let t_light3 = t0 + Duration::from_secs(30);
+    app.clock_override = Some(t_light3);
+    let mut prefs3 = preference_fixture(false);
+    prefs3.forbid_external_cameras = Some(true);
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs3),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light3), None, None],
+    });
+    let obs3 = app.setting_observation(SettingKey::ForbidExternalCameras);
+    assert_eq!(obs3.effective_value.as_deref(), Some("1"));
+    assert!(!obs3.env_overridden);
+
+    // 5. If `settings_origin` is NOT `SettingsOrigin::Daemon` (e.g. local fallback),
+    //    a matching `ForbidExternalCameras` EnvOverride in `settings_snapshot` must
+    //    NOT be preserved across `Worker::Light`, keeping `setting_observation`
+    //    strictly consistent with `daemon_env_override() == None`.
+    let t_settings4 = t0 + Duration::from_secs(35);
+    let t_light4 = t0 + Duration::from_secs(40);
+    app.clock_override = Some(t_light4);
+    let mut local_snap = synthetic_settings_snapshot();
+    if let Some(obs) = local_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::ForbidExternalCameras.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_CAMERA_REQUIRE_FIXED".to_owned());
+    }
+    let gen4 = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx4, rx4) = mpsc::channel();
+    app.settings_load = Some(rx4);
+    tx4.send(SettingsPollOutcome {
+        generation: gen4,
+        snapshot: local_snap,
+        origin: SettingsOrigin::LocalDaemonUnavailable,
+        read_only: None,
+        observed_at: t_settings4,
+    })
+    .unwrap();
+    app.poll();
+
+    let mut prefs4 = preference_fixture(false);
+    prefs4.forbid_external_cameras = Some(true);
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs4),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light4), None, None],
+    });
+    let obs4 = app.setting_observation(SettingKey::ForbidExternalCameras);
+    assert_eq!(
+        app.daemon_env_override(SettingKey::ForbidExternalCameras, &obs4),
+        None
+    );
+    assert_ne!(
+        obs4.source,
+        SettingSource::EnvOverride,
+        "non-Daemon settings_origin must not preserve stale EnvOverride on ForbidExternalCameras"
+    );
+    assert!(!obs4.env_overridden);
+}
+
+#[test]
+fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll() {
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{SettingKey, SettingSource};
+
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvRestoreGuard::capture(&[
+        "IRLUME_ENFORCE_BIOPOLICY",
+        "IRLUME_PRIVILEGED_FACE_CONSENT",
+    ]);
+    std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+    std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+    let mut app = camera_controls_app();
+    app.screen = SC_SETTINGS;
+    let t0 = app.now();
+    let t_settings = t0 + Duration::from_secs(10);
+    let t_light = t0 + Duration::from_secs(15);
+    app.clock_override = Some(t_light);
+
+    // 1. Worker::Settings (Daemon) delivers daemon env overrides shadowing
+    //    saved settings.conf entries for EnforceBiopolicy and PrivilegedFaceConsent.
+    let mut daemon_snap = synthetic_settings_snapshot();
+    if let Some(obs) = daemon_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::EnforceBiopolicy.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.file_invalid = false;
+        obs.fail_closed = false;
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+    }
+    if let Some(obs) = daemon_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::PrivilegedFaceConsent.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("0".to_owned());
+        obs.file_value = Some("1".to_owned());
+        obs.file_invalid = true;
+        obs.fail_closed = true;
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_PRIVILEGED_FACE_CONSENT".to_owned());
+    }
+    let gen = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx, rx) = mpsc::channel();
+    app.settings_load = Some(rx);
+    tx.send(SettingsPollOutcome {
+        generation: gen,
+        snapshot: daemon_snap,
+        origin: SettingsOrigin::Daemon,
+        read_only: None,
+        observed_at: t_settings,
+    })
+    .unwrap();
+    app.poll();
+
+    // 2. Strictly newer Worker::Light ticks with matching overridden values.
+    let mut prefs = preference_fixture(false);
+    prefs.enforce_biopolicy = Some(true);
+    prefs.biopolicy_overridden = true;
+    prefs.privileged_face_consent = Some(false);
+    prefs.consent_overridden = true;
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light), None, None],
+    });
+
+    let bio = app.setting_observation(SettingKey::EnforceBiopolicy);
+    assert_eq!(bio.source, SettingSource::EnvOverride);
+    assert!(bio.env_overridden);
+    assert_eq!(bio.effective_value.as_deref(), Some("1"));
+    assert_eq!(
+        bio.file_value.as_deref(),
+        Some("0"),
+        "overridden EnforceBiopolicy must preserve saved settings.conf file_value after Worker::Light"
+    );
+
+    let consent = app.setting_observation(SettingKey::PrivilegedFaceConsent);
+    assert_eq!(consent.source, SettingSource::EnvOverride);
+    assert!(consent.env_overridden);
+    assert_eq!(consent.effective_value.as_deref(), Some("0"));
+    assert_eq!(
+        consent.file_value.as_deref(),
+        Some("1"),
+        "overridden PrivilegedFaceConsent must preserve saved settings.conf file_value after Worker::Light"
+    );
+    assert!(consent.file_invalid);
+    assert!(consent.fail_closed);
+
+    // 3. Selecting EnforceBiopolicy on SC_SETTINGS renders `enforce_biopolicy=0`
+    //    in the right-hand Inspector, never `(not set in settings.conf)`.
+    let bio_idx = app
+        .settings_section_keys()
+        .iter()
+        .position(|&k| k == SettingKey::EnforceBiopolicy)
+        .expect("EnforceBiopolicy row in Settings");
+    app.settings_sel = bio_idx;
+    let rendered = draw_text_at(&app, 140, 38);
+    assert!(
+        rendered.contains("enforce_biopolicy=0"),
+        "Inspector must show shadowed settings.conf value:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("(not set in settings.conf)"),
+        "Inspector must not claim shadowed entry is absent:\n{rendered}"
+    );
+
+    // 4. Non-Daemon settings_origin must NOT preserve stale snapshot file_value.
+    let t_settings2 = t0 + Duration::from_secs(20);
+    let t_light2 = t0 + Duration::from_secs(25);
+    app.clock_override = Some(t_light2);
+    let mut local_snap = synthetic_settings_snapshot();
+    if let Some(obs) = local_snap
+        .settings
+        .iter_mut()
+        .find(|s| s.key == SettingKey::EnforceBiopolicy.as_str())
+    {
+        obs.source = SettingSource::EnvOverride;
+        obs.effective_value = Some("1".to_owned());
+        obs.file_value = Some("0".to_owned());
+        obs.env_overridden = true;
+        obs.active_env_var = Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
+    }
+    let gen2 = app.freshness.cycle(Worker::Settings).generation();
+    assert!(app.freshness.cycle_mut(Worker::Settings).begin());
+    let (tx2, rx2) = mpsc::channel();
+    app.settings_load = Some(rx2);
+    tx2.send(SettingsPollOutcome {
+        generation: gen2,
+        snapshot: local_snap,
+        origin: SettingsOrigin::LocalDaemonUnavailable,
+        read_only: None,
+        observed_at: t_settings2,
+    })
+    .unwrap();
+    app.poll();
+
+    let mut prefs2 = preference_fixture(false);
+    prefs2.enforce_biopolicy = Some(true);
+    prefs2.biopolicy_overridden = true;
+    app.apply_light(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: None,
+        preferences: Some(prefs2),
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [None, Some(t_light2), None, None],
+    });
+    let bio_local = app.setting_observation(SettingKey::EnforceBiopolicy);
+    assert_eq!(
+        bio_local.file_value, None,
+        "non-Daemon settings_origin must not preserve stale file_value on overridden EnforceBiopolicy"
+    );
 }

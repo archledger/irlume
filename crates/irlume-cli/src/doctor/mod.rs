@@ -620,15 +620,23 @@ pub(crate) fn selected_rgb_usb_streaming_check(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileRgbFormatDisableReason {
-    Env,
+    EnvZero,
+    EnvIgnore,
+    DaemonEnvOverride,
     SettingsConf,
+    UnverifiedUnreadableSettings,
 }
 
 impl ProfileRgbFormatDisableReason {
     const fn label(self) -> &'static str {
         match self {
-            Self::Env => "IRLUME_PROFILE_RGB_FORMAT=0",
+            Self::EnvZero => "IRLUME_PROFILE_RGB_FORMAT=0",
+            Self::EnvIgnore => "IRLUME_PROFILE_RGB_FORMAT=ignore",
+            Self::DaemonEnvOverride => "IRLUME_PROFILE_RGB_FORMAT=0/ignore",
             Self::SettingsConf => "settings.conf profile_rgb_format=ignore",
+            Self::UnverifiedUnreadableSettings => {
+                "policy state unverified (settings.conf unreadable)"
+            }
         }
     }
 }
@@ -687,7 +695,7 @@ pub(crate) struct CameraProfilesDoctorContext {
 impl Default for CameraProfilesDoctorContext {
     fn default() -> Self {
         Self {
-            format_disable_reason: ProfileRgbFormatDisableReason::Env,
+            format_disable_reason: ProfileRgbFormatDisableReason::EnvZero,
             blc_disable_reason: ProfileRgbBlcDisableReason::EnvZero,
             blc_override: ProfileRgbBlcPrecedenceOverride::None,
         }
@@ -819,6 +827,20 @@ pub(crate) fn format_camera_profiles_summary_with_context(
                 ctx.blc_disable_reason.label(),
             ));
         }
+        Some(
+            SelectedRgbProfilePreference::Active {
+                vid, pid, format, ..
+            }
+            | SelectedRgbProfilePreference::SuppressedByEnv { vid, pid, format },
+        ) if ctx.format_disable_reason
+            == ProfileRgbFormatDisableReason::UnverifiedUnreadableSettings =>
+        {
+            parts.push(format!(
+                "RGB format source: profile {vid}:{pid} preference {} unverified \
+                 (settings.conf unreadable; cannot determine effective format policy)",
+                format.as_str(),
+            ));
+        }
         Some(SelectedRgbProfilePreference::Active {
             vid,
             pid,
@@ -888,10 +910,24 @@ pub(crate) fn format_camera_profiles_summary_with_context(
         }
         None => {
             if !summary.profile_rgb_format_enabled {
-                parts.push(format!(
-                    "{} (schema v2 preferred_rgb_format disabled)",
-                    ctx.format_disable_reason.label(),
-                ));
+                match ctx.format_disable_reason {
+                    ProfileRgbFormatDisableReason::UnverifiedUnreadableSettings => {
+                        parts.push(
+                            "schema v2/v3 preferred_rgb_format status unverified (settings.conf \
+                             unreadable)"
+                                .to_string(),
+                        );
+                    }
+                    ProfileRgbFormatDisableReason::EnvZero
+                    | ProfileRgbFormatDisableReason::EnvIgnore
+                    | ProfileRgbFormatDisableReason::DaemonEnvOverride
+                    | ProfileRgbFormatDisableReason::SettingsConf => {
+                        parts.push(format!(
+                            "{} (schema v2/v3 preferred_rgb_format disabled)",
+                            ctx.format_disable_reason.label(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1062,26 +1098,54 @@ pub(crate) fn resolve_camera_profiles_from_snapshot(
         SettingsFileState::Unreadable | SettingsFileState::Unknown
     );
 
-    let (profile_rgb_format_enabled, format_disable_reason) =
-        if use_local_env && settings::active_env_var(SettingKey::ProfileRgbFormat).is_some() {
-            (
-                settings::profile_rgb_format_enabled(),
-                ProfileRgbFormatDisableReason::Env,
-            )
-        } else if let Some(obs) = snapshot.get(SettingKey::ProfileRgbFormat) {
-            if obs.effective_value.as_deref() == Some("ignore") {
-                let reason = if obs.source == SettingSource::EnvOverride {
-                    ProfileRgbFormatDisableReason::Env
-                } else {
-                    ProfileRgbFormatDisableReason::SettingsConf
-                };
-                (false, reason)
+    let local_format_env = if use_local_env {
+        std::env::var_os("IRLUME_PROFILE_RGB_FORMAT")
+    } else {
+        None
+    };
+    let (profile_rgb_format_enabled, format_disable_reason) = if let Some(raw) = local_format_env {
+        if let Some(trimmed) = raw.to_str().map(str::trim) {
+            if trimmed == "0" {
+                (false, ProfileRgbFormatDisableReason::EnvZero)
+            } else if trimmed.eq_ignore_ascii_case("ignore") {
+                (false, ProfileRgbFormatDisableReason::EnvIgnore)
             } else {
-                (true, ProfileRgbFormatDisableReason::Env)
+                (true, ProfileRgbFormatDisableReason::EnvZero)
             }
         } else {
-            (true, ProfileRgbFormatDisableReason::Env)
-        };
+            (true, ProfileRgbFormatDisableReason::EnvZero)
+        }
+    } else if let Some(obs) = snapshot.get(SettingKey::ProfileRgbFormat) {
+        if matches!(
+            obs.source,
+            SettingSource::Unreadable | SettingSource::Unknown
+        ) {
+            (
+                false,
+                ProfileRgbFormatDisableReason::UnverifiedUnreadableSettings,
+            )
+        } else if obs.effective_value.as_deref() == Some("ignore") {
+            let reason = if obs.source == SettingSource::EnvOverride {
+                if origin == SettingsOrigin::Daemon {
+                    ProfileRgbFormatDisableReason::DaemonEnvOverride
+                } else {
+                    ProfileRgbFormatDisableReason::EnvIgnore
+                }
+            } else {
+                ProfileRgbFormatDisableReason::SettingsConf
+            };
+            (false, reason)
+        } else {
+            (true, ProfileRgbFormatDisableReason::EnvZero)
+        }
+    } else if file_unreadable {
+        (
+            false,
+            ProfileRgbFormatDisableReason::UnverifiedUnreadableSettings,
+        )
+    } else {
+        (true, ProfileRgbFormatDisableReason::EnvZero)
+    };
 
     let local_blc_env = if use_local_env {
         std::env::var_os("IRLUME_PROFILE_RGB_BLC")
@@ -1562,6 +1626,64 @@ pub(crate) fn format_smbios_shutter_line(
     Some(format!("[doctor] firmware privacy shutter hint: {detail}"))
 }
 
+/// Passive daemon-reported camera pair (`Health.rgb_dev` / `ir_dev`) for
+/// zero-camera-open TUI doctor runs. Never opens `/dev/video*`.
+pub(crate) fn passive_daemon_rgb_pair() -> Option<(String, String)> {
+    match daemon_poll(&irlume_common::Request::Health) {
+        Ok(irlume_common::Response::Health {
+            rgb_dev: Some(rgb),
+            ir_dev,
+            ..
+        }) if !rgb.is_empty() => Some((rgb, ir_dev.unwrap_or_default())),
+        _ => None,
+    }
+}
+
+/// Emit strictly passive camera diagnostics for the in-TUI `DoctorSheet`.
+///
+/// Never opens `/dev/video*` nodes: renders machine-level passive sysfs census
+/// entries (MIPI/ISP/IPU, vendor bridges, unbound USB camera-class devices),
+/// always emits `camera-profiles` and `rgb-usb-streaming` using the
+/// daemon-reported RGB node when present, and marks live node/stream checks as
+/// skipped with explicit guidance.
+pub(crate) fn report_passive_tui_camera_checks(
+    report: &mut crate::doctor_report::Report,
+    passive_census: &[irlume_camera::census::CensusEntry],
+    passive_pair: Option<&(String, String)>,
+) {
+    use crate::doctor_report::State;
+    const PASSIVE_CAMERA_SKIP: &str =
+        "skipped in passive TUI view (never opens camera devices); use Cameras [d] or run `sudo irlume doctor` for live node and stream probes";
+    dout!(report, "[doctor] camera nodes: {PASSIVE_CAMERA_SKIP}");
+    let camera_nodes_detail = if passive_census.is_empty() {
+        PASSIVE_CAMERA_SKIP.to_string()
+    } else {
+        let rendered: Vec<String> = passive_census
+            .iter()
+            .map(irlume_camera::census::render_line)
+            .collect();
+        for line in &rendered {
+            dout!(report, "  {line}");
+        }
+        format!("{PASSIVE_CAMERA_SKIP}; {}", rendered.join("; "))
+    };
+    report.check_detail("camera-nodes", State::Info, camera_nodes_detail);
+    dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
+    dout!(
+        report,
+        "[doctor] experimental split pairs: {}",
+        split::experimental_status_line()
+    );
+    if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
+        dout!(report, "{line}");
+    }
+    report.check_detail("ir-node-access", State::Info, PASSIVE_CAMERA_SKIP);
+    selected_camera_profiles_check(report, passive_pair);
+    selected_rgb_usb_streaming_check(report, passive_pair);
+    report.check_detail("ir-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
+    report.check_detail("rgb-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
+}
+
 pub(crate) fn doctor_run(
     report: &mut crate::doctor_report::Report,
     args: &[String],
@@ -1783,8 +1905,17 @@ fn doctor_run_inner(
     }
     // Which capture strategy this camera pair runs, and whether it was measured
     // or is the unmeasured default (#100): silent adaptation hides regressions,
-    // so name it.
-    report_capture_mode(report);
+    // so name it. `Request::CaptureModeStatus` is `Class::Camera` in `irlumed`
+    // and opens the RGB/IR nodes, so passive TUI collection must skip it.
+    if passive_no_camera_open {
+        report.check_detail(
+            "capture-mode",
+            State::Info,
+            "skipped in passive TUI view (never opens camera devices); see Cameras or run `sudo irlume doctor`",
+        );
+    } else {
+        report_capture_mode(report);
+    }
     report.check(
         "signed-pcr-policy",
         if irlume_core::pcrsig::signed_policy_available() {
@@ -1839,26 +1970,16 @@ fn doctor_run_inner(
     // --- cameras -----------------------------------------------------------
     if passive_no_camera_open {
         // Passive TUI mode: never open `/dev/video*` nodes directly inside the
-        // TUI process (honoring #187 and passive sheet invariants). Emit only
-        // zero-camera-open policy/sysfs/profile checks and explicit guidance to
-        // run live probes via Cameras [d] or `sudo irlume doctor`.
-        const PASSIVE_CAMERA_SKIP: &str =
-            "skipped in passive TUI view (never opens camera devices); use Cameras [d] or run `sudo irlume doctor` for live node and stream probes";
-        dout!(report, "[doctor] camera nodes: {PASSIVE_CAMERA_SKIP}");
-        report.check_detail("camera-nodes", State::Info, PASSIVE_CAMERA_SKIP);
-        dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
-        dout!(
-            report,
-            "[doctor] experimental split pairs: {}",
-            split::experimental_status_line()
-        );
-        if let Some(line) = format_smbios_shutter_line(irlume_camera::smbios_camera_shutter()) {
-            dout!(report, "{line}");
-        }
-        report.check_detail("ir-node-access", State::Info, PASSIVE_CAMERA_SKIP);
-        selected_camera_profiles_check(report, None);
-        report.check_detail("ir-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
-        report.check_detail("rgb-stream-hello-minimum", State::Info, PASSIVE_CAMERA_SKIP);
+        // TUI process (honoring #187 and passive sheet invariants). Passing an
+        // empty `NodeScan` to `census_from` skips all per-node opens and emits
+        // only strictly passive machine-level sysfs entries (MIPI/ISP/IPU,
+        // vendor bridges, unbound USB camera-class devices). Selected RGB
+        // profile and USB streaming checks use daemon `Health.rgb_dev` via
+        // passive sysfs reads only.
+        let passive_census =
+            irlume_camera::census::census_from(&irlume_camera::NodeScan::default());
+        let passive_pair = passive_daemon_rgb_pair();
+        report_passive_tui_camera_checks(report, &passive_census, passive_pair.as_ref());
     } else {
         dout!(
             report,

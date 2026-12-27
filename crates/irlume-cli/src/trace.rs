@@ -571,9 +571,10 @@ fn render_timeline(records: &[TraceRecord], include_summaries: bool) -> String {
         .unwrap();
         if include_summaries {
             if let Some(status) = ir_washout_summary(&operation_records) {
+                let exposure_suffix = ir_washout_exposure_suffix(&operation_records);
                 writeln!(
                     output,
-                    "  IR face-region washout: {status}; exposure response not tested"
+                    "  IR face-region washout: {status}{exposure_suffix}"
                 )
                 .unwrap();
             }
@@ -627,6 +628,44 @@ pub(crate) fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static st
         Some(false) => "recorded clipping values did not exceed their recorded limits",
         None => "insufficient evidence (no usable recorded clipping measurement)",
     })
+}
+
+/// Share-safe categorical exposure-response suffix for IR washout summaries.
+///
+/// Reflects whether Schema 8 native-IR Face-AE ROI was applied (and settled)
+/// within `records`, preserving `"; exposure response not tested"` whenever no
+/// applied Face-AE ROI or ROI settle stage was recorded.
+pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord]) -> &'static str {
+    let mut applied = false;
+    let mut settled = false;
+    for record in records {
+        match record.event {
+            TraceEventKind::IrFaceRoi {
+                outcome: irlume_common::diagnostics::IrFaceRoiTraceOutcome::Applied,
+                settle_ir_frames,
+                ..
+            } => {
+                applied = true;
+                if settle_ir_frames.is_some_and(|n| n > 0) {
+                    settled = true;
+                }
+            }
+            TraceEventKind::StageTiming {
+                stage: TraceStage::IrFaceRoiSettle,
+                ..
+            } => {
+                applied = true;
+            }
+            _ => {}
+        }
+    }
+    if settled {
+        "; IR Face-AE ROI applied and settled"
+    } else if applied {
+        "; IR Face-AE ROI applied"
+    } else {
+        "; exposure response not tested"
+    }
 }
 
 pub(crate) fn recorded_ir_clipping(event: &TraceEventKind) -> Option<bool> {
@@ -4066,5 +4105,185 @@ mod tests {
         std::fs::write(&non_mono, &bytes).unwrap();
         let err = summary(&non_mono, None).unwrap_err();
         assert!(err.contains("not monotonic"), "{err}");
+    }
+
+    #[test]
+    fn explain_ir_washout_reflects_applied_ir_face_roi_instead_of_not_tested() {
+        use irlume_common::diagnostics::{
+            CategoricalOutcome, IrFaceRoiTraceOutcome, OperationClass, OperationId,
+            ShareSafeEventKind, TraceEventKind, TraceLimits, TraceRecord, TraceStage, TraceWarning,
+            CURRENT_TRACE_SCHEMA_VERSION,
+        };
+
+        let make = |seq: u64, us: u64, op: [u8; 16], class: OperationClass, event| {
+            let terminal = matches!(event, TraceEventKind::Finished { .. });
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: seq,
+                monotonic_us: us,
+                utc_unix_ms: 1,
+                operation_id: OperationId::from_bytes(op),
+                operation: class,
+                event,
+                terminal,
+            }
+        };
+
+        let ctrl = [0x00; 16];
+        let op_settled = [0x11; 16];
+        let op_settle_stage_only = [0x22; 16];
+        let op_zero_settle = [0x2a; 16];
+        let op_rejected = [0x33; 16];
+        let records = vec![
+            make(
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(60_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+            ),
+            make(
+                1,
+                100_000,
+                op_settled,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: Some(20),
+                    settle_lit_frames: Some(10),
+                    settle_rgb_frames: Some(8),
+                },
+            ),
+            make(
+                2,
+                110_000,
+                op_settled,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+            ),
+            make(
+                3,
+                200_000,
+                op_settle_stage_only,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IrFaceRoiSettle,
+                    elapsed_us: 80_000,
+                },
+            ),
+            make(
+                4,
+                210_000,
+                op_settle_stage_only,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+            ),
+            make(
+                5,
+                250_000,
+                op_zero_settle,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: Some(0),
+                    settle_lit_frames: Some(0),
+                    settle_rgb_frames: Some(0),
+                },
+            ),
+            make(
+                6,
+                260_000,
+                op_zero_settle,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+            ),
+            make(
+                7,
+                300_000,
+                op_rejected,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Rejected,
+                    proactive: false,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+            ),
+            make(
+                8,
+                310_000,
+                op_rejected,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+            ),
+            make(
+                9,
+                320_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            ),
+        ];
+
+        let rendered = render_timeline(&records, true);
+        let washout_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.contains("IR face-region washout:"))
+            .collect();
+        assert_eq!(washout_lines.len(), 4, "{rendered}");
+        assert!(
+            washout_lines[0].ends_with("; IR Face-AE ROI applied and settled"),
+            "{:?}",
+            washout_lines[0]
+        );
+        assert!(
+            !washout_lines[0].contains("exposure response not tested"),
+            "{:?}",
+            washout_lines[0]
+        );
+        assert!(
+            washout_lines[1].ends_with("; IR Face-AE ROI applied"),
+            "{:?}",
+            washout_lines[1]
+        );
+        assert!(
+            !washout_lines[1].contains("exposure response not tested"),
+            "{:?}",
+            washout_lines[1]
+        );
+        assert!(
+            washout_lines[2].ends_with("; IR Face-AE ROI applied"),
+            "settle_ir_frames=Some(0) must not claim settled: {:?}",
+            washout_lines[2]
+        );
+        assert!(
+            washout_lines[3].ends_with("; exposure response not tested"),
+            "{:?}",
+            washout_lines[3]
+        );
     }
 }

@@ -221,6 +221,11 @@ fn run_experimental(args: &[String]) -> std::process::ExitCode {
         ExperimentalCommand::On => true,
         ExperimentalCommand::Off => false,
     };
+    let settings_path = irlume_common::config::config_path("settings.conf");
+    if let Err(reason) = crate::config_cmd::check_settings_writable(&settings_path) {
+        eprintln!("[split] {reason}");
+        return ExitCode::FAILURE;
+    }
     if !super::is_root() {
         eprintln!("[split] changing the machine-wide split camera pair setting requires root");
         return ExitCode::FAILURE;

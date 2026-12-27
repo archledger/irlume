@@ -1424,13 +1424,17 @@ fn write_atomic_prepared(
         #[cfg(test)]
         scratch_filled_for_test(&file, path);
         if let Some((mode, uid, gid)) = attrs {
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-            // Ownership needs privilege, which every caller that writes PAM has,
-            // but an unusual filesystem can still refuse. A PAM file with the
-            // wrong group is a real access change, so it is reported.
-            std::os::unix::fs::chown(&tmp, Some(uid), Some(gid))
+            // Ownership goes first on the open descriptor, matching
+            // [`apply_metadata`]: fchown(2) can clear set-ID bits, and
+            // fchmod(2) via `File::set_permissions` operates on the same fd
+            // without pathname TOCTOU. Ownership needs privilege, which every
+            // caller that writes PAM has, but an unusual filesystem can still
+            // refuse; a PAM file with the wrong group is a real access change,
+            // so it is reported.
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
                 .map_err(|e| format!("chown {}: {e}", tmp.display()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
         }
         prepare(&file)?;
         file.sync_all()

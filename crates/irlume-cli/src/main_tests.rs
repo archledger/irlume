@@ -2514,7 +2514,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     let (state, detail) = crate::doctor::format_camera_profiles_summary(&none_off);
     assert_eq!(state, State::Info);
     assert!(
-        detail.contains("IRLUME_PROFILE_RGB_FORMAT=0 (schema v2 preferred_rgb_format disabled)"),
+        detail.contains("IRLUME_PROFILE_RGB_FORMAT=0 (schema v2/v3 preferred_rgb_format disabled)"),
         "{detail}"
     );
     let (state, detail) = crate::doctor::format_camera_profiles_summary_with_reason(
@@ -2533,7 +2533,7 @@ fn camera_profiles_doctor_check_formats_sources_suppression_and_ignored_files() 
     assert_eq!(state, State::Info);
     assert!(
         detail.contains(
-            "settings.conf profile_rgb_format=ignore (schema v2 preferred_rgb_format disabled)"
+            "settings.conf profile_rgb_format=ignore (schema v2/v3 preferred_rgb_format disabled)"
         ),
         "{detail}"
     );
@@ -3156,6 +3156,214 @@ fn doctor_resolves_camera_profiles_blc_overrides_and_rollback_valve_from_snapsho
     assert_eq!(
         ctx.blc_override,
         ProfileRgbBlcPrecedenceOverride::KillSwitchEnv
+    );
+}
+
+#[test]
+fn doctor_profile_rgb_format_reports_unreadable_settings_and_ignore_env_accurately() {
+    use crate::doctor::{
+        format_camera_profiles_summary_with_context, resolve_camera_profiles_from_snapshot,
+        ProfileRgbFormatDisableReason,
+    };
+    use irlume_camera::profiles::{
+        CameraProfilesSummary, PreferredRgbFormat, SelectedRgbProfilePreference,
+    };
+    use irlume_common::client::SettingsOrigin;
+    use irlume_common::settings::{
+        SettingKey, SettingObservation, SettingSource, SettingsFileState, SettingsSnapshot,
+    };
+
+    struct EnvRestoreGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvRestoreGuard {
+        fn clear(vars: &[&'static str]) -> Self {
+            let saved = vars.iter().map(|&k| (k, std::env::var_os(k))).collect();
+            for &k in vars {
+                std::env::remove_var(k);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvRestoreGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let _lock = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env_guard = EnvRestoreGuard::clear(&["IRLUME_PROFILE_RGB_FORMAT"]);
+
+    let make_obs = |key: SettingKey, source: SettingSource, val: Option<&str>| SettingObservation {
+        key: key.as_str().to_owned(),
+        source,
+        effective_value: val.map(str::to_owned),
+        ..SettingObservation::default()
+    };
+
+    // 1. Unreadable settings.conf must NOT report profile_rgb_format_enabled = true.
+    let snap_unreadable = SettingsSnapshot {
+        file_state: SettingsFileState::Unreadable,
+        settings: vec![make_obs(
+            SettingKey::ProfileRgbFormat,
+            SettingSource::Unreadable,
+            None,
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (fmt_on, _, ctx_unreadable) = resolve_camera_profiles_from_snapshot(
+        &snap_unreadable,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(
+        !fmt_on,
+        "unreadable settings.conf must not claim profile_rgb_format is enabled"
+    );
+    assert_eq!(
+        ctx_unreadable.format_disable_reason,
+        ProfileRgbFormatDisableReason::UnverifiedUnreadableSettings
+    );
+
+    let suppressed_summary = CameraProfilesSummary {
+        v1_count: 0,
+        v2_count: 1,
+        v3_count: 0,
+        ignored: Vec::new(),
+        load_error: None,
+        profile_rgb_format_enabled: false,
+        selected_schema_version: Some(2),
+        selected_rgb: Some(SelectedRgbProfilePreference::SuppressedByEnv {
+            vid: "04f2".into(),
+            pid: "b6bf".into(),
+            format: PreferredRgbFormat::Mjpg,
+        }),
+        profile_rgb_blc_enabled: true,
+        selected_rgb_blc: None,
+    };
+    let (_, detail_unreadable) =
+        format_camera_profiles_summary_with_context(&suppressed_summary, ctx_unreadable);
+    assert!(
+        detail_unreadable.contains("unverified (settings.conf unreadable"),
+        "{detail_unreadable}"
+    );
+    assert!(
+        !detail_unreadable.contains("IRLUME_PROFILE_RGB_FORMAT=0"),
+        "{detail_unreadable}"
+    );
+
+    let none_summary = CameraProfilesSummary {
+        selected_rgb: None,
+        ..suppressed_summary.clone()
+    };
+    let (_, detail_none_unreadable) =
+        format_camera_profiles_summary_with_context(&none_summary, ctx_unreadable);
+    assert!(
+        detail_none_unreadable.contains(
+            "schema v2/v3 preferred_rgb_format status unverified (settings.conf unreadable)"
+        ),
+        "{detail_none_unreadable}"
+    );
+
+    // 2. File unreadable with omitted observation still fails closed to unverified.
+    let snap_unreadable_omitted = SettingsSnapshot {
+        file_state: SettingsFileState::Unreadable,
+        settings: Vec::new(),
+        ..SettingsSnapshot::default()
+    };
+    let (fmt_on_omitted, _, _) = resolve_camera_profiles_from_snapshot(
+        &snap_unreadable_omitted,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!fmt_on_omitted);
+
+    // 3. Local IRLUME_PROFILE_RGB_FORMAT=ignore reports `=ignore` (not `=0`), and
+    //    `selected_rgb: None` mentions schema v2/v3.
+    let snap_default = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::ProfileRgbFormat,
+            SettingSource::Default,
+            Some("auto"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    std::env::set_var("IRLUME_PROFILE_RGB_FORMAT", "ignore");
+    let (fmt_on_ignore, _, ctx_ignore) = resolve_camera_profiles_from_snapshot(
+        &snap_default,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!fmt_on_ignore);
+    assert_eq!(
+        ctx_ignore.format_disable_reason,
+        ProfileRgbFormatDisableReason::EnvIgnore
+    );
+    let (_, detail_ignore) =
+        format_camera_profiles_summary_with_context(&suppressed_summary, ctx_ignore);
+    assert!(
+        detail_ignore.contains("IRLUME_PROFILE_RGB_FORMAT=ignore"),
+        "{detail_ignore}"
+    );
+    assert!(
+        !detail_ignore.contains("IRLUME_PROFILE_RGB_FORMAT=0"),
+        "{detail_ignore}"
+    );
+    let (_, detail_none_ignore) =
+        format_camera_profiles_summary_with_context(&none_summary, ctx_ignore);
+    assert!(
+        detail_none_ignore.contains(
+            "IRLUME_PROFILE_RGB_FORMAT=ignore (schema v2/v3 preferred_rgb_format disabled)"
+        ),
+        "{detail_none_ignore}"
+    );
+
+    // 4. Local IRLUME_PROFILE_RGB_FORMAT=0 still reports `=0`.
+    std::env::set_var("IRLUME_PROFILE_RGB_FORMAT", "0");
+    let (fmt_on_zero, _, ctx_zero) = resolve_camera_profiles_from_snapshot(
+        &snap_default,
+        SettingsOrigin::LocalDaemonUnavailable,
+    );
+    assert!(!fmt_on_zero);
+    assert_eq!(
+        ctx_zero.format_disable_reason,
+        ProfileRgbFormatDisableReason::EnvZero
+    );
+    let (_, detail_zero) =
+        format_camera_profiles_summary_with_context(&suppressed_summary, ctx_zero);
+    assert!(
+        detail_zero.contains("IRLUME_PROFILE_RGB_FORMAT=0"),
+        "{detail_zero}"
+    );
+    std::env::remove_var("IRLUME_PROFILE_RGB_FORMAT");
+
+    // 5. Daemon env override carrying canonical "ignore" reports `0/ignore` rather than fabricated `=0`.
+    let snap_daemon_env = SettingsSnapshot {
+        settings: vec![make_obs(
+            SettingKey::ProfileRgbFormat,
+            SettingSource::EnvOverride,
+            Some("ignore"),
+        )],
+        ..SettingsSnapshot::default()
+    };
+    let (fmt_on_daemon_env, _, ctx_daemon_env) =
+        resolve_camera_profiles_from_snapshot(&snap_daemon_env, SettingsOrigin::Daemon);
+    assert!(!fmt_on_daemon_env);
+    assert_eq!(
+        ctx_daemon_env.format_disable_reason,
+        ProfileRgbFormatDisableReason::DaemonEnvOverride
+    );
+    let (_, detail_daemon_env) =
+        format_camera_profiles_summary_with_context(&suppressed_summary, ctx_daemon_env);
+    assert!(
+        detail_daemon_env.contains("IRLUME_PROFILE_RGB_FORMAT=0/ignore"),
+        "{detail_daemon_env}"
     );
 }
 

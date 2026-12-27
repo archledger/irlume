@@ -112,6 +112,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         println!("Sensor policy is separate from dual-camera scheduling, PAM wiring and per-attempt consent. Use `irlume auth sensor preflight` to check prerequisites.");
         return ExitCode::SUCCESS;
     };
+    let settings_path = config::config_path("settings.conf");
+    if let Err(reason) = crate::config_cmd::check_settings_writable(&settings_path) {
+        eprintln!("[sensor] {reason}");
+        return ExitCode::FAILURE;
+    }
     if !crate::is_root() {
         eprintln!("[sensor] changing the machine-wide sensor policy requires root");
         return ExitCode::FAILURE;
@@ -120,11 +125,20 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("[sensor] could not update settings.conf; inspect unreadable or invalid settings before changing the policy");
         return ExitCode::FAILURE;
     }
+    let saved_val = match selected {
+        Policy::Dual => "dual",
+        Policy::IrOnlyExperimental => "ir-only-experimental",
+    };
     println!("[sensor] saved: {}", state_label(State::Explicit(selected)));
     println!("{READINESS_NOTE}");
     if selected == Policy::IrOnlyExperimental {
         println!("{WARNING}");
     }
+    crate::config_cmd::warn_legacy_writer_daemon_override(
+        "[sensor]",
+        irlume_common::settings::SettingKey::FaceSensorPolicy,
+        saved_val,
+    );
     ExitCode::SUCCESS
 }
 

@@ -159,10 +159,14 @@ fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::Exi
         (Some("support-report"), _) if args.iter().any(|a| a == "--json") => {
             machine::support_report
         }
-        (Some("camera"), Some("diagnostics")) if args.iter().any(|a| a == "--json") => {
+        (Some("camera"), _)
+            if args.iter().any(|a| a == "diagnostics") && args.iter().any(|a| a == "--json") =>
+        {
             machine::camera_diagnostics
         }
-        (Some("camera"), Some("census")) if args.iter().any(|a| a == "--json") => {
+        (Some("camera"), _)
+            if args.iter().any(|a| a == "census") && args.iter().any(|a| a == "--json") =>
+        {
             machine::camera_census
         }
         // Human write subcommands (`set`/`reset`) never use Contract 1 `--json`;
@@ -250,6 +254,9 @@ fn main() -> std::process::ExitCode {
         if args.first().map(String::as_str) == Some("config") {
             return config_cmd::help();
         }
+        if args.first().map(String::as_str) == Some("retry") {
+            return retry::help();
+        }
         return commands::help();
     }
     if let Some(handler) = machine_handler {
@@ -299,6 +306,10 @@ fn main() -> std::process::ExitCode {
         (Some("uninstall"), _) => uninstall::run(&args),
         (Some("camera"), Some("census")) => camera_census(&args),
         (Some("camera"), Some("diagnostics")) => camera_diagnostics::run_human(&args),
+        (Some("camera"), _) => {
+            eprintln!("usage: irlume camera <census|diagnostics> [options]");
+            std::process::ExitCode::from(2)
+        }
         (Some("version"), _) | (Some("--version"), _) | (Some("-V"), _) => {
             println!("irlume {}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS

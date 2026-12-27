@@ -1249,6 +1249,8 @@ fn wave3_review_critical2_doctor_passive_no_camera_open_and_med13_guards() {
     for id in [
         "camera-nodes",
         "ir-node-access",
+        "camera-profiles",
+        "rgb-usb-streaming",
         "ir-stream-hello-minimum",
         "rgb-stream-hello-minimum",
     ] {
@@ -1257,11 +1259,19 @@ fn wave3_review_critical2_doctor_passive_no_camera_open_and_med13_guards() {
             .find(|c| c.id == id)
             .unwrap_or_else(|| panic!("missing passive check {id}"));
         assert_eq!(row.state, DoctorState::Info, "passive check {id} must be Info");
-        let detail = row.detail.as_deref().unwrap_or("");
-        assert!(
-            detail.contains("never opens camera devices") && detail.contains("Cameras [d]"),
-            "passive check {id} missing guidance: {detail:?}"
-        );
+        if matches!(
+            id,
+            "camera-nodes"
+                | "ir-node-access"
+                | "ir-stream-hello-minimum"
+                | "rgb-stream-hello-minimum"
+        ) {
+            let detail = row.detail.as_deref().unwrap_or("");
+            assert!(
+                detail.contains("never opens camera devices") && detail.contains("Cameras [d]"),
+                "passive check {id} missing guidance: {detail:?}"
+            );
+        }
     }
     let ir_cal = checks
         .iter()
@@ -3678,4 +3688,607 @@ fn wave3_pr1693_r3_doctor_sheet_preserves_glyphless_explanations() {
         Some("irlume doctor".into()),
         "quotes in candidate fix command must be rejected by is_safe_cli_fix"
     );
+}
+
+#[test]
+fn wave3_passive_doctor_emits_usb_streaming_mipi_entries_and_uses_daemon_health_rgb_dev() {
+    use crate::doctor_report::{Report as DoctorReport, State as DoctorState};
+    use irlume_camera::census::{CensusClass, CensusEntry, CensusVerdict};
+    use sheets::doctor_sheet::rows_from_report;
+
+    let _sock = dead_socket();
+
+    // 1. Daemon Health.rgb_dev is read passively without opening `/dev/video*`.
+    let sock_path = std::env::temp_dir().join(format!(
+        "irlume-passive-doctor-health-{}.sock",
+        std::process::id()
+    ));
+    let handle = serve_one(
+        &sock_path,
+        |req| matches!(req, Request::Health),
+        Response::Health {
+            tier: "secure".into(),
+            rgb_dev: Some("/dev/video42".into()),
+            ir_dev: Some("/dev/video44".into()),
+            mesh: true,
+            adapter: false,
+            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: Some(false),
+            model_cache: None,
+            capture_blocked: Some(false),
+        },
+        Duration::ZERO,
+    );
+    let pair = crate::doctor::passive_daemon_rgb_pair();
+    let seen_req = handle.join().unwrap();
+    assert!(matches!(seen_req, Request::Health));
+    assert_eq!(
+        pair,
+        Some(("/dev/video42".to_string(), "/dev/video44".to_string())),
+        "passive doctor must read Health.rgb_dev/ir_dev from running daemon"
+    );
+
+    // 2. Passive MIPI/ISP census entries and always-on `rgb-usb-streaming` +
+    //    `camera-profiles` checks are emitted without opening any video node.
+    let mipi_entries = vec![CensusEntry {
+        node: None,
+        class: CensusClass::MipiIpu { generation: "IPU6" },
+        verdict: CensusVerdict::Unsupported("MIPI pipeline; use a UVC camera"),
+        privacy_engaged: None,
+        evidence: vec!["PCI driver intel-ipu6".into()],
+    }];
+    let mut report = DoctorReport::new_collecting_notes();
+    crate::doctor::report_passive_tui_camera_checks(&mut report, &mipi_entries, pair.as_ref());
+    let (checks, notes) = report.into_checks_and_notes();
+
+    let cam_nodes = checks
+        .iter()
+        .find(|c| c.id == "camera-nodes")
+        .expect("camera-nodes check");
+    assert_eq!(cam_nodes.state, DoctorState::Info);
+    let cam_detail = cam_nodes.detail.as_deref().unwrap_or("");
+    assert!(
+        cam_detail.contains("IPU6") && cam_detail.contains("PCI driver intel-ipu6"),
+        "passive MIPI/ISP census entry must appear in camera-nodes detail: {cam_detail:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.text.contains("IPU6")),
+        "passive MIPI/ISP census entry must also be recorded in doctor notes"
+    );
+
+    let usb_stream = checks
+        .iter()
+        .find(|c| c.id == "rgb-usb-streaming")
+        .expect("always-on rgb-usb-streaming check");
+    assert_eq!(usb_stream.state, DoctorState::Info);
+
+    assert!(
+        checks.iter().any(|c| c.id == "camera-profiles"),
+        "camera-profiles check must be emitted"
+    );
+
+    let rows = rows_from_report(checks, notes);
+    let cam_row = rows
+        .iter()
+        .find(|r| r.id == "camera-nodes")
+        .expect("DoctorSheet camera-nodes row");
+    assert!(
+        cam_row
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("IPU6")),
+        "DoctorSheet must preserve passive MIPI/ISP advisory on camera-nodes row: {:?}",
+        cam_row.detail
+    );
+    assert!(
+        rows.iter().any(|r| r.id == "rgb-usb-streaming"),
+        "DoctorSheet must surface rgb-usb-streaming check"
+    );
+}
+
+#[test]
+fn wave3_passive_doctor_never_sends_capture_mode_status_or_camera_requests() {
+    use crate::doctor_report::{Report as DoctorReport, State as DoctorState};
+    use irlume_common::settings::{SettingsFileState, SettingsSnapshot, SETTINGS_SNAPSHOT_SCHEMA};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _sock = dead_socket();
+    let sock_path = std::env::temp_dir().join(format!(
+        "irlume-passive-doctor-no-cam-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::env::set_var("IRLUME_SOCKET", &sock_path);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let sock_clean = sock_path.clone();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut line = String::new();
+                    let read_ok = {
+                        let mut reader = BufReader::new(&stream);
+                        reader.read_line(&mut line).is_ok()
+                    };
+                    if !read_ok || line.trim().is_empty() {
+                        continue;
+                    }
+                    let req: Request = match serde_json::from_str(&line) {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                    seen_srv.lock().unwrap().push(req.clone());
+                    let resp = match req {
+                        Request::Health => Response::Health {
+                            tier: "secure".into(),
+                            rgb_dev: Some("/dev/video42".into()),
+                            ir_dev: Some("/dev/video44".into()),
+                            mesh: true,
+                            adapter: false,
+                            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+                            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            apparmor: None,
+                            split_trust: Some(false),
+                            model_cache: None,
+                            capture_blocked: Some(false),
+                        },
+                        Request::SettingsStatus => Response::SettingsStatus(SettingsSnapshot {
+                            schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+                            file_state: SettingsFileState::Readable,
+                            settings: Vec::new(),
+                        }),
+                        Request::ListProfiles { .. } => Response::Enrollment {
+                            backend_generation: None,
+                            profiles: vec![profile("Default", &["scan-1"])],
+                            require_eyes_open: false,
+                            closure_calibrated: false,
+                            ir_ratio_calibrated: false,
+                            camera_groups: Vec::new(),
+                            camera_store_error: None,
+                            primary_camera: None,
+                        },
+                        Request::CaptureModeStatus => Response::CaptureModeStatus {
+                            mode: "concurrent".into(),
+                            source: "default".into(),
+                            qualification_state: "unqualified_no_authority".into(),
+                            qualification_reason: None,
+                            runtime_degradation: None,
+                            rgb: "/dev/video42".into(),
+                            ir: Some("/dev/video44".into()),
+                            runtime_context: None,
+                            qualification_context: None,
+                        },
+                        _ => Response::Error("not supported in test mock".into()),
+                    };
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&resp).unwrap());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(listener);
+        let _ = std::fs::remove_file(&sock_clean);
+    });
+
+    // 1. Direct passive doctor sweep must never issue CaptureModeStatus or any
+    //    Class::Camera / Class::Pam request, and must mark `capture-mode` as
+    //    skipped in passive TUI view.
+    let mut report = DoctorReport::new_collecting_notes();
+    let _ = crate::doctor::doctor_run_passive_tui(
+        &mut report,
+        &["--user".to_string(), "alice".to_string()],
+        true,
+    );
+    let (checks, _notes) = report.into_checks_and_notes();
+    let cap_mode = checks
+        .iter()
+        .find(|c| c.id == "capture-mode")
+        .expect("capture-mode check must be emitted");
+    assert_eq!(
+        cap_mode.state, DoctorState::Info,
+        "passive capture-mode must be Info, got state={:?} detail={:?}",
+        cap_mode.state, cap_mode.detail
+    );
+    assert_eq!(
+        cap_mode.detail.as_deref(),
+        Some(
+            "skipped in passive TUI view (never opens camera devices); see Cameras or run `sudo irlume doctor`"
+        ),
+        "unexpected passive capture-mode detail: {:?}",
+        cap_mode.detail
+    );
+
+    // 2. Opening DoctorSheet when local probe caps.ir_pair is false (e.g.
+    //    non-UVC / capture-blocked host) but daemon-reported caps.ir_pair is
+    //    true must still treat IR pair as present for `ir-calibration`.
+    let mut app = test_app();
+    app.user = "alice".into();
+    app.caps = irlume_camera::Caps {
+        rgb: true,
+        ir_pair: false,
+    };
+    app.reported_caps = irlume_camera::Caps {
+        rgb: true,
+        ir_pair: true,
+    };
+    app.doctor_sheet_runner = None;
+    app.open_doctor_sheet();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app
+        .doctor_sheet
+        .as_ref()
+        .is_some_and(|sheet| sheet.loading)
+        && Instant::now() < deadline
+    {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    let sheet = app.doctor_sheet.as_ref().expect("doctor sheet open");
+    assert!(!sheet.loading, "doctor sheet should finish collecting");
+    let ir_cal = sheet
+        .checks
+        .iter()
+        .find(|row| row.id == "ir-calibration")
+        .expect("ir-calibration row present");
+    assert_eq!(
+        ir_cal.state, DoctorState::Warn,
+        "reported_caps.ir_pair=true must keep uncalibrated ir-calibration at Warn, got {ir_cal:?}"
+    );
+
+    let recorded = seen.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|r| matches!(r, Request::Health)),
+        "expected passive doctor to query Request::Health against mock daemon, got {recorded:?}"
+    );
+    for req in &recorded {
+        let is_camera_or_pam = matches!(
+            req,
+            Request::CaptureModeStatus
+                | Request::CameraDiagnostics
+                | Request::CameraDiagnosticsWithOptions(_)
+                | Request::ListCameras
+                | Request::Identify
+                | Request::IdentifyFor { .. }
+                | Request::VerifyTest { .. }
+                | Request::PositionSample { .. }
+                | Request::PositionSession { .. }
+                | Request::Enroll { .. }
+                | Request::EnrollOn { .. }
+                | Request::EnrollSplitOn { .. }
+                | Request::EnrollmentSession { .. }
+                | Request::AddScan { .. }
+                | Request::RefreshScan { .. }
+                | Request::AddCameraGroup { .. }
+                | Request::AddCameraGroupOn { .. }
+                | Request::AddSplitCameraGroupOn { .. }
+                | Request::SetupIrEmitter { .. }
+                | Request::TuneCaptureMode { .. }
+                | Request::SelfTest { .. }
+                | Request::SupportProbe { .. }
+                | Request::Authenticate { .. }
+        );
+        assert!(
+            !is_camera_or_pam,
+            "passive doctor must NEVER send CaptureModeStatus or any camera/PAM request, saw {req:?}"
+        );
+    }
+}
+
+#[test]
+fn wave3_doctor_sheet_synthesizes_selinux_load_command() {
+    use crate::doctor_report::State as DoctorState;
+    use sheets::doctor_sheet::extract_fix_command;
+
+    assert_eq!(
+        extract_fix_command("selinux", None, DoctorState::Warn).as_deref(),
+        Some("sudo irlume selinux load")
+    );
+    assert_eq!(
+        extract_fix_command("selinux-policy", None, DoctorState::Fail).as_deref(),
+        Some("sudo irlume selinux load")
+    );
+}
+
+#[test]
+fn wave3_doctor_sheet_footer_renders_untruncated_esc_close() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let mut app = test_app();
+    app.doctor_sheet = Some(DoctorSheet::from_checks(
+        "alice",
+        vec![DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform",
+            state: DoctorState::Pass,
+            detail: Some("Arch Linux".into()),
+        })],
+    ));
+
+    let wide = draw_text_at(&app, 120, 40);
+    assert!(
+        wide.contains(
+            "↑↓ select · Enter expand · Alt+↑↓ detail · 1-3 filter · y copy fix · r re-run · Esc close"
+        ),
+        "120x40 DoctorSheet footer must render full untruncated hint:\n{wide}"
+    );
+    assert!(
+        wide.contains("Esc close") && !wide.contains("Esc clo…"),
+        "120x40 DoctorSheet footer must not clip Esc close:\n{wide}"
+    );
+
+    let narrow = draw_text_at(&app, 80, 24);
+    assert!(
+        narrow.contains("Esc close") && !narrow.contains("Esc clo…"),
+        "80x24 DoctorSheet footer must keep Esc close untruncated:\n{narrow}"
+    );
+}
+
+#[test]
+fn wave3_camera_diag_sheet_requests_structured_errors_with_legacy_fallback_and_renders_illumination_and_parked(
+) {
+    use irlume_common::{
+        CameraCaptureStats, CameraDiagnosticsReport, CameraIlluminationNode,
+        CameraIlluminationState, CameraRoleDiagnostic, CameraStreamRateEvidence,
+        OperationErrorCode,
+    };
+    use sheets::camera_diag_sheet::CameraDiagState;
+    use std::io::Write;
+
+    let _sock = dead_socket();
+
+    // 1. Live spawn sends `CameraDiagnosticsWithOptions { structured_errors: true, .. }`
+    //    so structured `OperationErrorCode` phrases are actually reached.
+    let sock_path = std::env::temp_dir().join(format!(
+        "irlume-cam-diag-structured-{}.sock",
+        std::process::id()
+    ));
+    let handle = serve_one(
+        &sock_path,
+        |req| {
+            matches!(
+                req,
+                Request::CameraDiagnostics | Request::CameraDiagnosticsWithOptions(_)
+            )
+        },
+        Response::OperationError {
+            code: OperationErrorCode::CameraBusy,
+            retryable: true,
+            cause: None,
+        },
+        Duration::ZERO,
+    );
+    let mut sheet = CameraDiagSheet::spawn(Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sheet.is_running() && Instant::now() < deadline {
+        sheet.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen_req = handle.join().unwrap();
+    assert!(
+        matches!(
+            &seen_req,
+            Request::CameraDiagnosticsWithOptions(opts) if opts.structured_errors
+        ),
+        "expected CameraDiagnosticsWithOptions with structured_errors=true, got {seen_req:?}"
+    );
+    match &sheet.state {
+        CameraDiagState::Failed(msg) => {
+            assert_eq!(msg, "Camera is in use by another app. Close it and retry.");
+        }
+        other => panic!("expected structured CameraBusy failure, got {}", match other {
+            CameraDiagState::Running { .. } => "Running",
+            CameraDiagState::Ready(_) => "Ready",
+            CameraDiagState::Failed(_) => "Failed",
+        }),
+    }
+
+    // 2. Older daemon that rejects `CameraDiagnosticsWithOptions` with
+    //    `Response::Error("bad request")` gracefully falls back to legacy
+    //    `Request::CameraDiagnostics`.
+    let sample_report = CameraDiagnosticsReport {
+        rgb: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "rgb".into(),
+                requested_num: 1,
+                requested_den: 30,
+                accepted_num: 1,
+                accepted_den: 30,
+                floor_num: 15,
+                floor_den: 1,
+                tolerance_percent: 98,
+                window_count: 15,
+                window_span_us: 500_000,
+                delivered_num: 30,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 1,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1_000_000,
+                stream_epoch: 1,
+                fourcc: Some("YUYV".into()),
+                width: Some(1280),
+                height: Some(720),
+                parked_startup_buffers: Some(3),
+                startup_ms: Some(120),
+                ae_warmup_frames: Some(4),
+                ae_warmup_ms: Some(110),
+            }),
+            rgb_controls: None,
+        },
+        ir: CameraRoleDiagnostic {
+            known: true,
+            state: "measured".into(),
+            evidence: Some(CameraStreamRateEvidence {
+                role: "ir".into(),
+                requested_num: 1,
+                requested_den: 30,
+                accepted_num: 1,
+                accepted_den: 30,
+                floor_num: 15,
+                floor_den: 1,
+                tolerance_percent: 98,
+                window_count: 15,
+                window_span_us: 500_000,
+                delivered_num: 30,
+                delivered_den: 1,
+                meets_floor: true,
+                sequence_gap: 0,
+                cumulative_drops: 0,
+                clock: "monotonic".into(),
+                source: "end_of_frame".into(),
+                latest_timestamp_us: 1_002_000,
+                stream_epoch: 1,
+                fourcc: Some("GREY".into()),
+                width: Some(640),
+                height: Some(360),
+                parked_startup_buffers: Some(2),
+                startup_ms: Some(90),
+                ae_warmup_frames: None,
+                ae_warmup_ms: Some(75),
+            }),
+            rgb_controls: None,
+        },
+        skew_us: Some(2_000),
+        capture_strategy: "concurrent".into(),
+        illumination: Some(CameraIlluminationState {
+            node: CameraIlluminationNode::Present,
+            frames_classified: Some(12),
+            frames_lit: Some(6),
+            ambient_observed: Some(true),
+            capture_stats: Some(CameraCaptureStats {
+                exposure_time_100ns: Some(125_000),
+                iso_speed: Some(200),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            metadata_inverted: Some(true),
+        }),
+        comparisons: Vec::new(),
+    };
+    let legacy_sock = std::env::temp_dir().join(format!(
+        "irlume-cam-diag-legacy-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&legacy_sock);
+    let listener = std::os::unix::net::UnixListener::bind(&legacy_sock).unwrap();
+    std::env::set_var("IRLUME_SOCKET", &legacy_sock);
+    let report_for_server = sample_report.clone();
+    let legacy_sock_clean = legacy_sock.clone();
+    let legacy_server = std::thread::spawn(move || {
+        let (mut s1, _, _) = accept_wanted(&listener, |r| {
+            matches!(r, Request::CameraDiagnosticsWithOptions(_))
+        });
+        writeln!(
+            s1,
+            "{}",
+            serde_json::to_string(&Response::Error("bad request".into())).unwrap()
+        )
+        .unwrap();
+        let (mut s2, _, _) =
+            accept_wanted(&listener, |r| matches!(r, Request::CameraDiagnostics));
+        writeln!(
+            s2,
+            "{}",
+            serde_json::to_string(&Response::CameraDiagnostics(Box::new(report_for_server)))
+                .unwrap()
+        )
+        .unwrap();
+        drop(listener);
+        let _ = std::fs::remove_file(&legacy_sock_clean);
+    });
+    let mut legacy_sheet = CameraDiagSheet::spawn(Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while legacy_sheet.is_running() && Instant::now() < deadline {
+        legacy_sheet.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    legacy_server.join().unwrap();
+    assert!(
+        matches!(legacy_sheet.state, CameraDiagState::Ready(_)),
+        "older daemon rejecting CameraDiagnosticsWithOptions must fall back to legacy CameraDiagnostics"
+    );
+
+    // 3. Rendered sheet surfaces `parked_startup_buffers` and `report.illumination`
+    //    (including capture stats and metadata_inverted warning).
+    let mut app = test_app();
+    app.camera_diag_sheet = Some(CameraDiagSheet::from_report(sample_report));
+    let wide = draw_text_at(&app, 120, 42);
+    assert!(wide.contains("3 startup buffers"), "wide RGB parked: {wide}");
+    assert!(wide.contains("2 startup buffers"), "wide IR parked: {wide}");
+    assert!(
+        wide.contains("75 ms"),
+        "wide IR AE warmup (None, Some(ms)) must render: {wide}"
+    );
+    assert!(
+        wide.contains("metadata node present"),
+        "wide illumination node: {wide}"
+    );
+    assert!(
+        wide.contains("12 classified, 6 lit, ambient observed"),
+        "wide illumination counts: {wide}"
+    );
+    assert!(wide.contains("Exposure: 12.5 ms"), "wide exposure: {wide}");
+    assert!(wide.contains("ISO 200"), "wide ISO: {wide}");
+    assert!(
+        wide.contains("Illumination metadata inverted"),
+        "wide inverted warning: {wide}"
+    );
+
+    // 4. Narrow 80x24 viewport stacks content cleanly with a working scrollbar
+    //    so parked startup buffers, AE warmup, and illumination stay reachable.
+    let narrow_top = draw_text_at(&app, 80, 24);
+    let max_scroll = app
+        .camera_diag_sheet
+        .as_ref()
+        .expect("camera diag sheet")
+        .max_scroll
+        .get();
+    assert!(
+        max_scroll > 0,
+        "80x24 narrow viewport must overflow into scrollable content:\n{narrow_top}"
+    );
+    let mut narrow_pages = vec![narrow_top];
+    for _ in 0..=max_scroll {
+        app.on_key(KeyCode::Down);
+        narrow_pages.push(draw_text_at(&app, 80, 24));
+    }
+    let narrow_all = narrow_pages.join("\n");
+    for needle in [
+        "3 startup buffers",
+        "2 startup buffers",
+        "75 ms",
+        "metadata node present",
+        "Exposure: 12.5 ms",
+        "Illumination metadata inverted",
+    ] {
+        assert!(
+            narrow_all.contains(needle),
+            "80x24 narrow scroll must reach {needle:?}:\n{narrow_all}"
+        );
+    }
 }

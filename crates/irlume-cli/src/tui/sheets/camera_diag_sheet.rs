@@ -3,16 +3,18 @@
 
 //! In-TUI visual Camera Diagnostics sheet (`CameraDiagSheet`).
 //!
-//! Consumes `Request::CameraDiagnostics` off-thread via `request_cancellable`.
-//! Strictly gated through `ConfirmAct::CameraDiagnostics` (disclosing camera
-//! open + best-effort temporary session control restoration), guarded by
-//! `App::capture_blocked()` upfront and on confirm, and tracked by
+//! Consumes `Request::CameraDiagnosticsWithOptions` (with graceful fallback to
+//! legacy `Request::CameraDiagnostics` on older daemons) off-thread via
+//! `request_cancellable`. Strictly gated through `ConfirmAct::CameraDiagnostics`
+//! (disclosing camera open + best-effort temporary session control restoration),
+//! guarded by `App::capture_blocked()` upfront and on confirm, and tracked by
 //! `App::daemon_task_running()`.
 
 use super::super::*;
 use super::{render_sheet_frame, sheet_bounds};
 use irlume_common::{
-    format_rgb_control_diagnostics, CameraDiagnosticsReport, CameraRoleDiagnostic,
+    format_rgb_control_diagnostics, CameraDiagnosticsOptions, CameraDiagnosticsReport,
+    CameraIlluminationNode, CameraIlluminationState, CameraRoleDiagnostic,
     CameraStreamRateEvidence, OperationErrorCode, Request, Response,
 };
 use ratatui::widgets::{LineGauge, Scrollbar, ScrollbarOrientation, ScrollbarState};
@@ -97,11 +99,38 @@ impl CameraDiagSheet {
         let _ = std::thread::Builder::new()
             .name("tui-cam-diag-sheet".into())
             .spawn(move || {
-                let reply = irlume_common::client::request_cancellable(
-                    &Request::CameraDiagnostics,
+                let deadline = Instant::now() + CAMERA_DIAG_TIMEOUT;
+                let req = Request::CameraDiagnosticsWithOptions(CameraDiagnosticsOptions {
+                    structured_errors: true,
+                    ..Default::default()
+                });
+                let reply = match irlume_common::client::request_cancellable(
+                    &req,
                     CAMERA_DIAG_TIMEOUT,
                     &worker_cancel,
-                );
+                ) {
+                    Ok(Response::Error(msg))
+                        if msg == "bad request" && !worker_cancel.load(Ordering::Relaxed) =>
+                    {
+                        // Older daemon predating `CameraDiagnosticsWithOptions`:
+                        // fall back gracefully to legacy `Request::CameraDiagnostics`
+                        // within the same monotonic deadline budget.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "camera diagnostics timed out",
+                            ))
+                        } else {
+                            irlume_common::client::request_cancellable(
+                                &Request::CameraDiagnostics,
+                                remaining,
+                                &worker_cancel,
+                            )
+                        }
+                    }
+                    other => other,
+                };
                 let _ = tx.send(map_camera_diag_reply(reply));
             });
         Self {
@@ -275,7 +304,13 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
                 Span::raw(format!("{frames} frames")),
             ]));
         }
-        _ => {}
+        (None, Some(ms)) => {
+            lines.push(Line::from(vec![
+                Span::styled("  AE warmup  ", theme.muted_style()),
+                Span::raw(format!("{ms} ms")),
+            ]));
+        }
+        (None, None) => {}
     }
     lines.push(Line::from(vec![
         Span::styled("  drops/win  ", theme.muted_style()),
@@ -284,6 +319,12 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
             ev.cumulative_drops, ev.window_count
         )),
     ]));
+    if let Some(parked) = ev.parked_startup_buffers {
+        lines.push(Line::from(vec![
+            Span::styled("  parked     ", theme.muted_style()),
+            Span::raw(format!("{parked} startup buffers")),
+        ]));
+    }
     lines.push(Line::from(vec![
         Span::styled("  clock      ", theme.muted_style()),
         Span::styled(
@@ -291,6 +332,65 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
             theme.muted_style(),
         ),
     ]));
+    lines
+}
+
+fn format_illumination_lines(illum: &CameraIlluminationState) -> Vec<Line<'static>> {
+    let theme = th();
+    let node = match illum.node {
+        CameraIlluminationNode::Present => "present",
+        CameraIlluminationNode::Absent => "absent",
+    };
+    let summary = match (
+        illum.frames_classified,
+        illum.frames_lit,
+        illum.ambient_observed,
+    ) {
+        (Some(classified), Some(lit), Some(ambient)) => {
+            let ambient_text = if ambient {
+                "ambient observed"
+            } else {
+                "ambient not observed"
+            };
+            format!("metadata node {node} · {classified} classified, {lit} lit, {ambient_text}")
+        }
+        _ => format!("metadata node {node} · illumination statistics unavailable"),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "IR illumination metadata:",
+            Style::new().fg(theme.accent),
+        )),
+        Line::from(Span::styled(summary, theme.muted_style())),
+    ];
+    if let Some(stats) = &illum.capture_stats {
+        let mut parts = Vec::with_capacity(3);
+        if let Some(exposure_100ns) = stats.exposure_time_100ns {
+            let ms = exposure_100ns as f64 / 10_000.0;
+            parts.push(format!("Exposure: {ms:.1} ms"));
+        }
+        if let Some(iso) = stats.iso_speed {
+            parts.push(format!("ISO {iso}"));
+        }
+        if let (Some(num), Some(den)) = (stats.sensor_framerate_num, stats.sensor_framerate_den) {
+            if den > 0 {
+                let fps = f64::from(num) / f64::from(den);
+                parts.push(format!("Sensor: {fps:.1} fps"));
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(Line::from(Span::styled(
+                parts.join(" · "),
+                theme.muted_style(),
+            )));
+        }
+    }
+    if illum.metadata_inverted == Some(true) {
+        lines.push(Line::from(Span::styled(
+            "⚠ Illumination metadata inverted (dark frames brighter than lit; firmware flags ignored)",
+            Style::new().fg(theme.warn),
+        )));
+    }
     lines
 }
 
@@ -586,13 +686,17 @@ impl App {
                     f.render_widget(right_blk, right_col);
                     f.render_widget(ir_para, right_inner);
 
-                    let extra_lines = vec![
+                    let mut extra_lines = vec![
                         Line::from(Span::styled(
                             "Pre-tuning RGB V4L2 controls (restored on close, best-effort):",
                             Style::new().fg(theme.accent),
                         )),
                         Line::from(Span::styled(controls_text, theme.muted_style())),
                     ];
+                    if let Some(illum) = &report.illumination {
+                        extra_lines.push(Line::raw(""));
+                        extra_lines.extend(format_illumination_lines(illum));
+                    }
                     let extra_p = Paragraph::new(extra_lines).wrap(Wrap { trim: false });
                     let full_h =
                         u16::try_from(extra_p.line_count(extra_area.width)).unwrap_or(u16::MAX);
@@ -632,6 +736,10 @@ impl App {
                         Style::new().fg(theme.accent),
                     )));
                     all_lines.push(Line::from(Span::styled(controls_text, theme.muted_style())));
+                    if let Some(illum) = &report.illumination {
+                        all_lines.push(Line::raw(""));
+                        all_lines.extend(format_illumination_lines(illum));
+                    }
                     let para = Paragraph::new(all_lines).wrap(Wrap { trim: false });
                     let full_h =
                         u16::try_from(para.line_count(content_area.width)).unwrap_or(u16::MAX);

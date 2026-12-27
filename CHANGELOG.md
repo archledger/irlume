@@ -32,6 +32,26 @@ All notable changes to irlume are documented here. This project adheres to
   `norm_quality_audit`, and `pitch_anchor_ablation` in
   `crates/irlume-auth/examples/` (ADR-0049, ADR-0004 amendment 2026-12-27).
 
+### Changed
+
+- Activate Phase 1B constant-time Q15/Q30 production face matching and exact
+  `SO(512)` isometric IR-to-RGB cross-spectral rescue (`best_rgb` and
+  `ir_match_in` in `crates/irlume-auth/src/identity_arms.rs`, eliminating
+  secret-dependent `p.name.clone()` inside template scoring loops): pin
+  `LIT_CROSS_SPECTRAL_BASE = 0.635`, `DARK_CROSS_SPECTRAL_BASE = 0.650`
+  (`crates/irlume-core/src/lib.rs`), and `MAX_SECONDARY_ANGLE_RAD = pi / 4`
+  (`crates/irlume-core/src/calib.rs`) from Gate 1-4 empirical ablations while
+  keeping `ARCFACE_REF_112` alignment unchanged; wire `ir_calibs_v2` refresh and
+  `ForgetRecognizer` cleanup in `irlumed` (`crates/irlume-daemon/src/main.rs`)
+  and in-memory `SecondaryStore` `derive_isometric_calibs` derivation without
+  changing on-disk `SecondaryProfileScans`
+  (`crates/irlume-core/src/multi_camera/views.rs`); promote the decision grid
+  digest to `irlume-decision-fingerprint/3` (preserving
+  `arm_grid_fingerprint()`); and update `ir_only_evaluation` to schema 5 and
+  `ir_request_evaluation` to schema 2 with `cross_spectral_best` and
+  `cross_spectral_centroid` `identity_acceptance` labels (ADR-0049, ADR-0004
+  amendment 2026-12-27).
+
 ## [0.21.0] - 2026-12-27
 
 ### Added

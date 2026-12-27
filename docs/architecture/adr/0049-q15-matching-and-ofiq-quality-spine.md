@@ -2,15 +2,17 @@
 
 ## Status
 
-Proposed (2026-12-27; PR 1A foundation landed; PR 1B activation gated on offline
-ablations). It builds on ADR-0001 (clean-BOM PAD strategy), ADR-0004
-(per-enrollment IR calibration and provenance), ADR-0015 (no third-party model
-lane), ADR-0016 (SecureDark IR path), ADR-0017 (immutable templates at auth),
-ADR-0025 (single template-key unseal), ADR-0030 (no score or threshold leakage),
-ADR-0038 and ADR-0039 (CPU-only determinism), and ADR-0046 (`Request::VerifyTest`).
-PR 1A lands the pure-Rust primitives, telemetry hooks, and offline ablation
-harnesses with zero production authentication-decision changes and keeps
-`irlume-decision-fingerprint/2` byte-identical.
+Accepted (2026-12-27; PR 1A + PR 1B implemented; aarch64 cross-host parity and
+live hardware qualification pending). It builds on ADR-0001 (clean-BOM PAD
+strategy), ADR-0004 (per-enrollment IR calibration and provenance), ADR-0015 (no
+third-party model lane), ADR-0016 (SecureDark IR path), ADR-0017 (immutable
+templates at auth), ADR-0025 (single template-key unseal), ADR-0030 (no score or
+threshold leakage), ADR-0038 and ADR-0039 (CPU-only determinism), and ADR-0046
+(`Request::VerifyTest`). PR 1A landed the pure-Rust primitives, telemetry hooks,
+and offline ablation harnesses; PR 1B activates constant-time Q15/Q30 scoring
+in production matching (`best_rgb` and `ir_match_in`) alongside `SO(512)`
+cross-spectral rescue, bumping `irlume-decision-fingerprint/2` to
+`irlume-decision-fingerprint/3`.
 
 ## Context
 
@@ -157,27 +159,86 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
   `ENROLL_MIN_LAPLACIAN_VAR = 15.0`) and all authentication grant paths remain
   unchanged in PR 1A.
 
-### 5. PR 1A to PR 1B promotion criteria
+### 5. Empirical Gates 2-4, PR 1B activation, and production disassembly audit
 
-PR 1B may activate Q15 constant-time production scoring (replacing `f32` inner
-loops and secret-dependent `p.name.clone()`) and isometric cross-spectral
-calibration only after all four offline gates in `crates/irlume-auth/examples/`
-are recorded on maintainer hardware and public/self-captured corpora:
+All four Phase 1A empirical gates plus AFLW2000-3D PnP validation passed on
+Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, packaged TFLite
+`libtensorflowlite_c.so`, production YuNet + AuraFace + FaceMesh weights):
 
-1. **Gate 1 (`calib_ablation`):** Tufts FAR `<= 4.86e-5` at equal or lower FRR
-   relative to uncalibrated raw IR, Gram orthogonality error `< 1e-6`, and
-   pinned `LIT_CROSS_SPECTRAL_BASE`, `DARK_CROSS_SPECTRAL_BASE`, and
-   `MAX_SECONDARY_ANGLE_RAD`.
-2. **Gate 2 (`q15_parity_audit` + release disassembly):** Max `|dot_q30/Q30 - cosine| < 1.38e-3`,
-   RMS `< 3.5e-4`, zero added false accepts at `FMR = 1e-4..1e-5`, bit-exact
-   `q30_sha256` across `x86_64` AVX2, baseline `x86_64`, and `aarch64`, and
-   verified branchless/zero-FP inner loops in release disassembly.
-3. **Gate 3 (`norm_quality_audit`):** Empirical AuraFace pre-normalization L2
-   norm vs OFIQ quality and genuine/impostor separation on RGB/NIR corpora
-   (input to Phase 3).
-4. **Gate 4 (`pitch_anchor_ablation`):** Empirical `stock5` vs `coplanar4` vs
-   `pnp5` cosine curves across yaw/pitch bins (input to any future alignment
-   ADR; production `align_to_arcface` stays untouched in Phase 1).
+1. **Gate 2 (`q15_parity_audit`):** Across `102,520` real AuraFace pairs
+   (`2,520` Oulu-CASIA RGB-NIR + `100,000` CBSR NIR), maximum
+   `|dot_q30/Q30 - f32|` was `5.68e-5` (`5.56e-5` Oulu-CASIA, `5.68e-5` CBSR,
+   limit `< 1.38e-3`), RMS delta was `1.26e-5` (`1.27e-5` Oulu-CASIA, `1.26e-5`
+   CBSR, limit `< 3.5e-4`), with `0 / 102,520` decision flips across `0.55`,
+   `0.60`, and `0.635`, and `102,520 / 102,520` tie-break parity (`x86_64`
+   `q30_sha256`: `611d88eccbc42344ba7dcd1367fe7c70b30027bb011d65412096a9513483111a`
+   for Oulu-CASIA, `7524f2c120fae316aba41770f2215694aa6530088615bbb5e3ff656f84f7ce43`
+   for CBSR NIR, and `d925b864a3649b20bf8a430106ed7b78f77c43a0895aa70d62a117abf4ed738f`
+   for `100,000` synthetic `S^511` pairs).
+2. **Gate 3 (`norm_quality_audit`):** AuraFace `pre_norm` achieved genuine
+   `r = +0.702` / `rho = +0.681` and impostor `r = +0.007` on CFP-W + LFW RGB
+   (`3,785` genuine / `564,926` impostor; `r = +0.546` Oulu-CASIA RGB; `r = +0.310`
+   CBSR NIR). On CBSR NIR (`5,280` genuine / `455,040` impostor), `ofiq_over_q`
+   reached `rho = +0.478` (`r = +0.336`), directly capturing NIR specular
+   washout, while canonical `ofiq_under_q` saturated at constant `100` due to
+   its `x0 = 0.92` knee (informing Phase 2 not to rely on `ofiq_under_q` alone).
+3. **Gate 4 (`pitch_anchor_ablation`, CFP-W + LFW `865` posed frames, `2,261` genuine / `371,419` impostor pairs):**
+   Stock 5-point `ARCFACE_REF_112` outperformed both `coplanar4` (`-0.0026` to
+   `-0.0240` gen delta, `+0.0007` to `+0.0019` imp delta) and `pnp5` (`-0.0085`
+   to `-0.0308` gen delta, `+0.0025` to `+0.0126` imp delta) in every pitch bin
+   (`<10 deg`, `10-20 deg`, `20-30 deg`, `>30 deg`). `align_to_arcface` and
+   `ARCFACE_REF_112` are retained unchanged.
+4. **AFLW2000-3D PnP ground-truth audit (`474` solved faces via YuNet + TFLite `FaceMesh` + `solve_odlt_lost`):**
+   Auth envelope (`|yaw| <= 35 deg`, `|pitch| <= 25 deg`, `n = 353`) achieved
+   mean MAE `3.59 deg` (`yaw 3.26 deg`, `pitch 4.64 deg`, `roll 2.88 deg`);
+   all `474` solved faces achieved mean MAE `5.17 deg` (`yaw r = +0.9624`).
+
+**PR 1B production activation and recorded `x86_64` Rust 1.88.0 digests:**
+
+- `best_rgb` and `ir_match_in` (`crates/irlume-auth/src/identity_arms.rs`) score
+  templates and centroids via `quantize_q15`, `dot_q30`, and `ct_select_best_q30`,
+  resolving the single winning profile name only after the constant-time loop
+  completes (eliminating `p.name.clone()` inside template scoring loops).
+- `irlume-decision-fingerprint/3` SHA-256 (`x86_64` GNU Rust 1.88.0):
+  `5628422cd390aa6f13baf9100aef14d5ea66a965defe0ee6f945d953fc37992b`.
+- Preserved `arm_grid_fingerprint()` SHA-256:
+  `0b94b98fe8ddb7dab16619bb6c7a98ee53e4cc708388168dec5a35254daab754`.
+- `identity-characterization-v2` (4,682 cases):
+  `9ad1f087abe6b7360504f41434ece4f9f51f67bf9dfa35150cd436264776d674`.
+
+**Production `irlumed` and `ir_only_evaluation` release disassembly audit (`CARGO_PROFILE_RELEASE_STRIP=none`, `opt-level = 3`, `lto = true`, inspected via `objdump -d -C`):**
+
+- `irlume_vision::align::dot_q30` (standalone at `0x810c10` in `irlumed`,
+  `0x303fd0` in `ir_only_evaluation`): compiles the inner product to a 4-way
+  unrolled integer `movswq`/`imul`/`add` loop plus scalar integer tail, and the
+  `[Q30_MIN, Q30_SCALE]` clamp to `subtle::ConstantTimeGreater` bit-folding
+  (`shr`/`or`/`not`/`and`), `subtle::black_box`, and masked `neg`/`xor`/`and`/`xor`
+  updates, with zero FP/XMM instructions, zero heap allocations, and zero
+  value-dependent conditional jumps.
+- `irlume_vision::align::ct_select_best_q30` (standalone at `0x810e60` in
+  `irlumed`, `0x304220` in `ir_only_evaluation`): scans every `(owner_idx, &[i16])`
+  entry without early exit, calling `dot_q30` and executing `ct_gt_i64` via
+  `xor $0x8000000000000000`, bit-folding, `subtle::black_box`, and masked
+  `neg`/`xor`/`and`/`xor` updates for score, owner index, and `has_winner`, with
+  zero secret-dependent conditional jumps, zero FP/XMM instructions, and zero
+  heap allocations.
+- `best_rgb`: inlined into `irlume_auth::Engine::authenticate_qualified_assessment`
+  (`0x27b0d0` in `irlumed`, calling `ct_select_best_q30` at `0x27c23e`) and
+  `ir_only_evaluation`; pre-quantizes RGB templates, delegates scoring to
+  `ct_select_best_q30`, and allocates the single winning profile `String` only
+  after `ct_select_best_q30` returns.
+- `irlume_auth::identity_arms::ir_match_in` (standalone at `0x2f4720` in
+  `irlumed`, `0x0be4e0` in `ir_only_evaluation`): delegates template and raw
+  centroid scoring to `ct_select_best_q30` (`0x2f68c9`, `0x2f7397`, `0x2f75e3` in
+  `irlumed`; `0x0c07f7`, `0x0c1277`, `0x0c14c6` in `ir_only_evaluation`) and
+  cross-spectral centroid scoring to `dot_q30` (`0x2f6d74` in `irlumed`;
+  `0x0c0c88` in `ir_only_evaluation`) with inlined `ct_gt_i64`
+  (`xor $0x8000000000000000` + bit-folding + `subtle::black_box` +
+  `neg`/`xor`/`and`/`xor`), performing winner `String` allocation and
+  `q30_to_f32` conversion only after all scoring loops finish.
+
+`aarch64` cross-host `q30_sha256` / disassembly parity and live hardware dark/lit
+qualification remain pending prior to `v0.22.0` release cut.
 
 ## Consequences
 

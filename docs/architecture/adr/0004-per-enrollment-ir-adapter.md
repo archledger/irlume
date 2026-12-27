@@ -115,3 +115,100 @@ migration, or attribute cached fits after their original scans were removed.
 It preserves the stored format and existing explicit tags; it does not claim
 to reconstruct missing historical provenance. The legacy retag API remains
 a no-op, and the old startup marker only caches compatibility notices.
+
+## Amendment 2026-12-27 (PR 1A draft): Isometric SO(512) calibration and ir_calibs_v2
+
+**Status:** PR 1A draft foundation landed (`crates/irlume-core/src/calib.rs`,
+`crates/irlume-core/src/storage.rs`, `crates/irlume-auth/examples/calib_ablation.rs`).
+Production authentication continues using legacy `IrCalibration` and preserves
+`irlume-decision-fingerprint/2` unchanged until PR 1B passes Gate 1 on Tufts,
+CBSR, and maintainer multi-condition corpora.
+
+### 1. Angular Central Gaussian ridge hubness proof
+
+Legacy per-enrollment ridge regression solves
+`W = (A^T A + lambda I)^(-1) (A^T B + lambda I) = I + M N` at fixed
+`RIDGE_LAMBDA = 0.5` and renormalizes `y = (x W) / ||x W||_2`. Because `W` is
+non-orthogonal (`sigma_max ~ 1.339`, `sigma_min ~ 0.453`, `det W ~ 0.2875`),
+pushing a uniform impostor distribution `u_{S^511}` through `x -> (x W) / ||x W||_2`
+induces an Angular Central Gaussian (ACG) pushforward density whose Jacobian
+concentrates unrelated impostors around the enrolled user's RGB centroid
+`mu_B` (`+34` to `+50` log-density, a `10^14` to `10^21`-fold local density
+spike). That hub explains the ~2x Tufts FAR inflation measured in ADR-0016
+(`6.60e-5` best-of-N and `7.30e-5` centroid at `0.635` vs `4.86e-5` uncalibrated
+at `0.60`). Constraining cross-spectral calibration strictly to `R in SO(512)`
+(`R^T R = I`, `det R = +1`) guarantees `||x R||_2 = 1` and `|det R| = 1`, so
+the pushforward density satisfies `p_R(y) = u_{S^511}(y)` everywhere on
+`S^511` with zero hubness.
+
+### 2. IR-vs-IR isometry cancellation proof
+
+For any exact orthogonal rotation `R in SO(512)` and unit IR embeddings
+`x_IR, t_IR in S^511`:
+
+```text
+<R x_IR, R t_IR> = x_IR^T R^T R t_IR = <x_IR, t_IR>
+```
+
+and for any normalized IR template centroid `mu_IR`:
+
+```text
+<R x_IR, (sum_j R t_j) / ||sum_j R t_j||_2> = <R x_IR, R mu_IR> = <x_IR, mu_IR>
+```
+
+Applying `R` to both probe and IR template in IR-vs-IR matching therefore
+cancels identically. Accordingly, PR 1B separates hub-free same-spectrum
+IR-vs-IR matching (`raw_best` and provenance-gated `raw_centroid`) from
+cross-spectral isometric IR-to-RGB rescue (`cross_best` and `cross_centroid`),
+which rotates only the IR probe via `y = R x_IR` and scores against enrolled RGB
+templates and the RGB centroid.
+
+### 3. Isometric constructions landed in PR 1A
+
+`crates/irlume-core/src/calib.rs` adds zero-dependency `f64` `IsometricCalibration`
+(`GeodesicTransportV1` and `ProcrustesSubspaceV1`) via `fit_isometric` and
+`fit_isometric_with_caps` while keeping `IrCalibration` and `fit` intact:
+
+- `3 <= n < 8` (`MIN_FIT_PAIRS = 3`, `PROCRUSTES_MIN_PAIRS = 8`): rank-2 geodesic
+  parallel transport between spherical means `(p, q)` with small-sample angular
+  shrinkage `theta_tilde = min((n / (n + 0.5)) * theta, max_primary_rad)`
+  (`GEODESIC_SHRINK_LAMBDA = 0.5`, `MAX_PRIMARY_ANGLE_RAD = pi / 2`), rejecting
+  antipodal means (`theta > pi - 1e-4`).
+- `8 <= n <= 30` (`MAX_FIT_PAIRS = 30`): Modified Gram-Schmidt with column
+  pivoting QR (`r <= min(2n, d)`), projected Tikhonov cross-covariance
+  `M_sub = B_tilde^T A_tilde + lambda I_r` (`PROCRUSTES_LAMBDA = 0.5`),
+  One-Sided Jacobi SVD with `det > 0` orientation enforcement, skew-symmetric
+  Cayley principal-angle clamping (`MAX_PRIMARY_ANGLE_RAD = pi / 2`,
+  `MAX_SECONDARY_ANGLE_RAD = pi / 4`) with double-`lambda` retry and clean
+  fallback to `GeodesicTransportV1` on rank deficiency (`r < 2`) or persistent
+  Cayley singularity, and `IsometricCalibration::is_valid` enforcing finiteness,
+  dimension, rank, orthogonality, and `det > 0.99`.
+- Measured PR 1A synthetic baseline (`calib_ablation --synthetic`): max Gram
+  orthogonality error `6.42e-8` (limit `< 1e-6`), max unit norm error `3.34e-8`.
+
+### 4. Downgrade-safe `FaceProfile.ir_calibs_v2` storage
+
+`crates/irlume-core/src/storage.rs` adds `FaceProfile.ir_calibs_v2: BTreeMap<String, IsometricCalibration>`
+annotated with `#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`,
+alongside `calib_v2_for` and `set_calib_v2_for`:
+
+- Legacy `IrCalibration`, `FaceProfile.ir_calib`, `FaceProfile.ir_calibs`, and
+  `SecondaryProfileScans` (`#[serde(deny_unknown_fields)]`) stay untouched so
+  downgrading to `<= v0.21.0` deserializes existing and newly saved profiles
+  without error and falls back cleanly to raw IR matching.
+- `calib_v2_for` enforces the exact 2026-09-06 zero-untagged-IR provenance
+  guard as `calib_for`: any scan with `ir.is_some()` and `ir_space.is_none()`
+  in the target recognizer space withholds v2 calibration without mutating
+  stored profile state.
+
+### 5. Gate 1 PR 1B promotion bar
+
+Before PR 1B activates `ir_calibs_v2` writes or cross-spectral IR-to-RGB rescue,
+`calib_ablation` across Tufts NIR-RGB, CBSR NIR, and the maintainer
+multi-condition corpus must establish:
+
+- Tufts cross-spectral / combined FAR `<= 4.86e-5` at equal or lower FRR
+  relative to uncalibrated raw IR;
+- Gram orthogonality error `< 1e-6` across every fitted `IsometricCalibration`;
+- Pinned empirical constants for `LIT_CROSS_SPECTRAL_BASE`,
+  `DARK_CROSS_SPECTRAL_BASE`, and `MAX_SECONDARY_ANGLE_RAD`.

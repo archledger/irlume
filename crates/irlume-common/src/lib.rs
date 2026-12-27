@@ -5335,7 +5335,8 @@ mod tests {
     #[test]
     fn create_dir_all_durable_syncs_parent_and_fails_on_unreadable_parent() {
         use std::os::unix::fs::PermissionsExt as _;
-        let base = std::env::temp_dir().join(format!("irlume-durable-dir-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("irlume-durable-dir-sync-{}", std::process::id()));
         let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -7184,7 +7185,8 @@ mod live_status_request_tests {
     fn create_dir_all_durable_rejects_symlink_target() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
-        let root = std::env::temp_dir().join(format!("irlume-durable-dir-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("irlume-durable-dir-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let real_dir = root.join("real");
         crate::create_dir_all_durable_mode(&real_dir, 0o700).unwrap();

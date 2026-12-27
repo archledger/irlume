@@ -778,12 +778,94 @@ mod onnx {
         )
     }
 
-    fn load_ort_from_trusted(
-        path: &std::path::Path,
-        trusted: &crate::trusted_lib::TrustedLibrary,
-    ) -> Result<OrtIdentity, String> {
+    static RETAINED_TRUSTED_ORT_LIBS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>>,
+    > = std::sync::OnceLock::new();
+
+    fn retained_trusted_ort_libs() -> &'static std::sync::Mutex<
+        std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+    > {
+        RETAINED_TRUSTED_ORT_LIBS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Probe a verified ONNX Runtime descriptor and retain its
+    /// [`crate::trusted_lib::TrustedLibrary`] for process lifetime as soon as
+    /// `probe` succeeds.
+    ///
+    /// Because [`probe_runtime`] intentionally keeps its `dlopen` handle open
+    /// for process lifetime, glibc retains the `/proc/self/fd/<N>` string in
+    /// `link_map->l_name` / `l_libname`. Closing FD `N` afterward lets a later
+    /// `open()` (such as `tflite_runtime()`) recycle FD `N`, causing glibc's
+    /// `dlopen("/proc/self/fd/N")` name lookup to return the already-loaded
+    /// ONNX Runtime handle instead of the newly opened library. Retaining the
+    /// winning descriptor keyed by `(dev, ino)` pins FD `N` forever, prevents
+    /// concurrent duplicate `/proc/self/fd/<N>` aliases for the same inode,
+    /// reuses the pinned FD across repeated probes without leaking descriptors,
+    /// and drops failing descriptors cleanly.
+    fn probe_and_retain_trusted_in(
+        retained: &std::sync::Mutex<
+            std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+        >,
+        trusted: crate::trusted_lib::TrustedLibrary,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, String>,
+    ) -> Result<(std::path::PathBuf, OrtIdentity), (std::path::PathBuf, String)> {
+        let key = trusted.dev_ino();
+        let mut map = retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(&key) {
+            let fd_path = existing.fd_path();
+            let fd_cstr = match existing.fd_cstr() {
+                Ok(cstr) => cstr,
+                Err(why) => return Err((fd_path, why)),
+            };
+            // Drop the duplicate descriptor immediately and release the lock
+            // before re-probing the already-retained descriptor (which is never
+            // removed from `retained`).
+            drop(trusted);
+            drop(map);
+            return match probe(&fd_cstr) {
+                Ok(identity) => Ok((fd_path, identity)),
+                Err(why) => Err((fd_path, why)),
+            };
+        }
         let fd_path = trusted.fd_path();
-        match load_ort(&fd_path) {
+        let fd_cstr = match trusted.fd_cstr() {
+            Ok(cstr) => cstr,
+            Err(why) => return Err((fd_path, why)),
+        };
+        match probe(&fd_cstr) {
+            Ok(identity) => {
+                map.insert(key, trusted);
+                Ok((fd_path, identity))
+            }
+            Err(why) => Err((fd_path, why)),
+        }
+    }
+
+    fn load_ort_from_trusted_in(
+        retained: &std::sync::Mutex<
+            std::collections::HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>,
+        >,
+        path: &std::path::Path,
+        trusted: crate::trusted_lib::TrustedLibrary,
+        probe: impl FnOnce(&std::ffi::CStr) -> Result<OrtIdentity, String>,
+        load: impl FnOnce(&std::path::Path) -> Result<OrtIdentity, String>,
+    ) -> Result<OrtIdentity, String> {
+        // Probe and retain `trusted` BEFORE calling `load` (`load_ort`) so that
+        // even if `ort::init_from` or `environment_committed` fails afterward,
+        // the FD whose `/proc/self/fd/<N>` name `probe_runtime` registered in
+        // glibc's link_map stays pinned open for the life of the process.
+        let (fd_path, _probed) =
+            probe_and_retain_trusted_in(retained, trusted, probe).map_err(|(fd_path, why)| {
+                scrub_fd_path(
+                    format!("cannot load ONNX Runtime from {}: {why}", fd_path.display()),
+                    &fd_path,
+                    path,
+                )
+            })?;
+        match load(&fd_path) {
             Ok(mut identity) => {
                 identity.description = scrub_fd_path(identity.description, &fd_path, path);
                 Ok(identity)
@@ -792,18 +874,29 @@ mod onnx {
         }
     }
 
+    fn load_ort_from_trusted(
+        path: &std::path::Path,
+        trusted: crate::trusted_lib::TrustedLibrary,
+    ) -> Result<OrtIdentity, String> {
+        load_ort_from_trusted_in(
+            retained_trusted_ort_libs(),
+            path,
+            trusted,
+            probe_runtime,
+            load_ort,
+        )
+    }
+
     fn probe_trusted(
         path: &std::path::Path,
-        trusted: &crate::trusted_lib::TrustedLibrary,
+        trusted: crate::trusted_lib::TrustedLibrary,
     ) -> Result<OrtIdentity, String> {
-        let fd_path = trusted.fd_path();
-        let fd_cstr = trusted.fd_cstr()?;
-        match probe_runtime(&fd_cstr) {
-            Ok(mut identity) => {
+        match probe_and_retain_trusted_in(retained_trusted_ort_libs(), trusted, probe_runtime) {
+            Ok((fd_path, mut identity)) => {
                 identity.description = scrub_fd_path(identity.description, &fd_path, path);
                 Ok(identity)
             }
-            Err(why) => Err(scrub_fd_path(why, &fd_path, path)),
+            Err((fd_path, why)) => Err(scrub_fd_path(why, &fd_path, path)),
         }
     }
 
@@ -896,7 +989,7 @@ mod onnx {
         if let Some(expected_uid) = expected_root_uid {
             let trusted = crate::trusted_lib::open_trusted_library_in(root, path, expected_uid)
                 .map_err(crate::trusted_lib::TrustedLibError::message)?;
-            return load_ort_from_trusted(path, &trusted);
+            return load_ort_from_trusted(path, trusted);
         }
         load_ort(path)
     }
@@ -909,7 +1002,7 @@ mod onnx {
         if let Some(expected_uid) = expected_root_uid {
             let trusted = crate::trusted_lib::open_trusted_library_in(root, path, expected_uid)
                 .map_err(crate::trusted_lib::TrustedLibError::message)?;
-            return probe_trusted(path, &trusted);
+            return probe_trusted(path, trusted);
         }
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
@@ -922,13 +1015,13 @@ mod onnx {
         expected_root_uid: Option<u32>,
         load_trusted: impl FnOnce(
             &std::path::Path,
-            &crate::trusted_lib::TrustedLibrary,
+            crate::trusted_lib::TrustedLibrary,
         ) -> Result<OrtIdentity, String>,
         load_plain: impl FnOnce(&std::path::Path) -> Result<OrtIdentity, String>,
     ) -> Result<OrtIdentity, String> {
         if let Some(expected_uid) = expected_root_uid {
             return match select_root_ort_in(root, explicit, expected_uid) {
-                RootOrtSelection::Trusted { path, trusted } => load_trusted(&path, &trusted)
+                RootOrtSelection::Trusted { path, trusted } => load_trusted(&path, trusted)
                     .inspect(|identity| {
                         irlume_common::dlog!(
                             "onnxruntime {} loaded from {}",
@@ -983,7 +1076,7 @@ mod onnx {
             return match select_root_ort_in(root, explicit, expected_uid) {
                 RootOrtSelection::Trusted { path, trusted } => {
                     let verdict =
-                        probe_trusted(&path, &trusted).map(|identity| identity.description);
+                        probe_trusted(&path, trusted).map(|identity| identity.description);
                     (Some(path), verdict)
                 }
                 RootOrtSelection::ExplicitNotFound { path, message }
@@ -5222,6 +5315,128 @@ mod onnx {
                 runtime_resolution_in(root, Some(under_writable.as_os_str()), Some(uid));
             let err = verdict.unwrap_err();
             assert!(err.contains("group/world-writable"), "{err}");
+        }
+
+        #[test]
+        fn trusted_ort_retention_pins_fd_reuses_same_fd_and_drops_on_failure() {
+            use std::collections::HashMap;
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            use std::sync::Mutex;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let uid = std::fs::metadata(root).unwrap().uid();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let lib_dir = root.join("usr/lib");
+            for dir in [root.join("usr"), lib_dir.clone()] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let lib = lib_dir.join("libonnxruntime.so");
+            std::fs::write(&lib, b"\x7fELFstub-ort").unwrap();
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let fake_identity = || OrtIdentity {
+                version: "1.32.0".to_string(),
+                build_info: "test".to_string(),
+                description: "1.32.0, mapped from /usr/lib/libonnxruntime.so".to_string(),
+            };
+
+            let cache = Mutex::new(HashMap::new());
+
+            // 1. A failed probe must NOT retain the descriptor in the cache.
+            let trusted_fail =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let (_, fail_msg) = probe_and_retain_trusted_in(&cache, trusted_fail, |_| {
+                Err("invalid ELF header".to_string())
+            })
+            .unwrap_err();
+            assert_eq!(fail_msg, "invalid ELF header");
+            assert!(
+                cache.lock().unwrap().is_empty(),
+                "failed probe must drop TrustedLibrary instead of leaking into cache"
+            );
+
+            // 2. A successful probe retains the descriptor so its FD stays open
+            // and cannot be recycled by a subsequent open().
+            let trusted_ok = crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let key = trusted_ok.dev_ino();
+            let pinned_fd = trusted_ok.raw_fd();
+            let expected_fd_path = PathBuf::from(format!("{PROC_SELF_FD_PREFIX}{pinned_fd}"));
+            let (returned_path, _) = probe_and_retain_trusted_in(&cache, trusted_ok, |cstr| {
+                assert_eq!(cstr.to_str().unwrap(), expected_fd_path.to_str().unwrap());
+                Ok(fake_identity())
+            })
+            .expect("successful probe");
+            assert_eq!(returned_path, expected_fd_path);
+            assert_eq!(cache.lock().unwrap().len(), 1);
+
+            // Verify pinned_fd is still open and refers to the exact same inode.
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(pinned_fd, libc::F_GETFD) } >= 0);
+            let mut st: libc::stat =
+                // SAFETY: `libc::stat` is plain-old-data and overwritten by `fstat`.
+                unsafe { std::mem::zeroed() };
+            // SAFETY: `pinned_fd` is owned by `cache` and `st` is writable.
+            assert_eq!(unsafe { libc::fstat(pinned_fd, &mut st) }, 0);
+            assert_eq!((st.st_dev, st.st_ino), key);
+            let fresh_open = std::fs::File::open(&lib).unwrap();
+            assert_ne!(
+                fresh_open.as_raw_fd(),
+                pinned_fd,
+                "retained FD must not be recyclable by subsequent open()"
+            );
+            drop(fresh_open);
+
+            // 3. Repeated probes of the same (dev, ino) reuse the already-pinned
+            // FD and drop the newly opened duplicate without growing the cache.
+            let trusted_dup = crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            assert_ne!(trusted_dup.raw_fd(), pinned_fd);
+            let mut seen_on_repeat = None;
+            let (repeat_path, _) = probe_and_retain_trusted_in(&cache, trusted_dup, |cstr| {
+                seen_on_repeat = Some(cstr.to_str().unwrap().to_owned());
+                Ok(fake_identity())
+            })
+            .expect("repeated probe");
+            assert_eq!(
+                seen_on_repeat.as_deref(),
+                Some(expected_fd_path.to_str().unwrap())
+            );
+            assert_eq!(repeat_path, expected_fd_path);
+            {
+                let guard = cache.lock().unwrap();
+                assert_eq!(guard.len(), 1);
+                assert_eq!(guard[&key].raw_fd(), pinned_fd);
+            }
+
+            // 4. `load_ort_from_trusted_in` retains the FD on probe success even
+            // when the subsequent `load_ort` step fails (for example
+            // `environment_committed` rejecting an already-initialized env),
+            // and scrubs `/proc/self/fd/<N>` from the returned error.
+            let load_cache = Mutex::new(HashMap::new());
+            let trusted_load =
+                crate::trusted_lib::open_trusted_library_in(root, &lib, uid).unwrap();
+            let load_fd = trusted_load.raw_fd();
+            let err = load_ort_from_trusted_in(
+                &load_cache,
+                &lib,
+                trusted_load,
+                |_| Ok(fake_identity()),
+                |fd_path| {
+                    Err(format!(
+                        "cannot initialize ONNX Runtime from {}: env taken",
+                        fd_path.display()
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(!err.contains(PROC_SELF_FD_PREFIX), "{err}");
+            assert!(err.contains(&lib.display().to_string()), "{err}");
+            assert_eq!(load_cache.lock().unwrap().len(), 1);
+            // SAFETY: F_GETFD reads descriptor flags without modifying state.
+            assert!(unsafe { libc::fcntl(load_fd, libc::F_GETFD) } >= 0);
         }
 
         #[test]

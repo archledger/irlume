@@ -69,11 +69,14 @@ impl TrustedLibError {
 #[derive(Debug)]
 pub(crate) struct TrustedLibrary {
     file: File,
+    #[cfg(feature = "onnx")]
+    dev_ino: (u64, u64),
 }
 
 impl TrustedLibrary {
     /// `/proc/self/fd/<fd>` naming this verified, open library descriptor.
-    /// The caller must keep `self` alive across the `dlopen` call.
+    /// The caller must keep `self` alive across the `dlopen` call (and for the
+    /// lifetime of the process whenever the `dlopen` handle itself is retained).
     pub(crate) fn fd_path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
@@ -84,6 +87,18 @@ impl TrustedLibrary {
         let path = self.fd_path();
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| "invalid /proc/self/fd path".to_string())
+    }
+
+    /// `(st_dev, st_ino)` identity verified via `fstat` when opening this file.
+    #[cfg(feature = "onnx")]
+    pub(crate) fn dev_ino(&self) -> (u64, u64) {
+        self.dev_ino
+    }
+
+    /// Raw file descriptor of the pinned library, for retention tests.
+    #[cfg(all(test, feature = "onnx"))]
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
     }
 }
 
@@ -495,7 +510,11 @@ pub(crate) fn open_trusted_library_in(
                             shown.display()
                         )));
                     }
-                    return Ok(TrustedLibrary { file });
+                    return Ok(TrustedLibrary {
+                        file,
+                        #[cfg(feature = "onnx")]
+                        dev_ino: (actual.dev(), actual.ino()),
+                    });
                 } else {
                     return Err(TrustedLibError::Refused(format!(
                         "refusing to dlopen {}: {} is not a regular file",

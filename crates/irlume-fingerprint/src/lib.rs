@@ -16,7 +16,10 @@
 //!
 //! Ported from linhello (archledger/linhello, the predecessor project).
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -37,18 +40,284 @@ const VERIFY_DEADLINE: Duration = Duration::from_secs(60);
 #[cfg(test)]
 static TOOL_DIR_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-/// Resolve a tool to an absolute path under the standard system dirs, or `None`.
-/// Absolute paths only; never trust `$PATH` for an auth-critical helper.
+/// Fixed system prefixes searched for fprintd and busctl executables.
+/// Includes NixOS `/run/current-system/sw/bin` alongside standard FHS paths.
+const TRUSTED_TOOL_PREFIXES: [&str; 4] = [
+    "usr/bin",
+    "bin",
+    "usr/local/bin",
+    "run/current-system/sw/bin",
+];
+
+/// Maximum total symlink hops followed inside
+/// [`resolve_trusted_executable_in`] (covers NixOS system-profile symlinks and
+/// merged-`/usr` while rejecting loops).
+const MAX_SYMLINK_HOPS: usize = 16;
+
+/// Upper bound on queued path steps during symlink expansion to guard against
+/// pathological symlink fanout.
+const MAX_PENDING_STEPS: usize = 256;
+
+enum PathStep {
+    Parent,
+    Normal(OsString),
+}
+
+fn valid_tool_basename(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Strict directory check: real directory (caller must pass `symlink_metadata`),
+/// owned by `trusted_uid`, and neither group- nor world-writable
+/// (`(mode & 0o022) == 0`). Required on the direct parent of every symlink hop
+/// and of the final executable.
+fn dir_mode_strict(meta: &std::fs::Metadata, trusted_uid: u32) -> bool {
+    meta.file_type().is_dir() && meta.uid() == trusted_uid && (meta.mode() & 0o022) == 0
+}
+
+/// Whether `uid` is unmapped in `/proc/self/uid_map` (kernel `overflowuid`
+/// inside an unprivileged user namespace, such as bubblewrap `--ro-bind / /`).
+///
+/// On a normal Linux host (`0 0 4294967295`), every UID including `65534`
+/// (`nobody`) is mapped, so this always returns `false`. Fails closed (`false`)
+/// if `uid_map` is unreadable or malformed.
+fn uid_is_unmapped_in_uid_map(uid: u32, uid_map: &str) -> bool {
+    let mut saw_entry = false;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(inside), Some(outside), Some(length), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let (Ok(start), Ok(outside_start), Ok(len)) = (
+            inside.parse::<u64>(),
+            outside.parse::<u64>(),
+            length.parse::<u64>(),
+        ) else {
+            return false;
+        };
+        saw_entry = true;
+        // If host root (outside UID 0) is already mapped into this namespace,
+        // an unmapped overflowuid cannot represent a host-root ancestor.
+        if outside_start == 0 && len > 0 {
+            return false;
+        }
+        let uid_u64 = u64::from(uid);
+        if uid_u64 >= start && uid_u64 < start.saturating_add(len) {
+            return false;
+        }
+    }
+    saw_entry
+}
+
+fn is_unmapped_userns_root_ancestor(root: &Path, uid: u32, trusted_uid: u32) -> bool {
+    if root != Path::new("/") || trusted_uid != 0 {
+        return false;
+    }
+    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    uid_is_unmapped_in_uid_map(uid, &uid_map)
+}
+
+/// Intermediate ancestor directory check (strictly above the direct parent of
+/// any symlink hop or the final executable): real directory owned by
+/// `trusted_uid` (or unmapped host-root read-only ancestor in an unprivileged
+/// user namespace when `root == "/"` and `trusted_uid == 0`), never
+/// world-writable (`(mode & 0o002) == 0`), and either non-group-writable or
+/// protected by the sticky bit (`(mode & 0o020) == 0 || (mode & 0o1000) != 0`).
+///
+/// Allows NixOS `/nix/store` (`1775 root:nixbld`) as a strictly-higher
+/// intermediate ancestor while rejecting non-sticky group-writable directories
+/// such as Debian `/usr/local` (`2775 root:staff`).
+fn dir_mode_ancestor_in_root(root: &Path, meta: &std::fs::Metadata, trusted_uid: u32) -> bool {
+    let mode = meta.mode();
+    let owner_ok = meta.uid() == trusted_uid
+        || is_unmapped_userns_root_ancestor(root, meta.uid(), trusted_uid);
+    meta.file_type().is_dir()
+        && owner_ok
+        && (mode & 0o002) == 0
+        && ((mode & 0o020) == 0 || (mode & 0o1000) != 0)
+}
+
+fn parse_relative_steps(path: &Path) -> Option<Vec<PathStep>> {
+    let mut steps = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PathStep::Parent),
+            Component::Normal(part) => steps.push(PathStep::Normal(part.to_os_string())),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(steps)
+}
+
+fn join_confined(root: &Path, rel_parts: &[OsString], leaf: Option<&OsString>) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for part in rel_parts {
+        out.push(part);
+    }
+    if let Some(leaf) = leaf {
+        out.push(leaf);
+    }
+    out
+}
+
+/// Root-confined, component-by-component trusted executable resolver.
+///
+/// Walks `rel_path` starting from `root` using `symlink_metadata` (`lstat`) on
+/// every directory, symlink, and final regular file:
+/// - Confines absolute symlink targets (via `strip_prefix(root)`) and `..`
+///   components to `root`.
+/// - Enforces [`dir_mode_ancestor_in_root`] on strictly-higher intermediate
+///   ancestor directories and strict [`dir_mode_strict`] on the direct parent
+///   of every symlink hop and of the final executable.
+/// - Requires every symlink hop to be owned by `trusted_uid` within
+///   [`MAX_SYMLINK_HOPS`] total hops.
+/// - Requires the final target to be a regular file owned by `trusted_uid`
+///   with `(mode & 0o022) == 0` and `(mode & 0o111) != 0`.
+/// - Returns the canonical, symlink-free `PathBuf` under `root`.
+fn resolve_trusted_executable_in(
+    root: &Path,
+    rel_path: &Path,
+    trusted_uid: u32,
+) -> Option<PathBuf> {
+    let root_meta = std::fs::symlink_metadata(root).ok()?;
+    if !dir_mode_ancestor_in_root(root, &root_meta, trusted_uid) {
+        return None;
+    }
+
+    let initial_steps = parse_relative_steps(rel_path)?;
+    if initial_steps.is_empty() {
+        return None;
+    }
+
+    let mut pending: VecDeque<PathStep> = VecDeque::from(initial_steps);
+    let mut rel_parts: Vec<OsString> = Vec::new();
+    let mut dir_metas: Vec<std::fs::Metadata> = vec![root_meta];
+    let mut hops: usize = 0;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            PathStep::Parent => {
+                if rel_parts.is_empty() {
+                    return None;
+                }
+                rel_parts.pop();
+                dir_metas.pop();
+            }
+            PathStep::Normal(part) => {
+                let candidate = join_confined(root, &rel_parts, Some(&part));
+                let meta = std::fs::symlink_metadata(&candidate).ok()?;
+                let parent_meta = dir_metas.last()?;
+                let ft = meta.file_type();
+
+                if ft.is_symlink() {
+                    if !dir_mode_strict(parent_meta, trusted_uid) {
+                        return None;
+                    }
+                    if meta.uid() != trusted_uid {
+                        return None;
+                    }
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&candidate).ok()?;
+                    if target.as_os_str().is_empty() {
+                        return None;
+                    }
+                    let target_steps = if target.is_absolute() {
+                        let stripped = target.strip_prefix(root).ok()?;
+                        rel_parts.clear();
+                        dir_metas.truncate(1);
+                        parse_relative_steps(stripped)?
+                    } else {
+                        parse_relative_steps(&target)?
+                    };
+                    if pending.len().saturating_add(target_steps.len()) > MAX_PENDING_STEPS {
+                        return None;
+                    }
+                    for target_step in target_steps.into_iter().rev() {
+                        pending.push_front(target_step);
+                    }
+                } else if ft.is_dir() {
+                    if pending.is_empty() {
+                        return None;
+                    }
+                    if !dir_mode_ancestor_in_root(root, &meta, trusted_uid) {
+                        return None;
+                    }
+                    rel_parts.push(part);
+                    dir_metas.push(meta);
+                } else if ft.is_file() {
+                    if !pending.is_empty() {
+                        return None;
+                    }
+                    if !dir_mode_strict(parent_meta, trusted_uid) {
+                        return None;
+                    }
+                    let mode = meta.mode();
+                    if meta.uid() != trusted_uid || (mode & 0o022) != 0 || (mode & 0o111) == 0 {
+                        return None;
+                    }
+                    return Some(candidate);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_tool_in(root: &Path, name: &str, trusted_uid: u32) -> Option<PathBuf> {
+    if !valid_tool_basename(name) {
+        return None;
+    }
+    TRUSTED_TOOL_PREFIXES.iter().find_map(|prefix| {
+        let rel = Path::new(prefix).join(name);
+        resolve_trusted_executable_in(root, &rel, trusted_uid)
+    })
+}
+
+/// Reject usernames that are empty, start with `-` (option-injection risk on
+/// utilities without `G_OPTION_REMAINING`), or contain an interior NUL byte.
+fn validate_username(user: &str) -> Result<(), &'static str> {
+    if user.is_empty() || user.starts_with('-') || user.contains('\0') {
+        return Err("invalid username");
+    }
+    Ok(())
+}
+
+/// Reject finger slot names that are empty, start with `-`, or contain NUL.
+fn validate_finger(finger: &str) -> Result<(), &'static str> {
+    if finger.is_empty() || finger.starts_with('-') || finger.contains('\0') {
+        return Err("invalid finger name");
+    }
+    Ok(())
+}
+
+/// Resolve a tool to a verified canonical absolute path under the fixed system
+/// prefixes, or `None`. Absolute paths only; never trust `$PATH` for an
+/// auth-critical helper.
 fn tool(name: &str) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TOOL_DIR_OVERRIDE.lock().unwrap().clone() {
-        let p = dir.join(name);
-        return p.exists().then_some(p);
+        if !valid_tool_basename(name) {
+            return None;
+        }
+        let expected_uid = std::fs::symlink_metadata(&dir).ok()?.uid();
+        return resolve_trusted_executable_in(&dir, Path::new(name), expected_uid);
     }
-    ["/usr/bin", "/bin", "/usr/local/bin"]
-        .iter()
-        .map(|d| PathBuf::from(d).join(name))
-        .find(|p| p.exists())
+    resolve_tool_in(Path::new("/"), name, 0)
 }
 
 /// Command builder for the fprintd/busctl helpers. `LC_ALL=C` pins the output
@@ -211,9 +480,16 @@ pub enum ListOutcome {
 /// List the fingers `user` has enrolled with fprintd, distinguishing "none
 /// enrolled" from "the listing failed".
 pub fn list_fingers(user: &str) -> ListOutcome {
+    if let Err(msg) = validate_username(user) {
+        return ListOutcome::Error(msg.into());
+    }
     let Some(list) = tool("fprintd-list") else {
         return ListOutcome::Error("fprintd-list not installed".into());
     };
+    // Upstream fprintd `utils/list.c` does not use `GOptionContext`; it loops
+    // over `argv[1..]` directly as literal usernames. Passing `"--"` would make
+    // it query a user literally named `"--"` and fail; `validate_username`
+    // above already rejects empty, NUL, and `-`-prefixed names.
     let out = match helper(list).arg(user).output() {
         Ok(o) => o,
         Err(e) => return ListOutcome::Error(format!("could not run fprintd-list: {e}")),
@@ -294,9 +570,14 @@ fn claim_error(text: &str) -> bool {
 /// single biggest post-suspend failure (fprintd#192/#216: the device stays
 /// claimed across suspend/resume until the daemon restarts).
 pub fn reader_stuck(user: &str) -> bool {
+    if validate_username(user).is_err() {
+        return false;
+    }
     let Some(list) = tool("fprintd-list") else {
         return false;
     };
+    // See `list_fingers`: `fprintd-list` iterates `argv[1..]` without
+    // `GOptionContext`, and `validate_username` rejects `-`-prefixed names.
     let Ok(out) = helper(list).arg(user).output() else {
         return false;
     };
@@ -520,11 +801,20 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
 /// stderr to classify the result (the D-Bus errors land on stderr; dropping it
 /// turned every distinct failure into "enrollment did not complete").
 pub fn enroll_finger(user: &str, finger: &str) -> EnrollOutcome {
+    if let Err(msg) = validate_username(user) {
+        return EnrollOutcome::Failed(msg.into());
+    }
+    if let Err(msg) = validate_finger(finger) {
+        return EnrollOutcome::Failed(msg.into());
+    }
     let Some(enroll) = tool("fprintd-enroll") else {
         return EnrollOutcome::Failed("fprintd-enroll not installed".into());
     };
     let mut cmd = helper(enroll);
-    cmd.args(["-f", finger, user]);
+    // Upstream fprintd `utils/enroll.c` parses arguments with GLib
+    // `GOptionContext` + `G_OPTION_REMAINING`, which honors `--` as end of
+    // options before the positional username.
+    cmd.args(["-f", finger, "--", user]);
     let run = match run_streamed(cmd, ENROLL_DEADLINE) {
         Ok(r) => r,
         Err(e) => return EnrollOutcome::Failed(format!("fprintd-enroll: {e}")),
@@ -597,11 +887,17 @@ pub enum VerifyOutcome {
 /// matches" is a top field complaint (libfprint#401), and catching it here
 /// beats discovering it at the greeter.
 pub fn verify_once(user: &str) -> VerifyOutcome {
+    if let Err(msg) = validate_username(user) {
+        return VerifyOutcome::Error(msg.into());
+    }
     let Some(verify) = tool("fprintd-verify") else {
         return VerifyOutcome::Error("fprintd-verify not installed".into());
     };
     let mut cmd = helper(verify);
-    cmd.arg(user);
+    // Upstream fprintd `utils/verify.c` parses arguments with GLib
+    // `GOptionContext` + `G_OPTION_REMAINING`, which honors `--` as end of
+    // options before the positional username.
+    cmd.args(["--", user]);
     let run = match run_streamed(cmd, VERIFY_DEADLINE) {
         Ok(r) => r,
         Err(e) => return VerifyOutcome::Error(format!("fprintd-verify: {e}")),
@@ -641,9 +937,18 @@ pub fn verify_once(user: &str) -> VerifyOutcome {
 /// OS reinstall, BIOS "clear fingerprints"; libfprint#301, fprintd#126).
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn delete_all(user: &str) -> Result<(), String> {
+    if let Err(msg) = validate_username(user) {
+        return Err(msg.into());
+    }
     let Some(del) = tool("fprintd-delete") else {
         return Err("fprintd-delete not installed".into());
     };
+    // Upstream fprintd `utils/delete.c` uses `GOptionContext` without
+    // `G_OPTION_REMAINING` (so GLib leaves `--` in `argv` when followed by a
+    // `-`-prefixed argument), and older fprintd releases pass `argv[1..]`
+    // straight to D-Bus without `GOptionContext`. `validate_username` above
+    // rejects empty, NUL, and `-`-prefixed names so `user` is never parsed
+    // as an option on any fprintd version.
     let out = helper(del)
         .arg(user)
         .output()
@@ -840,11 +1145,13 @@ mod tests {
     static FAKE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     impl FakeTools {
         fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
             let guard = FAKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let dir =
                 std::env::temp_dir().join(format!("irlume-fpfake-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             *TOOL_DIR_OVERRIDE.lock().unwrap() = Some(dir.clone());
             Self { dir, _guard: guard }
         }
@@ -1079,8 +1386,8 @@ esac"#,
         assert_eq!(try_enroll("tester"), Ok(Some(EnrollOutcome::Enrolled)));
         let args = std::fs::read_to_string(&sentinel).expect("enroll invoked");
         assert!(
-            args.contains("-f left-index-finger tester"),
-            "must skip occupied slot: {args}"
+            args.contains("-f left-index-finger -- tester"),
+            "must skip occupied slot and separate username with --: {args}"
         );
     }
 
@@ -1093,5 +1400,415 @@ esac"#,
         );
         let all: Vec<String> = FINGERS.iter().map(|s| s.to_string()).collect();
         assert_eq!(first_free(&all), None);
+    }
+
+    #[test]
+    fn fprintd_calls_separate_or_validate_dynamic_usernames() {
+        let ft = FakeTools::new("arg-hardening");
+        let log_dir = ft.dir.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let enroll_log = log_dir.join("enroll.args");
+        let verify_log = log_dir.join("verify.args");
+        let list_log = log_dir.join("list.args");
+        let delete_log = log_dir.join("delete.args");
+
+        ft.script(
+            "fprintd-enroll",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho 'Enroll result: enroll-completed'",
+                enroll_log.display()
+            ),
+        );
+        ft.script(
+            "fprintd-verify",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho 'Verify result: verify-match (done)'",
+                verify_log.display()
+            ),
+        );
+        ft.script(
+            "fprintd-list",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho 'User tester has no fingers enrolled for Fake.'",
+                list_log.display()
+            ),
+        );
+        ft.script(
+            "fprintd-delete",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho 'Fingerprints deleted'",
+                delete_log.display()
+            ),
+        );
+
+        // Normal user: enroll/verify place `--` before the positional username;
+        // list/delete pass the validated username directly without `--` so real
+        // fprintd `utils/list.c` and `utils/delete.c` never treat `--` as a user.
+        assert_eq!(
+            enroll_finger("tester", "right-index-finger"),
+            EnrollOutcome::Enrolled
+        );
+        assert_eq!(
+            std::fs::read_to_string(&enroll_log).unwrap(),
+            "-f\nright-index-finger\n--\ntester\n"
+        );
+        assert_eq!(verify_once("tester"), VerifyOutcome::Match);
+        assert_eq!(
+            std::fs::read_to_string(&verify_log).unwrap(),
+            "--\ntester\n"
+        );
+        assert_eq!(list_fingers("tester"), ListOutcome::Fingers(vec![]));
+        assert_eq!(std::fs::read_to_string(&list_log).unwrap(), "tester\n");
+        assert!(delete_all("tester").is_ok());
+        assert_eq!(std::fs::read_to_string(&delete_log).unwrap(), "tester\n");
+
+        // Remove logs so we can prove option-like/invalid usernames never spawn
+        // any helper binary at all.
+        for log in [&enroll_log, &verify_log, &list_log, &delete_log] {
+            let _ = std::fs::remove_file(log);
+        }
+        for bad_user in ["", "--help", "-f", "--", "alice\0bob"] {
+            assert!(
+                matches!(list_fingers(bad_user), ListOutcome::Error(_)),
+                "list_fingers must reject {bad_user:?}"
+            );
+            assert!(
+                !reader_stuck(bad_user),
+                "reader_stuck must reject {bad_user:?}"
+            );
+            assert!(
+                matches!(
+                    enroll_finger(bad_user, "right-index-finger"),
+                    EnrollOutcome::Failed(_)
+                ),
+                "enroll_finger must reject {bad_user:?}"
+            );
+            assert!(
+                matches!(verify_once(bad_user), VerifyOutcome::Error(_)),
+                "verify_once must reject {bad_user:?}"
+            );
+            assert!(
+                delete_all(bad_user).is_err(),
+                "delete_all must reject {bad_user:?}"
+            );
+        }
+        assert!(matches!(
+            enroll_finger("tester", "--help"),
+            EnrollOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            enroll_finger("tester", ""),
+            EnrollOutcome::Failed(_)
+        ));
+        for log in [&enroll_log, &verify_log, &list_log, &delete_log] {
+            assert!(
+                !log.exists(),
+                "invalid argument must fail before spawning {}",
+                log.display()
+            );
+        }
+    }
+
+    fn create_dir_chain_with_mode(root: &Path, rel: &str, leaf_mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cur = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        for (idx, part) in parts.iter().enumerate() {
+            cur.push(part);
+            if !cur.exists() {
+                std::fs::create_dir(&cur).unwrap();
+            }
+            let mode = if idx + 1 == parts.len() {
+                leaf_mode
+            } else {
+                0o755
+            };
+            std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        cur
+    }
+
+    fn write_exec_file(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn resolve_tool_in_enforces_trusted_prefixes_permissions_owner_and_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root =
+            std::env::temp_dir().join(format!("irlume-fp-resolve-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let usr_bin = create_dir_chain_with_mode(&root, "usr/bin", 0o755);
+        let nix_sw_bin = create_dir_chain_with_mode(&root, "run/current-system/sw/bin", 0o755);
+        let nix_store_bin = create_dir_chain_with_mode(&root, "nix/store/test-fprintd/bin", 0o755);
+        let trusted_uid = std::fs::symlink_metadata(&usr_bin).unwrap().uid();
+
+        // 1. Valid executable in /usr/bin resolves cleanly; wrong owner fails.
+        let good = usr_bin.join("fprintd-list");
+        write_exec_file(&good, 0o755);
+        assert_eq!(
+            resolve_tool_in(&root, "fprintd-list", trusted_uid),
+            Some(good.clone())
+        );
+        assert_eq!(
+            resolve_tool_in(&root, "fprintd-list", trusted_uid.wrapping_add(1)),
+            None
+        );
+
+        // 2. Rejects traversal or multi-component names.
+        for bad_name in [
+            "",
+            "../bin/fprintd-list",
+            "/usr/bin/fprintd-list",
+            "a/b",
+            "x\0y",
+        ] {
+            assert_eq!(resolve_tool_in(&root, bad_name, trusted_uid), None);
+        }
+
+        // 3. Rejects non-executable, group-writable, world-writable, and
+        //    directory entries, falling through to a trusted NixOS symlink in
+        //    /run/current-system/sw/bin.
+        let nix_target = nix_store_bin.join("fprintd-verify");
+        write_exec_file(&nix_target, 0o555);
+        let writable_target = nix_store_bin.join("fprintd-enroll-writable");
+        write_exec_file(&writable_target, 0o775);
+        std::fs::set_permissions(&nix_store_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let nix_link = nix_sw_bin.join("fprintd-verify");
+        symlink(&nix_target, &nix_link).unwrap();
+
+        let bad_usr = usr_bin.join("fprintd-verify");
+        for bad_mode in [0o644, 0o775, 0o777] {
+            write_exec_file(&bad_usr, bad_mode);
+            assert_eq!(
+                resolve_tool_in(&root, "fprintd-verify", trusted_uid),
+                Some(nix_target.clone()),
+                "mode {bad_mode:o} in /usr/bin must be skipped in favor of trusted NixOS target"
+            );
+        }
+        std::fs::remove_file(&bad_usr).unwrap();
+        std::fs::create_dir(&bad_usr).unwrap();
+        std::fs::set_permissions(&bad_usr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "fprintd-verify", trusted_uid),
+            Some(nix_target.clone())
+        );
+
+        // 4. Symlink to untrusted (group/world-writable or writable-parent)
+        //    target, dangling symlink, and symlink loop are all rejected.
+        let untrusted_dir = create_dir_chain_with_mode(&root, "untrusted", 0o777);
+        let untrusted_target = untrusted_dir.join("fprintd-delete");
+        write_exec_file(&untrusted_target, 0o755);
+        symlink(&untrusted_target, usr_bin.join("fprintd-delete")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "fprintd-delete", trusted_uid), None);
+
+        symlink(&writable_target, usr_bin.join("fprintd-enroll")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "fprintd-enroll", trusted_uid), None);
+
+        symlink(root.join("missing"), usr_bin.join("dangling")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "dangling", trusted_uid), None);
+
+        let loop_a = usr_bin.join("loop-a");
+        let loop_b = usr_bin.join("loop-b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert_eq!(resolve_tool_in(&root, "loop-a", trusted_uid), None);
+
+        // 5. Writable prefix directory itself is rejected.
+        let local_bin = create_dir_chain_with_mode(&root, "usr/local/bin", 0o775);
+        write_exec_file(&local_bin.join("busctl"), 0o755);
+        assert_eq!(resolve_tool_in(&root, "busctl", trusted_uid), None);
+
+        std::fs::set_permissions(&nix_store_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_tool_in_checks_ancestors_sticky_bits_relative_links_and_root_confinement() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-fp-resolve-ancestors-{}",
+            std::process::id()
+        ));
+        let outside =
+            std::env::temp_dir().join(format!("irlume-fp-resolve-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        let usr_bin = create_dir_chain_with_mode(&root, "usr/bin", 0o755);
+        let usr_lib = create_dir_chain_with_mode(&root, "usr/lib/fprintd", 0o755);
+        let trusted_uid = std::fs::symlink_metadata(&usr_bin).unwrap().uid();
+
+        // 1. Relative symlink targets (`./real-tool`, `../lib/fprintd/real`) and
+        //    merged-`/usr` (`/bin -> usr/bin`) resolve to canonical symlink-free
+        //    paths.
+        let real_local = usr_bin.join("real-tool");
+        write_exec_file(&real_local, 0o755);
+        symlink("./real-tool", usr_bin.join("dot-rel")).unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "dot-rel", trusted_uid),
+            Some(real_local.clone())
+        );
+
+        let real_lib = usr_lib.join("parent-target");
+        write_exec_file(&real_lib, 0o755);
+        symlink("../lib/fprintd/parent-target", usr_bin.join("parent-rel")).unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "parent-rel", trusted_uid),
+            Some(real_lib)
+        );
+
+        // Merged-`/usr`: `/bin -> usr/bin` returns canonical symlink-free path.
+        symlink("usr/bin", root.join("bin")).unwrap();
+        assert_eq!(
+            resolve_trusted_executable_in(&root, Path::new("bin/real-tool"), trusted_uid),
+            Some(real_local.clone())
+        );
+
+        // Symlinked prefix dir pointing to a trusted dir (`usr/local/bin -> ../bin`)
+        // is accepted when the symlink and its parent are trusted, and rejected
+        // when its parent is writable or owner mismatches.
+        let usr_local = create_dir_chain_with_mode(&root, "usr/local", 0o755);
+        symlink("../bin", usr_local.join("bin")).unwrap();
+        assert_eq!(
+            resolve_trusted_executable_in(&root, Path::new("usr/local/bin/real-tool"), trusted_uid),
+            Some(real_local.clone())
+        );
+        assert_eq!(
+            resolve_trusted_executable_in(
+                &root,
+                Path::new("usr/local/bin/real-tool"),
+                trusted_uid.wrapping_add(1)
+            ),
+            None
+        );
+        std::fs::set_permissions(&usr_local, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            resolve_trusted_executable_in(&root, Path::new("usr/local/bin/real-tool"), trusted_uid),
+            None
+        );
+        std::fs::set_permissions(&usr_local, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Multi-hop symlink chain with an untrusted intermediate directory
+        //    must be rejected, even when the final target is in trusted /usr/bin.
+        let bad_hop_dir = create_dir_chain_with_mode(&root, "opt/hop-bad", 0o775);
+        symlink(&real_local, bad_hop_dir.join("hop2")).unwrap();
+        symlink(bad_hop_dir.join("hop2"), usr_bin.join("multi-hop-bad")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "multi-hop-bad", trusted_uid), None);
+
+        // Same multi-hop chain with a sticky-bit 1775 intermediate directory
+        // hosting a symlink directly inside it must ALSO be rejected (direct
+        // parent of every symlink hop requires strict (mode & 0o022) == 0).
+        let sticky_hop_dir = create_dir_chain_with_mode(&root, "opt/hop-sticky", 0o1775);
+        symlink(&real_local, sticky_hop_dir.join("hop2")).unwrap();
+        symlink(
+            sticky_hop_dir.join("hop2"),
+            usr_bin.join("multi-hop-sticky-parent"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "multi-hop-sticky-parent", trusted_uid),
+            None
+        );
+
+        // 3. Non-sticky group-writable ancestor (`0o775` / `0o2775`, e.g. Debian
+        //    `/usr/local`) above a strict `0o755` child and `0o755` binary must
+        //    be rejected.
+        let non_sticky_bin = create_dir_chain_with_mode(&root, "nonsticky/parent/bin", 0o755);
+        write_exec_file(&non_sticky_bin.join("tool"), 0o755);
+        for bad_ancestor_mode in [0o775, 0o2775] {
+            std::fs::set_permissions(
+                root.join("nonsticky/parent"),
+                std::fs::Permissions::from_mode(bad_ancestor_mode),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_trusted_executable_in(
+                    &root,
+                    Path::new("nonsticky/parent/bin/tool"),
+                    trusted_uid
+                ),
+                None,
+                "non-sticky ancestor mode {bad_ancestor_mode:o} must be rejected"
+            );
+        }
+
+        // 4. Sticky-bit group-writable ancestor (`0o1775`, e.g. NixOS
+        //    `/nix/store`) -> `0o555` pkg/bin -> `0o555` binary is ACCEPTED,
+        //    while a binary directly inside `0o1775` is REJECTED.
+        let nix_store = create_dir_chain_with_mode(&root, "nix/store", 0o755);
+        let nix_pkg = nix_store.join("abc-fprintd");
+        let nix_pkg_bin = nix_pkg.join("bin");
+        std::fs::create_dir_all(&nix_pkg_bin).unwrap();
+        let nix_bin_file = nix_pkg_bin.join("fprintd-list");
+        write_exec_file(&nix_bin_file, 0o555);
+        let direct_in_sticky = nix_store.join("direct-tool");
+        write_exec_file(&direct_in_sticky, 0o555);
+        std::fs::set_permissions(&nix_pkg_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&nix_pkg, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+
+        let sw_bin = create_dir_chain_with_mode(&root, "run/current-system/sw/bin", 0o755);
+        symlink(&nix_bin_file, sw_bin.join("nix-sticky-ok")).unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "nix-sticky-ok", trusted_uid),
+            Some(nix_bin_file.clone())
+        );
+
+        symlink(&direct_in_sticky, sw_bin.join("nix-sticky-direct")).unwrap();
+        assert_eq!(
+            resolve_tool_in(&root, "nix-sticky-direct", trusted_uid),
+            None
+        );
+
+        // 5. Absolute & `..` relative symlinks attempting to escape a non-`/`
+        //    `root` must be rejected.
+        create_dir_chain_with_mode(&outside, "bin", 0o755);
+        let outside_tool = outside.join("bin/escaped");
+        write_exec_file(&outside_tool, 0o755);
+        symlink(&outside_tool, usr_bin.join("escape-abs")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "escape-abs", trusted_uid), None);
+
+        let rel_escape = format!(
+            "../../../{}/bin/escaped",
+            outside.file_name().unwrap().to_str().unwrap()
+        );
+        symlink(&rel_escape, usr_bin.join("escape-rel")).unwrap();
+        assert_eq!(resolve_tool_in(&root, "escape-rel", trusted_uid), None);
+
+        // 6. uid_map parser treats host full mapping as mapped (never relaxes
+        //    `nobody`), recognizes unmapped overflowuid in single-UID userns,
+        //    and fails closed on empty/malformed maps.
+        assert!(!uid_is_unmapped_in_uid_map(
+            65534,
+            "         0          0 4294967295\n"
+        ));
+        assert!(uid_is_unmapped_in_uid_map(
+            65534,
+            "         0       1000          1\n"
+        ));
+        assert!(!uid_is_unmapped_in_uid_map(
+            0,
+            "         0       1000          1\n"
+        ));
+        assert!(!uid_is_unmapped_in_uid_map(
+            65534,
+            "         0          0          1\n"
+        ));
+        assert!(!uid_is_unmapped_in_uid_map(65534, ""));
+        assert!(!uid_is_unmapped_in_uid_map(65534, "garbage\n"));
+
+        // Restore writable permissions on read-only Nix fixture dirs before cleanup.
+        std::fs::set_permissions(&nix_pkg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&nix_pkg_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

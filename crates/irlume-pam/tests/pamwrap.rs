@@ -5959,14 +5959,17 @@ fn pamwrap_camera_contention_never_grants_and_keeps_the_password_fallback() {
 /// stops at its budget: a camera that stays taken for the whole wait ends in
 /// the password, not in a hang or a grant. The three replies take turns, so
 /// each is retried rather than ending the loop or the stack. The lower bound
-/// on the elapsed time is exact, since the loop cannot leave before its
-/// budget; the upper bound only catches a budget that grew. The pamtester run
+/// on the elapsed time is exact (`WAIT_BUDGET - WAIT_RETRY_GAP`), since the
+/// loop keeps retrying whenever more than one retry gap remains and hands off
+/// immediately once no further retry can start before the deadline; the upper
+/// bound only catches a budget that grew. The pamtester run
 /// itself sits under an outer deadline, so a wait that never ends fails here
 /// in bounded time instead of holding the lane.
 #[test]
 #[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
 fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
     const WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+    const WAIT_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(400);
     let Some(h) = Harness::try_new("camera-contention-wait") else {
         return;
     };
@@ -6023,8 +6026,8 @@ fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
     );
     assert!(!out.contains(FIXED_TEST_TOKEN), "{out}");
     assert!(
-        took >= WAIT_BUDGET,
-        "the wait ended before its budget: {took:?}"
+        took >= WAIT_BUDGET - WAIT_RETRY_GAP,
+        "the wait ended before its budget minus one retry gap: {took:?}"
     );
     assert!(
         took < WAIT_BUDGET + std::time::Duration::from_secs(10),

@@ -141,6 +141,66 @@ const WAIT_BUDGET: Duration = Duration::from_secs(20);
 /// Pause between attempts in `wait` mode: lets the daemon release the camera
 /// (avoids back-to-back EBUSY) and keeps us from busy-looping.
 const WAIT_RETRY_GAP: Duration = Duration::from_millis(400);
+
+/// Return the retry pause for `wait` mode when another attempt can still begin
+/// strictly before `deadline`, or `None` once the remaining budget cannot cover
+/// `retry_gap` (so `wait` cascades immediately to `PAM_IGNORE` without dead
+/// sleep).
+fn wait_retry_sleep(now: Instant, deadline: Instant, retry_gap: Duration) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining <= retry_gap {
+        return None;
+    }
+    Some(retry_gap)
+}
+
+/// Execute authentication attempts with optional `wait` retries bounded by
+/// `budget`.
+///
+/// Stops immediately without sleeping when the remaining budget cannot cover
+/// `retry_gap`, and rechecks `now() >= deadline` after sleeping (for scheduler
+/// oversleep) so `wait` cannot begin a fresh daemon request after `budget`
+/// expires. Preserves `PAM_ABORT` for explicit polkit declines and
+/// `PAM_IGNORE` fail-safe password fallback everywhere else.
+fn run_wait_loop(
+    wait: bool,
+    budget: Duration,
+    retry_gap: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut attempt_once: impl FnMut() -> (PamError, Released, bool),
+    mut on_success: impl FnMut(Released) -> PamError,
+) -> PamError {
+    let deadline = now() + budget;
+    loop {
+        let (attempt, delivered, stop_wait) = attempt_once();
+        // A polkit decline is terminal (legacy daemons produced it from a
+        // head shake; current daemons never send one):
+        // try_verify returned ABORT, so
+        // abort the whole PAM stack instead of cascading to the password. The
+        // attempt then fails with no password prompt, and the polkit agent
+        // decides what to show (polkit-kde re-prompts and closes after its own
+        // retry count; see POLKIT_VERIFY_STANZA in irlume-cli). Never retried,
+        // even in `wait` mode: the user said no. Only an explicit decline on a
+        // polkit dialog reaches this; every other non-SUCCESS falls to IGNORE below.
+        if attempt == PamError::ABORT {
+            return PamError::ABORT;
+        }
+        if attempt == PamError::SUCCESS {
+            return on_success(delivered);
+        }
+        if !wait || stop_wait {
+            return PamError::IGNORE;
+        }
+        let Some(sleep_for) = wait_retry_sleep(now(), deadline, retry_gap) else {
+            return PamError::IGNORE;
+        };
+        sleep(sleep_for);
+        if now() >= deadline {
+            return PamError::IGNORE;
+        }
+    }
+}
 const FACE_INTENT_INFO: &str = "Type yes to use face authentication";
 const COSMIC_FACE_PROMPT: &CStr = c"Password or yes for face: ";
 
@@ -893,44 +953,38 @@ impl Authentication for IrlumePam {
             // ABORT to close the dialog, because the user explicitly declined and no
             // fallback is wanted for THAT attempt (a timeout or no-match still
             // IGNOREs, so the password box still appears when the user did not decline).
-            let deadline = Instant::now() + WAIT_BUDGET;
-            loop {
-                let (attempt, delivered, stop_wait) = if unseal {
-                    match try_unseal(&pamh, &user, defer_wallet) {
-                        UnsealAttempt::Delivered(delivered) => {
-                            (code_for(delivered), delivered, false)
+            run_wait_loop(
+                wait,
+                WAIT_BUDGET,
+                WAIT_RETRY_GAP,
+                Instant::now,
+                std::thread::sleep,
+                || {
+                    if unseal {
+                        match try_unseal(&pamh, &user, defer_wallet) {
+                            UnsealAttempt::Delivered(delivered) => {
+                                (code_for(delivered), delivered, false)
+                            }
+                            // Shared login/lock services may need identity only when
+                            // release was refused BEFORE any face attempt. A denial,
+                            // transport error or failed delivery must not buy a new
+                            // scan and deadline. Verify rechecks daemon policy.
+                            UnsealAttempt::Unavailable if facefirst || ondemand => {
+                                let outcome = try_verify(&pamh, &user, None);
+                                (outcome.code, Released::Failed, outcome.stop_wait)
+                            }
+                            UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
+                                (PamError::IGNORE, Released::Failed, false)
+                            }
                         }
-                        // Shared login/lock services may need identity only when
-                        // release was refused BEFORE any face attempt. A denial,
-                        // transport error or failed delivery must not buy a new
-                        // scan and deadline. Verify rechecks daemon policy.
-                        UnsealAttempt::Unavailable if facefirst || ondemand => {
-                            let outcome = try_verify(&pamh, &user, None);
-                            (outcome.code, Released::Failed, outcome.stop_wait)
-                        }
-                        UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
-                            (PamError::IGNORE, Released::Failed, false)
-                        }
+                    } else {
+                        let outcome = try_verify(&pamh, &user, intent_confirmation);
+                        (outcome.code, Released::Failed, outcome.stop_wait)
                     }
-                } else {
-                    let outcome = try_verify(&pamh, &user, intent_confirmation);
-                    (outcome.code, Released::Failed, outcome.stop_wait)
-                };
-                // A polkit decline is terminal (legacy daemons produced it from a
-                // head shake; current daemons never send one):
-                // try_verify returned ABORT, so
-                // abort the whole PAM stack instead of cascading to the password. The
-                // attempt then fails with no password prompt, and the polkit agent
-                // decides what to show (polkit-kde re-prompts and closes after its own
-                // retry count; see POLKIT_VERIFY_STANZA in irlume-cli). Never retried,
-                // even in `wait` mode: the user said no. Only an explicit decline on a
-                // polkit dialog reaches this; every other non-SUCCESS falls to IGNORE below.
-                if attempt == PamError::ABORT {
-                    return PamError::ABORT;
-                }
-                if attempt == PamError::SUCCESS {
+                },
+                |delivered| {
                     // `kr` + a COLD login that put the login PASSWORD in
-                    // `PAM_AUTHTOK` → IGNORE, so the `sufficient` control
+                    // `PAM_AUTHTOK` -> IGNORE, so the `sufficient` control
                     // CONTINUES and pam_unix + pam_gnome_keyring authenticate
                     // and unlock from it. Every other success short-circuits:
                     // warm lock, nothing released, no `kr`, and every non-
@@ -945,13 +999,9 @@ impl Authentication for IrlumePam {
                     {
                         return PamError::IGNORE;
                     }
-                    return PamError::SUCCESS;
-                }
-                if !wait || stop_wait || Instant::now() >= deadline {
-                    return PamError::IGNORE;
-                }
-                std::thread::sleep(WAIT_RETRY_GAP);
-            }
+                    PamError::SUCCESS
+                },
+            )
         })
     }
 
@@ -1911,6 +1961,7 @@ export_module!(IrlumePam: Authentication, Account, Password, Session);
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     /// The budget for a daemon that accepts and never replies is the
     /// recorded bound (docs/security/PAM_REPLY_BUDGET.md), and `request`
@@ -2225,7 +2276,225 @@ mod tests {
             "a failed release must cascade to the password, never grant"
         );
     }
-    use super::*;
+
+    #[test]
+    fn wait_mode_clips_final_sleep_and_does_not_start_request_after_deadline() {
+        use std::cell::Cell;
+
+        let budget = Duration::from_secs(20);
+        let gap = Duration::from_millis(400);
+
+        // 1. Nonterminal response arriving < 400 ms before the 20 s deadline:
+        //    no retry can follow before the deadline, so wait cascades
+        //    immediately to PAM_IGNORE with zero dead sleep and no second
+        //    request.
+        {
+            let clock = Cell::new(Instant::now());
+            let attempts = Cell::new(0usize);
+            let mut sleeps = Vec::new();
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    clock.set(clock.get() + Duration::from_millis(19_700));
+                    (PamError::IGNORE, Released::Failed, false)
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(attempts.get(), 1, "must not start a request after deadline");
+            assert!(sleeps.is_empty(), "must not sleep dead time: {sleeps:?}");
+        }
+
+        // 2. Nonterminal response arriving > 400 ms before the deadline:
+        //    sleeps the full 400 ms gap, retries once before the deadline, and
+        //    stops immediately without sleeping once the second attempt leaves
+        //    <= 400 ms remaining.
+        {
+            let clock = Cell::new(Instant::now());
+            let attempts = Cell::new(0usize);
+            let mut sleeps = Vec::new();
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || {
+                    let n = attempts.get() + 1;
+                    attempts.set(n);
+                    let took = if n == 1 {
+                        Duration::from_millis(19_500)
+                    } else {
+                        Duration::from_millis(300)
+                    };
+                    clock.set(clock.get() + took);
+                    (PamError::IGNORE, Released::Failed, false)
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(attempts.get(), 2);
+            assert_eq!(sleeps, vec![gap]);
+        }
+
+        // 3. Scheduler oversleep during the retry gap crosses the deadline:
+        //    the post-sleep deadline recheck prevents starting a new request.
+        {
+            let clock = Cell::new(Instant::now());
+            let attempts = Cell::new(0usize);
+            let mut sleeps = Vec::new();
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| {
+                    sleeps.push(d);
+                    // Simulate scheduler delay pushing wake-up past deadline.
+                    clock.set(clock.get() + d + Duration::from_millis(200));
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    clock.set(clock.get() + Duration::from_millis(19_500));
+                    (PamError::IGNORE, Released::Failed, false)
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(sleeps, vec![gap]);
+        }
+
+        // 4. Response arriving exactly 400 ms before deadline: remaining equals
+        //    retry_gap, so no retry can fit before deadline; cascades
+        //    immediately with zero dead sleep and no second request.
+        {
+            let clock = Cell::new(Instant::now());
+            let attempts = Cell::new(0usize);
+            let mut sleeps = Vec::new();
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| {
+                    sleeps.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    clock.set(clock.get() + Duration::from_millis(19_600));
+                    (PamError::IGNORE, Released::Failed, false)
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(attempts.get(), 1);
+            assert!(sleeps.is_empty(), "must not sleep dead time: {sleeps:?}");
+        }
+
+        // 5. Response already past deadline, non-wait mode, terminal stop_wait,
+        //    explicit ABORT, and SUCCESS outcomes behave as specified.
+        {
+            let clock = Cell::new(Instant::now());
+            let mut slept = false;
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |_| slept = true,
+                || {
+                    clock.set(clock.get() + Duration::from_secs(21));
+                    (PamError::IGNORE, Released::Failed, false)
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert!(!slept);
+        }
+        {
+            let t0 = Instant::now();
+            assert_eq!(wait_retry_sleep(t0 + budget, t0 + budget, gap), None);
+            assert_eq!(
+                wait_retry_sleep(t0 + Duration::from_secs(25), t0 + budget, gap),
+                None
+            );
+            assert_eq!(
+                wait_retry_sleep(t0 + Duration::from_millis(19_600), t0 + budget, gap),
+                None
+            );
+            assert_eq!(
+                wait_retry_sleep(t0 + Duration::from_millis(19_750), t0 + budget, gap),
+                None
+            );
+            assert_eq!(
+                wait_retry_sleep(t0 + Duration::from_millis(19_599), t0 + budget, gap),
+                Some(gap)
+            );
+            assert_eq!(
+                wait_retry_sleep(t0 + Duration::from_millis(19_000), t0 + budget, gap),
+                Some(gap)
+            );
+        }
+        {
+            let t0 = Instant::now();
+            let mut slept = false;
+            assert_eq!(
+                run_wait_loop(
+                    true,
+                    budget,
+                    gap,
+                    || t0,
+                    |_| slept = true,
+                    || (PamError::ABORT, Released::Failed, false),
+                    |_| panic!("unexpected success"),
+                ),
+                PamError::ABORT
+            );
+            assert!(!slept);
+            assert_eq!(
+                run_wait_loop(
+                    true,
+                    budget,
+                    gap,
+                    || t0,
+                    |_| slept = true,
+                    || (PamError::IGNORE, Released::Failed, true),
+                    |_| panic!("unexpected success"),
+                ),
+                PamError::IGNORE
+            );
+            assert!(!slept);
+            assert_eq!(
+                run_wait_loop(
+                    true,
+                    budget,
+                    gap,
+                    || t0,
+                    |_| slept = true,
+                    || (PamError::SUCCESS, Released::AuthtokSet, false),
+                    |delivered| {
+                        assert_eq!(delivered, Released::AuthtokSet);
+                        PamError::SUCCESS
+                    },
+                ),
+                PamError::SUCCESS
+            );
+            assert!(!slept);
+        }
+    }
 
     /// Compile-only contract: the pinned pamlume interface must expose token
     /// clearing, response-free informational text, scoped token reads, and

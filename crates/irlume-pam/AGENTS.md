@@ -47,8 +47,8 @@ login or locks a person out. It is critical-tier
   health keeps the existing consent and daemon authorization.
   Three other bounded paths send more than one request, and all stay: `wait` retries
   `try_verify` or `try_unseal` until a match, until `try_verify` returns a
-  terminal `VerifyOutcome` (`stop_wait: true`), or until an attempt ends after
-  `WAIT_BUDGET` (20 s); `try_verify` sends `structured_errors: true` so it can
+  terminal `VerifyOutcome` (`stop_wait: true`), or until no further retry can
+  begin before `WAIT_BUDGET` (20 s); `try_verify` sends `structured_errors: true` so it can
   read typed `Response::OperationError` replies (falling back to `PAM_IGNORE`
   with `stop_wait: false` on legacy `Response::Error`), suppresses `pamh.info`
   on `OutcomeCause::LidClosed`, adds no `PAM_ABORT` path, and sets

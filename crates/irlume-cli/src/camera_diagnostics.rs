@@ -33,9 +33,7 @@ pub(crate) fn parse_args(
     args: &[String],
     json_mode: bool,
 ) -> Result<CameraDiagnosticsOptions, &'static str> {
-    if args.first().map(String::as_str) != Some("camera")
-        || args.get(1).map(String::as_str) != Some("diagnostics")
-    {
+    if args.first().map(String::as_str) != Some("camera") {
         return Err(USAGE);
     }
 
@@ -46,7 +44,27 @@ pub(crate) fn parse_args(
     let mut seen_rgb_format = false;
     let mut rgb_format: Option<DiagnosticRgbFormat> = None;
 
-    let mut index = 2;
+    let mut index = 1;
+    if json_mode
+        && args
+            .get(index)
+            .map(String::as_str)
+            .is_some_and(is_contract_flag)
+    {
+        let Some(raw_version) = args.get(index + 1) else {
+            return Err(USAGE);
+        };
+        if raw_version.parse::<u32>().is_err() {
+            return Err(USAGE);
+        }
+        seen_contract = true;
+        index += 2;
+    }
+
+    if args.get(index).map(String::as_str) != Some("diagnostics") {
+        return Err(USAGE);
+    }
+    index += 1;
     while index < args.len() {
         let token = args[index].as_str();
         if token == "--json" {
@@ -1307,6 +1325,64 @@ mod tests {
                 );
             }
             other => panic!("expected Response::Error with upgrade hint, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_args_accepts_contract_before_diagnostics_in_json_mode_and_rejects_invalid_forms() {
+        assert_eq!(
+            parse_args(
+                &argv(&["camera", "--contract", "1", "diagnostics", "--json"]),
+                true
+            )
+            .unwrap(),
+            CameraDiagnosticsOptions {
+                structured_errors: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            parse_args(
+                &argv(&[
+                    "camera",
+                    "--contract",
+                    "1",
+                    "diagnostics",
+                    "--concurrent",
+                    "--json",
+                ]),
+                true
+            )
+            .unwrap(),
+            CameraDiagnosticsOptions {
+                concurrent: true,
+                structured_errors: true,
+                ..Default::default()
+            }
+        );
+        for (json_mode, bad) in [
+            (false, vec!["camera", "--contract", "1", "diagnostics"]),
+            (
+                true,
+                vec![
+                    "camera",
+                    "--contract",
+                    "1",
+                    "diagnostics",
+                    "--json",
+                    "--contract",
+                    "1",
+                ],
+            ),
+            (
+                true,
+                vec!["camera", "--contract", "abc", "diagnostics", "--json"],
+            ),
+        ] {
+            assert!(
+                parse_args(&argv(&bad), json_mode).is_err(),
+                "must reject {bad:?} (json_mode={json_mode})"
+            );
         }
     }
 }

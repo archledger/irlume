@@ -155,7 +155,7 @@ pub(in crate::tui) fn extract_fix_command(
             if id.contains("daemon") || id.contains("service") {
                 Some("sudo systemctl restart irlumed".into())
             } else if id.contains("selinux") {
-                Some("sudo irlume selinux install".into())
+                Some("sudo irlume selinux load".into())
             } else if id.contains("pam") || id.contains("login") {
                 Some("sudo irlume login reconcile".into())
             } else if id.contains("tpm") || id.contains("lockout") {
@@ -617,7 +617,7 @@ impl App {
         if let Some(runner) = self.doctor_sheet_runner {
             return DoctorSheet::spawn_with(user, runner);
         }
-        DoctorSheet::spawn(user, self.caps.ir_pair)
+        DoctorSheet::spawn(user, self.caps.ir_pair || self.reported_caps.ir_pair)
     }
 
     /// Dismiss `DoctorSheet`, preserving any in-flight passive doctor sweep in

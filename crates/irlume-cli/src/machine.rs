@@ -59,16 +59,39 @@ enum Contract {
     Unsupported,
 }
 
+/// Machine API flags that consume the next argv token as their value.
+///
+/// Skipping these flag/value pairs during contract negotiation prevents a
+/// malformed flag sequence like `--rgb-format --contract 1 mjpg` from splicing
+/// out `--contract 1` and feeding `mjpg` to `--rgb-format`.
+fn takes_separate_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--user"
+            | "--section"
+            | "--since"
+            | "--rgb-format"
+            | "--action"
+            | "--plan-id"
+            | "--transaction-id"
+    )
+}
+
 /// Read `--contract N` out of an argument list.
 ///
 /// Deliberately tolerant of absence and intolerant of everything else: a
-/// repeated flag, a missing value, a non-numeric value and an out-of-range
-/// version are all refusals rather than guesses.
+/// repeated flag, a missing value, a `--contract=...` spelling, a non-numeric
+/// value and an out-of-range version are all refusals rather than guesses.
 fn negotiate(args: &[String]) -> Contract {
     let mut requested: Option<u32> = None;
     let mut index = 0;
     while index < args.len() {
-        if args[index] == "--contract" {
+        let token = args[index].as_str();
+        if takes_separate_value(token) {
+            index += 2;
+            continue;
+        }
+        if token == "--contract" {
             if requested.is_some() {
                 return Contract::Malformed;
             }
@@ -81,6 +104,9 @@ fn negotiate(args: &[String]) -> Contract {
             requested = Some(version);
             index += 2;
             continue;
+        }
+        if token.starts_with("--contract=") {
+            return Contract::Malformed;
         }
         index += 1;
     }
@@ -96,6 +122,16 @@ fn without_contract(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
+        if takes_separate_value(&args[index]) {
+            out.push(args[index].clone());
+            if let Some(val) = args.get(index + 1) {
+                out.push(val.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
         if args[index] == "--contract" {
             index += 2;
             continue;
@@ -839,13 +875,10 @@ pub fn support_report(args: &[String]) -> ExitCode {
     );
     match serde_json::to_value(report) {
         Ok(value) => emit(&success(COMMAND, value, contract), ExitCode::SUCCESS),
-        Err(error) => {
-            eprintln!("irlume support report serialization failed: {error}");
-            emit(
-                &failure(COMMAND, "operation-failed", false, contract),
-                ExitCode::FAILURE,
-            )
-        }
+        Err(_) => emit(
+            &failure(COMMAND, "operation-failed", false, contract),
+            ExitCode::FAILURE,
+        ),
     }
 }
 
@@ -3356,12 +3389,29 @@ mod tests {
             vec!["version", "--contract", "one", "--json"], // not a number
             vec!["version", "--contract", "-1", "--json"],  // not unsigned
             vec!["version", "--contract", "1", "--contract", "1", "--json"], // repeated
+            vec!["version", "--contract=1", "--json"],      // equals form unsupported
+            vec!["version", "--contract=999", "--json"],    // equals form unsupported
+            vec!["version", "--contract=", "--json"],       // empty equals form
         ] {
             assert!(
                 matches!(negotiate(&args(&bad)), Contract::Malformed),
                 "{bad:?} must be refused"
             );
         }
+        // `--contract` appearing as the value of a valued flag is NOT parsed
+        // as contract negotiation, leaving the command parser to reject it.
+        assert!(matches!(
+            negotiate(&args(&[
+                "camera",
+                "diagnostics",
+                "--rgb-format",
+                "--contract",
+                "999",
+                "mjpg",
+                "--json"
+            ])),
+            Contract::Agreed(1)
+        ));
     }
 
     #[test]
@@ -3375,6 +3425,28 @@ mod tests {
         assert_eq!(
             without_contract(&args(&["profiles", "list", "--json"])),
             args(&["profiles", "list", "--json"])
+        );
+        // Valued flags preserve their following token verbatim so
+        // `--section --contract 1 camera` is never spliced into `--section camera`.
+        assert_eq!(
+            without_contract(&args(&[
+                "config",
+                "list",
+                "--section",
+                "--contract",
+                "1",
+                "camera",
+                "--json"
+            ])),
+            args(&[
+                "config",
+                "list",
+                "--section",
+                "--contract",
+                "1",
+                "camera",
+                "--json"
+            ])
         );
     }
 

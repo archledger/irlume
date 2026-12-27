@@ -7,10 +7,14 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: irlume retry <status|reset> [--user U]";
 
+pub(crate) fn help() -> ExitCode {
+    println!("{USAGE}\nReset verifies your current local login password; root performs an administrator reset.");
+    ExitCode::SUCCESS
+}
+
 pub(super) fn run(sub: Option<&str>, args: &[String]) -> ExitCode {
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
-        println!("{USAGE}\nReset verifies your current local login password; root performs an administrator reset.");
-        return ExitCode::SUCCESS;
+        return help();
     }
     let action = sub.unwrap_or("status");
     if !valid_arguments(action, args) {

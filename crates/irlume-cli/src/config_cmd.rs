@@ -1047,6 +1047,49 @@ fn warn_on_daemon_overrides_or_older_daemon(
     }
 }
 
+/// Warn on stderr when the running `irlumed` has an active environment override
+/// (such as a systemd drop-in) masking a `settings.conf` key written by a
+/// legacy CLI command (`biopolicy`, `auth consent`, `auth sensor`).
+pub(crate) fn warn_legacy_writer_daemon_override(prefix: &str, key: SettingKey, saved_value: &str) {
+    let (snapshot, origin) = crate::preferences::observed_settings();
+    if origin == SettingsOrigin::Daemon {
+        if let Some(obs) = snapshot.get(key) {
+            if obs.env_overridden {
+                let env_name = obs
+                    .active_env_var
+                    .as_deref()
+                    .or(key.def().env_var)
+                    .unwrap_or("IRLUME_*");
+                let effective = format_effective_value(obs);
+                eprintln!(
+                    "{prefix} warning: running irlumed currently applies {effective} via {env_name}, which masks saved {}={saved_value}. Remove the service drop-in override (`sudo systemctl edit irlumed`) and run `sudo systemctl restart irlumed` for settings.conf to take effect.",
+                    key.as_str(),
+                );
+            }
+        }
+        return;
+    }
+    if origin == SettingsOrigin::LocalOlderDaemon {
+        if let Some(pref) = crate::preferences::daemon_state() {
+            let env_name = match key {
+                SettingKey::PrivilegedFaceConsent if pref.consent_overridden => {
+                    Some("IRLUME_PRIVILEGED_FACE_CONSENT")
+                }
+                SettingKey::EnforceBiopolicy if pref.biopolicy_overridden => {
+                    Some("IRLUME_ENFORCE_BIOPOLICY")
+                }
+                _ => None,
+            };
+            if let Some(env_name) = env_name {
+                eprintln!(
+                    "{prefix} warning: running irlumed currently applies an environment override via {env_name}, which masks saved {}={saved_value}. Remove the service drop-in override (`sudo systemctl edit irlumed`) and run `sudo systemctl restart irlumed` for settings.conf to take effect.",
+                    key.as_str(),
+                );
+            }
+        }
+    }
+}
+
 fn format_list_row(obs: &SettingObservation) -> String {
     let val = format_effective_value(obs);
     let src = format_source_label(obs);

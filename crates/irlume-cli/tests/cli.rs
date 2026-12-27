@@ -10340,3 +10340,144 @@ fn config_get_rgb_blc_policy_notes_when_rgb_blc_kill_switch_overrides_it() {
     assert_eq!(doc["data"]["setting"]["effective_value"], "zero");
     assert!(doc["data"]["note"].is_null());
 }
+
+#[test]
+fn legacy_settings_writers_refuse_readonly_symlink_and_warn_on_daemon_env_override() {
+    use irlume_common::settings::{
+        SettingKey, SettingObservation, SettingSource, SettingsFileState, SettingsSnapshot,
+        SETTINGS_SNAPSHOT_SCHEMA,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. Declarative read-only symlink target: all 4 legacy settings.conf
+    //    writers must refuse cleanly via check_settings_writable without writing.
+    let sb_ro = Sandbox::new("legacy-writers-readonly");
+    let target = sb_ro.path("readonly-settings.conf");
+    let original = "enforce_biopolicy=0\nprivileged_face_consent=1\nface_sensor_policy=dual\nsplit_camera_pairs=off\n";
+    std::fs::write(&target, original).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&target, sb_ro.path("cfg/settings.conf")).unwrap();
+
+    for argv in [
+        vec!["biopolicy", "on"],
+        vec!["auth", "consent", "hands-free", "--yes"],
+        vec!["auth", "sensor", "dual"],
+        vec!["split", "experimental", "off"],
+    ] {
+        let (code, _out, err) = run(sb_ro
+            .cmd(&argv)
+            .env_remove("IRLUME_ENFORCE_BIOPOLICY")
+            .env_remove("IRLUME_PRIVILEGED_FACE_CONSENT"));
+        assert_ne!(code, 0, "readonly symlink must block {argv:?}");
+        assert!(
+            err.contains("refusing:") && err.contains("read-only"),
+            "{argv:?} expected read-only refusal, got stderr={err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            original,
+            "{argv:?} must not alter read-only target"
+        );
+    }
+
+    // 2. Daemon env override shadowing newly saved settings: biopolicy and
+    //    auth consent must warn on stderr naming the active drop-in env var.
+    let sb = Sandbox::new("legacy-writers-daemon-override");
+    std::fs::write(sb.path("cfg/settings.conf"), "").unwrap();
+
+    let make_override = |key: SettingKey, env_var: &str, effective: &str| {
+        let def = key.def();
+        SettingObservation {
+            key: def.name.to_owned(),
+            section: def.section(),
+            category: def.category,
+            value_kind: def.value_kind.wire_kind(),
+            apply_mode: def.apply_mode,
+            safety: def.safety,
+            env_var: def.env_var.map(str::to_owned),
+            source: SettingSource::EnvOverride,
+            effective_value: Some(effective.to_owned()),
+            default_value: def.default_value.map(str::to_owned),
+            file_value: None,
+            file_invalid: false,
+            active_env_var: Some(env_var.to_owned()),
+            env_overridden: true,
+            fail_closed: false,
+        }
+    };
+    let snap = SettingsSnapshot {
+        schema_version: SETTINGS_SNAPSHOT_SCHEMA,
+        file_state: SettingsFileState::Readable,
+        settings: vec![
+            make_override(
+                SettingKey::EnforceBiopolicy,
+                "IRLUME_ENFORCE_BIOPOLICY",
+                "0",
+            ),
+            make_override(
+                SettingKey::PrivilegedFaceConsent,
+                "IRLUME_PRIVILEGED_FACE_CONSENT",
+                "0",
+            ),
+        ],
+    };
+    let _reqs = serve(&sock(&sb), move |req| match req {
+        Request::SettingsStatus => Response::SettingsStatus(snap.clone()),
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["biopolicy", "on"], &[])
+        .env_remove("IRLUME_ENFORCE_BIOPOLICY"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        err.contains("IRLUME_ENFORCE_BIOPOLICY") && err.contains("sudo systemctl edit irlumed"),
+        "biopolicy must warn on daemon env override: stderr={err:?}"
+    );
+
+    let (code, out, err) = run(sb
+        .isolated_root_cmd(&["auth", "consent", "required"], &[])
+        .env_remove("IRLUME_PRIVILEGED_FACE_CONSENT"));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        err.contains("IRLUME_PRIVILEGED_FACE_CONSENT")
+            && err.contains("sudo systemctl edit irlumed"),
+        "auth consent must warn on daemon env override: stderr={err:?}"
+    );
+}
+
+#[test]
+fn retry_help_prints_retry_usage_instead_of_top_level_help() {
+    let sb = Sandbox::new("retry-help");
+    for flag in ["--help", "-h"] {
+        let (code, out, err) = run(&mut sb.cmd(&["retry", flag]));
+        assert_eq!(code, 0, "flag={flag} stdout={out} stderr={err}");
+        assert!(err.is_empty(), "flag={flag} stderr={err}");
+        assert!(
+            out.contains("usage: irlume retry <status|reset> [--user U]"),
+            "flag={flag} must print retry usage, got: {out}"
+        );
+        assert!(
+            out.contains("Reset verifies your current local login password"),
+            "flag={flag} must print retry password note, got: {out}"
+        );
+    }
+}
+
+#[test]
+fn camera_unknown_or_missing_subcommand_prints_camera_usage() {
+    let sb = Sandbox::new("camera-usage");
+    for argv in [&["camera"][..], &["camera", "bogus"][..]] {
+        let (code, out, err) = run(&mut sb.cmd(argv));
+        assert_eq!(code, 2, "argv={argv:?} stdout={out} stderr={err}");
+        assert!(out.is_empty(), "argv={argv:?} stdout={out}");
+        assert!(
+            err.contains("usage: irlume camera <census|diagnostics> [options]"),
+            "argv={argv:?} expected camera usage, got stderr={err:?}"
+        );
+        assert!(
+            !err.contains("unknown command 'camera'"),
+            "argv={argv:?} must not claim camera is unknown: {err:?}"
+        );
+    }
+}

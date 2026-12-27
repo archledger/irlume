@@ -450,7 +450,7 @@ impl App {
     /// Short human-facing banner/toast text for a read-only `settings.conf` symlink.
     fn readonly_notice(reason: &str) -> &'static str {
         if reason.contains("NixOS") {
-            "Read-only settings.conf (NixOS): update services.irlume.settings and rebuild"
+            "Read-only settings.conf (NixOS): update environment.etc.\"irlume/settings.conf\" and rebuild"
         } else {
             "Read-only settings.conf: update the declarative source instead"
         }
@@ -652,24 +652,39 @@ impl App {
                 }
                 _ => {}
             }
-            // `PreferencesState` cannot distinguish an explicit default-valued
-            // entry saved in `settings.conf` (e.g. `privileged_face_consent=1`)
-            // from an unset built-in default. When the fresh effective value
-            // still matches `settings_snapshot` and the snapshot recorded
-            // `SettingSource::File`, preserve its `file_value` provenance.
-            if !obs.env_overridden && obs.source == SettingSource::Default {
-                if let Some(snap_obs) = self
-                    .settings_snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.get(key))
+            // `PreferencesState` cannot distinguish:
+            // 1. An explicit default-valued entry saved in `settings.conf`
+            //    (e.g. `privileged_face_consent=1` or `forbid_external_cameras=0`)
+            //    from an unset built-in default; or
+            // 2. A daemon `EnvOverride` on `ForbidExternalCameras` (since
+            //    `PreferencesState` carries no override flag or `active_env_var`
+            //    for `IRLUME_CAMERA_REQUIRE_FIXED` / `IRLUME_FORBID_EXTERNAL_CAMERAS`).
+            // When the fresh effective value still matches `settings_snapshot`,
+            // preserve the snapshot's richer provenance instead of clobbering it.
+            if let Some(snap_obs) = self
+                .settings_snapshot
+                .as_ref()
+                .and_then(|snap| snap.get(key))
+            {
+                if key == SettingKey::ForbidExternalCameras
+                    && self.settings_origin == Some(SettingsOrigin::Daemon)
+                    && snap_obs.source == SettingSource::EnvOverride
+                    && snap_obs.effective_value == obs.effective_value
                 {
-                    if snap_obs.source == SettingSource::File
-                        && snap_obs.effective_value == obs.effective_value
-                        && snap_obs.file_value.is_some()
-                    {
-                        obs.source = SettingSource::File;
-                        obs.file_value = snap_obs.file_value.clone();
-                    }
+                    obs.source = SettingSource::EnvOverride;
+                    obs.env_overridden = snap_obs.env_overridden;
+                    obs.active_env_var = snap_obs.active_env_var.clone();
+                    obs.file_value = snap_obs.file_value.clone();
+                    obs.file_invalid = snap_obs.file_invalid;
+                    obs.fail_closed = snap_obs.fail_closed;
+                } else if !obs.env_overridden
+                    && obs.source == SettingSource::Default
+                    && snap_obs.source == SettingSource::File
+                    && snap_obs.effective_value == obs.effective_value
+                    && snap_obs.file_value.is_some()
+                {
+                    obs.source = SettingSource::File;
+                    obs.file_value = snap_obs.file_value.clone();
                 }
             }
         }
@@ -704,9 +719,15 @@ impl App {
                 return Some("IRLUME_ENFORCE_BIOPOLICY".to_owned());
             }
         }
-        let pref_covers_key = Self::usable_preferences_covers_key(pref_usable, key);
+        // Only `PrivilegedFaceConsent` and `EnforceBiopolicy` carry explicit
+        // override booleans in `PreferencesState`; `ForbidExternalCameras`
+        // preserves its daemon `EnvOverride` provenance from `settings_snapshot`.
+        let pref_covers_override_flag = matches!(
+            key,
+            SettingKey::PrivilegedFaceConsent | SettingKey::EnforceBiopolicy
+        ) && pref_usable.is_some();
         let from_daemon = self.settings_origin == Some(SettingsOrigin::Daemon)
-            && !(pref_covers_key && self.preferences_strictly_newer_than_settings());
+            && !(pref_covers_override_flag && self.preferences_strictly_newer_than_settings());
         if from_daemon && obs.env_overridden {
             Some(
                 obs.active_env_var
@@ -1802,7 +1823,14 @@ impl App {
 
     pub(in crate::tui) fn build_readonly_banner_row(&self, width: u16) -> Option<ClickLine> {
         let reason = self.settings_read_only.as_deref()?;
-        let msg = format!(" ⚠ {} ", Self::readonly_notice(reason));
+        let full = format!(" ⚠ {} ", Self::readonly_notice(reason));
+        let msg = if Line::raw(&full).width() <= usize::from(width) {
+            full
+        } else if reason.contains("NixOS") {
+            " ⚠ Read-only (NixOS): environment.etc.\"irlume/settings.conf\" ".to_owned()
+        } else {
+            " ⚠ Read-only settings.conf: update declarative source ".to_owned()
+        };
         let fitted = fit_columns(&msg, usize::from(width));
         Some((
             Line::from(Span::styled(fitted, th().banner_warn_style())),

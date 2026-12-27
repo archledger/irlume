@@ -2651,3 +2651,199 @@ fn config_list_and_get_json_follow_contract_1_and_refuse_invalid_usage_and_contr
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn camera_census_and_diagnostics_accept_contract_before_subcommand() {
+    let dead_sock = std::env::temp_dir().join(format!(
+        "irlume-cam-contract-dead-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&dead_sock);
+    let run_machine = |argv: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(argv)
+            .env("IRLUME_SOCKET", &dead_sock)
+            .output()
+            .expect("run irlume")
+    };
+
+    // Unsupported contract before subcommand must route to the machine handler
+    // and emit structured JSON with empty stderr (exit 2).
+    for (argv, expected_cmd) in [
+        (
+            vec!["camera", "--contract", "999", "census", "--json"],
+            "camera.census",
+        ),
+        (
+            vec!["camera", "--contract", "999", "diagnostics", "--json"],
+            "camera.diagnostics",
+        ),
+    ] {
+        let out = run_machine(&argv);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "argv={argv:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "argv={argv:?} stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["contract_version"], 1);
+        assert_eq!(doc["command"], expected_cmd);
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "unsupported-contract");
+    }
+
+    // Agreed contract 1 before `census` succeeds with contract 1 JSON.
+    let census_out = run_machine(&["camera", "--contract", "1", "census", "--json"]);
+    assert_eq!(
+        census_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&census_out.stdout),
+        String::from_utf8_lossy(&census_out.stderr)
+    );
+    assert!(census_out.stderr.is_empty());
+    let census_doc: Value = serde_json::from_slice(&census_out.stdout).expect("valid JSON");
+    assert_eq!(census_doc["contract_version"], 1);
+    assert_eq!(census_doc["command"], "camera.census");
+    assert_eq!(census_doc["ok"], true);
+
+    // Agreed contract 1 before `diagnostics` passes argument validation (reaches
+    // daemon-unavailable against dead socket rather than failing with usage-error).
+    let diag_out = run_machine(&["camera", "--contract", "1", "diagnostics", "--json"]);
+    assert_eq!(
+        diag_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&diag_out.stdout),
+        String::from_utf8_lossy(&diag_out.stderr)
+    );
+    assert!(diag_out.stderr.is_empty());
+    let diag_doc: Value = serde_json::from_slice(&diag_out.stdout).expect("valid JSON");
+    assert_eq!(diag_doc["contract_version"], 1);
+    assert_eq!(diag_doc["command"], "camera.diagnostics");
+    assert_eq!(diag_doc["ok"], false);
+    assert_eq!(diag_doc["error"]["code"], "daemon-unavailable");
+}
+
+#[test]
+fn camera_diagnostics_rejects_contract_value_injection_and_equals_contract_consistently() {
+    let dead_sock = std::env::temp_dir().join(format!(
+        "irlume-cam-contract-inject-dead-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&dead_sock);
+    let run_machine = |argv: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(argv)
+            .env("IRLUME_SOCKET", &dead_sock)
+            .output()
+            .expect("run irlume")
+    };
+
+    // 1. `--rgb-format --contract 1 mjpg` must NOT splice `--contract 1` out and
+    //    accept `mjpg`; same for `--section --contract 1 camera` on `config list`.
+    // 2. `--contract=...` forms must be rejected consistently as usage-error
+    //    across every machine command (docs/reference/MACHINE-API.md specifies
+    //    space-separated `--contract N` only).
+    for (argv, expected_cmd) in [
+        (
+            vec![
+                "camera",
+                "diagnostics",
+                "--rgb-format",
+                "--contract",
+                "1",
+                "mjpg",
+                "--json",
+            ],
+            "camera.diagnostics",
+        ),
+        (
+            vec![
+                "camera",
+                "diagnostics",
+                "--rgb-format",
+                "--contract",
+                "999",
+                "mjpg",
+                "--json",
+            ],
+            "camera.diagnostics",
+        ),
+        (
+            vec!["camera", "diagnostics", "--json", "--contract=1"],
+            "camera.diagnostics",
+        ),
+        (
+            vec!["camera", "diagnostics", "--json", "--contract=999"],
+            "camera.diagnostics",
+        ),
+        (
+            vec!["camera", "diagnostics", "--json", "--contract="],
+            "camera.diagnostics",
+        ),
+        (
+            vec!["camera", "--contract=999", "census", "--json"],
+            "camera.census",
+        ),
+        (
+            vec!["camera", "--contract=1", "diagnostics", "--json"],
+            "camera.diagnostics",
+        ),
+        (
+            vec![
+                "config",
+                "list",
+                "--section",
+                "--contract",
+                "1",
+                "camera",
+                "--json",
+            ],
+            "config.list",
+        ),
+    ] {
+        let out = run_machine(&argv);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "argv={argv:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "argv={argv:?} stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(doc["contract_version"], 1, "argv={argv:?}");
+        assert_eq!(doc["command"], expected_cmd, "argv={argv:?}");
+        assert_eq!(doc["ok"], false, "argv={argv:?}");
+        assert_eq!(doc["error"]["code"], "usage-error", "argv={argv:?}");
+    }
+
+    // Valid valued flag followed by `--contract 1` still negotiates and parses cleanly
+    // (reaching daemon-unavailable against dead_sock rather than usage-error).
+    let valid = run_machine(&[
+        "camera",
+        "diagnostics",
+        "--rgb-format",
+        "mjpg",
+        "--contract",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(valid.status.code(), Some(1));
+    assert!(valid.stderr.is_empty());
+    let valid_doc: Value = serde_json::from_slice(&valid.stdout).expect("valid JSON");
+    assert_eq!(valid_doc["command"], "camera.diagnostics");
+    assert_eq!(valid_doc["error"]["code"], "daemon-unavailable");
+}

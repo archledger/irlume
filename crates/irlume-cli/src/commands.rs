@@ -2490,14 +2490,19 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(v @ ("on" | "off")) => {
-            if !crate::is_root() {
-                eprintln!("[biopolicy] needs root: sudo irlume biopolicy {v}");
-                return ExitCode::FAILURE;
-            }
             if biopolicy_env_override_active() {
                 eprintln!(
                     "[biopolicy] remove the environment override before changing the saved setting"
                 );
+                return ExitCode::FAILURE;
+            }
+            let settings_path = irlume_common::config::config_path("settings.conf");
+            if let Err(reason) = crate::config_cmd::check_settings_writable(&settings_path) {
+                eprintln!("[biopolicy] {reason}");
+                return ExitCode::FAILURE;
+            }
+            if !crate::is_root() {
+                eprintln!("[biopolicy] needs root: sudo irlume biopolicy {v}");
                 return ExitCode::FAILURE;
             }
             let val = if v == "on" { "1" } else { "0" };
@@ -2507,6 +2512,11 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
                         "[biopolicy] operation-class gate {} (takes effect on the next face auth; \
                          the password is always available).",
                         if v == "on" { "ENABLED" } else { "disabled" }
+                    );
+                    crate::config_cmd::warn_legacy_writer_daemon_override(
+                        "[biopolicy]",
+                        irlume_common::settings::SettingKey::EnforceBiopolicy,
+                        val,
                     );
                     ExitCode::SUCCESS
                 }

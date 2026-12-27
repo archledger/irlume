@@ -62,6 +62,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("[consent] environment override {OVERRIDE} is set; remove it before changing the saved setting.");
         return ExitCode::FAILURE;
     }
+    let settings_path = config::config_path("settings.conf");
+    if let Err(reason) = crate::config_cmd::check_settings_writable(&settings_path) {
+        eprintln!("[consent] {reason}");
+        return ExitCode::FAILURE;
+    }
     if !crate::is_root() {
         eprintln!(
             "[consent] needs root: run sudo irlume auth consent {}",
@@ -73,6 +78,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let val = if required { "1" } else { "0" };
     if let Err(error) = write_consent_locked(required) {
         eprintln!("[consent] could not update settings.conf: {error}");
         return ExitCode::FAILURE;
@@ -85,6 +91,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     if !required {
         println!("{WARNING}");
     }
+    crate::config_cmd::warn_legacy_writer_daemon_override(
+        "[consent]",
+        irlume_common::settings::SettingKey::PrivilegedFaceConsent,
+        val,
+    );
     ExitCode::SUCCESS
 }
 

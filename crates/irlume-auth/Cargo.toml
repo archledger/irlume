@@ -48,3 +48,16 @@ workspace = true
 [[example]]
 name = "ir_recorded_pad"
 required-features = ["ir-only-evaluation"]
+
+[[example]]
+name = "calib_ablation"
+
+[[example]]
+name = "q15_parity_audit"
+
+[[example]]
+name = "norm_quality_audit"
+
+[[example]]
+name = "pitch_anchor_ablation"
+

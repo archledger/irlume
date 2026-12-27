@@ -208,6 +208,16 @@ if [[ ! -e "$XU_SET" && ! -L "$XU_SET" ]]; then
 fi
 verify_trusted_binary "$XU_SET" "xu_set" || exit 2
 
+command -v strace >/dev/null 2>&1 || {
+    echo "refusing: strace is required" >&2
+    exit 2
+}
+strace_extra_args=()
+strace_help="$(strace --help 2>&1 || true)"
+if [[ "$strace_help" == *"--kill-on-exit"* ]]; then
+    strace_extra_args=(--kill-on-exit)
+fi
+
 OUT="$(mktemp -d /tmp/irlume-strace.XXXXXX)" || exit 2
 prepare_private_dir "$OUT" "transcript directory" || exit 2
 STATE="$(mktemp -d /var/lib/irlume-stracetest.XXXXXX)" || exit 2
@@ -232,7 +242,26 @@ cleanup() {
     fi
     rm -f "$SOCK"
     if [[ -n "$STATE" && ! -L "$STATE" && -d "$STATE" ]]; then
-        rm -rf -- "$STATE"
+        local has_unresolved=0 jdir="" jentries=""
+        for jdir in "$STATE/ir-emitter-journal" "$STATE/ir-emitter-stream"; do
+            if [[ -L "$jdir" ]]; then
+                has_unresolved=1
+                break
+            elif [[ -d "$jdir" ]]; then
+                if ! jentries="$(find "$jdir" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" || [[ -n "$jentries" ]]; then
+                    has_unresolved=1
+                    break
+                fi
+            elif [[ -e "$jdir" ]]; then
+                has_unresolved=1
+                break
+            fi
+        done
+        if (( has_unresolved )); then
+            echo "WARNING: retaining $STATE because unresolved emitter undo records remain; recover manually before removing it" >&2
+        else
+            rm -rf -- "$STATE"
+        fi
     fi
     if [[ "${irlumed_was_active:-}" == active ]]; then
         systemctl start irlumed 2>/dev/null
@@ -256,9 +285,14 @@ start_daemon() { # $1 = tag, $2 = override, $3 = "strace" to trace it
     # cannot tell a GET from a SET.
     if [ "${3:-}" = strace ]; then
         # One quoted element: the comma list is strace's argument, not shell
-        # array syntax. --kill-on-exit ensures tracees never survive strace.
+        # array syntax. Use --kill-on-exit when supported (strace >= 6.6);
+        # stop_daemon/cleanup still signal child tracees on older strace builds.
         local syscalls="trace=openat,fsync,fdatasync,rename,unlink,unlinkat,ioctl,write"
-        pre=(strace --kill-on-exit -f -y -o "$OUT/trace.log" -s 120 -e "$syscalls")
+        pre=(strace)
+        if (( ${#strace_extra_args[@]} > 0 )); then
+            pre+=("${strace_extra_args[@]}")
+        fi
+        pre+=(-f -y -o "$OUT/trace.log" -s 120 -e "$syscalls")
     fi
     if [[ -n "$ORT" ]]; then
         ort_env=(ORT_DYLIB_PATH="$ORT")

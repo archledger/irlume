@@ -3,6 +3,7 @@
 # Copyright the irlume contributors.
 """Isolated bubblewrap regressions for scripts/deploy-keyring-unlock.sh."""
 
+import functools
 import os
 from pathlib import Path
 import shutil
@@ -48,11 +49,25 @@ def _mirror_top_path(cmd: list[str], path: str) -> None:
         cmd.extend(["--ro-bind", path, path])
 
 
+@functools.lru_cache(maxsize=1)
+def _bwrap_supports_overlay() -> bool:
+    res = subprocess.run(
+        ["bwrap", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = (res.stdout or "") + (res.stderr or "")
+    return "--overlay-src" in help_text and "--tmp-overlay" in help_text
+
+
 def _mount_lib_dir(
     cmd: list[str],
     host_dir: str,
     guest_dir: str,
     overrides: dict[str, tuple[str, Path]],
+    *,
+    need_root_dir: bool = False,
 ) -> None:
     """Mount a host library directory read-only while overlaying child targets safely."""
     host_path = Path(host_dir)
@@ -66,8 +81,18 @@ def _mount_lib_dir(
         cmd.extend(["--ro-bind", host_dir, guest_dir])
         return
 
+    all_overrides_exist = all(
+        (host_path / name).exists() and not (host_path / name).is_symlink()
+        for name in overrides
+    )
+    if not need_root_dir and all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+        return
+
     entries = sorted(os.scandir(host_dir), key=lambda e: e.name)
-    if len(entries) <= 256:
+    if len(entries) <= 1500:
         cmd.extend(["--dir", guest_dir])
         for entry in entries:
             if entry.name in overrides:
@@ -79,10 +104,19 @@ def _mount_lib_dir(
                 cmd.extend(["--ro-bind", entry.path, target])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
-    else:
+    elif _bwrap_supports_overlay():
         cmd.extend(["--overlay-src", host_dir, "--tmp-overlay", guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    elif all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    else:
+        raise RuntimeError(
+            f"Cannot mount {guest_dir} with overrides {sorted(overrides)}: "
+            f"{host_dir} has {len(entries)} entries and bwrap lacks --overlay-src/--tmp-overlay"
+        )
 
 
 def _build_bwrap_sandbox(
@@ -113,7 +147,17 @@ def _build_bwrap_sandbox(
     _mirror_top_path(cmd, "/bin")
     _mirror_top_path(cmd, "/sbin")
     _mirror_top_path(cmd, "/lib")
-    _mirror_top_path(cmd, "/lib64")
+    if (
+        (pam_security_symlink is not None or lib64_symlink_override is not None)
+        and os.path.exists("/lib64")
+        and os.path.realpath("/lib64") == os.path.realpath("/usr/lib64")
+    ):
+        # On Ubuntu/Debian, /lib64 -> usr/lib64 holds ld-linux-x86-64.so.2.
+        # Bind host's real /lib64 directory directly at /lib64 so the ELF
+        # dynamic linker stays reachable while /usr/lib64 carries the test override.
+        cmd.extend(["--ro-bind", os.path.realpath("/lib64"), "/lib64"])
+    else:
+        _mirror_top_path(cmd, "/lib64")
 
     lib_overrides: dict[str, tuple[str, Path]] = {
         "pam.d": ("--ro-bind", fs / "usr/lib/pam.d"),
@@ -133,11 +177,11 @@ def _build_bwrap_sandbox(
         cmd.extend(["--symlink", lib64_symlink_override, "/usr/lib64"])
     elif os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
         lib_overrides.update(lib64_overrides)
-        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides, need_root_dir=True)
         cmd.extend(["--symlink", os.readlink("/usr/lib64"), "/usr/lib64"])
     else:
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
-        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides, need_root_dir=True)
 
     py_real = Path(sys.executable).resolve()
     if len(py_real.parts) >= 2 and py_real.parts[1] not in ("usr", "bin", "sbin", "lib", "lib64", "tmp"):
@@ -1003,7 +1047,8 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         self.assertNotEqual(res6.returncode, 0)
         self.assertIn("refusing untrusted in-repo Cargo config", res6.stderr)
 
-        # 6. Relative target-dir in CARGO_HOME resolves relative to dirname(.cargo) or CARGO_HOME.
+        # 6. Relative target-dir in CARGO_HOME always resolves relative to dirname(CARGO_HOME),
+        # regardless of whether basename(CARGO_HOME) is ".cargo".
         root7, repo7, fs7 = self._setup_env()
         ch7 = root7 / "home7/.cargo"
         ch7.mkdir(parents=True)
@@ -1015,6 +1060,48 @@ class DeployKeyringUnlockTests(unittest.TestCase):
         res7 = self._run(root7, repo7, fs7, extra_env={"CARGO_HOME": str(ch7)})
         self.assertEqual(res7.returncode, 0, res7.stdout + res7.stderr)
         self.assertEqual((fs7 / "usr/local/bin/irlume").read_bytes(), b"ch7 irlume\n")
+
+        root8, repo8, fs8 = self._setup_env()
+        ch8 = root8 / "custom8/my-cargo-home"
+        ch8.mkdir(parents=True)
+        (root8 / "custom8").chmod(0o755)
+        ch8.chmod(0o755)
+        (ch8 / "config.toml").write_text('[build]\ntarget-dir = "rel-target"\n')
+        (ch8 / "config.toml").chmod(0o644)
+        self._populate_release_dir(root8 / "custom8/rel-target/release", tag="ch8-parent")
+        self._populate_release_dir(ch8 / "rel-target/release", tag="ch8-wrong-subdir")
+        res8 = self._run(root8, repo8, fs8, extra_env={"CARGO_HOME": str(ch8)})
+        self.assertEqual(res8.returncode, 0, res8.stdout + res8.stderr)
+        self.assertEqual((fs8 / "usr/local/bin/irlume").read_bytes(), b"ch8-parent irlume\n")
+
+        # 7. Cargo config precedence: extensionless `config` wins over `config.toml`
+        # in both `.cargo/` and `$CARGO_HOME/`.
+        root9, repo9, fs9 = self._setup_env()
+        (repo9 / ".cargo").mkdir()
+        (repo9 / ".cargo").chmod(0o755)
+        winner9 = root9 / "legacy-config-target"
+        self._populate_release_dir(winner9 / "release", tag="legacy-cfg")
+        (repo9 / ".cargo/config").write_text(f'[build]\ntarget-dir = "{winner9}"\n')
+        (repo9 / ".cargo/config").chmod(0o644)
+        (repo9 / ".cargo/config.toml").write_text('[build]\ntarget-dir = "/nonexistent-toml-loser"\n')
+        (repo9 / ".cargo/config.toml").chmod(0o644)
+        res9 = self._run(root9, repo9, fs9)
+        self.assertEqual(res9.returncode, 0, res9.stdout + res9.stderr)
+        self.assertEqual((fs9 / "usr/local/bin/irlume").read_bytes(), b"legacy-cfg irlume\n")
+
+        root10, repo10, fs10 = self._setup_env()
+        ch10 = root10 / "home10/.cargo"
+        ch10.mkdir(parents=True)
+        (root10 / "home10").chmod(0o755)
+        ch10.chmod(0o755)
+        self._populate_release_dir(root10 / "home10/legacy-rel/release", tag="ch10-legacy")
+        (ch10 / "config").write_text('[build]\ntarget-dir = "legacy-rel"\n')
+        (ch10 / "config").chmod(0o644)
+        (ch10 / "config.toml").write_text('[build]\ntarget-dir = "/nonexistent-toml-loser"\n')
+        (ch10 / "config.toml").chmod(0o644)
+        res10 = self._run(root10, repo10, fs10, extra_env={"CARGO_HOME": str(ch10)})
+        self.assertEqual(res10.returncode, 0, res10.stdout + res10.stderr)
+        self.assertEqual((fs10 / "usr/local/bin/irlume").read_bytes(), b"ch10-legacy irlume\n")
 
     def test_pam_module_dir_ancestor_validation(self):
         # 1. Group-writable /usr/lib64/security refuses before mutating binaries.

@@ -440,7 +440,7 @@ resolve_cargo_release_dir() {
                 fi
                 echo "skipping symlinked ancestor Cargo config dir $walk/.cargo" >&2
             elif [[ -d "$walk/.cargo" ]]; then
-                for cfg in "$walk/.cargo/config.toml" "$walk/.cargo/config"; do
+                for cfg in "$walk/.cargo/config" "$walk/.cargo/config.toml"; do
                     if [[ -e "$cfg" || -L "$cfg" ]]; then
                         if ! check_trusted_cargo_config "$walk" "$walk/.cargo" "$cfg" "$is_repo" "$repo_uid"; then
                             break
@@ -482,7 +482,7 @@ resolve_cargo_release_dir() {
                 echo "skipping symlinked CARGO_HOME directory $base_dir" >&2
             elif [[ -d "$base_dir" ]]; then
                 base_parent="$(dirname "$base_dir")"
-                for cfg in "$base_dir/config.toml" "$base_dir/config"; do
+                for cfg in "$base_dir/config" "$base_dir/config.toml"; do
                     if [[ -e "$cfg" || -L "$cfg" ]]; then
                         if ! check_trusted_cargo_config "$base_parent" "$base_dir" "$cfg" 0 "$repo_uid"; then
                             break
@@ -491,10 +491,8 @@ resolve_cargo_release_dir() {
                         if [[ -z "$target_dir" && -n "$CFG_TARGET_DIR" ]]; then
                             if [[ "$CFG_TARGET_DIR" == /* ]]; then
                                 target_dir="$CFG_TARGET_DIR"
-                            elif [[ "$(basename "$base_dir")" == ".cargo" ]]; then
-                                target_dir="$base_parent/$CFG_TARGET_DIR"
                             else
-                                target_dir="$base_dir/$CFG_TARGET_DIR"
+                                target_dir="$base_parent/$CFG_TARGET_DIR"
                             fi
                         fi
                         if [[ -z "$target_triple" && "$multi_target" -eq 0 ]]; then
@@ -780,7 +778,7 @@ parse_envfile_value() {
 # EnvironmentFile= entries, updating UNIT_* and (for drop-ins) DROPIN_* state.
 inspect_systemd_unit_file() {
     local file="$1" is_dropin="${2:-0}"
-    local section="" line="" raw="" trimmed="" key="" val="" tok="" bs="\\"
+    local section="" line="" raw="" trimmed="" key="" val="" tok="" env_key="" env_val="" bs="\\"
     local continuing=0
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         raw="${raw%$'\r'}"
@@ -822,16 +820,29 @@ inspect_systemd_unit_file() {
                         exit 1
                     fi
                     for tok in "${PARSED_ENV_TOKENS[@]}"; do
-                        if ! resolve_systemd_specifiers "$tok"; then
-                            echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= in $file" >&2
-                            exit 1
-                        fi
-                        tok="$RESOLVED_SPECIFIER_TEXT"
-                        if [[ "$tok" == IRLUME_STATE_DIR=* ]]; then
-                            UNIT_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
-                            if (( is_dropin )); then
-                                DROPIN_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
-                                DROPIN_ENV_STATE_SOURCE="$file"
+                        if [[ "$tok" == *=* ]]; then
+                            env_key="${tok%%=*}"
+                            env_val="${tok#*=}"
+                            if ! resolve_systemd_specifiers "$env_key"; then
+                                echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= variable name in $file" >&2
+                                exit 1
+                            fi
+                            env_key="$RESOLVED_SPECIFIER_TEXT"
+                            if [[ "$env_key" == "IRLUME_STATE_DIR" ]]; then
+                                if ! resolve_systemd_specifiers "$env_val"; then
+                                    echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= IRLUME_STATE_DIR in $file" >&2
+                                    exit 1
+                                fi
+                                UNIT_ENV_STATE_DIR="$RESOLVED_SPECIFIER_TEXT"
+                                if (( is_dropin )); then
+                                    DROPIN_ENV_STATE_DIR="$RESOLVED_SPECIFIER_TEXT"
+                                    DROPIN_ENV_STATE_SOURCE="$file"
+                                fi
+                            fi
+                        elif [[ "$tok" == *%* ]]; then
+                            if ! resolve_systemd_specifiers "$tok"; then
+                                echo "refusing to switch IRLUME_STATE_DIR: unresolved systemd specifier in Environment= in $file" >&2
+                                exit 1
                             fi
                         fi
                     done

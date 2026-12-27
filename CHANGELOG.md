@@ -329,6 +329,30 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Security
 
+- Harden source installation, PAM keyring deployment, Fedora/PPA Cargo artifact
+  binding, and hardware emitter test harnesses (`#1718`): validate trusted
+  root-owned ancestor chains (`verify_trusted_dir_chain` and merged-usr-safe
+  `verify_trusted_lib_dir_chain`) across `/usr/local/*`, `/usr/libexec`,
+  `/var/lib/irlume`, and Linux-PAM module directories in
+  `scripts/install-host.sh` and `scripts/deploy-keyring-unlock.sh` (staging
+  the `.desktop` launcher privately before install); install `libpam_irlume.so`
+  atomically alongside `libpam_irlume_view.so` in `scripts/install-host.sh`;
+  reject unresolved systemd `%` specifiers while unescaping literal `%%` when
+  reading `IRLUME_STATE_DIR` during migration; publish live `/etc/pam.d/*`
+  files atomically with file and parent-directory `fsync`, active-directive
+  PAM parsing (ignoring comments), restrictive mode preservation, and
+  ownership-gated `semodule -r irlume` revert handling in
+  `scripts/deploy-keyring-unlock.sh`; bind explicit Cargo target and release
+  directories across `packaging/fedora/irlume.spec` (adding
+  `ExclusiveArch: x86_64`), `packaging/ppa/debian/rules`,
+  `scripts/install-host.sh`, and `scripts/deploy-keyring-unlock.sh` with
+  trusted Cargo config parsing (`config` before `config.toml` and
+  parent-relative `CARGO_HOME` paths); and require explicit,
+  non-world-writable worktree paths with `mktemp -d` private output
+  directories, unresolved undo-record preservation on cleanup, and
+  feature-detected `strace --kill-on-exit` child cleanup in
+  `scripts/hardware/emitter-journal-{strace,powerloss}-test.sh`.
+
 - Harden PAM wiring, uninstall retention checks, LightDM private-view
   reconciliation, and root tool resolution across the CLI (`#1707`): check
   `HomeTree::Verified` directories against the SRK retention path by

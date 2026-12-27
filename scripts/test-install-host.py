@@ -3,6 +3,7 @@
 # Copyright the irlume contributors.
 """Isolated bubblewrap regressions for scripts/install-host.sh; never touch the host."""
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -144,11 +145,25 @@ def _mirror_top_path(cmd: list[str], path: str) -> None:
         cmd.extend(["--ro-bind", path, path])
 
 
+@functools.lru_cache(maxsize=1)
+def _bwrap_supports_overlay() -> bool:
+    res = subprocess.run(
+        ["bwrap", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = (res.stdout or "") + (res.stderr or "")
+    return "--overlay-src" in help_text and "--tmp-overlay" in help_text
+
+
 def _mount_lib_dir(
     cmd: list[str],
     host_dir: str,
     guest_dir: str,
     overrides: dict[str, tuple[str, Path]],
+    *,
+    need_root_dir: bool = False,
 ) -> None:
     """Mount a host library directory read-only while overlaying child targets safely."""
     host_path = Path(host_dir)
@@ -162,8 +177,18 @@ def _mount_lib_dir(
         cmd.extend(["--ro-bind", host_dir, guest_dir])
         return
 
+    all_overrides_exist = all(
+        (host_path / name).exists() and not (host_path / name).is_symlink()
+        for name in overrides
+    )
+    if not need_root_dir and all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+        return
+
     entries = sorted(os.scandir(host_dir), key=lambda e: e.name)
-    if len(entries) <= 256:
+    if len(entries) <= 1500:
         cmd.extend(["--dir", guest_dir])
         for entry in entries:
             if entry.name in overrides:
@@ -175,10 +200,19 @@ def _mount_lib_dir(
                 cmd.extend(["--ro-bind", entry.path, target])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
-    else:
+    elif _bwrap_supports_overlay():
         cmd.extend(["--overlay-src", host_dir, "--tmp-overlay", guest_dir])
         for name, (mode, src) in overrides.items():
             cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    elif all_overrides_exist:
+        cmd.extend(["--ro-bind", host_dir, guest_dir])
+        for name, (mode, src) in overrides.items():
+            cmd.extend([mode, str(src), f"{guest_dir}/{name}"])
+    else:
+        raise RuntimeError(
+            f"Cannot mount {guest_dir} with overrides {sorted(overrides)}: "
+            f"{host_dir} has {len(entries)} entries and bwrap lacks --overlay-src/--tmp-overlay"
+        )
 
 
 def _build_bwrap_sandbox(
@@ -209,7 +243,17 @@ def _build_bwrap_sandbox(
     _mirror_top_path(cmd, "/bin")
     _mirror_top_path(cmd, "/sbin")
     _mirror_top_path(cmd, "/lib")
-    _mirror_top_path(cmd, "/lib64")
+    if (
+        (pam_security_symlink is not None or lib64_symlink_override is not None)
+        and os.path.exists("/lib64")
+        and os.path.realpath("/lib64") == os.path.realpath("/usr/lib64")
+    ):
+        # On Ubuntu/Debian, /lib64 -> usr/lib64 holds ld-linux-x86-64.so.2.
+        # Bind host's real /lib64 directory directly at /lib64 so the ELF
+        # dynamic linker stays reachable while /usr/lib64 carries the test override.
+        cmd.extend(["--ro-bind", os.path.realpath("/lib64"), "/lib64"])
+    else:
+        _mirror_top_path(cmd, "/lib64")
 
     lib_overrides: dict[str, tuple[str, Path]] = {}
     lib64_overrides: dict[str, tuple[str, Path]] = {
@@ -227,11 +271,11 @@ def _build_bwrap_sandbox(
         cmd.extend(["--symlink", lib64_symlink_override, "/usr/lib64"])
     elif os.path.islink("/usr/lib64") and os.path.realpath("/usr/lib64") == os.path.realpath("/usr/lib"):
         lib_overrides.update(lib64_overrides)
-        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
+        _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides, need_root_dir=True)
         cmd.extend(["--symlink", os.readlink("/usr/lib64"), "/usr/lib64"])
     else:
         _mount_lib_dir(cmd, "/usr/lib", "/usr/lib", lib_overrides)
-        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides)
+        _mount_lib_dir(cmd, "/usr/lib64", "/usr/lib64", lib64_overrides, need_root_dir=True)
 
     # Bind host python prefix if it lives outside /usr (e.g. hosted toolcache).
     py_real = Path(sys.executable).resolve()
@@ -302,6 +346,7 @@ class InstallHostTests(unittest.TestCase):
         external_target_dir: Path | None = None,
         plant_stale_flat: bool = False,
         cargo_config: str | None = None,
+        cargo_config_legacy: str | None = None,
         cargo_config_symlink: bool = False,
         probe_marker: Path | None = None,
     ) -> Path:
@@ -329,9 +374,10 @@ class InstallHostTests(unittest.TestCase):
         )
         if plant_stale_flat:
             self._populate_release_dir(repo / "target/release", tag="stale")
-        if cargo_config is not None:
+        if cargo_config is not None or cargo_config_legacy is not None:
             (repo / ".cargo").mkdir(parents=True, exist_ok=True)
             (repo / ".cargo").chmod(0o755)
+        if cargo_config is not None:
             cfg_path = repo / ".cargo/config.toml"
             if cargo_config_symlink:
                 target_cfg = base / "symlinked-cargo-config.toml"
@@ -341,6 +387,10 @@ class InstallHostTests(unittest.TestCase):
             else:
                 cfg_path.write_text(cargo_config)
                 cfg_path.chmod(0o644)
+        if cargo_config_legacy is not None:
+            legacy_cfg_path = repo / ".cargo/config"
+            legacy_cfg_path.write_text(cargo_config_legacy)
+            legacy_cfg_path.chmod(0o644)
         (repo / "models").mkdir()
         for name in MODELS:
             (repo / "models" / name).write_bytes(f"model {name}\n".encode())
@@ -376,10 +426,12 @@ class InstallHostTests(unittest.TestCase):
         use_external_target_dir: bool = False,
         plant_stale_flat: bool = False,
         cargo_config: str | None = None,
+        cargo_config_legacy: str | None = None,
         cargo_config_symlink: bool = False,
         ancestor_cargo_config: tuple[str, int, str] | None = None,
         cargo_home_rel: str | None = None,
         cargo_home_config: str | None = None,
+        cargo_home_config_legacy: str | None = None,
         cargo_home_rel_target_dir: str | None = None,
         repo_subdir: str = "repo",
         pam_security_symlink: str | None = None,
@@ -398,6 +450,11 @@ class InstallHostTests(unittest.TestCase):
             if cargo_config is not None
             else None
         )
+        rendered_cargo_cfg_legacy = (
+            cargo_config_legacy.format(root=root, ext_target=ext_target)
+            if cargo_config_legacy is not None
+            else None
+        )
         repo = self._build_fixture_repo(
             root,
             repo_subdir=repo_subdir,
@@ -406,6 +463,7 @@ class InstallHostTests(unittest.TestCase):
             external_target_dir=ext_target,
             plant_stale_flat=plant_stale_flat,
             cargo_config=rendered_cargo_cfg,
+            cargo_config_legacy=rendered_cargo_cfg_legacy,
             cargo_config_symlink=cargo_config_symlink,
             probe_marker=probe_marker,
         )
@@ -423,12 +481,17 @@ class InstallHostTests(unittest.TestCase):
         if cargo_home_rel is not None:
             cargo_home_dir = root / cargo_home_rel
             cargo_home_dir.mkdir(parents=True, exist_ok=True)
-            for p in (cargo_home_dir.parent, cargo_home_dir):
-                p.chmod(0o755)
+            for p in (*cargo_home_dir.parents, cargo_home_dir):
+                if p == root or root in p.parents:
+                    p.chmod(0o755)
             if cargo_home_config is not None:
                 ch_cfg = cargo_home_dir / "config.toml"
                 ch_cfg.write_text(cargo_home_config.format(root=root, ext_target=ext_target))
                 ch_cfg.chmod(0o644)
+            if cargo_home_config_legacy is not None:
+                ch_legacy = cargo_home_dir / "config"
+                ch_legacy.write_text(cargo_home_config_legacy.format(root=root, ext_target=ext_target))
+                ch_legacy.chmod(0o644)
             if cargo_home_rel_target_dir is not None:
                 self._populate_release_dir(root / cargo_home_rel_target_dir / "release", tag="cargo-home-rel")
 
@@ -1204,6 +1267,7 @@ class InstallHostTests(unittest.TestCase):
             ("unit_env_percent_i", '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/%i-legacy"\nExecStart=/usr/local/bin/irlumed\n'),
             ("unit_env_percent_t", '[Service]\nEnvironment="IRLUME_STATE_DIR=%t/irlume"\nExecStart=/usr/local/bin/irlumed\n'),
             ("unit_env_trailing_percent", '[Service]\nEnvironment="IRLUME_STATE_DIR=/var/lib/irlume%"\nExecStart=/usr/local/bin/irlumed\n'),
+            ("unit_env_key_specifier", '[Service]\nEnvironment="%p_STATE_DIR=/var/lib/custom"\nExecStart=/usr/local/bin/irlumed\n'),
             ("envfile_optional_percent_p", '[Service]\nEnvironmentFile=-/etc/%p/irlume.env\nExecStart=/usr/local/bin/irlumed\n'),
         ):
             with self.subTest(case=label):
@@ -1215,6 +1279,20 @@ class InstallHostTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("unresolved systemd specifier", proc.stderr)
                 self.assertNotIn(["systemctl", "daemon-reload"], calls)
+
+        # Unrelated Environment= assignments carrying systemd specifiers must not
+        # block installation when IRLUME_STATE_DIR has no unresolved specifier.
+        proc_unrelated, _, _, _ = self._run_installer(
+            already_active=True,
+            apparmor_enabled=False,
+            existing_unit_text=(
+                "[Service]\n"
+                'Environment="SERVICE_NAME=%p"\n'
+                'Environment="IRLUME_STATE_DIR=/var/lib/irlume" "OTHER_TAG=%i"\n'
+                "ExecStart=/usr/local/bin/irlumed\n"
+            ),
+        )
+        self.assertEqual(proc_unrelated.returncode, 0, proc_unrelated.stderr)
 
         # Drop-in with unresolved specifier must also fail closed.
         proc_dropin, _, calls_dropin, _ = self._run_installer(
@@ -1402,8 +1480,8 @@ class InstallHostTests(unittest.TestCase):
         self.assertIn("multiple [build].target triples", proc_multi.stderr)
         self.assertNotIn(["systemctl", "daemon-reload"], calls_multi)
 
-        # 5. Relative target-dir in CARGO_HOME resolves relative to dirname(CARGO_HOME) when
-        # basename is .cargo, and relative to CARGO_HOME otherwise (not $REPO).
+        # 5. Relative target-dir in CARGO_HOME always resolves relative to dirname(CARGO_HOME),
+        # regardless of whether basename(CARGO_HOME) is ".cargo".
         proc_ch1, fs_ch1, _, _ = self._run_installer(
             apparmor_enabled=False,
             cargo_home_rel="home-dotcargo/.cargo",
@@ -1415,12 +1493,34 @@ class InstallHostTests(unittest.TestCase):
 
         proc_ch2, fs_ch2, _, _ = self._run_installer(
             apparmor_enabled=False,
-            cargo_home_rel="custom-cargo-home",
+            cargo_home_rel="custom-parent/custom-cargo-home",
             cargo_home_config='[build]\ntarget-dir = "rel-target"\n',
-            cargo_home_rel_target_dir="custom-cargo-home/rel-target",
+            cargo_home_rel_target_dir="custom-parent/rel-target",
         )
         self.assertEqual(proc_ch2.returncode, 0, proc_ch2.stderr)
         self.assertEqual((fs_ch2 / "usr/local/bin/irlume").read_bytes(), b"cargo-home-rel irlume\n")
+
+        # 6. Cargo config precedence: extensionless `config` wins over `config.toml`
+        # in both `.cargo/` and `$CARGO_HOME/`.
+        proc_prec1, fs_prec1, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            target_triple="x86_64-unknown-linux-gnu",
+            use_external_target_dir=True,
+            cargo_config_legacy='[build]\ntarget-dir = "{ext_target}"\ntarget = "x86_64-unknown-linux-gnu"\n',
+            cargo_config='[build]\ntarget-dir = "/nonexistent-toml-loser"\n',
+        )
+        self.assertEqual(proc_prec1.returncode, 0, proc_prec1.stderr)
+        self.assertEqual((fs_prec1 / "usr/local/bin/irlume").read_bytes(), b"bound irlume\n")
+
+        proc_prec2, fs_prec2, _, _ = self._run_installer(
+            apparmor_enabled=False,
+            cargo_home_rel="prec-home/.cargo",
+            cargo_home_config_legacy='[build]\ntarget-dir = "legacy-target"\n',
+            cargo_home_config='[build]\ntarget-dir = "/nonexistent-toml-loser"\n',
+            cargo_home_rel_target_dir="prec-home/legacy-target",
+        )
+        self.assertEqual(proc_prec2.returncode, 0, proc_prec2.stderr)
+        self.assertEqual((fs_prec2 / "usr/local/bin/irlume").read_bytes(), b"cargo-home-rel irlume\n")
 
 
 if __name__ == "__main__":

@@ -187,11 +187,10 @@ fn any_face_login_wired(facts: &[SurfaceFact]) -> Option<bool> {
 }
 
 /// Whether the active display manager's greeter authenticates with face or
-/// fingerprint, read from its authentication mode as [`surface_fact`] does,
-/// so a greeter holding only irlume's reseal lines is not wired. Falls back
-/// to [`login_wired_by_mode`] when the active display manager is unknown or
-/// absent. For doctor's `login-wiring` check; reconcile keeps
-/// [`active_login_wired`], module presence, as its intactness rule.
+/// fingerprint, derived from the same effective-source observation used by
+/// [`surface_facts`] (including vendor-only PAM services when `/etc/pam.d` has
+/// no override), so doctor and `login status` always agree. Falls back to
+/// [`login_wired_by_mode`] when the active display manager is unknown or absent.
 pub(crate) fn active_login_wired_by_mode() -> bool {
     let Some(dm) = active_display_manager() else {
         return login_wired_by_mode();
@@ -200,10 +199,35 @@ pub(crate) fn active_login_wired_by_mode() -> bool {
     if primary == "(unknown)" {
         return login_wired_by_mode();
     }
-    matches!(
-        files::read_pam_bytes_bounded(Path::new(&format!("/etc/pam.d/{primary}"))),
-        Ok(Some(bytes)) if wiring_mode(ROLE_LOGIN, &String::from_utf8_lossy(&bytes)).is_some()
+    let facts = surface_facts();
+    if let Some(fact) = facts
+        .iter()
+        .find(|f| f.role == ROLE_LOGIN && f.id == primary)
+    {
+        return fact.wired;
+    }
+    let etc = format!("/etc/pam.d/{primary}");
+    let vendor = format!("/usr/lib/pam.d/{primary}");
+    surface_fact_from_sources(
+        "/etc/pam.d/(other)",
+        ROLE_LOGIN,
+        &etc,
+        Some(vendor.as_str()),
     )
+    .wired
+}
+
+/// Testable core for doctor's `login-wiring` check: resolves `primary` from
+/// `facts` (falling back to any login surface when `primary` is `None`).
+#[cfg(test)]
+fn active_login_wired_from_facts(primary: Option<&str>, facts: &[SurfaceFact]) -> bool {
+    match primary {
+        Some(name) if name != "(unknown)" => facts
+            .iter()
+            .find(|f| f.role == ROLE_LOGIN && f.id == name)
+            .is_some_and(|f| f.wired),
+        _ => any_login_wired(facts),
+    }
 }
 
 /// Name HOW face fires on a wired service, from its content. Pure: the same
@@ -301,34 +325,38 @@ pub(crate) struct HandoffWarning {
 }
 
 /// The keyring hand-off findings as DATA, shared by the printed report below
-/// and the TUI's PAM screen. One walk feeding both surfaces: two copies of
-/// this logic disagreeing is how an advisory lies in exactly one place.
+/// and the TUI's PAM screen. Reads each greeter's effective source through the
+/// bounded nonblocking reader so a FIFO or special file never hangs `login
+/// status` or `doctor`, and vendor-only services are observed consistently.
 pub(crate) fn keyring_handoff_warnings() -> Vec<HandoffWarning> {
-    let mut out = Vec::new();
-    for s in GREETERS {
-        let Some(path) = service_present(s) else {
-            continue;
-        };
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if !content_has_module(&content) {
-            continue;
-        }
-        let Some(handoff) = keyring_handoff(&content, service_name(s.etc)) else {
-            continue;
-        };
-        // A single complete module is enough: the wallet opens. Only when none
-        // is complete does the stack need explaining.
-        if handoff.complete.is_some() {
-            continue;
-        }
-        out.push(HandoffWarning {
-            service: s.etc,
-            auth_only: handoff.auth_only.first().copied(),
-        });
+    GREETERS
+        .iter()
+        .filter_map(|s| keyring_handoff_warning_from_sources(s.etc, s.etc, s.vendor))
+        .collect()
+}
+
+fn keyring_handoff_warning_from_sources(
+    service_etc: &'static str,
+    etc: &str,
+    vendor: Option<&str>,
+) -> Option<HandoffWarning> {
+    let bytes = read_surface_source(etc)
+        .or_else(|| vendor.and_then(read_surface_source))?
+        .ok()?;
+    let content = String::from_utf8(bytes).ok()?;
+    if !content_has_module(&content) {
+        return None;
     }
-    out
+    let handoff = keyring_handoff(&content, service_name(service_etc))?;
+    // A single complete module is enough: the wallet opens. Only when none
+    // is complete does the stack need explaining.
+    if handoff.complete.is_some() {
+        return None;
+    }
+    Some(HandoffWarning {
+        service: service_etc,
+        auth_only: handoff.auth_only.first().copied(),
+    })
 }
 
 pub(super) fn report_keyring_handoff() {
@@ -1121,20 +1149,26 @@ mod tests {
 
     #[test]
     fn bytes_have_module_handles_continuations_and_exact_module_boundaries() {
-        // Must match: standard, backslash-continued (with optional spaces/CR),
-        // non-UTF-8 + continuation, bracketed module path, non-UTF-8 rule args,
-        // absolute path, and non-UTF-8 unclosed bracket fail-closed fallback.
+        // Must match upstream Linux-PAM `_pam_line_assemble(..., ' ')`:
+        // `\` + optional spaces/tabs + `\n` is replaced with a single space,
+        // `#` ends continuation, `\r` is NOT continuation whitespace.
         for positive in [
             b"auth sufficient pam_irlume.so\n".as_slice(),
-            b"auth sufficient pam_\\\nirlume.so\n".as_slice(),
-            b"auth sufficient pam_\\  \nirlume.so\n".as_slice(),
-            b"auth sufficient pam_\\\r\nirlume.so unseal\n".as_slice(),
+            b"auth sufficient pam_irlume.so\\\nunseal\n".as_slice(),
+            b"auth sufficient pam_irlume.so\\  \t\nunseal\n".as_slice(),
+            b"auth sufficient\\\npam_irlume.so\n".as_slice(),
             b"auth \\\nsufficient \\\n/usr/lib/security/pam_irlume.so\n".as_slice(),
             b"auth sufficient [pam_irlume.so]\n".as_slice(),
-            b"# \xe4\xf6\xfc\nauth sufficient pam_\\\nirlume.so\n".as_slice(),
+            b"# \xe4\xf6\xfc\nauth sufficient\\\npam_irlume.so\\\nunseal\n".as_slice(),
             b"auth sufficient pam_irlume.so arg=\xe4\n".as_slice(),
             b"auth [success=\xe4 pam_irlume.so\n".as_slice(),
             b"auth required /usr/local/lib/security/pam_irlume.so\n".as_slice(),
+            // Comment `\` does NOT continue onto the next line.
+            b"# comment\\\nauth sufficient pam_irlume.so\n".as_slice(),
+            // Continuation followed by comment line still completes the rule.
+            b"auth sufficient pam_irlume.so\\\n# comment\n".as_slice(),
+            // Space before `\\\r\n`: module token is `pam_irlume.so` and `\\\r` is an arg.
+            b"auth sufficient pam_irlume.so \\\r\n".as_slice(),
         ] {
             assert!(
                 files::bytes_have_module(positive),
@@ -1143,10 +1177,19 @@ mod tests {
             );
         }
 
-        // Must NOT match: different modules sharing the prefix, disabled suffix,
-        // commented lines, unrelated module arguments mentioning pam_irlume, or
-        // valid UTF-8 unclosed bracket control (which libpam consumes to EOL).
+        // Must NOT match:
+        // - split module names: Linux-PAM replaces `\` with `' '`, yielding `pam_ irlume.so`
+        // - `\\\r\n` immediately after module name: `\r` defuses continuation and stays in token
+        // - bare `\r\n` immediately after module name: `\r` stays attached to token
+        // - different modules sharing the prefix, disabled suffix, commented lines,
+        //   unrelated module arguments, or valid UTF-8 unclosed bracket controls.
         for negative in [
+            b"auth sufficient pam_\\\nirlume.so\n".as_slice(),
+            b"auth sufficient pam_\\  \nirlume.so\n".as_slice(),
+            b"auth sufficient pam_\\\r\nirlume.so unseal\n".as_slice(),
+            b"# \xe4\xf6\xfc\nauth sufficient pam_\\\nirlume.so\n".as_slice(),
+            b"auth sufficient pam_irlume.so\\\r\nunseal\n".as_slice(),
+            b"auth sufficient pam_irlume.so\r\n".as_slice(),
             b"auth sufficient pam_irlume_view.so\n".as_slice(),
             b"auth sufficient pam_irlume.so.disabled\n".as_slice(),
             b"auth optional pam_exec.so /usr/local/bin/audit-pam_irlume\n".as_slice(),
@@ -1163,5 +1206,76 @@ mod tests {
                 String::from_utf8_lossy(negative)
             );
         }
+    }
+
+    #[test]
+    fn fifo_override_and_vendor_only_facts_do_not_hang_or_disagree() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-report-fifo-vendor-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let etc_dir = dir.join("etc");
+        let vendor_dir = dir.join("vendor");
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::create_dir_all(&vendor_dir).unwrap();
+
+        // Secondary override/face-line checks must never hang on a FIFO.
+        let fifo = etc_dir.join("gdm-password");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let vendor_sddm = vendor_dir.join("sddm");
+        std::fs::write(
+            &vendor_sddm,
+            "auth sufficient pam_irlume.so unseal\nauth required pam_unix.so\n",
+        )
+        .unwrap();
+        let vendor_polkit = vendor_dir.join("polkit-1");
+        std::fs::write(
+            &vendor_polkit,
+            "auth sufficient pam_irlume.so\nauth required pam_unix.so\n",
+        )
+        .unwrap();
+
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let opt = read_optional(&fifo_clone);
+            let created = file_is_created_override(&fifo_clone);
+            let face = carries_face_lines(fifo_clone.to_str().unwrap());
+            let _ = tx.send((opt, created, face));
+        });
+        let (opt, created, face) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("secondary PAM probes must not block on a FIFO");
+        assert!(opt.is_err());
+        assert!(!created);
+        assert!(!face);
+
+        // Vendor-only wired greeter and polkit-1 must agree between surface_fact()
+        // and the doctor helper predicates.
+        let sddm_etc = etc_dir.join("sddm");
+        let sddm_fact = surface_fact_from_sources(
+            "/etc/pam.d/sddm",
+            ROLE_LOGIN,
+            sddm_etc.to_str().unwrap(),
+            Some(vendor_sddm.to_str().unwrap()),
+        );
+        assert!(sddm_fact.present && sddm_fact.wired);
+        assert!(active_login_wired_from_facts(Some("sddm"), &[sddm_fact]));
+
+        let polkit_etc = etc_dir.join("polkit-1");
+        let polkit_fact = surface_fact_from_sources(
+            "/etc/pam.d/polkit-1",
+            ROLE_POLKIT,
+            polkit_etc.to_str().unwrap(),
+            Some(vendor_polkit.to_str().unwrap()),
+        );
+        assert_eq!(super::polkit_wired_from_fact(&polkit_fact), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

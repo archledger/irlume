@@ -2092,10 +2092,43 @@ fn fedora_cosmic_vendor_service_materializes_and_removes_only_its_override() {
 fn pam_module_installed_in_checks_regular_files_across_security_dirs() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let (root, _guard) = scratch("pam-module-installed");
+    let mkdir_755 = |rel: &str| {
+        let mut cur = root.clone();
+        for part in Path::new(rel).components() {
+            cur.push(part);
+            std::fs::create_dir_all(&cur).unwrap();
+            std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cur
+    };
+    let native_elf = || -> Vec<u8> {
+        let mut hdr = vec![0u8; 64];
+        hdr[0..4].copy_from_slice(b"\x7fELF");
+        hdr[4] = if cfg!(target_pointer_width = "64") {
+            2
+        } else {
+            1
+        };
+        hdr[5] = 1; // little-endian
+        let machine: u16 = if cfg!(target_arch = "x86_64") {
+            62
+        } else if cfg!(target_arch = "aarch64") {
+            183
+        } else if cfg!(target_arch = "x86") {
+            3
+        } else if cfg!(target_arch = "riscv64") {
+            243
+        } else {
+            62
+        };
+        hdr[18..20].copy_from_slice(&machine.to_le_bytes());
+        hdr
+    };
+
     assert!(!pam_module_installed_in(&root));
 
     // A directory or broken symlink named pam_irlume.so does not count.
-    let sec = root.join("usr/lib/security");
+    let sec = mkdir_755("usr/lib/security");
     std::fs::create_dir_all(sec.join(MODULE)).unwrap();
     assert!(!pam_module_installed_in(&root));
     std::fs::remove_dir(sec.join(MODULE)).unwrap();
@@ -2103,36 +2136,103 @@ fn pam_module_installed_in_checks_regular_files_across_security_dirs() {
     assert!(!pam_module_installed_in(&root));
     std::fs::remove_file(sec.join(MODULE)).unwrap();
 
-    // Empty (0-byte) or world-writable file does not count.
-    let empty_mod = sec.join(MODULE);
-    std::fs::write(&empty_mod, b"").unwrap();
+    // Empty (0-byte), group-writable (0664), or world-writable (0666) files do not count.
+    let mod_file = sec.join(MODULE);
+    std::fs::write(&mod_file, b"").unwrap();
     assert!(!pam_module_installed_in(&root));
-    std::fs::write(&empty_mod, b"\x7fELF").unwrap();
-    std::fs::set_permissions(&empty_mod, std::fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(!pam_module_installed_in(&root));
-    std::fs::remove_file(&empty_mod).unwrap();
+    std::fs::write(&mod_file, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&mod_file, std::fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(
+        !pam_module_installed_in(&root),
+        "group-writable module must be rejected"
+    );
+    std::fs::set_permissions(&mod_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(
+        !pam_module_installed_in(&root),
+        "world-writable module must be rejected"
+    );
+    std::fs::set_permissions(&mod_file, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-    // `/usr/local/lib/security` and expected_uid checks work.
-    let local_sec = root.join("usr/local/lib/security");
-    std::fs::create_dir_all(&local_sec).unwrap();
-    let local_mod = local_sec.join(MODULE);
-    std::fs::write(&local_mod, b"\x7fELF").unwrap();
-    std::fs::set_permissions(&local_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let my_uid = std::fs::metadata(&local_mod).unwrap().uid();
+    // Group-writable or world-writable ancestor directory must be rejected.
+    std::fs::set_permissions(&sec, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        !pam_module_installed_in(&root),
+        "group-writable security dir must be rejected"
+    );
+    std::fs::set_permissions(&sec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let my_uid = std::fs::metadata(&mod_file).unwrap().uid();
     assert!(pam_module_installed_in_for_uid(&root, Some(my_uid)));
     assert!(!pam_module_installed_in_for_uid(
         &root,
         Some(my_uid.wrapping_add(1))
     ));
-    std::fs::remove_file(&local_mod).unwrap();
+    std::fs::remove_file(&mod_file).unwrap();
 
-    // Multiarch directory (Debian/Ubuntu) counts when it holds a regular file.
-    let multiarch = root.join("usr/lib/x86_64-linux-gnu/security");
-    std::fs::create_dir_all(&multiarch).unwrap();
-    let ma_mod = multiarch.join(MODULE);
-    std::fs::write(&ma_mod, b"\x7fELF").unwrap();
-    std::fs::set_permissions(&ma_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // `/usr/local/lib/security` and arbitrary `usr/lib/<other>/security` must be rejected.
+    for bad_rel in [
+        "usr/local/lib/security",
+        "usr/local/lib64/security",
+        "usr/lib/unrelated/security",
+    ] {
+        let bad_dir = mkdir_755(bad_rel);
+        let bad_mod = bad_dir.join(MODULE);
+        std::fs::write(&bad_mod, b"\x7fELF").unwrap();
+        std::fs::set_permissions(&bad_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !pam_module_installed_in(&root),
+            "{bad_rel} must not satisfy pam_module_installed"
+        );
+        std::fs::remove_file(&bad_mod).unwrap();
+    }
+
+    // Wrong-architecture directory must be rejected.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let wrong_arch = mkdir_755("usr/lib/aarch64-linux-gnu/security");
+        let wa_mod = wrong_arch.join(MODULE);
+        std::fs::write(&wa_mod, b"\x7fELF").unwrap();
+        std::fs::set_permissions(&wa_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!pam_module_installed_in(&root));
+        std::fs::remove_file(&wa_mod).unwrap();
+    }
+
+    // Active Linux-PAM module directory binding: when native-arch `pam_unix.so`
+    // lives in `usr/lib64/security`, a copy of `pam_irlume.so` in `usr/lib/security`
+    // must NOT satisfy preflight.
+    let lib64_sec = mkdir_755("usr/lib64/security");
+    let core_mod = lib64_sec.join("pam_unix.so");
+    std::fs::write(&core_mod, native_elf()).unwrap();
+    std::fs::set_permissions(&core_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&mod_file, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&mod_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !pam_module_installed_in(&root),
+        "module in inactive /usr/lib/security must be rejected when active libpam is /usr/lib64/security"
+    );
+    let active_mod = lib64_sec.join(MODULE);
+    std::fs::write(&active_mod, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&active_mod, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(pam_module_installed_in(&root));
+    std::fs::remove_file(&active_mod).unwrap();
+    std::fs::remove_file(&core_mod).unwrap();
+    std::fs::remove_file(&mod_file).unwrap();
+
+    // NixOS `/run/current-system/sw/lib/security` symlink into sticky 1775 `/nix/store`.
+    let nix_dir = mkdir_755("nix");
+    let nix_store = nix_dir.join("store");
+    std::fs::create_dir_all(&nix_store).unwrap();
+    std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+    let drv_sec = mkdir_755("nix/store/0123456789-irlume/lib/security");
+    std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+    let store_mod = drv_sec.join(MODULE);
+    std::fs::write(&store_mod, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&store_mod, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let nix_run = mkdir_755("run/current-system/sw/lib/security");
+    std::os::unix::fs::symlink(&store_mod, nix_run.join(MODULE)).unwrap();
+    assert!(
+        pam_module_installed_in_for_uid(&root, Some(my_uid)),
+        "NixOS /nix/store symlink must remain supported"
+    );
 }
 
 #[test]
@@ -2140,14 +2240,12 @@ fn wire_service_disable_reports_not_installed_when_etc_and_vendor_absent() {
     let (root, _guard) = scratch("disable-not-installed");
     let etc = root.join("etc/pam.d/gdm-fingerprint");
     let vendor = root.join("usr/lib/pam.d/gdm-fingerprint");
+    let etc_str = etc.to_string_lossy();
+    let vendor_str = vendor.to_string_lossy();
     let wire = |c: &str| wire_greeter_impl(c, true, true, true);
 
-    for v in [None, Some(leak(&vendor))] {
-        let svc = Svc {
-            etc: leak(&etc),
-            vendor: v,
-        };
-        let out = wire_service(&svc, false, false, &wire).unwrap();
+    for v in [None, Some(vendor_str.as_ref())] {
+        let out = wire_service_paths(etc_str.as_ref(), v, false, false, &wire).unwrap();
         assert_eq!(
             out.change,
             PlannedChange::NotInstalled,
@@ -2266,4 +2364,318 @@ fn selinux_module_state_for_distinguishes_non_selinux_from_needs_root() {
         selinux_module_state_for(true, true, Some(false)),
         SelinuxModuleState::NotLoaded
     );
+}
+
+#[test]
+fn wired_host_pam_paths_catches_custom_stacks_includes_kde_fingerprint_and_pam_conf() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (root, _guard) = scratch("host-pam-scan");
+    let etc_pam = root.join("etc/pam.d");
+    let usr_pam = root.join("usr/lib/pam.d");
+    std::fs::create_dir_all(&etc_pam).unwrap();
+    std::fs::create_dir_all(&usr_pam).unwrap();
+    // Simulate merged-usr: /lib/pam.d -> ../usr/lib/pam.d.
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::os::unix::fs::symlink(root.join("usr/lib/pam.d"), root.join("lib/pam.d")).unwrap();
+
+    // Clean stacks and pam_irlume_view.so sibling must NOT trigger.
+    std::fs::write(etc_pam.join("clean"), "auth required pam_unix.so\n").unwrap();
+    std::fs::write(
+        usr_pam.join("lightdm-view"),
+        "auth optional pam_irlume_view.so\nauth required pam_unix.so\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/pam.conf"),
+        "login auth optional pam_irlume_view.so\nlogin auth required pam_unix.so\n",
+    )
+    .unwrap();
+    // Subdirectories inside pam.d are ignored.
+    std::fs::create_dir(etc_pam.join("subdir")).unwrap();
+    assert!(!any_host_pam_stack_wired_in(&root));
+    assert!(wired_host_pam_paths_in(&root).is_empty());
+
+    // Custom stack, include target, kde-fingerprint, vendor stack, and /etc/pam.conf
+    // must all be caught, with merged-usr /lib/pam.d deduplicated.
+    std::fs::write(
+        etc_pam.join("irlume-r3-test"),
+        "auth required pam_irlume.so\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("r3-common-auth"),
+        "auth sufficient /usr/lib/security/pam_irlume.so unseal\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("kde-fingerprint"),
+        "auth sufficient pam_irlume.so wait\n",
+    )
+    .unwrap();
+    std::fs::write(
+        usr_pam.join("vendor-custom"),
+        "auth sufficient pam_irlume.so\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/pam.conf"),
+        "custom-svc auth required pam_irlume.so\n",
+    )
+    .unwrap();
+    // FIFO and dangling symlink fail closed without blocking.
+    let fifo = etc_pam.join("fifo-stack");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let dangling = etc_pam.join("dangling-stack");
+    std::os::unix::fs::symlink(root.join("no-such-file"), &dangling).unwrap();
+
+    assert!(any_host_pam_stack_wired_in(&root));
+    let wired = wired_host_pam_paths_in(&root);
+    for expected in [
+        etc_pam.join("irlume-r3-test"),
+        etc_pam.join("r3-common-auth"),
+        etc_pam.join("kde-fingerprint"),
+        etc_pam.join("fifo-stack"),
+        etc_pam.join("dangling-stack"),
+        usr_pam.join("vendor-custom"),
+        root.join("etc/pam.conf"),
+    ] {
+        assert!(
+            wired.contains(&expected),
+            "expected {} in {wired:?}",
+            expected.display()
+        );
+    }
+    assert!(
+        !wired.contains(&root.join("lib/pam.d/vendor-custom")),
+        "merged-usr duplicate should not be reported twice: {wired:?}"
+    );
+    assert!(!wired.contains(&etc_pam.join("clean")));
+    assert!(!wired.contains(&usr_pam.join("lightdm-view")));
+}
+
+#[test]
+fn wired_host_pam_paths_recurses_subdirs_and_follows_includes() {
+    let (root, _guard) = scratch("host-pam-recurse-includes");
+    let etc_pam = root.join("etc/pam.d");
+    let local_sub = etc_pam.join("local");
+    let custom_dir = root.join("etc/custom-pam");
+    let suse_dir = root.join("usr/etc/pam.d");
+    std::fs::create_dir_all(&local_sub).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::create_dir_all(&suse_dir).unwrap();
+
+    // 1. Subdirectory stack under /etc/pam.d/local/face-auth (recursively found).
+    std::fs::write(
+        local_sub.join("face-auth"),
+        "auth sufficient pam_irlume.so\n",
+    )
+    .unwrap();
+
+    // 2. Absolute `include`, `@include`, and `substack` targets outside HOST_PAM_DIRS.
+    std::fs::write(
+        etc_pam.join("app-include"),
+        "auth include /etc/custom-pam/irlume\nauth substack /etc/custom-pam/sub-irlume\n",
+    )
+    .unwrap();
+    std::fs::write(
+        etc_pam.join("app-at-include"),
+        "@include /etc/custom-pam/at-irlume\n",
+    )
+    .unwrap();
+    std::fs::write(custom_dir.join("irlume"), "auth sufficient pam_irlume.so\n").unwrap();
+    std::fs::write(
+        custom_dir.join("sub-irlume"),
+        "auth required /usr/lib/security/pam_irlume.so\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_dir.join("at-irlume"),
+        "auth sufficient pam_irlume.so unseal\n",
+    )
+    .unwrap();
+    // Clean included file (and pam_irlume_view.so) must not false-positive.
+    std::fs::write(
+        etc_pam.join("app-clean-inc"),
+        "auth include /etc/custom-pam/clean-inc\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_dir.join("clean-inc"),
+        "auth optional pam_irlume_view.so\nauth required pam_unix.so\n",
+    )
+    .unwrap();
+
+    // 3. Include cycle must terminate without hanging.
+    std::fs::write(etc_pam.join("cycle-a"), "auth include cycle-b\n").unwrap();
+    std::fs::write(etc_pam.join("cycle-b"), "@include cycle-a\n").unwrap();
+
+    // 4. SUSE /usr/etc/pam.d stack.
+    std::fs::write(
+        suse_dir.join("suse-login"),
+        "auth sufficient pam_irlume.so\n",
+    )
+    .unwrap();
+
+    // 5. /etc/pam.conf `include` and `@include` directives.
+    std::fs::write(
+        root.join("etc/pam.conf"),
+        "login auth include /etc/custom-pam/conf-inc\n@include /etc/custom-pam/conf-at\n",
+    )
+    .unwrap();
+    std::fs::write(custom_dir.join("conf-inc"), "auth required pam_irlume.so\n").unwrap();
+    std::fs::write(
+        custom_dir.join("conf-at"),
+        "auth sufficient pam_irlume.so\n",
+    )
+    .unwrap();
+
+    // 6. Symlinked subdirectory inside /etc/pam.d must fail closed rather than recurse.
+    let link_dir = etc_pam.join("linked-subdir");
+    std::os::unix::fs::symlink(&custom_dir, &link_dir).unwrap();
+
+    let wired = wired_host_pam_paths_in(&root);
+    for expected in [
+        local_sub.join("face-auth"),
+        custom_dir.join("irlume"),
+        custom_dir.join("sub-irlume"),
+        custom_dir.join("at-irlume"),
+        suse_dir.join("suse-login"),
+        custom_dir.join("conf-inc"),
+        custom_dir.join("conf-at"),
+        link_dir,
+    ] {
+        assert!(
+            wired.contains(&expected),
+            "expected {} in {wired:?}",
+            expected.display()
+        );
+    }
+    assert!(!wired.contains(&custom_dir.join("clean-inc")));
+    assert!(!wired.contains(&etc_pam.join("cycle-a")));
+    assert!(!wired.contains(&etc_pam.join("cycle-b")));
+}
+
+#[test]
+fn checked_pam_writes_and_backup_restore_refuse_symlinks_and_concurrent_edits() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (dir, _guard) = scratch("checked-restore");
+    let live = dir.join("sudo");
+    let bak = dir.join(format!("sudo{BACKUP}"));
+    let outside = dir.join("outside");
+    file_at(&outside, "original stack\n", 0o644);
+    file_at(&live, "wired stack\n", 0o600);
+
+    // Ordinary checked write must refuse stale bytes even when inode & mode match.
+    let err = write_atomic_checked(&live, "new stack\n", Some("stale stack\n"))
+        .expect_err("stale observed bytes must be refused");
+    assert!(err.message.contains("changed"), "{}", err.message);
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "wired stack\n");
+
+    // Symlinked backup must be refused by both read_checked_backup and restore_checked_backup.
+    std::os::unix::fs::symlink(&outside, &bak).unwrap();
+    let err = files::read_checked_backup(&bak).expect_err("symlinked backup must be refused");
+    assert!(err.contains("symlink"), "{err}");
+    let err = files::restore_checked_backup(&bak, &live, "wired stack\n", "original stack\n")
+        .expect_err("symlinked backup must not be promoted into live PAM path");
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert!(
+        !std::fs::symlink_metadata(&live)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "live path must remain a regular file"
+    );
+    std::fs::remove_file(&bak).unwrap();
+
+    // Hardlinked backup must also be refused.
+    std::fs::hard_link(&outside, &bak).unwrap();
+    assert!(files::read_checked_backup(&bak).is_err());
+    assert!(
+        files::restore_checked_backup(&bak, &live, "wired stack\n", "original stack\n").is_err()
+    );
+    std::fs::remove_file(&bak).unwrap();
+
+    // Regular single-link backup refuses drifted live file, then succeeds on match
+    // preserving backup mode and removing the backup.
+    file_at(&bak, "original stack\n", 0o640);
+    assert_eq!(
+        files::read_checked_backup(&bak).unwrap().as_deref(),
+        Some("original stack\n")
+    );
+    assert!(
+        files::restore_checked_backup(&bak, &live, "wrong live\n", "original stack\n").is_err()
+    );
+    assert!(bak.exists(), "failed restore must leave backup intact");
+    files::restore_checked_backup(&bak, &live, "wired stack\n", "original stack\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "original stack\n");
+    assert_eq!(
+        std::fs::symlink_metadata(&live).unwrap().mode() & 0o777,
+        0o640
+    );
+    assert!(!bak.exists(), "consumed backup must be removed");
+
+    // Recipe recording must preserve an unreadable/directory path instead of wiping it.
+    let recipe_dir = dir.join("login-recipes.json");
+    std::fs::create_dir(&recipe_dir).unwrap();
+    let write_err =
+        recipe::record_recipes(&recipe_dir, &[("plasmalogin", Some((true, false, false)))])
+            .expect_err("unreadable recipe record must refuse write");
+    assert!(write_err.contains("could not write"), "{write_err}");
+    assert!(recipe_dir.is_dir());
+    let remove_err = recipe::record_recipes(&recipe_dir, &[("plasmalogin", None)])
+        .expect_err("unreadable recipe record must refuse removal");
+    assert!(remove_err.contains("could not remove"), "{remove_err}");
+    assert!(recipe_dir.is_dir());
+}
+
+#[test]
+fn checked_backup_owner_allows_non_root_plan_against_root_pam_dir() {
+    assert_eq!(files::expected_backup_owner_uid_for(0, 0), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(0, 1000), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(1000, 0), Ok(0));
+    assert_eq!(files::expected_backup_owner_uid_for(1000, 1000), Ok(1000));
+    assert!(files::expected_backup_owner_uid_for(1000, 2000).is_err());
+
+    let (dir, _guard) = scratch("checked-backup-owner");
+    let bak = dir.join(format!("sudo{BACKUP}"));
+    file_at(&bak, "original stack\n", 0o644);
+    let my_uid = effective_uid();
+
+    assert_eq!(
+        files::read_checked_backup_with_euid(&bak, my_uid)
+            .unwrap()
+            .as_deref(),
+        Some("original stack\n")
+    );
+    if my_uid != 0 {
+        let root_err = files::read_checked_backup_with_euid(&bak, 0)
+            .expect_err("root caller must refuse non-root backup even in non-root dir");
+        assert!(root_err.contains("not uid 0"), "{root_err}");
+        let foreign_uid = if my_uid == u32::MAX { 1 } else { my_uid + 1 };
+        let foreign_err = files::read_checked_backup_with_euid(&bak, foreign_uid)
+            .expect_err("non-root caller must refuse backup in another non-root user's dir");
+        assert!(
+            foreign_err.contains("parent directory is owned by uid"),
+            "{foreign_err}"
+        );
+    } else {
+        assert_eq!(
+            files::read_checked_backup_with_euid(&bak, 1000)
+                .unwrap()
+                .as_deref(),
+            Some("original stack\n")
+        );
+    }
+}
+
+#[test]
+fn enable_permitted_refuses_when_daemon_caps_not_established() {
+    let err =
+        enable_permitted(true, false).expect_err("unestablished daemon caps must refuse enable");
+    assert!(err.contains("could not be established"), "{err}");
+    assert!(enable_permitted(true, true).is_ok());
+    assert!(enable_permitted(false, false).is_ok());
+    assert!(enable_permitted(false, true).is_ok());
 }

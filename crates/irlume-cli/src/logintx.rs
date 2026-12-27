@@ -456,6 +456,11 @@ pub(crate) struct RollbackProgress {
     pub(crate) started: Vec<String>,
     /// Restores known to have completed. Skipped entirely on a re-run.
     pub(crate) done: Vec<String>,
+    /// Snapshot directory allocated for an in-flight unconfirmed rollback so a
+    /// resumed rollback reuses that capture while a new independent rollback
+    /// allocates a fresh generation directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) snapshot_dir: Option<String>,
 }
 
 impl RollbackProgress {
@@ -471,18 +476,40 @@ impl RollbackProgress {
         self.done.iter().any(|k| k == key)
     }
 
-    /// Public surface IDs completed so far, stripping internal NUL-delimited
-    /// sidecar step keys and deduplicating while preserving order.
+    /// Whether both halves (live file and backup sidecar) of `surface_id` have
+    /// completed rollback.
+    pub(crate) fn surface_finished(&self, surface_id: &str) -> bool {
+        let sidecar = sidecar_progress_id(surface_id);
+        self.finished(surface_id) && self.finished(&sidecar)
+    }
+
+    /// Public surface IDs completely restored so far: includes a surface only
+    /// when both its live file (`<id>`) and its sidecar backup (`<id>\0sidecar`)
+    /// are recorded in `done`, keeping partially restored surfaces out of
+    /// `restored` while they remain visible in `started`.
     pub(crate) fn public_done(&self) -> Vec<String> {
-        project_public_progress_keys(&self.done)
+        let mut out = Vec::new();
+        for raw in &self.done {
+            let surface = raw.split('\u{0}').next().unwrap_or(raw.as_str());
+            if surface.is_empty() || surface.bytes().any(|b| b < 0x20) {
+                continue;
+            }
+            if self.surface_finished(surface) && !out.iter().any(|seen: &String| seen == surface) {
+                out.push(surface.to_string());
+            }
+        }
+        out
     }
 
     /// Public view of rollback progress suitable for Machine API JSON output,
-    /// containing only clean deduplicated surface IDs with zero control bytes.
+    /// containing only clean deduplicated surface IDs with zero control bytes:
+    /// `started` lists surfaces with either half begun, while `done` lists only
+    /// surfaces whose live file and backup sidecar both completed.
     pub(crate) fn public_view(&self) -> Self {
         Self {
             started: project_public_progress_keys(&self.started),
-            done: project_public_progress_keys(&self.done),
+            done: self.public_done(),
+            snapshot_dir: None,
         }
     }
 }
@@ -575,12 +602,85 @@ fn progress_path(id: &str) -> Option<PathBuf> {
 /// automatic path: it is files in a directory whose location the command
 /// reports, for the person who finds their change gone.
 ///
+/// Legacy single-generation rollback snapshot directory used by prior releases
+/// before `RollbackProgress::snapshot_dir` was persisted.
+pub(crate) fn legacy_rollback_snapshot_dir(id: &str) -> PathBuf {
+    store_dir().join(format!("{id}.before-rollback"))
+}
+
+/// Copy what is on disk NOW, before an unconfirmed rollback overwrites it.
+///
 /// Confirmed rollbacks do not need it. Their drift check has already established
 /// that every file is byte-for-byte what apply left, so there is nothing
 /// unrelated to lose.
-pub(crate) fn snapshot_before_rollback(record: &Transaction) -> Result<PathBuf, String> {
-    let dir = store_dir().join(format!("{}.before-rollback", record.id));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+///
+/// When `resume_dir` is `Some`, reuses that in-flight rollback's snapshot
+/// directory (validated under [`store_dir`]) and preserves its first-captured
+/// files via `hard_link`. When `resume_dir` is `None` (a fresh independent
+/// rollback), allocates a brand-new generation directory (`<id>.before-rollback`,
+/// `<id>.before-rollback.2`, ...) via atomic `create_dir` so repeating an
+/// unconfirmed rollback after an earlier completed rollback never drops newer
+/// administrator edits.
+pub(crate) fn snapshot_before_rollback_for(
+    record: &Transaction,
+    resume_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if !is_valid_id(&record.id) {
+        return Err("invalid transaction id".into());
+    }
+    let store = store_dir();
+    std::fs::create_dir_all(&store).map_err(|e| format!("create {}: {e}", store.display()))?;
+    restrict(&store, 0o700)?;
+    let prefix = format!("{}.before-rollback", record.id);
+    let dir = match resume_dir {
+        Some(existing) => {
+            let valid_resume = existing.parent() == Some(store.as_path())
+                && existing
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        name == prefix
+                            || name
+                                .strip_prefix(&format!("{prefix}."))
+                                .is_some_and(|suffix| {
+                                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                                })
+                    });
+            if !valid_resume {
+                return Err(format!(
+                    "refusing invalid rollback snapshot path: {}",
+                    existing.display()
+                ));
+            }
+            std::fs::create_dir_all(existing)
+                .map_err(|e| format!("create {}: {e}", existing.display()))?;
+            existing.to_path_buf()
+        }
+        None => {
+            let mut allocated = None;
+            for generation in 1u32..=10_000 {
+                let candidate = if generation == 1 {
+                    store.join(&prefix)
+                } else {
+                    store.join(format!("{prefix}.{generation}"))
+                };
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        allocated = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("create {}: {e}", candidate.display())),
+                }
+            }
+            allocated.ok_or_else(|| {
+                format!(
+                    "could not allocate a fresh rollback snapshot directory for {}",
+                    record.id
+                )
+            })?
+        }
+    };
     restrict(&dir, 0o700)?;
     fsync_ancestors(&dir)?;
     for surface in &record.surfaces {
@@ -606,13 +706,11 @@ pub(crate) fn snapshot_before_rollback(record: &Transaction) -> Result<PathBuf, 
             match std::fs::read(source) {
                 Ok(bytes) => {
                     let dest = dir.join(name);
-                    // The FIRST capture is the one worth keeping. A resumed
-                    // rollback runs this again, and by then the surfaces it
-                    // already restored hold their before-image: re-capturing
-                    // would overwrite the only copy of the administrator's
-                    // change with irlume's own restore. Published by link, which
-                    // fails rather than replaces, so the decision is not a
-                    // separate check that could be raced.
+                    // The FIRST capture in this rollback generation is the one
+                    // worth keeping. A resumed rollback passes `Some(&dir)` so
+                    // surfaces it already restored keep their pre-rollback
+                    // capture via `hard_link` (`AlreadyExists`), while a fresh
+                    // independent rollback gets its own new generation dir.
                     let tmp = dir.join(format!(".{name}.tmp"));
                     irlume_common::write_0600_atomic(&tmp, &bytes)
                         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -637,6 +735,11 @@ pub(crate) fn snapshot_before_rollback(record: &Transaction) -> Result<PathBuf, 
         }
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_before_rollback(record: &Transaction) -> Result<PathBuf, String> {
+    snapshot_before_rollback_for(record, None)
 }
 
 /// Whether a transaction id is safe to use as a filename.
@@ -954,6 +1057,7 @@ mod tests {
         let begun = RollbackProgress {
             started: vec!["kde".to_string()],
             done: Vec::new(),
+            snapshot_dir: None,
         };
         note_rollback_progress(&id, &begun).expect("note");
         // Begun is already enough to stop trusting the file: the write may have
@@ -965,6 +1069,7 @@ mod tests {
         let done = RollbackProgress {
             started: vec!["kde".to_string()],
             done: vec!["kde".to_string()],
+            snapshot_dir: None,
         };
         note_rollback_progress(&id, &done).expect("note");
         assert!(rollback_progress(&id).finished("kde"));
@@ -994,6 +1099,7 @@ mod tests {
         let started = |ids: &[&str]| RollbackProgress {
             started: ids.iter().map(|s| (*s).to_string()).collect(),
             done: Vec::new(),
+            snapshot_dir: None,
         };
         assert!(
             unchanged_since_apply_excluding(surface, &RollbackProgress::default()).is_err(),
@@ -1068,15 +1174,36 @@ mod tests {
             login_recipes_after: None,
         };
 
-        let dir = snapshot_before_rollback(&tx).expect("first snapshot");
-        // The rollback restored it; a resumed run snapshots again.
+        let dir = snapshot_before_rollback_for(&tx, None).expect("first snapshot");
+        // The rollback restored it; a resumed run passes `Some(&dir)` and must
+        // keep the first capture rather than overwriting it with the original.
         std::fs::write(&greeter, "the original\n").unwrap();
-        snapshot_before_rollback(&tx).expect("second snapshot");
+        let resumed = snapshot_before_rollback_for(&tx, Some(&dir)).expect("resumed snapshot");
+        assert_eq!(resumed, dir);
 
         assert_eq!(
             std::fs::read_to_string(dir.join("kde")).unwrap(),
             "the administrator's change\n",
             "the resume overwrote the only copy of what the rollback replaced"
+        );
+        // After completion, an independent second unconfirmed rollback passes
+        // `None` and MUST allocate a fresh generation directory capturing newer
+        // administrator edits without overwriting the first snapshot.
+        std::fs::write(&greeter, "newer administrator edit\n").unwrap();
+        let dir2 = snapshot_before_rollback_for(&tx, None).expect("second independent snapshot");
+        assert_ne!(
+            dir2, dir,
+            "independent rollback must allocate a fresh generation"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir2.join("kde")).unwrap(),
+            "newer administrator edit\n",
+            "independent rollback must capture newer administrator edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kde")).unwrap(),
+            "the administrator's change\n",
+            "earlier snapshot generation must remain untouched"
         );
         let strays: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1297,12 +1424,20 @@ mod tests {
                 "sddm\u{0}sidecar".into(),
                 "sddm".into(),
                 "kde\u{0}sidecar".into(),
+                "sudo".into(),
             ],
+            snapshot_dir: Some("/var/lib/irlume/login-tx/abc.before-rollback".into()),
         };
-        assert_eq!(progress.public_done(), vec!["sddm", "kde"]);
+        // Only `sddm` has both live and sidecar complete; partial surfaces
+        // (`kde`, `sudo`) must stay out of `public_done()` while remaining in
+        // `view.started`.
+        assert_eq!(progress.public_done(), vec!["sddm"]);
         let view = progress.public_view();
         assert_eq!(view.started, vec!["sddm", "kde", "sudo"]);
-        assert_eq!(view.done, vec!["sddm", "kde"]);
+        assert_eq!(view.done, vec!["sddm"]);
+        assert!(view.snapshot_dir.is_none());
+        let serialized = serde_json::to_value(&view).unwrap();
+        assert!(serialized.get("snapshot_dir").is_none());
         for key in view.started.iter().chain(view.done.iter()) {
             assert!(!key.chars().any(char::is_control), "{key:?}");
         }
@@ -1337,6 +1472,96 @@ mod tests {
                 found: 4,
                 supported: SCHEMA_VERSION,
             })
+        );
+    }
+
+    #[test]
+    fn repeated_unconfirmed_rollbacks_allocate_fresh_snapshots_and_resume_reuses() {
+        let _env = StateDirGuard::new("snapshot-gen");
+        let dir = store_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("gdm-password");
+        std::fs::write(&target, "admin edit v1\n").unwrap();
+
+        let rec = Transaction {
+            id: "1234567890abcdef1234567890abcdef".into(),
+            schema_version: SCHEMA_VERSION,
+            status: TransactionStatus::Applied,
+            action: "enable".into(),
+            plan_id: "c".repeat(32),
+            engine_version: "0.20.0".into(),
+            surfaces: vec![SurfaceRecord {
+                id: "gdm-password".into(),
+                path: target.display().to_string(),
+                change: "wire".into(),
+                before: None,
+                after_sha256: sha256_hex(b"wired\n"),
+                mode: None,
+                uid: None,
+                gid: None,
+                sidecar: None,
+            }],
+            wired_marker_before: Some(WiredMarkerBefore::Absent),
+            wired_marker_after: None,
+            login_recipes_before: Some(LoginRecipesBefore::Absent),
+            login_recipes_after: None,
+        };
+
+        // First independent rollback allocates `<id>.before-rollback`.
+        let snap1 = snapshot_before_rollback_for(&rec, None).unwrap();
+        assert!(snap1.ends_with("1234567890abcdef1234567890abcdef.before-rollback"));
+        assert_eq!(
+            std::fs::read_to_string(snap1.join("gdm-password")).unwrap(),
+            "admin edit v1\n"
+        );
+
+        // Second independent rollback after newer admin edit must allocate a
+        // fresh generation (`.2`) instead of overwriting or reusing snap1!
+        std::fs::write(&target, "admin edit v2\n").unwrap();
+        let snap2 = snapshot_before_rollback_for(&rec, None).unwrap();
+        assert!(snap2.ends_with("1234567890abcdef1234567890abcdef.before-rollback.2"));
+        assert_eq!(
+            std::fs::read_to_string(snap1.join("gdm-password")).unwrap(),
+            "admin edit v1\n",
+            "first rollback snapshot must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(snap2.join("gdm-password")).unwrap(),
+            "admin edit v2\n",
+            "second rollback snapshot must capture newer admin edit"
+        );
+
+        // Resuming an interrupted rollback with explicit resume_dir reuses snap2
+        // without overwriting it with a partially restored target.
+        std::fs::write(&target, "partially restored\n").unwrap();
+        let resumed = snapshot_before_rollback_for(&rec, Some(&snap2)).unwrap();
+        assert_eq!(resumed, snap2);
+        assert_eq!(
+            std::fs::read_to_string(snap2.join("gdm-password")).unwrap(),
+            "admin edit v2\n"
+        );
+    }
+
+    #[test]
+    fn rollback_public_done_requires_both_live_and_sidecar_completion() {
+        let mut progress = RollbackProgress::default();
+        progress.started.push("gdm-password".into());
+        progress.done.push("gdm-password".into());
+        // Live file restored, sidecar backup NOT yet restored: must stay in
+        // `started` and NOT appear in `public_done()` / `public_view().done`.
+        assert!(!progress.surface_finished("gdm-password"));
+        assert!(progress.public_done().is_empty());
+        let view = progress.public_view();
+        assert_eq!(view.started, vec!["gdm-password".to_string()]);
+        assert!(view.done.is_empty());
+
+        // Once sidecar backup is also marked done, the surface becomes complete.
+        progress.done.push(sidecar_progress_id("gdm-password"));
+        assert!(progress.surface_finished("gdm-password"));
+        assert_eq!(progress.public_done(), vec!["gdm-password".to_string()]);
+        assert_eq!(
+            progress.public_view().done,
+            vec!["gdm-password".to_string()]
         );
     }
 }

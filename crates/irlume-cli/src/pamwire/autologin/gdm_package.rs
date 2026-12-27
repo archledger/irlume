@@ -52,19 +52,29 @@ const UNIT_ARGS: &[&str] = &[
 const STATUS_FORMAT: &str =
     "${binary:Package}\n${db:Status-Status}\n${db:Status-Eflag}\n${source:Package}\n${Version}\n";
 
+fn configure_command(program: Program, args: &[String], command: &mut Command) {
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("DPKG_COLORS", "never");
+    if program == Program::Systemctl {
+        // Under an enforcing irlumed AppArmor profile on systemd >= 257,
+        // euid 0 systemctl otherwise tries /run/systemd/private directly and
+        // fails with EACCES instead of using the permitted system D-Bus route.
+        command.env("SYSTEMCTL_FORCE_BUS", "1");
+    }
+}
+
 /// None means the selected unit does not execute Debian-family gdm3. An error
 /// means it could not be established, and must never select a candidate file.
 pub(super) fn custom_conf(root: &Path) -> Result<Option<PathBuf>, String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     observe(root, |program, args| {
         let mut command = Command::new(program.path()?);
-        command
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .env("LANGUAGE", "C")
-            .env("DPKG_COLORS", "never");
+        configure_command(program, args, &mut command);
         let output = irlume_common::process::output_until(&mut command, deadline)
             .map_err(|e| format!("GDM package observation failed: {e}"))?;
         if !output.status.success() {
@@ -338,5 +348,26 @@ mod tests {
         ] {
             assert!(unit_executable(&unit(start)).is_err(), "{start}");
         }
+    }
+
+    #[test]
+    fn systemctl_command_forces_dbus_after_env_clear() {
+        let mut systemctl = Command::new("systemctl");
+        configure_command(Program::Systemctl, &["show".into()], &mut systemctl);
+        let envs: std::collections::HashMap<_, _> = systemctl
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("SYSTEMCTL_FORCE_BUS"), Some(&"1"));
+        assert_eq!(envs.get("PATH"), Some(&"/usr/bin:/bin"));
+        assert_eq!(envs.get("LC_ALL"), Some(&"C"));
+
+        let mut dpkg = Command::new("dpkg-query");
+        configure_command(Program::DpkgQuery, &["--search".into()], &mut dpkg);
+        let dpkg_envs: std::collections::HashMap<_, _> = dpkg
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert!(!dpkg_envs.contains_key("SYSTEMCTL_FORCE_BUS"));
     }
 }

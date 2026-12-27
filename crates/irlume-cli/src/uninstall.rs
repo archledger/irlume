@@ -21,7 +21,7 @@
 //! same teardown-then-remove backs the TUI's uninstall entry, which puts its
 //! own double-confirmation in front of it and exits once it returns.
 
-use crate::commands::{install_origin, InstallOrigin};
+use crate::commands::{detect_install_origin, InstallOrigin};
 use crate::is_root;
 use crate::pamwire;
 use irlume_common::platform::SystemCommand;
@@ -156,6 +156,24 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Establish the install origin conclusively BEFORE starting destructive
+    // teardown: a transient package-DB or command failure must never be
+    // misclassified as a source install and trigger direct file deletion.
+    let origin = match detect_install_origin() {
+        Ok(origin) => origin,
+        Err(reason) => {
+            eprintln!(
+                "[uninstall] refusing: could not determine how irlume was installed ({}).",
+                terminal_safe(&reason)
+            );
+            eprintln!(
+                "[uninstall] nothing was changed. Repair the package manager database or \
+                 verify package status before running `sudo irlume uninstall` again."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
     println!("irlume uninstall will:");
     println!("  1. remove irlume from every PAM stack (greeters, sudo, lock screen)");
     println!("  2. stop and disable the irlumed service");
@@ -261,13 +279,16 @@ pub fn run(args: &[String]) -> ExitCode {
     // binary running this very command (fine on Linux: the inode survives until
     // this process exits).
     println!();
-    let origin = install_origin();
     // Read once, so the removal and its manual fallback name the same packages.
     let arch_packages = arch_packages_for(&origin);
-    let removed = remove_irlume(&origin, &arch_packages);
-    // Clean the leftovers a package `remove` doesn't (drop-in, empty dirs, repo)
-    // regardless of whether the package removal itself succeeded.
-    clean_residuals(&origin);
+    // Clean the leftovers a package `remove` doesn't (recognized irlume
+    // drop-ins, empty dirs, repo) ONLY after confirmed package/source removal;
+    // on removal failure, preserve installed runtime files and channel config.
+    let removed = remove_and_clean_with(
+        Ok(&origin),
+        |o| remove_irlume(o, &arch_packages, keep_data),
+        |o| clean_residuals(o, keep_data),
+    );
     // Name the one deliberate leave-behind the audit found (F6): the polkit
     // action file `irlume bitwarden setup --apply` wrote serves Bitwarden, not
     // irlume, so it survives the uninstall - but never as a surprise.
@@ -341,10 +362,33 @@ fn removal_refusal(report: &TeardownReport) -> Option<String> {
     })
 }
 
+/// Run installation removal and residual cleanup in strict order: require a
+/// conclusive install origin, run `remove`, and invoke `clean` ONLY after
+/// `remove` succeeds so failed package removals preserve installed runtime
+/// files, drop-ins, and install-channel configuration.
+fn remove_and_clean_with<R, C>(
+    origin: Result<&InstallOrigin, &str>,
+    remove: R,
+    clean: C,
+) -> Result<String, String>
+where
+    R: FnOnce(&InstallOrigin) -> Result<String, String>,
+    C: FnOnce(&InstallOrigin),
+{
+    let origin = origin.map_err(str::to_owned)?;
+    let outcome = remove(origin)?;
+    clean(origin);
+    Ok(outcome)
+}
+
 /// Remove irlume itself. Package installs go through the package manager (so the
 /// package database stays consistent); a source install has its hand-placed
 /// files deleted directly. `--yes`/confirmation already happened in `run`.
-fn remove_irlume(origin: &InstallOrigin, arch_packages: &[String]) -> Result<String, String> {
+fn remove_irlume(
+    origin: &InstallOrigin,
+    arch_packages: &[String],
+    keep_data: bool,
+) -> Result<String, String> {
     match origin {
         InstallOrigin::Copr | InstallOrigin::CoprNightly | InstallOrigin::LocalRpm(_) => {
             run_pkg(SystemCommand::Dnf, &["remove", "-y", "irlume"])
@@ -363,7 +407,7 @@ fn remove_irlume(origin: &InstallOrigin, arch_packages: &[String]) -> Result<Str
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             run_pkg(SystemCommand::Pacman, &args)
         }
-        InstallOrigin::Source => remove_source_files(),
+        InstallOrigin::Source => remove_source_files(keep_data),
     }
 }
 
@@ -450,7 +494,7 @@ fn arch_remove_args(packages: &[String]) -> Vec<String> {
 /// the package database has no irlume entry, so by construction no package
 /// owns those paths here and nothing else would ever remove them
 /// (2026-09-17 uninstall audit).
-fn remove_source_files() -> Result<String, String> {
+fn remove_source_files(keep_data: bool) -> Result<String, String> {
     let mut targets: Vec<PathBuf> = Vec::new();
 
     // The running binary and irlumed next to it.
@@ -479,7 +523,7 @@ fn remove_source_files() -> Result<String, String> {
             }
         }
     }
-    let _ = std::fs::remove_dir_all("/etc/systemd/system/irlumed.service.d");
+    remove_irlume_systemd_dropins(Path::new("/"), keep_data);
     // Model share dirs (common source-install prefixes) and the derived
     // host-local prepacked ONNX cache (ADR-0047).
     remove_sweep_dirs(Path::new("/"));
@@ -611,13 +655,100 @@ fn remove_sweep_dirs(root: &Path) {
     }
 }
 
-/// Remove irlume artifacts a package `remove` leaves behind: the admin-created
-/// `logs debug on` systemd drop-in (not package-owned), empty share dirs and
-/// derived cache dirs a package manager can leave, and the install channel the
-/// installer added. Runs for every install method.
-fn clean_residuals(origin: &InstallOrigin) {
-    // `irlume logs debug on` drops this in; it survives a package remove.
-    let _ = std::fs::remove_dir_all("/etc/systemd/system/irlumed.service.d");
+/// Recognized irlume-generated systemd drop-ins under
+/// `/etc/systemd/system/irlumed.service.d`. Administrator-owned drop-ins
+/// (such as custom `Environment=` or resource-limit overrides) are never
+/// removed.
+const IRLUME_SYSTEMD_DROPINS: &[&str] = &["50-irlume-debug.conf"];
+
+/// Safely remove only `known_names` regular files inside
+/// `<root>/etc/systemd/system/<dropin_dir_name>` using
+/// `O_DIRECTORY | O_NOFOLLOW` + `unlinkat` so neither a symlinked drop-in file
+/// nor a symlinked drop-in directory is ever followed or deleted, then remove
+/// `<dropin_dir_name>` via `unlinkat(..., AT_REMOVEDIR)` only when empty and
+/// matching the verified `(dev, ino)`.
+fn remove_known_systemd_dropins(root: &Path, dropin_dir_name: &str, known_names: &[&str]) {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(sys_dir) = open_dir(&root.join("etc/systemd/system")) else {
+        return;
+    };
+    let Ok(dropin_dir) = openat_file(
+        &sys_dir,
+        OsStr::new(dropin_dir_name),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) else {
+        return;
+    };
+    let Ok(dir_meta) = dropin_dir.metadata() else {
+        return;
+    };
+    let dir_id = (dir_meta.dev(), dir_meta.ino());
+
+    for name in known_names {
+        let Ok(entry_fd) = openat_file(
+            &dropin_dir,
+            OsStr::new(name),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
+            continue;
+        };
+        let Ok(meta) = entry_fd.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if let Ok(c_name) = CString::new(name.as_bytes()) {
+            // SAFETY: `dropin_dir` is an open directory descriptor owned by
+            // this function and `c_name` is a valid NUL-terminated basename.
+            let _ = unsafe { libc::unlinkat(dropin_dir.as_raw_fd(), c_name.as_ptr(), 0) };
+        }
+    }
+
+    if let Ok(check_fd) = openat_file(
+        &sys_dir,
+        OsStr::new(dropin_dir_name),
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        if check_fd
+            .metadata()
+            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == dir_id)
+        {
+            if let Ok(c_dir) = CString::new(dropin_dir_name.as_bytes()) {
+                // SAFETY: `sys_dir` is an open directory descriptor owned by
+                // this function and `c_dir` is a valid NUL-terminated basename.
+                let _ = unsafe {
+                    libc::unlinkat(sys_dir.as_raw_fd(), c_dir.as_ptr(), libc::AT_REMOVEDIR)
+                };
+            }
+        }
+    }
+}
+
+/// Remove only recognized irlume-generated drop-ins under
+/// `<root>/etc/systemd/system/irlumed.service.d`, and remove the directory
+/// itself ONLY when empty (never `remove_dir_all`, never following symlinks).
+/// Respects `--keep-data` by preserving the drop-in directory untouched when
+/// data/config is kept.
+fn remove_irlume_systemd_dropins(root: &Path, keep_data: bool) {
+    if keep_data {
+        return;
+    }
+    remove_known_systemd_dropins(root, "irlumed.service.d", IRLUME_SYSTEMD_DROPINS);
+}
+
+/// Remove irlume artifacts a package `remove` leaves behind: recognized
+/// irlume-generated systemd drop-ins (not administrator-owned drop-ins, and
+/// skipped under `--keep-data`), empty share dirs and derived cache dirs a
+/// package manager can leave, and the install channel the installer added.
+/// Runs only after confirmed installation removal.
+fn clean_residuals(origin: &InstallOrigin, keep_data: bool) {
+    // `irlume logs debug on` drops 50-irlume-debug.conf in; remove only
+    // recognized irlume-generated drop-ins and remove the dir only if empty.
+    remove_irlume_systemd_dropins(Path::new("/"), keep_data);
     let _ = systemctl(&["daemon-reload"]);
     // Empty model/onnxruntime share dirs and derived prepacked ONNX cache.
     remove_sweep_dirs(Path::new("/"));
@@ -961,6 +1092,19 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         }
     };
     let unit_roots = unit_state_roots(&snapshot, &default_root);
+    // If a root-configured systemd unit explicitly selected a user's home tree
+    // as `IRLUME_STATE_DIR` and that tree was skipped, keep SRK retention
+    // fail-closed regardless of the skipped entry's UID.
+    for home in &mut homes {
+        if let HomeTree::Skipped {
+            path, entry_owner, ..
+        } = home
+        {
+            if unit_roots.contains(path) {
+                *entry_owner = None;
+            }
+        }
+    }
     let mut extra_roots = unit_roots.clone();
     extra_roots.retain(|root| !account_trees.contains(root));
     homes.extend(
@@ -1040,14 +1184,25 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         Some("disable"),
         &["--apply".to_string(), "--with-sudo".to_string()],
     );
-    // Every stack the disable covers, sudo and polkit-1 included: it keeps a
-    // stack it cannot change safely as it is, and says so above.
-    let pam_unwired = !pamwire::any_stack_wired();
+    // Host-wide fail-closed scan: managed stacks, custom services,
+    // `include`/`substack` targets, `/etc/pam.d/kde-fingerprint`, and
+    // `/etc/pam.conf` must all be free of `pam_irlume.so` before deleting the
+    // shared object (preventing live `libpam.so.0` `rc=28` lockouts).
+    let wired_pam_paths = pamwire::wired_host_pam_paths();
+    let pam_unwired = wired_pam_paths.is_empty();
     if !pam_unwired {
+        let listed = wired_pam_paths
+            .iter()
+            .map(|p| terminal_safe(&p.display().to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "[uninstall] PAM still references pam_irlume.so (or could not be verified): {listed}"
+        );
         let _ = retained.rollback_unmutated();
         return refused_teardown(
             keep_data,
-            "PAM still references irlume; data and installation are retained".into(),
+            format!("PAM still references irlume ({listed}); data and installation are retained"),
         );
     }
     // LiteRT admission compares login stacks with the recipes recorded for
@@ -1142,10 +1297,9 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         // Never stop the preparation unit: its reverse Requires dependency could
         // stop LightDM. Keep runtime view files until reboot for sessions that
         // inherited its namespace; ordinary PAM aliases still follow host policy.
-        let _ = std::fs::remove_file("/etc/systemd/system/lightdm.service.d/50-irlume-pam.conf");
-        // Best-effort removal of the drop-in directory only when empty so any
-        // administrator-owned LightDM drop-ins are preserved.
-        let _ = std::fs::remove_dir("/etc/systemd/system/lightdm.service.d");
+        // Remove only the recognized LightDM drop-in and empty directory without
+        // following symlinks so administrator-owned LightDM drop-ins stay safe.
+        remove_known_systemd_dropins(Path::new("/"), "lightdm.service.d", &["50-irlume-pam.conf"]);
         // Reload so a later `systemctl list-unit-files` reflects the removal.
         let _ = systemctl(&["daemon-reload"]);
         // AppArmor: removing the package deletes /etc/apparmor.d/usr.bin.irlumed
@@ -1649,11 +1803,14 @@ enum HomeTree {
     /// read, its seals disarmed and the tree removed.
     Verified(VerifiedTree),
     /// Something else is there. It is neither read nor removed, and the
-    /// output names it with the reason.
+    /// output names it with the reason. `entry_owner` records the UID of the
+    /// skipped link/non-dir/entry when known (`None` for unit-configured roots
+    /// or uninspectable errors, which always stay fail-closed).
     Skipped {
         path: PathBuf,
         account: String,
         reason: String,
+        entry_owner: Option<u32>,
     },
 }
 
@@ -1680,6 +1837,7 @@ fn resolve_unit_tree(path: &Path, owner: u32) -> Option<HomeTree> {
             path: path.into(),
             account: "irlumed unit".into(),
             reason,
+            entry_owner: None,
         })
     };
     match std::fs::symlink_metadata(path) {
@@ -1738,27 +1896,34 @@ fn home_trees(accounts: &[Account], default_root: &Path) -> Vec<HomeTree> {
 fn resolve_home_tree(account: &Account) -> Option<HomeTree> {
     use std::os::unix::fs::MetadataExt as _;
     let path = home_state_path(&account.home);
-    let skipped = |reason: String| {
+    let skipped = |reason: String, entry_owner: Option<u32>| {
         Some(HomeTree::Skipped {
             path: path.clone(),
             account: account.name.clone(),
             reason,
+            entry_owner,
         })
     };
     let (parent, dir) = match open_home_tree(&account.home, &path) {
-        Ok(found) => found,
-        Err(None) => return None,
-        Err(Some(reason)) => return skipped(reason),
+        OpenHomeTree::Found(parent, dir) => (parent, dir),
+        OpenHomeTree::Absent => return None,
+        OpenHomeTree::Skipped {
+            reason,
+            entry_owner,
+        } => return skipped(reason, entry_owner),
     };
     let owner = match dir.metadata() {
         Ok(meta) => meta.uid(),
-        Err(e) => return skipped(format!("could not be inspected: {e}")),
+        Err(e) => return skipped(format!("could not be inspected: {e}"), None),
     };
     if owner != 0 && owner != account.uid {
-        return skipped(format!(
-            "it is owned by uid {owner}, neither root nor {}",
-            account.name
-        ));
+        return skipped(
+            format!(
+                "it is owned by uid {owner}, neither root nor {}",
+                account.name
+            ),
+            Some(owner),
+        );
     }
     Some(HomeTree::Verified(VerifiedTree {
         path,
@@ -1768,45 +1933,66 @@ fn resolve_home_tree(account: &Account) -> Option<HomeTree> {
     }))
 }
 
+/// Outcome of walking `<home>/.local/share/irlume` without following symlinks.
+enum OpenHomeTree {
+    Found(std::fs::File, std::fs::File),
+    Absent,
+    Skipped {
+        reason: String,
+        entry_owner: Option<u32>,
+    },
+}
+
 /// `<home>/.local/share` and the tree in it (`path`), each step below the
-/// home opened without following a link. `Err(None)` when there is no tree,
-/// `Err(Some(reason))` when something is there that is not one.
-fn open_home_tree(
-    home: &Path,
-    path: &Path,
-) -> Result<(std::fs::File, std::fs::File), Option<String>> {
-    let uninspectable = |e: std::io::Error| Some(format!("could not be inspected: {e}"));
+/// home opened without following a link.
+fn open_home_tree(home: &Path, path: &Path) -> OpenHomeTree {
+    let uninspectable = |e: std::io::Error| OpenHomeTree::Skipped {
+        reason: format!("could not be inspected: {e}"),
+        entry_owner: None,
+    };
     // The home itself comes from the account database, which only root
     // writes, and may be reached through a link (/home is one on Fedora
     // Atomic).
     let mut dir = match open_dir(home) {
         Ok(dir) => dir,
-        Err(e) if is_absent(&e) => return Err(None),
-        Err(e) => return Err(uninspectable(e)),
+        Err(e) if is_absent(&e) => return OpenHomeTree::Absent,
+        Err(e) => return uninspectable(e),
     };
     let mut parent = None;
     for (at, name) in HOME_STATE.iter().enumerate() {
-        let child = match open_child_dir(&dir, name).map_err(uninspectable)? {
-            Child::Dir(child) => child,
-            Child::Absent => return Err(None),
+        let child = match open_child_dir(&dir, name) {
+            Ok(Child::Dir(child)) => child,
+            Ok(Child::Absent) => return OpenHomeTree::Absent,
             // Name a link only when something is there through it.
-            Child::Link => {
+            Ok(Child::Link(owner)) => {
                 return match std::fs::metadata(path) {
-                    Err(e) if is_absent(&e) => Err(None),
-                    _ => Err(Some(format!(
-                        "{} is a symbolic link, which is not followed",
-                        HOME_STATE[..=at].join("/")
-                    ))),
+                    Err(e) if is_absent(&e) => OpenHomeTree::Absent,
+                    _ => OpenHomeTree::Skipped {
+                        reason: format!(
+                            "{} is a symbolic link, which is not followed",
+                            HOME_STATE[..=at].join("/")
+                        ),
+                        entry_owner: owner,
+                    },
                 }
             }
             // A file on the way means there is no tree; one in its place is
             // named, since a plain removal could not take it.
-            Child::Other if at + 1 < HOME_STATE.len() => return Err(None),
-            Child::Other => return Err(Some("it is not a directory".into())),
+            Ok(Child::Other(_)) if at + 1 < HOME_STATE.len() => return OpenHomeTree::Absent,
+            Ok(Child::Other(owner)) => {
+                return OpenHomeTree::Skipped {
+                    reason: "it is not a directory".into(),
+                    entry_owner: owner,
+                };
+            }
+            Err(e) => return uninspectable(e),
         };
         parent = Some(std::mem::replace(&mut dir, child));
     }
-    Ok((parent.ok_or(None)?, dir))
+    match parent {
+        Some(parent) => OpenHomeTree::Found(parent, dir),
+        None => OpenHomeTree::Absent,
+    }
 }
 
 /// Whether an error means the path is not there: missing, or a file where a
@@ -1823,10 +2009,11 @@ enum Child {
     /// A real directory, open.
     Dir(std::fs::File),
     Absent,
-    /// A symbolic link, not followed.
-    Link,
-    /// Anything else that is not a directory (a file, a FIFO, a device).
-    Other,
+    /// A symbolic link, not followed, with its own owner UID.
+    Link(Option<u32>),
+    /// Anything else that is not a directory (a file, a FIFO, a device), with
+    /// its own owner UID.
+    Other(Option<u32>),
 }
 
 /// Open the directory `path`, following links in it.
@@ -1841,7 +2028,8 @@ fn open_dir(path: &Path) -> std::io::Result<std::fs::File> {
 /// Open `name` in the open directory `parent` as a directory, never through
 /// a link. O_DIRECTORY refuses a FIFO or device before any open can block.
 fn open_child_dir(parent: &std::fs::File, name: impl AsRef<Path>) -> std::io::Result<Child> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let name = name.as_ref();
     let path = fd_path(parent)?.join(name);
     match std::fs::OpenOptions::new()
         .read(true)
@@ -1849,11 +2037,18 @@ fn open_child_dir(parent: &std::fs::File, name: impl AsRef<Path>) -> std::io::Re
         .open(&path)
     {
         Ok(dir) => Ok(Child::Dir(dir)),
-        Err(e) => match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => Ok(Child::Link),
-            Ok(meta) if !meta.is_dir() => Ok(Child::Other),
+        Err(e) => match openat_file(
+            parent,
+            name.as_os_str(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(fd) => match fd.metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(Child::Link(Some(meta.uid()))),
+                Ok(meta) if !meta.is_dir() => Ok(Child::Other(Some(meta.uid()))),
+                _ => Err(e),
+            },
             Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(Child::Absent),
-            _ => Err(e),
+            Err(_) => Err(e),
         },
     }
 }
@@ -1883,6 +2078,15 @@ fn unreadable_refuses(owner: Option<u32>, root_uid: u32) -> bool {
     owner.is_none_or(|uid| uid == root_uid)
 }
 
+/// Symlinks removed from a verified tree, split by owner so only symlinks
+/// owned by `root_uid` retain the TPM SRK while non-root user symlinks are
+/// logged without poisoning `data_wiped` or SRK retention.
+#[derive(Default)]
+struct RemovedLinks {
+    root_owned: usize,
+    user_owned: usize,
+}
+
 /// Remove everything in the open directory `dir`, each entry relative to
 /// the directory that holds it and never through a link: an entry is
 /// examined without following it, a directory is opened without following
@@ -1890,13 +2094,27 @@ fn unreadable_refuses(owner: Option<u32>, root_uid: u32) -> bool {
 /// not what it points to. An entry that `owners` do not own is left in place
 /// and added to `kept`, named below the tree (`at`): an account could have
 /// moved it in, and root removing it would delete what that account cannot.
-/// `links` counts the symbolic links removed.
+#[cfg(test)]
 fn clear_dir(
     dir: &std::fs::File,
     at: &Path,
     owners: &[u32],
     kept: &mut Vec<PathBuf>,
     links: &mut usize,
+) -> std::io::Result<()> {
+    let mut tracked = RemovedLinks::default();
+    clear_dir_tracking_root(dir, at, owners, 0, kept, &mut tracked)?;
+    *links += tracked.root_owned + tracked.user_owned;
+    Ok(())
+}
+
+fn clear_dir_tracking_root(
+    dir: &std::fs::File,
+    at: &Path,
+    owners: &[u32],
+    root_uid: u32,
+    kept: &mut Vec<PathBuf>,
+    links: &mut RemovedLinks,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let here = fd_path(dir)?;
@@ -1921,7 +2139,11 @@ fn clear_dir(
         if !seen.is_dir() {
             gone(std::fs::remove_file(here.join(&name)))?;
             if seen.file_type().is_symlink() {
-                *links += 1;
+                if seen.uid() == root_uid {
+                    links.root_owned += 1;
+                } else {
+                    links.user_owned += 1;
+                }
             }
             continue;
         }
@@ -1929,7 +2151,7 @@ fn clear_dir(
             Child::Dir(child) => child,
             Child::Absent => continue,
             // It changed since it was examined.
-            Child::Link | Child::Other => {
+            Child::Link(_) | Child::Other(_) => {
                 kept.push(shown);
                 continue;
             }
@@ -1939,7 +2161,7 @@ fn clear_dir(
             kept.push(shown);
             continue;
         }
-        clear_dir(&child, &shown, owners, kept, links)?;
+        clear_dir_tracking_root(&child, &shown, owners, root_uid, kept, links)?;
         match std::fs::remove_dir(here.join(&name)) {
             Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
                 if !kept.iter().any(|path| path.starts_with(&shown)) {
@@ -1952,27 +2174,96 @@ fn clear_dir(
     Ok(())
 }
 
+/// Whether a readable envelope inside a per-account `keyring/` directory is
+/// trusted as a live root-sealed envelope.
+///
+/// Trust `entry_owner == Some(root_uid)` even when `keyring/` itself is owned
+/// by the account (legacy/source `IRLUME_STATE_DIR=/home/<user>/.local/share/irlume`
+/// where root `irlumed` writes `0600 root:root` envelopes into a user-owned
+/// directory), requiring `nlink == 1` when `dir_owner != Some(root_uid)` to
+/// reject planted hardlinks on `fs.protected_hardlinks=0` systems.
+fn sweep_entry_trusted(
+    dir_owner: Option<u32>,
+    entry_owner: Option<u32>,
+    entry_nlink: Option<u64>,
+    root_uid: u32,
+) -> bool {
+    if entry_owner != Some(root_uid) {
+        return false;
+    }
+    if dir_owner == Some(root_uid) {
+        return true;
+    }
+    entry_nlink == Some(1)
+}
+
+/// Hardlink count of a regular file `name` inside `dir`, opened without
+/// following symlinks (`None` for symlinks, non-regular files, or errors).
+fn entry_regular_nlink(dir: &std::fs::File, name: &std::ffi::OsStr) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    let fd = openat_file(dir, name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).ok()?;
+    let meta = fd.metadata().ok()?;
+    meta.file_type().is_file().then(|| meta.nlink())
+}
+
+/// Whether the open directory `dir` contains at least one `*.json` entry owned
+/// by `owner_uid` (either a single-link regular file or a symlink owned by
+/// `owner_uid`), inspected via `openat(..., O_PATH | O_NOFOLLOW)`.
+fn dir_has_owned_envelope(dir: &std::fs::File, owner_uid: u32) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let pinned = fd_path(dir)?;
+    for entry in std::fs::read_dir(&pinned)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Path::new(&name).extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(fd) = openat_file(
+            dir,
+            &name,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
+            continue;
+        };
+        let Ok(meta) = fd.metadata() else {
+            continue;
+        };
+        if meta.uid() == owner_uid
+            && (meta.file_type().is_symlink() || (meta.file_type().is_file() && meta.nlink() == 1))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl VerifiedTree {
     /// The tree's keyring directory, never through a link.
     fn keyring(&self) -> std::io::Result<Child> {
         open_child_dir(&self.dir, "keyring")
     }
 
-    /// Whether the tree's keyring directory is a real directory owned by
-    /// `uid` (root outside tests), which only a root irlumed writes, or a
-    /// link to one ([`Self::linked_root_store`]), which [`Self::sweep`] then
-    /// counts as that store. One that cannot be opened is judged by its own
-    /// owner, not followed; when that cannot be read either, the answer is
-    /// unknown.
+    /// Whether the tree's keyring directory is owned by `uid` (root outside
+    /// tests), contains a single-link `*.json` envelope or symlink owned by
+    /// `uid` inside a user-owned `keyring/` directory (legacy/source installs
+    /// where `irlumed` wrote root-owned envelopes into `~/.local/share/irlume/keyring`),
+    /// or links to a root-owned store ([`Self::linked_root_store`]). One that
+    /// cannot be opened is judged by its own owner, not followed; when that
+    /// cannot be read either, the answer is unknown.
     fn keeps_store_of(&self, uid: u32) -> Result<bool, String> {
         use std::os::unix::fs::MetadataExt as _;
         let shown = self.path.join("keyring");
         match self.keyring() {
-            Ok(Child::Dir(dir)) => dir
-                .metadata()
-                .map(|meta| meta.uid() == uid)
-                .map_err(|e| format!("{}: {e}", shown.display())),
-            Ok(Child::Link) => self.linked_root_store(uid).map(|store| store.is_some()),
+            Ok(Child::Dir(dir)) => {
+                let meta = dir
+                    .metadata()
+                    .map_err(|e| format!("{}: {e}", shown.display()))?;
+                if meta.uid() == uid {
+                    return Ok(true);
+                }
+                dir_has_owned_envelope(&dir, uid).map_err(|e| format!("{}: {e}", shown.display()))
+            }
+            Ok(Child::Link(_)) => self.linked_root_store(uid).map(|store| store.is_some()),
             Ok(_) => Ok(false),
             Err(e) => match self.keyring_owner() {
                 Some(owner) => Ok(owner == uid),
@@ -2058,9 +2349,8 @@ impl VerifiedTree {
 
     /// Remove the tree through the directory that holds it, and only while
     /// the name there is still the directory that was verified. A tree that
-    /// unlinked and empty counts as removed; a renamed tree does not. The number of symbolic links the
-    /// removal took ([`Self::remove_held`]).
-    fn wipe(&self) -> std::io::Result<usize> {
+    /// unlinked and empty counts as removed; a renamed tree does not.
+    fn wipe_as(&self, root_uid: u32) -> std::io::Result<RemovedLinks> {
         use std::os::unix::fs::MetadataExt as _;
         let path = fd_path(&self.parent)?.join("irlume");
         let now = match std::fs::symlink_metadata(&path) {
@@ -2069,7 +2359,7 @@ impl VerifiedTree {
                 if self.dir.metadata()?.nlink() == 0
                     && std::fs::read_dir(fd_path(&self.dir)?)?.next().is_none()
                 {
-                    return Ok(0);
+                    return Ok(RemovedLinks::default());
                 }
                 return Err(std::io::Error::other(
                     "held state tree moved; its data is retained",
@@ -2083,20 +2373,32 @@ impl VerifiedTree {
                 "it was replaced after it was checked",
             ));
         }
-        self.remove_held(&[verified.uid(), 0])
+        self.remove_held_as(&[verified.uid(), 0, root_uid], root_uid)
     }
 
-    /// The removal after [`Self::wipe`]'s check. The tree is emptied through
-    /// the directory held since it was verified ([`clear_dir`]), so a tree
-    /// renamed away and replaced after the check is still the one emptied,
-    /// and what took its name is never read; that name is then removed only
-    /// as an empty directory. What `owners` do not own is left in place and
-    /// named in the error. The number of symbolic links removed: what they
-    /// led to was not examined, and the account could have changed where one
-    /// led up to its removal.
+    /// The removal after [`Self::wipe_as`]'s check. The tree is emptied through
+    /// the directory held since it was verified ([`clear_dir_tracking_root`]),
+    /// so a tree renamed away and replaced after the check is still the one
+    /// emptied, and what took its name is never read; that name is then removed
+    /// only as an empty directory. What `owners` do not own is left in place
+    /// and named in the error.
+    #[cfg(test)]
     fn remove_held(&self, owners: &[u32]) -> std::io::Result<usize> {
-        let (mut kept, mut links) = (Vec::new(), 0);
-        clear_dir(&self.dir, Path::new(""), owners, &mut kept, &mut links)?;
+        self.remove_held_as(owners, 0)
+            .map(|links| links.root_owned + links.user_owned)
+    }
+
+    fn remove_held_as(&self, owners: &[u32], root_uid: u32) -> std::io::Result<RemovedLinks> {
+        let mut kept = Vec::new();
+        let mut links = RemovedLinks::default();
+        clear_dir_tracking_root(
+            &self.dir,
+            Path::new(""),
+            owners,
+            root_uid,
+            &mut kept,
+            &mut links,
+        )?;
         match std::fs::remove_dir(fd_path(&self.parent)?.join("irlume")) {
             Ok(()) => Ok(links),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && kept.is_empty() => Ok(links),
@@ -2111,22 +2413,35 @@ impl VerifiedTree {
         }
     }
 
-    /// Count the tree's sealed envelopes into `sweep`. An envelope, or a
-    /// keyring directory, that cannot be read refuses the uninstall when
-    /// `root_uid` (root outside tests) owns it, or when whose it is cannot
-    /// be read (never taken from the directory above it), as one a root
-    /// irlumed wrote may hold the only copy of a keyring token. A link at the keyring's name is followed only to a
-    /// directory root owns, which counts as that root store. Anything else in
-    /// the tree the account could have put there itself, so it is named in
-    /// `sweep` instead, and removed with the tree.
+    /// Count the tree's sealed envelopes into `sweep`. Envelopes owned by
+    /// `root_uid` (requiring `nlink == 1` when `keyring/` itself is not owned
+    /// by `root_uid`, to protect legacy/source user-owned `keyring/` dirs
+    /// without permitting planted hardlinks on `fs.protected_hardlinks=0`) or
+    /// reached through a root-owned symlink to a root-owned store/envelope are
+    /// classified as live `GnomeKeyringToken` or SRK-dependent holders. User-
+    /// owned files (`entry.owner != Some(root_uid)`) are ignored so an
+    /// unprivileged user cannot plant fake envelopes to DoS uninstall or poison
+    /// SRK retention. Unreadable entries owned by `root_uid` (or with unknown
+    /// owner) still refuse fail-closed.
     fn sweep(&self, root_uid: u32, sweep: &mut TokenSweep) -> Result<(), String> {
+        self.sweep_inner(root_uid, None, sweep)
+    }
+
+    fn sweep_inner(
+        &self,
+        root_uid: u32,
+        dir_owner_override: Option<u32>,
+        sweep: &mut TokenSweep,
+    ) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt as _;
         let shown = self.path.join("keyring");
         let refuses = |owner: Option<u32>| unreadable_refuses(owner, root_uid);
-        let note = |sweep: &mut TokenSweep, what: &Path, why: &str| {
-            sweep
-                .notes
-                .push(format!("{}: {} {why}", self.account, what.display()));
+        let note = |sweep: &mut TokenSweep, what: &Path, why: &str, blocks_srk: bool| {
+            let msg = format!("{}: {} {why}", self.account, what.display());
+            if blocks_srk {
+                sweep.srk_blockers.push(msg.clone());
+            }
+            sweep.notes.push(msg);
         };
         let unread = |e: &dyn std::fmt::Display| {
             format!(
@@ -2139,19 +2454,25 @@ impl VerifiedTree {
             // The wipe removes only the link; a root store it leads to
             // stays, and the SRK eviction after the wipe would strand a token
             // there, so that store counts as any root store does.
-            Ok(Child::Link) => match self.linked_root_store(root_uid)? {
+            Ok(Child::Link(owner)) => match self.linked_root_store(root_uid)? {
                 Some(dir) => dir,
                 None => {
                     note(
                         sweep,
                         &shown,
                         "is a symbolic link to no directory root owns, which is not followed",
+                        refuses(owner),
                     );
                     return Ok(());
                 }
             },
-            Ok(Child::Other) => {
-                note(sweep, &shown, "is not a directory, so it was not read");
+            Ok(Child::Other(owner)) => {
+                note(
+                    sweep,
+                    &shown,
+                    "is not a directory, so it was not read",
+                    refuses(owner),
+                );
                 return Ok(());
             }
             // Judged by its own owner, not the tree's: a root store inside an
@@ -2159,13 +2480,13 @@ impl VerifiedTree {
             // an I/O error), or whose it is cannot be read.
             Err(e) => match self.keyring_owner() {
                 Some(owner) if owner != root_uid => {
-                    note(sweep, &shown, &unread(&e));
+                    note(sweep, &shown, &unread(&e), false);
                     return Ok(());
                 }
                 _ => return Err(format!("{}: {e}", shown.display())),
             },
         };
-        let dir_owner = dir.metadata().ok().map(|meta| meta.uid());
+        let dir_owner = dir_owner_override.or_else(|| dir.metadata().ok().map(|meta| meta.uid()));
         let listed = fd_path(&dir).map_err(|e| e.to_string()).and_then(|pinned| {
             irlume_core::keyring::inspect_sealed_at(&pinned).map_err(|e| {
                 e.to_string()
@@ -2176,22 +2497,39 @@ impl VerifiedTree {
             Ok(entries) => entries,
             Err(e) if refuses(dir_owner) => return Err(format!("{}: {e}", shown.display())),
             Err(e) => {
-                note(sweep, &shown, &unread(&e));
+                note(sweep, &shown, &unread(&e), false);
                 return Ok(());
             }
         };
         for entry in entries {
             let file = shown.join(&entry.file_name);
             match entry.kind {
-                Ok(kind) => sweep.count(entry.user, kind),
-                // An envelope root owns, linked in under an envelope's name:
-                // the wipe removes only the link, so its token counts.
+                Ok(kind) => {
+                    let nlink = if dir_owner == Some(root_uid) {
+                        None
+                    } else {
+                        entry_regular_nlink(&dir, &entry.file_name)
+                    };
+                    if sweep_entry_trusted(dir_owner, entry.owner, nlink, root_uid) {
+                        sweep.count(entry.user, kind);
+                    } else if kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
+                        note(
+                            sweep,
+                            &file,
+                            "is not a root-owned single-link envelope; ignored as a sealed keyring token",
+                            false,
+                        );
+                    }
+                }
+                // An envelope root owns, linked in via a root-owned symlink
+                // under an envelope's name: the wipe removes only the link, so
+                // its token counts.
                 Err(e) => match linked_root_envelope(&dir, &entry.file_name, root_uid) {
                     Some(kind) => sweep.count(entry.user, kind),
                     None if refuses(entry.owner) => {
                         return Err(format!("{}: {e}", file.display()));
                     }
-                    None => note(sweep, &file, &unread(&e)),
+                    None => note(sweep, &file, &unread(&e), false),
                 },
             }
         }
@@ -2199,33 +2537,46 @@ impl VerifiedTree {
     }
 }
 
-/// What a link at an envelope's name in the open keyring directory `keyring`
-/// seals, when it leads to a regular file `root_uid` owns that loads as an
-/// envelope: one a root irlumed wrote, linked there. `None` for an entry that
-/// is no link, and for a link to anything else, which stays only named, so
-/// an account cannot stop the uninstall by linking to some file of root's.
+/// What a root-owned link at an envelope's name in the open keyring directory
+/// `keyring` seals, when it resolves through trusted `openat` traversal
+/// (rejecting any non-root symlink at any depth, never calling
+/// `std::fs::canonicalize`) to a regular file `root_uid` owns that loads as an
+/// envelope: one a root irlumed wrote, linked there. `None` for any non-link,
+/// non-root symlink, untrusted ancestor symlink, or non-envelope target.
 fn linked_root_envelope(
     keyring: &std::fs::File,
     name: &std::ffi::OsStr,
     root_uid: u32,
 ) -> Option<irlume_core::envelope::SecretKind> {
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
-    let entry = fd_path(keyring).ok()?.join(name);
-    if !std::fs::symlink_metadata(&entry)
-        .ok()?
-        .file_type()
-        .is_symlink()
-    {
+
+    let link_fd = openat_file(
+        keyring,
+        name,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .ok()?;
+    let link_meta = link_fd.metadata().ok()?;
+    if !link_meta.file_type().is_symlink() || link_meta.uid() != root_uid {
         return None;
     }
-    let target = std::fs::canonicalize(&entry).ok()?;
-    let meta = std::fs::symlink_metadata(&target).ok()?;
-    if !meta.is_file() || meta.uid() != root_uid {
+    let target = readlink_pinned(&link_fd).ok()?;
+    let target_opath = resolve_trusted_file_from(keyring, Path::new(&target), root_uid).ok()??;
+    let file = reopen_opath_file(&target_opath, root_uid).ok()?;
+    let max_bytes = irlume_core::envelope::MAX_ENVELOPE_BYTES;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
         return None;
     }
-    irlume_core::envelope::SealedEnvelope::load(&target)
-        .ok()
-        .map(|envelope| envelope.secret)
+    let envelope: irlume_core::envelope::SealedEnvelope = serde_json::from_slice(&bytes).ok()?;
+    if envelope.version != irlume_core::envelope::CURRENT_VERSION {
+        return None;
+    }
+    Some(envelope.secret)
 }
 
 /// Disarm every seal in the verified trees of `homes`; the number of
@@ -2244,42 +2595,71 @@ fn disarm_home_trees(homes: &[HomeTree]) -> usize {
 }
 
 /// Remove the verified trees of `homes`, and return what still holds data
-/// for the report: a tree that could not be removed, every skipped one, and
-/// a keyring store a tree links to.
+/// for the report: a tree that could not be removed, every skipped tree owned
+/// by root (or holding a root-owned keyring store), and any root-owned symlink
+/// removed without following.
 fn wipe_home_trees(homes: &[HomeTree]) -> Vec<String> {
     wipe_home_trees_as(homes, 0)
 }
 
-/// [`wipe_home_trees`] with root's uid injected (kept for the tests that
-/// stand in for root). A symbolic link the removal takes is removed, never
-/// followed, so a store it led to, which a root irlumed's envelopes may be
-/// in, stays; and the account could have pointed it anywhere until the
-/// moment it went. A tree whose removal took a link is therefore reported
-/// among what may still hold data, which keeps the SRK (a key left in the
-/// TPM does no harm; one evicted under a surviving envelope strands it).
-fn wipe_home_trees_as(homes: &[HomeTree], _root_uid: u32) -> Vec<String> {
+/// [`wipe_home_trees`] with root's uid injected (for tests that stand in for
+/// root). Only root-owned symbolic links and root-owned (or root-store-holding
+/// or uninspectable) skipped trees are reported in `data_left` to retain the
+/// TPM SRK; user-owned symlinks/skipped entries are logged without poisoning
+/// `data_wiped` or SRK retention.
+fn wipe_home_trees_as(homes: &[HomeTree], root_uid: u32) -> Vec<String> {
     let mut left = Vec::new();
     for home in homes {
         match home {
-            HomeTree::Verified(tree) => match tree.wipe() {
-                Ok(0) => {}
-                Ok(links) => left.push(format!(
-                    "{} (removed; it held {links} symbolic link(s), removed without following them, \
-                     so what they led to was not examined and the TPM storage key is kept)",
-                    tree.path.display()
-                )),
+            HomeTree::Verified(tree) => match tree.wipe_as(root_uid) {
+                Ok(links) => {
+                    if links.user_owned > 0 {
+                        eprintln!(
+                            "[uninstall] {} (removed; ignored {} non-root symbolic link(s) without following)",
+                            terminal_safe(&tree.path.display().to_string()),
+                            links.user_owned
+                        );
+                    }
+                    if links.root_owned > 0 {
+                        left.push(format!(
+                            "{} (removed; it held {} symbolic link(s), removed without following them, \
+                             so what they led to was not examined and the TPM storage key is kept)",
+                            terminal_safe(&tree.path.display().to_string()),
+                            links.root_owned
+                        ));
+                    }
+                }
                 Err(e) => {
                     eprintln!(
                         "[uninstall] could not remove {}: {e} (files remain)",
-                        tree.path.display()
+                        terminal_safe(&tree.path.display().to_string())
                     );
-                    left.push(format!("{} (user state)", tree.path.display()));
+                    left.push(format!(
+                        "{} (user state)",
+                        terminal_safe(&tree.path.display().to_string())
+                    ));
                 }
             },
-            HomeTree::Skipped { path, reason, .. } => left.push(format!(
-                "{} (user state, not removed: {reason})",
-                path.display()
-            )),
+            HomeTree::Skipped {
+                path,
+                reason,
+                entry_owner,
+                ..
+            } => {
+                let blocks_srk = unreadable_refuses(*entry_owner, root_uid)
+                    || !matches!(skipped_tree_keyring(path, root_uid), Ok(None));
+                if blocks_srk {
+                    left.push(format!(
+                        "{} (user state, not removed: {reason})",
+                        terminal_safe(&path.display().to_string())
+                    ));
+                } else {
+                    eprintln!(
+                        "[uninstall] {} (non-root user state skipped: {reason})",
+                        terminal_safe(&path.display().to_string())
+                    );
+                }
+            }
         }
     }
     left
@@ -2292,13 +2672,16 @@ struct TokenSweep {
     holders: Vec<String>,
     /// Every kind still depends on the SRK, not only GNOME tokens.
     envelopes: Vec<String>,
-    /// What it passed over, by path, for the output.
+    /// Advisory and blocking notes by path, for stderr output.
     notes: Vec<String>,
+    /// Subset of `notes` that are root-owned, unknown-owner, or hold a
+    /// root-owned keyring store and therefore block SRK eviction.
+    srk_blockers: Vec<String>,
 }
 
 impl TokenSweep {
     fn srk_survivors(self) -> Result<Vec<String>, String> {
-        match self.notes.into_iter().next() {
+        match self.srk_blockers.into_iter().next() {
             Some(note) => Err(note),
             None => Ok(self.envelopes),
         }
@@ -2791,6 +3174,37 @@ fn reopen_opath_dir(opath: &std::fs::File) -> std::io::Result<std::fs::File> {
     Ok(dir)
 }
 
+/// Reopen a pinned `O_PATH` regular-file descriptor owned by `root_uid` as a
+/// readable file via `/proc/self/fd/<fd>` with `O_NONBLOCK | O_CLOEXEC`,
+/// verifying `(dev, ino)`, regular file type, and ownership match the pinned
+/// inode.
+fn reopen_opath_file(opath: &std::fs::File, root_uid: u32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let expected = opath.metadata()?;
+    if !expected.is_file() || expected.uid() != root_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pinned target is not a regular file owned by expected root uid",
+        ));
+    }
+    let proc_path = format!("/proc/self/fd/{}", opath.as_raw_fd());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&proc_path)?;
+    let actual = file.metadata()?;
+    if !actual.is_file()
+        || actual.uid() != root_uid
+        || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
+    {
+        return Err(std::io::Error::other(
+            "/proc/self/fd did not resolve to the pinned regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Walk `path` component-by-component from `start` (or `/` when `path` is
 /// absolute) using `openat(..., O_PATH | O_NOFOLLOW | O_CLOEXEC)`, rejecting
 /// any symbolic link not owned by `root_uid` at any depth. Returns `Ok(None)`
@@ -2801,6 +3215,27 @@ fn resolve_trusted_dir_from(
     start: &std::fs::File,
     path: &Path,
     root_uid: u32,
+) -> std::io::Result<Option<std::fs::File>> {
+    resolve_trusted_opath_from(start, path, root_uid, true)
+}
+
+/// Same component-by-component `openat(..., O_PATH | O_NOFOLLOW | O_CLOEXEC)`
+/// traversal as [`resolve_trusted_dir_from`], resolving to a final regular file
+/// owned by `root_uid` instead of a directory (and rejecting any non-root
+/// symlink at any depth, including the final target).
+fn resolve_trusted_file_from(
+    start: &std::fs::File,
+    path: &Path,
+    root_uid: u32,
+) -> std::io::Result<Option<std::fs::File>> {
+    resolve_trusted_opath_from(start, path, root_uid, false)
+}
+
+fn resolve_trusted_opath_from(
+    start: &std::fs::File,
+    path: &Path,
+    root_uid: u32,
+    want_dir: bool,
 ) -> std::io::Result<Option<std::fs::File>> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
@@ -2887,6 +3322,9 @@ fn resolve_trusted_dir_from(
                     push_front_components(&mut queue, Path::new(&target));
                 } else if meta.is_dir() {
                     owned = Some(next);
+                } else if !want_dir && queue.is_empty() && meta.is_file() && meta.uid() == root_uid
+                {
+                    return Ok(Some(next));
                 } else {
                     return Ok(None);
                 }
@@ -2894,6 +3332,9 @@ fn resolve_trusted_dir_from(
         }
     }
 
+    if !want_dir {
+        return Ok(None);
+    }
     match owned {
         Some(fd) => Ok(Some(fd)),
         None => start.try_clone().map(Some),
@@ -3013,6 +3454,11 @@ fn sealed_token_holders_with(
             holders: sweep.holders.iter().map(|h| terminal_safe(h)).collect(),
             envelopes: sweep.envelopes.iter().map(|h| terminal_safe(h)).collect(),
             notes: sweep.notes.iter().map(|n| terminal_safe(n)).collect(),
+            srk_blockers: sweep
+                .srk_blockers
+                .iter()
+                .map(|n| terminal_safe(n))
+                .collect(),
         }),
         Err(e) => Err(terminal_safe(&e)),
     }
@@ -3068,16 +3514,25 @@ fn sweep_sealed_token_holders(
                 path,
                 account,
                 reason,
+                entry_owner,
             } => {
-                sweep.notes.push(format!(
+                let msg = format!(
                     "{account}: {} is neither read nor removed: {reason}",
                     path.display()
-                ));
+                );
+                sweep.notes.push(msg.clone());
                 // The tree is not removed, but a keyring store in it that
                 // root owns may hold a token a login stack delivers: it
-                // counts, fail-closed, as a root store does.
-                if let Some(store) = skipped_tree_keyring(path, root_uid)? {
+                // counts, fail-closed, as a root store does. Only a root-owned
+                // (or unknown-owner / unit-configured) skipped entry or one
+                // containing a root-owned keyring store blocks SRK eviction.
+                let root_store = skipped_tree_keyring(path, root_uid)?;
+                let has_root_store = root_store.is_some();
+                if let Some(store) = root_store {
                     sweep.collect(store.sealed_kinds()?);
+                }
+                if unreadable_refuses(*entry_owner, root_uid) || has_root_store {
+                    sweep.srk_blockers.push(msg);
                 }
             }
         }
@@ -4470,6 +4925,7 @@ mod tests {
             path: tree.clone(),
             account: "bob".into(),
             reason: "owned by another account".into(),
+            entry_owner: Some(owner),
         };
         assert_eq!(
             sealed_token_holders_with(Ok(Vec::new()), &[skipped], &[], &[], owner)
@@ -5569,10 +6025,17 @@ mod tests {
                 sweep.notes
             );
             assert_eq!(disarm_home_trees(&homes), 0);
-            let left = wipe_home_trees(&homes);
+            // A root-owned symlink stays in `data_left` (keeping the SRK); a
+            // non-root user symlink is logged without poisoning `data_wiped`.
+            let left_root = wipe_home_trees_as(&homes, dana.uid);
             assert!(
-                left.len() == 1 && left[0].contains("not removed"),
-                "{left:?}"
+                left_root.len() == 1 && left_root[0].contains("not removed"),
+                "{left_root:?}"
+            );
+            let left_non_root = wipe_home_trees_as(&homes, dana.uid.wrapping_add(1));
+            assert!(
+                left_non_root.is_empty(),
+                "non-root symlink must not poison data_wiped: {left_non_root:?}"
             );
             assert!(outside_intact(&outside), "a link at {at} was followed");
             std::fs::remove_dir_all(&dana.home).unwrap();
@@ -5709,9 +6172,20 @@ mod tests {
             err.contains(keyring.join("x.json").to_str().unwrap()),
             "{err}"
         );
-        // An envelope that parses still counts: a token refuses as before.
+        // A non-root token envelope in an account's own home must NOT count as
+        // a live GNOME keyring token holder (preventing unprivileged DoS),
+        // while a root-owned envelope in a root-owned keyring dir still refuses.
         std::fs::write(keyring.join("carol.json"), TOKEN_ENVELOPE).unwrap();
-        assert_eq!(sweep_as(0).unwrap().holders, vec!["carol".to_string()]);
+        let non_root_sweep = sweep_as(alice.uid.wrapping_add(1)).unwrap();
+        assert!(
+            non_root_sweep.holders.is_empty() && non_root_sweep.envelopes.is_empty(),
+            "non-root user envelope must not block uninstall: {non_root_sweep:?}"
+        );
+        std::fs::remove_file(keyring.join("x.json")).unwrap();
+        assert_eq!(
+            sweep_as(alice.uid).unwrap().holders,
+            vec!["carol".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5776,7 +6250,7 @@ mod tests {
         };
         assert_eq!(tree.keeps_store_of(owner), Ok(true));
         assert_eq!(tree.keeps_store_of(owner.wrapping_add(1)), Ok(false));
-        let left = wipe_home_trees(&homes);
+        let left = wipe_home_trees_as(&homes, owner);
         assert!(
             left.len() == 1 && left[0].contains("1 symbolic link"),
             "{left:?}"
@@ -5980,23 +6454,31 @@ mod tests {
         std::fs::write(store.join("alice.json"), PASSWORD_ENVELOPE).unwrap();
         let alice = test_account(&base, "alice");
         let tree_path = home_state_path(&alice.home);
-        let wipe = |link: bool| {
+        let wipe = |link: bool, root_uid: u32| {
             std::fs::create_dir_all(tree_path.join("runner")).unwrap();
             if link {
                 std::os::unix::fs::symlink(&store, tree_path.join("keyring")).unwrap();
             }
             let homes = home_trees(std::slice::from_ref(&alice), &base.join("default-state"));
-            let left = wipe_home_trees(&homes);
+            let left = wipe_home_trees_as(&homes, root_uid);
             assert!(!tree_path.exists(), "the tree is removed");
             left
         };
-        assert!(wipe(false).is_empty(), "no link, nothing left");
-        let left = wipe(true);
+        assert!(wipe(false, alice.uid).is_empty(), "no link, nothing left");
+        // Root-owned symlink retains the SRK.
+        let left = wipe(true, alice.uid);
         assert!(
             left.len() == 1
                 && left[0].contains("1 symbolic link")
                 && left[0].contains("the TPM storage key is kept"),
             "{left:?}"
+        );
+        // Non-root user symlink is removed without following and must not
+        // poison `data_wiped` or SRK retention.
+        let non_root_left = wipe(true, alice.uid.wrapping_add(1));
+        assert!(
+            non_root_left.is_empty(),
+            "non-root symlink must not poison data_wiped: {non_root_left:?}"
         );
         assert!(store.join("alice.json").is_file(), "what it led to stays");
         let _ = std::fs::remove_dir_all(&base);
@@ -6051,7 +6533,7 @@ mod tests {
         );
         // --keep-data disarms, and must not reach through the link.
         assert_eq!(disarm_home_trees(&homes), 1);
-        let left = wipe_home_trees(&homes);
+        let left = wipe_home_trees_as(&homes, dana.uid);
         assert!(
             left.len() == 1 && left[0].contains("2 symbolic link"),
             "{left:?}"
@@ -6402,5 +6884,311 @@ mod tests {
         }
         assert!(APPARMOR_PROFILES.contains(&"/etc/apparmor.d/usr.bin.irlumed"));
         assert!(APPARMOR_PROFILES.contains(&"/etc/apparmor.d/usr.local.bin.irlumed"));
+    }
+
+    #[test]
+    fn remove_irlume_systemd_dropins_preserves_admin_dropins_and_respects_keep_data() {
+        let root = std::env::temp_dir().join(format!(
+            "irlume-dropin-preserve-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("etc/systemd/system/irlumed.service.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let debug = dir.join("50-irlume-debug.conf");
+        let admin = dir.join("99-admin-override.conf");
+        std::fs::write(&debug, "[Service]\nEnvironment=IRLUME_LOG=debug\n").unwrap();
+        std::fs::write(&admin, "[Service]\nMemoryMax=512M\n").unwrap();
+
+        // --keep-data preserves both debug and admin drop-ins.
+        remove_irlume_systemd_dropins(&root, true);
+        assert!(debug.is_file());
+        assert!(admin.is_file());
+
+        // Without --keep-data, only recognized irlume drop-ins are removed;
+        // admin drop-ins and the non-empty directory stay intact.
+        remove_irlume_systemd_dropins(&root, false);
+        assert!(!debug.exists());
+        assert!(admin.is_file());
+        assert!(dir.is_dir());
+
+        // Once no admin drop-ins remain, the empty directory is removed cleanly.
+        std::fs::remove_file(&admin).unwrap();
+        std::fs::write(&debug, "[Service]\nEnvironment=IRLUME_LOG=debug\n").unwrap();
+        remove_irlume_systemd_dropins(&root, false);
+        assert!(!debug.exists());
+        assert!(!dir.exists());
+
+        // Symlinked `50-irlume-debug.conf` must never be unlinked or followed.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.conf");
+        std::fs::write(&outside_file, "[Service]\nEnvironment=SECRET=1\n").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside_file, &debug).unwrap();
+        remove_irlume_systemd_dropins(&root, false);
+        assert!(std::fs::symlink_metadata(&debug)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside_file.is_file());
+        assert!(dir.is_dir());
+        std::fs::remove_file(&debug).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+
+        // Symlinked `irlumed.service.d` directory (even pointing to a dir with
+        // a real `50-irlume-debug.conf`) must never be traversed or removed.
+        let outside_dropin = outside.join("50-irlume-debug.conf");
+        std::fs::write(&outside_dropin, "[Service]\nEnvironment=KEEP=1\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        remove_irlume_systemd_dropins(&root, false);
+        assert!(std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(
+            outside_dropin.is_file(),
+            "symlinked drop-in directory target must remain untouched"
+        );
+
+        // Same symlink protection for `lightdm.service.d`.
+        let lightdm_dir = root.join("etc/systemd/system/lightdm.service.d");
+        let outside_lightdm = outside.join("50-irlume-pam.conf");
+        std::fs::write(&outside_lightdm, "[Service]\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &lightdm_dir).unwrap();
+        remove_known_systemd_dropins(&root, "lightdm.service.d", &["50-irlume-pam.conf"]);
+        assert!(std::fs::symlink_metadata(&lightdm_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside_lightdm.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_owned_envelope_inside_user_owned_keyring_dir_still_blocks_and_retains_srk() {
+        let base = std::env::temp_dir().join(format!(
+            "irlume-userdir-rootenv-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let alice = test_account(&base, "alice");
+        let my_uid = alice.uid;
+        let user_uid = my_uid.wrapping_add(1);
+        let keyring = home_state_path(&alice.home).join("keyring");
+        std::fs::create_dir_all(&keyring).unwrap();
+
+        // Pure predicate checks for all combinations of (dir_owner, entry_owner, nlink).
+        assert!(sweep_entry_trusted(
+            Some(user_uid),
+            Some(my_uid),
+            Some(1),
+            my_uid
+        ));
+        assert!(!sweep_entry_trusted(
+            Some(user_uid),
+            Some(my_uid),
+            Some(2),
+            my_uid
+        ));
+        assert!(!sweep_entry_trusted(
+            Some(user_uid),
+            Some(user_uid),
+            Some(1),
+            my_uid
+        ));
+        assert!(sweep_entry_trusted(
+            Some(my_uid),
+            Some(my_uid),
+            Some(2),
+            my_uid
+        ));
+
+        // End-to-end VerifiedTree::sweep_inner simulating a legacy user-owned
+        // `keyring/` dir (`dir_owner_override = Some(user_uid)`) holding a
+        // root-owned single-link `GnomeKeyringToken` (standing in `root_uid = my_uid`).
+        let token_path = keyring.join("alice.json");
+        std::fs::write(&token_path, TOKEN_ENVELOPE).unwrap();
+        let tree = verified(resolve_home_tree(&alice));
+        let mut sweep = TokenSweep::default();
+        tree.sweep_inner(my_uid, Some(user_uid), &mut sweep)
+            .unwrap();
+        assert_eq!(
+            sweep.holders,
+            vec!["alice".to_string()],
+            "root-owned single-link token inside user-owned keyring/ dir must still block uninstall"
+        );
+        assert_eq!(
+            sweep.envelopes,
+            vec!["alice".to_string()],
+            "root-owned single-link token inside user-owned keyring/ dir must still retain SRK"
+        );
+
+        // Hardlinked (`nlink == 2`) envelope in a user-owned dir is rejected
+        // (defends against `fs.protected_hardlinks=0` hardlink planting).
+        let hard_other = base.join("hard-other.json");
+        std::fs::hard_link(&token_path, &hard_other).unwrap();
+        let mut hard_sweep = TokenSweep::default();
+        tree.sweep_inner(my_uid, Some(user_uid), &mut hard_sweep)
+            .unwrap();
+        assert!(
+            hard_sweep.holders.is_empty() && hard_sweep.envelopes.is_empty(),
+            "hardlinked envelope inside user-owned dir must not be trusted: {hard_sweep:?}"
+        );
+        std::fs::remove_file(&hard_other).unwrap();
+
+        // User-owned token in the same dir (`root_uid = user_uid` while file
+        // is owned by `my_uid != user_uid`) is ignored and cannot DoS uninstall.
+        let mut user_sweep = TokenSweep::default();
+        tree.sweep_inner(user_uid, Some(my_uid), &mut user_sweep)
+            .unwrap();
+        assert!(
+            user_sweep.holders.is_empty() && user_sweep.envelopes.is_empty(),
+            "user-owned token must be ignored: {user_sweep:?}"
+        );
+
+        // `dir_has_owned_envelope` (used by `keeps_store_of` for
+        // `root_sealed_token_holders`) detects single-link root envelopes and
+        // ignores other-user or hardlinked entries.
+        let kdir = open_dir(&keyring).unwrap();
+        assert!(dir_has_owned_envelope(&kdir, my_uid).unwrap());
+        assert!(!dir_has_owned_envelope(&kdir, user_uid).unwrap());
+        std::fs::hard_link(&token_path, &hard_other).unwrap();
+        assert!(!dir_has_owned_envelope(&kdir, my_uid).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_and_clean_skips_residuals_on_inconclusive_origin_or_failed_removal() {
+        let mut cleaned = false;
+        let mut removed_called = false;
+        let err = remove_and_clean_with(
+            Err("rpm database unreadable"),
+            |_| {
+                removed_called = true;
+                Ok("removed".into())
+            },
+            |_| cleaned = true,
+        )
+        .expect_err("inconclusive origin must fail");
+        assert!(err.contains("rpm database"), "{err}");
+        assert!(
+            !removed_called,
+            "inconclusive origin must never run removal"
+        );
+        assert!(!cleaned, "inconclusive origin must never clean residuals");
+
+        let origin = InstallOrigin::ArchPkg;
+        let err = remove_and_clean_with(
+            Ok(&origin),
+            |_| Err("pacman exited with status 1".into()),
+            |_| cleaned = true,
+        )
+        .expect_err("failed package removal must propagate");
+        assert!(err.contains("pacman"), "{err}");
+        assert!(
+            !cleaned,
+            "failed package removal must preserve runtime residuals and channel"
+        );
+
+        let ok = remove_and_clean_with(
+            Ok(&origin),
+            |_| Ok("removed the pacman package".into()),
+            |_| cleaned = true,
+        )
+        .unwrap();
+        assert!(ok.contains("pacman"));
+        assert!(cleaned, "confirmed removal runs residual cleanup");
+    }
+
+    #[test]
+    fn unprivileged_home_token_envelopes_and_symlinks_cannot_dos_uninstall_or_poison_srk() {
+        use std::os::unix::fs::MetadataExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "irlume-sec2-03-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let default = base.join("default-state");
+
+        // 1. User-owned GNOME token envelope in ~/.local/share/irlume/keyring
+        //    must NOT block uninstall or SRK eviction for root_uid != user_uid.
+        let mallory = test_account(&base, "mallory");
+        let my_uid = mallory.uid;
+        let fake_root = my_uid.wrapping_add(1);
+        let keyring = home_state_path(&mallory.home).join("keyring");
+        std::fs::create_dir_all(&keyring).unwrap();
+        std::fs::write(keyring.join("victim.json"), TOKEN_ENVELOPE).unwrap();
+        let homes = home_trees(std::slice::from_ref(&mallory), &default);
+        let sweep = sealed_token_holders_with(Ok(Vec::new()), &homes, &[], &[], fake_root).unwrap();
+        assert!(
+            sweep.holders.is_empty(),
+            "user-owned token must not DoS uninstall: {sweep:?}"
+        );
+        assert!(
+            sweep.srk_survivors().unwrap().is_empty(),
+            "user-owned token must not block SRK eviction"
+        );
+
+        // Positive control: when owned by root_uid, it MUST still refuse.
+        let root_sweep =
+            sealed_token_holders_with(Ok(Vec::new()), &homes, &[], &[], my_uid).unwrap();
+        assert_eq!(root_sweep.holders, vec!["victim".to_string()]);
+
+        // 2. linked_root_envelope must reject a non-root symlink (and non-root
+        //    ancestor symlink) to a target file, while following a root-owned
+        //    symlink to a root-owned envelope without std::fs::canonicalize.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let real_env = outside.join("real.json");
+        std::fs::write(&real_env, TOKEN_ENVELOPE).unwrap();
+        std::fs::remove_file(keyring.join("victim.json")).unwrap();
+        std::os::unix::fs::symlink(&real_env, keyring.join("linked.json")).unwrap();
+        let kdir = open_dir(&keyring).unwrap();
+        assert_eq!(
+            linked_root_envelope(&kdir, std::ffi::OsStr::new("linked.json"), fake_root),
+            None,
+            "non-root symlink must not be trusted by linked_root_envelope"
+        );
+        assert_eq!(
+            linked_root_envelope(&kdir, std::ffi::OsStr::new("linked.json"), my_uid),
+            Some(irlume_core::envelope::SecretKind::GnomeKeyringToken),
+            "root-owned symlink to root-owned envelope must still count"
+        );
+
+        // 3. User-owned skipped home symlink (e.g. ~/.local/share/irlume -> /etc)
+        //    must NOT add to data_left or fail srk_survivors().
+        let bob = test_account(&base, "bob");
+        let bob_share = bob.home.join(".local/share");
+        std::fs::create_dir_all(&bob_share).unwrap();
+        std::os::unix::fs::symlink(&outside, bob_share.join("irlume")).unwrap();
+        let bob_homes = home_trees(std::slice::from_ref(&bob), &default);
+        let bob_sweep =
+            sealed_token_holders_with(Ok(Vec::new()), &bob_homes, &[], &[], fake_root).unwrap();
+        assert!(
+            !bob_sweep.notes.is_empty(),
+            "skipped link should still be noted"
+        );
+        assert!(
+            bob_sweep.srk_survivors().unwrap().is_empty(),
+            "user-owned skipped symlink must not poison SRK retention"
+        );
+        assert!(
+            wipe_home_trees_as(&bob_homes, fake_root).is_empty(),
+            "user-owned skipped symlink must not poison data_wiped"
+        );
+        // Same symlink owned by root_uid MUST still block SRK and appear in data_left.
+        let bob_root_sweep =
+            sealed_token_holders_with(Ok(Vec::new()), &bob_homes, &[], &[], my_uid).unwrap();
+        assert!(bob_root_sweep.srk_survivors().is_err());
+        assert!(!wipe_home_trees_as(&bob_homes, my_uid).is_empty());
+        assert_eq!(std::fs::metadata(&real_env).unwrap().uid(), my_uid);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

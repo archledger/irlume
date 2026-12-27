@@ -2881,6 +2881,7 @@ struct MachineLoginFixture {
     etc_pam: std::path::PathBuf,
     vendor_pam: std::path::PathBuf,
     etc_irlume: std::path::PathBuf,
+    etc_irlume_read_only: bool,
     pam_security: std::path::PathBuf,
     with_pam_module: bool,
     sock: std::path::PathBuf,
@@ -2981,6 +2982,7 @@ impl MachineLoginFixture {
             etc_pam,
             vendor_pam,
             etc_irlume,
+            etc_irlume_read_only: false,
             pam_security,
             with_pam_module: true,
             sock,
@@ -3000,6 +3002,11 @@ impl MachineLoginFixture {
 
     fn without_pam_module(mut self) -> Self {
         self.with_pam_module = false;
+        self
+    }
+
+    fn with_read_only_etc_irlume(mut self) -> Self {
+        self.etc_irlume_read_only = true;
         self
     }
 
@@ -3034,19 +3041,38 @@ impl MachineLoginFixture {
             binds.push((self.pam_security.as_path(), "/usr/lib/security"));
         }
         binds.extend_from_slice(extra_binds);
-        support::isolated_root_command(
+        let mut cmd = support::isolated_root_command(
             &self.root,
             env!("CARGO_BIN_EXE_irlume"),
             args,
             &self.tools,
             &hidden,
             &binds,
-        )
-        .env("IRLUME_SOCKET", &self.sock)
-        .env("IRLUME_OS_RELEASE", &self.os_release)
-        .env("IRLUME_PAM_LOCK", self.root.join("pam-lock/pam.lock"))
-        .output()
-        .expect("run isolated irlume")
+        );
+        if self.etc_irlume_read_only {
+            let mut ro_cmd = std::process::Command::new(cmd.get_program());
+            let mut inserted = false;
+            for arg in cmd.get_args() {
+                if !inserted && arg == "--" {
+                    ro_cmd.args(["--remount-ro", "/etc/irlume"]);
+                    inserted = true;
+                }
+                ro_cmd.arg(arg);
+            }
+            for (k, v) in cmd.get_envs() {
+                if let Some(v) = v {
+                    ro_cmd.env(k, v);
+                } else {
+                    ro_cmd.env_remove(k);
+                }
+            }
+            cmd = ro_cmd;
+        }
+        cmd.env("IRLUME_SOCKET", &self.sock)
+            .env("IRLUME_OS_RELEASE", &self.os_release)
+            .env("IRLUME_PAM_LOCK", self.root.join("pam-lock/pam.lock"))
+            .output()
+            .expect("run isolated irlume")
     }
 }
 
@@ -3596,18 +3622,68 @@ fn login_machine_plan_and_apply_keep_stderr_empty_with_differing_backup() {
     );
 }
 
-/// `[T5-P1-04]`: if `login-recipes.json` cannot be persisted during machine
-/// `login apply`, the failure is reported cleanly via the JSON envelope with
-/// empty stderr and a rollbackable `transaction_id`.
+/// `[T5-P1-04]` + `[R3-16]`:
+/// 1. When `/etc/irlume/login-recipes.json` is unreadable (for example, a
+///    directory), machine `login apply` refuses BEFORE the first PAM write so
+///    PAM files remain untouched and no transaction is created.
+/// 2. When `/etc/irlume/login-recipes.json` is cleanly absent (`LoginRecipesBefore::Absent`)
+///    inside a read-only `/etc/irlume` mount, post-write recipe persistence
+///    failure is reported cleanly via the JSON envelope with empty stderr and a
+///    rollbackable `transaction_id` whose rollback succeeds cleanly.
 #[test]
 fn login_machine_apply_reports_unwritable_recipes_via_json_envelope() {
-    let fixture = MachineLoginFixture::new("unwritable-recipes");
-    // Planting a directory at `/etc/irlume/login-recipes.json` makes recipe
-    // persistence fail cleanly even as root inside the sandbox.
-    std::fs::create_dir_all(fixture.etc_irlume.join("login-recipes.json")).expect("blocker dir");
+    // Part 1 (R3-16): unreadable recipe metadata (directory blocker) must be
+    // refused before writing any PAM file or recording a transaction.
+    let unreadable = MachineLoginFixture::new("unreadable-recipes");
+    std::fs::create_dir_all(unreadable.etc_irlume.join("login-recipes.json")).expect("blocker dir");
+
+    let plan_out = unreadable.run(&["login", "plan", "--action", "enable", "--json"], &[]);
+    assert!(plan_out.status.success(), "{plan_out:?}");
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
+    let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
+
+    let apply_out = unreadable.run(
+        &[
+            "login",
+            "apply",
+            "--action",
+            "enable",
+            "--plan-id",
+            plan_id,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(apply_out.status.code(), Some(1));
+    assert!(apply_out.stderr.is_empty(), "{apply_out:?}");
+    let doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "operation-failed");
+    assert!(
+        doc.get("transaction_id").is_none(),
+        "pre-write refusal must not emit or save a transaction: {doc}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(unreadable.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "PAM stack must remain untouched on unreadable recipe metadata"
+    );
+    assert!(
+        !unreadable.root.join("state/login-transactions").exists()
+            || std::fs::read_dir(unreadable.root.join("state/login-transactions"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no transaction record should be created on pre-write refusal"
+    );
+
+    // Part 2 (T5-P1-04): absent recipe file in a read-only `/etc/irlume` mount
+    // captures `LoginRecipesBefore::Absent`, then fails during post-write recipe
+    // persistence with empty stderr and a rollbackable `transaction_id`.
+    let fixture = MachineLoginFixture::new("unwritable-recipes").with_read_only_etc_irlume();
 
     let plan_out = fixture.run(&["login", "plan", "--action", "enable", "--json"], &[]);
-    assert!(plan_out.status.success());
+    assert!(plan_out.status.success(), "{plan_out:?}");
     let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("plan json");
     let plan_id = plan["data"]["plan_id"].as_str().expect("plan_id");
 
@@ -3628,11 +3704,30 @@ fn login_machine_apply_reports_unwritable_recipes_via_json_envelope() {
     let doc: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["error"]["code"], "operation-failed");
-    assert!(
-        doc["transaction_id"]
-            .as_str()
-            .is_some_and(|s| s.len() == 32),
-        "failure envelope must carry rollbackable transaction_id: {doc}"
+    let tx_id = doc["transaction_id"]
+        .as_str()
+        .filter(|s| s.len() == 32)
+        .unwrap_or_else(|| {
+            panic!("failure envelope must carry rollbackable transaction_id: {doc}")
+        });
+
+    let rb_out = fixture.run(
+        &[
+            "login",
+            "rollback",
+            "--transaction-id",
+            tx_id,
+            "--accept-unconfirmed",
+            "--apply",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(rb_out.status.success(), "{rb_out:?}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.etc_pam.join("sddm")).unwrap(),
+        MachineLoginFixture::SDDM_STOCK,
+        "rollback after unwritable recipe persistence must restore PAM cleanly"
     );
 }
 

@@ -392,91 +392,40 @@ fn wire_omarchy(user: &str) -> bool {
             return false;
         }
     };
-    // Plan and validate every target before writing so a line continuation or
-    // symlink/hardlink target on one file never strands a partial edit on the
-    // other.
-    enum PlannedOmarchyEdit {
-        Update(String, String),
-        CreatePolkit(String),
-        AlreadyWired,
-        Skipped,
-    }
-    let mut edits: Vec<(&str, PlannedOmarchyEdit)> = Vec::new();
-    let mut plan_ok = true;
-    for name in ["sudo", "polkit-1"] {
-        let path = format!("{PAM_DIR}/{name}");
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match omarchy_wire_stack(&content) {
-                Ok(Some(next)) => {
-                    let bak = format!("{path}{}", crate::pamwire::BACKUP);
-                    if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&path)) {
-                        eprintln!("[fingerprint] omarchy: {e}");
-                        plan_ok = false;
-                    } else if let Err(e) =
-                        crate::pamwire::inspect_target(std::path::Path::new(&bak))
-                    {
-                        eprintln!("[fingerprint] omarchy: {e}");
-                        plan_ok = false;
-                    } else {
-                        edits.push((name, PlannedOmarchyEdit::Update(path, next)));
-                    }
-                }
-                Ok(None) => edits.push((name, PlannedOmarchyEdit::AlreadyWired)),
-                Err(reason) => {
-                    eprintln!("[fingerprint] omarchy: refusing {path}: {reason}");
-                    plan_ok = false;
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "polkit-1" => {
-                if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&path)) {
-                    eprintln!("[fingerprint] omarchy: {e}");
-                    plan_ok = false;
-                } else {
-                    edits.push((name, PlannedOmarchyEdit::CreatePolkit(path)));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                edits.push((name, PlannedOmarchyEdit::Skipped));
-            }
-            Err(e) => {
-                eprintln!("[fingerprint] omarchy: could not read {path}: {e}");
-                plan_ok = false;
-            }
-        }
-    }
-    let lane = format!("{PAM_DIR}/omarchy-lock-fingerprint");
-    if has_enrolled {
-        if let Err(e) = crate::pamwire::inspect_target(std::path::Path::new(&lane)) {
-            eprintln!("[fingerprint] omarchy: {e}");
-            plan_ok = false;
-        }
-    }
-    if !plan_ok {
+    let Some(plan) = plan_omarchy_wire(std::path::Path::new(PAM_DIR), has_enrolled) else {
         return false;
-    }
+    };
     let mut ok = true;
-    for (name, edit) in edits {
+    for (name, edit) in plan.edits {
         if !ok {
             break;
         }
         match edit {
-            PlannedOmarchyEdit::Update(path, next) => {
-                if write_pam_edit(&path, &next) {
+            PlannedOmarchyEdit::Update {
+                path,
+                expected,
+                next,
+            } => {
+                let path_str = path.to_string_lossy();
+                if write_pam_edit(&path_str, Some(&expected), &next) {
                     println!(
                         "[fingerprint] omarchy: wired fingerprint into {name} (backup: {name}.pre-irlume)"
                     );
                 } else {
-                    eprintln!("[fingerprint] omarchy: could not write {path}");
+                    eprintln!("[fingerprint] omarchy: could not write {path_str}");
                     ok = false;
                 }
             }
             PlannedOmarchyEdit::CreatePolkit(path) => {
                 // omarchy's script creates a minimal polkit-1 in this case;
                 // same bytes here, so the stacks converge either way.
-                if write_pam_edit(&path, OMARCHY_MINIMAL_POLKIT) {
-                    println!("[fingerprint] omarchy: created {path} with the fingerprint stack");
+                let path_str = path.to_string_lossy();
+                if write_pam_edit(&path_str, None, OMARCHY_MINIMAL_POLKIT) {
+                    println!(
+                        "[fingerprint] omarchy: created {path_str} with the fingerprint stack"
+                    );
                 } else {
-                    eprintln!("[fingerprint] omarchy: could not create {path}");
+                    eprintln!("[fingerprint] omarchy: could not create {path_str}");
                     ok = false;
                 }
             }
@@ -492,10 +441,14 @@ fn wire_omarchy(user: &str) -> bool {
     // and REMOVES it otherwise, so the lock plugin can key on its existence.
     // Skip writing the lane if an earlier stack edit failed so we do not
     // advertise a half-wired setup.
+    let lane = plan.lane_path.to_string_lossy();
     if ok && has_enrolled {
         match write_omarchy_lane(&lane) {
-            Ok(()) => println!(
+            Ok(true) => println!(
                 "[fingerprint] omarchy: lock lane {lane} written (the omarchy lock picks it up)"
+            ),
+            Ok(false) => println!(
+                "[fingerprint] omarchy: lock lane {lane} already carries the managed content"
             ),
             Err(e) => {
                 eprintln!("[fingerprint] omarchy: could not write the lock lane: {e}");
@@ -510,24 +463,178 @@ fn wire_omarchy(user: &str) -> bool {
     ok
 }
 
-/// Write `/etc/pam.d/omarchy-lock-fingerprint` through pamwire's atomic,
-/// symlink/hardlink-refusing writer.
-fn write_omarchy_lane(path: &str) -> Result<(), String> {
-    crate::pamwire::write_atomic(std::path::Path::new(path), OMARCHY_LOCK_LANE)
-        .map_err(String::from)
+enum PlannedOmarchyEdit {
+    Update {
+        path: std::path::PathBuf,
+        expected: String,
+        next: String,
+    },
+    CreatePolkit(std::path::PathBuf),
+    AlreadyWired,
+    Skipped,
+}
+
+struct OmarchyWirePlan {
+    edits: Vec<(&'static str, PlannedOmarchyEdit)>,
+    lane_path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OmarchyLaneState {
+    Absent,
+    Managed,
+}
+
+/// Inspect `omarchy-lock-fingerprint` without following symlinks. Accepts only
+/// absence or a single-link regular file holding the exact canonical
+/// [`OMARCHY_LOCK_LANE`] bytes; rejects symlinks, hardlinks, unreadable files,
+/// and customized admin lock lanes so neither enable nor disable destroys them.
+fn inspect_omarchy_lane(target: &std::path::Path) -> Result<OmarchyLaneState, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let Some(identity) = crate::pamwire::inspect_target(target)? else {
+        return Ok(OmarchyLaneState::Absent);
+    };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(target)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OmarchyLaneState::Absent),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "{} is a symlink; refusing to overwrite or remove a linked lock lane",
+                target.display()
+            ));
+        }
+        Err(e) => return Err(format!("could not read {}: {e}", target.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", target.display()))?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.dev(), meta.ino()) != identity {
+        return Err(format!(
+            "{} changed while irlume was inspecting the lock lane",
+            target.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(OMARCHY_LOCK_LANE.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", target.display()))?;
+    if bytes == OMARCHY_LOCK_LANE.as_bytes() {
+        Ok(OmarchyLaneState::Managed)
+    } else {
+        Err(format!(
+            "{} contains customized content that does not match irlume's Omarchy lock lane; \
+             preserving it and refusing to overwrite or delete it",
+            target.display()
+        ))
+    }
+}
+
+/// Shared preflight for [`wire_omarchy`]: validates `sudo`, `polkit-1`, their
+/// `.pre-irlume` backups, and `omarchy-lock-fingerprint` (when `has_enrolled`)
+/// before writing anything so a conflict on one target never leaves a partial
+/// edit on another.
+fn plan_omarchy_wire(pam_dir: &std::path::Path, has_enrolled: bool) -> Option<OmarchyWirePlan> {
+    let mut edits: Vec<(&'static str, PlannedOmarchyEdit)> = Vec::new();
+    let mut plan_ok = true;
+    for name in ["sudo", "polkit-1"] {
+        let path = pam_dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(content) => match omarchy_wire_stack(&content) {
+                Ok(Some(next)) => {
+                    let bak = std::path::PathBuf::from(format!(
+                        "{}{}",
+                        path.display(),
+                        crate::pamwire::BACKUP
+                    ));
+                    if let Err(e) = crate::pamwire::inspect_target(&path) {
+                        eprintln!("[fingerprint] omarchy: {e}");
+                        plan_ok = false;
+                    } else if let Err(e) = crate::pamwire::inspect_target(&bak) {
+                        eprintln!("[fingerprint] omarchy: {e}");
+                        plan_ok = false;
+                    } else {
+                        edits.push((
+                            name,
+                            PlannedOmarchyEdit::Update {
+                                path,
+                                expected: content,
+                                next,
+                            },
+                        ));
+                    }
+                }
+                Ok(None) => edits.push((name, PlannedOmarchyEdit::AlreadyWired)),
+                Err(reason) => {
+                    eprintln!(
+                        "[fingerprint] omarchy: refusing {}: {reason}",
+                        path.display()
+                    );
+                    plan_ok = false;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "polkit-1" => {
+                if let Err(e) = crate::pamwire::inspect_target(&path) {
+                    eprintln!("[fingerprint] omarchy: {e}");
+                    plan_ok = false;
+                } else {
+                    edits.push((name, PlannedOmarchyEdit::CreatePolkit(path)));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                edits.push((name, PlannedOmarchyEdit::Skipped));
+            }
+            Err(e) => {
+                eprintln!(
+                    "[fingerprint] omarchy: could not read {}: {e}",
+                    path.display()
+                );
+                plan_ok = false;
+            }
+        }
+    }
+    let lane_path = pam_dir.join("omarchy-lock-fingerprint");
+    if has_enrolled {
+        if let Err(e) = inspect_omarchy_lane(&lane_path) {
+            eprintln!("[fingerprint] omarchy: {e}");
+            plan_ok = false;
+        }
+    }
+    plan_ok.then_some(OmarchyWirePlan { edits, lane_path })
+}
+
+/// Write `/etc/pam.d/omarchy-lock-fingerprint` through pamwire's checked
+/// writer, creating it only when absent (or returning `Ok(false)` when it
+/// already carries the exact canonical [`OMARCHY_LOCK_LANE`]). Never overwrites
+/// a customized file.
+fn write_omarchy_lane(path: &str) -> Result<bool, String> {
+    let target = std::path::Path::new(path);
+    match inspect_omarchy_lane(target)? {
+        OmarchyLaneState::Managed => Ok(false),
+        OmarchyLaneState::Absent => {
+            crate::pamwire::write_atomic_checked(target, OMARCHY_LOCK_LANE, None)
+                .map_err(String::from)?;
+            Ok(true)
+        }
+    }
 }
 
 /// Remove `/etc/pam.d/omarchy-lock-fingerprint` only when it is a single-link
-/// regular file, refusing symlinks, hardlinks, and non-regular files.
+/// regular file holding the exact canonical [`OMARCHY_LOCK_LANE`] bytes,
+/// refusing symlinks, hardlinks, non-regular files, and customized lanes.
 fn remove_omarchy_lane(path: &str) -> Result<bool, String> {
     let target = std::path::Path::new(path);
-    match crate::pamwire::inspect_target(target)? {
-        None => Ok(false),
-        Some(_) => match std::fs::remove_file(target) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.to_string()),
-        },
+    match inspect_omarchy_lane(target)? {
+        OmarchyLaneState::Absent => Ok(false),
+        OmarchyLaneState::Managed => {
+            crate::pamwire::remove_checked(target, Some(OMARCHY_LOCK_LANE))
+                .map_err(String::from)?;
+            Ok(true)
+        }
     }
 }
 
@@ -551,20 +658,22 @@ fn unwire_omarchy() -> bool {
         return false;
     };
     let mut ok = true;
-    for (path, next) in pending {
+    for (path, expected, next) in pending {
         let path_str = path.to_string_lossy();
-        if !write_pam_edit(&path_str, &next) {
+        if !write_pam_edit(&path_str, Some(&expected), &next) {
             eprintln!("[fingerprint] omarchy: could not unwire {path_str}");
             ok = false;
         }
     }
-    let lane = std::path::Path::new(PAM_DIR).join("omarchy-lock-fingerprint");
-    match remove_omarchy_lane(&lane.to_string_lossy()) {
-        Ok(true) => println!("[fingerprint] omarchy: lock lane removed"),
-        Ok(false) => {}
-        Err(e) => {
-            eprintln!("[fingerprint] omarchy: could not remove the lock lane: {e}");
-            ok = false;
+    if ok {
+        let lane = std::path::Path::new(PAM_DIR).join("omarchy-lock-fingerprint");
+        match remove_omarchy_lane(&lane.to_string_lossy()) {
+            Ok(true) => println!("[fingerprint] omarchy: lock lane removed"),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[fingerprint] omarchy: could not remove the lock lane: {e}");
+                ok = false;
+            }
         }
     }
     ok
@@ -579,10 +688,13 @@ fn read_optional_omarchy_stack(path: &std::path::Path) -> Result<Option<String>,
 }
 
 /// Preflight-read and validate both Omarchy `sudo` and `polkit-1` stacks (and
-/// their `.pre-irlume` backup paths) under `pam_dir` before editing either so
-/// an unreadable, non-UTF-8, symlinked, or hard-linked stack fails closed
-/// (`None`) without leaving a partial edit on `sudo`.
-fn plan_omarchy_unwire(pam_dir: &std::path::Path) -> Option<Vec<(std::path::PathBuf, String)>> {
+/// their `.pre-irlume` backup paths) plus `omarchy-lock-fingerprint` under
+/// `pam_dir` before editing any of them so an unreadable, non-UTF-8, symlinked,
+/// hard-linked, or customized lock lane fails closed (`None`) without leaving a
+/// partial edit on `sudo`.
+fn plan_omarchy_unwire(
+    pam_dir: &std::path::Path,
+) -> Option<Vec<(std::path::PathBuf, String, String)>> {
     let mut pending = Vec::new();
     for name in ["sudo", "polkit-1"] {
         let path = pam_dir.join(name);
@@ -605,33 +717,24 @@ fn plan_omarchy_unwire(pam_dir: &std::path::Path) -> Option<Vec<(std::path::Path
                 eprintln!("[fingerprint] omarchy: {e}");
                 return None;
             }
-            pending.push((path, next));
+            pending.push((path, content, next));
         }
+    }
+    let lane = pam_dir.join("omarchy-lock-fingerprint");
+    if let Err(e) = inspect_omarchy_lane(&lane) {
+        eprintln!("[fingerprint] omarchy: {e}");
+        return None;
     }
     Some(pending)
 }
 
 /// One PAM edit: keep the original once beside the file as
 /// `<path>.pre-irlume`, through [`crate::pamwire::backup`], then write the new
-/// content ATOMICALLY (temp + rename + fsync, so a crash or full disk mid-edit
-/// leaves the previous bytes intact instead of a truncated auth stack),
-/// keeping the existing file's permission bits (never wider; a umask can
-/// narrow them) rather than forcing 0644 (2026-08-29 audit: a 0600 stack file
-/// came back world-readable). The callers hold [`crate::pamwire::lock_pam`]
-/// around it.
-///
-/// The copy is pamwire's own, because `irlume login` keeps and restores sudo
-/// and polkit-1 under the same names, and its disable moves a matching copy
-/// back over the file. It has the mode and owner of the file it copies, is
-/// never more widely readable than that file, appears complete or not at
-/// all, and an existing copy is kept.
-///
-/// Nothing at `path` yet: there is nothing to copy, and the file is created.
-/// Anything at `path` is copied first unless a copy is already kept; when
-/// that fails (a symlink, a directory or a file with a second hard link at
-/// the copy's name, say), `path` is left as it is and the edit reports
-/// failure.
-fn write_pam_edit(path: &str, next: &str) -> bool {
+/// content ATOMICALLY and CHECKED against `expected` (`Some(before)` for edits,
+/// `None` for creations) via [`crate::pamwire::write_atomic_checked`], keeping
+/// the existing file's permission bits rather than forcing 0644. Concurrent
+/// external edits between read and publication are detected and preserved.
+fn write_pam_edit(path: &str, expected: Option<&str>, next: &str) -> bool {
     let target = std::path::Path::new(path);
     // Refuse symlinks, non-regular files and hardlinks BEFORE creating a
     // `.pre-irlume` copy so a refused target never leaves a backup behind.
@@ -642,19 +745,46 @@ fn write_pam_edit(path: &str, next: &str) -> bool {
             return false;
         }
     };
-    if existing.is_some() {
+    if expected.is_some() && existing.is_some() {
         if let Err(e) = crate::pamwire::backup(target) {
             eprintln!("[fingerprint] {e}");
             return false;
         }
     }
-    match crate::pamwire::write_atomic(target, next) {
+    match crate::pamwire::write_atomic_checked(target, next, expected) {
         Ok(()) => true,
         Err(e) => {
             eprintln!("[fingerprint] {e}");
             false
         }
     }
+}
+
+/// Decide the effective authentication method for `irlume fingerprint enable`.
+///
+/// Explicit `--fingerprint-only` selects [`Method::Fingerprint`]. Otherwise,
+/// camera availability must be established (`caps_established == true`); an
+/// unreachable daemon or ambiguous probe must never silently drop face auth by
+/// switching implicitly to `Method::Fingerprint`.
+fn resolve_enable_method(
+    fingerprint_only: bool,
+    caps_established: bool,
+    has_rgb: bool,
+) -> Result<Method, &'static str> {
+    if fingerprint_only {
+        return Ok(Method::Fingerprint);
+    }
+    if !caps_established {
+        return Err(
+            "camera availability could not be established (irlumed did not answer); \
+             refusing to switch implicitly to fingerprint-only and disable face",
+        );
+    }
+    Ok(if has_rgb {
+        Method::Both
+    } else {
+        Method::Fingerprint
+    })
 }
 
 fn enable(user: &str, args: &[String]) -> ExitCode {
@@ -668,8 +798,24 @@ fn enable(user: &str, args: &[String]) -> ExitCode {
     // COEXIST is the default when a face camera is present: face and fingerprint
     // both stay active and the user unlocks with whichever is convenient.
     // `--fingerprint-only` forces the old fingerprint-only mode (face disabled).
+    // When camera availability cannot be established, refuse an implicit
+    // fallback to fingerprint-only so a dead daemon never disables face auth.
     let fingerprint_only = args.iter().any(|a| a == "--fingerprint-only");
-    let coexist = !fingerprint_only && crate::caps().rgb;
+    let reading = crate::caps_reading();
+    let method =
+        match resolve_enable_method(fingerprint_only, reading.established, reading.caps.rgb) {
+            Ok(method) => method,
+            Err(reason) => {
+                eprintln!("[fingerprint] {reason}");
+                eprintln!(
+                    "[fingerprint] start the daemon (`sudo systemctl start irlumed`) and retry, \
+                 or pass `--fingerprint-only` explicitly to disable face"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+    let coexist = method == Method::Both;
+    let effective_fingerprint_only = method == Method::Fingerprint;
     // Enroll a finger first if the user has none; refuse if listing fails.
     if !ensure_enrolled_for_enable(user, fp::has_enrollment, enroll_one) {
         return ExitCode::FAILURE;
@@ -726,31 +872,30 @@ fn enable(user: &str, args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    // Disabling face demands more than "a line exists": with --fingerprint-only
-    // the line must sit in a stack a tracked surface reaches (#234), or face
-    // stands down while every real prompt is password-only. One check here
-    // covers the authselect, pam-auth-update and already-wired paths alike.
-    // Coexist mode keeps face active, so it stays on the broad check: a
-    // custom-stack setup loses nothing there, and a dead finger line costs
-    // only a wrong "either factor" message rather than a lost biometric.
-    if !fingerprint_only_permitted(&PamSearchPath::live(), fingerprint_only) {
+    // Disabling face demands more than "a line exists": whenever the effective
+    // method is `Method::Fingerprint` (either explicit `--fingerprint-only` or
+    // implicit no-RGB-camera selection), the line must sit in a stack a tracked
+    // surface reaches (#234), or face stands down while every real prompt is
+    // password-only. Coexist (`Method::Both`) keeps face active.
+    if !fingerprint_only_permitted(&PamSearchPath::live(), effective_fingerprint_only) {
         eprintln!(
             "[fingerprint] an active pam_fprintd.so line exists, but no login surface irlume tracks reaches it"
         );
-        eprintln!(
-            "[fingerprint] --fingerprint-only refused: it would disable face while no tracked prompt has a fingerprint path"
-        );
+        if fingerprint_only {
+            eprintln!(
+                "[fingerprint] --fingerprint-only refused: it would disable face while no tracked prompt has a fingerprint path"
+            );
+        } else {
+            eprintln!(
+                "[fingerprint] fingerprint-only mode refused: no RGB camera was detected, and recording method=fingerprint would disable face while no tracked prompt has a fingerprint path"
+            );
+        }
         eprintln!(
             "[fingerprint] method unchanged: wire pam_fprintd into a stack your login actually uses (see the table below), then re-run"
         );
         report_fprintd_coverage(&PamSearchPath::live());
         return ExitCode::FAILURE;
     }
-    let method = if coexist {
-        Method::Both
-    } else {
-        Method::Fingerprint
-    };
     if let Err(e) = policy::set_method(method) {
         eprintln!("[fingerprint] wired, but could not record method: {e}");
         return ExitCode::FAILURE;
@@ -1445,6 +1590,7 @@ mod tests {
         file_at(&path, "auth include system-auth\n", 0o600);
         assert!(write_pam_edit(
             path.to_str().unwrap(),
+            Some("auth include system-auth\n"),
             "auth sufficient pam_fprintd.so\nauth include system-auth\n"
         ));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1477,6 +1623,7 @@ mod tests {
             assert!(
                 write_pam_edit(
                     path.to_str().unwrap(),
+                    Some("auth include system-auth\n"),
                     "auth sufficient pam_fprintd.so\nauth include system-auth\n"
                 ),
                 "{mode:o}"
@@ -1518,7 +1665,11 @@ mod tests {
         let path = dir.join("sudo");
         file_at(&path, "the stack now\n", 0o600);
         file_at(&backup_of(&path), "the stack before irlume\n", 0o640);
-        assert!(write_pam_edit(path.to_str().unwrap(), "the edit\n"));
+        assert!(write_pam_edit(
+            path.to_str().unwrap(),
+            Some("the stack now\n"),
+            "the edit\n"
+        ));
         assert_eq!(
             std::fs::read_to_string(backup_of(&path)).unwrap(),
             "the stack before irlume\n"
@@ -1539,7 +1690,7 @@ mod tests {
         std::fs::create_dir(backup_of(&dir_at)).unwrap();
         for path in [&linked, &dir_at] {
             assert!(
-                !write_pam_edit(path.to_str().unwrap(), "the edit\n"),
+                !write_pam_edit(path.to_str().unwrap(), Some("the stack\n"), "the edit\n"),
                 "{}",
                 path.display()
             );
@@ -1557,7 +1708,7 @@ mod tests {
         std::fs::remove_dir(backup_of(&dir_at)).unwrap();
         for path in [&linked, &dir_at] {
             assert!(
-                write_pam_edit(path.to_str().unwrap(), "the edit\n"),
+                write_pam_edit(path.to_str().unwrap(), Some("the stack\n"), "the edit\n"),
                 "{}",
                 path.display()
             );
@@ -1602,7 +1753,7 @@ mod tests {
             file_at(&path, "the stack\n", 0o600);
             std::os::unix::fs::symlink(points_at, backup_of(&path)).unwrap();
             assert!(
-                !write_pam_edit(path.to_str().unwrap(), "the edit\n"),
+                !write_pam_edit(path.to_str().unwrap(), Some("the stack\n"), "the edit\n"),
                 "{name}"
             );
             assert_eq!(
@@ -1621,7 +1772,7 @@ mod tests {
             // through and keeps a plain copy.
             std::fs::remove_file(backup_of(&path)).unwrap();
             assert!(
-                write_pam_edit(path.to_str().unwrap(), "the edit\n"),
+                write_pam_edit(path.to_str().unwrap(), Some("the stack\n"), "the edit\n"),
                 "{name}"
             );
             assert!(
@@ -1665,6 +1816,7 @@ mod tests {
         let path = dir.join("polkit-1");
         assert!(write_pam_edit(
             path.to_str().unwrap(),
+            None,
             OMARCHY_MINIMAL_POLKIT
         ));
         assert_eq!(
@@ -1861,7 +2013,11 @@ auth     include  system-auth
         // Symlink target for write_pam_edit: refused without modifying target or creating backup.
         let sym_sudo = dir.join("sudo");
         std::os::unix::fs::symlink(&elsewhere, &sym_sudo).unwrap();
-        assert!(!write_pam_edit(sym_sudo.to_str().unwrap(), "rewritten\n"));
+        assert!(!write_pam_edit(
+            sym_sudo.to_str().unwrap(),
+            Some("original elsewhere\n"),
+            "rewritten\n"
+        ));
         assert!(std::fs::symlink_metadata(&sym_sudo)
             .unwrap()
             .file_type()
@@ -1877,6 +2033,7 @@ auth     include  system-auth
         std::fs::hard_link(&elsewhere, &hard_polkit).unwrap();
         assert!(!write_pam_edit(
             hard_polkit.to_str().unwrap(),
+            Some("original elsewhere\n"),
             "rewritten\n"
         ));
         assert_eq!(
@@ -3081,5 +3238,87 @@ auth        include       postlogin\n",
             "symlinked backup at polkit-1.pre-irlume must fail preflight before editing sudo"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omarchy_lock_lane_preserves_customized_content_on_enable_and_disable() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-omarchy-lane-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sudo = "auth include system-auth\n";
+        std::fs::write(dir.join("sudo"), sudo).unwrap();
+        let lane = dir.join("omarchy-lock-fingerprint");
+        let custom = "#%PAM-1.0\nauth required pam_fprintd.so max-tries=5\n";
+        std::fs::write(&lane, custom).unwrap();
+
+        // Enable preflight refuses customized lock lane without touching sudo.
+        assert!(plan_omarchy_wire(&dir, true).is_none());
+        assert!(write_omarchy_lane(&lane.to_string_lossy()).is_err());
+        assert_eq!(std::fs::read_to_string(&lane).unwrap(), custom);
+
+        // Disable preflight and remove_omarchy_lane refuse customized lock lane.
+        assert!(plan_omarchy_unwire(&dir).is_none());
+        assert!(remove_omarchy_lane(&lane.to_string_lossy()).is_err());
+        assert_eq!(std::fs::read_to_string(&lane).unwrap(), custom);
+
+        // Canonical managed lane is accepted by both enable and disable preflight
+        // and removed cleanly on disable.
+        std::fs::write(&lane, OMARCHY_LOCK_LANE).unwrap();
+        assert!(plan_omarchy_wire(&dir, true).is_some());
+        assert_eq!(write_omarchy_lane(&lane.to_string_lossy()), Ok(false));
+        assert!(plan_omarchy_unwire(&dir).is_some());
+        assert_eq!(remove_omarchy_lane(&lane.to_string_lossy()), Ok(true));
+        assert!(!lane.exists());
+
+        // Creating a fresh lane when absent works, and write_pam_edit refuses
+        // concurrent changes between read and write.
+        assert_eq!(write_omarchy_lane(&lane.to_string_lossy()), Ok(true));
+        assert_eq!(std::fs::read_to_string(&lane).unwrap(), OMARCHY_LOCK_LANE);
+        let sudo_path = dir.join("sudo");
+        assert!(
+            !write_pam_edit(
+                &sudo_path.to_string_lossy(),
+                Some("stale content\n"),
+                "updated\n"
+            ),
+            "write_pam_edit must refuse when observed bytes drifted"
+        );
+        assert_eq!(std::fs::read_to_string(&sudo_path).unwrap(), sudo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_enable_method_refuses_unknown_caps_and_guards_implicit_fingerprint_only() {
+        // Explicit --fingerprint-only selects Fingerprint regardless of camera caps.
+        assert_eq!(
+            resolve_enable_method(true, false, false),
+            Ok(Method::Fingerprint)
+        );
+        // Unknown camera availability without --fingerprint-only must refuse so
+        // a dead/timed-out daemon never silently disables face auth.
+        assert!(resolve_enable_method(false, false, false).is_err());
+        assert!(resolve_enable_method(false, false, true).is_err());
+        // Established RGB camera -> Both (coexist).
+        assert_eq!(resolve_enable_method(false, true, true), Ok(Method::Both));
+        // Established no-RGB camera -> implicit Fingerprint, which MUST go
+        // through the reachability guard.
+        let implicit = resolve_enable_method(false, true, false).unwrap();
+        assert_eq!(implicit, Method::Fingerprint);
+        let dir = pam_dir(
+            "implicit-fp-only",
+            &[
+                ("carrier-nobody-calls", "auth sufficient pam_fprintd.so\n"),
+                ("sudo", "auth required pam_unix.so\n"),
+            ],
+        );
+        let path = PamSearchPath::machine_only(&dir);
+        assert!(
+            !fingerprint_only_permitted(&path, implicit == Method::Fingerprint),
+            "implicit fingerprint-only must be blocked when no tracked surface reaches pam_fprintd"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

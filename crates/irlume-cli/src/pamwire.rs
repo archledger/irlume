@@ -63,11 +63,12 @@ use transform::*;
 // A glob `use` binds names privately, so the public surface is listed here
 // rather than inherited, which also keeps that surface visible in one place.
 #[cfg(test)]
-pub(crate) use files::restore_surface_with;
+pub(crate) use files::{restore_surface_with, write_atomic};
 // `fingerprint.rs` keeps its `.pre-irlume` copies of sudo and polkit-1
 // through `backup`, under the names this module restores from.
 pub(crate) use files::{
-    backup, inspect_target, is_managed_path, restore_surface, write_atomic, UNREADABLE,
+    backup, inspect_target, is_managed_path, remove_checked, renameat2_noreplace, restore_surface,
+    write_atomic_checked, UNREADABLE,
 };
 pub(crate) use lock::lock_pam;
 // The PAM-grammar items shared outside this module: `fingerprint.rs` and the
@@ -79,7 +80,9 @@ pub(crate) use grammar::{
 };
 pub(crate) use lightdm_view::host_view_walk;
 pub(crate) use overrides::Level as OverrideLevel;
-pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes, RecordedRecipe};
+pub(crate) use recipe::{
+    greeter_stack_evidence, remove_login_recipes, RecordedRecipe, LOGIN_RECIPES,
+};
 pub(crate) use report::{
     active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
     login_manager_fact, login_wired_by_mode, status_report_with_modes, surface_facts,
@@ -96,6 +99,23 @@ pub(crate) use token::{
 struct Svc {
     etc: &'static str,
     vendor: Option<&'static str>,
+}
+
+/// Borrowed view of a [`Svc`], allowing tests and internal wiring helpers to
+/// pass stack-allocated paths without leaking memory via `Box::leak`.
+#[derive(Clone, Copy)]
+struct SvcRef<'a> {
+    etc: &'a str,
+    vendor: Option<&'a str>,
+}
+
+impl Svc {
+    fn as_ref(&self) -> SvcRef<'_> {
+        SvcRef {
+            etc: self.etc,
+            vendor: self.vendor,
+        }
+    }
 }
 
 const GREETERS: &[Svc] = &[
@@ -451,101 +471,412 @@ fn wired_marker_path() -> std::path::PathBuf {
     irlume_common::state_dir().join("login.wired")
 }
 
-/// Standard PAM security directories where Linux distributions install
-/// `pam_irlume.so`. Checked before enabling PAM wiring so a source build or
-/// broken package install without the shared object cannot write dangling
-/// `pam_irlume.so` lines into `/etc/pam.d/*`.
-const PAM_SECURITY_DIRS: &[&str] = &[
-    "usr/lib/security",
-    "usr/lib64/security",
-    "lib/security",
-    "lib64/security",
-    "usr/lib/x86_64-linux-gnu/security",
-    "lib/x86_64-linux-gnu/security",
-    "usr/lib/aarch64-linux-gnu/security",
-    "lib/aarch64-linux-gnu/security",
-    "usr/lib/i386-linux-gnu/security",
-    "lib/i386-linux-gnu/security",
-    "usr/local/lib/security",
-    "usr/local/lib64/security",
-    "run/current-system/sw/lib/security",
-];
+/// Standard system PAM security directories for the compiled target
+/// architecture where Linux-PAM's compiled `DEFAULT_MODULE_PATH` resolves bare
+/// module names such as `pam_irlume.so`. Excludes `/usr/local/lib*` and
+/// foreign-architecture directories that the active `libpam` cannot load.
+fn arch_pam_security_dirs() -> &'static [&'static str] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        &[
+            "usr/lib/x86_64-linux-gnu/security",
+            "lib/x86_64-linux-gnu/security",
+            "usr/lib64/security",
+            "lib64/security",
+            "usr/lib/security",
+            "lib/security",
+            "run/current-system/sw/lib/security",
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        &[
+            "usr/lib/aarch64-linux-gnu/security",
+            "lib/aarch64-linux-gnu/security",
+            "usr/lib64/security",
+            "lib64/security",
+            "usr/lib/security",
+            "lib/security",
+            "run/current-system/sw/lib/security",
+        ]
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        &[
+            "usr/lib/i386-linux-gnu/security",
+            "lib/i386-linux-gnu/security",
+            "usr/lib/security",
+            "lib/security",
+            "run/current-system/sw/lib/security",
+        ]
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))]
+    {
+        &[
+            "usr/lib64/security",
+            "lib64/security",
+            "usr/lib/security",
+            "lib/security",
+            "run/current-system/sw/lib/security",
+        ]
+    }
+}
 
-fn regular_readable_file(path: &Path, expected_uid: Option<u32>) -> bool {
+/// Core Linux-PAM modules always installed in the active distro's
+/// `DEFAULT_MODULE_PATH`. Used to bind the module check to the directory the
+/// host's active native-architecture `libpam` actually loads from.
+const CORE_PAM_MODULES: &[&str] = &["pam_unix.so", "pam_deny.so", "pam_permit.so"];
+
+/// Maximum symlink hops allowed while verifying the PAM module ancestor chain.
+const MAX_PAM_MODULE_SYMLINKS: usize = 32;
+
+/// True only inside a single-UID unprivileged user namespace (such as
+/// `bwrap --unshare-user --uid 0 --gid 0`), where `/proc/self/uid_map` maps
+/// uid 0 to a single non-zero host uid. Always false on real hosts.
+fn in_single_uid_userns() -> bool {
+    let Ok(map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    let mut lines = map.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let mut parts = first.split_whitespace();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("0"), Some(host), Some("1")) if host != "0"
+    )
+}
+
+fn overflow_uid() -> u32 {
+    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(65534)
+}
+
+fn fd_is_rdonly(file: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd as _;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `file` is a valid open descriptor and `stat` points to valid
+    // writable storage for `libc::statvfs`.
+    let rc = unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `fstatvfs` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    (stat.f_flag & libc::ST_RDONLY) != 0
+}
+
+fn trusted_owner(
+    meta: &std::fs::Metadata,
+    entry_fd: &std::fs::File,
+    expected_uid: Option<u32>,
+    userns: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(uid) = expected_uid else {
+        return true;
+    };
+    if meta.uid() == uid {
+        return true;
+    }
+    // Inside a single-UID bubblewrap sandbox (`--ro-bind / /`), real host root
+    // directories appear read-only with the kernel overflow uid.
+    userns && uid == 0 && meta.uid() == overflow_uid() && fd_is_rdonly(entry_fd)
+}
+
+fn trusted_dir_meta(
+    meta: &std::fs::Metadata,
+    entry_fd: &std::fs::File,
+    is_nix_store_dir: bool,
+    expected_uid: Option<u32>,
+    userns: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if !meta.is_dir() || !trusted_owner(meta, entry_fd, expected_uid, userns) {
+        return false;
+    }
+    let mode = meta.mode();
+    if (mode & 0o002) != 0 {
+        return false;
+    }
+    if (mode & 0o020) != 0 {
+        if is_nix_store_dir && (mode & 0o1000) != 0 {
+            return true;
+        }
+        // In a single-UID bwrap userns, only gid 0 exists, so a 0:0 0775 bind
+        // mount from a test runner with umask 0002 grants no non-root access.
+        if userns && expected_uid == Some(0) && meta.uid() == 0 && meta.gid() == 0 {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+fn openat_opath_nofollow(dir: &std::fs::File, comp: &std::ffi::OsStr) -> Option<std::fs::File> {
     use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let c_comp = CString::new(comp.as_bytes()).ok()?;
+    // SAFETY: `dir` is an open directory fd and `c_comp` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_comp.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a freshly opened non-negative file descriptor.
+    Some(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) }))
+}
+
+fn readlinkat_os(dir: &std::fs::File, comp: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::ffi::{CString, OsString};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::io::AsRawFd as _;
+    let c_comp = CString::new(comp.as_bytes()).ok()?;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `dir` is open, `c_comp` is NUL-terminated, and `buf` is valid
+    // writable storage of length `buf.len()`.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            c_comp.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n <= 0 || usize::try_from(n).ok()? >= buf.len() {
+        return None;
+    }
+    buf.truncate(usize::try_from(n).ok()?);
+    Some(PathBuf::from(OsString::from_vec(buf)))
+}
+
+/// Walk `root/<rel_dir>/<file_name>` component-by-component with
+/// `openat(O_PATH | O_NOFOLLOW)`, verifying every symlink owner, every
+/// non-`/nix/store` ancestor directory (owner and `(mode & 0o022) == 0`), and
+/// the final regular file (non-empty, owner, and `(mode & 0o022) == 0`).
+/// Returns the opened regular file descriptor on success.
+fn open_trusted_pam_file(
+    root: &Path,
+    rel_dir: &str,
+    file_name: &str,
+    expected_uid: Option<u32>,
+    allow_userns_ro_leaf: bool,
+) -> Option<std::fs::File> {
+    use std::collections::VecDeque;
+    use std::ffi::{CString, OsString};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+    let userns = root == Path::new("/") && in_single_uid_userns();
+    let root_c = CString::new(root.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `root_c` is NUL-terminated.
+    let raw_root = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
     };
-    // SAFETY: `c_path` is NUL-terminated. `O_PATH | O_CLOEXEC` resolves the
-    // candidate path (preserving NixOS `/nix/store` symlinks) without opening
-    // FIFOs or device nodes.
-    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return false;
+    if raw_root < 0 {
+        return None;
     }
-    // SAFETY: `raw` is a newly opened non-negative file descriptor.
-    let pinned = unsafe { OwnedFd::from_raw_fd(raw) };
-    let pinned_file = std::fs::File::from(pinned);
-    let Ok(meta) = pinned_file.metadata() else {
-        return false;
-    };
-    if !(meta.is_file()
-        && meta.len() > 0
-        && (meta.mode() & 0o002) == 0
-        && expected_uid.is_none_or(|uid| meta.uid() == uid))
-    {
-        return false;
-    }
-    let reopen = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(format!("/proc/self/fd/{}", pinned_file.as_raw_fd()));
-    let Ok(file) = reopen else {
-        return false;
-    };
-    let Ok(reopen_meta) = file.metadata() else {
-        return false;
-    };
-    reopen_meta.is_file() && reopen_meta.dev() == meta.dev() && reopen_meta.ino() == meta.ino()
-}
-
-/// Whether `pam_irlume.so` is installed as a non-empty, non-world-writable
-/// regular file (and owned by `expected_uid` when specified) in any PAM
-/// security directory under `root`. Follows symlinks to preserve NixOS
-/// `/nix/store` links.
-pub(crate) fn pam_module_installed_in_for_uid(root: &Path, expected_uid: Option<u32>) -> bool {
-    for rel in PAM_SECURITY_DIRS {
-        if regular_readable_file(&root.join(rel).join(MODULE), expected_uid) {
-            return true;
+    // SAFETY: `raw_root` is a freshly opened non-negative file descriptor.
+    let root_fd = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_root) });
+    if root == Path::new("/") {
+        let root_meta = root_fd.metadata().ok()?;
+        if !trusted_dir_meta(&root_meta, &root_fd, false, expected_uid, userns) {
+            return None;
         }
     }
-    for parent in ["usr/lib", "lib", "usr/local/lib"] {
-        let Ok(entries) = std::fs::read_dir(root.join(parent)) else {
+
+    let mut pending: VecDeque<OsString> = Path::new(rel_dir)
+        .join(file_name)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if pending.is_empty() {
+        return None;
+    }
+    let mut trail: Vec<(OsString, std::fs::File)> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        if comp == "." {
             continue;
-        };
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("security").join(MODULE);
-            if regular_readable_file(&candidate, expected_uid) {
-                return true;
-            }
         }
+        if comp == ".." {
+            if trail.pop().is_none() && root != Path::new("/") {
+                return None;
+            }
+            continue;
+        }
+        let parent_fd = trail.last().map_or(&root_fd, |(_, fd)| fd);
+        let entry_fd = openat_opath_nofollow(parent_fd, &comp)?;
+        let meta = entry_fd.metadata().ok()?;
+        if meta.file_type().is_symlink() {
+            if !trusted_owner(&meta, &entry_fd, expected_uid, userns) {
+                return None;
+            }
+            hops += 1;
+            if hops > MAX_PAM_MODULE_SYMLINKS {
+                return None;
+            }
+            let target = readlinkat_os(parent_fd, &comp)?;
+            let mut next_parts: Vec<OsString> = Vec::new();
+            let rel_target = if target.is_absolute() {
+                trail.clear();
+                if root == Path::new("/") {
+                    target.strip_prefix("/").ok()?
+                } else {
+                    target.strip_prefix(root).ok()?
+                }
+            } else {
+                target.as_path()
+            };
+            for part in rel_target.components() {
+                match part {
+                    std::path::Component::Normal(s) => next_parts.push(s.to_os_string()),
+                    std::path::Component::ParentDir => next_parts.push(OsString::from("..")),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        return None;
+                    }
+                }
+            }
+            for part in next_parts.into_iter().rev() {
+                pending.push_front(part);
+            }
+            continue;
+        }
+        if !pending.is_empty() {
+            let is_nix_store_dir =
+                trail.len() == 1 && trail[0].0 == "nix" && comp == std::ffi::OsStr::new("store");
+            if !trusted_dir_meta(&meta, &entry_fd, is_nix_store_dir, expected_uid, userns) {
+                return None;
+            }
+            trail.push((comp, entry_fd));
+            continue;
+        }
+        let leaf_owner_ok = if allow_userns_ro_leaf {
+            trusted_owner(&meta, &entry_fd, expected_uid, userns)
+        } else {
+            expected_uid.is_none_or(|uid| meta.uid() == uid)
+        };
+        if !(meta.is_file() && meta.len() > 0 && (meta.mode() & 0o022) == 0 && leaf_owner_ok) {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(format!("/proc/self/fd/{}", entry_fd.as_raw_fd()))
+            .ok()?;
+        let reopen_meta = file.metadata().ok()?;
+        if reopen_meta.is_file()
+            && reopen_meta.dev() == meta.dev()
+            && reopen_meta.ino() == meta.ino()
+        {
+            return Some(file);
+        }
+        return None;
     }
-    false
+    None
 }
 
-/// Whether `pam_irlume.so` is installed as a valid regular file in any PAM
-/// security directory under `root` (owner check omitted for non-root fixtures).
+fn is_native_elf_file(file: &mut std::fs::File) -> bool {
+    use std::io::Read as _;
+    let mut hdr = [0u8; 20];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let expected_class: u8 = if cfg!(target_pointer_width = "64") {
+        2
+    } else {
+        1
+    };
+    if hdr[4] != expected_class {
+        return false;
+    }
+    let machine = match hdr[5] {
+        1 => u16::from_le_bytes([hdr[18], hdr[19]]),
+        2 => u16::from_be_bytes([hdr[18], hdr[19]]),
+        _ => return false,
+    };
+    let expected_machine: Option<u16> = if cfg!(target_arch = "x86_64") {
+        Some(62)
+    } else if cfg!(target_arch = "aarch64") {
+        Some(183)
+    } else if cfg!(target_arch = "x86") {
+        Some(3)
+    } else if cfg!(target_arch = "riscv64") {
+        Some(243)
+    } else {
+        None
+    };
+    expected_machine.is_none_or(|want| machine == want)
+}
+
+/// Effective Linux-PAM security directories under `root`: when one or more
+/// candidate system directories already hold a trusted native-architecture
+/// core Linux-PAM module (`pam_unix.so`, `pam_deny.so`, `pam_permit.so`),
+/// restrict checks to those active directories so a module dropped in an
+/// unrelated distro prefix cannot pass preflight. When none exist (such as in
+/// a minimal synthetic test root or masked bwrap sandbox), check all standard
+/// target-architecture system directories.
+fn effective_pam_security_dirs(root: &Path, expected_uid: Option<u32>) -> Vec<&'static str> {
+    let candidates = arch_pam_security_dirs();
+    let active: Vec<&'static str> = candidates
+        .iter()
+        .copied()
+        .filter(|rel| {
+            CORE_PAM_MODULES.iter().any(|core| {
+                open_trusted_pam_file(root, rel, core, expected_uid, true)
+                    .is_some_and(|mut f| is_native_elf_file(&mut f))
+            })
+        })
+        .collect();
+    if active.is_empty() {
+        candidates.to_vec()
+    } else {
+        active
+    }
+}
+
+/// Whether `pam_irlume.so` is installed as a non-empty, non-group/world-writable
+/// regular file (with trusted non-NixOS ancestors and `expected_uid` ownership
+/// when specified) in the effective Linux-PAM module directory under `root`.
+/// Follows symlinks safely to preserve NixOS `/nix/store` links.
+pub(crate) fn pam_module_installed_in_for_uid(root: &Path, expected_uid: Option<u32>) -> bool {
+    effective_pam_security_dirs(root, expected_uid)
+        .into_iter()
+        .any(|rel| open_trusted_pam_file(root, rel, MODULE, expected_uid, false).is_some())
+}
+
+/// Whether `pam_irlume.so` is installed as a valid regular file in the
+/// effective PAM security directory under `root` (owner check omitted for
+/// non-root fixtures).
 #[cfg(test)]
 pub(crate) fn pam_module_installed_in(root: &Path) -> bool {
     pam_module_installed_in_for_uid(root, None)
 }
 
-/// Whether `pam_irlume.so` is installed on the host in a PAM security directory
-/// as a root-owned, non-world-writable, non-empty regular file.
+/// Whether `pam_irlume.so` is installed on the host in the effective Linux-PAM
+/// module directory as a root-owned, non-group/world-writable, non-empty
+/// regular file under a trusted ancestor chain.
 pub(crate) fn pam_module_installed() -> bool {
     pam_module_installed_in_for_uid(Path::new("/"), Some(0))
 }
@@ -607,12 +938,7 @@ pub(crate) fn write_wired_marker_checked(enable: bool, marker: &WiredMarker) -> 
     let path = wired_marker_path();
     if !enable {
         return match std::fs::remove_file(&path) {
-            Ok(()) => {
-                if let Some(dir) = path.parent() {
-                    let _ = fsync_dir(dir);
-                }
-                Ok(())
-            }
+            Ok(()) => sync_after_change(&path).map_err(String::from),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("could not remove {}: {e}", path.display())),
         };
@@ -1854,11 +2180,27 @@ fn path_has_module_fail_closed(path: &Path) -> Option<bool> {
     }
 }
 
+/// System PAM service directories scanned host-wide before uninstall removes
+/// `pam_irlume.so`, catching custom services, subdirectories, `include` /
+/// `substack` / `@include` targets, SUSE `/usr/etc/pam.d`, and
+/// deployment-created stacks such as `/etc/pam.d/kde-fingerprint`.
+const HOST_PAM_DIRS: &[&str] = &["etc/pam.d", "usr/lib/pam.d", "lib/pam.d", "usr/etc/pam.d"];
+
+/// Legacy single-file PAM configuration path checked alongside [`HOST_PAM_DIRS`].
+const HOST_PAM_CONF: &str = "etc/pam.conf";
+
+/// Upper bounds for recursive directory scanning and include following in
+/// [`wired_host_pam_paths_in`] so pathological graphs fail closed cleanly.
+const MAX_PAM_DIR_DEPTH: usize = 16;
+const MAX_PAM_INCLUDE_DEPTH: usize = 16;
+const MAX_PAM_FILES_SCANNED: usize = 4096;
+
 /// Whether any login surface's stack (a greeter, the fingerprint-keyring
 /// service or the lock screen) carries irlume's module, whatever its lines
 /// do, so a greeter holding only the reseal lines counts. What reconcile and
 /// doctor's regeneration guard go by; reports of face login use
-/// [`login_wired_by_mode`], and uninstall uses [`any_stack_wired`].
+/// [`login_wired_by_mode`], machine rollback uses [`any_stack_wired`], and
+/// uninstall uses [`wired_host_pam_paths`].
 pub(crate) fn login_wired() -> bool {
     let (lock_svc, _) = lock_surface();
     for s in GREETERS
@@ -1881,8 +2223,7 @@ pub(crate) fn login_wired() -> bool {
 /// `omarchy-lock-password`), `sudo`, and `polkit-1`.
 ///
 /// Fails closed on unreadable or dangling entries and inspects raw bytes so
-/// non-UTF-8 PAM comments can never mask a `pam_irlume.so` reference and cause
-/// `uninstall` to delete the shared object out from under PAM.
+/// non-UTF-8 PAM comments can never mask a `pam_irlume.so` reference.
 pub(crate) fn any_stack_wired() -> bool {
     GREETERS
         .iter()
@@ -1892,10 +2233,233 @@ pub(crate) fn any_stack_wired() -> bool {
         .any(svc_has_module_fail_closed)
 }
 
-/// polkit-1 wiring state for doctor: `None` when the service file is absent
-/// (no polkit on this host), else whether it carries the irlume line.
+/// Host-wide fail-closed scan for any PAM file that still references
+/// `pam_irlume.so` (or cannot be read to prove it does not).
+///
+/// Scans every non-directory entry under `/etc/pam.d`, `/usr/lib/pam.d`, and
+/// `/lib/pam.d` (deduplicating merged-usr directories by `(dev, ino)`),
+/// `/etc/pam.conf`, and every managed stack path so custom PAM stacks,
+/// `include`/`substack` targets, and `/etc/pam.d/kde-fingerprint` can never be
+/// left referencing a deleted `pam_irlume.so` (`rc=28` lockout). Ignores the
+/// `pam_irlume_view.so` sibling module.
+pub(crate) fn wired_host_pam_paths() -> Vec<PathBuf> {
+    wired_host_pam_paths_in(Path::new("/"))
+}
+
+/// Whether [`wired_host_pam_paths`] found any PAM path referencing
+/// `pam_irlume.so` (or unreadable).
+#[cfg(test)]
+pub(crate) fn any_host_pam_stack_wired_in(root: &Path) -> bool {
+    !wired_host_pam_paths_in(root).is_empty()
+}
+
+/// Resolve `rel_or_abs` relative to `root`, lexically normalizing `.` and `..`
+/// so parent traversals clamp at `root` (matching `/` on the live host and
+/// never escaping a test sandbox root).
+fn join_under_root(root: &Path, rel_or_abs: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_or_abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(name) => parts.push(name),
+        }
+    }
+    let mut out = root.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+/// Testable implementation of [`wired_host_pam_paths`] rooted at `root`.
+///
+/// Recursively walks real subdirectories under `/etc/pam.d`, `/usr/lib/pam.d`,
+/// `/lib/pam.d`, and `/usr/etc/pam.d` (deduplicating merged-usr directories by
+/// `(dev, ino)` while keeping symlinked directories fail-closed), scans
+/// `/etc/pam.conf`, and follows `include`, `substack`, and `@include` targets
+/// (both relative and absolute paths outside `HOST_PAM_DIRS`) up to bounded
+/// depth and file limits, failing closed on any unreadable, dangling, FIFO,
+/// oversized, or excessively deep entry.
+pub(crate) fn wired_host_pam_paths_in(root: &Path) -> Vec<PathBuf> {
+    use std::collections::{BTreeSet, VecDeque};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut offending: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_dirs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut active_pam_dirs: Vec<PathBuf> = Vec::new();
+    let mut dir_queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut file_queue: VecDeque<(PathBuf, bool, usize)> = VecDeque::new();
+
+    // 1. Seed the top-level PAM service directories, deduplicating merged-usr
+    //    aliases (such as `/lib/pam.d` -> `/usr/lib/pam.d`) by `(dev, ino)`.
+    for rel_dir in HOST_PAM_DIRS {
+        let dir = root.join(rel_dir);
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                offending.insert(dir);
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let dir_meta = match std::fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => meta,
+            _ => {
+                offending.insert(dir);
+                continue;
+            }
+        };
+        if !seen_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+            continue;
+        }
+        active_pam_dirs.push(dir.clone());
+        dir_queue.push_back((dir, 0));
+    }
+
+    // 2. Recursively walk real subdirectories under active PAM dirs (never
+    //    following symlinked subdirectories; symlinks are enqueued as files so
+    //    symlinked directories fail closed in `read_pam_bytes_bounded`).
+    while let Some((dir, depth)) = dir_queue.pop_front() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                offending.insert(dir);
+                continue;
+            }
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                offending.insert(dir.clone());
+                continue;
+            };
+            let path = entry.path();
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    offending.insert(path);
+                    continue;
+                }
+                Ok(meta) if meta.file_type().is_dir() => {
+                    if depth >= MAX_PAM_DIR_DEPTH {
+                        offending.insert(path);
+                        continue;
+                    }
+                    if seen_dirs.insert((meta.dev(), meta.ino())) {
+                        dir_queue.push_back((path, depth + 1));
+                    }
+                }
+                Ok(_) => {
+                    file_queue.push_back((path, false, 0));
+                }
+            }
+        }
+    }
+
+    // 3. Seed legacy /etc/pam.conf and every managed stack path (plus
+    //    kde-fingerprint) so managed paths outside HOST_PAM_DIRS are covered.
+    file_queue.push_back((root.join(HOST_PAM_CONF), true, 0));
+    let join_abs = |abs: &str| join_under_root(root, Path::new(abs));
+    for svc in GREETERS
+        .iter()
+        .chain(FP_GREETERS.iter())
+        .chain(ALL_LOCK_SURFACES.iter().map(|(s, _)| *s))
+        .chain([&SUDO, &POLKIT])
+    {
+        let etc = join_abs(svc.etc);
+        let etc_absent = matches!(
+            std::fs::symlink_metadata(&etc),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if !etc_absent {
+            file_queue.push_back((etc, false, 0));
+        } else if let Some(vendor) = svc.vendor {
+            file_queue.push_back((join_abs(vendor), false, 0));
+        }
+    }
+    for kde_fp in [
+        "/etc/pam.d/kde-fingerprint",
+        "/usr/lib/pam.d/kde-fingerprint",
+    ] {
+        file_queue.push_back((join_abs(kde_fp), false, 0));
+    }
+
+    // 4. Bounded BFS over all discovered PAM files, following `include`,
+    //    `substack`, and `@include` targets (both relative and absolute).
+    let mut visited_files: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    let mut scanned_files: usize = 0;
+    while let Some((path, is_pam_conf, inc_depth)) = file_queue.pop_front() {
+        if !visited_files.insert((path.clone(), is_pam_conf)) {
+            continue;
+        }
+        if inc_depth > MAX_PAM_INCLUDE_DEPTH || scanned_files >= MAX_PAM_FILES_SCANNED {
+            offending.insert(path);
+            continue;
+        }
+        let bytes = match files::read_pam_bytes_bounded(&path) {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => bytes,
+            Err(_) => {
+                offending.insert(path);
+                continue;
+            }
+        };
+        scanned_files += 1;
+        let scan = files::scan_pam_bytes(&bytes, is_pam_conf);
+        if scan.has_module || scan.malformed_include {
+            offending.insert(path.clone());
+        }
+        for target in scan.includes {
+            if inc_depth >= MAX_PAM_INCLUDE_DEPTH {
+                offending.insert(path.clone());
+                continue;
+            }
+            if target.is_absolute() {
+                let candidate = join_under_root(root, &target);
+                file_queue.push_back((candidate, false, inc_depth + 1));
+            } else {
+                // Resolve relative include targets across every active PAM dir
+                // (or default HOST_PAM_DIRS if none existed yet, e.g. pam.conf).
+                if active_pam_dirs.is_empty() {
+                    for rel_dir in HOST_PAM_DIRS {
+                        let candidate = join_under_root(root, &Path::new(rel_dir).join(&target));
+                        file_queue.push_back((candidate, false, inc_depth + 1));
+                    }
+                } else {
+                    for base_dir in &active_pam_dirs {
+                        let rel_base = base_dir.strip_prefix(root).unwrap_or(base_dir);
+                        let candidate = join_under_root(root, &rel_base.join(&target));
+                        file_queue.push_back((candidate, false, inc_depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    offending.into_iter().collect()
+}
+
+/// polkit-1 wiring state for doctor and bitwarden status: derived from the
+/// same effective-source observation used by [`surface_facts`] (including
+/// vendor-only `/usr/lib/pam.d/polkit-1` when `/etc/pam.d/polkit-1` is absent).
+/// Returns `None` when the service is absent or unreadable (e.g. a FIFO or
+/// permission fault), else whether it carries active irlume wiring.
 pub(crate) fn polkit_wired() -> Option<bool> {
-    service_present(&POLKIT).map(|p| file_has_module(&p))
+    polkit_wired_from_fact(&report::surface_fact(
+        POLKIT.etc,
+        POLKIT.vendor,
+        ROLE_POLKIT,
+    ))
+}
+
+fn polkit_wired_from_fact(fact: &report::SurfaceFact) -> Option<bool> {
+    if !fact.present || fact.read_state == SurfaceReadState::Unreadable {
+        return None;
+    }
+    Some(fact.wired)
 }
 
 /// The PAM service name in an /etc/pam.d path (e.g. "/etc/pam.d/gdm-password" →
@@ -2133,8 +2697,16 @@ pub(crate) fn active_dm_face_blocked() -> Option<(String, String)> {
 pub(crate) fn active_greeter_hands_tokens_over() -> bool {
     active_display_manager().is_some_and(|dm| {
         let (greeter, _) = dm_pam_services(&dm);
-        std::fs::read_to_string(format!("/etc/pam.d/{greeter}"))
-            .is_ok_and(|text| token::delivers_tokens(&text))
+        let etc = format!("/etc/pam.d/{greeter}");
+        let vendor = format!("/usr/lib/pam.d/{greeter}");
+        let bytes = match read_pam_bytes_bounded(Path::new(&etc)) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => read_pam_bytes_bounded(Path::new(&vendor)).ok().flatten(),
+            Err(_) => None,
+        };
+        bytes
+            .and_then(|b| String::from_utf8(b).ok())
+            .is_some_and(|text| token::delivers_tokens(&text))
     })
 }
 
@@ -2142,7 +2714,11 @@ pub(crate) fn active_greeter_hands_tokens_over() -> bool {
 /// camera or release a secret on their own: any irlume `auth` rule but the
 /// `reseal` line.
 fn carries_face_lines(etc: &str) -> bool {
-    std::fs::read_to_string(etc).is_ok_and(|text| text.lines().any(irlume_auth_rule_beyond_reseal))
+    read_pam_bytes_bounded(Path::new(etc))
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .is_some_and(|text| text.lines().any(irlume_auth_rule_beyond_reseal))
 }
 
 /// What reconcile has to change on a greeter `remote_seats` governs: strip
@@ -2254,16 +2830,20 @@ pub(crate) fn selinux_state() -> Option<bool> {
 /// no relevant service exists (nothing to unlock).
 pub(crate) fn fp_keyring_wired() -> bool {
     let has_keyring = |path: &str| -> Option<bool> {
-        std::fs::read_to_string(path).ok().map(|s| {
-            s.lines().any(|l| {
-                // The module-path field and the arguments, like every other
-                // PAM read here: a trailing comment, or another module's
-                // argument, mentioning the module is not wiring, and this
-                // check matching what libpam ignores is how the Repair tab
-                // reports "fully wired" about a stack that is not.
-                irlume_rule_has_arg(l, "keyring")
+        read_pam_bytes_bounded(Path::new(path))
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| {
+                s.lines().any(|l| {
+                    // The module-path field and the arguments, like every other
+                    // PAM read here: a trailing comment, or another module's
+                    // argument, mentioning the module is not wiring, and this
+                    // check matching what libpam ignores is how the Repair tab
+                    // reports "fully wired" about a stack that is not.
+                    irlume_rule_has_arg(l, "keyring")
+                })
             })
-        })
     };
     let mut services: Vec<String> = Vec::new();
     if let Some(dm) = active_display_manager() {
@@ -2565,6 +3145,24 @@ pub(crate) fn plan(enable: bool, with_sudo: bool, with_polkit: bool) -> Vec<Plan
     plan_with_wants(enable, with_sudo, with_polkit, wants())
 }
 
+/// State digest of `svc` combined with the effective greeter recipe flags
+/// (`(face, keyring, ondemand)`) when present. Keeping the vendor digest at
+/// whitespace token index 2 preserves `expect_vendor` extraction while making
+/// machine plan IDs and per-surface apply checks detect recipe changes such as
+/// GNOME Shell crossing the on-demand threshold.
+fn planned_surface_state(svc: &Svc, recipe_flags: Option<recipe::Flags>) -> String {
+    let mut state = surface_state_for(svc);
+    if let Some((face, keyring, ondemand)) = recipe_flags {
+        state.push_str(&format!(
+            " recipe={},{},{}",
+            u8::from(face),
+            u8::from(keyring),
+            u8::from(ondemand)
+        ));
+    }
+    state
+}
+
 /// Pure/parameterized PAM wiring plan driven strictly by caller-supplied
 /// [`Wants`] (never consults process-global `WANTS`/`CAPS` `OnceLock` or opens
 /// camera nodes).
@@ -2580,8 +3178,15 @@ pub(crate) fn plan_with_wants(
         with_sudo,
         with_polkit,
         wanted_now,
-        &mut |svc, role, wire, want, blocked, _| {
-            out.push(plan_surface(svc, role, wire, enable && want, blocked));
+        &mut |svc, role, wire, want, blocked, recipe_flags| {
+            out.push(plan_surface_with_recipe(
+                svc,
+                role,
+                wire,
+                enable && want,
+                blocked,
+                recipe_flags,
+            ));
         },
     );
     out
@@ -2612,7 +3217,7 @@ pub(crate) fn preview_plan_with_wants(
         with_sudo,
         with_polkit,
         wanted_now,
-        &mut |svc, role, wire, want, blocked, _| match wire_service_with(
+        &mut |svc, role, wire, want, blocked, recipe_flags| match wire_service_with(
             svc,
             enable && want,
             &WireOpts {
@@ -2626,7 +3231,7 @@ pub(crate) fn preview_plan_with_wants(
                 id: service_name(svc.etc),
                 role,
                 change: outcome.change,
-                state: surface_state_for(svc),
+                state: planned_surface_state(svc, recipe_flags),
                 want: enable && want,
                 face_blocked: blocked,
                 kept: outcome.unmet,
@@ -2646,12 +3251,24 @@ pub(crate) fn preview_plan_with_wants(
 
 /// One surface of a plan. `want` is whether this run wants irlume's lines in
 /// it (the action and the configuration together).
+#[cfg(test)]
 fn plan_surface(
     svc: &Svc,
     role: &'static str,
     wire: &dyn Fn(&str) -> (String, bool),
     want: bool,
     face_blocked: bool,
+) -> PlannedSurface {
+    plan_surface_with_recipe(svc, role, wire, want, face_blocked, None)
+}
+
+fn plan_surface_with_recipe(
+    svc: &Svc,
+    role: &'static str,
+    wire: &dyn Fn(&str) -> (String, bool),
+    want: bool,
+    face_blocked: bool,
+    recipe_flags: Option<recipe::Flags>,
 ) -> PlannedSurface {
     // A service whose decision cannot even be computed (an unreadable file)
     // is reported as not-installed rather than omitted: a surface silently
@@ -2663,9 +3280,10 @@ fn plan_surface(
         id: service_name(svc.etc),
         role,
         change,
-        // The vendor file too, for a surface that has one: it decides what an
-        // override becomes, so a vendor update makes the plan stale.
-        state: surface_state_for(svc),
+        // The vendor file and effective greeter recipe flags too: a vendor
+        // update or a greeter recipe change (e.g. GNOME Shell crossing the
+        // on-demand threshold) makes an earlier plan stale.
+        state: planned_surface_state(svc, recipe_flags),
         want,
         face_blocked,
         kept,
@@ -3247,7 +3865,7 @@ fn apply_surface_with_recipe(
     // compares it with the bytes it actually reads, so the check and the use
     // cannot see two versions of the vendor file.
     if let Some(planned_state) = planned_state {
-        if planned_state != surface_state_for(svc) {
+        if planned_state != planned_surface_state(svc, recipe_flags) {
             return untouched_record(svc, role, drift_message(svc));
         }
     }
@@ -3514,7 +4132,7 @@ fn act(enable: bool, apply: bool, with_sudo: bool, with_polkit: bool, flags: Run
 ///
 /// Pure, so both directions are tested without a daemon. See the comment at
 /// the call site for why an unestablished reading must stop an ENABLE.
-fn enable_permitted(enable: bool, caps_established: bool) -> Result<(), &'static str> {
+pub(crate) fn enable_permitted(enable: bool, caps_established: bool) -> Result<(), &'static str> {
     if enable && !caps_established {
         return Err(
             "[login] refusing: this machine's camera capabilities could not be \
@@ -4229,14 +4847,15 @@ fn wire_service_probe(
 /// plan/prepare probes go through [`wire_service_probe`] and apply/human runs
 /// go through [`wire_service_with`].
 #[cfg(test)]
-fn wire_service(
-    s: &Svc,
+fn wire_service_paths(
+    etc: &str,
+    vendor: Option<&str>,
     enable: bool,
     apply: bool,
     wire: &dyn Fn(&str) -> (String, bool),
 ) -> Result<WireOutcome, String> {
-    wire_service_with(
-        s,
+    wire_service_with_ref(
+        SvcRef { etc, vendor },
         enable,
         &WireOpts {
             apply,
@@ -4245,6 +4864,16 @@ fn wire_service(
         wire,
     )
     .map_err(String::from)
+}
+
+#[cfg(test)]
+fn wire_service(
+    s: &Svc,
+    enable: bool,
+    apply: bool,
+    wire: &dyn Fn(&str) -> (String, bool),
+) -> Result<WireOutcome, String> {
+    wire_service_paths(s.etc, s.vendor, enable, apply, wire)
 }
 
 /// The opt-in flag that names a surface on the command line, for hints.
@@ -4275,7 +4904,7 @@ fn substack_loads(reader: &StackReader, name: &str) -> bool {
 /// none yet. Every decision is [`overrides::decide`]'s; this reads its inputs
 /// and carries out what it chose.
 fn wire_override(
-    s: &Svc,
+    s: SvcRef<'_>,
     vendor_path: &str,
     enable: bool,
     opts: &WireOpts,
@@ -4312,7 +4941,7 @@ fn wire_override(
         Ok(bytes) => {
             let digest = crate::logintx::sha256_hex(&bytes);
             if opts.expect_vendor.as_ref().is_some_and(|e| *e != digest) {
-                return Err(drift_message(s).into());
+                return Err(drift_message_ref(s).into());
             }
             Some(String::from_utf8(bytes).map_err(|e| format!("read {vendor_path}: {e}"))?)
         }
@@ -4322,7 +4951,7 @@ fn wire_override(
                 .as_ref()
                 .is_some_and(|e| e != crate::logintx::ABSENT)
             {
-                return Err(drift_message(s).into());
+                return Err(drift_message_ref(s).into());
             }
             None
         }
@@ -4474,6 +5103,10 @@ fn header_write_refused(
 
 /// The refusal for a surface whose files moved after the plan was made.
 fn drift_message(s: &Svc) -> String {
+    drift_message_ref(s.as_ref())
+}
+
+fn drift_message_ref(s: SvcRef<'_>) -> String {
     match s.vendor {
         Some(_) => format!(
             "{} or its vendor copy changed between the plan and the write; not touched",
@@ -4491,6 +5124,15 @@ fn drift_message(s: &Svc) -> String {
 /// for an administrator's `/etc` file.
 fn wire_service_with(
     s: &Svc,
+    enable: bool,
+    opts: &WireOpts,
+    wire: &dyn Fn(&str) -> (String, bool),
+) -> Result<WireOutcome, WriteError> {
+    wire_service_with_ref(s.as_ref(), enable, opts, wire)
+}
+
+fn wire_service_with_ref(
+    s: SvcRef<'_>,
     enable: bool,
     opts: &WireOpts,
     wire: &dyn Fn(&str) -> (String, bool),
@@ -4557,15 +5199,13 @@ fn wire_service_with(
             // Say so when the stack has moved since irlume wired it. Not a
             // failure: the rebuild above already keeps the change. The operator
             // should know their backup no longer describes the file.
-            if bak.exists() {
-                if let Ok(bak_content) = read(&bak.to_string_lossy()) {
-                    if bak_content.trim() != base.trim() && !opts.silent {
-                        eprintln!(
-                            "[login] note: {} changed since irlume first wired it; keeping \
-                             those changes and re-applying irlume's lines on top",
-                            s.etc
-                        );
-                    }
+            if let Ok(Some(bak_content)) = read_checked_backup(&bak) {
+                if bak_content.trim() != base.trim() && !opts.silent {
+                    eprintln!(
+                        "[login] note: {} changed since irlume first wired it; keeping \
+                         those changes and re-applying irlume's lines on top",
+                        s.etc
+                    );
                 }
             }
             let (wired, changed) = wire(&base);
@@ -4580,14 +5220,16 @@ fn wire_service_with(
                 // a file without irlume's lines has nothing to take out and
                 // is judged as ever.
                 if holds_irlume_line(&current) {
-                    let matching_backup = bak.exists()
-                        && read(&bak.to_string_lossy()).is_ok_and(|saved| {
+                    let matching_backup = match read_checked_backup(&bak)? {
+                        Some(saved) => {
                             if current.contains('\r') {
                                 without_irlume_lines(&current) == saved
                             } else {
                                 base == saved
                             }
-                        });
+                        }
+                        None => false,
+                    };
                     if matching_backup || recipe_has_no_anchor(&base, wire) {
                         return with_stack_reader(reader.clone(), || {
                             unwire_no_anchor(s.etc, etc, &current, &base, apply)
@@ -4666,7 +5308,7 @@ fn wire_service_with(
                 // refuses to replace, gets no copy beside it.
                 inspect_target(etc)?;
                 backup(etc)?;
-                write_atomic(etc, &wired)?;
+                write_atomic_checked_if(etc, &wired, Some(&current), &|| Ok(()))?;
             }
             out(
                 PlannedChange::Wire,
@@ -4679,7 +5321,7 @@ fn wire_service_with(
             wire_override(s, vendor_path, false, opts, wire)
         } else if etc.exists() {
             let bak = PathBuf::from(format!("{}{BACKUP}", s.etc));
-            if bak.exists() {
+            if let Some(bak_content) = read_checked_backup(&bak)? {
                 // Restore the backup ONLY when it equals the current file minus
                 // our lines, i.e. nothing else changed since we wired. If an
                 // admin (or another package) edited the file after wiring,
@@ -4688,7 +5330,6 @@ fn wire_service_with(
                 // instead and keep the backup for inspection.
                 let current = read(s.etc)?;
                 let (stripped, _) = unwire_lines(&current);
-                let bak_content = read(&bak.to_string_lossy())?;
                 // `unwire_lines` ends every line in LF. A carriage return is
                 // part of a line to PAM, so with one in the file only the
                 // same bytes count: putting back an LF backup of a file since
@@ -4700,15 +5341,7 @@ fn wire_service_with(
                 };
                 if same {
                     if apply {
-                        // The same refusal every other write path in this module
-                        // applies. A rename over a SYMLINK replaces the link with
-                        // a regular file, and a multiply-linked PAM file loses a
-                        // name irlume cannot put back; both are exactly what
-                        // `inspect_target` exists to stop, and this restore was
-                        // the one path that skipped it.
-                        inspect_target(etc)?;
-                        std::fs::rename(&bak, etc)
-                            .map_err(|e| format!("restore {}: {e}", s.etc))?;
+                        restore_checked_backup(&bak, etc, &current, &bak_content)?;
                     }
                     out(
                         PlannedChange::RestoreBackup,
@@ -4736,7 +5369,7 @@ fn wire_service_with(
                         strip_in_place(s.etc, &current, false)
                     });
                     if let (true, Some(body)) = (apply, &body) {
-                        write_atomic(etc, body)?;
+                        write_atomic_checked_if(etc, body, Some(&current), &|| Ok(()))?;
                     }
                     out(
                         change,
@@ -4760,7 +5393,7 @@ fn wire_service_with(
                 let (body, change, message) =
                     with_stack_reader(reader.clone(), || strip_in_place(s.etc, &current, false));
                 if let (true, Some(body)) = (apply, &body) {
-                    write_atomic(etc, body)?;
+                    write_atomic_checked_if(etc, body, Some(&current), &|| Ok(()))?;
                 }
                 out(change, message)
             } else {
@@ -4822,7 +5455,12 @@ fn disable_unread(
         return Ok(kept_unreadable(etc, false, line));
     }
     if apply {
-        write_atomic(Path::new(etc), &without_irlume_lines(current))?;
+        write_atomic_checked_if(
+            Path::new(etc),
+            &without_irlume_lines(current),
+            Some(current),
+            &|| Ok(()),
+        )?;
     }
     Ok(WireOutcome {
         change: PlannedChange::StripInPlace,
@@ -4856,8 +5494,7 @@ fn unwire_no_anchor(
     apply: bool,
 ) -> Result<WireOutcome, WriteError> {
     let bak = PathBuf::from(format!("{etc}{BACKUP}"));
-    if bak.exists() {
-        let bak_content = read(&bak.to_string_lossy())?;
+    if let Some(bak_content) = read_checked_backup(&bak)? {
         // The same comparison a disable makes, for the same reason: a
         // carriage return is part of a line to PAM, so with one in the file
         // only the same bytes count.
@@ -4867,13 +5504,8 @@ fn unwire_no_anchor(
             stripped == bak_content
         };
         if same {
-            // The same refusal every other write path in this module
-            // applies, the restore among them: a rename over a SYMLINK or
-            // a multiply-linked file changes what PAM loads in ways this
-            // restore cannot put back.
             if apply {
-                inspect_target(path)?;
-                std::fs::rename(&bak, path).map_err(|e| format!("restore {etc}: {e}"))?;
+                restore_checked_backup(&bak, path, current, &bak_content)?;
             }
             return Ok(WireOutcome {
                 change: PlannedChange::RestoreBackup,
@@ -4902,7 +5534,9 @@ fn unwire_no_anchor(
             return Ok(kept_continued(etc, true));
         }
         if apply {
-            write_atomic(path, &without_irlume_lines(current))?;
+            write_atomic_checked_if(path, &without_irlume_lines(current), Some(current), &|| {
+                Ok(())
+            })?;
         }
         return Ok(WireOutcome {
             change: PlannedChange::StripInPlace,
@@ -4918,7 +5552,7 @@ fn unwire_no_anchor(
     let change = match body {
         Some(body) => {
             if apply {
-                write_atomic(path, &body)?;
+                write_atomic_checked_if(path, &body, Some(current), &|| Ok(()))?;
             }
             change
         }

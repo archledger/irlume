@@ -1097,6 +1097,13 @@ pub fn login_plan(args: &[String]) -> ExitCode {
         return refusal;
     }
     let enable = action == "enable";
+    if let Err(why) = crate::pamwire::enable_permitted(enable, crate::caps_established()) {
+        irlume_common::dlog!("{COMMAND}: refusing enable plan: {why}");
+        return emit(
+            &failure(COMMAND, "daemon-unavailable", true, contract),
+            ExitCode::FAILURE,
+        );
+    }
     // Sudo and polkit are opt-in on the human command and stay opt-in here, so
     // a plan a panel shows never quietly includes surfaces the user did not ask
     // for. Both default off.
@@ -1361,6 +1368,18 @@ fn confirmed_after(after: Option<&str>, unconfirmed: bool) -> Option<&str> {
     after.filter(|_| !unconfirmed)
 }
 
+/// Refuse machine apply before the first PAM write when existing login recipe
+/// metadata cannot be captured due to an I/O error (`Unreadable`), so rollback
+/// is never left permanently unrecoverable.
+fn validate_pre_apply_recipes(
+    before: &crate::logintx::LoginRecipesBefore,
+) -> Result<(), &'static str> {
+    if *before == crate::logintx::LoginRecipesBefore::Unreadable {
+        return Err("cannot capture existing login recipe metadata");
+    }
+    Ok(())
+}
+
 /// Whether `login apply` records the self-heal marker for what it just did:
 /// when no surface failed, or the only failures are surfaces irlume kept as
 /// they were rather than change them as asked, as the human command does.
@@ -1379,7 +1398,10 @@ pub(crate) fn marker_follows(applied: &[crate::pamwire::AppliedSurface]) -> bool
 )]
 struct RollbackOps<'a> {
     is_managed_path: &'a dyn Fn(&str) -> bool,
-    snapshot: &'a dyn Fn(&crate::logintx::Transaction) -> Result<String, String>,
+    snapshot: &'a dyn Fn(
+        &crate::logintx::Transaction,
+        Option<&std::path::Path>,
+    ) -> Result<String, String>,
     load_progress: &'a dyn Fn(&str) -> crate::logintx::RollbackProgress,
     note_progress: &'a mut dyn FnMut(&str, &crate::logintx::RollbackProgress) -> Result<(), String>,
     clear_progress: &'a mut dyn FnMut(&str) -> Result<(), String>,
@@ -1518,8 +1540,7 @@ fn surface_rollback_done(
     surface: &crate::logintx::SurfaceRecord,
     progress: &crate::logintx::RollbackProgress,
 ) -> bool {
-    let sidecar_key = crate::logintx::sidecar_progress_id(&surface.id);
-    progress.finished(&surface.id) && progress.finished(&sidecar_key)
+    progress.surface_finished(&surface.id)
 }
 
 fn begin_rollback_step(
@@ -1554,8 +1575,9 @@ fn rollback_restore(
     let mut restore_marker = crate::pamwire::restore_wired_marker;
     let mut ops = RollbackOps {
         is_managed_path: &crate::pamwire::is_managed_path,
-        snapshot: &|rec| {
-            crate::logintx::snapshot_before_rollback(rec).map(|dir| dir.display().to_string())
+        snapshot: &|rec, resume_dir| {
+            crate::logintx::snapshot_before_rollback_for(rec, resume_dir)
+                .map(|dir| dir.display().to_string())
         },
         load_progress: &crate::logintx::rollback_progress,
         note_progress: &mut note_progress,
@@ -1638,8 +1660,31 @@ fn rollback_restore_with(
     // update or an administrator's later edit gets reverted. Copy it first, and
     // say where: nothing else captures what this is about to overwrite.
     let snapshot = if unconfirmed {
-        match (ops.snapshot)(record) {
-            Ok(dir) => Some(dir),
+        let legacy_resume = (progress.snapshot_dir.is_none()
+            && (!progress.started.is_empty() || !progress.done.is_empty()))
+        .then(|| crate::logintx::legacy_rollback_snapshot_dir(&record.id));
+        let resume_dir = progress
+            .snapshot_dir
+            .as_deref()
+            .map(std::path::Path::new)
+            .or(legacy_resume.as_deref());
+        match (ops.snapshot)(record, resume_dir) {
+            Ok(dir) => {
+                if progress.snapshot_dir.as_deref() != Some(dir.as_str()) {
+                    progress.snapshot_dir = Some(dir.clone());
+                    if let Err(message) = (ops.note_progress)(&record.id, &progress) {
+                        irlume_common::dlog!(
+                            "{command}: cannot record rollback snapshot path: {message}"
+                        );
+                        return (
+                            failure(command, "operation-failed", true, contract),
+                            None,
+                            ExitCode::FAILURE,
+                        );
+                    }
+                }
+                Some(dir)
+            }
             Err(message) => {
                 irlume_common::dlog!("{command}: cannot snapshot before restoring: {message}");
                 return (
@@ -2141,6 +2186,13 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         }
     };
     let enable = action == "enable";
+    if let Err(why) = crate::pamwire::enable_permitted(enable, crate::caps_established()) {
+        irlume_common::dlog!("{COMMAND}: refusing enable apply: {why}");
+        return emit(
+            &failure(COMMAND, "daemon-unavailable", true, contract),
+            ExitCode::FAILURE,
+        );
+    }
     let planned = crate::pamwire::plan(enable, false, false);
     let current_plan = plan_id(action, &planned);
     if current_plan != supplied_plan {
@@ -2207,6 +2259,17 @@ pub fn login_apply(args: &[String]) -> ExitCode {
             ExitCode::FAILURE,
         );
     }
+    let login_recipes_before = crate::pamwire::snapshot_login_recipes();
+    if let Err(reason) = validate_pre_apply_recipes(&login_recipes_before) {
+        irlume_common::dlog!(
+            "login.apply: refusing before writing, {}: {reason}",
+            crate::pamwire::LOGIN_RECIPES
+        );
+        return emit(
+            &failure(COMMAND, "operation-failed", false, contract),
+            ExitCode::FAILURE,
+        );
+    }
     let transaction_id = random_id();
     let mut record = crate::logintx::Transaction {
         id: transaction_id,
@@ -2218,7 +2281,7 @@ pub fn login_apply(args: &[String]) -> ExitCode {
         surfaces: surface_records(&prepared),
         wired_marker_before: Some(crate::pamwire::snapshot_wired_marker()),
         wired_marker_after: None,
-        login_recipes_before: Some(crate::pamwire::snapshot_login_recipes()),
+        login_recipes_before: Some(login_recipes_before),
         login_recipes_after: None,
     };
     if let Err(message) = record.save() {
@@ -5581,7 +5644,7 @@ mod tests {
         let lock_screens_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
-            snapshot: &|_| Ok("/tmp/snap".into()),
+            snapshot: &|_, _| Ok("/tmp/snap".into()),
             load_progress: &load_progress,
             note_progress: &mut note_progress,
             clear_progress: &mut clear_progress,
@@ -5690,6 +5753,7 @@ mod tests {
         let initial = crate::logintx::RollbackProgress {
             started: vec!["sddm".into(), crate::logintx::sidecar_progress_id("sddm")],
             done: vec!["sddm".into(), crate::logintx::sidecar_progress_id("sddm")],
+            snapshot_dir: None,
         };
         let persisted = std::cell::RefCell::new(initial);
         let load_progress = |_id: &str| persisted.borrow().clone();
@@ -5718,7 +5782,7 @@ mod tests {
         let lock_screens_wired = || false;
         let mut ops = RollbackOps {
             is_managed_path: &|_| true,
-            snapshot: &|_| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
+            snapshot: &|_, _| Ok("/var/lib/irlume/login-snapshots/snap-123".into()),
             load_progress: &load_progress,
             note_progress: &mut note_progress,
             clear_progress: &mut clear_progress,
@@ -5746,6 +5810,9 @@ mod tests {
         let val = merge_doc(doc, extra);
         assert_eq!(val["ok"], false);
         assert_eq!(val["error"]["code"], "operation-failed");
+        // `kde` had its live file restored but its sidecar backup failed: it
+        // must NOT appear in `restored` while `would_restore` still lists it.
+        assert_eq!(val["restored"], json!(["sddm"]));
         assert_eq!(val["stopped_at"], "kde");
         assert_eq!(val["snapshot"], "/var/lib/irlume/login-snapshots/snap-123");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6107,7 +6174,7 @@ mod tests {
             let lock_screens_wired = || false;
             let mut ops = RollbackOps {
                 is_managed_path: &|_| true,
-                snapshot: &|_| Ok("/tmp/snap".into()),
+                snapshot: &|_, _| Ok("/tmp/snap".into()),
                 load_progress: &load_progress,
                 note_progress: &mut note_progress,
                 clear_progress: &mut clear_progress,
@@ -6203,7 +6270,7 @@ mod tests {
         let any_stack_wired = || false;
         let login_greeters_wired = || false;
         let lock_screens_wired = || false;
-        let snapshot = |_rec: &crate::logintx::Transaction| {
+        let snapshot = |_rec: &crate::logintx::Transaction, _resume: Option<&std::path::Path>| {
             snap_calls.set(snap_calls.get() + 1);
             Ok("/tmp/snap".into())
         };
@@ -6234,5 +6301,130 @@ mod tests {
             0,
             "snapshot must not run when sidecar path is unmanaged"
         );
+    }
+
+    #[test]
+    fn validate_pre_apply_recipes_refuses_unreadable_before_first_pam_write() {
+        let err = validate_pre_apply_recipes(&crate::logintx::LoginRecipesBefore::Unreadable)
+            .expect_err("unreadable login recipes must fail pre-apply validation");
+        assert!(err.contains("cannot capture"), "{err}");
+        assert!(validate_pre_apply_recipes(&crate::logintx::LoginRecipesBefore::Absent).is_ok());
+        assert!(validate_pre_apply_recipes(&crate::logintx::LoginRecipesBefore::Invalid).is_ok());
+    }
+
+    #[test]
+    fn plan_id_changes_when_greeter_recipe_flags_change() {
+        let make_planned = |recipe_state: &str| {
+            vec![crate::pamwire::PlannedSurface {
+                id: "gdm-password",
+                role: "login",
+                change: crate::pamwire::PlannedChange::Wire,
+                state: format!("present sha256:aaa sha256:bbb {recipe_state}"),
+                want: true,
+                face_blocked: false,
+                kept: false,
+                adjustable: false,
+            }]
+        };
+        let id_ondemand = plan_id(
+            "enable",
+            &make_planned("recipe=face:1,keyring:1,ondemand:1"),
+        );
+        let id_immediate = plan_id(
+            "enable",
+            &make_planned("recipe=face:1,keyring:1,ondemand:0"),
+        );
+        assert_ne!(
+            id_ondemand, id_immediate,
+            "plan_id must bind greeter recipe flags so apply rejects drifted recipes"
+        );
+    }
+
+    #[test]
+    fn resuming_legacy_unconfirmed_rollback_reuses_legacy_snapshot_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-rollback-legacy-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = dir.join("sddm");
+        std::fs::write(&first, "before\n").expect("first");
+        let record = record_over(&[(
+            "sddm",
+            first.as_path(),
+            &crate::logintx::sha256_hex(b"wired\n"),
+        )]);
+        let expected_legacy = crate::logintx::legacy_rollback_snapshot_dir(&record.id);
+
+        let run_case = |initial: crate::logintx::RollbackProgress| -> Option<std::path::PathBuf> {
+            let observed: std::cell::RefCell<Option<Option<std::path::PathBuf>>> =
+                std::cell::RefCell::new(None);
+            let persisted = std::cell::RefCell::new(initial);
+            let load_progress = |_id: &str| persisted.borrow().clone();
+            let mut note_progress = |_id: &str, prog: &crate::logintx::RollbackProgress| {
+                *persisted.borrow_mut() = prog.clone();
+                Ok(())
+            };
+            let mut clear_progress = |_id: &str| Ok(());
+            let mut restore_surface =
+                |path: &std::path::Path,
+                 before: Option<&str>,
+                 meta: Option<(u32, u32, u32)>,
+                 expected: Option<&str>| {
+                    crate::pamwire::restore_surface_with(path, before, meta, expected, &|_| false)
+                };
+            let mut restore_recipes = |_: &crate::logintx::LoginRecipesBefore,
+                                       _: Option<&crate::logintx::LoginRecipesBefore>,
+                                       _: bool,
+                                       _: &[&str]| Ok(());
+            let mut restore_marker = |_: &crate::logintx::WiredMarkerBefore| Ok(());
+            let current_marker = || crate::logintx::WiredMarkerBefore::Absent;
+            let any_stack_wired = || false;
+            let login_greeters_wired = || false;
+            let lock_screens_wired = || false;
+            let snapshot = |_rec: &crate::logintx::Transaction,
+                            resume_dir: Option<&std::path::Path>| {
+                *observed.borrow_mut() = Some(resume_dir.map(std::path::Path::to_path_buf));
+                Ok(resume_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/var/lib/irlume/login-snapshots/fresh".into()))
+            };
+            let mut ops = RollbackOps {
+                is_managed_path: &|_| true,
+                snapshot: &snapshot,
+                load_progress: &load_progress,
+                note_progress: &mut note_progress,
+                clear_progress: &mut clear_progress,
+                unchanged_since_apply: &crate::logintx::unchanged_since_apply_excluding,
+                restore_surface: &mut restore_surface,
+                restore_recipes: &mut restore_recipes,
+                current_marker: &current_marker,
+                restore_marker: &mut restore_marker,
+                any_stack_wired: &any_stack_wired,
+                login_greeters_wired: &login_greeters_wired,
+                lock_screens_wired: &lock_screens_wired,
+            };
+            let (_env, _tx, code) =
+                rollback_restore_with("login.rollback", &record, true, 1, true, &mut ops);
+            assert_eq!(code, ExitCode::SUCCESS);
+            observed.into_inner().expect("snapshot invoked")
+        };
+
+        // Legacy interrupted progress (non-empty `started`, `snapshot_dir: None`)
+        // must reuse `<store>/<id>.before-rollback`.
+        let legacy_resume = run_case(crate::logintx::RollbackProgress {
+            started: vec!["sddm".into()],
+            done: Vec::new(),
+            snapshot_dir: None,
+        });
+        assert_eq!(legacy_resume.as_deref(), Some(expected_legacy.as_path()));
+
+        // Fresh independent rollback (`started` and `done` empty, `snapshot_dir: None`)
+        // must pass `None` to allocate a new generation directory.
+        let fresh_resume = run_case(crate::logintx::RollbackProgress::default());
+        assert_eq!(fresh_resume, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

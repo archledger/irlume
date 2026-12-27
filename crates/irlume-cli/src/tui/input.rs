@@ -2259,20 +2259,21 @@ impl App {
             // Bitwarden app unlock: install its polkit action, only ever on
             // explicit request and only useful when the row says so.
             (SC_PAM, KeyCode::Char('b')) => match crate::bitwarden::tui_state() {
-                Some(crate::bitwarden::TuiState::NeedsSetup) => {
+                Ok(Some(crate::bitwarden::TuiState::NeedsSetup)) => {
                     self.log('→', "sudo irlume bitwarden setup --apply: installs Bitwarden's polkit action (host-side; the flatpak cannot)");
                     self.confirm = Some((
                         "Install Bitwarden's system authentication action? This changes host polkit configuration and requires administrator approval.".into(),
                         "Install", ConfirmAct::Sus(Suspend::BitwardenSetup),
                     ));
                 }
-                Some(crate::bitwarden::TuiState::Ready) => {
+                Ok(Some(crate::bitwarden::TuiState::Ready)) => {
                     self.log('·', "Bitwarden's polkit action is already installed; enable \"unlock with system authentication\" in its settings")
                 }
-                Some(crate::bitwarden::TuiState::SnapMissing) => {
+                Ok(Some(crate::bitwarden::TuiState::SnapMissing)) => {
                     self.log('·', "snap install: snapd owns that file; run: sudo snap connect bitwarden:polkit")
                 }
-                None => self.log('·', "Bitwarden is not installed on this system"),
+                Ok(None) => self.log('·', "Bitwarden is not installed on this system"),
+                Err(err) => self.log('!', format!("cannot read Bitwarden polkit policy: {err}")),
             },
             (SC_PAM, KeyCode::Enter | KeyCode::Char(' ')) => {
                 let installed = self

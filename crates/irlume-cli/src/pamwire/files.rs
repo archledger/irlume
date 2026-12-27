@@ -22,9 +22,11 @@ pub(super) fn read(p: &str) -> Result<String, String> {
 /// A file's text, or `None` when it does not exist. Any other failure is an
 /// error: a file that cannot be read is not an absent one.
 pub(super) fn read_optional(p: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(p) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    match read_pam_bytes_bounded(p) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| format!("read {}: {e}", p.display())),
+        Ok(None) => Ok(None),
         Err(e) => Err(format!("read {}: {e}", p.display())),
     }
 }
@@ -102,44 +104,85 @@ pub(super) fn read_pam_bytes_bounded(path: &Path) -> std::io::Result<Option<Vec<
     Ok(Some(bytes))
 }
 
-/// Join Linux-PAM backslash line continuations (`\` + optional trailing
-/// horizontal whitespace + optional `\r` + `\n`) on non-comment lines in raw
-/// bytes, matching `_pam_line_assemble` so split module names such as
-/// `auth sufficient pam_\\\nirlume.so` are seen whole.
+/// Join Linux-PAM backslash line continuations matching upstream
+/// `libpam_internal/pam_line.c` (`_pam_str_unescnl`, `_pam_str_prepare`,
+/// `_pam_line_assemble`) as called by `libpam/pam_handlers.c` with
+/// `repl = ' '`:
+///
+/// - Scanning back from the end of a physical line skips only `' '`, `'\t'`,
+///   and `'\n'` (never `'\r'`, so `\\\r\n` does NOT continue).
+/// - A trailing `\` without an earlier `#` before the first NUL byte is
+///   replaced by a single `' '` separator (not empty concatenation), and the
+///   line continues onto the next physical line.
+/// - Leading `' '` and `'\t'` are trimmed on each physical fragment, comments
+///   starting at `#` truncate the fragment and end continuation, and an
+///   embedded NUL terminates the assembled C string.
 fn join_pam_continuations(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut logical = Vec::new();
     let mut current: Vec<u8> = Vec::new();
-    let mut continuing = false;
-    for raw in bytes.split(|&b| b == b'\n') {
-        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let before_nul = line.split(|&b| b == 0).next().unwrap_or(line);
-        if !continuing {
-            let trimmed = trim_ascii_start(before_nul);
-            if trimmed.is_empty() || trimmed[0] == b'#' {
-                continue;
+    for raw in bytes.split_inclusive(|&b| b == b'\n') {
+        let mut end = raw.len();
+        while end > 0 && matches!(raw[end - 1], b' ' | b'\t' | b'\n') {
+            end -= 1;
+        }
+        let has_bs = end > 0 && raw[end - 1] == b'\\';
+        let (continues, fragment) = if has_bs {
+            let bs_idx = end - 1;
+            let before_nul = raw[..bs_idx]
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or(&raw[..bs_idx]);
+            if before_nul.contains(&b'#') {
+                // Comment ends the logical line even when a `\` sits at EOL.
+                let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+                (false, pam_str_trim(stripped))
+            } else {
+                (true, pam_str_trim(&raw[..bs_idx]))
+            }
+        } else {
+            let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+            (false, pam_str_trim(stripped))
+        };
+        if continues {
+            current.extend_from_slice(fragment);
+            current.push(b' ');
+        } else if !current.is_empty() || !fragment.is_empty() {
+            current.extend_from_slice(fragment);
+            if let Some(nul) = current.iter().position(|&b| b == 0) {
+                current.truncate(nul);
+            }
+            if !current.is_empty() {
+                logical.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
             }
         }
-        let rtrimmed = trim_ascii_end(before_nul);
-        if !before_nul.contains(&b'#') {
-            if let Some(prefix) = rtrimmed.strip_suffix(b"\\") {
-                current.extend_from_slice(prefix);
-                continuing = true;
-                continue;
-            }
-        }
-        current.extend_from_slice(before_nul);
-        logical.push(std::mem::take(&mut current));
-        continuing = false;
     }
     if !current.is_empty() {
-        logical.push(current);
+        if let Some(nul) = current.iter().position(|&b| b == 0) {
+            current.truncate(nul);
+        }
+        if !current.is_empty() {
+            logical.push(current);
+        }
     }
     logical
 }
 
-fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
+/// Mirror libpam's `_pam_str_trim`: skip leading `' '` and `'\t'` (never `'\r'`)
+/// and truncate at the first `'#'` before any embedded NUL byte.
+fn pam_str_trim(s: &[u8]) -> &[u8] {
+    let trimmed = trim_pam_start(s);
+    let before_nul = trimmed.split(|&b| b == 0).next().unwrap_or(trimmed);
+    match before_nul.iter().position(|&b| b == b'#') {
+        Some(pos) => &trimmed[..pos],
+        None => trimmed,
+    }
+}
+
+fn trim_pam_start(mut s: &[u8]) -> &[u8] {
     while let Some((&b, rest)) = s.split_first() {
-        if matches!(b, b' ' | b'\t' | b'\r') {
+        if matches!(b, b' ' | b'\t') {
             s = rest;
         } else {
             break;
@@ -148,49 +191,63 @@ fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn trim_ascii_end(mut s: &[u8]) -> &[u8] {
-    while let Some((&b, rest)) = s.split_last() {
-        if matches!(b, b' ' | b'\t' | b'\r') {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
+/// Field delimiters in libpam's `_pam_tokenize`: `' '`, `'\t'`, `'\n'` only
+/// (never `'\r'`, which libpam keeps as part of a token).
 fn is_pam_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r')
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
+/// Skip the body of a `[...]` bracketed PAM field, honoring `\]` escapes as
+/// libpam's `_pam_tokenize` does. Returns the index of the closing `]` relative
+/// to `inner` (the slice after `[`), or `None` if unclosed.
+fn find_bracket_close(inner: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b']' {
+            return Some(i);
+        }
+        if inner[i] == b'\\' && inner.get(i + 1) == Some(&b']') {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Extract the 3rd PAM field (`module-path`) from a logical non-comment line
 /// when the type and control (word or `[...]`) tokenize cleanly. Returns `None`
 /// for malformed/unclosed bracket lines so callers can apply a bounded fallback.
 fn extract_raw_module_path(code: &[u8]) -> Option<&[u8]> {
-    let s = trim_ascii_start(code);
+    let s = trim_pam_start(code);
     if s.is_empty() || s[0] == b'@' {
         return Some(b"");
     }
-    // Field 1: type (e.g. `auth`, `-session`).
-    let type_end = s.iter().position(|&b| is_pam_ws(b))?;
-    let after_type = trim_ascii_start(&s[type_end..]);
+    // Field 1: type (e.g. `auth`, `-session`, or bracketed `[auth]`).
+    let after_type = if s[0] == b'[' {
+        let close = find_bracket_close(&s[1..])?;
+        trim_pam_start(&s[close + 2..])
+    } else {
+        let type_end = s.iter().position(|&b| is_pam_ws(b))?;
+        trim_pam_start(&s[type_end..])
+    };
     if after_type.is_empty() {
         return Some(b"");
     }
     // Field 2: control (either `[...]` or a single token).
     let after_control = if after_type[0] == b'[' {
-        let close = after_type[1..].iter().position(|&b| b == b']')?;
-        trim_ascii_start(&after_type[close + 2..])
+        let close = find_bracket_close(&after_type[1..])?;
+        trim_pam_start(&after_type[close + 2..])
     } else {
         let ctrl_end = after_type.iter().position(|&b| is_pam_ws(b))?;
-        trim_ascii_start(&after_type[ctrl_end..])
+        trim_pam_start(&after_type[ctrl_end..])
     };
     if after_control.is_empty() {
         return Some(b"");
     }
     // Field 3: module-path (libpam also accepts bracketed module paths).
     if after_control[0] == b'[' {
-        let close = after_control[1..].iter().position(|&b| b == b']')?;
+        let close = find_bracket_close(&after_control[1..])?;
         return Some(&after_control[1..close + 1]);
     }
     let mod_end = after_control
@@ -201,8 +258,8 @@ fn extract_raw_module_path(code: &[u8]) -> Option<&[u8]> {
 }
 
 /// Boundary-checked fallback for malformed/unparseable raw lines: matches
-/// `module_name` only when preceded by start-of-slice, ASCII whitespace, or `/`
-/// and followed by end-of-slice, ASCII whitespace, NUL, or `#`.
+/// `module_name` only when preceded by start-of-slice, PAM whitespace, or `/`
+/// and followed by end-of-slice, PAM whitespace, NUL, or `#`.
 fn bytes_contain_module_boundary(code: &[u8], module_name: &[u8]) -> bool {
     let len = module_name.len();
     if len == 0 || code.len() < len {
@@ -223,14 +280,37 @@ fn bytes_contain_module_boundary(code: &[u8], module_name: &[u8]) -> bool {
     false
 }
 
-/// Inspect raw bytes of a PAM stack for any active reference to `pam_irlume.so`.
+/// Inspect a single logical non-comment PAM rule slice (`type control
+/// module-path [args]`, without leading whitespace or trailing `#` comment)
+/// for an active `pam_irlume.so` module reference.
+fn logical_rule_has_module(code: &[u8]) -> bool {
+    if let Ok(code_str) = std::str::from_utf8(code) {
+        if unreadable_line(code_str).is_none() {
+            return super::grammar::irlume_rule(code_str).is_some();
+        }
+    }
+    match extract_raw_module_path(code) {
+        Some(module_path) => {
+            let basename = module_path
+                .rsplit(|&b| b == b'/')
+                .next()
+                .unwrap_or(module_path);
+            basename == MODULE.as_bytes()
+        }
+        None => bytes_contain_module_boundary(code, MODULE.as_bytes()),
+    }
+}
+
+/// Inspect raw bytes of a `/etc/pam.d/*` stack for any active reference to
+/// `pam_irlume.so`.
 ///
 /// For valid UTF-8 without line continuations or unparseable lines, delegates
 /// directly to [`content_has_module`]. For non-UTF-8 stacks (such as Latin-1
 /// comments) or backslash-continued lines, joins PAM continuations in raw bytes
-/// and matches exact `pam_irlume.so` module filename boundaries so malformed
-/// UTF-8 or split lines never mask a live rule, while unrelated modules
-/// (`pam_irlume_view.so`, `pam_irlume.so.disabled`) and arguments
+/// matching upstream Linux-PAM `_pam_line_assemble(..., ' ')` and matches exact
+/// `pam_irlume.so` module filename boundaries so malformed UTF-8 or continued
+/// lines never mask a live rule, while unrelated modules (`pam_irlume_view.so`,
+/// `pam_irlume.so.disabled`) and arguments
 /// (`pam_exec.so /usr/local/bin/audit-pam_irlume`) never false-positive.
 pub(super) fn bytes_have_module(bytes: &[u8]) -> bool {
     if let Ok(text) = std::str::from_utf8(bytes) {
@@ -239,7 +319,7 @@ pub(super) fn bytes_have_module(bytes: &[u8]) -> bool {
         }
     }
     join_pam_continuations(bytes).iter().any(|logical| {
-        let trimmed = trim_ascii_start(logical);
+        let trimmed = trim_pam_start(logical);
         if trimmed.is_empty() || trimmed[0] == b'#' {
             return false;
         }
@@ -247,22 +327,190 @@ pub(super) fn bytes_have_module(bytes: &[u8]) -> bool {
             Some(pos) => &trimmed[..pos],
             None => trimmed,
         };
-        if let Ok(code_str) = std::str::from_utf8(code) {
-            if unreadable_line(code_str).is_none() {
-                return super::grammar::irlume_rule(code_str).is_some();
-            }
-        }
-        match extract_raw_module_path(code) {
-            Some(module_path) => {
-                let basename = module_path
-                    .rsplit(|&b| b == b'/')
-                    .next()
-                    .unwrap_or(module_path);
-                basename == MODULE.as_bytes()
-            }
-            None => bytes_contain_module_boundary(code, MODULE.as_bytes()),
-        }
+        logical_rule_has_module(code)
     })
+}
+
+/// Inspect raw bytes of legacy `/etc/pam.conf` (4-field syntax:
+/// `service-name type control module-path [args]`) for any active reference to
+/// `pam_irlume.so`. Ignores unrelated modules such as `pam_irlume_view.so` and
+/// fails closed on malformed lines via boundary matching.
+pub(super) fn bytes_have_module_pam_conf(bytes: &[u8]) -> bool {
+    join_pam_continuations(bytes).iter().any(|logical| {
+        let trimmed = trim_pam_start(logical);
+        if trimmed.is_empty() || trimmed[0] == b'#' {
+            return false;
+        }
+        let code = match trimmed.iter().position(|&b| b == b'#') {
+            Some(pos) => &trimmed[..pos],
+            None => trimmed,
+        };
+        let s = trim_pam_start(code);
+        if s.is_empty() || s[0] == b'@' {
+            return false;
+        }
+        // Strip field 1 (`service-name`) so the remaining rule matches the
+        // standard `type control module-path [args]` format.
+        let after_service = if s[0] == b'[' {
+            let Some(close) = find_bracket_close(&s[1..]) else {
+                return bytes_contain_module_boundary(code, MODULE.as_bytes());
+            };
+            trim_pam_start(&s[close + 2..])
+        } else {
+            let Some(svc_end) = s.iter().position(|&b| is_pam_ws(b)) else {
+                return bytes_contain_module_boundary(code, MODULE.as_bytes());
+            };
+            trim_pam_start(&s[svc_end..])
+        };
+        if after_service.is_empty() {
+            return false;
+        }
+        logical_rule_has_module(after_service)
+    })
+}
+
+/// Result of scanning a single raw PAM configuration file (either `/etc/pam.d/*`
+/// or `/etc/pam.conf`) for active `pam_irlume.so` references and
+/// `include` / `substack` / `@include` targets.
+pub(super) struct RawPamScan {
+    pub(super) has_module: bool,
+    pub(super) malformed_include: bool,
+    pub(super) includes: Vec<PathBuf>,
+}
+
+/// Extract the target path/service from an `@include <target>` or
+/// `<type> include|substack <target>` rule (after continuation joining and
+/// `#` comment stripping). Returns `Err(())` for a syntactically malformed
+/// include directive so fail-closed callers treat the file as unverifiable.
+fn extract_pam_include(code: &[u8]) -> Result<Option<PathBuf>, ()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let s = trim_pam_start(code);
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s[0] == b'@' {
+        let Some(rest) = s.strip_prefix(b"@include") else {
+            return Ok(None);
+        };
+        if rest.first().is_none_or(|&b| !is_pam_ws(b)) {
+            return Ok(None);
+        }
+        let target_slice = trim_pam_start(rest);
+        if target_slice.is_empty() {
+            return Err(());
+        }
+        let target = if target_slice[0] == b'[' {
+            let close = find_bracket_close(&target_slice[1..]).ok_or(())?;
+            &target_slice[1..close + 1]
+        } else {
+            let end = target_slice
+                .iter()
+                .position(|&b| is_pam_ws(b))
+                .unwrap_or(target_slice.len());
+            &target_slice[..end]
+        };
+        if target.is_empty() {
+            return Err(());
+        }
+        return Ok(Some(PathBuf::from(OsStr::from_bytes(target))));
+    }
+
+    // Field 1: type (e.g. `auth`, `-session`, or bracketed `[auth]`).
+    let after_type = if s[0] == b'[' {
+        let close = find_bracket_close(&s[1..]).ok_or(())?;
+        trim_pam_start(&s[close + 2..])
+    } else {
+        let Some(type_end) = s.iter().position(|&b| is_pam_ws(b)) else {
+            return Ok(None);
+        };
+        trim_pam_start(&s[type_end..])
+    };
+    if after_type.is_empty() || after_type[0] == b'[' {
+        return Ok(None);
+    }
+
+    // Field 2: control (`include` or `substack`).
+    let Some(ctrl_end) = after_type.iter().position(|&b| is_pam_ws(b)) else {
+        return Ok(None);
+    };
+    let ctrl = &after_type[..ctrl_end];
+    if !ctrl.eq_ignore_ascii_case(b"include") && !ctrl.eq_ignore_ascii_case(b"substack") {
+        return Ok(None);
+    }
+    let after_ctrl = trim_pam_start(&after_type[ctrl_end..]);
+    if after_ctrl.is_empty() {
+        return Err(());
+    }
+
+    // Field 3: target service name or path.
+    let target = if after_ctrl[0] == b'[' {
+        let close = find_bracket_close(&after_ctrl[1..]).ok_or(())?;
+        &after_ctrl[1..close + 1]
+    } else {
+        let end = after_ctrl
+            .iter()
+            .position(|&b| is_pam_ws(b))
+            .unwrap_or(after_ctrl.len());
+        &after_ctrl[..end]
+    };
+    if target.is_empty() {
+        return Err(());
+    }
+    Ok(Some(PathBuf::from(OsStr::from_bytes(target))))
+}
+
+/// Scan raw PAM configuration bytes for both direct `pam_irlume.so` rules and
+/// `include` / `substack` / `@include` targets.
+pub(super) fn scan_pam_bytes(bytes: &[u8], is_pam_conf: bool) -> RawPamScan {
+    let has_module = if is_pam_conf {
+        bytes_have_module_pam_conf(bytes)
+    } else {
+        bytes_have_module(bytes)
+    };
+    let mut includes = Vec::new();
+    let mut malformed_include = false;
+
+    for logical in join_pam_continuations(bytes) {
+        let trimmed = trim_pam_start(&logical);
+        if trimmed.is_empty() || trimmed[0] == b'#' {
+            continue;
+        }
+        let code = match trimmed.iter().position(|&b| b == b'#') {
+            Some(pos) => &trimmed[..pos],
+            None => trimmed,
+        };
+        let rule_slice = if is_pam_conf {
+            let s = trim_pam_start(code);
+            if s.starts_with(b"@include") {
+                s
+            } else if s.first() == Some(&b'[') {
+                match find_bracket_close(&s[1..]) {
+                    Some(close) => trim_pam_start(&s[close + 2..]),
+                    None => continue,
+                }
+            } else {
+                match s.iter().position(|&b| is_pam_ws(b)) {
+                    Some(svc_end) => trim_pam_start(&s[svc_end..]),
+                    None => continue,
+                }
+            }
+        } else {
+            code
+        };
+        match extract_pam_include(rule_slice) {
+            Ok(Some(target)) => includes.push(target),
+            Ok(None) => {}
+            Err(()) => malformed_include = true,
+        }
+    }
+
+    RawPamScan {
+        has_module,
+        malformed_include,
+        includes,
+    }
 }
 
 /// Check whether `p` references `pam_irlume.so`, using bounded `O_PATH` /
@@ -283,9 +531,10 @@ pub(super) fn file_has_module(p: &Path) -> bool {
 }
 
 pub(super) fn file_is_created_override(p: &Path) -> bool {
-    std::fs::read_to_string(p)
-        .map(|c| c.starts_with(CREATED_PREFIX))
-        .unwrap_or(false)
+    read_pam_bytes_bounded(p)
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| bytes.starts_with(CREATED_PREFIX.as_bytes()))
 }
 
 /// A surface's current content digest, or `ABSENT`, or `unreadable`.
@@ -820,7 +1069,7 @@ fn sync_before_exchange(path: &Path) -> Result<(), WriteError> {
 
 /// Make the change to `path` durable. A failure here comes after the change,
 /// so it is reported as one that landed.
-fn sync_after_change(path: &Path) -> Result<(), WriteError> {
+pub(super) fn sync_after_change(path: &Path) -> Result<(), WriteError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     #[cfg(test)]
     if fires(&FAIL_SYNC_AFTER_CHANGE, path) {
@@ -1220,6 +1469,7 @@ impl std::fmt::Display for WriteError {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), WriteError> {
     write_atomic_inner(path, contents, Attrs::Carried, Expect::Any, &|| Ok(()))
 }
@@ -1296,9 +1546,215 @@ fn write_private_bytes_checked_as(
     )
 }
 
-/// Test-only: [`write_atomic_checked_if`] with no further condition.
-#[cfg(test)]
-pub(super) fn write_atomic_checked(
+/// Expected owner uid for reading a `.pre-irlume` backup given the caller's
+/// effective uid and the backup's parent directory owner uid.
+///
+/// Root (`euid == 0`) always requires root-owned (`0`) backups. An
+/// unprivileged caller planning against a root-owned PAM directory such as
+/// `/etc/pam.d` also expects root-owned (`0`) backups so non-root `login plan`
+/// matches root `login apply`; inside a caller-owned directory (unit tests),
+/// the caller's own uid is expected. Any other non-root directory owner fails
+/// closed.
+pub(super) fn expected_backup_owner_uid_for(euid: u32, parent_uid: u32) -> Result<u32, String> {
+    if euid == 0 || parent_uid == 0 {
+        Ok(0)
+    } else if parent_uid == euid {
+        Ok(euid)
+    } else {
+        Err(format!(
+            "parent directory is owned by uid {parent_uid}, not root or uid {euid}"
+        ))
+    }
+}
+
+fn expected_backup_owner_uid(bak: &Path, euid: u32) -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if euid == 0 {
+        return Ok(0);
+    }
+    let parent = bak
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+    let parent_uid = if parent_meta.uid() == 0 && parent_meta.file_type().is_symlink() {
+        // Follow a root-owned directory symlink (e.g. NixOS `/etc/pam.d`) only
+        // when its resolved target directory is also root-owned.
+        let target_meta =
+            std::fs::metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+        if !target_meta.is_dir() {
+            return Err(format!("{} is not a directory", parent.display()));
+        }
+        target_meta.uid()
+    } else {
+        parent_meta.uid()
+    };
+    expected_backup_owner_uid_for(euid, parent_uid)
+        .map_err(|reason| format!("{}: {reason}", bak.display()))
+}
+
+/// Read a `.pre-irlume` backup file safely without following symlinks,
+/// verifying that it is a single-linked regular file owned by the trusted
+/// installation owner (uid `0` when running as root or inspecting a root-owned
+/// PAM directory such as `/etc/pam.d`, or the effective uid inside an
+/// unprivileged caller-owned directory). Returns `Ok(None)` when the backup
+/// does not exist.
+pub(super) fn read_checked_backup(bak: &Path) -> Result<Option<String>, String> {
+    read_checked_backup_with_euid(bak, super::effective_uid())
+}
+
+pub(super) fn read_checked_backup_with_euid(
+    bak: &Path,
+    euid: u32,
+) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let Some(identity) = inspect_target(bak)? else {
+        return Ok(None);
+    };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(bak)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "{} is a symlink; refusing to read or restore a linked backup",
+                bak.display()
+            ));
+        }
+        Err(e) => return Err(format!("read {}: {e}", bak.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", bak.display()))?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.dev(), meta.ino()) != identity {
+        return Err(format!(
+            "{} changed while irlume was validating the backup",
+            bak.display()
+        ));
+    }
+    let expected_uid = expected_backup_owner_uid(bak, euid)?;
+    if meta.uid() != expected_uid {
+        return Err(format!(
+            "{} is owned by uid {}, not uid {expected_uid}; refusing to restore it",
+            bak.display(),
+            meta.uid()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(PAM_STACK_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", bak.display()))?;
+    if bytes.len() > PAM_STACK_MAX_BYTES {
+        return Err(format!(
+            "{} exceeds {PAM_STACK_MAX_BYTES} bytes",
+            bak.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("read {}: {e}", bak.display()))
+}
+
+/// Restore `live` from `bak` and remove `bak`, validating both paths via
+/// `O_NOFOLLOW`, single-link regular-file checks, owner checks on `bak`, exact
+/// expected bytes on both `bak` and `live`, and parent-directory fsyncs.
+///
+/// Unlike a bare `rename(&bak, live)`, this can never promote a symlinked or
+/// multiply-linked backup into the live PAM stack, cannot overwrite a
+/// concurrent edit to `live`, and makes both the live restore and backup
+/// removal durable (reporting durability failures after live replacement as
+/// `WriteError::landed`).
+pub(super) fn restore_checked_backup(
+    bak: &Path,
+    live: &Path,
+    expected_live: &str,
+    expected_bak: &str,
+) -> Result<(), WriteError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let Some(bak_identity) = inspect_target(bak)? else {
+        return Err(format!(
+            "{} disappeared before restore could run; {} left alone",
+            bak.display(),
+            live.display()
+        )
+        .into());
+    };
+    let bak_file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(bak)
+    {
+        Ok(file) => file,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "{} is a symlink; refusing to restore a linked backup into {}",
+                bak.display(),
+                live.display()
+            )
+            .into());
+        }
+        Err(e) => return Err(format!("read {}: {e}", bak.display()).into()),
+    };
+    let bak_meta = bak_file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", bak.display()))?;
+    if !bak_meta.file_type().is_file()
+        || bak_meta.nlink() != 1
+        || (bak_meta.dev(), bak_meta.ino()) != bak_identity
+    {
+        return Err(format!(
+            "{} changed while irlume was validating the backup; {} left alone",
+            bak.display(),
+            live.display()
+        )
+        .into());
+    }
+    let expected_uid = super::effective_uid();
+    if bak_meta.uid() != expected_uid {
+        return Err(format!(
+            "{} is owned by uid {}, not uid {expected_uid}; refusing to restore it",
+            bak.display(),
+            bak_meta.uid()
+        )
+        .into());
+    }
+    let mut bak_bytes = Vec::new();
+    bak_file
+        .take(PAM_STACK_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bak_bytes)
+        .map_err(|e| format!("read {}: {e}", bak.display()))?;
+    if bak_bytes != expected_bak.as_bytes() {
+        return Err(format!(
+            "{} changed before restore could run; {} left alone",
+            bak.display(),
+            live.display()
+        )
+        .into());
+    }
+    let bak_attrs = mode_uid_gid(&bak_meta);
+    // Replace `live` atomically only while it still holds `expected_live`,
+    // giving it the backup's verified mode/owner and fsyncing the directory.
+    write_atomic_inner(
+        live,
+        expected_bak,
+        Attrs::Given(bak_attrs),
+        Expect::Bytes(expected_live.as_bytes()),
+        &|| Ok(()),
+    )?;
+    // Consume the backup only while it still holds `expected_bak` as the same
+    // regular file; `live` has already landed, so any failure here is landed.
+    remove_checked_if(bak, Some(expected_bak.as_bytes()), &|| Ok(()))
+        .map_err(|e| WriteError::landed(e.message))
+}
+
+/// [`write_atomic_checked_if`] with no further condition.
+pub(crate) fn write_atomic_checked(
     path: &Path,
     contents: &str,
     expected: Option<&str>,
@@ -1306,10 +1762,10 @@ pub(super) fn write_atomic_checked(
     write_atomic_checked_if(path, contents, expected, &|| Ok(()))
 }
 
-/// [`write_atomic`], refusing when the file no longer holds `expected` at the
-/// moment of the rename. The identity check alone misses an editor that saves
-/// in place (same inode), and a write decided on the old bytes would then
-/// replace the new ones.
+/// Atomically replace or create `path`, refusing when the file no longer holds
+/// `expected` at the moment of the rename. The identity check alone misses an
+/// editor that saves in place (same inode), and a write decided on the old
+/// bytes would then replace the new ones.
 ///
 /// `None` expects no file: the caller read none and decided to create one.
 /// A file that is there by the time of the first look here, or that appears
@@ -1333,9 +1789,8 @@ pub(super) fn write_atomic_checked_if(
     write_atomic_inner(path, contents, Attrs::Carried, expect, still)
 }
 
-/// Test-only: [`remove_checked_if`] with no further condition.
-#[cfg(test)]
-pub(super) fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), WriteError> {
+/// [`remove_checked_if`] with no further condition.
+pub(crate) fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), WriteError> {
     remove_checked_if(path, expected.map(str::as_bytes), &|| Ok(()))
 }
 
@@ -1526,7 +1981,7 @@ fn put_back(aside: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 /// `renameat2(2)` with `RENAME_NOREPLACE`: `EEXIST` when `to` exists.
-pub(super) fn renameat2_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn renameat2_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     renameat2(from, to, libc::RENAME_NOREPLACE)
 }
 

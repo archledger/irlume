@@ -245,16 +245,31 @@ qualification remain pending prior to `v0.22.0` release cut.
 - **Clean BOM and zero dependency bloat:** `subtle = "2.6.1"` (already locked
   in `Cargo.lock`) is wired strictly into `irlume-vision` and `irlume-auth`;
   `Cargo.lock` adds zero new crates and `fuzz/Cargo.lock` stays unchanged.
-- **Zero PR 1A regression risk:** Legacy `align::cosine`, `IrCalibration`,
-  enrollment frontality/blur gating, `SecondaryStore`, `schemas/`, and
-  `irlume-decision-fingerprint/2` remain unchanged while all telemetry and
-  ablation tooling ships for empirical measurement.
-- **Bounded auth cost when `mesh` is loaded:** `FaceMesh` runs at most once on
-  a materialized Live RGB frame after RGB PAD settles (or reuses BlazeFace
-  rescue landmarks), and falls back cleanly to 5-point masks when `mesh` is
-  absent.
-- **Reversibility:** Until PR 1B lands, telemetry sits in memory/debug logs and
-  all new primitives are isolated from production decision arms.
+- **Constant-time scoring activated with downgrade-safe formats:** Production
+  matching (`best_rgb` and `ir_match_in`) now scores templates and centroids
+  using Q15/Q30 constant-time primitives and `SO(512)` cross-spectral rescue,
+  pinning `irlume-decision-fingerprint/3` and `identity-characterization-v2`
+  (4,682 cases) while preserving `arm_grid_fingerprint()`. Legacy
+  `align::cosine` stays available for dev tools and offline examples, and
+  `IrCalibration`, `SecondaryProfileScans`, `schemas/machine-api-v1.schema.json`,
+  `ARCFACE_REF_112` alignment, and enrollment frontality/blur gating remain
+  unchanged for `<= v0.21.0` downgrade safety (with `SecondaryStore`
+  deriving `ir_calibs_v2` in memory via `derive_isometric_calibs`).
+- **In-memory Phase 1 telemetry and bounded `FaceMesh` cost:** `OfiqQualityMetrics`
+  and `Pose3D` remain strictly in-memory / `IRLUME_LOG=debug` (`dlog!`)
+  telemetry in Phase 1 (never serialized on disk or in `machine-api-v1`); when
+  no authentication or identification request deadline is active, `FaceMesh`
+  runs at most once on a materialized or speculative-accepted Live RGB frame
+  after RGB PAD settles (or reuses BlazeFace rescue landmarks), falling back
+  cleanly to 5-point masks when `mesh` is absent, while deadline-bound
+  authentication/identification requests skip optional RGB telemetry completely.
+- **Reversibility and remaining pre-ship scope:** `FaceProfile.ir_calibs_v2` is
+  strictly additive (`#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`)
+  and Q15 quantization runs strictly in memory over existing `f32` templates,
+  so rolling back to raw `f32` matching or `<= v0.21.0` leaves stored
+  enrollments intact. `aarch64` cross-host `q30_sha256` / disassembly parity and
+  live maintainer hardware dark/lit qualification remain pending before
+  `v0.22.0` release cut.
 
 ## Acceptance tests
 

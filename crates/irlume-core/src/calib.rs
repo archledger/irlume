@@ -831,23 +831,72 @@ fn try_procrustes_once(
         }
     }
 
-    let Some((u_k, mut s_k, v_k)) = jacobi_svd_square(&k_skew, r) else {
+    let Some((_u_k, s_k, v_k)) = jacobi_svd_square(&k_skew, r) else {
         return ProcrustesAttempt::Failed;
     };
     let cap_primary = (max_primary_rad * 0.5).tan();
     let cap_secondary = (max_secondary_rad * 0.5).tan();
-    for (idx, sv) in s_k.iter_mut().enumerate() {
-        let cap = if idx < 2 { cap_primary } else { cap_secondary };
-        *sv = sv.min(cap);
-    }
 
-    let k_tmp = matmul_u_diag_vt(&u_k, Some(&s_k), &v_k, r);
-    let mut k_tilde = vec![0.0f64; r * r];
-    for i in 0..r {
-        for j in 0..r {
-            k_tilde[i * r + j] = 0.5 * (k_tmp[i * r + j] - k_tmp[j * r + i]);
+    let k_tilde = if s_k[0] <= SVD_ZERO_TOL {
+        vec![0.0f64; r * r]
+    } else {
+        // Deflate an exact K-invariant 2D primary plane span(v0, u0) so equal or
+        // near-equal singular values never cross-bleed primary and secondary caps.
+        let v0_raw: Vec<f64> = (0..r).map(|i| v_k[i * r]).collect();
+        let Some(v0) = normalize_unit_f64(&v0_raw, SVD_ZERO_TOL) else {
+            return ProcrustesAttempt::Failed;
+        };
+        let mut kv = vec![0.0f64; r];
+        for i in 0..r {
+            let mut acc = 0.0f64;
+            for j in 0..r {
+                acc += k_skew[i * r + j] * v0[j];
+            }
+            kv[i] = acc;
         }
-    }
+        let proj = dot_f64(&v0, &kv);
+        for (kvi, &v0i) in kv.iter_mut().zip(&v0) {
+            *kvi -= proj * v0i;
+        }
+        let s0_eff = norm_f64(&kv);
+        let Some(u0) = normalize_unit_f64(&kv, SVD_ZERO_TOL) else {
+            return ProcrustesAttempt::Failed;
+        };
+        let p_scale = s0_eff.min(cap_primary);
+
+        let mut p_tilde = vec![0.0f64; r * r];
+        let mut rem = vec![0.0f64; r * r];
+        for i in 0..r {
+            for j in 0..r {
+                let plane_ij = u0[i] * v0[j] - v0[i] * u0[j];
+                p_tilde[i * r + j] = p_scale * plane_ij;
+                rem[i * r + j] = k_skew[i * r + j] - s0_eff * plane_ij;
+            }
+        }
+        let mut rem_skew = vec![0.0f64; r * r];
+        for i in 0..r {
+            for j in 0..r {
+                rem_skew[i * r + j] = 0.5 * (rem[i * r + j] - rem[j * r + i]);
+            }
+        }
+
+        // Clamping all residual singular values uniformly is basis-independent.
+        let Some((u_rem, mut s_rem, v_rem)) = jacobi_svd_square(&rem_skew, r) else {
+            return ProcrustesAttempt::Failed;
+        };
+        for sv in &mut s_rem {
+            *sv = sv.min(cap_secondary);
+        }
+        let rem_tmp = matmul_u_diag_vt(&u_rem, Some(&s_rem), &v_rem, r);
+        let mut out = vec![0.0f64; r * r];
+        for i in 0..r {
+            for j in 0..r {
+                let rem_tilde = 0.5 * (rem_tmp[i * r + j] - rem_tmp[j * r + i]);
+                out[i * r + j] = p_tilde[i * r + j] + rem_tilde;
+            }
+        }
+        out
+    };
 
     // Because K_tilde is skew-symmetric, (I + K_tilde) and (I - K_tilde) commute, so
     // solving (I + K_tilde) R = (I - K_tilde) yields R = (I - K_tilde)(I + K_tilde)^{-1}.
@@ -1987,6 +2036,208 @@ mod tests {
             assert!(!p.is_valid(dim), "bad_proc[{idx}] should be invalid");
             let x = vec![0.5_f32; dim];
             assert!(p.apply(&x).is_none(), "bad_proc[{idx}] should not apply");
+        }
+    }
+
+    #[test]
+    fn procrustes_clamps_isoclinic_degenerate_planes_without_cross_bleed() {
+        let d = 64;
+        for (planes, rot_deg) in [(2usize, 120.0_f64), (3usize, 120.0_f64), (2usize, 80.0_f64)] {
+            let k = 2 * planes;
+            let raw_axes: Vec<Vec<f64>> = lcg_rows(31 + (planes as u64) * 7 + rot_deg as u64, k, d)
+                .into_iter()
+                .map(|row| row.into_iter().map(f64::from).collect())
+                .collect();
+            let q_basis = mgs_cp_basis(&raw_axes, d, MGS_TOL);
+            assert_eq!(q_basis.len(), k);
+
+            let angle = rot_deg.to_radians();
+            let (s, c) = angle.sin_cos();
+            let apply_isoclinic = |vec_d: &[f64]| -> Vec<f64> {
+                let mut out = vec_d.to_vec();
+                for p in 0..planes {
+                    let a = &q_basis[2 * p];
+                    let b = &q_basis[2 * p + 1];
+                    let ca = dot_f64(vec_d, a);
+                    let cb = dot_f64(vec_d, b);
+                    let da = (c - 1.0) * ca - s * cb;
+                    let db = s * ca + (c - 1.0) * cb;
+                    for i in 0..d {
+                        out[i] += da * a[i] + db * b[i];
+                    }
+                }
+                unit_f64(out)
+            };
+
+            // Repeating each vector of a mixed orthonormal basis of the subspace twice yields
+            // A^T A = 2 * I_k with dense cross-terms in M_sub, so M_sub = 2 * R + lambda * I_k
+            // has strictly equal principal angles across all planes in a non-aligned basis.
+            let mix_raw: Vec<Vec<f64>> = lcg_rows(97 + (planes as u64) * 13 + rot_deg as u64, k, k)
+                .into_iter()
+                .map(|row| row.into_iter().map(f64::from).collect())
+                .collect();
+            let mix_orth = mgs_cp_basis(&mix_raw, k, MGS_TOL);
+            assert_eq!(mix_orth.len(), k);
+            let ir_basis: Vec<Vec<f64>> = mix_orth
+                .iter()
+                .map(|coeffs| {
+                    let mut v = vec![0.0f64; d];
+                    for (&ck, qk) in coeffs.iter().zip(&q_basis) {
+                        for (vi, &qki) in v.iter_mut().zip(qk) {
+                            *vi += ck * qki;
+                        }
+                    }
+                    unit_f64(v)
+                })
+                .collect();
+
+            let mut ir = Vec::with_capacity(2 * k);
+            let mut rgb = Vec::with_capacity(2 * k);
+            for _rep in 0..2 {
+                for v in &ir_basis {
+                    ir.push(v.iter().map(|&x| x as f32).collect());
+                    rgb.push(apply_isoclinic(v).into_iter().map(|x| x as f32).collect());
+                }
+            }
+
+            let max_primary_rad = 90.0_f64.to_radians();
+            let max_secondary_rad = 45.0_f64.to_radians();
+            let cal = fit_isometric_with_caps(&ir, &rgb, max_primary_rad, max_secondary_rad)
+                .expect("isoclinic procrustes fit should succeed");
+            assert!(cal.is_valid(d));
+
+            let IsometricCalibration::ProcrustesSubspaceV1 { rank, delta, .. } = &cal else {
+                panic!("expected ProcrustesSubspaceV1 for {planes} planes at {rot_deg} deg");
+            };
+            let angles = principal_angles_deg(delta, *rank);
+            assert!(angles.len() >= k);
+            assert!(
+                angles[0] <= 90.5 && angles[1] <= 90.5,
+                "primary pair exceeded cap for {planes} planes at {rot_deg} deg: {angles:?}"
+            );
+            if rot_deg >= 110.0 {
+                assert!(
+                    angles[0] >= 89.0 && angles[1] >= 89.0,
+                    "primary pair was averaged below cap for {planes} planes at {rot_deg} deg: {angles:?}"
+                );
+            }
+            for (idx, &ang) in angles.iter().enumerate().skip(2) {
+                assert!(
+                    ang <= 45.5,
+                    "secondary angle[{idx}]={ang} exceeded 45.5 deg for {planes} planes at {rot_deg} deg: {angles:?}"
+                );
+            }
+
+            // Verify exact SO(d) isometry on 50 random unit pairs.
+            let probes = lcg_rows(131, 100, d);
+            for pair in probes.chunks_exact(2) {
+                let x = unit(pair[0].clone());
+                let y = unit(pair[1].clone());
+                let rx = cal.apply(&x).expect("apply x");
+                let ry = cal.apply(&y).expect("apply y");
+                let diff = (dot_f32_as_f64(&rx, &ry) - dot_f32_as_f64(&x, &y)).abs();
+                assert!(diff < 1e-5, "isometry violated by {diff}");
+            }
+        }
+
+        // Explicitly interleave the two isoclinic plane pairs as [q0, q2, q1, q3] in a
+        // non-axis-aligned basis so K's columns are already orthogonal with equal singular values,
+        // placing (v0, u0) at indices (0, 2) and (v1, u1) at indices (1, 3).
+        let raw_axes: Vec<Vec<f64>> = lcg_rows(211, 4, d)
+            .into_iter()
+            .map(|row| row.into_iter().map(f64::from).collect())
+            .collect();
+        let q = mgs_cp_basis(&raw_axes, d, MGS_TOL);
+        assert_eq!(q.len(), 4);
+        let (s, c) = 120.0_f64.to_radians().sin_cos();
+        let rot2 = |v: &[f64]| -> Vec<f64> {
+            let mut out = v.to_vec();
+            for p in 0..2 {
+                let a = &q[2 * p];
+                let b = &q[2 * p + 1];
+                let ca = dot_f64(v, a);
+                let cb = dot_f64(v, b);
+                let da = (c - 1.0) * ca - s * cb;
+                let db = s * ca + (c - 1.0) * cb;
+                for i in 0..d {
+                    out[i] += da * a[i] + db * b[i];
+                }
+            }
+            unit_f64(out)
+        };
+        let ordered = [&q[0], &q[2], &q[1], &q[3]];
+        let mut ir = Vec::with_capacity(8);
+        let mut rgb = Vec::with_capacity(8);
+        for _rep in 0..2 {
+            for v in ordered {
+                ir.push(v.iter().map(|&x| x as f32).collect());
+                rgb.push(rot2(v).into_iter().map(|x| x as f32).collect());
+            }
+        }
+        let cal = fit_isometric_with_caps(&ir, &rgb, 90.0_f64.to_radians(), 45.0_f64.to_radians())
+            .expect("interleaved isoclinic fit should succeed");
+        assert!(cal.is_valid(d));
+        let IsometricCalibration::ProcrustesSubspaceV1 { rank, delta, .. } = &cal else {
+            panic!("expected ProcrustesSubspaceV1 for interleaved isoclinic rotation");
+        };
+        let angles = principal_angles_deg(delta, *rank);
+        assert!(
+            angles[0] <= 90.5 && angles[1] <= 90.5 && angles[0] >= 89.0 && angles[1] >= 89.0,
+            "interleaved primary pair wrong: {angles:?}"
+        );
+        for (idx, &ang) in angles.iter().enumerate().skip(2) {
+            assert!(
+                ang <= 45.5,
+                "interleaved secondary angle[{idx}]={ang} exceeded 45.5 deg: {angles:?}"
+            );
+        }
+
+        // Exact axis-interleaved [e0, e2, e1, e3] gives bit-identical column norms in K,
+        // forcing Jacobi's stable sort to return [0, 1, 2, 3] instead of paired columns.
+        let mut ir_tie = vec![vec![0.0f32; d]; 8];
+        let mut rgb_tie = vec![vec![0.0f32; d]; 8];
+        for rep in 0..2 {
+            let base = rep * 4;
+            ir_tie[base][0] = 1.0;
+            rgb_tie[base][0] = c as f32;
+            rgb_tie[base][2] = s as f32;
+
+            ir_tie[base + 1][1] = 1.0;
+            rgb_tie[base + 1][1] = c as f32;
+            rgb_tie[base + 1][3] = s as f32;
+
+            ir_tie[base + 2][2] = 1.0;
+            rgb_tie[base + 2][0] = -s as f32;
+            rgb_tie[base + 2][2] = c as f32;
+
+            ir_tie[base + 3][3] = 1.0;
+            rgb_tie[base + 3][1] = -s as f32;
+            rgb_tie[base + 3][3] = c as f32;
+        }
+        let cal_tie = fit_isometric_with_caps(
+            &ir_tie,
+            &rgb_tie,
+            90.0_f64.to_radians(),
+            45.0_f64.to_radians(),
+        )
+        .expect("axis-interleaved isoclinic fit should succeed");
+        assert!(cal_tie.is_valid(d));
+        let IsometricCalibration::ProcrustesSubspaceV1 { rank, delta, .. } = &cal_tie else {
+            panic!("expected ProcrustesSubspaceV1 for axis-interleaved isoclinic rotation");
+        };
+        let angles_tie = principal_angles_deg(delta, *rank);
+        assert!(
+            angles_tie[0] <= 90.5
+                && angles_tie[1] <= 90.5
+                && angles_tie[0] >= 89.0
+                && angles_tie[1] >= 89.0,
+            "axis-interleaved primary pair wrong: {angles_tie:?}"
+        );
+        for (idx, &ang) in angles_tie.iter().enumerate().skip(2) {
+            assert!(
+                ang <= 45.5,
+                "axis-interleaved secondary angle[{idx}]={ang} exceeded 45.5 deg: {angles_tie:?}"
+            );
         }
     }
 }

@@ -381,7 +381,17 @@ fn scan_tensor_proto(
                 }
             }
             (14, 0) => {
-                data_location = Some(read_varint(&mut buf)?);
+                let loc = read_varint(&mut buf)?;
+                // ONNX TensorProto.DataLocation only defines DEFAULT (0) and
+                // EXTERNAL (1). Rejecting any value > 1 prevents 32-bit
+                // libprotobuf enum truncation differentials such as
+                // `(1u64 << 32) | 1` decoding as EXTERNAL in C++.
+                if loc > 1 {
+                    return Err(OnnxProtoError::new(format!(
+                        "unsupported TensorProto.data_location value {loc}"
+                    )));
+                }
+                data_location = Some(loc);
             }
             _ => skip_wire_value(&mut buf, wire_type)?,
         }
@@ -430,12 +440,16 @@ fn check_proto_depth(depth: usize) -> Result<(), OnnxProtoError> {
 
 fn read_tag(buf: &mut &[u8]) -> Result<(u32, u8), OnnxProtoError> {
     let raw = read_varint(buf)?;
-    let field_num = u32::try_from(raw >> 3)
-        .map_err(|_| OnnxProtoError::new("protobuf field number overflow"))?;
+    // Protobuf wire tags are 32-bit unsigned integers (max field number
+    // `(1 << 29) - 1 = 536_870_911`). Rejecting tags above u32::MAX prevents
+    // 32-bit libprotobuf tag truncation differentials.
+    let tag =
+        u32::try_from(raw).map_err(|_| OnnxProtoError::new("protobuf tag exceeds 32 bits"))?;
+    let field_num = tag >> 3;
     if field_num == 0 {
         return Err(OnnxProtoError::new("protobuf field number 0"));
     }
-    let wire_type = (raw & 0x7) as u8;
+    let wire_type = (tag & 0x7) as u8;
     Ok((field_num, wire_type))
 }
 
@@ -694,6 +708,121 @@ mod tests {
             utf8_msg.len() < 1024,
             "UTF-8 error message must stay bounded (got {} bytes)",
             utf8_msg.len()
+        );
+    }
+
+    #[test]
+    fn rejects_over_32bit_tags_and_invalid_data_location_values() {
+        // Boundary valid 32-bit tag: max protobuf field number (1 << 29) - 1
+        // with wire type 0 (varint) fits in u32::MAX and is skipped cleanly.
+        let mut with_max_field = prepacked_model(b"Gemm", "model.onnx.data", Some("Gemm+1|0;16;0"));
+        let max_valid_field = (1u32 << 29) - 1;
+        pb_varint(u64::from(max_valid_field) << 3, &mut with_max_field);
+        pb_varint(42, &mut with_max_field);
+        assert_eq!(
+            validate_prepacked_onnx_proto(&with_max_field, "model.onnx.data"),
+            Ok(ValidatedOnnxProto {
+                has_matmul_nbits: false
+            })
+        );
+
+        // Top-level 35-bit tag (1 << 32 | valid field tag) must be rejected so
+        // 32-bit libprotobuf tag truncation cannot hide an external_data entry.
+        let mut over32_top = prepacked_model(b"Gemm", "model.onnx.data", Some("Gemm+1|0;16;0"));
+        let truncated_tag = (1u64 << 32) | ((13u64 << 3) | 2);
+        let evil_entry = pb_kv(b"location", b"../evil.data");
+        pb_varint(truncated_tag, &mut over32_top);
+        pb_varint(evil_entry.len() as u64, &mut over32_top);
+        over32_top.extend_from_slice(&evil_entry);
+        let err = validate_prepacked_onnx_proto(&over32_top, "model.onnx.data")
+            .expect_err("35-bit tag must fail");
+        assert!(err.as_str().contains("32 bits"), "{err}");
+        assert!(!onnx_proto_has_matmul_nbits(&over32_top));
+
+        // Same 35-bit tag hidden inside TensorProto (where 32-bit truncation
+        // would decode it as TensorProto.external_data = field 13).
+        let mut smuggled_tensor = Vec::new();
+        pb_bytes_field(
+            13,
+            &pb_kv(b"location", b"model.onnx.data"),
+            &mut smuggled_tensor,
+        );
+        pb_bytes_field(
+            13,
+            &pb_kv(b"prepacked_0", b"Gemm+1|0;16;0"),
+            &mut smuggled_tensor,
+        );
+        pb_varint_field(14, 1, &mut smuggled_tensor);
+        pb_varint(truncated_tag, &mut smuggled_tensor);
+        pb_varint(evil_entry.len() as u64, &mut smuggled_tensor);
+        smuggled_tensor.extend_from_slice(&evil_entry);
+        let mut smuggled_graph = Vec::new();
+        pb_bytes_field(5, &smuggled_tensor, &mut smuggled_graph);
+        let mut smuggled_model = Vec::new();
+        pb_bytes_field(7, &smuggled_graph, &mut smuggled_model);
+        let err = validate_prepacked_onnx_proto(&smuggled_model, "model.onnx.data")
+            .expect_err("35-bit tag inside TensorProto must fail");
+        assert!(err.as_str().contains("32 bits"), "{err}");
+
+        // First field number above 2^29 - 1 (tag = 1 << 32) must also fail.
+        let mut min_over32 = Vec::new();
+        pb_varint(1u64 << 32, &mut min_over32);
+        pb_varint(0, &mut min_over32);
+        assert!(validate_prepacked_onnx_proto(&min_over32, "model.onnx.data").is_err());
+
+        // TensorProto.data_location = (1 << 32) | 1 (truncates to EXTERNAL=1 in
+        // 32-bit libprotobuf) and unknown enum values like 2 must be rejected.
+        for bad_data_location in [(1u64 << 32) | 1, 1u64 << 32, 2, u64::MAX] {
+            let mut bad_tensor = Vec::new();
+            pb_varint_field(14, bad_data_location, &mut bad_tensor);
+            let mut graph = Vec::new();
+            pb_bytes_field(5, &bad_tensor, &mut graph);
+            let mut model = prepacked_model(b"Gemm", "model.onnx.data", Some("Gemm+1|0;16;0"));
+            pb_bytes_field(7, &graph, &mut model);
+            let err = validate_prepacked_onnx_proto(&model, "model.onnx.data")
+                .expect_err("invalid TensorProto.data_location must fail");
+            assert!(
+                err.as_str().contains("data_location"),
+                "bad_data_location={bad_data_location}: {err}"
+            );
+        }
+
+        // Valid DEFAULT (0) data_location on an inline tensor beside a valid
+        // external tensor remains accepted.
+        let mut inline_tensor = Vec::new();
+        pb_varint_field(14, 0, &mut inline_tensor);
+        let mut inline_graph = Vec::new();
+        pb_bytes_field(5, &inline_tensor, &mut inline_graph);
+        let mut valid_with_default =
+            prepacked_model(b"Gemm", "model.onnx.data", Some("Gemm+1|0;16;0"));
+        pb_bytes_field(7, &inline_graph, &mut valid_with_default);
+        assert_eq!(
+            validate_prepacked_onnx_proto(&valid_with_default, "model.onnx.data"),
+            Ok(ValidatedOnnxProto {
+                has_matmul_nbits: false
+            })
+        );
+    }
+
+    #[test]
+    fn checked_in_differential_fuzz_seeds_are_rejected() {
+        let over32_seed =
+            include_bytes!("../../../fuzz/seeds/onnx_proto/malformed_tag_over_32bit.pb");
+        let err = validate_prepacked_onnx_proto(over32_seed, "model.onnx.data")
+            .expect_err("over-32-bit tag fuzz seed must fail");
+        assert!(
+            err.as_str().contains("protobuf tag exceeds 32 bits"),
+            "{err}"
+        );
+
+        let trunc_loc_seed =
+            include_bytes!("../../../fuzz/seeds/onnx_proto/malformed_data_location_truncated.pb");
+        let err = validate_prepacked_onnx_proto(trunc_loc_seed, "model.onnx.data")
+            .expect_err("truncated data_location fuzz seed must fail");
+        assert!(
+            err.as_str()
+                .contains("unsupported TensorProto.data_location value"),
+            "{err}"
         );
     }
 }

@@ -2376,13 +2376,16 @@ impl PreferencesState {
             face_sensor_policy: config::observe_face_sensor_policy(),
             privileged_face_consent: config::privileged_face_consent_visible(),
             enforce_biopolicy: config::enforce_biopolicy_visible(),
-            consent_overridden: std::env::var_os("IRLUME_PRIVILEGED_FACE_CONSENT").is_some(),
-            biopolicy_overridden: std::env::var("IRLUME_ENFORCE_BIOPOLICY").is_ok(),
-            // The effective restriction: the setting, or the legacy
-            // IRLUME_CAMERA_REQUIRE_FIXED=1 gate the camera crate still
-            // honours before authentication.
-            forbid_external_cameras: config::forbid_external_cameras_visible()
-                .map(|forbid| forbid || settings::legacy_camera_require_fixed_env()),
+            consent_overridden: settings::active_env_var(
+                settings::SettingKey::PrivilegedFaceConsent,
+            )
+            .is_some(),
+            biopolicy_overridden: settings::active_env_var(settings::SettingKey::EnforceBiopolicy)
+                .is_some(),
+            // The effective restriction: `forbid_external_cameras_visible()`
+            // already honours `IRLUME_CAMERA_REQUIRE_FIXED=1` first (even when
+            // settings.conf is unreadable).
+            forbid_external_cameras: config::forbid_external_cameras_visible(),
         }
     }
 }
@@ -3480,6 +3483,66 @@ mod tests {
 
         std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_state_observe_matches_settings_snapshot_on_unreadable_and_empty_env() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let _g = super::testenv::lock();
+        let dir = std::env::temp_dir().join(format!("irlume-prefs-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        // Unreadable settings.conf + IRLUME_CAMERA_REQUIRE_FIXED=1 must report
+        // Some(true) in PreferencesState::observe(), agreeing with SettingsSnapshot.
+        std::fs::create_dir(dir.join("settings.conf")).unwrap();
+        std::env::set_var("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+        let prefs = super::PreferencesState::observe();
+        let snap = super::SettingsSnapshot::observe();
+        assert_eq!(prefs.forbid_external_cameras, Some(true));
+        assert_eq!(
+            snap.get(super::settings::SettingKey::ForbidExternalCameras)
+                .unwrap()
+                .effective_value
+                .as_deref(),
+            Some("1")
+        );
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::fs::remove_dir(dir.join("settings.conf")).unwrap();
+
+        // Empty or whitespace-only UTF-8 IRLUME_ENFORCE_BIOPOLICY must not
+        // report biopolicy_overridden and must preserve settings.conf=1.
+        std::fs::write(dir.join("settings.conf"), "enforce_biopolicy=1\n").unwrap();
+        for ignored in ["", "   "] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", ignored);
+            let prefs = super::PreferencesState::observe();
+            assert!(!prefs.biopolicy_overridden, "{ignored:?}");
+            assert_eq!(prefs.enforce_biopolicy, Some(true), "{ignored:?}");
+        }
+
+        // Unrecognized non-empty UTF-8 tokens and corrupted non-UTF-8 env
+        // values mark biopolicy_overridden and fail closed (Some(true)) even
+        // when settings.conf=0.
+        std::fs::write(dir.join("settings.conf"), "enforce_biopolicy=0\n").unwrap();
+        for fail_closed in [
+            std::ffi::OsString::from("enabled"),
+            std::ffi::OsString::from_vec(vec![0xff]),
+        ] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &fail_closed);
+            let prefs = super::PreferencesState::observe();
+            assert!(prefs.biopolicy_overridden, "{fail_closed:?}");
+            assert_eq!(prefs.enforce_biopolicy, Some(true), "{fail_closed:?}");
+        }
+
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
         std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }

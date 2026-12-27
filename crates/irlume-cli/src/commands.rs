@@ -1638,10 +1638,12 @@ pub fn status(args: &[String]) -> ExitCode {
         }
     );
     // External-camera prohibition (opt-in): only `removable: fixed` cameras
-    // may authenticate when on.
+    // may authenticate when on. Prefer the daemon's `PreferencesState`
+    // observation (matching `privileged_face_consent` and `enforce_biopolicy`),
+    // falling back to local observation for older daemons that omit the field.
     println!(
         "  external cams : {}",
-        match irlume_common::config::forbid_external_cameras_visible() {
+        match status_forbid_external_cameras(&preferences) {
             Some(true) => format!("FORBIDDEN {OK} (internal cameras only)"),
             Some(false) => "allowed (default)".to_string(),
             None => "unknown: root-only setting, re-run with sudo".to_string(),
@@ -2441,12 +2443,30 @@ pub fn deps(_args: &[String]) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// `irlume reseal`: safely re-bind the TPM-sealed login password to the CURRENT
-/// PCR state (after a firmware / Secure Boot / kernel update that moved PCR 7).
-/// This is the manual, verified path: you re-enter your login password, so a
-/// stale seal can never be silently overwritten with a typo (the daemon's
-/// automatic reseal only runs in the post-auth session phase for the same
-/// reason). Functionally a re-arm against today's PCRs.
+fn status_forbid_external_cameras(preferences: &irlume_common::PreferencesState) -> Option<bool> {
+    preferences
+        .forbid_external_cameras
+        .or_else(irlume_common::config::forbid_external_cameras_visible)
+}
+
+fn biopolicy_env_override_active() -> bool {
+    irlume_common::settings::active_env_var(irlume_common::settings::SettingKey::EnforceBiopolicy)
+        .is_some()
+}
+
+fn write_biopolicy_locked(val: &str) -> std::io::Result<()> {
+    let _lock = irlume_common::config::lock_exclusive("settings.conf")?;
+    if let irlume_common::config::KvObservation::Unknown(error) =
+        irlume_common::config::observe_kv("settings.conf", "enforce_biopolicy")
+    {
+        return Err(error);
+    }
+    crate::config_cmd::check_strict_security_bool_locked(
+        irlume_common::settings::SettingKey::EnforceBiopolicy,
+    )?;
+    irlume_common::config::write_kv("settings.conf", "enforce_biopolicy", val)
+}
+
 /// `irlume biopolicy <on|off|status>`: toggle the opt-in operation-class gate
 /// (`enforce_biopolicy` in settings.conf). The daemon reads it live per request,
 /// so no restart is needed. Reversible; the password is always the fallback,
@@ -2474,23 +2494,14 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
                 eprintln!("[biopolicy] needs root: sudo irlume biopolicy {v}");
                 return ExitCode::FAILURE;
             }
-            if std::env::var_os("IRLUME_ENFORCE_BIOPOLICY").is_some() {
+            if biopolicy_env_override_active() {
                 eprintln!(
                     "[biopolicy] remove the environment override before changing the saved setting"
                 );
                 return ExitCode::FAILURE;
             }
             let val = if v == "on" { "1" } else { "0" };
-            let update = || -> std::io::Result<()> {
-                let _lock = irlume_common::config::lock_exclusive("settings.conf")?;
-                if let irlume_common::config::KvObservation::Unknown(error) =
-                    irlume_common::config::observe_kv("settings.conf", "enforce_biopolicy")
-                {
-                    return Err(error);
-                }
-                irlume_common::config::write_kv("settings.conf", "enforce_biopolicy", val)
-            };
-            match update() {
+            match write_biopolicy_locked(val) {
                 Ok(()) => {
                     println!(
                         "[biopolicy] operation-class gate {} (takes effect on the next face auth; \
@@ -2512,6 +2523,12 @@ pub fn biopolicy(sub: Option<&str>, _args: &[String]) -> ExitCode {
     }
 }
 
+/// `irlume reseal`: safely re-bind the TPM-sealed login password to the CURRENT
+/// PCR state (after a firmware / Secure Boot / kernel update that moved PCR 7).
+/// This is the manual, verified path: you re-enter your login password, so a
+/// stale seal can never be silently overwritten with a typo (the daemon's
+/// automatic reseal only runs in the post-auth session phase for the same
+/// reason). Functionally a re-arm against today's PCRs.
 pub fn reseal(args: &[String]) -> ExitCode {
     let user = user_arg(args);
     // Only meaningful if already armed (we never auto-arm from here).
@@ -4669,6 +4686,136 @@ mod selinux_tests {
                     !path.contains(manifest_dir),
                     "release candidates must not embed CARGO_MANIFEST_DIR: {path}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::{
+        biopolicy_env_override_active, status_forbid_external_cameras, write_biopolicy_locked,
+    };
+
+    #[test]
+    fn status_forbid_external_cameras_prefers_daemon_preferences_with_local_fallback() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, _scratch) = crate::testenv::scratch("status-extcam");
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_forbid = std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        let prev_fixed = std::env::var_os("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+
+        let base = irlume_common::PreferencesState {
+            face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+            privileged_face_consent: Some(true),
+            enforce_biopolicy: Some(false),
+            consent_overridden: false,
+            biopolicy_overridden: false,
+            forbid_external_cameras: None,
+        };
+
+        // Daemon value wins over local file state in both directions.
+        assert_eq!(
+            status_forbid_external_cameras(&irlume_common::PreferencesState {
+                forbid_external_cameras: Some(true),
+                ..base
+            }),
+            Some(true)
+        );
+        std::fs::write(dir.join("settings.conf"), "forbid_external_cameras=1\n").unwrap();
+        assert_eq!(
+            status_forbid_external_cameras(&irlume_common::PreferencesState {
+                forbid_external_cameras: Some(false),
+                ..base
+            }),
+            Some(false)
+        );
+
+        // Older daemon omitting forbid_external_cameras (None) falls back to local
+        // observation, including the legacy IRLUME_CAMERA_REQUIRE_FIXED=1 gate.
+        assert_eq!(status_forbid_external_cameras(&base), Some(true));
+        std::fs::remove_file(dir.join("settings.conf")).unwrap();
+        std::fs::create_dir(dir.join("settings.conf")).unwrap();
+        assert_eq!(status_forbid_external_cameras(&base), None);
+        std::env::set_var("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+        assert_eq!(status_forbid_external_cameras(&base), Some(true));
+
+        for (var, prev) in [
+            ("IRLUME_CONFIG_DIR", prev_cfg),
+            ("IRLUME_FORBID_EXTERNAL_CAMERAS", prev_forbid),
+            ("IRLUME_CAMERA_REQUIRE_FIXED", prev_fixed),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
+
+    #[test]
+    fn biopolicy_ignores_empty_env_and_refuses_malformed_or_duplicate_settings() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, _scratch) = crate::testenv::scratch("biopolicy-strict");
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+
+        // Empty/whitespace IRLUME_ENFORCE_BIOPOLICY must not falsely block writes,
+        // while explicit values and typos do block.
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        assert!(!biopolicy_env_override_active());
+        for empty in ["", "   "] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", empty);
+            assert!(
+                !biopolicy_env_override_active(),
+                "empty env {empty:?} must not block biopolicy writes"
+            );
+        }
+        for active in ["0", "1", "enabled"] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", active);
+            assert!(
+                biopolicy_env_override_active(),
+                "active env {active:?} must block biopolicy writes"
+            );
+        }
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        // Pre-write strict guard refuses malformed and duplicate lines without
+        // modifying settings.conf.
+        let path = dir.join("settings.conf");
+        for bad in [
+            "enforce_biopolicy: 0\n",
+            "enforce_biopolicy=0\nenforce_biopolicy=1\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let err = write_biopolicy_locked("0")
+                .expect_err("malformed or duplicate enforce_biopolicy must be refused");
+            assert!(err.to_string().contains("enforce_biopolicy"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+
+        // Valid file updates cleanly.
+        std::fs::write(&path, "enforce_biopolicy=1\n").unwrap();
+        write_biopolicy_locked("0").expect("valid enforce_biopolicy updates");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "enforce_biopolicy=0\n"
+        );
+
+        for (var, prev) in [
+            ("IRLUME_CONFIG_DIR", prev_cfg),
+            ("IRLUME_ENFORCE_BIOPOLICY", prev_bio),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
             }
         }
     }

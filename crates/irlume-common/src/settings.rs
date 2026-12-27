@@ -1091,14 +1091,18 @@ fn read_env_raw(key: SettingKey) -> Option<OsString> {
         SettingKey::IrFaceRoiProactive => std::env::var_os("IRLUME_IR_FACE_ROI_PROACTIVE"),
         SettingKey::IrZoomReset => std::env::var_os("IRLUME_IR_ZOOM_RESET"),
         SettingKey::IrAmbientSubtract => std::env::var_os("IRLUME_IR_AMBIENT_SUBTRACT"),
-        SettingKey::ForbidExternalCameras => std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS"),
+        SettingKey::ForbidExternalCameras => {
+            crate::client::secure_env("IRLUME_FORBID_EXTERNAL_CAMERAS")
+        }
         SettingKey::IgnoreLidState => std::env::var_os("IRLUME_IGNORE_LID_STATE"),
         SettingKey::ParallelStreamStart => std::env::var_os("IRLUME_PARALLEL_STREAM_START"),
         SettingKey::FaceSensorPolicy => None,
-        SettingKey::PrivilegedFaceConsent => std::env::var_os("IRLUME_PRIVILEGED_FACE_CONSENT"),
-        SettingKey::EnforceBiopolicy => std::env::var_os("IRLUME_ENFORCE_BIOPOLICY"),
+        SettingKey::PrivilegedFaceConsent => {
+            crate::client::secure_env("IRLUME_PRIVILEGED_FACE_CONSENT")
+        }
+        SettingKey::EnforceBiopolicy => crate::client::secure_env("IRLUME_ENFORCE_BIOPOLICY"),
         SettingKey::PrivilegedGroupedPadEvidence => {
-            std::env::var_os("IRLUME_PRIVILEGED_GROUPED_PAD")
+            crate::client::secure_env("IRLUME_PRIVILEGED_GROUPED_PAD")
         }
         SettingKey::AllowExternalSplitCameras => None,
         SettingKey::GraceMs => std::env::var_os("IRLUME_GRACE_MS"),
@@ -1109,7 +1113,7 @@ fn read_env_raw(key: SettingKey) -> Option<OsString> {
 /// Whether the legacy `IRLUME_CAMERA_REQUIRE_FIXED=1` gate is active in this process.
 #[must_use]
 pub fn legacy_camera_require_fixed_env() -> bool {
-    std::env::var_os("IRLUME_CAMERA_REQUIRE_FIXED").is_some_and(|v| v == "1")
+    crate::client::secure_env("IRLUME_CAMERA_REQUIRE_FIXED").is_some_and(|v| v == "1")
 }
 
 /// Name of the `IRLUME_*` environment variable currently overriding `key` in
@@ -1121,14 +1125,26 @@ pub fn active_env_var(key: SettingKey) -> Option<&'static str> {
             if legacy_camera_require_fixed_env() {
                 Some("IRLUME_CAMERA_REQUIRE_FIXED")
             } else {
-                std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS")
-                    .ok()
-                    .map(|_| "IRLUME_FORBID_EXTERNAL_CAMERAS")
+                match config::parse_hardening_bool_env(crate::client::secure_env(
+                    "IRLUME_FORBID_EXTERNAL_CAMERAS",
+                )) {
+                    config::HardeningBoolEnv::Unset => None,
+                    config::HardeningBoolEnv::Valid(_)
+                    | config::HardeningBoolEnv::InvalidFailClosed => {
+                        Some("IRLUME_FORBID_EXTERNAL_CAMERAS")
+                    }
+                }
             }
         }
-        SettingKey::EnforceBiopolicy => std::env::var("IRLUME_ENFORCE_BIOPOLICY")
-            .ok()
-            .map(|_| "IRLUME_ENFORCE_BIOPOLICY"),
+        SettingKey::EnforceBiopolicy => {
+            match config::parse_hardening_bool_env(crate::client::secure_env(
+                "IRLUME_ENFORCE_BIOPOLICY",
+            )) {
+                config::HardeningBoolEnv::Unset => None,
+                config::HardeningBoolEnv::Valid(_)
+                | config::HardeningBoolEnv::InvalidFailClosed => Some("IRLUME_ENFORCE_BIOPOLICY"),
+            }
+        }
         _ => read_env_raw(key).and_then(|_| key.def().env_var),
     }
 }
@@ -1241,6 +1257,20 @@ fn inspect_bool_file(file: &FileSnapshot, name: &str, empty_is_invalid: bool) ->
     }
 }
 
+fn inspect_strict_bool_file(file: &FileSnapshot, name: &str) -> ParsedFileValue {
+    match file {
+        FileSnapshot::Absent => ParsedFileValue::Absent,
+        FileSnapshot::Unreadable => ParsedFileValue::Unreadable,
+        FileSnapshot::Readable(text) => match config::parse_strict_bool_setting(text, name) {
+            config::StrictBoolFile::Absent => ParsedFileValue::Absent,
+            config::StrictBoolFile::Valid(true) => ParsedFileValue::Valid("1".to_owned()),
+            config::StrictBoolFile::Valid(false) => ParsedFileValue::Valid("0".to_owned()),
+            config::StrictBoolFile::Invalid => ParsedFileValue::Invalid,
+            config::StrictBoolFile::Unreadable => ParsedFileValue::Unreadable,
+        },
+    }
+}
+
 fn base_observation(def: &'static SettingDef) -> SettingObservation {
     SettingObservation {
         key: def.name.to_owned(),
@@ -1339,20 +1369,31 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
             }
         }
 
-        // Default-off biopolicy gate: non-UTF-8 env values are ignored so they
-        // fall through to settings.conf rather than silently dropping hardening.
+        // Default-off biopolicy gate: empty/whitespace UTF-8 env values fall
+        // through to settings.conf so saved hardening cannot be downgraded;
+        // non-UTF-8 or unrecognized non-empty env tokens, malformed/duplicated
+        // lines, and unreadable settings.conf all fail closed.
         SettingKey::EnforceBiopolicy => {
-            let file_val = inspect_bool_file(file, def.name, false);
+            let file_val = inspect_strict_bool_file(file, def.name);
             obs.file_value = file_val.as_valid();
             obs.file_invalid = file_val.is_invalid();
-            if let Ok(raw) = std::env::var("IRLUME_ENFORCE_BIOPOLICY") {
-                obs.env_overridden = true;
-                obs.active_env_var = def.env_var.map(str::to_owned);
-                obs.source = SettingSource::EnvOverride;
-                let enabled = config::truthy(&raw);
-                obs.effective_value = Some(if enabled { "1" } else { "0" }.to_owned());
-            } else {
-                match file_val {
+            match config::parse_hardening_bool_env(crate::client::secure_env(
+                "IRLUME_ENFORCE_BIOPOLICY",
+            )) {
+                config::HardeningBoolEnv::Valid(enabled) => {
+                    obs.env_overridden = true;
+                    obs.active_env_var = def.env_var.map(str::to_owned);
+                    obs.source = SettingSource::EnvOverride;
+                    obs.effective_value = Some(if enabled { "1" } else { "0" }.to_owned());
+                }
+                config::HardeningBoolEnv::InvalidFailClosed => {
+                    obs.env_overridden = true;
+                    obs.active_env_var = def.env_var.map(str::to_owned);
+                    obs.source = SettingSource::EnvOverride;
+                    obs.effective_value = Some("1".to_owned());
+                    obs.fail_closed = true;
+                }
+                config::HardeningBoolEnv::Unset => match file_val {
                     ParsedFileValue::Valid(v) => {
                         obs.source = SettingSource::File;
                         obs.effective_value = Some(v);
@@ -1363,20 +1404,24 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
                     }
                     ParsedFileValue::Invalid => {
                         obs.source = SettingSource::Invalid;
-                        obs.effective_value = Some("0".to_owned());
+                        obs.effective_value = Some("1".to_owned());
+                        obs.fail_closed = true;
                     }
                     ParsedFileValue::Unreadable => {
                         obs.source = SettingSource::Unreadable;
+                        obs.fail_closed = true;
                     }
-                }
+                },
             }
         }
 
         // Default-off external-camera prohibition with legacy IRLUME_CAMERA_REQUIRE_FIXED=1.
-        // Non-UTF-8 IRLUME_FORBID_EXTERNAL_CAMERAS falls through to settings.conf so
-        // saved hardening cannot be silently downgraded; unreadable settings.conf fails closed.
+        // Empty/whitespace UTF-8 IRLUME_FORBID_EXTERNAL_CAMERAS falls through
+        // to settings.conf so saved hardening cannot be silently downgraded;
+        // non-UTF-8 or unrecognized non-empty env tokens, malformed/duplicated
+        // lines, and unreadable settings.conf fail closed.
         SettingKey::ForbidExternalCameras => {
-            let file_val = inspect_bool_file(file, def.name, false);
+            let file_val = inspect_strict_bool_file(file, def.name);
             obs.file_value = file_val.as_valid();
             obs.file_invalid = file_val.is_invalid();
             if legacy_camera_require_fixed_env() {
@@ -1384,30 +1429,42 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
                 obs.active_env_var = Some("IRLUME_CAMERA_REQUIRE_FIXED".to_owned());
                 obs.source = SettingSource::EnvOverride;
                 obs.effective_value = Some("1".to_owned());
-            } else if let Ok(raw) = std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS") {
-                obs.env_overridden = true;
-                obs.active_env_var = def.env_var.map(str::to_owned);
-                obs.source = SettingSource::EnvOverride;
-                let enabled = config::truthy(&raw);
-                obs.effective_value = Some(if enabled { "1" } else { "0" }.to_owned());
             } else {
-                match file_val {
-                    ParsedFileValue::Valid(v) => {
-                        obs.source = SettingSource::File;
-                        obs.effective_value = Some(v);
+                match config::parse_hardening_bool_env(crate::client::secure_env(
+                    "IRLUME_FORBID_EXTERNAL_CAMERAS",
+                )) {
+                    config::HardeningBoolEnv::Valid(enabled) => {
+                        obs.env_overridden = true;
+                        obs.active_env_var = def.env_var.map(str::to_owned);
+                        obs.source = SettingSource::EnvOverride;
+                        obs.effective_value = Some(if enabled { "1" } else { "0" }.to_owned());
                     }
-                    ParsedFileValue::Absent => {
-                        obs.source = SettingSource::Default;
-                        obs.effective_value = Some("0".to_owned());
-                    }
-                    ParsedFileValue::Invalid => {
-                        obs.source = SettingSource::Invalid;
-                        obs.effective_value = Some("0".to_owned());
-                    }
-                    ParsedFileValue::Unreadable => {
-                        obs.source = SettingSource::Unreadable;
+                    config::HardeningBoolEnv::InvalidFailClosed => {
+                        obs.env_overridden = true;
+                        obs.active_env_var = def.env_var.map(str::to_owned);
+                        obs.source = SettingSource::EnvOverride;
+                        obs.effective_value = Some("1".to_owned());
                         obs.fail_closed = true;
                     }
+                    config::HardeningBoolEnv::Unset => match file_val {
+                        ParsedFileValue::Valid(v) => {
+                            obs.source = SettingSource::File;
+                            obs.effective_value = Some(v);
+                        }
+                        ParsedFileValue::Absent => {
+                            obs.source = SettingSource::Default;
+                            obs.effective_value = Some("0".to_owned());
+                        }
+                        ParsedFileValue::Invalid => {
+                            obs.source = SettingSource::Invalid;
+                            obs.effective_value = Some("1".to_owned());
+                            obs.fail_closed = true;
+                        }
+                        ParsedFileValue::Unreadable => {
+                            obs.source = SettingSource::Unreadable;
+                            obs.fail_closed = true;
+                        }
+                    },
                 }
             }
         }
@@ -1623,9 +1680,9 @@ fn observe_key_from_snapshot(key: SettingKey, file: &FileSnapshot) -> SettingObs
             },
         },
 
-        // Fail-closed privileged consent (defaults on; invalid/unreadable keeps confirmation).
+        // Fail-closed privileged consent (defaults on; invalid/duplicated/unreadable keeps confirmation).
         SettingKey::PrivilegedFaceConsent => {
-            let file_val = inspect_bool_file(file, def.name, false);
+            let file_val = inspect_strict_bool_file(file, def.name);
             obs.file_value = file_val.as_valid();
             obs.file_invalid = file_val.is_invalid();
             if let Some(raw) = read_env_raw(key) {
@@ -2194,10 +2251,17 @@ pub fn model_cache_enabled() -> bool {
 }
 
 /// Whether opt-in biopolicy operation-class gating is enabled.
-/// Precedence: `IRLUME_ENFORCE_BIOPOLICY` > `settings.conf` `enforce_biopolicy` > `false`.
+///
+/// Precedence: `IRLUME_ENFORCE_BIOPOLICY` > `settings.conf`
+/// `enforce_biopolicy` > `false` when the file or key is absent. Fails closed
+/// (`true`) when `settings.conf` exists (or traverses a dangling symlink) and
+/// cannot be read with no effective environment override, when the key is
+/// malformed or duplicated in `settings.conf`, or when the environment
+/// variable carries a non-UTF-8 or unrecognized non-empty token, matching
+/// [`forbid_external_cameras_enabled`] and [`SettingsSnapshot`].
 #[must_use]
 pub fn enforce_biopolicy_enabled() -> bool {
-    config::enforce_biopolicy_visible().unwrap_or(false)
+    config::enforce_biopolicy_visible().unwrap_or(true)
 }
 
 /// Whether face authentication is restricted to cameras the kernel reports as
@@ -2211,9 +2275,6 @@ pub fn enforce_biopolicy_enabled() -> bool {
 /// `irlume-auth` and [`SettingsSnapshot`].
 #[must_use]
 pub fn forbid_external_cameras_enabled() -> bool {
-    if legacy_camera_require_fixed_env() {
-        return true;
-    }
     config::forbid_external_cameras_visible().unwrap_or(true)
 }
 
@@ -2653,7 +2714,7 @@ mod tests {
                 .fail_closed
         );
         assert!(
-            !unread
+            unread
                 .get(SettingKey::EnforceBiopolicy)
                 .unwrap()
                 .fail_closed
@@ -2702,9 +2763,9 @@ mod tests {
         assert_eq!(config::forbid_external_cameras_visible(), Some(true));
         assert_eq!(config::enforce_biopolicy_visible(), Some(true));
 
-        // Non-UTF-8 env var on hardening keys must NOT silently downgrade saved
-        // settings.conf=1; runtime, *_visible(), and SettingsSnapshot all fall
-        // through to settings.conf identically.
+        // Non-UTF-8 env var on hardening keys fails closed (`true`) without
+        // ever downgrading saved settings.conf=1; runtime, *_visible(),
+        // active_env_var(), and SettingsSnapshot all agree.
         let bad_os = OsString::from_vec(vec![0xff]);
         std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", &bad_os);
         std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &bad_os);
@@ -2712,21 +2773,45 @@ mod tests {
         assert!(enforce_biopolicy_enabled());
         assert_eq!(config::forbid_external_cameras_visible(), Some(true));
         assert_eq!(config::enforce_biopolicy_visible(), Some(true));
-        assert_eq!(active_env_var(SettingKey::ForbidExternalCameras), None);
-        assert_eq!(active_env_var(SettingKey::EnforceBiopolicy), None);
+        assert_eq!(
+            active_env_var(SettingKey::ForbidExternalCameras),
+            Some("IRLUME_FORBID_EXTERNAL_CAMERAS")
+        );
+        assert_eq!(
+            active_env_var(SettingKey::EnforceBiopolicy),
+            Some("IRLUME_ENFORCE_BIOPOLICY")
+        );
         let non_utf8_snap = SettingsSnapshot::observe();
         let forbid_obs = non_utf8_snap
             .get(SettingKey::ForbidExternalCameras)
             .unwrap();
-        assert_eq!(forbid_obs.source, SettingSource::File);
-        assert!(!forbid_obs.env_overridden);
+        assert_eq!(forbid_obs.source, SettingSource::EnvOverride);
+        assert!(forbid_obs.env_overridden);
+        assert!(forbid_obs.fail_closed);
         assert_eq!(forbid_obs.effective_value.as_deref(), Some("1"));
         assert_eq!(forbid_obs.file_value.as_deref(), Some("1"));
         let bio_obs = non_utf8_snap.get(SettingKey::EnforceBiopolicy).unwrap();
-        assert_eq!(bio_obs.source, SettingSource::File);
-        assert!(!bio_obs.env_overridden);
+        assert_eq!(bio_obs.source, SettingSource::EnvOverride);
+        assert!(bio_obs.env_overridden);
+        assert!(bio_obs.fail_closed);
         assert_eq!(bio_obs.effective_value.as_deref(), Some("1"));
         assert_eq!(bio_obs.file_value.as_deref(), Some("1"));
+
+        // Non-UTF-8 env var also fails closed when settings.conf is off/absent.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "forbid_external_cameras=0\nenforce_biopolicy=0\n",
+        )
+        .unwrap();
+        assert!(forbid_external_cameras_enabled());
+        assert!(enforce_biopolicy_enabled());
+        assert_eq!(config::forbid_external_cameras_visible(), Some(true));
+        assert_eq!(config::enforce_biopolicy_visible(), Some(true));
+        std::fs::write(
+            dir.join("settings.conf"),
+            "forbid_external_cameras=yes\nenforce_biopolicy=YES\n",
+        )
+        .unwrap();
 
         // Explicit UTF-8 "0" still overrides settings.conf=1 cleanly.
         std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
@@ -2739,6 +2824,7 @@ mod tests {
         // Legacy IRLUME_CAMERA_REQUIRE_FIXED=1 overrides even an explicit falsy primary env var.
         std::env::set_var("IRLUME_CAMERA_REQUIRE_FIXED", "1");
         assert!(forbid_external_cameras_enabled());
+        assert_eq!(config::forbid_external_cameras_visible(), Some(true));
         let legacy_snap = SettingsSnapshot::observe();
         let legacy_obs = legacy_snap.get(SettingKey::ForbidExternalCameras).unwrap();
         assert_eq!(
@@ -2750,12 +2836,12 @@ mod tests {
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
         std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
 
-        // Unreadable settings.conf (directory): forbid_external_cameras fails closed (true),
-        // enforce_biopolicy stays off (false), and snapshot fail_closed flags match both.
+        // Unreadable settings.conf (directory): both forbid_external_cameras and
+        // enforce_biopolicy fail closed (true), and snapshot fail_closed flags match.
         std::fs::remove_file(dir.join("settings.conf")).unwrap();
         std::fs::create_dir(dir.join("settings.conf")).unwrap();
         assert!(forbid_external_cameras_enabled());
-        assert!(!enforce_biopolicy_enabled());
+        assert!(enforce_biopolicy_enabled());
         assert_eq!(config::forbid_external_cameras_visible(), None);
         assert_eq!(config::enforce_biopolicy_visible(), None);
         let unread_snap = SettingsSnapshot::observe();
@@ -2766,11 +2852,113 @@ mod tests {
                 .fail_closed
         );
         assert!(
-            !unread_snap
+            unread_snap
                 .get(SettingKey::EnforceBiopolicy)
                 .unwrap()
                 .fail_closed
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_policy_hardening_env_typos_empty_duplicates_and_unreadable_parity() {
+        let _g = testenv::lock();
+        let dir = temp_config_dir("sec-policy-hardening");
+        let _env = SettingsEnvGuard::clear_all(&dir);
+
+        // Duplicate keys in settings.conf fail closed across all three security
+        // policy boolean keys in both runtime readers and SettingsSnapshot.
+        std::fs::write(
+            dir.join("settings.conf"),
+            concat!(
+                "enforce_biopolicy=0\n",
+                "enforce_biopolicy=1\n",
+                "forbid_external_cameras=0\n",
+                "forbid_external_cameras=1\n",
+                "privileged_face_consent=0\n",
+                "privileged_face_consent=1\n",
+            ),
+        )
+        .unwrap();
+        assert!(enforce_biopolicy_enabled());
+        assert!(forbid_external_cameras_enabled());
+        assert!(config::privileged_face_consent_required());
+        let dup_snap = SettingsSnapshot::observe();
+        for key in [
+            SettingKey::EnforceBiopolicy,
+            SettingKey::ForbidExternalCameras,
+            SettingKey::PrivilegedFaceConsent,
+        ] {
+            let obs = dup_snap.get(key).unwrap();
+            assert_eq!(obs.source, SettingSource::Invalid, "{key:?}");
+            assert!(obs.file_invalid, "{key:?}");
+            assert!(obs.fail_closed, "{key:?}");
+            assert_eq!(obs.effective_value.as_deref(), Some("1"), "{key:?}");
+        }
+
+        // Empty / whitespace env vars on enforce_biopolicy and
+        // forbid_external_cameras do not override or downgrade settings.conf=1.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "enforce_biopolicy=1\nforbid_external_cameras=1\n",
+        )
+        .unwrap();
+        for empty in ["", "   "] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", empty);
+            std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", empty);
+            assert!(enforce_biopolicy_enabled());
+            assert!(forbid_external_cameras_enabled());
+            assert_eq!(active_env_var(SettingKey::EnforceBiopolicy), None);
+            assert_eq!(active_env_var(SettingKey::ForbidExternalCameras), None);
+            let snap = SettingsSnapshot::observe();
+            for key in [
+                SettingKey::EnforceBiopolicy,
+                SettingKey::ForbidExternalCameras,
+            ] {
+                let obs = snap.get(key).unwrap();
+                assert!(!obs.env_overridden, "{key:?} with {empty:?}");
+                assert_eq!(obs.active_env_var, None, "{key:?} with {empty:?}");
+                assert_eq!(obs.source, SettingSource::File, "{key:?} with {empty:?}");
+                assert_eq!(obs.effective_value.as_deref(), Some("1"));
+                assert!(!obs.fail_closed);
+            }
+        }
+
+        // Unrecognized non-empty UTF-8 env typos fail closed even over settings.conf=0.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "enforce_biopolicy=0\nforbid_external_cameras=0\n",
+        )
+        .unwrap();
+        for typo in ["enabled", "on_please", "2"] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", typo);
+            std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", typo);
+            assert!(enforce_biopolicy_enabled(), "{typo:?}");
+            assert!(forbid_external_cameras_enabled(), "{typo:?}");
+            assert_eq!(
+                active_env_var(SettingKey::EnforceBiopolicy),
+                Some("IRLUME_ENFORCE_BIOPOLICY")
+            );
+            assert_eq!(
+                active_env_var(SettingKey::ForbidExternalCameras),
+                Some("IRLUME_FORBID_EXTERNAL_CAMERAS")
+            );
+            let snap = SettingsSnapshot::observe();
+            for key in [
+                SettingKey::EnforceBiopolicy,
+                SettingKey::ForbidExternalCameras,
+            ] {
+                let obs = snap.get(key).unwrap();
+                assert!(obs.env_overridden, "{key:?} with {typo:?}");
+                assert_eq!(obs.source, SettingSource::EnvOverride);
+                assert_eq!(obs.effective_value.as_deref(), Some("1"));
+                assert!(
+                    obs.fail_closed,
+                    "{key:?} with {typo:?} must mark fail_closed"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2800,7 +2988,7 @@ mod tests {
         assert!(!config::privileged_grouped_pad_evidence_enabled());
         assert!(config::privileged_face_consent_required());
         assert!(forbid_external_cameras_enabled());
-        assert!(!enforce_biopolicy_enabled());
+        assert!(enforce_biopolicy_enabled());
 
         let snap = SettingsSnapshot::observe();
         assert_eq!(snap.file_state, SettingsFileState::Unreadable);
@@ -2810,6 +2998,7 @@ mod tests {
             SettingKey::PrivilegedFaceConsent,
             SettingKey::PrivilegedGroupedPadEvidence,
             SettingKey::ForbidExternalCameras,
+            SettingKey::EnforceBiopolicy,
         ] {
             let obs = snap.get(key).unwrap();
             assert_eq!(obs.source, SettingSource::Unreadable, "{key:?}");

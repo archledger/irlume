@@ -395,7 +395,10 @@ pub fn read_split() -> SplitReadState {
 #[must_use]
 pub fn read_camera_selection() -> CameraSelectionSnapshot {
     read_camera_selection_with(config::observe_camera_conf, |generation| {
-        std::fs::read(generation_dir().join(generation_name(generation)))
+        config::read_regular_file_bytes(
+            &generation_dir().join(generation_name(generation)),
+            split_schema::MAX_FILE_BYTES,
+        )
     })
 }
 
@@ -1430,6 +1433,39 @@ mod tests {
             vec![1, 3],
             "5 is an orphan above the reference, 1 may be the predecessor"
         );
+        drop(env);
+    }
+
+    #[test]
+    fn oversized_or_non_regular_generation_file_is_unreadable_without_blocking() {
+        let env = env();
+        let published = publish_split(&[record("a:1", "b:2")], None).expect("publication");
+        let gen_path = env
+            .dir
+            .join(GENERATION_DIR)
+            .join(generation_name(published.generation));
+
+        // Oversized generation file (> MAX_FILE_BYTES) is rejected as Unreadable
+        // before hashing or allocating unbounded memory.
+        let oversized = vec![b'#'; split_schema::MAX_FILE_BYTES + 1];
+        std::fs::write(&gen_path, &oversized).unwrap();
+        assert_eq!(read_split(), SplitReadState::Unreadable);
+
+        // A FIFO at the generation path must fail immediately as Unreadable
+        // without blocking on a missing writer.
+        std::fs::remove_file(&gen_path).unwrap();
+        let c_fifo = std::ffi::CString::new(gen_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in the private test dir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_split());
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read_split must not block on a FIFO generation file");
+        assert_eq!(got, SplitReadState::Unreadable);
+
         drop(env);
     }
 }

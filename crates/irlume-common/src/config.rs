@@ -253,7 +253,7 @@ pub fn allow_external_split_cameras() -> bool {
 }
 
 fn config_root() -> PathBuf {
-    std::env::var_os("IRLUME_CONFIG_DIR")
+    crate::client::secure_env("IRLUME_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(CONFIG_ROOT))
 }
@@ -432,9 +432,15 @@ fn warn_unreadable(file: &str, ignored: &str, e: &std::io::Error) {
 /// what makes the group whole. See [`read_camera_pin`].
 pub fn read_kvs(file: &str, keys: &[&str]) -> Vec<Option<String>> {
     let mut out = vec![None; keys.len()];
-    let text = match std::fs::read_to_string(config_path(file)) {
+    let path = config_path(file);
+    let text = match read_regular_file(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !no_dangling_link_on(&path) {
+                warn_unreadable(file, &format!("keys {}", keys.join(", ")), &e);
+            }
+            return out;
+        }
         Err(e) => {
             warn_unreadable(file, &format!("keys {}", keys.join(", ")), &e);
             return out;
@@ -500,15 +506,25 @@ fn apply_kv_updates(existing: &str, updates: &[(&str, &str)]) -> String {
     out
 }
 
-/// Read `path` as text only when it is a regular file. It is opened
-/// non-blocking, so a FIFO without a writer answers at once instead of
+/// Maximum size of a `key=value` config file accepted by [`read_regular_file`],
+/// in bytes (64 KiB). Matches `split_schema::MAX_FILE_BYTES`.
+pub(crate) const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
+
+/// Read `path` as raw bytes only when it is a regular file of at most
+/// `max_bytes`.
+///
+/// Opened non-blocking so a FIFO without a writer answers at once instead of
 /// blocking the reader (irlumed at start, before any camera is chosen); a
-/// directory keeps `IsADirectory`, and any other file that is not a regular
-/// one is refused with `InvalidInput`.
-pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<String> {
+/// directory keeps `IsADirectory`, any other non-regular file is refused with
+/// `InvalidInput`, and a file larger than `max_bytes` is refused with
+/// `InvalidData` without allocating past `max_bytes + 1`.
+pub(crate) fn read_regular_file_bytes(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -525,9 +541,30 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<Strin
             "not a regular file",
         ));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("config file exceeds {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("config file exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read `path` as UTF-8 text only when it is a regular file of at most
+/// [`MAX_CONFIG_FILE_BYTES`] bytes. See [`read_regular_file_bytes`].
+pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = read_regular_file_bytes(path, MAX_CONFIG_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Longest key a config writer accepts, in bytes.
@@ -1416,6 +1453,80 @@ pub fn truthy(v: &str) -> bool {
     )
 }
 
+/// Observed state of a strict boolean security-policy key in `settings.conf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrictBoolFile {
+    /// File or key genuinely absent.
+    Absent,
+    /// Single well-formed boolean line (`truthy` -> `true`, `falsy` -> `false`).
+    Valid(bool),
+    /// Malformed, empty, unrecognized, or duplicated line naming the key.
+    Invalid,
+    /// `settings.conf` exists (or traverses a dangling symlink) and cannot be read.
+    Unreadable,
+}
+
+/// Parse one strict boolean security-policy key from a single `settings.conf`
+/// snapshot, rejecting malformed, empty, unrecognized, and duplicate lines.
+pub(crate) fn parse_strict_bool_setting(text: &str, key: &str) -> StrictBoolFile {
+    match strict_setting(text, key) {
+        Ok(None) => StrictBoolFile::Absent,
+        Ok(Some(v)) if truthy(v) => StrictBoolFile::Valid(true),
+        Ok(Some(v)) if falsy(v) => StrictBoolFile::Valid(false),
+        Ok(Some(_)) | Err(()) => StrictBoolFile::Invalid,
+    }
+}
+
+fn observe_strict_bool_setting(key: &str) -> StrictBoolFile {
+    let path = config_path(SETTINGS_CONF);
+    let text = match read_regular_file(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if no_dangling_link_on(&path) {
+                StrictBoolFile::Absent
+            } else {
+                StrictBoolFile::Unreadable
+            };
+        }
+        Err(_) => return StrictBoolFile::Unreadable,
+    };
+    parse_strict_bool_setting(&text, key)
+}
+
+/// Parsed state of a hardening boolean environment override
+/// (`IRLUME_ENFORCE_BIOPOLICY` or `IRLUME_FORBID_EXTERNAL_CAMERAS`).
+///
+/// Unset and empty/whitespace-only UTF-8 values are ignored so they fall
+/// through to `settings.conf` instead of silently disabling saved hardening.
+/// Any other set value is active: explicit [`falsy`] disables, explicit
+/// [`truthy`] enables, and any non-UTF-8 or unrecognized token fails closed
+/// (`true`) so typos or corrupted environment values cannot weaken hardening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardeningBoolEnv {
+    Unset,
+    Valid(bool),
+    InvalidFailClosed,
+}
+
+pub(crate) fn parse_hardening_bool_env(raw: Option<std::ffi::OsString>) -> HardeningBoolEnv {
+    let Some(raw) = raw else {
+        return HardeningBoolEnv::Unset;
+    };
+    let Some(text) = raw.to_str() else {
+        return HardeningBoolEnv::InvalidFailClosed;
+    };
+    if text.trim().is_empty() {
+        return HardeningBoolEnv::Unset;
+    }
+    if falsy(text) {
+        HardeningBoolEnv::Valid(false)
+    } else if truthy(text) {
+        HardeningBoolEnv::Valid(true)
+    } else {
+        HardeningBoolEnv::InvalidFailClosed
+    }
+}
+
 /// Whether the operation-class gate (`enforce_biopolicy`) is on, or `None` when
 /// settings.conf exists and this process may not read it.
 ///
@@ -1423,19 +1534,28 @@ pub fn truthy(v: &str) -> bool {
 /// root-only, so an unprivileged `irlume status` cannot tell "key absent" (off,
 /// the default) from "key set to on". Printing "off (default)" in that case
 /// reports a guessed security state as a fact, which is what this returns None
-/// to prevent.
+/// to prevent. Malformed, empty, unrecognized, or duplicated lines in
+/// `settings.conf` and non-UTF-8 or unrecognized non-empty environment values
+/// fail closed (`Some(true)`); empty/whitespace UTF-8 environment values fall
+/// through to `settings.conf` instead of downgrading saved hardening.
 pub fn enforce_biopolicy_visible() -> Option<bool> {
     // Must agree with `settings::enforce_biopolicy_enabled()` and `SettingsSnapshot`:
-    // non-UTF-8 environment values are ignored so they fall through to
-    // `settings.conf` instead of silently disabling a saved hardening gate.
-    if let Ok(v) = std::env::var("IRLUME_ENFORCE_BIOPOLICY") {
-        return Some(truthy(&v));
+    // read through `secure_env` so setuid callers cannot spoof policy, ignore
+    // empty/whitespace UTF-8 values so they fall through to `settings.conf`,
+    // and fail closed on non-UTF-8/unrecognized env tokens or malformed/duplicate
+    // file lines.
+    match parse_hardening_bool_env(crate::client::secure_env("IRLUME_ENFORCE_BIOPOLICY")) {
+        HardeningBoolEnv::Valid(v) => return Some(v),
+        HardeningBoolEnv::InvalidFailClosed => return Some(true),
+        HardeningBoolEnv::Unset => {}
     }
-    match observe_kv("settings.conf", "enforce_biopolicy") {
-        KvObservation::Value(v) => Some(truthy(&v)),
+    match observe_strict_bool_setting("enforce_biopolicy") {
+        StrictBoolFile::Valid(v) => Some(v),
         // No file, or no key in it, is unambiguous: the default is off.
-        KvObservation::Absent => Some(false),
-        KvObservation::Unknown(_) => None,
+        StrictBoolFile::Absent => Some(false),
+        // Malformed, empty, unrecognized, or duplicated lines fail closed.
+        StrictBoolFile::Invalid => Some(true),
+        StrictBoolFile::Unreadable => None,
     }
 }
 
@@ -1444,18 +1564,28 @@ pub fn enforce_biopolicy_visible() -> Option<bool> {
 ///
 /// The policy twin of Windows' `ShouldForbidExternalCameras` (hardened after
 /// CVE-2021-34466): with the key set, only cameras the kernel reports as
-/// `removable: fixed` may authenticate. Mirrors [`enforce_biopolicy_visible`]:
-/// same truthy set, non-UTF-8 env values fall through to `settings.conf` rather
-/// than downgrading saved hardening, and Absent means the default (off,
-/// external Hello cameras work).
+/// `removable: fixed` may authenticate. Honours the legacy
+/// `IRLUME_CAMERA_REQUIRE_FIXED=1` gate first (returning `Some(true)` even
+/// when `settings.conf` is unreadable or `IRLUME_FORBID_EXTERNAL_CAMERAS=0`),
+/// then mirrors [`enforce_biopolicy_visible`]: read through `secure_env`,
+/// empty/whitespace UTF-8 env values fall through to `settings.conf`,
+/// non-UTF-8 or unrecognized env tokens and malformed/duplicated lines fail
+/// closed (`Some(true)`), and Absent means the default (off, external Hello
+/// cameras work).
 pub fn forbid_external_cameras_visible() -> Option<bool> {
-    if let Ok(v) = std::env::var("IRLUME_FORBID_EXTERNAL_CAMERAS") {
-        return Some(truthy(&v));
+    if crate::settings::legacy_camera_require_fixed_env() {
+        return Some(true);
     }
-    match observe_kv("settings.conf", "forbid_external_cameras") {
-        KvObservation::Value(v) => Some(truthy(&v)),
-        KvObservation::Absent => Some(false),
-        KvObservation::Unknown(_) => None,
+    match parse_hardening_bool_env(crate::client::secure_env("IRLUME_FORBID_EXTERNAL_CAMERAS")) {
+        HardeningBoolEnv::Valid(v) => return Some(v),
+        HardeningBoolEnv::InvalidFailClosed => return Some(true),
+        HardeningBoolEnv::Unset => {}
+    }
+    match observe_strict_bool_setting("forbid_external_cameras") {
+        StrictBoolFile::Valid(v) => Some(v),
+        StrictBoolFile::Absent => Some(false),
+        StrictBoolFile::Invalid => Some(true),
+        StrictBoolFile::Unreadable => None,
     }
 }
 
@@ -1475,16 +1605,19 @@ pub fn forbid_external_cameras_visible() -> Option<bool> {
 /// it again before honouring [`crate::IntentAttestation::PolicyWaived`], so a client
 /// cannot waive a confirmation the machine's own policy still requires.
 pub fn privileged_face_consent_visible() -> Option<bool> {
-    // Waiving confirmation requires an explicit opt-out. A typo, empty or
+    // Waiving confirmation requires an explicit opt-out. Read through
+    // `secure_env` so setuid callers cannot spoof it; a typo, empty or
     // non-Unicode environment value cannot silently remove the intent gate.
-    if let Some(v) = std::env::var_os("IRLUME_PRIVILEGED_FACE_CONSENT") {
+    if let Some(v) = crate::client::secure_env("IRLUME_PRIVILEGED_FACE_CONSENT") {
         return Some(!v.to_str().is_some_and(falsy));
     }
-    match observe_kv("settings.conf", "privileged_face_consent") {
-        KvObservation::Value(v) => Some(!falsy(&v)),
+    match observe_strict_bool_setting("privileged_face_consent") {
+        StrictBoolFile::Valid(v) => Some(v),
         // Absent is unambiguous here too, but the default is ON.
-        KvObservation::Absent => Some(true),
-        KvObservation::Unknown(_) => None,
+        StrictBoolFile::Absent => Some(true),
+        // Malformed, empty, unrecognized, or duplicated lines keep confirmation.
+        StrictBoolFile::Invalid => Some(true),
+        StrictBoolFile::Unreadable => None,
     }
 }
 
@@ -1525,7 +1658,7 @@ pub fn privileged_grouped_pad_evidence_enabled() -> bool {
     // On unless something says otherwise, but a set value must be an explicit
     // affirmative: a typo, an empty or a non-Unicode value keeps the narrower
     // scope, as does a settings.conf this process cannot read.
-    if let Some(v) = std::env::var_os("IRLUME_PRIVILEGED_GROUPED_PAD") {
+    if let Some(v) = crate::client::secure_env("IRLUME_PRIVILEGED_GROUPED_PAD") {
         return v.to_str().is_some_and(truthy);
     }
     // One read decides, so a settings.conf replaced meanwhile cannot mix two
@@ -1777,6 +1910,205 @@ mod tests {
         assert_eq!(forbid_external_cameras_visible(), Some(true));
 
         std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_policy_keys_reject_duplicate_and_malformed_lines_and_env_typos() {
+        let _g = testenv::lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-cfg-sec-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        // Duplicate keys in settings.conf must fail closed (Some(true)) even
+        // when the first line is 0.
+        for duplicate in [
+            "enforce_biopolicy=0\nenforce_biopolicy=1\n",
+            "enforce_biopolicy=1\nenforce_biopolicy=0\n",
+            "enforce_biopolicy=0\nenforce_biopolicy=0\n",
+            "enforce_biopolicy: 0\n",
+            "enforce_biopolicy=\n",
+        ] {
+            std::fs::write(dir.join("settings.conf"), duplicate).unwrap();
+            assert_eq!(
+                enforce_biopolicy_visible(),
+                Some(true),
+                "enforce_biopolicy must fail closed for {duplicate:?}"
+            );
+        }
+        for duplicate in [
+            "forbid_external_cameras=0\nforbid_external_cameras=1\n",
+            "forbid_external_cameras=0\nforbid_external_cameras=0\n",
+            "forbid_external_cameras: 0\n",
+            "forbid_external_cameras=\n",
+        ] {
+            std::fs::write(dir.join("settings.conf"), duplicate).unwrap();
+            assert_eq!(
+                forbid_external_cameras_visible(),
+                Some(true),
+                "forbid_external_cameras must fail closed for {duplicate:?}"
+            );
+        }
+        for duplicate in [
+            "privileged_face_consent=0\nprivileged_face_consent=1\n",
+            "privileged_face_consent=0\nprivileged_face_consent=0\n",
+            "privileged_face_consent: 0\n",
+            "privileged_face_consent=\n",
+        ] {
+            std::fs::write(dir.join("settings.conf"), duplicate).unwrap();
+            assert_eq!(
+                privileged_face_consent_visible(),
+                Some(true),
+                "privileged_face_consent must fail closed for {duplicate:?}"
+            );
+            assert!(privileged_face_consent_required(), "{duplicate:?}");
+        }
+
+        // Empty or whitespace-only env vars must NOT downgrade saved
+        // settings.conf hardening; they fall through to settings.conf.
+        std::fs::write(
+            dir.join("settings.conf"),
+            "enforce_biopolicy=1\nforbid_external_cameras=1\n",
+        )
+        .unwrap();
+        for empty in ["", "   ", "\t "] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", empty);
+            std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", empty);
+            assert_eq!(
+                enforce_biopolicy_visible(),
+                Some(true),
+                "empty env {empty:?} must fall through to settings.conf=1"
+            );
+            assert_eq!(
+                forbid_external_cameras_visible(),
+                Some(true),
+                "empty env {empty:?} must fall through to settings.conf=1"
+            );
+        }
+
+        // With settings.conf=0, empty env still falls through to false, whereas
+        // unrecognized non-empty UTF-8 tokens fail closed (Some(true)).
+        std::fs::write(
+            dir.join("settings.conf"),
+            "enforce_biopolicy=0\nforbid_external_cameras=0\n",
+        )
+        .unwrap();
+        std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", "  ");
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "");
+        assert_eq!(enforce_biopolicy_visible(), Some(false));
+        assert_eq!(forbid_external_cameras_visible(), Some(false));
+
+        for typo in ["enabled", "on_please", "2", "wat"] {
+            std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", typo);
+            std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", typo);
+            assert_eq!(
+                enforce_biopolicy_visible(),
+                Some(true),
+                "typo env {typo:?} must fail closed"
+            );
+            assert_eq!(
+                forbid_external_cameras_visible(),
+                Some(true),
+                "typo env {typo:?} must fail closed"
+            );
+        }
+
+        // Corrupted non-UTF-8 env values fail closed (Some(true)) even over settings.conf=0.
+        use std::os::unix::ffi::OsStringExt as _;
+        let bad_os = std::ffi::OsString::from_vec(vec![0xff]);
+        std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", &bad_os);
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", &bad_os);
+        assert_eq!(enforce_biopolicy_visible(), Some(true));
+        assert_eq!(forbid_external_cameras_visible(), Some(true));
+
+        // Legacy IRLUME_CAMERA_REQUIRE_FIXED=1 takes precedence in
+        // forbid_external_cameras_visible() over both explicit 0 and unreadable settings.conf.
+        std::env::set_var("IRLUME_FORBID_EXTERNAL_CAMERAS", "0");
+        std::env::set_var("IRLUME_CAMERA_REQUIRE_FIXED", "1");
+        assert_eq!(forbid_external_cameras_visible(), Some(true));
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::fs::remove_file(dir.join("settings.conf")).unwrap();
+        std::fs::create_dir(dir.join("settings.conf")).unwrap();
+        assert_eq!(forbid_external_cameras_visible(), Some(true));
+
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_config_readers_reject_oversized_and_non_regular_files() {
+        let _g = testenv::lock();
+        let dir =
+            std::env::temp_dir().join(format!("irlume-cfg-bounded-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        // Exactly 64 KiB is accepted.
+        let prefix = "enforce_biopolicy=1\nrgb=/dev/video0\n";
+        let pad_len = (64 * 1024) - prefix.len();
+        let mut exact = String::from(prefix);
+        exact.push('#');
+        exact.extend(std::iter::repeat_n('a', pad_len - 2));
+        exact.push('\n');
+        assert_eq!(exact.len(), 64 * 1024);
+        let settings_path = dir.join("settings.conf");
+        std::fs::write(&settings_path, &exact).unwrap();
+        assert_eq!(read_regular_file(&settings_path).unwrap().len(), 64 * 1024);
+        assert_eq!(enforce_biopolicy_visible(), Some(true));
+        assert_eq!(
+            read_kvs("settings.conf", &["rgb"]),
+            vec![Some("/dev/video0".to_owned())]
+        );
+
+        // 64 KiB + 1 byte is rejected with InvalidData without modifying it.
+        let mut oversized = exact;
+        oversized.push('\n');
+        assert_eq!(oversized.len(), 64 * 1024 + 1);
+        std::fs::write(&settings_path, &oversized).unwrap();
+        let err =
+            read_regular_file(&settings_path).expect_err("oversized config file must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            observe_kv("settings.conf", "enforce_biopolicy"),
+            KvObservation::Unknown(ref e) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(enforce_biopolicy_visible(), None);
+        assert_eq!(forbid_external_cameras_visible(), None);
+        assert_eq!(privileged_face_consent_visible(), None);
+        assert!(privileged_face_consent_required());
+        assert_eq!(read_kvs("settings.conf", &["rgb"]), vec![None]);
+        let write_err = write_kv("settings.conf", "rgb", "/dev/video1")
+            .expect_err("write_kv must refuse oversized config");
+        assert_eq!(write_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&settings_path).unwrap().len(), 64 * 1024 + 1);
+
+        // read_kvs must not block on a FIFO without a writer.
+        let fifo_path = dir.join("cameras.conf");
+        let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in the private test dir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_kvs("cameras.conf", &["rgb", "ir"]));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read_kvs must not block on a FIFO");
+        assert_eq!(got, vec![None, None]);
+
+        std::env::remove_var("IRLUME_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

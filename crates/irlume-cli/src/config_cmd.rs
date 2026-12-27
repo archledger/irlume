@@ -723,12 +723,60 @@ fn check_allow_external_split_cameras_strict() -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_strict_security_bool(key: SettingKey) -> bool {
+    matches!(
+        key,
+        SettingKey::EnforceBiopolicy
+            | SettingKey::ForbidExternalCameras
+            | SettingKey::PrivilegedFaceConsent
+    )
+}
+
+/// Refuse modifying or resetting a strict security-policy boolean key while
+/// `settings.conf` is unreadable or already carries a malformed, empty,
+/// unrecognized, or duplicated line for that key (for example
+/// `enforce_biopolicy: 0`, which `write_kv` and `remove_kvs_locked` would
+/// leave untouched while the strict reader keeps failing closed). Caller must
+/// already hold the exclusive `settings.conf` lock.
+pub(crate) fn check_strict_security_bool_locked(key: SettingKey) -> std::io::Result<()> {
+    check_strict_security_bools_locked(&[key])
+}
+
+fn check_strict_security_bools_locked(keys: &[SettingKey]) -> std::io::Result<()> {
+    let strict_keys: Vec<SettingKey> = keys
+        .iter()
+        .copied()
+        .filter(|&key| is_strict_security_bool(key))
+        .collect();
+    if strict_keys.is_empty() {
+        return Ok(());
+    }
+    let snap = settings::SettingsSnapshot::observe();
+    if snap.file_state == SettingsFileState::Unreadable {
+        let key = strict_keys[0];
+        return Err(std::io::Error::other(format!(
+            "settings.conf has an unreadable {}; inspect settings.conf before changing or resetting it",
+            key.as_str()
+        )));
+    }
+    for key in strict_keys {
+        if snap.get(key).is_some_and(|obs| obs.file_invalid) {
+            return Err(std::io::Error::other(format!(
+                "settings.conf has a malformed or duplicated {}; inspect settings.conf before changing or resetting it",
+                key.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_setting_locked(key: SettingKey, canonical_value: &str) -> std::io::Result<()> {
     ensure_no_dangling_settings_link()?;
     let _lock = config::lock_exclusive(SETTINGS_CONF)?;
     if key == SettingKey::AllowExternalSplitCameras {
         check_allow_external_split_cameras_strict()?;
     }
+    check_strict_security_bool_locked(key)?;
     config::write_kv(SETTINGS_CONF, key.as_str(), canonical_value)
 }
 
@@ -748,6 +796,7 @@ fn remove_settings_checked(keys: &[SettingKey], names: &[&str]) -> std::io::Resu
     if keys.contains(&SettingKey::AllowExternalSplitCameras) {
         check_allow_external_split_cameras_strict()?;
     }
+    check_strict_security_bools_locked(keys)?;
     config::remove_kvs_locked(SETTINGS_CONF, names, &lock)
 }
 
@@ -1405,5 +1454,71 @@ mod tests {
                 && env_note.contains("'keep'"),
             "{env_note}"
         );
+    }
+
+    #[test]
+    fn strict_security_bool_writes_and_resets_refuse_malformed_or_duplicate_lines() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, _scratch) = crate::testenv::scratch("config-strict-sec-bool");
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        let prev_forbid = std::env::var_os("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        let prev_fixed = std::env::var_os("IRLUME_CAMERA_REQUIRE_FIXED");
+        let prev_consent = std::env::var_os("IRLUME_PRIVILEGED_FACE_CONSENT");
+        std::env::set_var("IRLUME_CONFIG_DIR", &dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::remove_var("IRLUME_FORBID_EXTERNAL_CAMERAS");
+        std::env::remove_var("IRLUME_CAMERA_REQUIRE_FIXED");
+        std::env::remove_var("IRLUME_PRIVILEGED_FACE_CONSENT");
+
+        let path = dir.join(SETTINGS_CONF);
+        for key in [
+            SettingKey::EnforceBiopolicy,
+            SettingKey::ForbidExternalCameras,
+            SettingKey::PrivilegedFaceConsent,
+        ] {
+            let name = key.as_str();
+            for bad in [
+                format!("{name}: 0\n"),
+                format!("{name}=0\n{name}=1\n"),
+                format!("{name}=\n"),
+            ] {
+                std::fs::write(&path, &bad).unwrap();
+                let write_err = write_setting_locked(key, "0")
+                    .expect_err("write must refuse malformed/duplicate strict security bool");
+                assert!(write_err.to_string().contains(name), "{write_err}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+
+                let reset_err = remove_settings_checked(&[key], &[name])
+                    .expect_err("reset must refuse malformed/duplicate strict security bool");
+                assert!(reset_err.to_string().contains(name), "{reset_err}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+            }
+
+            // Valid single line updates and resets cleanly.
+            std::fs::write(&path, format!("{name}=1\n")).unwrap();
+            write_setting_locked(key, "0").expect("valid single line updates");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{name}=0\n")
+            );
+            remove_settings_checked(&[key], &[name]).expect("valid single line resets");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        }
+
+        for (var, prev) in [
+            ("IRLUME_CONFIG_DIR", prev_cfg),
+            ("IRLUME_ENFORCE_BIOPOLICY", prev_bio),
+            ("IRLUME_FORBID_EXTERNAL_CAMERAS", prev_forbid),
+            ("IRLUME_CAMERA_REQUIRE_FIXED", prev_fixed),
+            ("IRLUME_PRIVILEGED_FACE_CONSENT", prev_consent),
+        ] {
+            match prev {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+        }
     }
 }

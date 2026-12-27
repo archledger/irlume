@@ -68,10 +68,26 @@ def unexpected():
 if name == "systemctl" and state.get("fail_systemctl", False):
     status = 1
 elif name == "systemctl":
-    verb = args[0] if args else ""
-    flags = [arg for arg in args[1:] if arg.startswith("-")]
-    units = [arg for arg in args[1:] if not arg.startswith("-")]
-    if verb == "daemon-reload" and not flags and not units:
+    root_arg = None
+    rem = list(args)
+    if rem and rem[0].startswith("--root="):
+        root_arg = rem.pop(0).split("=", 1)[1]
+    verb = rem[0] if rem else ""
+    flags = [arg for arg in rem[1:] if arg.startswith("-")]
+    units = [arg for arg in rem[1:] if not arg.startswith("-")]
+    if root_arg is not None:
+        if root_arg != os.environ.get("DPKG_ROOT") or verb != "enable" or flags or not units:
+            status = unexpected()
+        else:
+            for unit_name in units:
+                unit = state["units"].get(unit_name)
+                if unit is None:
+                    status = unexpected()
+                elif unit["enabled"] in {"masked", "masked-runtime"}:
+                    status = 1
+                else:
+                    unit["enabled"] = "enabled"
+    elif verb == "daemon-reload" and not flags and not units:
         pass
     elif verb in {"disable", "stop"} and units and flags in ([], ["--now"]):
         for unit_name in units:
@@ -173,7 +189,7 @@ class PackageServiceHookTests(unittest.TestCase):
     def run_hook(self, family, service, socket, old="0.11.3", reconcile=("enabled", False),
                  timer_armed=True, hook="postinstall", action="configure", systemd=True,
                  fail_systemctl=False, dpkg_root=False, parser_fails=False,
-                 cache_present=False):
+                 cache_present=False, has_systemctl=True):
         # reconcile is one (enabled, active) pair for all three units, or a
         # dict giving each unit its own. timer_armed=False leaves out the
         # one-time timer marker, as on an install from before 0.7.0 or an
@@ -185,8 +201,13 @@ class PackageServiceHookTests(unittest.TestCase):
             directory = Path(temp)
             # A real marker under a private path works with both dash and Bash.
             # Do not override shell builtins: dash rejects a function named [.
-            fixture_state = directory / "var/lib/irlume"
-            fixture_state.mkdir(parents=True)
+            fixture_state = (
+                (directory / "offline-root" / "var/lib/irlume")
+                if dpkg_root
+                else (directory / "var/lib/irlume")
+            )
+            if not dpkg_root or timer_armed:
+                fixture_state.mkdir(parents=True, exist_ok=True)
             fixture_cache = (
                 (directory / "offline-root" / "var/cache/irlume")
                 if dpkg_root
@@ -206,12 +227,12 @@ class PackageServiceHookTests(unittest.TestCase):
                 text = (ROOT / (f"packaging/debian/{hook}.sh" if family == "debian"
                                 else "packaging/arch/irlume.install")).read_text()
             script = directory / "hook.sh"
-            relocated = (
-                text.replace("/var/lib/irlume", str(fixture_state))
-                .replace("/run/systemd/system", str(runtime))
-            )
+            relocated = text.replace("/run/systemd/system", str(runtime))
             if not dpkg_root:
-                relocated = relocated.replace("/var/cache/irlume", str(fixture_cache))
+                relocated = (
+                    relocated.replace("/var/lib/irlume", str(fixture_state))
+                    .replace("/var/cache/irlume", str(fixture_cache))
+                )
             script.write_text(relocated)
             state_path = directory / "state.json"
             state_path.write_text(json.dumps({
@@ -228,6 +249,8 @@ class PackageServiceHookTests(unittest.TestCase):
                 "fail_systemctl": fail_systemctl, "parser_fails": parser_fails,
             }))
             for name in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "mkdir", "touch", "rm"):
+                if name == "systemctl" and not has_systemctl:
+                    continue
                 shim = directory / name
                 shim.write_text(f"#!{sys.executable}\n{SHIM}")
                 shim.chmod(0o700)
@@ -572,6 +595,112 @@ class PackageServiceHookTests(unittest.TestCase):
                     self.assertIn(says, stdout)
                 for text in (SECURITY_URL, CHOOSER_URL, WHERE_TO_REPORT[0], ATTACH_A_REPORT):
                     self.assertNotIn(text, stdout)
+
+    def test_debian_abort_recovery_never_enables_or_starts_units(self):
+        # abort-remove arrives with empty $2 and must never be mistaken for a
+        # fresh configure; stopped/disabled units stay off and no first-install
+        # banner or timer-arm marker is written.
+        for action in ("abort-remove", "abort-upgrade", "abort-deconfigure"):
+            for old in (None, "0.11.3"):
+                for enabled, active in (("disabled", False), ("enabled", False), ("enabled", True)):
+                    with self.subTest(action=action, old=old, enabled=enabled, active=active):
+                        state = self.run_hook(
+                            "debian", (enabled, active), (enabled, active), old,
+                            reconcile=("disabled", False), timer_armed=False,
+                            hook="postinstall", action=action,
+                        )
+                        self.assert_unit(
+                            state, DAEMON, enabled, active,
+                            starts=0, restarts=int(active and old is not None),
+                        )
+                        self.assert_unit(state, SOCKET, enabled, active)
+                        for unit in RECONCILE:
+                            self.assert_unit(state, unit, "disabled", False)
+                        self.assertFalse(state["timer_armed"])
+                        self.assertEqual(state["stdout"], "")
+
+    def test_debian_postinstall_respects_offline_dpkg_root(self):
+        # Under DPKG_ROOT, postinstall enables units persistently via
+        # `systemctl --root="$DPKG_ROOT" enable` (never --now, daemon-reload,
+        # start, try-restart, tmpfiles, or apparmor_parser), and writes
+        # .reconcile-timer-armed relative to DPKG_ROOT only when timer
+        # enablement succeeded.
+        for old in (None, "0.6.1", "0.11.3"):
+            with self.subTest(mode="dpkg_root", old=old):
+                state = self.run_hook(
+                    "debian", ("disabled", False), ("disabled", False), old,
+                    reconcile=("disabled", False), timer_armed=False,
+                    hook="postinstall", action="configure", dpkg_root=True,
+                )
+                for call in state["calls"]:
+                    if call[0] == "mkdir":
+                        continue
+                    self.assertEqual(call[0], "systemctl", call)
+                    self.assertTrue(call[1].startswith("--root="), call)
+                    self.assertEqual(call[2], "enable", call)
+                    self.assertNotIn("--now", call)
+                if old is None:
+                    self.assert_unit(state, DAEMON, "enabled", False, starts=0)
+                    self.assert_unit(state, SOCKET, "enabled", False, starts=0)
+                    for unit in RECONCILE:
+                        self.assert_unit(state, unit, "enabled", False, starts=0)
+                    self.assertTrue(state["timer_armed"])
+                elif old == "0.6.1":
+                    self.assert_unit(state, DAEMON, "disabled", False, starts=0)
+                    self.assert_unit(state, SOCKET, "disabled", False, starts=0)
+                    self.assert_unit(state, "irlume-reconcile.timer", "enabled", False, starts=0)
+                    self.assert_unit(state, "irlume-reconcile.path", "disabled", False, starts=0)
+                    self.assert_unit(state, "irlume-reconcile.service", "disabled", False, starts=0)
+                    self.assertTrue(state["timer_armed"])
+                else:
+                    self.assertEqual(state["calls"], [])
+                    self.assertFalse(state["timer_armed"])
+                    self.assert_unit(state, DAEMON, "disabled", False)
+                    self.assert_unit(state, SOCKET, "disabled", False)
+                    for unit in RECONCILE:
+                        self.assert_unit(state, unit, "disabled", False)
+
+        # Offline chroot (no /run/systemd/system, empty DPKG_ROOT): enables
+        # persistently without --now or live daemon operations.
+        chroot = self.run_hook(
+            "debian", ("disabled", False), ("disabled", False), None,
+            reconcile=("disabled", False), timer_armed=False,
+            hook="postinstall", action="configure", systemd=False, dpkg_root=False,
+        )
+        systemctl_calls = [c for c in chroot["calls"] if c[0] == "systemctl"]
+        self.assertTrue(systemctl_calls)
+        for call in systemctl_calls:
+            self.assertEqual(call[1], "enable", call)
+            self.assertNotIn("--now", call)
+        self.assert_unit(chroot, DAEMON, "enabled", False, starts=0)
+        self.assert_unit(chroot, SOCKET, "enabled", False, starts=0)
+        for unit in RECONCILE:
+            self.assert_unit(chroot, unit, "enabled", False, starts=0)
+        self.assertTrue(chroot["timer_armed"])
+
+        # Never write .reconcile-timer-armed when systemctl is absent or fails.
+        for label, extra in (
+            ("missing_systemctl_dpkg_root", {"dpkg_root": True, "has_systemctl": False}),
+            ("failing_systemctl_dpkg_root", {"dpkg_root": True, "fail_systemctl": True}),
+            ("missing_systemctl_chroot", {"systemd": False, "has_systemctl": False}),
+            ("failing_systemctl_chroot", {"systemd": False, "fail_systemctl": True}),
+        ):
+            with self.subTest(case=label):
+                no_arm = self.run_hook(
+                    "debian", ("disabled", False), ("disabled", False), None,
+                    reconcile=("disabled", False), timer_armed=False,
+                    hook="postinstall", action="configure", **extra,
+                )
+                self.assertFalse(no_arm["timer_armed"])
+
+        # Offline abort-remove makes zero calls at all.
+        aborted = self.run_hook(
+            "debian", ("enabled", True), ("enabled", True), None,
+            reconcile=("disabled", False), timer_armed=False,
+            hook="postinstall", action="abort-remove", dpkg_root=True,
+        )
+        self.assertEqual(aborted["calls"], [])
+        self.assertFalse(aborted["timer_armed"])
 
     def test_universal_deb_parser_failure_links_the_issue_chooser(self):
         for old in (None, "0.11.3"):

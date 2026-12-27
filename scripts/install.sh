@@ -206,9 +206,9 @@ need() { command -v "$1" >/dev/null 2>&1 || die "this installer needs '$1' but i
 install_channel() {
   if command -v rpm >/dev/null 2>&1 && rpm -q irlume >/dev/null 2>&1; then
     echo "an RPM (dnf / Fedora Copr)"
-  elif command -v dpkg >/dev/null 2>&1 && dpkg -s irlume >/dev/null 2>&1; then
+  elif command -v dpkg-query >/dev/null 2>&1 && [ -n "$(deb_version_installed)" ]; then
     echo "a .deb (apt / PPA)"
-  elif command -v pacman >/dev/null 2>&1 && pacman -Qi irlume >/dev/null 2>&1; then
+  elif command -v pacman >/dev/null 2>&1 && LC_ALL=C pacman -Q irlume >/dev/null 2>&1; then
     echo "a pacman package"
   else
     echo "a manual install ($1)"
@@ -244,8 +244,10 @@ fetch_sums() {
   mkdir -p "$kh" && chmod 700 "$kh"
   printf '%s\n' "$KEY_ASC" | GNUPGHOME="$kh" gpg --batch --import >/dev/null 2>&1 \
     || die_verify "could not import the pinned irlume key; cannot verify the release signature."
-  if GNUPGHOME="$kh" gpg --batch --status-fd 1 --verify "${d}/SHA256SUMS.asc" "${d}/SHA256SUMS" 2>/dev/null \
-       | grep -q "VALIDSIG ${KEY_FP}"; then
+  gpg_out="$(GNUPGHOME="$kh" gpg --batch --status-fd 1 --verify "${d}/SHA256SUMS.asc" "${d}/SHA256SUMS" 2>/dev/null)" \
+    || die_verify "SHA256SUMS signature did NOT verify against the pinned irlume key ${KEY_FP}; refusing to install."
+  if printf '%s\n' "$gpg_out" | grep -Eq '^\[GNUPG:\] GOODSIG ' \
+       && printf '%s\n' "$gpg_out" | grep -Eq "^\[GNUPG:\] VALIDSIG ${KEY_FP} "; then
     say "SHA256SUMS GPG signature verified against the pinned irlume key."
   else
     die_verify "SHA256SUMS signature did NOT verify against the pinned irlume key ${KEY_FP}; refusing to install."
@@ -518,15 +520,29 @@ fetch_release() {
 # The release lane is the fallback for every distro lane. Guards make the
 # fallback upgrade-only: no downgrade, no flip-flop when a lane recovers.
 
-deb_version_installed() { dpkg-query -W -f '${Version}' irlume 2>/dev/null || true; }
+deb_version_from_query() {
+  printf '%s\n' "$1" \
+    | awk -F '\t' 'NR == 1 && NF == 2 && ($1 == "install ok installed" || $1 == "hold ok installed") && $2 != "" { v = $2 } END { if (NR == 1 && v != "") print v }'
+}
+
+deb_version_installed() {
+  deb_query_out="$(dpkg-query -W -f '${Status}\t${Version}\n' irlume 2>/dev/null)" || return 0
+  deb_version_from_query "$deb_query_out"
+}
 
 # $1 = candidate version, $2 = installed version ("" = fresh install).
 # Exits 0 (install) when candidate is strictly newer or nothing is installed.
 should_install_deb() {
   cand="$1"; have="$2"
   [ -z "$have" ] && return 0
-  dpkg --compare-versions "$cand" le "$have" && return 1
-  return 0
+  need dpkg
+  deb_cmp_rc=0
+  dpkg --compare-versions "$cand" le "$have" || deb_cmp_rc=$?
+  case "$deb_cmp_rc" in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) die "dpkg --compare-versions failed comparing ${cand} against installed ${have}." ;;
+  esac
 }
 
 # Install the verified release package with the package command "$@", as
@@ -574,7 +590,13 @@ install_deb_release() {
   deb="$fetch_result"
   cand="$(basename "$deb" | sed -n 's/^irlume_\(.*\)_amd64.deb$/\1/p')"
   [ -n "$cand" ] || die "could not parse the release .deb filename: $(basename "$deb")"
-  have="$(deb_version_installed)"
+  deb_query_rc=0
+  deb_query_out="$(dpkg-query -W -f '${Status}\t${Version}\n' irlume 2>/dev/null)" || deb_query_rc=$?
+  case "$deb_query_rc" in
+    0) have="$(deb_version_from_query "$deb_query_out")" ;;
+    1) have="" ;;
+    *) die "could not query installed Debian package state via dpkg-query (exit ${deb_query_rc})." ;;
+  esac
   if ! should_install_deb "$cand" "$have"; then
     say "release .deb ${cand} is not newer than the installed ${have}; already current."
     download_dir=""
@@ -606,17 +628,42 @@ install_rpm_release() {
 }
 
 install_pkg_release() {
+  need pacman
   need vercmp
   fetch_release '_x86_64.pkg.tar.zst'
   pkg="$fetch_result"
   cand="$(basename "$pkg" | sed -n 's/^irlume-\(.*\)-x86_64.pkg.tar.zst$/\1/p')"
   [ -n "$cand" ] || die "could not parse the release package filename: $(basename "$pkg")"
-  have="$(pacman -Qi irlume 2>/dev/null | awk '/^Version/ {print $3}')"
-  if [ -n "$have" ] && [ "$(vercmp "$cand" "$have")" -ne 1 ]; then
-    say "release package ${cand} is not newer than the installed ${have}; already current."
-    download_dir=""
-    rm -rf "$(dirname "$pkg")"
-    return 0
+  arch_query_rc=0
+  arch_query_err="${download_dir}/.pacman-query.err"
+  arch_query_out="$(cd -- "$download_dir" && LC_ALL=C pacman -Q irlume 2>"$arch_query_err")" || arch_query_rc=$?
+  arch_err_text="$(grep -v '^warning: ' "$arch_query_err" 2>/dev/null || true)"
+  rm -f "$arch_query_err"
+  if [ "$arch_query_rc" -eq 0 ]; then
+    have="$(printf '%s\n' "$arch_query_out" | awk 'NR == 1 && NF == 2 { v = $2 } END { if (NR == 1 && v != "") print v; else exit 1 }')" \
+      || die "could not parse installed Arch package version from pacman -Q irlume."
+  elif [ "$arch_query_rc" -eq 1 ] && [ -z "$arch_query_out" ] \
+       && [ "$arch_err_text" = "error: package 'irlume' was not found" ]; then
+    have=""
+  else
+    die "could not query installed Arch package version via pacman -Q irlume."
+  fi
+  if [ -n "$have" ]; then
+    arch_cmp_rc=0
+    arch_cmp="$(vercmp "$cand" "$have")" || arch_cmp_rc=$?
+    [ "$arch_cmp_rc" -eq 0 ] || die "vercmp failed comparing ${cand} against installed ${have}."
+    case "$arch_cmp" in
+      1) ;;
+      0|-1)
+        say "release package ${cand} is not newer than the installed ${have}; already current."
+        download_dir=""
+        rm -rf "$(dirname "$pkg")"
+        return 0
+        ;;
+      *)
+        die "unexpected vercmp output '${arch_cmp}' comparing ${cand} against installed ${have}."
+        ;;
+    esac
   fi
   install_verified pacman -U --noconfirm "$pkg"
 }
@@ -756,7 +803,7 @@ main() {
       # upgrade-only promise exists to prevent).
       status="$(dpkg-query -W -f '${Status}' irlume 2>/dev/null || true)"
       case "$status" in
-        "install ok installed") : ;;  # healthy: leave it; guard compares versions
+        "install ok installed"|"hold ok installed") : ;;  # healthy: leave it; guard compares versions
         *) $SUDO apt-get purge -y irlume >/dev/null 2>&1 || true ;;
       esac
       install_deb_release

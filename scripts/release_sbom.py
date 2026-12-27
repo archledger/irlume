@@ -9,6 +9,28 @@ import copy
 import re
 from urllib.parse import parse_qsl, unquote, urlencode
 
+# Shipped Rust crates that build installed artifacts and carry release SBOMs.
+# Shared by scripts/generate-release-sbom.py and scripts/verify-release-assets.py
+# so release generation and verification never drift apart.
+SHIPPED_CRATES = (
+    "cli",
+    "daemon",
+    "pam",
+    "pam-view",
+    "kwallet-init",
+    "gkr-unlock",
+    "password-verify",
+)
+# Historical releases v0.13.0 through v0.16.0 predated the pam-view SBOM (#1317).
+HISTORICAL_PRE_PAM_VIEW_CRATES = (
+    "cli",
+    "daemon",
+    "pam",
+    "kwallet-init",
+    "gkr-unlock",
+    "password-verify",
+)
+
 
 def objects(node):
     if isinstance(node, dict):

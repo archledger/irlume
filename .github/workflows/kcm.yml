@@ -28,16 +28,18 @@ permissions:
 
 jobs:
   build:
-    name: "kcm build + loadtest (${{ matrix.container }})"
+    name: "kcm build + loadtest (${{ matrix.label }})"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
-        container:
-          - fedora:44
-          - archlinux:base-devel
+        include:
+          - label: fedora:44
+            container: docker.io/library/fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+          - label: archlinux:base-devel
+            container: docker.io/library/archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
     steps:
       - name: Install git (checkout runs inside the container)
         run: |
@@ -108,7 +110,7 @@ jobs:
           # Settings that way once). Instantiate the real module offscreen
           # and fail on any QML error it reports.
           cmake --install kcm-build
-          command -v kcmshell6 || { echo "kcmshell6 not available; skipped"; exit 0; }
+          command -v kcmshell6 >/dev/null || { echo "::error::kcmshell6 not available"; exit 1; }
           log="$(mktemp)"
           rc=0
           # The container's default sh has no pipefail. Capture the status

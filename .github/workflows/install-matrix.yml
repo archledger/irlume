@@ -54,7 +54,7 @@ jobs:
           retention-days: 7
 
   install-smoke:
-    name: install smoke (${{ matrix.image }})
+    name: install smoke (${{ matrix.label }})
     needs: build-deb
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -63,7 +63,17 @@ jobs:
       matrix:
         # The bases the universal .deb promises to support (glibc 2.35 floor):
         # oldest Debian, oldest supported Ubuntu LTS, current LTS bases.
-        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04"]
+        include:
+          - label: "debian:12"
+            image: "docker.io/library/debian:12@sha256:9344f8b8992482f80cba753f323adeaf17690076c095ccff6cc9536be98185dc"
+          - label: "debian:13"
+            image: "docker.io/library/debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
+          - label: "ubuntu:22.04"
+            image: "docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f"
+          - label: "ubuntu:24.04"
+            image: "docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+          - label: "ubuntu:26.04"
+            image: "docker.io/library/ubuntu:26.04@sha256:3131b4cc82a783df6c9df078f86e01819a13594b865c2cad47bd1bca2b7063bb"
     container:
       image: ${{ matrix.image }}
     steps:

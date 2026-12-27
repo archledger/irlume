@@ -33,10 +33,12 @@ set -euo pipefail
 # toolchain, overridable for dev. Bump the digest deliberately (tag: ubuntu:26.04).
 BASE="${BASE:-docker.io/library/ubuntu:26.04@sha256:3131b4cc82a783df6c9df078f86e01819a13594b865c2cad47bd1bca2b7063bb}"
 SERIES="${SERIES:-resolute}"
+PPAREV="${PPAREV:-0ppa1}"
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${OUT:-$REPO/ppa-out}"
 VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$REPO/Cargo.toml" | head -1)"
+DEBVER="${VERSION}-${PPAREV}~${SERIES}1"
 TAG="v${VERSION}"
 
 # podman (rootless, the original route) or docker; CONTAINER overrides.
@@ -95,10 +97,10 @@ echo "==> exporting $TAG (git archive) + real models into a clean tree"
 git -C "$REPO" archive --format=tar "$TAG" | tar -x -C "$WORK"
 cp "$REPO"/models/*.onnx "$WORK/models/"
 
-echo "==> building PPA source in $BASE (SERIES=$SERIES, SOURCE_DATE_EPOCH=$SDE)"
+echo "==> building PPA source in $BASE (SERIES=$SERIES, PPAREV=$PPAREV, SOURCE_DATE_EPOCH=$SDE)"
 "$ENGINE" run --rm \
   -v "$WORK:/work:z" -v "$BUILD:/out:z" -v "$HELPER:/helper:ro,z" \
-  -e "SOURCE_DATE_EPOCH=$SDE" -e "SERIES=$SERIES" -e "PPAREV=${PPAREV:-0ppa1}" \
+  -e "SOURCE_DATE_EPOCH=$SDE" -e "SERIES=$SERIES" -e "PPAREV=$PPAREV" \
   ${RUST_ENV[@]+"${RUST_ENV[@]}"} \
   ${OWNER_ENV[@]+"${OWNER_ENV[@]}"} \
   "$BASE" bash /helper/container-build.sh
@@ -115,9 +117,9 @@ echo "==> unsigned source package in $OUT/"
 ls -1 "$OUT"/irlume_"${VERSION}"*
 echo
 echo "Next (on this host, where the release key lives):"
-echo "  debsign -k <fingerprint> $OUT/irlume_${VERSION}-0ppa1~${SERIES}1_source.changes"
+echo "  debsign -k <fingerprint> $OUT/irlume_${DEBVER}_source.changes"
 echo "  # then dput (see the header of this script for the container upload one-liner)"
-echo "  python3 $REPO/scripts/verify-ppa-publish.py ${VERSION}"
+echo "  python3 $REPO/scripts/verify-ppa-publish.py ${VERSION} --series ${SERIES} --pparev ${PPAREV}"
 echo
 echo "The upload is not the release: dput reports only that Launchpad accepted"
 echo "it, and the build and binary publication after it are silent. The lane is"

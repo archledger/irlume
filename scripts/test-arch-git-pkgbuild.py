@@ -185,6 +185,42 @@ class ArchGitRecipe(unittest.TestCase):
                                 + "".join(f"ARG:{arg}\n" for arg in args),
                             )
 
+    def test_build_binds_cargo_target_dir_over_inherited_override(self) -> None:
+        # An externally inherited CARGO_TARGET_DIR must not redirect cargo build
+        # while package_* collects stale binaries from $srcdir/irlume/target/release.
+        for recipe, pkg_fn in ((RELEASE, "package_irlume"), (NIGHTLY, "package_irlume-git")):
+            with self.subTest(nightly=recipe == NIGHTLY), tempfile.TemporaryDirectory() as tmp:
+                srcdir = Path(tmp) / "src"
+                checkout = srcdir / "irlume"
+                stale = checkout / "target/release"
+                stale.mkdir(parents=True)
+                (stale / "irlumed").write_text("stale\n")
+                external = Path(tmp) / "external-target"
+                stub = (
+                    'cargo() {\n'
+                    '  printf "TARGET=%s\\n" "${CARGO_TARGET_DIR-<unset>}"\n'
+                    '  mkdir -p "$CARGO_TARGET_DIR/release"\n'
+                    '  printf "fresh\\n" > "$CARGO_TARGET_DIR/release/irlumed"\n'
+                    '}\n'
+                    "cmake() { :; }\n"
+                )
+                result = subprocess.run(
+                    ["bash", "-ec", 'source /dev/stdin; build', "bash"],
+                    input=stub + f"srcdir={shlex.quote(str(srcdir))}\n" + recipe,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "HOME": tmp,
+                        "CARGO_TARGET_DIR": str(external),
+                    },
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"TARGET={checkout / 'target'}\n")
+                self.assertEqual((stale / "irlumed").read_text(), "fresh\n")
+                self.assertFalse(external.exists())
+                # Confirm package_* collects from that same relative target/release tree.
+                self.assertIn('install -Dm0755 target/release/irlumed ', function(recipe, pkg_fn))
+
     def test_only_nightly_accepts_litert_opt_in(self) -> None:
         for recipe, capable, expected_options in (
             (RELEASE, "", ""),

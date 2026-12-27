@@ -426,6 +426,79 @@ class HarnessTests(unittest.TestCase):
                     with self.assertRaises(upgrade.Failure):
                         runner.stage_check(Path("/checker.py"), "old-install")
 
+    def test_service_enablement_baseline_requires_enabled_units_with_zero_exit(self):
+        # Successful observations returning "enabled" for both units pass.
+        with tempfile.TemporaryFile() as log:
+            runner = upgrade.Runner(log)
+            with patch.object(runner, "command", side_effect=["enabled", "enabled"]) as cmd:
+                self.assertEqual(
+                    upgrade.observe_service_enabled(runner),
+                    {"irlumed.service": "enabled", "irlumed.socket": "enabled"},
+                )
+                self.assertEqual(
+                    cmd.call_args_list,
+                    [
+                        ((["systemctl", "is-enabled", "irlumed.service"],), {}),
+                        ((["systemctl", "is-enabled", "irlumed.socket"],), {}),
+                    ],
+                )
+
+            # A failed systemctl is-enabled invocation (check=True) must abort.
+            with patch.object(runner, "command", side_effect=upgrade.Failure("command-failed")):
+                with self.assertRaisesRegex(upgrade.Failure, "command-failed"):
+                    upgrade.observe_service_enabled(runner)
+
+            # Non-"enabled" values (even with exit 0) must never establish a baseline.
+            for states in (
+                ["disabled", "disabled"],
+                ["enabled", "disabled"],
+                ["static", "enabled"],
+                ["enabled-runtime", "enabled"],
+                ["", ""],
+            ):
+                with self.subTest(states=states), patch.object(runner, "command", side_effect=states):
+                    with self.assertRaisesRegex(upgrade.Failure, "service-enabled-baseline-invalid"):
+                        upgrade.observe_service_enabled(runner)
+
+        # End-to-end inside execute(): disabled/failed baseline at old-install refuses immediately.
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryFile() as log:
+            root = Path(temp)
+            cfg = root / "etc-irlume"
+            st = root / "var-lib-irlume"
+            cfg.mkdir()
+            st.mkdir()
+            runner = upgrade.Runner(log)
+            payload = {
+                "/usr/bin/irlume": {"type": "file", "mode": 0o755, "uid": 0, "gid": 0, "sha256": "a"},
+                "/usr/bin/irlumed": {"type": "file", "mode": 0o755, "uid": 0, "gid": 0, "sha256": "b"},
+            }
+
+            def fake_cmd(argv, timeout=30, capture=True, check=True):
+                if argv[:2] == ["dpkg-query", "-W"] and "${Status}" in argv[2]:
+                    return ""
+                if argv == ["/usr/bin/irlume", "--version"]:
+                    return f"irlume {upgrade.OLD_VERSION}"
+                if argv[:2] == ["systemctl", "is-enabled"]:
+                    if check:
+                        raise upgrade.Failure("command-failed")
+                    return "disabled"
+                raise AssertionError(f"unexpected command: {argv}")
+
+            with patch.object(upgrade, "CONFIG_ROOT", cfg), \
+                 patch.object(upgrade, "STATE_ROOT", st), \
+                 patch.object(upgrade, "SYNTHETIC_ROOT", st / "upgrade-validation"), \
+                 patch.object(runner, "install"), \
+                 patch.object(runner, "installed_version", return_value=upgrade.OLD_VERSION), \
+                 patch.object(runner, "payload", return_value=payload), \
+                 patch.object(runner, "daemon", return_value={"pid": 100}), \
+                 patch.object(runner, "command", side_effect=fake_cmd):
+                result = {"steps": []}
+                with self.assertRaisesRegex(upgrade.Failure, "command-failed"):
+                    upgrade.execute(
+                        runner, "deb", root / "old.deb", root / "cand.deb",
+                        (upgrade.OLD_VERSION, upgrade.CANDIDATE_VERSION), result,
+                    )
+
     def test_failed_package_transaction_persists_failure_without_raw_output(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

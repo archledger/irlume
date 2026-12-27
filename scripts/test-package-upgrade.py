@@ -435,6 +435,21 @@ def check_candidate_payload(payload, kind, *, deb_lane="universal"):
                 and row.get("uid") == row.get("gid") == 0, "candidate-required-payload")
 
 
+EXPECTED_SERVICE_ENABLED = {
+    "irlumed.service": "enabled",
+    "irlumed.socket": "enabled",
+}
+
+
+def observe_service_enabled(runner):
+    states = {
+        unit: runner.command(["systemctl", "is-enabled", unit])
+        for unit in EXPECTED_SERVICE_ENABLED
+    }
+    require(states == EXPECTED_SERVICE_ENABLED, "service-enabled-baseline-invalid")
+    return states
+
+
 def execute(runner, kind, old, candidate, versions, result, stage_check=None, policies=None,
             *, deb_lane="universal"):
     # A clean guest is essential: do not downgrade an unrelated installation.
@@ -471,10 +486,7 @@ def execute(runner, kind, old, candidate, versions, result, stage_check=None, po
         row["payload"] = payload
         row["daemon"] = runner.daemon(previous)
         previous = row["daemon"]["pid"]
-        row["service_enabled"] = {
-            unit: runner.command(["systemctl", "is-enabled", unit], check=False)
-            for unit in ("irlumed.service", "irlumed.socket")
-        }
+        row["service_enabled"] = observe_service_enabled(runner)
         if cli_version == CANDIDATE_VERSION:
             check_candidate_payload(payload, kind, deb_lane=deb_lane)
             candidate_payload = payload

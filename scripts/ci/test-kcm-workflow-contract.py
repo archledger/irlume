@@ -79,6 +79,31 @@ class KcmSmokeContractTests(unittest.TestCase):
                     self.assertIn(diagnostic, result.stdout)
                     self.assertEqual(result.returncode, expected, result.stderr)
 
+    def test_step_fails_when_kcmshell6_is_missing(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        job = workflow['jobs']['build']
+        matching = [step for step in job['steps'] if step.get('name') == STEP]
+        self.assertEqual(len(matching), 1, STEP)
+        step = matching[0]
+
+        with tempfile.TemporaryDirectory(prefix='kcm-smoke-missing-') as directory:
+            root = Path(directory)
+            for name in ('cat', 'env', 'grep', 'mktemp', 'tee', 'timeout'):
+                tool = shutil.which(name, path=os.defpath)
+                self.assertIsNotNone(tool, name)
+                (root / name).symlink_to(tool)
+            cmake_stub = root / 'cmake'
+            cmake_stub.write_text('#!/bin/sh\n[ "$*" = "--install kcm-build" ]\n')
+            cmake_stub.chmod(0o700)
+
+            result = subprocess.run(
+                ['/bin/sh', '-e', '-c', step['run']],
+                cwd=root, capture_output=True, text=True, timeout=5,
+                env={'PATH': str(root), 'TMPDIR': str(root)},
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('kcmshell6 not available', result.stdout + result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

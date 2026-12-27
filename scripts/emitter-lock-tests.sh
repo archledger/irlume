@@ -20,7 +20,7 @@ key=$(printf 'descriptors:%s|devpath:%s:%s' "$descriptors" "${#devpath}" "$devpa
 lock="irlume-emitter-$key.lock"
 work=$(mktemp -d "${TMPDIR:-/tmp}/irlume-emitter-lock.XXXXXXXX")
 trap 'sudo rm -rf -- "$work"' EXIT
-mkdir "$work/group" "$work/world"
+mkdir -m 0755 "$work/group" "$work/world"
 run() {
   IRLUME_EMITTER_LOCK_DIR="$1" ./scripts/run-tests-guarded.sh --require "$2" -- \
     cargo test -p irlume-camera --lib --locked -- --ignored --exact \

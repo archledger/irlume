@@ -15,10 +15,13 @@ IR camera pair; the other sets change it:
 | `real` | a healthy machine, as an ordinary account sees it |
 | `unreachable`, `starting`, `access-denied` | each daemon state other than running |
 | `key-missing` | encrypted templates without their sealed key, an RGB-only camera |
+| `capture-blocked` | daemon running with RGB + IR sensors known, but `camera.capture_blocked` is true |
+| `no-status-cap` | contract 1 version document that omits the `status-json` capability |
+| `incompatible-version` | version document advertising contract version 2 |
 | `refused` | typed refusals: `daemon-unavailable` (retryable), `not-authorized` (see below) |
 | `failure` | requests that produce no document |
 | `empty` | no checks, no cameras, no login manager, no surface present |
-| `short` | documents without the lists the pages read |
+| `short` | documents without optional lists; version advertises only `status-json` |
 | `edge` | a failing check, an undetermined check without detail, a check state the module does not know, a camera row without a node, a closed privacy shutter, an unrecognized login manager, a service without a surface entry, no SELinux field, values from a newer engine, a busy camera whose evidence holds markup characters |
 | `long` | long identifiers, details and notes |
 

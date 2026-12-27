@@ -256,8 +256,10 @@ jobs:
           bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
           echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
 
-      - name: Action pins (SHA-pinned)
-        run: bash scripts/check-action-pins.sh
+      - name: Action and container image pins (SHA / digest pinned)
+        run: |
+          bash scripts/check-action-pins.sh
+          python3 -B scripts/ci/test-check-action-pins.py
 
       - name: Non-granting IR harness offline tests (no camera)
         run: python3 -m unittest discover -s scripts/ir-evaluation -p 'test_*.py'
@@ -750,6 +752,8 @@ jobs:
           # this loads (same step the check and stable lanes already run).
           bash scripts/ci-bubblewrap.sh
           ./scripts/check-packaging-parity.sh
+          python3 -B scripts/test-install-host.py
+          python3 -B scripts/test-deploy-keyring-unlock.py
 
       - name: LiteRT Debian packaging contracts (asset-free)
         run: python3 -B packaging/debian/test-litert-backend-package.py
@@ -780,7 +784,7 @@ jobs:
       - name: apparmor profiles parse on the oldest supported parser
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD/packaging/apparmor:/p:ro" ubuntu:22.04 bash -c '
+          docker run --rm -v "$PWD/packaging/apparmor:/p:ro" docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f bash -c '
             set -euo pipefail
             apt-get -qq update >/dev/null
             apt-get -qq install -y apparmor >/dev/null

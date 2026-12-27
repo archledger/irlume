@@ -110,7 +110,9 @@ build() {
     if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
         features=(--features irlume-daemon/litert-backend)
     fi
-    cargo build --release --locked "${features[@]}"
+    # Bind Cargo's output directory to the tree package_irlume() collects from,
+    # so an inherited CARGO_TARGET_DIR cannot leave stale binaries packaged.
+    CARGO_TARGET_DIR="$srcdir/irlume/target" cargo build --release --locked "${features[@]}"
     # Plasma System Settings module (split package irlume-kcm).
     cmake -S kcm -B kcm-build
     cmake --build kcm-build

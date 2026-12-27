@@ -145,7 +145,7 @@ verify_env=""
 echo "Next: sign with the release key, upload, then VERIFY IT PUBLISHED:"
 echo "  debsign $BUILDROOT/irlume_${DEBVER}_source.changes"
 echo "  dput ppa:archledger/$ppa $BUILDROOT/irlume_${DEBVER}_source.changes"
-echo "  ${verify_env}python3 $REPO/scripts/verify-ppa-publish.py $VERSION"
+echo "  ${verify_env}python3 $REPO/scripts/verify-ppa-publish.py $VERSION --series $SERIES --pparev $PPAREV"
 echo
 # dput's "Successfully uploaded packages." only means Launchpad accepted the
 # upload. 0.6.1 was accepted, then its build failed, and Ubuntu users sat on

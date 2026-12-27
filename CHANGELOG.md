@@ -307,6 +307,21 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Security
 
+- Harden release and source installation scripts, AppArmor profiles, and CI
+  supply-chain gates: capture `gpg --batch --status-fd 1 --verify` exit status
+  without a pipe in `scripts/install.sh` and require both anchored `GOODSIG`
+  and `VALIDSIG` matches; stage ONNX Runtime and model weights into root-owned
+  `0755`/`0644` `/usr/local/share/irlume/` and daemon state into root-owned
+  `0700` `/var/lib/irlume` in `scripts/install-host.sh` (refusing symlink
+  inputs, destination symlinks, and unmigrated legacy `IRLUME_STATE_DIR`
+  directories), derive `/etc/systemd/system/irlumed.service` hardening from
+  `packaging/systemd/irlumed.service`, install `packaging/tmpfiles.d/irlume.conf`,
+  and load `packaging/apparmor/usr.local.bin.irlumed` when AppArmor is active;
+  add `/run/lock/irlume/ rw,` to both `irlumed` AppArmor profiles for
+  `O_PATH|O_DIRECTORY|O_NOFOLLOW` lock-directory inspection; and pin every
+  workflow container image by immutable `@sha256` digest with enforcement in
+  `scripts/check-action-pins.sh` (`#1705`).
+
 - Extend the `#159` hardware safety denylist (`irlume_camera::xu_safety`) to
   block emitter `SET_CUR` writes to Dell UltraSharp 4K WB7022 (`413c:c015`)
   Unit 6 firmware-flash (`0x03`, `0x04`, `0x0D`) and `resetUVC()` (`0x01`)
@@ -335,6 +350,33 @@ All notable changes to irlume are documented here. This project adheres to
   `0x0E`) unaffected (`#159`, `#1669`).
 
 ### Fixed
+
+- Fix KDE System Settings (`kcm_irlume`) readiness, capability negotiation, and
+  login-mode guidance: prioritize `status.camera.capture_blocked` as a problem
+  over positive sensor readiness, complete `version` contract-1 and
+  `status-json` capability negotiation before requesting or displaying status
+  (ignoring stale status failures and clearing stale banners on version
+  refusals), and instruct typing `yes` at the prompt rather than pressing an
+  empty Enter for wired `cosmic-greeter` surfaces (`#1705`).
+
+- Fix installer, keyring-deploy, packaging, and CI edge cases: recognize both
+  `install ok installed` and `hold ok installed` (and ignore
+  `deinstall ok config-files`) in `scripts/install.sh`, switch Arch version
+  queries to locale-independent `LC_ALL=C pacman -Q irlume` inside the download
+  directory while tolerating `warning:` lines, restart an already-running
+  `irlumed` on upgrades in `scripts/install-host.sh` with fail-closed `MainPID`
+  executable checks, preserve and restore pre-existing custom
+  `/etc/pam.d/plasmalogin` configs safely on apply and `--revert` in
+  `scripts/deploy-keyring-unlock.sh` (requiring root and refusing symlinks or
+  non-regular backups), dispatch `packaging/debian/postinstall.sh` on
+  maintainer-script action with offline/chroot/`DPKG_ROOT` unit enablement and
+  `.reconcile-timer-armed` parity, bind `CARGO_TARGET_DIR` explicitly in Arch
+  and Debian builds, expand the Debian glibc 2.35 floor check to all seven
+  shipped Rust artifacts, enforce version-aware release asset inventories in
+  `scripts/verify-release-assets.py`, derive PPA signing and verification
+  commands from actual `$PPAREV`/`$SERIES`, fail CI when `kcmshell6` is
+  missing, and require strict `enabled` baselines in
+  `scripts/test-package-upgrade.py` (`#1705`).
 
 - Add human-readable `startup-timed-out` error wording in KDE System Settings
   (`kcm/src/ui/labels.js` with `pagetest` coverage), document `session-busy`

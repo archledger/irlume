@@ -221,10 +221,11 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   # (the bounding set has no CAP_CHOWN). 'k' is the flock permission; without
   # this rule the daemon refuses to drive the IR emitter and logs the #283
   # warning on every start. The profile's 2026-07-09 soak predates the
-  # journal (0.8.x), which is how the gap shipped. No rule on the lock
-  # directory itself: creation is authorized on the new file's pathname, the
-  # recorded denials named only the file path, and enumerate/modify authority
-  # over every service's lock is nothing this daemon needs.
+  # journal (0.8.x), which is how the gap shipped. /run/lock/irlume/ itself
+  # needs rw so fstat() on the O_PATH|O_DIRECTORY|O_NOFOLLOW lock-dir fd
+  # (AA_MAY_GETATTR -> r) and ENOENT directory creation (w) stay confined to
+  # irlume's own lock directory without opening other services' locks.
+  /run/lock/irlume/ rw,
   /run/lock/irlume/irlume-emitter-*.lock rwk,
   # Raw TPM device conversation marker (ADR-0026): the handles already loaded
   # when a conversation starts, removed on normal exit; a leftover marker

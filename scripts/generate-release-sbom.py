@@ -14,12 +14,12 @@ import tarfile
 import tempfile
 import tomllib
 
-from release_sbom import normalize_sbom
+from release_sbom import SHIPPED_CRATES, normalize_sbom
 
 ROOT = Path(__file__).resolve().parent.parent
 # The crates whose artifacts the packages install. scripts/test-release-sbom.py
 # compares this list with what the packaging recipes ship.
-CRATES = ("cli", "daemon", "pam", "pam-view", "kwallet-init", "gkr-unlock", "password-verify")
+CRATES = SHIPPED_CRATES
 
 
 def extract_source(tree, stage):

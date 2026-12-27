@@ -36,13 +36,28 @@ KCMUtils.SimpleKCM {
     readonly property real cardWidth: Math.min(root.cardMaxWidth,
         Math.max(Kirigami.Units.gridUnit * 14,
             root.width - root.leftPadding - root.rightPadding - Kirigami.Units.gridUnit * 2))
-    readonly property bool contractOk: root.versionDoc !== null && root.versionDoc.ok === true
-        && root.versionDoc.contract_version === 1
+    readonly property bool contractOk: {
+        if (root.versionDoc === null || root.versionDoc.ok !== true || root.versionDoc.contract_version !== 1) {
+            return false;
+        }
+        const range = root.versionDoc.data && root.versionDoc.data.contract_versions;
+        if (!range || typeof range !== "object") {
+            return true;
+        }
+        const minOk = typeof range.min !== "number" || range.min <= 1;
+        const maxOk = typeof range.max !== "number" || range.max >= 1;
+        return minOk && maxOk;
+    }
     readonly property var caps: root.contractOk && root.versionDoc.data
         ? L.list(root.versionDoc.data.capabilities) : []
-    // The status data when the document is a usable answer, else null.
-    readonly property var status: root.statusDoc !== null && root.statusDoc.ok === true
+    readonly property bool hasStatusCap: root.contractOk && root.caps.indexOf("status-json") >= 0
+    readonly property bool initialLoading: root.statusDoc === null && root.pending
+    // The status data when version/capability negotiation passed and status is usable, else null.
+    readonly property var status: root.hasStatusCap && root.statusDoc !== null
+        && root.statusDoc.ok === true && root.statusDoc.contract_version === 1
         && root.statusDoc.data ? root.statusDoc.data : null
+    readonly property bool captureBlocked: !!root.status && !!root.status.camera
+        && root.status.camera.capture_blocked === true
 
     // Sub-objects are guaranteed by the contract, but a short or malformed
     // document must degrade to "not determined" rows, never a TypeError.
@@ -132,6 +147,13 @@ KCMUtils.SimpleKCM {
         const cam = s.camera || {};
         if (s.face_disabled === true) {
             return {level: L.NEUTRAL, value: "not used (the sign-in method is fingerprint only)", hint: ""};
+        }
+        if (cam.capture_blocked === true) {
+            return {
+                level: L.PROBLEM,
+                value: "capture blocked",
+                hint: "The daemon could not confirm a camera stream stopped and refuses further capture. Check Diagnostics or restart irlumed."
+            };
         }
         if (cam.known === true) {
             if (cam.rgb === true && cam.ir === true) {
@@ -288,6 +310,19 @@ KCMUtils.SimpleKCM {
             };
         }
         if (root.sensorsRow.level === L.PROBLEM) {
+            if (root.captureBlocked) {
+                return {
+                    level: L.PROBLEM,
+                    title: "Camera capture is blocked",
+                    detail: "The daemon could not confirm a camera stream stopped and refuses further face capture. Inspect diagnostics or restart irlumed. Your password still works.",
+                    primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                    primaryTarget: hasDiag ? "" : "diagnostics",
+                    primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                    secondaryText: hasDiag ? "Open irlume" : "",
+                    secondaryTarget: hasDiag ? "diagnostics" : "",
+                    secondaryNav: ""
+                };
+            }
             return {
                 level: L.PROBLEM,
                 title: "No supported face camera classified",
@@ -368,9 +403,8 @@ KCMUtils.SimpleKCM {
         root.versionFailure = "";
         root.statusFailure = "";
         root.versionPending = true;
-        root.statusPending = true;
+        root.statusPending = false;
         kcm.request("version");
-        kcm.request("status");
     }
 
     function launch(page) {
@@ -387,19 +421,44 @@ KCMUtils.SimpleKCM {
             if (name === "version") {
                 root.versionDoc = doc;
                 root.versionFailure = "";
-                root.versionPending = false;
+                if (root.hasStatusCap) {
+                    root.statusPending = true;
+                    root.versionPending = false;
+                    kcm.request("status");
+                } else {
+                    root.statusDoc = null;
+                    root.statusPending = false;
+                    root.versionPending = false;
+                    if (doc && doc.ok === true) {
+                        root.statusFailure = root.contractOk
+                            ? "the installed irlume does not advertise the status-json capability"
+                            : "the installed irlume uses an incompatible Machine API contract version";
+                    } else {
+                        root.statusFailure = "";
+                    }
+                }
             } else if (name === "status") {
+                if (!root.statusPending || !root.hasStatusCap) {
+                    return;
+                }
                 root.statusDoc = doc;
-                root.statusFailure = "";
+                root.statusFailure = (doc && doc.ok === true && doc.contract_version !== 1)
+                    ? "the status document uses an incompatible Machine API contract version"
+                    : "";
                 root.statusPending = false;
             }
         }
         function onRequestFailed(name, reason) {
             if (name === "version") {
                 root.versionDoc = null;
+                root.statusDoc = null;
                 root.versionFailure = reason;
                 root.versionPending = false;
+                root.statusPending = false;
             } else if (name === "status") {
+                if (!root.statusPending || !root.hasStatusCap) {
+                    return;
+                }
                 root.statusDoc = null;
                 root.statusFailure = reason;
                 root.statusPending = false;
@@ -420,7 +479,7 @@ KCMUtils.SimpleKCM {
             action: "read the status"
             failure: root.statusFailure
             refusal: root.statusDoc
-            pending: root.statusPending
+            pending: root.pending
             failureRetryable: root.cliFound
             onRetryRequested: root.refresh()
         }
@@ -429,7 +488,7 @@ KCMUtils.SimpleKCM {
             action: "read the irlume version"
             failure: root.versionFailure
             refusal: root.versionDoc
-            pending: root.versionPending
+            pending: root.pending
             failureRetryable: root.cliFound
             onRetryRequested: root.refresh()
         }
@@ -449,7 +508,7 @@ KCMUtils.SimpleKCM {
             objectName: "loading"
             Layout.alignment: Qt.AlignHCenter
             Layout.topMargin: Kirigami.Units.gridUnit * 4
-            visible: root.statusDoc === null && root.statusPending
+            visible: root.initialLoading
             text: "Reading status…"
         }
 
@@ -460,7 +519,7 @@ KCMUtils.SimpleKCM {
             maxWidth: root.cardMaxWidth
             cardWidth: root.cardWidth
             tintLevel: root.readiness.level
-            visible: root.status !== null && !(root.statusDoc === null && root.statusPending)
+            visible: root.status !== null && !root.initialLoading
 
             property string level: root.readiness.level
 
@@ -572,7 +631,7 @@ KCMUtils.SimpleKCM {
             caption: "Read-only · edits open in irlume"
             maxWidth: root.cardMaxWidth
             cardWidth: root.cardWidth
-            visible: root.status !== null && !(root.statusDoc === null && root.statusPending)
+            visible: root.status !== null && !root.initialLoading
 
             StatusRow {
                 objectName: "daemonRow"
@@ -661,7 +720,7 @@ KCMUtils.SimpleKCM {
             Layout.maximumWidth: root.cardMaxWidth
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
-            visible: root.status === null && !root.statusPending
+            visible: root.status === null && !root.pending
             icon.name: "dialog-warning"
             text: "No status available"
             explanation: "The message at the top says why. Refresh to ask again."
@@ -676,7 +735,7 @@ KCMUtils.SimpleKCM {
             title: "Inspect & Configure"
             maxWidth: root.cardMaxWidth
             cardWidth: root.cardWidth
-            visible: !(root.statusDoc === null && root.statusPending) && root.hasDetailsCard
+            visible: !root.initialLoading && root.hasDetailsCard
 
             NavRow {
                 id: navLogin
@@ -734,7 +793,7 @@ KCMUtils.SimpleKCM {
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.bottomMargin: Kirigami.Units.smallSpacing
-            visible: !(root.statusDoc === null && root.statusPending)
+            visible: !root.initialLoading
             horizontalAlignment: Text.AlignHCenter
             font: Kirigami.Theme.smallFont
             wrapMode: Text.Wrap
@@ -742,7 +801,13 @@ KCMUtils.SimpleKCM {
                 const ver = root.contractOk
                     ? ("irlume " + root.versionDoc.engine_version
                        + " · Machine API contract " + root.versionDoc.contract_version)
-                    : (root.versionPending ? "" : "irlume version: not determined");
+                    : (root.versionPending ? ""
+                        : (root.versionDoc && root.versionDoc.ok === true
+                           && root.versionDoc.contract_version !== undefined
+                            ? ("irlume " + L.text(root.versionDoc.engine_version)
+                               + " · Machine API contract " + L.text(root.versionDoc.contract_version)
+                               + " (unsupported)")
+                            : "irlume version: not determined"));
                 const note = "Changes open in the irlume terminal interface with confirmation.";
                 return ver.length > 0 ? (ver + " · " + note) : note;
             }

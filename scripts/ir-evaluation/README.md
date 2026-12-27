@@ -15,8 +15,10 @@ now install `request_contract.py` alongside the three original Python modules.
 
 ## Diagnostic report records
 
-New diagnostic builds emit report schema 4. `identity_acceptance` is
-`best_template`, `centroid`, or `both` when the final category is
+New diagnostic builds emit report schema 5 (or schema 4 on older builds).
+`identity_acceptance` is `best_template`, `centroid`, `both`,
+`cross_spectral_best`, or `cross_spectral_centroid` in schema 5 (and only
+`best_template`, `centroid`, or `both` in schema 4) when the final category is
 `candidate_match`; every other category requires null. The label records which
 existing finite-score identity predicates passed without exposing a score,
 template, or identity. A final cancellation or expiry clears the label.
@@ -26,9 +28,13 @@ it does not supply that coverage or qualify a device or policy.
 `capture_stages_ms` contains the nine
 schema-2 nullable millisecond fields (`open`, `session_setup`, `buffers`, `metadata`,
 `emitter`, `warmup`, `rate_fill`, `frames`, `session_release`) plus six teardown
-fields described below. The wrapper also accepts exact older schemas 1, 2 and 3;
-unknown fields, labels and versions are refused.
-The host configuration and wrapper ledger schemas remain 1.
+fields described below. For `ir_only_evaluation`, the wrapper also accepts exact
+older schemas 1, 2, 3 and 4; for `ir_request_evaluation`, it accepts report
+schema 2 (adding `cross_spectral_best` and `cross_spectral_centroid` for
+`would_grant`) alongside preserved historical report schema 1. Unknown fields,
+labels and versions are refused.
+The host configuration (1 for one-shot, 2 for request evaluation) and wrapper
+ledger schemas remain unchanged.
 
 Timing storage is fixed-size, request-local and enabled by the nondefault
 `irlume-camera/capture-timing` feature, selected by `ir-only-evaluation`. Scope

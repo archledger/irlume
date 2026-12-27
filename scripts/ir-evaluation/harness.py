@@ -152,29 +152,36 @@ def checked_report(record, *, request_mode=False):
         raise ValueError("unexpected diagnostic output schema")
     version = record.get("schema")
     extra = set()
-    if type(version) is int and version in (2, 3, 4):
+    if type(version) is int and version in (2, 3, 4, 5):
         extra.add("capture_stages_ms")
-    if version == 4:
+    if type(version) is int and version in (4, 5):
         extra.add("identity_acceptance")
     if record.keys() != required | TIMINGS | extra:
         raise ValueError("unexpected diagnostic output schema")
     if (
         type(record["schema"]) is not int
-        or record["schema"] not in (1, 2, 3, 4)
+        or record["schema"] not in (1, 2, 3, 4, 5)
         or record["operation"] != "ir_only_evaluation"
         or record["authentication_granted"] is not False
     ):
         raise ValueError("not a non-granting diagnostic result")
     if not isinstance(record["category"], str) or record["category"] not in CATEGORIES:
         raise ValueError("unknown result category")
-    if version == 4:
+    if version in (4, 5):
         acceptance = record["identity_acceptance"]
-        if record["category"] == "candidate_match":
-            if type(acceptance) is not str or acceptance not in {
+        allowed_acceptance = (
+            {"best_template", "centroid", "both"}
+            if version == 4
+            else {
                 "best_template",
                 "centroid",
                 "both",
-            }:
+                "cross_spectral_best",
+                "cross_spectral_centroid",
+            }
+        )
+        if record["category"] == "candidate_match":
+            if type(acceptance) is not str or acceptance not in allowed_acceptance:
                 raise ValueError("invalid identity acceptance evidence")
         elif acceptance is not None:
             raise ValueError("identity acceptance contradicts result category")
@@ -184,7 +191,7 @@ def checked_report(record, *, request_mode=False):
             continue
         if type(value) is not int or not 0 <= value <= 3_600_000:
             raise ValueError("invalid stage timing")
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, 5):
         stages = record["capture_stages_ms"]
         labels = {
             "open",
@@ -197,7 +204,7 @@ def checked_report(record, *, request_mode=False):
             "frames",
             "session_release",
         }
-        if version in (3, 4):
+        if version in (3, 4, 5):
             labels |= {
                 "image_stop",
                 "metadata_streamoff",

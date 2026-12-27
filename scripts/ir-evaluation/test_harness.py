@@ -280,6 +280,62 @@ class TraceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 harness.checked_report(invalid)
 
+    def test_version_five_accepts_cross_spectral_evidence_and_v4_rejects_it(self):
+        stages = dict.fromkeys(
+            [
+                "open",
+                "session_setup",
+                "buffers",
+                "metadata",
+                "emitter",
+                "warmup",
+                "rate_fill",
+                "frames",
+                "session_release",
+                "image_stop",
+                "metadata_streamoff",
+                "metadata_buffers",
+                "metadata_format",
+                "metadata_close",
+                "emitter_restore",
+            ]
+        )
+        base = {
+            "schema": 5,
+            "operation": "ir_only_evaluation",
+            "authentication_granted": False,
+            "category": "candidate_match",
+            "identity_acceptance": "cross_spectral_centroid",
+            "elapsed_ms": 5700,
+            "capture_ms": 5699,
+            "detection_ms": 0,
+            "pad_ms": 0,
+            "identity_ms": 1,
+            "capture_stages_ms": stages,
+        }
+        for acceptance in [
+            "best_template",
+            "centroid",
+            "both",
+            "cross_spectral_best",
+            "cross_spectral_centroid",
+        ]:
+            record = dict(base, identity_acceptance=acceptance)
+            self.assertEqual(harness.checked_report(record), record)
+        for invalid in [None, "unknown", True, 1, [], {}]:
+            with self.assertRaises(ValueError):
+                harness.checked_report(dict(base, identity_acceptance=invalid))
+        for category in ["identity_mismatch", "cancelled"]:
+            with self.assertRaises(ValueError):
+                harness.checked_report(dict(base, category=category))
+            refusal = dict(base, category=category, identity_acceptance=None)
+            self.assertEqual(harness.checked_report(refusal), refusal)
+        for cross_spectral in ["cross_spectral_best", "cross_spectral_centroid"]:
+            with self.assertRaises(ValueError):
+                harness.checked_report(
+                    dict(base, schema=4, identity_acceptance=cross_spectral)
+                )
+
     def test_version_two_capture_timings_are_exact_and_bounded(self):
         stages = dict.fromkeys(
             [

@@ -613,6 +613,7 @@ mod onnx {
         description: String,
     }
 
+    #[derive(Debug)]
     struct ProbeFailure {
         message: String,
         still_mapped: bool,
@@ -629,7 +630,12 @@ mod onnx {
     /// string.
     unsafe fn dlclose_and_check_resident(handle: *mut libc::c_void, name: &std::ffi::CStr) -> bool {
         libc::dlclose(handle);
-        let check = libc::dlopen(name.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LOCAL);
+        // POSIX/glibc dlopen(3) requires RTLD_NOW or RTLD_LAZY alongside
+        // RTLD_NOLOAD; omitting both fails with EINVAL and returns NULL.
+        let check = libc::dlopen(
+            name.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_LOCAL,
+        );
         if !check.is_null() {
             libc::dlclose(check);
             true
@@ -5520,6 +5526,46 @@ mod onnx {
             assert_eq!(load_cache.lock().unwrap().len(), 1);
             // SAFETY: F_GETFD reads descriptor flags without modifying state.
             assert!(unsafe { libc::fcntl(load_fd, libc::F_GETFD) } >= 0);
+        }
+
+        #[test]
+        fn dlclose_and_check_resident_detects_resident_vs_absent_libraries() {
+            // Exercise glibc dlopen(RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL)
+            // directly: libc.so.6 is always resident in this process so
+            // dlclose leaves it mapped, whereas an absent/unloaded path is not.
+            // SAFETY: c"libc.so.6" is a valid NUL-terminated C string.
+            let handle =
+                unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle.is_null(), "libc.so.6 must open");
+            // SAFETY: `handle` is a live non-null handle from `dlopen` above.
+            let still_resident = unsafe { dlclose_and_check_resident(handle, c"libc.so.6") };
+            assert!(
+                still_resident,
+                "resident libc.so.6 must report still_mapped = true after dlclose"
+            );
+
+            // SAFETY: c"libc.so.6" is a valid NUL-terminated C string.
+            let handle2 =
+                unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle2.is_null(), "libc.so.6 must open");
+            // SAFETY: `handle2` is a live non-null handle from `dlopen` above.
+            let absent_resident =
+                unsafe { dlclose_and_check_resident(handle2, c"/nonexistent/not-loaded.so") };
+            assert!(
+                !absent_resident,
+                "absent library must report still_mapped = false"
+            );
+
+            let resident_err = probe_runtime_detailed(c"libc.so.6").unwrap_err();
+            assert!(
+                resident_err.still_mapped,
+                "probe_runtime_detailed must report still_mapped = true for resident libc.so.6"
+            );
+            let absent_err = probe_runtime_detailed(c"/nonexistent/libonnxruntime.so").unwrap_err();
+            assert!(
+                !absent_err.still_mapped,
+                "probe_runtime_detailed must report still_mapped = false on dlopen failure"
+            );
         }
 
         #[test]

@@ -147,7 +147,12 @@ fn backend_tui_confirms_fixed_admin_invocation() {
             assert_eq!(cmd.get_program(), exe.as_str());
             assert_eq!(args, fixed);
         } else {
-            assert_eq!(cmd.get_program(), "sudo");
+            let program = std::path::Path::new(cmd.get_program());
+            assert!(
+                program.is_absolute()
+                    && program.file_name() == Some(std::ffi::OsStr::new("sudo")),
+                "expected fixed-path sudo, got {program:?}"
+            );
             assert_eq!(args[0], exe.as_str());
             assert_eq!(args[1..], fixed);
         }

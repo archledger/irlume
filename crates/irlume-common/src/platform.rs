@@ -32,10 +32,52 @@ pub enum SystemCommand {
     /// dpkg's database query tool, asked who owns a file and for that
     /// package's `md5sums` record.
     DpkgQuery,
+    /// Fedora/RHEL PAM profile manager.
+    Authselect,
+    /// Debian/Ubuntu PAM profile manager.
+    PamAuthUpdate,
+    /// AppArmor status query tool.
+    ApparmorStatus,
+    /// AppArmor policy loader/remover.
+    ApparmorParser,
+    /// Fedora/RHEL package manager.
+    Dnf,
+    /// Debian/Ubuntu interactive package manager.
+    Apt,
+    /// Debian/Ubuntu scriptable package manager.
+    AptGet,
+    /// Ubuntu PPA management helper.
+    AddAptRepository,
+    /// Arch package manager.
+    Pacman,
+    /// RPM database query tool.
+    Rpm,
+    /// Debian/Ubuntu APT cache query tool.
+    AptCache,
+    /// `pam_faillock` tally query/reset tool.
+    Faillock,
+    /// NSS database query tool (`getent passwd`).
+    Getent,
+    /// Polkit registered-action query tool.
+    Pkaction,
+    /// Systemd journal reader.
+    Journalctl,
+    /// Systemd TPM2 pcrlock policy manager.
+    SystemdPcrlock,
+    /// Process signaling helper used as fprintd restart fallback.
+    Pkill,
+    /// Privilege elevation wrapper.
+    Sudo,
+    /// HTTP client used by update/PPA release checks.
+    Curl,
+    /// Gzip decompressor used by PPA index checks.
+    Gzip,
+    /// Directory listing tool used to inspect SELinux labels (`ls -Z`).
+    Ls,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 30] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
@@ -45,6 +87,27 @@ impl SystemCommand {
         Self::Dpkg,
         Self::PacmanConf,
         Self::DpkgQuery,
+        Self::Authselect,
+        Self::PamAuthUpdate,
+        Self::ApparmorStatus,
+        Self::ApparmorParser,
+        Self::Dnf,
+        Self::Apt,
+        Self::AptGet,
+        Self::AddAptRepository,
+        Self::Pacman,
+        Self::Rpm,
+        Self::AptCache,
+        Self::Faillock,
+        Self::Getent,
+        Self::Pkaction,
+        Self::Journalctl,
+        Self::SystemdPcrlock,
+        Self::Pkill,
+        Self::Sudo,
+        Self::Curl,
+        Self::Gzip,
+        Self::Ls,
     ];
 
     /// The tool's file name, as a refusal names it.
@@ -60,6 +123,27 @@ impl SystemCommand {
             Self::Dpkg => "dpkg",
             Self::PacmanConf => "pacman-conf",
             Self::DpkgQuery => "dpkg-query",
+            Self::Authselect => "authselect",
+            Self::PamAuthUpdate => "pam-auth-update",
+            Self::ApparmorStatus => "apparmor_status",
+            Self::ApparmorParser => "apparmor_parser",
+            Self::Dnf => "dnf",
+            Self::Apt => "apt",
+            Self::AptGet => "apt-get",
+            Self::AddAptRepository => "add-apt-repository",
+            Self::Pacman => "pacman",
+            Self::Rpm => "rpm",
+            Self::AptCache => "apt-cache",
+            Self::Faillock => "faillock",
+            Self::Getent => "getent",
+            Self::Pkaction => "pkaction",
+            Self::Journalctl => "journalctl",
+            Self::SystemdPcrlock => "systemd-pcrlock",
+            Self::Pkill => "pkill",
+            Self::Sudo => "sudo",
+            Self::Curl => "curl",
+            Self::Gzip => "gzip",
+            Self::Ls => "ls",
         }
     }
 
@@ -69,19 +153,37 @@ impl SystemCommand {
         self.path_in(Path::new("/"))
     }
 
+    /// Build a [`std::process::Command`] targeting this tool at its fixed
+    /// system prefix, never through `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::NotFound`] when the tool is absent from
+    /// every fixed system prefix.
+    pub fn command(self) -> std::io::Result<std::process::Command> {
+        let path = self.path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("trusted {} executable not found", self.basename()),
+            )
+        })?;
+        Ok(std::process::Command::new(path))
+    }
+
     fn path_in(self, root: &Path) -> Option<PathBuf> {
         system_command_path_in(root, self.basename())
     }
 }
 
 fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
-    if !SystemCommand::ALL
+    let command = SystemCommand::ALL
         .iter()
-        .any(|command| command.basename() == basename)
-    {
-        return None;
-    }
-    const PREFIXES: [&str; 7] = [
+        .copied()
+        .find(|command| command.basename() == basename)?;
+    // On NixOS, `/run/current-system/sw/bin/sudo` is non-setuid; the setuid
+    // wrapper lives at `/run/wrappers/bin/sudo` and must take precedence.
+    const NIXOS_WRAPPER_PREFIXES: [&str; 1] = ["run/wrappers/bin"];
+    const STANDARD_PREFIXES: [&str; 7] = [
         "usr/bin",
         "usr/sbin",
         "bin",
@@ -90,11 +192,28 @@ fn system_command_path_in(root: &Path, basename: &str) -> Option<PathBuf> {
         "usr/local/sbin",
         "run/current-system/sw/bin",
     ];
-    PREFIXES.iter().find_map(|prefix| {
-        let path = root.join(prefix).join(basename);
-        let metadata = std::fs::metadata(&path).ok()?;
-        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
-    })
+    const SYSTEMD_LIB_PREFIXES: [&str; 3] = [
+        "usr/lib/systemd",
+        "lib/systemd",
+        "run/current-system/sw/lib/systemd",
+    ];
+    let leading: &[&str] = match command {
+        SystemCommand::Sudo => &NIXOS_WRAPPER_PREFIXES,
+        _ => &[],
+    };
+    let trailing: &[&str] = match command {
+        SystemCommand::SystemdPcrlock => &SYSTEMD_LIB_PREFIXES,
+        _ => &[],
+    };
+    leading
+        .iter()
+        .chain(STANDARD_PREFIXES.iter())
+        .chain(trailing.iter())
+        .find_map(|prefix| {
+            let path = root.join(prefix).join(basename);
+            let metadata = std::fs::metadata(&path).ok()?;
+            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
+        })
 }
 
 /// Distro family, for choosing the PAM-wiring mechanism.
@@ -585,9 +704,66 @@ mod tests {
         }
         assert_eq!(
             SystemCommand::ALL.len(),
-            9,
+            30,
             "each fixed-location tool is listed once"
         );
+    }
+
+    #[test]
+    fn added_system_commands_match_their_exact_basenames_and_systemd_pcrlock_lib_prefix() {
+        let expected = [
+            (SystemCommand::Authselect, "authselect"),
+            (SystemCommand::PamAuthUpdate, "pam-auth-update"),
+            (SystemCommand::ApparmorStatus, "apparmor_status"),
+            (SystemCommand::ApparmorParser, "apparmor_parser"),
+            (SystemCommand::Dnf, "dnf"),
+            (SystemCommand::Apt, "apt"),
+            (SystemCommand::AptGet, "apt-get"),
+            (SystemCommand::AddAptRepository, "add-apt-repository"),
+            (SystemCommand::Pacman, "pacman"),
+            (SystemCommand::Rpm, "rpm"),
+            (SystemCommand::AptCache, "apt-cache"),
+            (SystemCommand::Faillock, "faillock"),
+            (SystemCommand::Getent, "getent"),
+            (SystemCommand::Pkaction, "pkaction"),
+            (SystemCommand::Journalctl, "journalctl"),
+            (SystemCommand::SystemdPcrlock, "systemd-pcrlock"),
+            (SystemCommand::Pkill, "pkill"),
+            (SystemCommand::Sudo, "sudo"),
+            (SystemCommand::Curl, "curl"),
+            (SystemCommand::Gzip, "gzip"),
+            (SystemCommand::Ls, "ls"),
+        ];
+        for (command, name) in expected {
+            assert_eq!(command.basename(), name);
+            assert!(SystemCommand::ALL.contains(&command), "{name}");
+        }
+
+        // Distinct basenames across ALL.
+        let mut names: Vec<&str> = SystemCommand::ALL.iter().map(|c| c.basename()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), SystemCommand::ALL.len());
+
+        // systemd-pcrlock lives in /usr/lib/systemd on Arch/Fedora/Debian when
+        // not symlinked into /usr/bin, while ordinary tools never resolve from
+        // /usr/lib/systemd.
+        let root = std::env::temp_dir().join(format!(
+            "irlume-system-command-pcrlock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pcrlock = root.join("usr/lib/systemd/systemd-pcrlock");
+        std::fs::create_dir_all(pcrlock.parent().unwrap()).unwrap();
+        std::fs::write(&pcrlock, b"fixture").unwrap();
+        std::fs::set_permissions(&pcrlock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(SystemCommand::SystemdPcrlock.path_in(&root), Some(pcrlock));
+
+        let stray_ls = root.join("usr/lib/systemd/ls");
+        std::fs::write(&stray_ls, b"fixture").unwrap();
+        std::fs::set_permissions(&stray_ls, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(SystemCommand::Ls.path_in(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -611,6 +787,51 @@ mod tests {
         symlink(&store, &profile).unwrap();
 
         assert_eq!(SystemCommand::Systemctl.path_in(&root), Some(profile));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sudo_prefers_nixos_wrapper_prefix_and_other_commands_ignore_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-system-command-nixos-sudo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let wrapper_sudo = root.join("run/wrappers/bin/sudo");
+        let sw_sudo = root.join("run/current-system/sw/bin/sudo");
+        let usr_sudo = root.join("usr/bin/sudo");
+        for path in [&wrapper_sudo, &sw_sudo, &usr_sudo] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            SystemCommand::Sudo.path_in(&root),
+            Some(wrapper_sudo.clone()),
+            "NixOS setuid wrapper /run/wrappers/bin/sudo must beat standard prefixes"
+        );
+
+        // A non-executable wrapper entry is ignored and falls through to standard prefixes.
+        std::fs::set_permissions(&wrapper_sudo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(SystemCommand::Sudo.path_in(&root), Some(usr_sudo));
+
+        // Non-sudo commands must never resolve from /run/wrappers/bin.
+        for command in [SystemCommand::Systemctl, SystemCommand::Pkill] {
+            let wrapper_tool = root.join("run/wrappers/bin").join(command.basename());
+            std::fs::write(&wrapper_tool, b"fixture").unwrap();
+            std::fs::set_permissions(&wrapper_tool, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                command.path_in(&root),
+                None,
+                "{} must not search run/wrappers/bin",
+                command.basename()
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1946,3 +1946,351 @@ fn wave2_qa_diagnostics_left_pane_keeps_1col_gutter_before_split_divider() {
         );
     }
 }
+
+#[test]
+fn stale_live_ready_reply_across_daemon_restart_does_not_finish_reconnect() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    let t0 = app.now();
+    app.daemon_up = true;
+    app.daemon_reach = crate::commands::DaemonReach::Running;
+    app.resume_enroll = Some(ResumeEnroll::New);
+
+    // Pre-restart Worker::Live request is already in flight before terminal handoff.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+    app.live_load = Some(stale_rx);
+
+    use std::os::unix::process::ExitStatusExt;
+    app.mock_sudo_status = Some(Box::new(|_| Ok(std::process::ExitStatus::from_raw(0))));
+    app.run_suspended_action(Suspend::RestartDaemonOnly);
+    app.begin_daemon_reconnect();
+    assert!(app.daemon_reconnecting());
+    assert!(!app.daemon_up);
+    assert!(app.live.is_none(), "pre-restart live snapshot must be cleared");
+
+    // A delayed pre-restart Ready snapshot lands on the old receiver.
+    let mut stale_ready = live_test_snapshot();
+    stale_ready.stage = irlume_common::live::LiveStage::Ready;
+    stale_tx.send(Ok(stale_ready)).unwrap();
+    app.poll();
+
+    assert!(
+        !app.daemon_up,
+        "stale pre-restart Ready snapshot must not mark daemon_up"
+    );
+    assert!(
+        app.daemon_reconnecting(),
+        "stale pre-restart Ready snapshot must not terminate reconnect sweep"
+    );
+    assert!(
+        app.resume_enroll.is_some(),
+        "stale pre-restart Ready snapshot must not prematurely resume parked enrollment"
+    );
+    assert!(
+        app.freshness.cycle(Worker::Live).pending(),
+        "discarded stale live cycle must queue a replacement poll"
+    );
+
+    // A fresh post-restart live poll delivers current Starting state and is accepted.
+    assert!(app.freshness.cycle_mut(Worker::Live).begin());
+    let (fresh_tx, fresh_rx) = std::sync::mpsc::channel();
+    app.live_load = Some(fresh_rx);
+    let mut current_starting = live_test_snapshot();
+    current_starting.daemon_instance =
+        serde_json::from_value(serde_json::json!("66666666666666666666666666666666")).unwrap();
+    current_starting.stage = irlume_common::live::LiveStage::Starting;
+    fresh_tx.send(Ok(current_starting)).unwrap();
+    app.clock_override = Some(t0 + Duration::from_millis(50));
+    app.poll();
+
+    assert!(!app.daemon_up, "Starting stage must keep daemon_up false");
+    assert_eq!(app.daemon_reach, crate::commands::DaemonReach::Starting);
+    assert!(app.daemon_reconnecting());
+    assert_eq!(
+        app.live.as_ref().map(|s| s.stage),
+        Some(irlume_common::live::LiveStage::Starting)
+    );
+    drain_loads(&mut app);
+}
+
+#[test]
+fn restart_daemon_enable_failure_is_not_masked_by_successful_restart() {
+    use std::os::unix::process::ExitStatusExt;
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.restart_needed = true;
+    app.daemon_up = true;
+    app.resume_enroll = Some(ResumeEnroll::New);
+
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let rec = std::sync::Arc::clone(&recorded);
+    app.mock_sudo_status = Some(Box::new(move |cmd| {
+        let mut argv = vec![cmd.get_program().to_string_lossy().into_owned()];
+        argv.extend(cmd.get_args().map(|a| a.to_string_lossy().into_owned()));
+        let is_enable = argv.iter().any(|a| a == "enable");
+        rec.lock().unwrap().push(argv);
+        if is_enable {
+            Ok(std::process::ExitStatus::from_raw(1 << 8))
+        } else {
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+    }));
+
+    app.run_suspended_action(Suspend::RestartDaemon);
+
+    let calls = recorded.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "RestartDaemon must run systemctl enable and systemctl restart separately: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|argv| !argv.iter().any(|a| a == "sh" || a == "-c")),
+        "RestartDaemon must never invoke sh -c: {calls:?}"
+    );
+    assert!(
+        calls[0].windows(3).any(|w| {
+            let p = std::path::Path::new(&w[0]);
+            p.is_absolute()
+                && p.file_name() == Some(std::ffi::OsStr::new("systemctl"))
+                && w[1] == "enable"
+                && w[2] == "irlumed"
+        }),
+        "first step must be fixed-path systemctl enable irlumed: {:?}",
+        calls[0]
+    );
+    assert!(
+        calls[1].windows(3).any(|w| {
+            let p = std::path::Path::new(&w[0]);
+            p.is_absolute()
+                && p.file_name() == Some(std::ffi::OsStr::new("systemctl"))
+                && w[1] == "restart"
+                && w[2] == "irlumed"
+        }),
+        "second step must be fixed-path systemctl restart irlumed: {:?}",
+        calls[1]
+    );
+    let err = app
+        .error
+        .as_deref()
+        .expect("failed enable with successful restart must raise an error banner");
+    assert!(
+        err.contains("systemctl restart irlumed succeeded")
+            && err.contains("systemctl enable irlumed did not complete"),
+        "partial failure message must report both outcomes: {err}"
+    );
+    assert!(
+        app.resume_enroll.is_none(),
+        "failed enable must drop parked enrollment"
+    );
+    assert!(
+        !app.daemon_up && app.daemon_reach == crate::commands::DaemonReach::Starting,
+        "successful restart must still reset daemon_up for reconnection"
+    );
+    assert!(
+        !app.activity
+            .iter()
+            .any(|(_, msg)| msg == "enable + start irlumed: done"),
+        "must not log success when enable failed"
+    );
+
+    // Also verify RestartFprintd invokes fixed-path systemctl then pkill without sh -c.
+    let fp_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let fp_rec = std::sync::Arc::clone(&fp_calls);
+    app.error = None;
+    app.mock_sudo_status = Some(Box::new(move |cmd| {
+        let mut argv = vec![cmd.get_program().to_string_lossy().into_owned()];
+        argv.extend(cmd.get_args().map(|a| a.to_string_lossy().into_owned()));
+        let is_systemctl = argv.iter().any(|a| a.ends_with("/systemctl"));
+        fp_rec.lock().unwrap().push(argv);
+        if is_systemctl {
+            Ok(std::process::ExitStatus::from_raw(1 << 8))
+        } else {
+            Ok(std::process::ExitStatus::from_raw(0))
+        }
+    }));
+    app.run_suspended_action(Suspend::RestartFprintd);
+    let fp_calls = fp_calls.lock().unwrap().clone();
+    assert_eq!(fp_calls.len(), 2, "expected systemctl then pkill: {fp_calls:?}");
+    assert!(
+        fp_calls
+            .iter()
+            .all(|argv| !argv.iter().any(|a| a == "sh" || a == "-c")),
+        "RestartFprintd must never invoke sh -c: {fp_calls:?}"
+    );
+    assert!(
+        fp_calls[1].windows(2).any(|w| {
+            let p = std::path::Path::new(&w[0]);
+            p.is_absolute()
+                && p.file_name() == Some(std::ffi::OsStr::new("pkill"))
+                && w[1] == "fprintd"
+        }),
+        "fallback must be fixed-path pkill fprintd: {:?}",
+        fp_calls[1]
+    );
+    assert!(app.error.is_none());
+    drain_loads(&mut app);
+}
+
+#[test]
+fn visible_error_banner_takes_priority_over_confirm_quit_on_async_task_failure() {
+    let _sock = dead_socket();
+
+    // Case 1: op fails while ConfirmAct::Quit is open -> obsolete quit confirm is retired,
+    // Problem banner is visible, and 'y' must NOT quit.
+    let mut app = test_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.op = Some(Op {
+        label: "Disarming keyring".into(),
+        tag: OpTag::Generic,
+        rx,
+    });
+    app.on_key(KeyCode::Char('q'));
+    assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+    tx.send((false, "daemon refused request".into())).unwrap();
+    app.poll();
+    assert!(app.error.is_some(), "op failure must raise Problem banner");
+    assert!(
+        app.confirm.is_none(),
+        "obsolete ConfirmAct::Quit must clear once no task is running"
+    );
+    let view = draw_text(&app);
+    assert!(view.contains("Problem"), "{view}");
+    app.on_key(KeyCode::Char('y'));
+    assert!(!app.quit, "'y' on visible Problem banner must not quit");
+    assert!(app.error.is_none(), "'y' dismisses the Problem banner");
+    drain_loads(&mut app);
+
+    // Case 2: Another active task keeps ConfirmAct::Quit alive behind a visible Problem banner ->
+    // 'y' must NOT quit, and Esc must dismiss the visible Problem banner FIRST.
+    let mut app2 = test_app();
+    let (_etx, erx) = std::sync::mpsc::channel();
+    app2.enroll = Some(EnrollUi {
+        generation: None,
+        session_merge: None,
+        rx: erx,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        profile: "main".into(),
+        last: None,
+        viewfinder: None,
+        phase: EnrollmentPhase::Framing,
+        capture_framing: None,
+        count: None,
+        stalled: None,
+        captured: 1,
+        target: 5,
+        base: 0,
+        ambient_base: 0,
+        improve: false,
+    });
+    app2.on_key(KeyCode::Char('q'));
+    assert!(matches!(app2.confirm, Some((_, _, ConfirmAct::Quit))));
+    app2.set_error("camera temporarily unavailable");
+    assert!(matches!(app2.confirm, Some((_, _, ConfirmAct::Quit))));
+    let view2 = draw_text(&app2);
+    assert!(view2.contains("Problem"), "{view2}");
+
+    // 'y' dismisses the visible Problem banner without quitting.
+    app2.on_key(KeyCode::Char('y'));
+    assert!(!app2.quit, "'y' must not act on hidden ConfirmAct::Quit");
+    assert!(app2.error.is_none());
+    assert!(matches!(app2.confirm, Some((_, _, ConfirmAct::Quit))));
+
+    // Re-raise error: Esc dismisses the visible error FIRST, leaving ConfirmAct::Quit intact.
+    app2.set_error("second failure");
+    app2.on_key(KeyCode::Esc);
+    assert!(app2.error.is_none(), "Esc must dismiss visible error first");
+    assert!(
+        matches!(app2.confirm, Some((_, _, ConfirmAct::Quit))),
+        "ConfirmAct::Quit remains open underneath until the next keypress"
+    );
+    app2.on_key(KeyCode::Esc);
+    assert!(app2.confirm.is_none());
+}
+
+#[test]
+fn drain_loads_waits_for_live_and_qualification_workers() {
+    let _sock = dead_socket();
+    let mut app = test_app();
+
+    let (live_tx, live_rx) = std::sync::mpsc::channel();
+    app.live_load = Some(live_rx);
+    let (qual_tx, qual_rx) = std::sync::mpsc::channel();
+    app.qualification_load = Some(qual_rx);
+
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = live_tx.send(Err("offline".into()));
+        let _ = qual_tx.send(None);
+    });
+
+    drain_loads(&mut app);
+    sender.join().unwrap();
+    assert!(app.live_load.is_none());
+    assert!(app.qualification_load.is_none());
+}
+
+#[test]
+fn diagnostics_refresh_dispatches_camera_listing_after_live_snapshot_arrives() {
+    let _sock = dead_socket();
+    let mut app = live_test_app();
+    app.screen = SC_REPAIR;
+    app.classified_epoch = app.camera_epoch.clone();
+    assert!(!app.camera_refresh_requested);
+
+    // Pressing `r` on Diagnostics invalidates Source::Live (clearing
+    // current_inventory()) and Worker::Cameras, so refresh_camera_listing()
+    // defers until the replacement live snapshot arrives.
+    app.on_key(KeyCode::Char('r'));
+    assert!(app.current_inventory().is_none());
+    assert!(
+        app.camera_load.is_none(),
+        "camera listing waits until fresh live inventory arrives"
+    );
+    assert!(
+        app.camera_refresh_requested,
+        "Diagnostics refresh must remember the deferred camera listing"
+    );
+    // Drain the background loads started by `r` against the dead socket.
+    drain_loads(&mut app);
+    assert!(app.camera_load.is_none());
+    assert!(
+        app.camera_refresh_requested,
+        "deferred camera refresh must survive dead-socket poll until live arrives"
+    );
+
+    // Once Source::Live arrives with an idle Ready daemon, refresh_due()
+    // dispatches the deferred camera listing on SC_REPAIR and clears the flag.
+    let now = app.now();
+    app.apply_live_snapshot(live_test_snapshot(), now);
+    assert!(
+        app.cameras_refresh_due(true),
+        "Diagnostics camera listing must become due once live inventory arrives"
+    );
+    app.refresh_due(now);
+    assert!(
+        app.camera_load.is_some(),
+        "refresh_due() must dispatch the deferred camera listing on Diagnostics"
+    );
+    assert!(
+        !app.camera_refresh_requested,
+        "spawning camera_load must clear camera_refresh_requested"
+    );
+    drain_loads(&mut app);
+
+    // Leaving Diagnostics before Source::Live arrives must cancel a pending
+    // Diagnostics camera refresh rather than listing cameras on another screen.
+    app.on_key(KeyCode::Char('r'));
+    assert!(app.camera_refresh_requested);
+    drain_loads(&mut app);
+    app.enter_screen(SC_WELCOME);
+    assert!(!app.camera_refresh_requested);
+    let later = app.now();
+    app.apply_live_snapshot(live_test_snapshot(), later);
+    assert!(
+        !app.cameras_refresh_due(true),
+        "leaving Diagnostics cancels the deferred camera listing"
+    );
+    drain_loads(&mut app);
+}

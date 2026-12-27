@@ -4292,3 +4292,137 @@ fn wave3_camera_diag_sheet_requests_structured_errors_with_legacy_fallback_and_r
         );
     }
 }
+
+#[test]
+fn wave3_doctor_sheet_failed_worker_shows_explicit_failure_with_retry_under_all_filter() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+
+    // Disconnected worker receiver (e.g. worker panicked before sending rows).
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    app.doctor_sheet = Some(DoctorSheet::from_in_flight("alice".into(), rx));
+    app.poll();
+
+    let sheet = app.doctor_sheet.as_ref().expect("doctor sheet open");
+    assert!(!sheet.loading);
+    assert_eq!(sheet.filter, DoctorFilter::All);
+    assert!(sheet.error.is_some(), "disconnected worker must record failure");
+
+    let rendered = draw_text_at(&app, 100, 28);
+    assert!(
+        rendered.contains("Diagnostics collection failed"),
+        "summary must report collection failure instead of zero counts:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Diagnostics collection ended without returning results."),
+        "list area must show failure prose:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("r re-run"),
+        "footer must show re-run action:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Press r to retry"),
+        "failure prose must not embed key names:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("No checks match this filter."),
+        "failed worker must never render as an empty filter match:\n{rendered}"
+    );
+
+    // Pressing 'r' retries and replaces the error state with live results.
+    app.doctor_sheet_runner = Some(|_| {
+        vec![DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform_os",
+            state: DoctorState::Pass,
+            detail: Some("Arch Linux".into()),
+        })]
+    });
+    app.on_key(KeyCode::Char('r'));
+    drain_loads(&mut app);
+    let retried = draw_text_at(&app, 100, 28);
+    assert!(retried.contains("1 pass"), "retry must recover:\n{retried}");
+    assert!(
+        app.doctor_sheet.as_ref().unwrap().error.is_none(),
+        "successful retry must clear error"
+    );
+}
+
+#[test]
+fn wave3_doctor_sheet_expanding_bottom_visible_row_keeps_selection_in_view() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    let rows: Vec<DoctorCheckRow> = (0..18)
+        .map(|i| {
+            DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "check",
+                state: DoctorState::Pass,
+                detail: Some(format!("ROW-MARKER-{i:02}")),
+            })
+        })
+        .collect();
+    app.doctor_sheet = Some(DoctorSheet::from_checks("alice", rows));
+
+    // Initial render establishes list height.
+    let _ = draw_text_at(&app, 100, 24);
+    let initial_h = app.doctor_sheet.as_ref().unwrap().list_height.get();
+    assert!((3..18).contains(&initial_h), "initial_h={initial_h}");
+
+    // Navigate to the bottom visible row (index initial_h - 1).
+    let bottom_idx = initial_h - 1;
+    for _ in 0..bottom_idx {
+        app.on_key(KeyCode::Down);
+    }
+    assert_eq!(app.doctor_sheet.as_ref().unwrap().selected, bottom_idx);
+    let marker = format!("ROW-MARKER-{bottom_idx:02}");
+    let before = draw_text_at(&app, 100, 24);
+    assert!(
+        before.contains(&marker),
+        "bottom row {marker} must be visible before expand:\n{before}"
+    );
+
+    // Press Enter to expand detail pane (shrinking list height from initial_h by 2).
+    app.on_key(KeyCode::Enter);
+    assert!(app.doctor_sheet.as_ref().unwrap().expanded);
+    let after = draw_text_at(&app, 100, 24);
+    let sheet = app.doctor_sheet.as_ref().unwrap();
+    let shrunk_h = sheet.list_height.get();
+    assert!(
+        shrunk_h < initial_h,
+        "expanding detail pane must shrink list height ({shrunk_h} < {initial_h})"
+    );
+    let offset = sheet.scroll.get();
+    assert!(
+        (offset..offset + shrunk_h).contains(&bottom_idx),
+        "selected row {bottom_idx} scrolled out of visible window {offset}..{} after Enter",
+        offset + shrunk_h
+    );
+    assert!(
+        after.contains(&marker),
+        "selected row {marker} must remain visible after Enter expansion:\n{after}"
+    );
+
+    // Also verify shrinking the terminal viewport keeps the selected row in view.
+    let resized = draw_text_at(&app, 100, 18);
+    let sheet = app.doctor_sheet.as_ref().unwrap();
+    let smaller_h = sheet.list_height.get();
+    let resized_off = sheet.scroll.get();
+    assert!(
+        (resized_off..resized_off + smaller_h).contains(&bottom_idx),
+        "selected row {bottom_idx} scrolled out of visible window {resized_off}..{} after resize",
+        resized_off + smaller_h
+    );
+    assert!(
+        resized.contains(&marker),
+        "selected row {marker} must remain visible after viewport shrink:\n{resized}"
+    );
+}

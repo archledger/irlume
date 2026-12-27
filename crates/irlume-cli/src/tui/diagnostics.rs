@@ -1044,11 +1044,11 @@ impl App {
             Fix::Root(root) => {
                 let (command, suspend) = match root {
                     RootFix::RestartDaemon => (
-                        "sudo sh -c 'systemctl enable irlumed; systemctl restart irlumed' (enables the service and restarts it, so a running but outdated daemon is replaced)",
+                        "sudo systemctl enable irlumed; systemctl restart irlumed (enables the service and restarts it, so a running but outdated daemon is replaced)",
                         Suspend::RestartDaemon,
                     ),
                     RootFix::RestartFprintd => (
-                        "sudo sh -c 'systemctl restart fprintd || pkill fprintd' (interrupts fingerprint sessions; stops the process if the unit will not restart)",
+                        "sudo systemctl restart fprintd || pkill fprintd (interrupts fingerprint sessions; stops the process if the unit will not restart)",
                         Suspend::RestartFprintd,
                     ),
                     RootFix::LoginEnable => (

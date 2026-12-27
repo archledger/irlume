@@ -950,9 +950,22 @@ impl App {
                 self.refresh();
             }
         }
+        self.retire_obsolete_quit_confirm();
         self.poll_reconnect(now);
         self.expire_observations(now);
         self.prune_expired_toasts();
+    }
+
+    fn retire_obsolete_quit_confirm(&mut self) {
+        if matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) && !self.quit_needs_confirmation()
+        {
+            self.confirm = None;
+        }
+    }
+
+    fn invalidate_live_observation(&mut self) {
+        self.invalidate_source(Source::Live);
+        self.freshness.cycle_mut(Worker::Live).invalidate();
     }
 
     /// True while a non-blocking post-suspend daemon reconnect sweep is active.
@@ -964,6 +977,7 @@ impl App {
     /// suspended action returns while `irlumed` is still starting up.
     pub(super) fn begin_daemon_reconnect(&mut self) {
         let now = self.now();
+        self.invalidate_live_observation();
         self.reconnect_deadline = Some(now + Duration::from_millis(RECONNECT_TIMEOUT_MS));
         self.reconnect_next_probe = Some(now);
         self.reconnect_load = None;
@@ -1322,20 +1336,82 @@ impl App {
     /// Absolute path to the running binary, for re-invoking ourselves as root
     /// instead of whatever `irlume` PATH resolves to (a running TUI must not
     /// shell out to a different, older installed build for its privileged half).
-    /// Falls back to the PATH name `irlume` when the path can't be resolved, or
-    /// when an in-session `update` replaced the binary and `/proc/self/exe` now
-    /// points at the unlinked inode (a "(deleted)" path that would fail to exec).
+    /// When `/proc/self/exe` is unavailable or points at an unlinked inode
+    /// (" (deleted)" after an in-session upgrade), probes fixed system prefixes
+    /// and never resolves bare `"irlume"` through `PATH`.
     pub(super) fn self_exe() -> String {
-        std::env::current_exe()
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(current) = std::env::current_exe()
             .ok()
             .filter(|p| p.exists())
             .and_then(|p| p.to_str().map(String::from))
             .filter(|s| !s.ends_with(" (deleted)"))
-            .unwrap_or_else(|| "irlume".to_string())
+        {
+            return current;
+        }
+        for candidate in [
+            "/usr/bin/irlume",
+            "/usr/local/bin/irlume",
+            "/run/current-system/sw/bin/irlume",
+        ] {
+            if std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            {
+                return candidate.to_string();
+            }
+        }
+        "/usr/bin/irlume".to_string()
     }
 
-    /// The command a privileged step runs: `sudo <args>` normally, but `<args>`
-    /// alone when the TUI is ALREADY root.
+    fn resolve_system_command(
+        command: irlume_common::platform::SystemCommand,
+        fallback: &'static str,
+        allow_missing_default: bool,
+    ) -> std::io::Result<String> {
+        if let Some(path) = command.path() {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        if allow_missing_default {
+            return Ok(fallback.to_string());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("trusted {} executable not found", command.basename()),
+        ))
+    }
+
+    fn resolve_privileged_program(
+        program: &str,
+        allow_missing_default: bool,
+    ) -> std::io::Result<String> {
+        use irlume_common::platform::SystemCommand;
+        match program {
+            "irlume" => Ok(Self::self_exe()),
+            "systemctl" => Self::resolve_system_command(
+                SystemCommand::Systemctl,
+                "/usr/bin/systemctl",
+                allow_missing_default,
+            ),
+            "systemd-pcrlock" => Self::resolve_system_command(
+                SystemCommand::SystemdPcrlock,
+                "/usr/lib/systemd/systemd-pcrlock",
+                allow_missing_default,
+            ),
+            "pkill" => Self::resolve_system_command(
+                SystemCommand::Pkill,
+                "/usr/bin/pkill",
+                allow_missing_default,
+            ),
+            other if std::path::Path::new(other).is_absolute() => Ok(other.to_string()),
+            other => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing untrusted privileged command '{other}'"),
+            )),
+        }
+    }
+
+    /// The command a privileged step runs: fixed-path `<sudo> <args>` normally,
+    /// or `<args>` directly when the TUI is ALREADY root.
     ///
     /// A second `sudo` from a root process resets `SUDO_USER` to `root`, because
     /// root is then the invoking user. Every per-user command resolves its target
@@ -1344,16 +1420,53 @@ impl App {
     ///
     /// Running the command directly when root keeps the OUTER sudo's
     /// `SUDO_USER`, which names the person who started the TUI.
-    pub(super) fn privileged_cmd(args: &[&str], already_root: bool) -> std::process::Command {
+    #[cfg(test)]
+    pub(super) fn privileged_cmd(
+        args: &[&str],
+        already_root: bool,
+    ) -> std::io::Result<std::process::Command> {
+        Self::build_privileged_cmd(args, already_root, true)
+    }
+
+    fn build_privileged_cmd(
+        args: &[&str],
+        already_root: bool,
+        allow_missing_default: bool,
+    ) -> std::io::Result<std::process::Command> {
+        let Some(&program) = args.first() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty privileged command",
+            ));
+        };
+        let resolved_program = Self::resolve_privileged_program(program, allow_missing_default)?;
         if already_root {
-            let mut cmd = std::process::Command::new(args[0]);
+            let mut cmd = std::process::Command::new(resolved_program);
             cmd.args(&args[1..]);
-            cmd
+            Ok(cmd)
         } else {
-            let mut cmd = std::process::Command::new("sudo");
-            cmd.args(args);
-            cmd
+            let sudo = Self::resolve_system_command(
+                irlume_common::platform::SystemCommand::Sudo,
+                "/usr/bin/sudo",
+                allow_missing_default,
+            )?;
+            let mut cmd = std::process::Command::new(sudo);
+            cmd.arg(resolved_program);
+            cmd.args(&args[1..]);
+            Ok(cmd)
         }
+    }
+
+    fn after_sudo_child_exited(&mut self) {
+        // A child can change app policy before failing. Refresh after any
+        // exit, since the exit status alone says nothing about rollback.
+        self.preferences = None;
+        self.preferences_observed_at = None;
+        self.light_load = None; // discard observations begun before the mutation
+        self.freshness.cycle_mut(Worker::Light).abort();
+        self.settings_load = None;
+        self.freshness.cycle_mut(Worker::Settings).abort();
+        self.refresh_heavy();
     }
 
     /// Run a privileged command and report its exit outcome. Failure does not
@@ -1377,15 +1490,7 @@ impl App {
     fn sudo_step_as_ok(&mut self, what: &str, args: &[&str], already_root: bool) -> bool {
         let status = self.run_sudo_command(what, args, already_root);
         if status.is_ok() {
-            // A child can change app policy before failing. Refresh after any
-            // exit, since the exit status alone says nothing about rollback.
-            self.preferences = None;
-            self.preferences_observed_at = None;
-            self.light_load = None; // discard observations begun before the mutation
-            self.freshness.cycle_mut(Worker::Light).abort();
-            self.settings_load = None;
-            self.freshness.cycle_mut(Worker::Settings).abort();
-            self.refresh_heavy();
+            self.after_sudo_child_exited();
         }
         match status {
             Ok(st) if st.success() => {
@@ -1416,32 +1521,35 @@ impl App {
         args: &[&str],
         already_root: bool,
     ) -> std::io::Result<std::process::ExitStatus> {
-        // Invoke OUR OWN binary as root, not whatever `irlume` PATH resolves
-        // to. Resolve the first "irlume" arg to the current exe; leave
-        // non-irlume commands (systemd-pcrlock, sh -c) as is.
-        let self_exe = Self::self_exe();
-        let resolved: Vec<String> = args
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| match (i, a) {
-                (0, "irlume") => self_exe.clone(),
-                _ => a.to_string(),
-            })
+        #[cfg(test)]
+        let mock_active = self.mock_sudo_status.is_some();
+        #[cfg(not(test))]
+        let mock_active = false;
+
+        // Invoke OUR OWN binary or a fixed-prefix SystemCommand as root, never
+        // resolving privileged commands through PATH.
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Self::build_privileged_cmd(args, already_root, mock_active)?;
+        let display_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let args: Vec<&str> = resolved.iter().map(String::as_str).collect();
-        eprintln!(
-            "\n{what}; running: {}{}…",
-            if already_root { "" } else { "sudo " },
-            args.join(" ")
-        );
+        if already_root {
+            eprintln!(
+                "\n{what}; running: {}{}{}…",
+                cmd.get_program().to_string_lossy(),
+                if display_args.is_empty() { "" } else { " " },
+                display_args.join(" ")
+            );
+        } else {
+            eprintln!("\n{what}; running: sudo {}…", display_args.join(" "));
+        }
         // In the cooked terminal, Ctrl-C goes to the whole foreground group:
         // a user aborting the CHILD (a sudo prompt, the models license flow)
         // must not also kill the TUI. Ignore SIGINT here while the child runs;
         // the child gets the default disposition back pre-exec so Ctrl-C still
         // cancels IT. (Found live: Ctrl-C in the license prompt took the whole
         // TUI down.)
-        use std::os::unix::process::CommandExt;
-        let mut cmd = Self::privileged_cmd(&args, already_root);
         #[cfg(test)]
         if let Some(mock) = &self.mock_sudo_status {
             return mock(&cmd);
@@ -1474,8 +1582,9 @@ impl App {
             self.backend.refresh_tier(now, true);
         }
         if backend_switch {
-            // The command may have left the daemon stopped. Refresh only
-            // passive status, and supersede reads from before terminal return.
+            // The command may have left the daemon stopped. Supersede any
+            // pre-switch live observation without spawning a new socket poll.
+            self.invalidate_live_observation();
             let now = self.now();
             let had_load = self.backend.load.is_some();
             self.backend.refresh(now, true);
@@ -1834,18 +1943,76 @@ impl App {
             // enable + restart: `enable` makes the unit survive reboots (fresh
             // installs ship disabled under distro preset policy) and `restart`
             // also revives an enabled-but-wedged daemon; either alone misses a case.
+            // Run both directly via SystemCommand (no `sh -c`) and propagate
+            // both exit statuses so an enable failure is never masked by restart.
             Suspend::RestartDaemon => {
-                if self.sudo_step_ok(
-                    "enable + start irlumed",
-                    &[
-                        "sh",
-                        "-c",
-                        "systemctl enable irlumed; systemctl restart irlumed",
-                    ],
-                ) {
-                    self.restart_needed = false;
-                    self.daemon_up = false;
-                    self.daemon_reach = crate::commands::DaemonReach::Starting;
+                let already_root = crate::is_root();
+                let enable_res = self.run_sudo_command(
+                    "enable irlumed",
+                    &["systemctl", "enable", "irlumed"],
+                    already_root,
+                );
+                let enable_st = match enable_res {
+                    Ok(st) => st,
+                    Err(e) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: could not start systemctl enable irlumed: {e}"
+                        ));
+                        return;
+                    }
+                };
+                let restart_res = self.run_sudo_command(
+                    "restart irlumed",
+                    &["systemctl", "restart", "irlumed"],
+                    already_root,
+                );
+                self.after_sudo_child_exited();
+                match (enable_st.success(), restart_res) {
+                    (true, Ok(rs)) if rs.success() => {
+                        self.log('✓', "enable + start irlumed: done");
+                        self.restart_needed = false;
+                        self.daemon_up = false;
+                        self.daemon_reach = crate::commands::DaemonReach::Starting;
+                        self.invalidate_live_observation();
+                    }
+                    (false, Ok(rs)) if rs.success() => {
+                        // The daemon restarted, so refresh reconnection state,
+                        // but report the partial failure and do not claim
+                        // enable-and-start succeeded or auto-resume enrollment.
+                        self.restart_needed = false;
+                        self.daemon_up = false;
+                        self.daemon_reach = crate::commands::DaemonReach::Starting;
+                        self.invalidate_live_observation();
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: systemctl restart irlumed succeeded, but systemctl enable irlumed did not complete ({enable_st}); irlumed may not start after reboot; review its output and current status before retrying"
+                        ));
+                    }
+                    (true, Ok(rs)) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: systemctl enable irlumed succeeded, but systemctl restart irlumed did not complete ({rs}); review its output and current status before retrying"
+                        ));
+                    }
+                    (true, Err(e)) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: systemctl enable irlumed succeeded, but could not start systemctl restart irlumed: {e}"
+                        ));
+                    }
+                    (false, Ok(rs)) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: systemctl enable irlumed did not complete ({enable_st}) and systemctl restart irlumed did not complete ({rs}); review its output and current status before retrying"
+                        ));
+                    }
+                    (false, Err(e)) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "enable + start irlumed: systemctl enable irlumed did not complete ({enable_st}) and could not start systemctl restart irlumed: {e}"
+                        ));
+                    }
                 }
             }
             Suspend::RestartDaemonOnly => {
@@ -1853,6 +2020,7 @@ impl App {
                     self.restart_needed = false;
                     self.daemon_up = false;
                     self.daemon_reach = crate::commands::DaemonReach::Starting;
+                    self.invalidate_live_observation();
                 }
             }
             Suspend::EnrollAddCamera(choice) => {
@@ -1885,14 +2053,39 @@ impl App {
             }
             // Restarting may clear a claim error, but also interrupts active
             // fingerprint sessions. The confirmation explains that effect.
-            Suspend::RestartFprintd => self.sudo_step(
-                "restart fprintd (interrupt fingerprint sessions)",
-                &[
-                    "sh",
-                    "-c",
-                    "systemctl restart fprintd 2>/dev/null || pkill fprintd",
-                ],
-            ),
+            // Run systemctl directly, then pkill as fallback, with no `sh -c`.
+            Suspend::RestartFprintd => {
+                let already_root = crate::is_root();
+                let what = "restart fprintd (interrupt fingerprint sessions)";
+                let restart_res =
+                    self.run_sudo_command(what, &["systemctl", "restart", "fprintd"], already_root);
+                if matches!(restart_res, Ok(st) if st.success()) {
+                    self.after_sudo_child_exited();
+                    self.log('✓', format!("{what}: done"));
+                    return;
+                }
+                let pkill_res = self.run_sudo_command(what, &["pkill", "fprintd"], already_root);
+                if restart_res.is_ok() || pkill_res.is_ok() {
+                    self.after_sudo_child_exited();
+                }
+                match pkill_res {
+                    Ok(st) if st.success() => {
+                        self.log('✓', format!("{what}: done"));
+                    }
+                    Ok(st) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "{what}: systemctl restart fprintd failed and pkill fprintd did not complete ({st}); review its output and current status before retrying"
+                        ));
+                    }
+                    Err(e) => {
+                        self.resume_enroll = None;
+                        self.set_error(format!(
+                            "{what}: could not restart fprintd or start pkill fprintd: {e}"
+                        ));
+                    }
+                }
+            }
             // `selinux load` does the whole job: semodule -i, try-restart, and
             // the restorecon that actually settles the label. The old command
             // here appended its own `systemctl restart irlumed`, which under

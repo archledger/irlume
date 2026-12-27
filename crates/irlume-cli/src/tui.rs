@@ -1695,6 +1695,10 @@ struct App {
     /// never compared with a listing from another.
     roles_epoch: Option<CameraEpoch>,
     camera_load: Option<mpsc::Receiver<CameraListing>>,
+    /// Set when Diagnostics (`SC_REPAIR`) requested a camera listing while
+    /// `Source::Live` inventory was unavailable or a prior listing was still in
+    /// flight; consumed once `cameras_refresh_due` dispatches the listing.
+    camera_refresh_requested: bool,
     activity: activity::Activity,
     input: Option<(String, String, Pending)>,
     confirm: Option<Confirm>,
@@ -2170,6 +2174,7 @@ impl App {
             capture_mode: None,
             roles_epoch: None,
             camera_load: None,
+            camera_refresh_requested: false,
             activity: activity::Activity::default(),
             input: None,
             confirm: None,

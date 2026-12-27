@@ -581,8 +581,14 @@ fn restart_banner_appears_for_restart_keys_and_clears_after_restart_daemon() {
     );
     let argv = captured_args.lock().unwrap().clone();
     assert!(
-        argv.windows(3).any(|w| w == ["systemctl", "restart", "irlumed"]),
-        "RestartDaemonOnly must invoke systemctl restart irlumed: {argv:?}"
+        argv.windows(3).any(|w| {
+            let p = std::path::Path::new(&w[0]);
+            p.is_absolute()
+                && p.file_name() == Some(std::ffi::OsStr::new("systemctl"))
+                && w[1] == "restart"
+                && w[2] == "irlumed"
+        }),
+        "RestartDaemonOnly must invoke fixed-path systemctl restart irlumed: {argv:?}"
     );
     assert!(
         !argv.iter().any(|a| a.contains("enable")),

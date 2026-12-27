@@ -2236,6 +2236,12 @@ fn update_uses_fake_probes_and_reports_per_scenario() {
         out.contains("Source install. Update the checkout at the tag:"),
         "{out}"
     );
+    assert!(
+        out.contains(
+            "cargo build --release --package irlume-vision --example tflite_runtime_probe"
+        ),
+        "source update instructions must build tflite_runtime_probe: {out}"
+    );
     assert!(out.contains("git checkout v99.99.99"), "{out}");
     assert!(out.contains("Release notes:"), "{out}");
 
@@ -8236,7 +8242,7 @@ fn update_uses_the_repo_channel_of_the_owning_package_manager() {
   *) exit 4 ;;
 esac"#,
             );
-            sb.fake_tool("sudo", r#"exec "$@""#);
+            sb.fake_tool("sudo", r#"prog=${1##*/}; shift; exec "$prog" "$@""#);
 
             let (code, out, _) = run(&mut sb.cmd_with_fakes(&["update", "--check"]));
             assert_eq!(code, 0);
@@ -8331,7 +8337,7 @@ fn update_on_a_nightly_lane_upgrades_through_that_lane() {
   *) exit 0 ;;
 esac"#,
             );
-            sb.fake_tool("sudo", r#"exec "$@""#);
+            sb.fake_tool("sudo", r#"prog=${1##*/}; shift; exec "$prog" "$@""#);
             let (code, out, _) = run(&mut sb.cmd_with_fakes(&["update", "--check"]));
             assert_eq!(code, 0);
             assert!(
@@ -8401,7 +8407,7 @@ esac"#,
                 "{out}"
             );
             // The upgrade itself is followed by the way back, too.
-            sb.fake_tool("sudo", r#"exec "$@""#);
+            sb.fake_tool("sudo", r#"prog=${1##*/}; shift; exec "$prog" "$@""#);
             sb.fake_tool("apt", "exit 0");
             let (code, out, _) = run(&mut sb.cmd_with_fakes(&["update"]));
             assert_eq!(code, 0);
@@ -10480,4 +10486,122 @@ fn camera_unknown_or_missing_subcommand_prints_camera_usage() {
             "argv={argv:?} must not claim camera is unknown: {err:?}"
         );
     }
+}
+
+#[test]
+fn ir_setup_rejects_unknown_flags_with_usage_exit_and_no_daemon_request() {
+    let sb = Sandbox::new("irsetup-badflag");
+    let log = serve(&sock(&sb), |_| Response::Ok("should not run".into()));
+    for argv in [
+        &["ir-setup", "--dryrun"][..],
+        &["ir-setup", "--check"][..],
+        &["ir-setup", "extra"][..],
+    ] {
+        let (code, out, err) = run(&mut sb.cmd(argv));
+        assert_eq!(code, 2, "argv={argv:?} stdout={out} stderr={err}");
+        assert!(out.is_empty(), "argv={argv:?} stdout={out}");
+        assert!(
+            err.contains("unknown option") && err.contains("usage: irlume ir-setup [--dry-run]"),
+            "argv={argv:?} stderr={err}"
+        );
+        assert!(
+            !err.contains("writes to your camera"),
+            "argv={argv:?} must fail before write warning: {err}"
+        );
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "unknown flags must never send SetupIrEmitter to the daemon"
+    );
+}
+
+#[test]
+fn update_rejects_unknown_flags_with_usage_exit_and_no_side_effects() {
+    let sb = Sandbox::new("update-badflag");
+    let marker = sb.path("tool-ran");
+    let body = format!("printf '%s\\n' \"$0 $*\" >> '{}'\nexit 0", marker.display());
+    for tool in [
+        "rpm",
+        "dnf",
+        "dpkg-query",
+        "apt-cache",
+        "apt",
+        "pacman",
+        "curl",
+        "sudo",
+    ] {
+        sb.fake_tool(tool, &body);
+    }
+    for argv in [
+        &["update", "--dryrun"][..],
+        &["update", "--check-only"][..],
+        &["update", "extra"][..],
+    ] {
+        let (code, out, err) = run(&mut sb.cmd_with_fakes(argv));
+        assert_eq!(code, 2, "argv={argv:?} stdout={out} stderr={err}");
+        assert!(out.is_empty(), "argv={argv:?} stdout={out}");
+        assert!(
+            err.contains("unknown option") && err.contains("usage: irlume update [--check|-n]"),
+            "argv={argv:?} stderr={err}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "unknown update flags must never probe package managers or curl"
+    );
+}
+
+#[test]
+fn root_commands_ignore_hostile_path_entries() {
+    let sb = Sandbox::new("root-path-isolation");
+    let hostile = sb.path("hostile-bin");
+    std::fs::create_dir_all(&hostile).unwrap();
+    let marker = sb.path("hostile-ran");
+    for tool in [
+        "rpm",
+        "dnf",
+        "dpkg-query",
+        "apt-cache",
+        "apt",
+        "pacman",
+        "curl",
+        "gzip",
+        "journalctl",
+        "systemctl",
+        "authselect",
+        "faillock",
+        "ls",
+        "getent",
+        "semodule",
+        "restorecon",
+        "pkaction",
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = hostile.join(tool);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{tool}' >> '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hostile_path = format!("{}:/usr/bin", hostile.display());
+    for argv in [
+        &["update", "--check"][..],
+        &["doctor"][..],
+        &["logs"][..],
+        &["selinux", "status"][..],
+    ] {
+        let mut cmd = sb.isolated_root_cmd(argv, &[]);
+        cmd.env("PATH", &hostile_path);
+        let _ = run(&mut cmd);
+    }
+    assert!(
+        !marker.exists(),
+        "root CLI invocations must never execute binaries from PATH (ran: {:?})",
+        std::fs::read_to_string(&marker).ok()
+    );
 }

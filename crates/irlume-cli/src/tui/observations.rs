@@ -316,9 +316,10 @@ impl Probes {
             selinux_enforcing: std::fs::read_to_string("/sys/fs/selinux/enforce")
                 .map(|s| s.trim() == "1")
                 .unwrap_or(false),
-            selinux_socket_labeled: std::process::Command::new("ls")
-                .args(["-Z", "/run/irlume.sock"])
-                .output()
+            selinux_socket_labeled: irlume_common::platform::SystemCommand::Ls
+                .command()
+                .ok()
+                .and_then(|mut cmd| cmd.args(["-Z", "/run/irlume.sock"]).output().ok())
                 .map(|o| String::from_utf8_lossy(&o.stdout).contains("irlume_runtime_t"))
                 .unwrap_or(false),
             login_wired: crate::pamwire::login_wired_by_mode(),
@@ -1019,7 +1020,9 @@ impl App {
         if self.live_load.is_some() {
             return;
         }
-        self.freshness.cycle_mut(Worker::Live).begin();
+        if !self.freshness.cycle_mut(Worker::Live).begin() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = match crate::daemon_poll(&Request::LiveStatus) {
@@ -1301,7 +1304,8 @@ impl App {
         daemon_idle
             && !self.capture_blocked()
             && self.background_idle()
-            && self.screen == SC_CAMERAS
+            && (self.screen == SC_CAMERAS
+                || (self.screen == SC_REPAIR && self.camera_refresh_requested))
             && self.current_inventory().is_some()
             && self.camera_epoch.is_some()
             && (self.classified_epoch != self.camera_epoch
@@ -1431,12 +1435,17 @@ impl App {
     /// remains the authority for attachment, independently of classification.
     pub(super) fn refresh_camera_listing(&mut self) {
         // The enumeration opens nodes, which a capture fault forbids.
-        if self.current_inventory().is_none() || self.capture_blocked() {
+        if self.capture_blocked() {
+            self.camera_refresh_requested = false;
             return;
         }
-        if self.camera_load.is_some() {
+        if self.current_inventory().is_none() || self.camera_load.is_some() {
+            if self.screen == SC_REPAIR {
+                self.camera_refresh_requested = true;
+            }
             return;
         }
+        self.camera_refresh_requested = false;
         self.classified_epoch = self.camera_epoch.clone();
         self.freshness.cycle_mut(Worker::Cameras).begin();
         let (tx, rx) = mpsc::channel();
@@ -1675,6 +1684,7 @@ impl App {
     pub(super) fn refresh(&mut self) {
         self.invalidate_daemon_observations();
         for source in [
+            Source::Live,
             Source::Machine,
             Source::FingerprintReader,
             Source::Fingerprint,
@@ -1682,6 +1692,7 @@ impl App {
         ] {
             self.invalidate_source(source);
         }
+        self.freshness.cycle_mut(Worker::Live).invalidate();
         self.freshness.cycle_mut(Worker::Machine).invalidate();
         self.freshness.cycle_mut(Worker::Apps).invalidate();
         self.freshness.cycle_mut(Worker::PamPlan).invalidate();

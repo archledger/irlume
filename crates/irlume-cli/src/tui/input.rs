@@ -27,6 +27,16 @@ impl App {
         self.flush_pending_toast();
     }
 
+    /// True when quitting the TUI currently requires confirmation because a
+    /// foreground enrollment, daemon task, live sheet, or support report write
+    /// is still active.
+    pub(super) fn quit_needs_confirmation(&self) -> bool {
+        self.enroll.is_some()
+            || self.running_daemon_sheet_open()
+            || self.daemon_task_running()
+            || self.support_report_running()
+    }
+
     /// Open a confirmation dialog when quitting while a foreground daemon task
     /// or guided enrollment is active (ADR-0030 / TUI reference).
     pub(super) fn request_quit(&mut self) {
@@ -89,8 +99,9 @@ impl App {
         }
 
         // Quit-while-running confirmation must stay answerable even while an
-        // enrollment or foreground daemon operation is active behind it.
-        if matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) {
+        // enrollment or foreground daemon operation is active behind it, but
+        // never ahead of a visible Problem error modal rendered above it.
+        if self.error.is_none() && matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) {
             match code {
                 KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
                     self.confirm = None;
@@ -138,8 +149,9 @@ impl App {
         }
 
         // A long dialog owns its reading keys. They never dismiss/approve the
-        // dialog or scroll the Activity behind it. Text-entry keeps its keys.
-        if self.input.is_none() && self.dialog_open() {
+        // dialog or scroll the Activity behind it. Text-entry keeps its keys,
+        // unless an error modal is rendered on top of it.
+        if (self.error.is_some() || self.input.is_none()) && self.dialog_open() {
             let (bounds, max) = self.dialog_view.get();
             let step = if !ctrl && !alt {
                 match code {
@@ -1039,6 +1051,7 @@ impl App {
         self.filter_bar_scroll.set(0);
         self.active_drag = None;
         self.inspector_scroll = 0;
+        self.camera_refresh_requested = false;
         self.screen = screen;
         self.sel = 0;
         // Fast diagnostics on entering Repair/Fingerprint (no slow profile
@@ -3379,8 +3392,9 @@ impl App {
                     ScrollbarKind::DoctorSheet => {
                         if let Some(sheet) = self.doctor_sheet.as_mut() {
                             let prev = sheet.selected;
-                            sheet.scroll = pos.min(max);
-                            sheet.selected = sheet.scroll;
+                            let next = pos.min(max);
+                            sheet.scroll.set(next);
+                            sheet.selected = next;
                             sheet.clamp_selection();
                             if sheet.selected != prev {
                                 sheet.detail_scroll = 0;
@@ -3908,8 +3922,7 @@ impl App {
                 Some(Click::DoctorRow(idx)) if !self.dialog_open() => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         if sheet.selected == idx {
-                            sheet.expanded = !sheet.expanded;
-                            sheet.detail_scroll = 0;
+                            sheet.toggle_expanded();
                         } else {
                             sheet.selected = idx;
                             sheet.detail_scroll = 0;
@@ -3920,7 +3933,7 @@ impl App {
                 Some(Click::ScrollDoctorSheet(pos)) if !self.dialog_open() => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         let prev = sheet.selected;
-                        sheet.scroll = pos;
+                        sheet.scroll.set(pos);
                         sheet.selected = pos;
                         sheet.clamp_selection();
                         if sheet.selected != prev {

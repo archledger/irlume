@@ -1432,9 +1432,35 @@ pub(crate) fn report_ok_response(
     }
 }
 
+fn parse_ir_setup_args(args: &[String]) -> Result<bool, String> {
+    let opts = if args.first().map(String::as_str) == Some("ir-setup") {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut dry_run = false;
+    for arg in opts {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            other => {
+                return Err(format!(
+                    "[ir-setup] unknown option '{other}' (usage: irlume ir-setup [--dry-run])"
+                ));
+            }
+        }
+    }
+    Ok(dry_run)
+}
+
 pub(crate) fn ir_setup(args: &[String]) -> std::process::ExitCode {
     use irlume_common::Request;
-    let dry = args.iter().any(|a| a == "--dry-run");
+    let dry = match parse_ir_setup_args(args) {
+        Ok(dry) => dry,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     if !dry {
         eprintln!(
             "[ir-setup] this writes to your camera. It uses only the controls your camera's USB\n\
@@ -2122,5 +2148,25 @@ mod tests {
             Some(Ok(sel_a))
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_ir_setup_args_rejects_unknown_flags_before_probing() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_ir_setup_args(&s(&["ir-setup"])), Ok(false));
+        assert_eq!(
+            parse_ir_setup_args(&s(&["ir-setup", "--dry-run"])),
+            Ok(true)
+        );
+        for bad in [
+            &["ir-setup", "--dryrun"][..],
+            &["ir-setup", "--check"][..],
+            &["ir-setup", "--dry-run=1"][..],
+            &["ir-setup", "extra"][..],
+        ] {
+            let err =
+                parse_ir_setup_args(&s(bad)).expect_err("unknown ir-setup flag must be rejected");
+            assert!(err.contains("unknown option"), "{bad:?}: {err}");
+        }
     }
 }

@@ -367,6 +367,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden camera profile scanning, emitter lock directory defaults, PAM `wait`
+  deadline enforcement, and `fprintd` helper invocation: propagate mid-scan
+  `read_dir` I/O errors in `irlume-camera` profile loading instead of silently
+  returning partial scans (and set deterministic `0644` fixture modes so camera
+  profile tests pass under `umask 0002`); tighten the fallback `/run/lock/irlume`
+  directory creation mode in `emitter_journal` from `0755` to `0700`; stop PAM
+  `wait` mode from starting an extra daemon request or sleeping dead tail time
+  once `remaining <= WAIT_RETRY_GAP` while preserving `PAM_IGNORE` password
+  fallback; and harden `irlume-fingerprint` helper lookup with root-confined
+  component-by-component `lstat` resolution (honoring NixOS sticky `1775`
+  `/nix/store` ancestors while rejecting non-sticky group-writable ancestors),
+  dynamic username/finger validation, and `--` option separators on
+  `fprintd-enroll` and `fprintd-verify`.
+
 - Fix login transaction rollback safety, Machine API contract parity,
   fingerprint listing error handling, and LightDM service-change reconciliation
   (`#1707`): refuse transactions before writing when a pre-existing

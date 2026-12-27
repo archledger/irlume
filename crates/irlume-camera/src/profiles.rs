@@ -409,24 +409,23 @@ struct LoadedDirWithRefusals {
     ignored: Vec<(PathBuf, ProfileParseError)>,
 }
 
-fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError> {
+fn load_dir_entries_with_refusals<I>(entries: I) -> Result<LoadedDirWithRefusals, LoadError>
+where
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     let mut profiles = Vec::new();
     let mut ignored = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LoadedDirWithRefusals { profiles, ignored });
-        }
-        Err(error) => return Err(LoadError::Io(error)),
-    };
     // Do not call `path.is_file()` here: that follows symlinks via `stat(2)`
     // and would silently drop dangling `.toml` symlinks or symlinks to
     // directories/unreadable targets instead of recording them as refusals in
     // `load_one` via `O_NOFOLLOW | O_NONBLOCK` and `fstat`.
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|e| e == "toml"))
-        .collect();
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(LoadError::Io)?;
+        if path.extension().is_some_and(|e| e == "toml") {
+            paths.push(path);
+        }
+    }
     paths.sort();
     for path in paths {
         match load_one(&path) {
@@ -451,6 +450,20 @@ fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError
         }
     }
     Ok(LoadedDirWithRefusals { profiles, ignored })
+}
+
+fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedDirWithRefusals {
+                profiles: Vec::new(),
+                ignored: Vec::new(),
+            });
+        }
+        Err(error) => return Err(LoadError::Io(error)),
+    };
+    load_dir_entries_with_refusals(entries.map(|entry| entry.map(|entry| entry.path())))
 }
 
 /// Loads every profile in `dir`. A missing `dir` is an empty set, not an
@@ -922,10 +935,24 @@ pub fn summarize_profiles_dir_with_controls(
     profile_rgb_format_enabled: bool,
     profile_rgb_blc_enabled: bool,
 ) -> CameraProfilesSummary {
+    summarize_loaded_with_controls(
+        load_dir_with_refusals(dir),
+        selected_rgb,
+        profile_rgb_format_enabled,
+        profile_rgb_blc_enabled,
+    )
+}
+
+fn summarize_loaded_with_controls(
+    loaded: Result<LoadedDirWithRefusals, LoadError>,
+    selected_rgb: Option<SelectedRgbIdentity>,
+    profile_rgb_format_enabled: bool,
+    profile_rgb_blc_enabled: bool,
+) -> CameraProfilesSummary {
     let LoadedDirWithRefusals {
         profiles,
         ignored: refusals,
-    } = match load_dir_with_refusals(dir) {
+    } = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
             return CameraProfilesSummary {
@@ -1110,7 +1137,14 @@ mod tests {
     }
 
     fn write(dir: &Path, name: &str, body: &str) {
-        std::fs::write(dir.join(name), body).expect("write profile");
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write profile");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod profile 0644");
+        }
     }
 
     fn valid_body(vid: &str, pid: &str) -> String {
@@ -1588,8 +1622,12 @@ mod tests {
 
         // Behavioral check: oversized regular file and directory fail closed cleanly.
         let d = dir();
+        write(
+            &d,
+            "04f2-b6bf.toml",
+            &"a".repeat((MAX_PROFILE_BYTES as usize) + 1),
+        );
         let oversized = d.join("04f2-b6bf.toml");
-        std::fs::write(&oversized, "a".repeat((MAX_PROFILE_BYTES as usize) + 1)).unwrap();
         let err = load_one(&oversized).expect_err("oversized profile must fail");
         assert!(err.reason.contains("larger than"), "{err:?}");
 
@@ -2275,5 +2313,61 @@ mod tests {
 
         let _env_ignore = crate::testenv::EnvGuard::set(PROFILE_RGB_BLC_ENV, "ignore");
         assert!(!profile_rgb_blc_enabled());
+    }
+
+    #[test]
+    fn directory_entry_io_error_propagates_as_load_error_while_malformed_files_refuse_per_file() {
+        let d = dir();
+        write(&d, "046d-085e.toml", &valid_body("046d", "085e"));
+        write(&d, "1111-2222.toml", "not valid toml = [");
+        let valid_path = d.join("046d-085e.toml");
+        let malformed_path = d.join("1111-2222.toml");
+
+        // When directory enumeration succeeds, malformed profiles remain per-file
+        // refusals alongside valid loaded profiles.
+        let ok_loaded =
+            load_dir_entries_with_refusals([Ok(valid_path.clone()), Ok(malformed_path.clone())])
+                .expect("per-file malformed profile must not fail directory load");
+        assert_eq!(ok_loaded.profiles.len(), 1);
+        assert_eq!(ok_loaded.profiles[0].identity.vid, "046d");
+        assert_eq!(ok_loaded.ignored.len(), 1);
+        assert_eq!(ok_loaded.ignored[0].0, malformed_path);
+
+        // When a directory-entry read returns an I/O error mid-iteration, it
+        // must propagate as LoadError::Io rather than being silently dropped.
+        let err = load_dir_entries_with_refusals([
+            Ok(valid_path.clone()),
+            Err(std::io::Error::other("injected readdir failure")),
+        ])
+        .err()
+        .expect("directory-entry I/O error must propagate as LoadError::Io");
+        assert!(
+            matches!(&err, LoadError::Io(io_err) if io_err.to_string().contains("injected readdir failure")),
+            "expected LoadError::Io carrying readdir error, got {err:?}"
+        );
+
+        // Diagnostics summary must surface the directory-entry I/O failure in
+        // `load_error` instead of reporting a partial scan as healthy.
+        let summary = summarize_loaded_with_controls(
+            load_dir_entries_with_refusals([
+                Ok(valid_path),
+                Err(std::io::Error::other("injected readdir failure")),
+            ]),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(summary.total_loaded(), 0);
+        assert!(summary.ignored.is_empty());
+        assert!(
+            summary
+                .load_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("injected readdir failure")),
+            "expected load_error to report readdir failure, got {:?}",
+            summary.load_error
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

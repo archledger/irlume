@@ -849,7 +849,7 @@ fn open_verified_lock_dir(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new()
                 .recursive(true)
-                .mode(0o755)
+                .mode(0o700)
                 .create(dir)
                 .map_err(|create_err| format!("create {}: {create_err}", dir.display()))?;
             open_dir_fd().map_err(|open_err| {
@@ -3481,5 +3481,36 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_creates_missing_directory_with_0700_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-missing-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("nested/locks");
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity();
+        let held = lock_camera(None, &id)
+            .expect("missing fallback directory must be created and succeed")
+            .expect("lock must not be busy");
+        let dir_meta = std::fs::symlink_metadata(&dir).expect("stat created lock dir");
+        assert!(dir_meta.is_dir(), "created lock path must be a directory");
+        assert_eq!(
+            dir_meta.permissions().mode() & 0o777,
+            0o700,
+            "fallback lock directory must be created with private 0o700 mode"
+        );
+        let file_meta = std::fs::symlink_metadata(lock_path(&id)).expect("stat created lock");
+        assert!(file_meta.is_file(), "created lock must be a regular file");
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

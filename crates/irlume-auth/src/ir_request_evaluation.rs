@@ -596,6 +596,7 @@ mod tests {
         );
         let report = observation.report(Phase::Evaluation, 15000, 45, Settled::WouldGrant);
         let json = report.to_json();
+        assert_eq!(json["schema"], 2);
         assert_eq!(
             json["counts"],
             serde_json::json!({"assessments":2,"captures":2,"detections":1,"pad":1,"identity":1})
@@ -609,6 +610,32 @@ mod tests {
             serde_json::json!({"kind":"would_grant","identity_acceptance":"centroid"})
         );
         assert!(json.to_string().len() < 16384);
+    }
+
+    #[test]
+    fn request_report_serializes_schema_2_and_cross_spectral_acceptance_labels() {
+        for (acceptance, wire_label) in [
+            (IdentityAcceptance::CrossSpectralBest, "cross_spectral_best"),
+            (
+                IdentityAcceptance::CrossSpectralCentroid,
+                "cross_spectral_centroid",
+            ),
+        ] {
+            let mut observation = Observation {
+                scope: Some(irlume_common::IrScope::Primary),
+                ..Observation::default()
+            };
+            observation.observe([Some(12), Some(3), Some(2), Some(4)], Some(acceptance));
+            let json = observation
+                .report(Phase::Evaluation, 15000, 30, Settled::WouldGrant)
+                .to_json();
+            assert_eq!(json["schema"], 2);
+            assert_eq!(json["authentication_granted"], false);
+            assert_eq!(
+                json["result"],
+                serde_json::json!({"kind":"would_grant","identity_acceptance":wire_label})
+            );
+        }
     }
 
     #[test]

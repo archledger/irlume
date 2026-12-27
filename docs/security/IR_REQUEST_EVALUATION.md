@@ -78,12 +78,15 @@ on protected account state. Descriptor release does not prove optical emitter-of
 
 ## Report contract
 
-The new namespace is `operation: "ir_request_evaluation"`, `schema: 1`.
-The older one-shot namespace and schemas 1 through 4 remain supported separately.
+The request-evaluation report namespace is `operation: "ir_request_evaluation"`,
+`schema: 2` (historical report schema `1` remains accepted by
+`scripts/ir-evaluation/`). The older one-shot `ir_only_evaluation` namespace
+(current schema `5`, with historical schemas `1` through `4` still accepted by
+`scripts/ir-evaluation/`) remains supported separately.
 
 - `phase`: `preflight` or `evaluation`.
 - `result`: preflight-only `{"kind":"ready"}`; evaluation-only
-  `{"kind":"would_grant","identity_acceptance":"best_template|centroid|both"}`;
+  `{"kind":"would_grant","identity_acceptance":"best_template|centroid|both|cross_spectral_best|cross_spectral_centroid"}`;
   or `{"kind":"refused","cause":"..."}` / `{"kind":"incomplete","cause":"..."}`.
 - `scope`: `primary`, `secondary`, or null before resolution.
 - `window_ms`, `elapsed_ms`: selected request window and elapsed request time.

@@ -46,11 +46,13 @@ All notable changes to irlume are documented here. This project adheres to
   and in-memory `SecondaryStore` `derive_isometric_calibs` derivation without
   changing on-disk `SecondaryProfileScans`
   (`crates/irlume-core/src/multi_camera/views.rs`); promote the decision grid
-  digest to `irlume-decision-fingerprint/3` (preserving
-  `arm_grid_fingerprint()`); and update `ir_only_evaluation` to schema 5 and
-  `ir_request_evaluation` to schema 2 with `cross_spectral_best` and
-  `cross_spectral_centroid` `identity_acceptance` labels (ADR-0049, ADR-0004
-  amendment 2026-12-27).
+  digest to `irlume-decision-fingerprint/3` and update `arm_grid_fingerprint()`
+  from `16edf23e552e480c8a92d99247078c676c989f576b3213e6afaa4cda6a12796d` to
+  `0b94b98fe8ddb7dab16619bb6c7a98ee53e4cc708388168dec5a35254daab754` for
+  Q15/Q30 scoring and cross-spectral arms; and update `ir_only_evaluation` to
+  schema 5 and `ir_request_evaluation` to schema 2 with `cross_spectral_best`
+  and `cross_spectral_centroid` `identity_acceptance` labels (ADR-0049,
+  ADR-0004 amendment 2026-12-27).
 
 ## [0.21.0] - 2026-12-27
 

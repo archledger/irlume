@@ -90,9 +90,12 @@ within the declared procedure; otherwise its rejection cannot qualify targeted
 attack resistance. Record artifact coverage without saving its image. Do not
 claim paper or screens can never produce a detectable IR face.
 
-Diagnostic schema 4 exposes which existing identity predicates passed as the
-bounded `identity_acceptance` label: `best_template`, `centroid`, or `both` for a
-final `candidate_match`, and null for every other category. Synthetic tests verify
+Diagnostic schema 5 exposes which existing identity predicates passed as the
+bounded `identity_acceptance` label: `best_template`, `centroid`, `both`,
+`cross_spectral_best`, or `cross_spectral_centroid` for a final
+`candidate_match`, and null for every other category (historical schemas 1 through
+4 remain accepted by `scripts/ir-evaluation/`, with schema 4 reporting only
+`best_template`, `centroid`, or `both`). Synthetic tests verify
 the arm logic, but they cannot establish empirical arm coverage. Instrumentation
 makes that coverage measurable; only predeclared, completed trials can supply it.
 Never infer arm coverage from older `candidate_match` records, disable an arm to
@@ -123,8 +126,9 @@ data. Do not substitute an unverified Kaggle mirror for publisher access terms.
 4. Supervise with a reviewed watchdog and an allowlist for the diagnostic's exact
    schema/categories. Trace only video-device open/close metadata; discard other
    paths and raw stderr. Reject unknown fields/categories and any grant indication.
-   For schema 4, require a bounded non-null identity acceptance label only for a
-   final candidate and require null for interruption, refusal and error categories.
+   For schema 5 (and historical schema 4), require a bounded non-null identity
+   acceptance label only for a final candidate and require null for interruption,
+   refusal and error categories.
    Use the [contributor harness](../../scripts/ir-evaluation/README.md) with an
    explicit private host configuration. Its Linux/systemd topology and tracing
    checks are conservative; each new host still needs review and attended lifecycle

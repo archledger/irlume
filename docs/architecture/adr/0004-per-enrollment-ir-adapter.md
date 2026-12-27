@@ -210,9 +210,12 @@ Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, production YuNet +
 AuraFace `glintr100.onnx` weights):
 
 - **Oulu-CASIA NIR-VIS (79 non-twin subjects after isolating twin/duplicate pair `P001`/`P043`, `2,484` paired embeddings, `Strong` lit enroll vs `Weak`/`Dark` probe, `421,044` total non-twin impostor trials across `n = 3, 8, 15`):**
-  - `iso_ir_to_rgb_best_of_n` (`45 deg` cap) produced `0 / 421,044` false
-    accepts (`FAR = 0.0`) at `tau = 0.635` across `n = 3, 8, 15` (FRR `8.68%` at
-    `n = 3`, `2.32%` at `n = 8`, `1.15%` at `n = 15`).
+  - `iso_ir_to_rgb_best_of_n` (`n = 3` executes rank-2 `GeodesicTransportV1`
+    with no secondary subspace angle cap; `n = 8, 15` execute
+    `ProcrustesSubspaceV1` with the `45 deg` secondary cap) produced
+    `0 / 421,044` false accepts (`FAR = 0.0`) at `tau = 0.635` across
+    `n = 3, 8, 15` (FRR `8.68%` at `n = 3`, `2.32%` at `n = 8`, `1.15%` at
+    `n = 15`).
   - `combined_rescue_best_of_n` cut FRR by `10%` to `13%` relative at `n = 3..8`
     (`3.65%` vs `4.18%` raw IR at `n = 3, tau = 0.600`; `6.59%` vs `6.85%` at
     `n = 3, tau = 0.635`; `0.70%` vs `0.86%` at `n = 8, tau = 0.600`; `1.46%` vs

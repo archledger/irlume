@@ -183,11 +183,14 @@ Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, packaged TFLite
    washout, while canonical `ofiq_under_q` saturated at constant `100` due to
    its `x0 = 0.92` knee (informing Phase 2 not to rely on `ofiq_under_q` alone).
 3. **Gate 4 (`pitch_anchor_ablation`, CFP-W + LFW `865` posed frames, `2,261` genuine / `371,419` impostor pairs):**
-   Stock 5-point `ARCFACE_REF_112` outperformed both `coplanar4` (`-0.0026` to
-   `-0.0240` gen delta, `+0.0007` to `+0.0019` imp delta) and `pnp5` (`-0.0085`
-   to `-0.0308` gen delta, `+0.0025` to `+0.0126` imp delta) in every pitch bin
-   (`<10 deg`, `10-20 deg`, `20-30 deg`, `>30 deg`). `align_to_arcface` and
-   `ARCFACE_REF_112` are retained unchanged.
+   Stock 5-point `ARCFACE_REF_112` (`stock5`) beat both `coplanar4` (`-0.0026`
+   to `-0.0240` gen delta, `+0.0007` to `+0.0019` imp delta) and `pnp5`
+   (`-0.0085` to `-0.0308` gen delta) on genuine similarity in every pitch bin
+   (`<10 deg`, `10-20 deg`, `20-30 deg`, `>30 deg`), while `pnp5` impostor
+   cosine delta was `+0.0025` to `+0.0126` across `<10 deg`, `10-20 deg`, and
+   `20-30 deg` and `-0.0184` on the single-frame `>30 deg` bin (`n = 1` frame,
+   `5` genuine pairs). `align_to_arcface` and `ARCFACE_REF_112` are retained
+   unchanged.
 4. **AFLW2000-3D PnP ground-truth audit (`474` solved faces via YuNet + TFLite `FaceMesh` + `solve_odlt_lost`):**
    Auth envelope (`|yaw| <= 35 deg`, `|pitch| <= 25 deg`, `n = 353`) achieved
    mean MAE `3.59 deg` (`yaw 3.26 deg`, `pitch 4.64 deg`, `roll 2.88 deg`);
@@ -201,8 +204,10 @@ Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, packaged TFLite
   completes (eliminating `p.name.clone()` inside template scoring loops).
 - `irlume-decision-fingerprint/3` SHA-256 (`x86_64` GNU Rust 1.88.0):
   `5628422cd390aa6f13baf9100aef14d5ea66a965defe0ee6f945d953fc37992b`.
-- Preserved `arm_grid_fingerprint()` SHA-256:
-  `0b94b98fe8ddb7dab16619bb6c7a98ee53e4cc708388168dec5a35254daab754`.
+- Updated `arm_grid_fingerprint()` SHA-256 for Q15/Q30 scoring and
+  cross-spectral arms (from
+  `16edf23e552e480c8a92d99247078c676c989f576b3213e6afaa4cda6a12796d` to
+  `0b94b98fe8ddb7dab16619bb6c7a98ee53e4cc708388168dec5a35254daab754`).
 - `identity-characterization-v2` (4,682 cases):
   `9ad1f087abe6b7360504f41434ece4f9f51f67bf9dfa35150cd436264776d674`.
 
@@ -248,8 +253,11 @@ qualification remain pending prior to `v0.22.0` release cut.
 - **Constant-time scoring activated with downgrade-safe formats:** Production
   matching (`best_rgb` and `ir_match_in`) now scores templates and centroids
   using Q15/Q30 constant-time primitives and `SO(512)` cross-spectral rescue,
-  pinning `irlume-decision-fingerprint/3` and `identity-characterization-v2`
-  (4,682 cases) while preserving `arm_grid_fingerprint()`. Legacy
+  pinning `irlume-decision-fingerprint/3`, `identity-characterization-v2`
+  (4,682 cases), and the updated `arm_grid_fingerprint()`
+  (`16edf23e552e480c8a92d99247078c676c989f576b3213e6afaa4cda6a12796d` ->
+  `0b94b98fe8ddb7dab16619bb6c7a98ee53e4cc708388168dec5a35254daab754`) for
+  Q15/Q30 scoring and cross-spectral arms. Legacy
   `align::cosine` stays available for dev tools and offline examples, and
   `IrCalibration`, `SecondaryProfileScans`, `schemas/machine-api-v1.schema.json`,
   `ARCFACE_REF_112` alignment, and enrollment frontality/blur gating remain

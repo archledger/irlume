@@ -258,6 +258,7 @@ fn child(root: &std::path::Path) {
     let ready = engine
         .evaluate_ir_request(USER, "kde", Phase::Preflight)
         .to_json();
+    assert_eq!(ready["schema"], 2, "{ready}");
     assert_eq!(ready["result"]["kind"], "ready", "{ready}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(recorder.calls().len(), before_preflight);
@@ -300,6 +301,7 @@ fn child(root: &std::path::Path) {
                 .evaluate_ir_request(USER, "kde", Phase::Evaluation)
                 .to_json();
             let success = matches!(case, Case::Best | Case::Centroid | Case::Both | Case::Retry);
+            assert_eq!(report["schema"], 2, "{secondary}/{case:?}: {report}");
             assert_eq!(
                 report["result"]["kind"] == "would_grant",
                 success,

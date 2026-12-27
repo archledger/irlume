@@ -34,6 +34,9 @@ pub mod tflite;
 #[cfg(any(feature = "onnx", feature = "tflite"))]
 pub(crate) mod trusted_lib;
 
+pub use pnp::Pose3D;
+pub use quality::OfiqQualityMetrics;
+
 /// 5 facial landmarks (left eye, right eye, nose, left mouth, right mouth),
 /// in pixel coordinates of the source frame. Output by the detector.
 pub type Landmarks5 = [(f32, f32); 5];

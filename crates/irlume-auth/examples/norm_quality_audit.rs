@@ -373,11 +373,34 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     }))
 }
 
-fn summarize_correlations(records: &[FrameRecord]) {
-    let mut gen_cos = Vec::new();
-    let mut imp_cos = Vec::new();
-    let mut gen_feats: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut imp_feats: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+const COVARIATE_NAMES: [&str; 11] = [
+    "pre_norm",
+    "ofiq_lum_mean_q",
+    "ofiq_under_q",
+    "ofiq_over_q",
+    "ofiq_dyn_q",
+    "ofiq_unif_q",
+    "lap_k1",
+    "sobel_mean",
+    "abs_yaw_deg_max",
+    "abs_pitch_deg_max",
+    "abs_roll_deg_max",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+struct CorrelationRow {
+    covariate: &'static str,
+    pair_class: &'static str,
+    n: usize,
+    pearson_r: Option<f64>,
+    spearman_rho: Option<f64>,
+}
+
+fn compute_correlation_rows(records: &[FrameRecord]) -> (usize, usize, Vec<CorrelationRow>) {
+    let mut gen_total = 0usize;
+    let mut imp_total = 0usize;
+    let mut gen_pairs: BTreeMap<&'static str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut imp_pairs: BTreeMap<&'static str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
 
     let extract_min_pair_feats =
         |a: &FrameRecord, b: &FrameRecord| -> [(&'static str, Option<f64>); 11] {
@@ -427,66 +450,62 @@ fn summarize_correlations(records: &[FrameRecord]) {
             let cos = f64::from(cosine(&a.embedding, &b.embedding));
             let is_gen = a.id == b.id;
             if is_gen {
-                gen_cos.push(cos);
+                gen_total += 1;
             } else {
-                imp_cos.push(cos);
+                imp_total += 1;
             }
             for (name, val_opt) in extract_min_pair_feats(a, b) {
                 if let Some(v) = val_opt {
                     let target = if is_gen {
-                        &mut gen_feats
+                        &mut gen_pairs
                     } else {
-                        &mut imp_feats
+                        &mut imp_pairs
                     };
-                    target.entry(name).or_default().push(v);
+                    let entry = target.entry(name).or_default();
+                    entry.0.push(v);
+                    entry.1.push(cos);
                 }
             }
         }
     }
 
-    println!(
-        "# summary_pairs: genuine={} impostor={}",
-        gen_cos.len(),
-        imp_cos.len()
-    );
+    let mut rows = Vec::new();
+    for name in COVARIATE_NAMES {
+        if let Some((xs, ys)) = gen_pairs.get(name) {
+            rows.push(CorrelationRow {
+                covariate: name,
+                pair_class: "genuine",
+                n: xs.len(),
+                pearson_r: pearson_r(xs, ys),
+                spearman_rho: spearman_rho(xs, ys),
+            });
+        }
+        if let Some((xs, ys)) = imp_pairs.get(name) {
+            rows.push(CorrelationRow {
+                covariate: name,
+                pair_class: "impostor",
+                n: xs.len(),
+                pearson_r: pearson_r(xs, ys),
+                spearman_rho: spearman_rho(xs, ys),
+            });
+        }
+    }
+    (gen_total, imp_total, rows)
+}
+
+fn summarize_correlations(records: &[FrameRecord]) {
+    let (gen_total, imp_total, rows) = compute_correlation_rows(records);
+    println!("# summary_pairs: genuine={gen_total} impostor={imp_total}");
     println!("# covariate,pair_class,n,pearson_r,spearman_rho");
-    for name in [
-        "pre_norm",
-        "ofiq_lum_mean_q",
-        "ofiq_under_q",
-        "ofiq_over_q",
-        "ofiq_dyn_q",
-        "ofiq_unif_q",
-        "lap_k1",
-        "sobel_mean",
-        "abs_yaw_deg_max",
-        "abs_pitch_deg_max",
-        "abs_roll_deg_max",
-    ] {
-        if let Some(xs) = gen_feats.get(name) {
-            if xs.len() == gen_cos.len() {
-                let r = pearson_r(xs, &gen_cos);
-                let rho = spearman_rho(xs, &gen_cos);
-                println!(
-                    "# {name},genuine,{},{},{}",
-                    xs.len(),
-                    fmt_opt_f64(r),
-                    fmt_opt_f64(rho)
-                );
-            }
-        }
-        if let Some(xs) = imp_feats.get(name) {
-            if xs.len() == imp_cos.len() {
-                let r = pearson_r(xs, &imp_cos);
-                let rho = spearman_rho(xs, &imp_cos);
-                println!(
-                    "# {name},impostor,{},{},{}",
-                    xs.len(),
-                    fmt_opt_f64(r),
-                    fmt_opt_f64(rho)
-                );
-            }
-        }
+    for row in &rows {
+        println!(
+            "# {},{},{},{},{}",
+            row.covariate,
+            row.pair_class,
+            row.n,
+            fmt_opt_f64(row.pearson_r),
+            fmt_opt_f64(row.spearman_rho)
+        );
     }
 }
 
@@ -664,5 +683,74 @@ mod tests {
         let (w, h, off) = read_pnm_header(&raw, "P5").expect("header");
         assert_eq!((w, h), (4, 2));
         assert_eq!(&raw[off..], &[10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn partial_pose_failures_keep_posed_pair_correlations() {
+        let make_emb = |angle_deg: f32| -> Embedding {
+            let mut e = [0.0f32; 512];
+            let rad = angle_deg.to_radians();
+            e[0] = rad.cos();
+            e[1] = rad.sin();
+            e
+        };
+        let make_rec = |id: &str, emb_deg: f32, pre_norm: f32, pose: Option<f32>| FrameRecord {
+            id: id.to_string(),
+            spectrum: Spectrum::Rgb,
+            pre_norm,
+            ofiq_lum_mean_q: 90,
+            ofiq_under_q: 95,
+            ofiq_over_q: 98,
+            ofiq_dyn_q: 85,
+            ofiq_unif_q: 88,
+            lap_k1: 12.0,
+            sobel_mean: 24.0,
+            yaw_deg: pose,
+            pitch_deg: pose,
+            roll_deg: pose,
+            embedding: make_emb(emb_deg),
+        };
+
+        // Alice has 4 frames: 3 with poses (yielding 3 posed genuine pairs) and
+        // 1 with pose == None (adding 3 unposed genuine pairs). Bob has 2 frames
+        // (1 posed, 1 unposed) yielding impostor pairs with both posed and unposed subsets.
+        let records = vec![
+            make_rec("alice", 0.0, 20.0, Some(2.0)),
+            make_rec("alice", 5.0, 18.0, Some(5.0)),
+            make_rec("alice", 20.0, 14.0, Some(20.0)),
+            make_rec("alice", 30.0, 10.0, None),
+            make_rec("bob", 75.0, 19.0, Some(4.0)),
+            make_rec("bob", 85.0, 12.0, None),
+        ];
+
+        let (gen_total, imp_total, rows) = compute_correlation_rows(&records);
+        assert_eq!(gen_total, 7);
+        assert_eq!(imp_total, 8);
+
+        let pre_norm_gen = rows
+            .iter()
+            .find(|r| r.covariate == "pre_norm" && r.pair_class == "genuine")
+            .expect("pre_norm genuine");
+        assert_eq!(pre_norm_gen.n, 7);
+
+        for pose_cov in ["abs_yaw_deg_max", "abs_pitch_deg_max", "abs_roll_deg_max"] {
+            let gen_row = rows
+                .iter()
+                .find(|r| r.covariate == pose_cov && r.pair_class == "genuine")
+                .expect("posed genuine row must not be suppressed");
+            assert_eq!(gen_row.n, 3);
+            let r = gen_row.pearson_r.expect("finite genuine pearson_r");
+            let rho = gen_row.spearman_rho.expect("finite genuine spearman_rho");
+            assert!(r < -0.5, "{pose_cov} genuine r={r}");
+            assert!(rho < -0.5, "{pose_cov} genuine rho={rho}");
+
+            let imp_row = rows
+                .iter()
+                .find(|r| r.covariate == pose_cov && r.pair_class == "impostor")
+                .expect("posed impostor row must not be suppressed");
+            assert_eq!(imp_row.n, 3);
+            assert!(imp_row.pearson_r.is_some());
+            assert!(imp_row.spearman_rho.is_some());
+        }
     }
 }

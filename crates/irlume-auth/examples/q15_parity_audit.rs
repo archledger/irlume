@@ -270,7 +270,7 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
         hasher.update(q30.to_le_bytes());
 
         let (best_q30, best_owner, has_winner) =
-            ct_select_best_q30(&qa.0, &[(idx, qb.0.as_slice())]);
+            ct_select_best_q30(&qa.0, &[(idx, qb.0.as_slice()), (idx + 1, qb.0.as_slice())]);
         if bool::from(has_winner) && best_q30 == q30 && best_owner == idx {
             ct_select_matches += 1;
         }
@@ -324,6 +324,11 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
     })
 }
 
+const DISASSEMBLY_AUDIT_CMDS: [&str; 2] = [
+    "cargo build --release --locked -p irlume-auth --example q15_parity_audit && objdump -d -C target/release/examples/q15_parity_audit | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
+    "cargo objdump --release --locked -p irlume-auth --example q15_parity_audit -- -d -C | rg -n -A 45 'dot_q30|ct_select_best_q30|ct_gt_i64'",
+];
+
 fn print_usage() {
     println!(
         "Usage: q15_parity_audit [--pairs N] [--embeddings PATH.jsonl]\n\
@@ -331,7 +336,12 @@ fn print_usage() {
          Options:\n\
            --pairs N            Number of pairs to evaluate (default: {DEFAULT_PAIRS})\n\
            --embeddings PATH    Optional JSONL file with ('a','b'), ('rgb_emb','ir_emb'), or 'emb' vectors\n\
-           -h, --help           Show this help text"
+           -h, --help           Show this help text\n\
+         \n\
+         Release constant-time disassembly audit:\n\
+           {}\n\
+           {}",
+        DISASSEMBLY_AUDIT_CMDS[0], DISASSEMBLY_AUDIT_CMDS[1]
     );
 }
 
@@ -436,6 +446,8 @@ fn main() -> ExitCode {
         "mean_signed_delta": summary.mean_signed_delta,
         "q30_sha256": summary.q30_sha256,
         "ct_select_matches": summary.ct_select_matches,
+        "ct_select_tie_check": "2 equal-score candidates [(idx, qb), (idx+1, qb)] -> strict first-winner idx",
+        "disassembly_audit_commands": DISASSEMBLY_AUDIT_CMDS,
         "thresholds": threshold_json,
         "status": if summary.passed { "PASS" } else { "FAIL" },
     });
@@ -445,6 +457,10 @@ fn main() -> ExitCode {
             eprintln!("error: failed to serialize summary: {e}");
             return ExitCode::FAILURE;
         }
+    }
+    println!("# Release constant-time disassembly audit (verify branchless Q15/Q30 machine code):");
+    for cmd in DISASSEMBLY_AUDIT_CMDS {
+        println!("#   {cmd}");
     }
 
     if summary.passed {
@@ -488,5 +504,23 @@ mod tests {
 
         let bad = serde_json::json!(["nan"]);
         assert!(parse_f32_vec(&bad).is_none());
+    }
+
+    #[test]
+    fn ct_select_tie_break_preserves_first_candidate() {
+        let mut a = vec![0.0f32; 8];
+        let mut b = vec![0.0f32; 8];
+        a[0] = 0.6;
+        a[1] = 0.8;
+        b[0] = 0.6;
+        b[1] = 0.8;
+        let qa = quantize_q15(&a).expect("qa");
+        let qb = quantize_q15(&b).expect("qb");
+        let expected_q30 = dot_q30(&qa.0, &qb.0);
+        let (best_q30, best_owner, has_winner) =
+            ct_select_best_q30(&qa.0, &[(7, qb.0.as_slice()), (19, qb.0.as_slice())]);
+        assert!(bool::from(has_winner));
+        assert_eq!(best_q30, expected_q30);
+        assert_eq!(best_owner, 7);
     }
 }

@@ -437,7 +437,7 @@ esac
 EOF
 # Stand-in gpg: the key always imports except under no_import, and only good,
 # bad_sum, no_version, listed, cut and the interrupt modes (whose signature
-# is fine) report the pinned key's VALIDSIG.
+# is fine) report both GOODSIG and the pinned key's VALIDSIG with exit 0.
 cat > "$work/bin/gpg" <<'EOF'
 #!/bin/sh
 printf 'gpg %s\n' "$*" >> "$TEST_LOG"
@@ -448,7 +448,28 @@ case " $* " in
     ;;
   *" --verify "*)
     case "$TEST_RELEASE" in
-      good|bad_sum|no_version|listed|cut|interrupt_*|fetch_delay|fetch_after_wait) printf '[GNUPG:] VALIDSIG %s\n' "$TEST_KEY_FP" ;;
+      good|bad_sum|no_version|listed|cut|interrupt_*|fetch_delay|fetch_after_wait)
+        printf '[GNUPG:] GOODSIG C10B8492BD7F30C6 archledger <archledger236@gmail.com>\n'
+        printf '[GNUPG:] VALIDSIG %s 2026-01-01 1767225600 0 4 0 22 8 00 %s\n' "$TEST_KEY_FP" "$TEST_KEY_FP"
+        ;;
+      expsig)
+        printf '[GNUPG:] EXPSIG C10B8492BD7F30C6 archledger <archledger236@gmail.com>\n'
+        printf '[GNUPG:] VALIDSIG %s 2026-01-01 1767225600 0 4 0 22 8 00 %s\n' "$TEST_KEY_FP" "$TEST_KEY_FP"
+        exit 1
+        ;;
+      validsig_nonzero)
+        printf '[GNUPG:] GOODSIG C10B8492BD7F30C6 archledger <archledger236@gmail.com>\n'
+        printf '[GNUPG:] VALIDSIG %s 2026-01-01 1767225600 0 4 0 22 8 00 %s\n' "$TEST_KEY_FP" "$TEST_KEY_FP"
+        exit 1
+        ;;
+      no_goodsig)
+        printf '[GNUPG:] EXPSIG C10B8492BD7F30C6 archledger <archledger236@gmail.com>\n'
+        printf '[GNUPG:] VALIDSIG %s 2026-01-01 1767225600 0 4 0 22 8 00 %s\n' "$TEST_KEY_FP" "$TEST_KEY_FP"
+        ;;
+      unanchored_validsig)
+        printf '[GNUPG:] GOODSIG C10B8492BD7F30C6 archledger <archledger236@gmail.com>\n'
+        printf 'not-gnupg VALIDSIG %s 2026-01-01\n' "$TEST_KEY_FP"
+        ;;
       *) exit 1 ;;
     esac
     ;;
@@ -569,6 +590,7 @@ echo 1000
 EOF
 cat > "$work/bin/dpkg-query" <<'EOF'
 #!/bin/sh
+printf 'dpkg-query %s\n' "$*" >> "$TEST_LOG"
 case "${TEST_APT:-}" in
   early_HUP|early_INT|early_TERM)
     sig=${TEST_APT#early_}
@@ -577,7 +599,163 @@ case "${TEST_APT:-}" in
     sleep 1
     ;;
 esac
-exit 1
+fmt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) fmt="$2"; shift ;;
+  esac
+  shift
+done
+case "${TEST_DEB_STATE:-missing}" in
+  missing) exit 1 ;;
+  query_error) exit 2 ;;
+  residual_same)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'deinstall ok config-files\t0.99.0\n' ;;
+      '${Status}') printf 'deinstall ok config-files' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  half_configured)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok half-configured\t0.99.0\n' ;;
+      '${Status}') printf 'install ok half-configured' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  installed_same)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok installed\t0.99.0\n' ;;
+      '${Status}') printf 'install ok installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  installed_older)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok installed\t0.98.0\n' ;;
+      '${Status}') printf 'install ok installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  installed_newer)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'install ok installed\t1.0.0\n' ;;
+      '${Status}') printf 'install ok installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  hold_same)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'hold ok installed\t0.99.0\n' ;;
+      '${Status}') printf 'hold ok installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  hold_older)
+    case "$fmt" in
+      '${Status}\t${Version}\n') printf 'hold ok installed\t0.98.0\n' ;;
+      '${Status}') printf 'hold ok installed' ;;
+      *) exit 98 ;;
+    esac
+    ;;
+  *) exit 99 ;;
+esac
+EOF
+cat > "$work/bin/dpkg" <<'EOF'
+#!/bin/sh
+printf 'dpkg %s\n' "$*" >> "$TEST_LOG"
+[ "${1:-}" = "--compare-versions" ] && [ "${3:-}" = "le" ] || exit 99
+awk -v a="$2" -v b="$4" '
+BEGIN {
+  na = split(a, av, ".")
+  nb = split(b, bv, ".")
+  n = na > nb ? na : nb
+  for (i = 1; i <= n; i++) {
+    x = (i <= na) ? av[i] + 0 : 0
+    y = (i <= nb) ? bv[i] + 0 : 0
+    if (x < y) exit 0
+    if (x > y) exit 1
+  }
+  exit 0
+}'
+EOF
+cat > "$work/bin/pacman" <<'EOF'
+#!/bin/sh
+printf 'pacman %s\n' "$*" >> "$TEST_LOG"
+case "${1:-}" in
+  -Q)
+    [ "${2:-}" = "irlume" ] || exit 98
+    # Locale-independent queries must force LC_ALL=C so the missing-package
+    # message is never translated.
+    [ "${LC_ALL:-}" = "C" ] || { printf 'pacman -Q called without LC_ALL=C (got %s)\n' "${LC_ALL:-unset}" >> "$TEST_LOG"; exit 97; }
+    case "${TEST_ARCH_STATE:-missing}" in
+      missing)
+        printf "error: package 'irlume' was not found\n" >&2
+        exit 1
+        ;;
+      missing_with_warning)
+        if [ -e ./irlume ]; then
+          printf "pacman -Q ran in caller CWD containing ./irlume\n" >> "$TEST_LOG"
+          exit 95
+        fi
+        printf "warning: config file /etc/pacman.conf, line 42: directive 'TotalDownload' in section 'options' not recognized.\n" >&2
+        printf "error: package 'irlume' was not found\n" >&2
+        exit 1
+        ;;
+      warning_only_error)
+        printf "warning: config file /etc/pacman.conf, line 42: directive 'TotalDownload' in section 'options' not recognized.\n" >&2
+        exit 1
+        ;;
+      installed_same)
+        printf 'irlume 0.99.0-1\n'
+        ;;
+      installed_older)
+        printf 'irlume 0.98.0-1\n'
+        ;;
+      installed_newer)
+        printf 'irlume 1.0.0-1\n'
+        ;;
+      installed_git_newer)
+        printf 'irlume-git 0.99.0.r1.gabcdef-1\n'
+        ;;
+      query_error)
+        printf 'error: failed to initialize alpm library\n' >&2
+        exit 1
+        ;;
+      malformed_output)
+        printf 'irlume\n'
+        ;;
+      *) exit 99 ;;
+    esac
+    ;;
+  -U)
+    for arg in "$@"; do
+      case "$arg" in
+        /*.pkg.tar.zst)
+          release="$TEST_DIR/release/${arg##*/}"
+          if [ -f "$arg" ] && [ -f "$release" ] && [ "$(cat "$arg")" = "$(cat "$release")" ]; then
+            printf 'pacman read the verified %s\n' "${arg##*/}" >> "$TEST_LOG"
+          fi
+          ;;
+      esac
+    done
+    ;;
+  *)
+    # Reject -Qi or unexpected flags so regressions back to localized -Qi fail.
+    exit 96
+    ;;
+esac
+EOF
+cat > "$work/bin/vercmp" <<'EOF'
+#!/bin/sh
+printf 'vercmp %s\n' "$*" >> "$TEST_LOG"
+case "$1:$2" in
+  0.99.0-1:0.99.0-1) echo 0 ;;
+  0.99.0-1:0.98.0-1) echo 1 ;;
+  0.99.0-1:1.0.0-1) echo -1 ;;
+  0.99.0-1:0.99.0.r1.gabcdef-1) echo -1 ;;
+  *) exit 99 ;;
+esac
 EOF
 cat > "$work/bin/sudo" <<'EOF'
 #!/bin/sh
@@ -585,7 +763,7 @@ exec "$@"
 EOF
 chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/add-apt-repository "$work"/bin/apt-get \
   "$work"/bin/dnf "$work"/bin/yay "$work"/bin/systemctl "$work"/bin/id \
-  "$work"/bin/dpkg-query "$work"/bin/sudo
+  "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo
 
 # Where install.sh says to report a problem, as stderr shows it without colour.
 security_url='https://github.com/archledger/irlume/security/advisories/new'
@@ -623,8 +801,11 @@ install() {
   report_path=""
   [ "$apt_mode" != report_io_failure ] || report_path=/dev/full
   set -- env --default-signal=HUP,INT,TERM -i PATH="$work/bin" HOME="$work" TMPDIR="${6:-$work/tmp}" TERM=dumb \
+    LC_ALL="${TEST_LC_ALL:-}" \
+    IRLUME_RELEASE_PKG="${TEST_RELEASE_PKG:-}" \
     TEST_LOG="$work/log" TEST_DIR="$work" \
     TEST_PPA="$2" TEST_RELEASE="${3:-none}" TEST_DAEMON="${4:-active}" TEST_APT="${5:-ok}" \
+    TEST_DEB_STATE="${TEST_DEB_STATE:-missing}" TEST_ARCH_STATE="${TEST_ARCH_STATE:-missing}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
   if [ "$apt_mode" = stdin_pkg ]; then
     printf 'keep-local-conffile\n' | "$@" > "$work/stdout" 2> "$work/stderr" || rc=$?
@@ -1291,6 +1472,146 @@ grep -qF 'could not create a temporary directory for the download.' "$work/probe
 [ ! -e "$probe_dir/publication-attempt" ] \
   || fail "$label: $(cat "$probe_dir/publication-attempt")"
 [ ! -e "$probe_dir/missing" ] || fail "$label: created the intentionally missing directory"
+
+label="an expired signature that prints EXPSIG and VALIDSIG and exits 1"
+install "$debian" lists expsig
+want_verify_failure "SHA256SUMS signature did NOT verify against the pinned irlume key $key_fp; refusing to install."
+
+label="a verification failure where gpg exits 1 despite GOODSIG and VALIDSIG"
+install "$debian" lists validsig_nonzero
+want_verify_failure "SHA256SUMS signature did NOT verify against the pinned irlume key $key_fp; refusing to install."
+
+label="a signature without GOODSIG (EXPSIG + VALIDSIG with exit 0)"
+install "$debian" lists no_goodsig
+want_verify_failure "SHA256SUMS signature did NOT verify against the pinned irlume key $key_fp; refusing to install."
+
+label="an unanchored VALIDSIG line"
+install "$debian" lists unanchored_validsig
+want_verify_failure "SHA256SUMS signature did NOT verify against the pinned irlume key $key_fp; refusing to install."
+
+label="Debian reinstall over residual deinstall ok config-files record installs candidate"
+TEST_DEB_STATE=residual_same install "$debian" lists good
+want_ready
+grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: residual config record caused installer to skip reinstalling the .deb"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Debian reinstall over half-configured record installs candidate"
+TEST_DEB_STATE=half_configured install "$debian" lists good
+want_ready
+grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: half-configured record caused installer to skip installing the .deb"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Debian equal installed version is skipped as already current"
+TEST_DEB_STATE=installed_same install "$debian" lists good
+want_ready
+want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get installed an equal version"; fi
+
+label="Debian older installed version upgrades cleanly"
+TEST_DEB_STATE=installed_older install "$debian" lists good
+want_ready
+grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: older installed version was not upgraded"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Debian newer installed version is never downgraded"
+TEST_DEB_STATE=installed_newer install "$debian" lists good
+want_ready
+want_err 'release .deb 0.99.0 is not newer than the installed 1.0.0; already current.'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get downgraded a newer version"; fi
+
+label="Debian hold ok installed equal version is neither purged nor reinstalled"
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_DEB_STATE=hold_same install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_ready
+want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged a held package"; fi
+if grep -q '^apt-get install -y .*/irlume_' "$work/log"; then fail "$label: apt-get reinstalled an equal held version"; fi
+
+label="Debian hold ok installed older version is preserved (not purged) and upgraded"
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_DEB_STATE=hold_older install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+want_ready
+if grep -q '^apt-get purge ' "$work/log"; then fail "$label: apt-get purged an older held package"; fi
+grep -q '^apt-get install -y .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: older held package was not upgraded"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Debian dpkg-query fatal error fails closed without installing"
+TEST_DEB_STATE=query_error install "$debian" lists good
+want_rc 1
+want_err 'could not query installed Debian package state via dpkg-query (exit 2).'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get ran despite dpkg-query error"; fi
+want_block
+want_no_download
+
+label="Arch release package fresh install under non-English locale"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing install 'ID=arch' lists good
+want_ready
+want_called 'pacman -Q irlume'
+grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: pacman -U did not install the release package"
+want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
+
+label="Arch release package tolerates pacman.conf warnings and ignores caller ./irlume CWD"
+mkdir -p "$work/caller-cwd/irlume"
+(cd "$work/caller-cwd" && TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=missing_with_warning install 'ID=arch' lists good && [ "$rc" = 0 ]) \
+  || fail "$label: failed when pacman emitted warnings or caller CWD contained ./irlume"
+grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: pacman -U did not run after warning-prefixed missing package"
+want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
+
+label="Arch release package fails closed when pacman exits 1 with only warnings"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=warning_only_error install 'ID=arch' lists good
+want_rc 1
+want_err 'could not query installed Arch package version via pacman -Q irlume.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U ran on warning-only error"; fi
+want_block
+want_no_download
+
+label="Arch release package skips equal installed version under non-English locale"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_same install 'ID=arch' lists good
+want_ready
+want_called 'pacman -Q irlume'
+want_called 'vercmp 0.99.0-1 0.99.0-1'
+want_err 'release package 0.99.0-1 is not newer than the installed 0.99.0-1; already current.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U reinstalled equal version"; fi
+
+label="Arch release package upgrades older installed version"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=de_DE.UTF-8 TEST_ARCH_STATE=installed_older install 'ID=arch' lists good
+want_ready
+want_called 'vercmp 0.99.0-1 0.98.0-1'
+grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: pacman -U did not upgrade older version"
+want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
+
+label="Arch release package never downgrades newer installed or irlume-git provider"
+for arch_state in installed_newer installed_git_newer; do
+  TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE="$arch_state" install 'ID=arch' lists good
+  want_ready
+  want_err 'already current.'
+  if grep -q '^pacman -U ' "$work/log"; then fail "$label ($arch_state): pacman -U downgraded newer package"; fi
+done
+
+label="Arch release package query error fails closed without installing"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=query_error install 'ID=arch' lists good
+want_rc 1
+want_err 'could not query installed Arch package version via pacman -Q irlume.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U ran despite query error"; fi
+want_block
+want_no_download
+
+label="Arch release package malformed pacman -Q output fails closed without installing"
+TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=malformed_output install 'ID=arch' lists good
+want_rc 1
+want_err 'could not parse installed Arch package version from pacman -Q irlume.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: pacman -U ran despite malformed query output"; fi
+want_block
+want_no_download
 
 [ "$failed" = 0 ] || exit 1
 echo "test-install-script: every channel choice and message held (sh is $(readlink -f "$work/bin/sh"))"

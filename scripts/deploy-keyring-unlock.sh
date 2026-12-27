@@ -18,7 +18,9 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PAM_GREETER="/etc/pam.d/plasmalogin"
 VENDOR_GREETER="/usr/lib/pam.d/plasmalogin"
-MARKER="# irlume: face-unlock wiring; delete this file to restore the vendor copy"
+GREETER_BACKUP="${PAM_GREETER}.pre-irlume"
+MARKER_VENDOR="# irlume: face-unlock wiring; delete this file to restore the vendor copy"
+MARKER_BACKUP="# irlume: face-unlock wiring; backup saved at ${GREETER_BACKUP}"
 
 # KDE lock screen rides the non-interactive `kde-fingerprint` parallel stack
 # (kscreenlocker starts it the moment the screen appears) so face unlock needs
@@ -31,20 +33,53 @@ LOCK_BACKUP="${PAM_LOCK}.pre-irlume"
 SELINUX_DIR="$REPO/packaging/selinux"
 SELINUX_PP="$SELINUX_DIR/irlume.pp"
 
+[[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+
+staged=""
+cleanup() {
+    if [[ -n "${staged:-}" ]]; then
+        rm -f "$staged"
+    fi
+}
+trap cleanup EXIT
+
+refuse_unsafe_path() {
+    local p="$1"
+    if [[ -L "$p" ]]; then
+        echo "ERROR: refusing symlink at $p" >&2
+        exit 1
+    fi
+    if [[ -e "$p" && ! -f "$p" ]]; then
+        echo "ERROR: refusing non-regular file at $p" >&2
+        exit 1
+    fi
+}
+
 if [[ "${1:-}" == "--revert" ]]; then
-    echo "[revert] removing greeter override + restoring vendor plasmalogin"
-    if [[ -f "$PAM_GREETER" ]] && grep -q "irlume: face-unlock wiring" "$PAM_GREETER"; then
+    echo "[revert] restoring greeter configuration ($PAM_GREETER)"
+    refuse_unsafe_path "$GREETER_BACKUP"
+    refuse_unsafe_path "$PAM_GREETER"
+    if [[ -f "$GREETER_BACKUP" ]]; then
+        mv -f "$GREETER_BACKUP" "$PAM_GREETER"
+        echo "[revert] restored $PAM_GREETER from backup ($GREETER_BACKUP)"
+    elif [[ -f "$PAM_GREETER" ]] && grep -q "irlume: face-unlock wiring" "$PAM_GREETER"; then
         rm -f "$PAM_GREETER"
         echo "[revert] removed $PAM_GREETER (vendor $VENDOR_GREETER is authoritative again)"
     else
         echo "[revert] no irlume-managed $PAM_GREETER found; nothing to undo"
     fi
     echo "[revert] unwiring lock screen ($PAM_LOCK)"
+    refuse_unsafe_path "$LOCK_BACKUP"
+    refuse_unsafe_path "$PAM_LOCK"
     if [[ -f "$LOCK_BACKUP" ]]; then
         mv -f "$LOCK_BACKUP" "$PAM_LOCK"
         echo "[revert] restored $PAM_LOCK from backup"
     elif [[ -f "$PAM_LOCK" ]] && grep -q "pam_irlume.so" "$PAM_LOCK"; then
-        grep -v "pam_irlume.so" "$PAM_LOCK" > "${PAM_LOCK}.tmp" && mv "${PAM_LOCK}.tmp" "$PAM_LOCK"
+        staged=$(mktemp)
+        awk '!/pam_irlume\.so/' "$PAM_LOCK" > "$staged"
+        install -m 644 "$staged" "$PAM_LOCK"
+        rm -f "$staged"
+        staged=""
         echo "[revert] stripped pam_irlume line from $PAM_LOCK"
     else
         echo "[revert] no irlume line in $PAM_LOCK; nothing to undo"
@@ -54,8 +89,6 @@ if [[ "${1:-}" == "--revert" ]]; then
     echo "[revert] (daemon/PAM/CLI binaries left in place; 'systemctl disable --now irlumed' to stop)"
     exit 0
 fi
-
-[[ $EUID -eq 0 ]] || { echo "must run as root"; exit 1; }
 
 echo "=== 1/5 install rebuilt binaries ==="
 for binary in irlumed irlume libpam_irlume.so irlume-kwallet-init irlume-gkr-unlock; do
@@ -90,13 +123,33 @@ systemctl is-active irlumed.service >/dev/null && echo "    irlumed active" || {
 echo "    socket label: $(ls -Z /run/irlume.sock 2>/dev/null | awk '{print $1}')"
 
 echo "=== 4/5 wire plasmalogin greeter (face → KWallet unlock) ==="
+refuse_unsafe_path "$PAM_GREETER"
+refuse_unsafe_path "$GREETER_BACKUP"
 if [[ -f "$PAM_GREETER" ]] && grep -q "pam_irlume.so unseal" "$PAM_GREETER"; then
     echo "    already wired; leaving existing PAM text unchanged"
     echo "    refresh managed recipes separately with: sudo irlume login reconcile"
 else
+    greeter_had_existing=0
+    if [[ -f "$PAM_GREETER" ]]; then
+        greeter_had_existing=1
+        greeter_source="$PAM_GREETER"
+        greeter_marker="$MARKER_BACKUP"
+    else
+        if [[ -e "$GREETER_BACKUP" ]]; then
+            echo "    ERROR: $GREETER_BACKUP exists while $PAM_GREETER is absent; inspect or restore it first." >&2
+            exit 1
+        fi
+        refuse_unsafe_path "$VENDOR_GREETER"
+        [[ -f "$VENDOR_GREETER" ]] || {
+            echo "    ERROR: missing vendor greeter PAM config $VENDOR_GREETER" >&2
+            exit 1
+        }
+        greeter_source="$VENDOR_GREETER"
+        greeter_marker="$MARKER_VENDOR"
+    fi
     staged=$(mktemp)
     {
-        echo "$MARKER"
+        echo "$greeter_marker"
         awk -v service="$(basename "$PAM_GREETER")" '
             /^-?auth[[:space:]]/ && !bdone {
                 print "auth        optional      pam_irlume.so begin reseal service=" service
@@ -131,10 +184,10 @@ else
                 next
             }
             { print }
-        ' "$VENDOR_GREETER"
+        ' "$greeter_source"
     } > "$staged"
 
-    # Both transforms above are anchored to a specific vendor line. If neither
+    # Both transforms above are anchored to a specific PAM line. If neither
     # anchor is present, awk copies the file through unchanged and every
     # variable stays unset, so the result is a PAM file carrying the marker and
     # NO face line, written over the live stack and reported as success. Staging
@@ -145,18 +198,30 @@ else
     grep -q "^auth[[:space:]]*optional[[:space:]]*pam_irlume.so reseal" "$staged" || missing+=("auth reseal")
     grep -q "^session[[:space:]]*optional[[:space:]]*pam_irlume.so reseal" "$staged" || missing+=("session reseal")
     if (( ${#missing[@]} )); then
-        echo "    ERROR: $VENDOR_GREETER has no anchor for: ${missing[*]}" >&2
+        echo "    ERROR: $greeter_source has no anchor for: ${missing[*]}" >&2
         echo "    $PAM_GREETER left untouched; nothing was written." >&2
-        rm -f "$staged"
         exit 1
     fi
-    install -m 644 "$staged" "$PAM_GREETER"
-    rm -f "$staged"
-    echo "    wrote $PAM_GREETER:"
+    if (( greeter_had_existing )); then
+        if [[ ! -f "$GREETER_BACKUP" ]]; then
+            cp -a "$PAM_GREETER" "$GREETER_BACKUP"
+        fi
+        install -m 644 "$staged" "$PAM_GREETER"
+        rm -f "$staged"
+        staged=""
+        echo "    wrote $PAM_GREETER (backup $GREETER_BACKUP):"
+    else
+        install -m 644 "$staged" "$PAM_GREETER"
+        rm -f "$staged"
+        staged=""
+        echo "    wrote $PAM_GREETER:"
+    fi
     grep -nE "pam_irlume|password-auth|kwallet|gnome_keyring" "$PAM_GREETER" | sed 's/^/      /'
 fi
 
 echo "=== 5/5 wire KDE lock screen (kde-fingerprint, continuous-scan) ==="
+refuse_unsafe_path "$PAM_LOCK"
+refuse_unsafe_path "$LOCK_BACKUP"
 if [[ ! -f "$PAM_LOCK" ]]; then
     echo "    $PAM_LOCK not present; skipping (no kscreenlocker fingerprint stack)"
 elif grep -q "pam_irlume.so" "$PAM_LOCK"; then
@@ -164,11 +229,14 @@ elif grep -q "pam_irlume.so" "$PAM_LOCK"; then
 else
     [[ -f "$LOCK_BACKUP" ]] || cp -a "$PAM_LOCK" "$LOCK_BACKUP"
     # Insert our line before the first auth directive (linhello pattern).
+    staged=$(mktemp)
     awk -v stanza="$LOCK_STANZA" '
         !done && $1=="auth" { print stanza; done=1 }
         { print }
-    ' "$LOCK_BACKUP" > "$PAM_LOCK"
-    chmod 644 "$PAM_LOCK"
+    ' "$LOCK_BACKUP" > "$staged"
+    install -m 644 "$staged" "$PAM_LOCK"
+    rm -f "$staged"
+    staged=""
     echo "    wrote $PAM_LOCK (backup $LOCK_BACKUP):"
     grep -nE "pam_irlume|fingerprint-auth" "$PAM_LOCK" | sed 's/^/      /'
 fi

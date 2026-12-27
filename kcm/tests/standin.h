@@ -19,6 +19,7 @@ class IrlumeFixtureKcm : public KQuickConfigModule
 {
     Q_OBJECT
     Q_PROPERTY(int outstanding READ outstanding NOTIFY outstandingChanged)
+    Q_PROPERTY(QStringList requests READ requests NOTIFY requestsChanged)
     Q_PROPERTY(QStringList launches READ launches NOTIFY launchesChanged)
     Q_PROPERTY(QString lastCopied READ lastCopied NOTIFY lastCopiedChanged)
 
@@ -38,9 +39,13 @@ public:
     Q_INVOKABLE void copyToClipboard(const QString &text);
     /// Reports a launch failure to `origin`, as the real module does.
     Q_INVOKABLE void failLaunch(const QString &origin, const QString &reason);
+    /// Emits documentReady/requestFailed directly for race-condition tests.
+    Q_INVOKABLE void emitDocumentReady(const QString &name, const QVariantMap &doc);
+    Q_INVOKABLE void emitRequestFailed(const QString &name, const QString &reason);
 
     /// Requests not answered yet.
     [[nodiscard]] int outstanding() const;
+    [[nodiscard]] QStringList requests() const;
     [[nodiscard]] QStringList launches() const;
     [[nodiscard]] QString lastCopied() const;
 
@@ -49,6 +54,7 @@ Q_SIGNALS:
     void requestFailed(const QString &name, const QString &reason);
     void launchFailed(const QString &origin, const QString &reason);
     void outstandingChanged();
+    void requestsChanged();
     void launchesChanged();
     void lastCopiedChanged();
 
@@ -56,6 +62,7 @@ private:
     QString m_fixtures;
     int m_delayMs = 10;
     int m_outstanding = 0;
+    QStringList m_requests;
     QStringList m_launches;
     QString m_lastCopied;
 };

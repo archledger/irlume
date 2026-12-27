@@ -185,8 +185,13 @@ class PackageServiceHookTests(unittest.TestCase):
             directory = Path(temp)
             # A real marker under a private path works with both dash and Bash.
             # Do not override shell builtins: dash rejects a function named [.
-            fixture_state = directory / "var/lib/irlume"
-            fixture_state.mkdir(parents=True)
+            fixture_state = (
+                (directory / "offline-root" / "var/lib/irlume")
+                if dpkg_root
+                else (directory / "var/lib/irlume")
+            )
+            if not dpkg_root or timer_armed:
+                fixture_state.mkdir(parents=True, exist_ok=True)
             fixture_cache = (
                 (directory / "offline-root" / "var/cache/irlume")
                 if dpkg_root
@@ -206,12 +211,12 @@ class PackageServiceHookTests(unittest.TestCase):
                 text = (ROOT / (f"packaging/debian/{hook}.sh" if family == "debian"
                                 else "packaging/arch/irlume.install")).read_text()
             script = directory / "hook.sh"
-            relocated = (
-                text.replace("/var/lib/irlume", str(fixture_state))
-                .replace("/run/systemd/system", str(runtime))
-            )
+            relocated = text.replace("/run/systemd/system", str(runtime))
             if not dpkg_root:
-                relocated = relocated.replace("/var/cache/irlume", str(fixture_cache))
+                relocated = (
+                    relocated.replace("/var/lib/irlume", str(fixture_state))
+                    .replace("/var/cache/irlume", str(fixture_cache))
+                )
             script.write_text(relocated)
             state_path = directory / "state.json"
             state_path.write_text(json.dumps({
@@ -572,6 +577,61 @@ class PackageServiceHookTests(unittest.TestCase):
                     self.assertIn(says, stdout)
                 for text in (SECURITY_URL, CHOOSER_URL, WHERE_TO_REPORT[0], ATTACH_A_REPORT):
                     self.assertNotIn(text, stdout)
+
+    def test_debian_abort_recovery_never_enables_or_starts_units(self):
+        # abort-remove arrives with empty $2 and must never be mistaken for a
+        # fresh configure; stopped/disabled units stay off and no first-install
+        # banner or timer-arm marker is written.
+        for action in ("abort-remove", "abort-upgrade", "abort-deconfigure"):
+            for old in (None, "0.11.3"):
+                for enabled, active in (("disabled", False), ("enabled", False), ("enabled", True)):
+                    with self.subTest(action=action, old=old, enabled=enabled, active=active):
+                        state = self.run_hook(
+                            "debian", (enabled, active), (enabled, active), old,
+                            reconcile=("disabled", False), timer_armed=False,
+                            hook="postinstall", action=action,
+                        )
+                        self.assert_unit(
+                            state, DAEMON, enabled, active,
+                            starts=0, restarts=int(active and old is not None),
+                        )
+                        self.assert_unit(state, SOCKET, enabled, active)
+                        for unit in RECONCILE:
+                            self.assert_unit(state, unit, "disabled", False)
+                        self.assertFalse(state["timer_armed"])
+                        self.assertEqual(state["stdout"], "")
+
+    def test_debian_postinstall_respects_offline_dpkg_root(self):
+        # Under DPKG_ROOT, postinstall prepares the offline root's state marker
+        # relative to DPKG_ROOT and issues zero live host systemctl, tmpfiles,
+        # or apparmor_parser operations.
+        for old in (None, "0.6.1", "0.11.3"):
+            with self.subTest(old=old):
+                state = self.run_hook(
+                    "debian", ("disabled", False), ("disabled", False), old,
+                    reconcile=("disabled", False), timer_armed=False,
+                    hook="postinstall", action="configure", dpkg_root=True,
+                )
+                self.assertEqual(
+                    [c for c in state["calls"] if c[0] != "mkdir"],
+                    [],
+                    f"offline DPKG_ROOT invoked live host commands: {state['calls']}",
+                )
+                expect_armed = old in (None, "0.6.1")
+                self.assertEqual(state["timer_armed"], expect_armed)
+                self.assert_unit(state, DAEMON, "disabled", False)
+                self.assert_unit(state, SOCKET, "disabled", False)
+                for unit in RECONCILE:
+                    self.assert_unit(state, unit, "disabled", False)
+
+        # Offline abort-remove makes zero calls at all.
+        aborted = self.run_hook(
+            "debian", ("enabled", True), ("enabled", True), None,
+            reconcile=("disabled", False), timer_armed=False,
+            hook="postinstall", action="abort-remove", dpkg_root=True,
+        )
+        self.assertEqual(aborted["calls"], [])
+        self.assertFalse(aborted["timer_armed"])
 
     def test_universal_deb_parser_failure_links_the_issue_chooser(self):
         for old in (None, "0.11.3"):

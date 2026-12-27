@@ -478,10 +478,18 @@ function loginRole(role) {
     }
 }
 
-function loginMode(mode) {
+function loginMode(mode, surfaceId) {
     switch (mode) {
     case "face-first": return "face starts at the prompt";
-    case "on-demand": return "face on an empty Enter";
+    case "on-demand": {
+        const id = text(surfaceId);
+        const slash = id.lastIndexOf("/");
+        const base = slash >= 0 ? id.slice(slash + 1) : id;
+        if (base === "cosmic-greeter") {
+            return "type yes at the prompt for face";
+        }
+        return "face on an empty Enter";
+    }
     case "keyring": return "fingerprint keyring unlock";
     case "verify": return "face at the prompt, password as fallback";
     default: return text(mode);

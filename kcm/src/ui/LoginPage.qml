@@ -241,7 +241,7 @@ KCMUtils.SimpleKCM {
                         readonly property string roleTitle: L.loginRole(surface.modelData.role) || surface.surfaceId
                         readonly property bool wired: surface.modelData.wired === true
                         readonly property bool ownLoginScreen: root.services.indexOf(surface.surfaceId) >= 0
-                        readonly property string modeWord: surface.wired ? L.loginMode(surface.modelData.mode) : ""
+                        readonly property string modeWord: surface.wired ? L.loginMode(surface.modelData.mode, surface.surfaceId) : ""
 
                         objectName: "surface-" + surface.surfaceId
                         rowWidth: root.cardWidth

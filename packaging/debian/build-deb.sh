@@ -78,16 +78,37 @@ if [[ -n "$donor" ]]; then
 else
     # Real model weights (from the models-v2 release, not Git LFS).
     bash "$REPO/scripts/fetch-models.sh"
-    cargo build --release --locked
+    # Bind Cargo output explicitly so an inherited CARGO_TARGET_DIR cannot
+    # redirect compilation while nfpm.yaml collects stale binaries from target/.
+    CARGO_TARGET_DIR="$REPO/target" cargo build --release --locked
 fi
 
-# The libc6 floor declared in nfpm.yaml must cover what the binaries really
-# require. Building on a newer base silently raises the requirement (the .deb
-# then installs fine and every binary dies with "GLIBC_x.y not found"), so
-# fail the build instead of shipping that.
+# The libc6 floor declared in nfpm.yaml must cover what every shipped Rust
+# artifact really requires. Building on a newer base silently raises the
+# requirement (the .deb then installs fine and a binary dies with "GLIBC_x.y
+# not found"), so fail the build instead of shipping that.
 declared="$(sed -n 's/^  - libc6 (>= \(.*\))$/\1/p' "$REPO/packaging/debian/nfpm.yaml")"
 [ -n "$declared" ] || { echo "nfpm.yaml no longer declares a libc6 floor"; exit 1; }
-actual="$(objdump -T target/release/irlume target/release/irlumed target/release/libpam_irlume.so target/release/irlume-password-verify \
+RUST_ARTIFACTS=(
+  irlume
+  irlumed
+  libpam_irlume.so
+  libpam_irlume_view.so
+  irlume-kwallet-init
+  irlume-gkr-unlock
+  irlume-password-verify
+)
+nfpm_artifacts="$(sed -n 's|^[[:space:]]*-[[:space:]]*src:[[:space:]]*\.\./\.\./target/release/\([^[:space:]]*\)$|\1|p' "$REPO/packaging/debian/nfpm.yaml" | sort -u)"
+checked_artifacts="$(printf '%s\n' "${RUST_ARTIFACTS[@]}" | sort -u)"
+if [ "$nfpm_artifacts" != "$checked_artifacts" ]; then
+  echo "glibc floor check inventory disagrees with packaging/debian/nfpm.yaml" >&2
+  exit 1
+fi
+objdump_paths=()
+for artifact in "${RUST_ARTIFACTS[@]}"; do
+  objdump_paths+=("$REPO/target/release/$artifact")
+done
+actual="$(objdump -T "${objdump_paths[@]}" \
   | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1)"
 if [ "$(printf '%s\n%s\n' "$actual" "$declared" | sort -V | tail -n1)" != "$declared" ]; then
   echo "binaries need glibc $actual but nfpm.yaml declares libc6 (>= $declared);"

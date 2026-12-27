@@ -197,6 +197,73 @@ class Agreement(unittest.TestCase):
         self.assertIn("bash /helper/container-build.sh", release)
         self.assertIn('"bash", "/work/packaging/ppa/container-build.sh"', (ROOT / "scripts" / "ppa-nightly.py").read_text())
 
+    def test_ppa_retry_instructions_derive_from_pparev_series_and_version(self) -> None:
+        release_script = (ROOT / "packaging" / "ppa" / "build-ppa-container.sh").read_text()
+        source_script = (ROOT / "scripts" / "build-ppa-source.sh").read_text()
+        self.assertNotIn("irlume_${VERSION}-0ppa1~${SERIES}1_source.changes", release_script)
+        self.assertIn("irlume_${DEBVER}_source.changes", release_script)
+        self.assertIn("verify-ppa-publish.py ${VERSION} --series ${SERIES} --pparev ${PPAREV}", release_script)
+        self.assertIn("verify-ppa-publish.py $VERSION --series $SERIES --pparev $PPAREV", source_script)
+
+        # Execute build-ppa-container.sh with a stub container runtime and non-default
+        # PPAREV + SERIES to prove the emitted commands match the built artifacts.
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            fake_repo = tmp / "repo"
+            for sub in ("packaging/ppa", "scripts", "models", ".github"):
+                (fake_repo / sub).mkdir(parents=True)
+            (fake_repo / "Cargo.toml").write_text('[workspace.package]\nversion = "9.8.7"\n')
+            (fake_repo / "models/dummy.onnx").write_bytes(b"model\n")
+            (fake_repo / ".github/release-signing-key.asc").write_text("KEY\n")
+            (fake_repo / "packaging/ppa/container-build.sh").write_text("#!/bin/sh\n")
+            (fake_repo / "packaging/ppa/build-ppa-container.sh").write_text(release_script)
+            fetch = fake_repo / "scripts/fetch-models.sh"
+            fetch.write_text("#!/bin/sh\nexit 0\n")
+            fetch.chmod(0o755)
+            git_env_vars = git_env(d)
+            subprocess.run(["git", "init", "--quiet", "-b", "main", str(fake_repo)], env=git_env_vars, check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "add", "."], env=git_env_vars, check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "commit", "--quiet", "-m", "fixture"], env=git_env_vars, check=True)
+            subprocess.run(["git", "-C", str(fake_repo), "tag", "v9.8.7"], env=git_env_vars, check=True)
+
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            podman = fake_bin / "podman"
+            podman.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --version ]; then echo 'podman version 5.0.0'; exit 0; fi\n"
+                "if [ \"$1\" = unshare ]; then shift; exec \"$@\"; fi\n"
+                "out_dir=''\n"
+                "series=''\n"
+                "pparev=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -v) case \"$2\" in *:/out:z) out_dir=\"${2%:/out:z}\" ;; esac; shift ;;\n"
+                "    -e) case \"$2\" in SERIES=*) series=\"${2#SERIES=}\" ;; PPAREV=*) pparev=\"${2#PPAREV=}\" ;; esac; shift ;;\n"
+                "  esac\n"
+                "  shift\n"
+                "done\n"
+                "touch \"$out_dir/irlume_9.8.7-${pparev}~${series}1_source.changes\"\n"
+            )
+            podman.chmod(0o755)
+            out_dir = tmp / "out"
+            env = {
+                **git_env_vars,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "CONTAINER": str(podman),
+                "OUT": str(out_dir),
+                "SERIES": "questing",
+                "PPAREV": "0ppa2",
+            }
+            res = subprocess.run(
+                ["bash", str(fake_repo / "packaging/ppa/build-ppa-container.sh")],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"debsign -k <fingerprint> {out_dir}/irlume_9.8.7-0ppa2~questing1_source.changes", res.stdout)
+            self.assertIn(f"verify-ppa-publish.py 9.8.7 --series questing --pparev 0ppa2", res.stdout)
+            self.assertNotIn("0ppa1", res.stdout)
+
 
 def git_env(home: str) -> dict[str, str]:
     """git without the user's or the system's configuration (signing, hooks)."""

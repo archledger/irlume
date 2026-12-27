@@ -407,15 +407,21 @@ void checkOverview(const Ctx &c)
         QStringLiteral("daemonRow"), QStringLiteral("enrollmentRow"), QStringLiteral("sensorsRow"),
         QStringLiteral("keyringRow"), QStringLiteral("templatesRow"), QStringLiteral("recoveryRow"),
     };
-    const bool hasStatus = c.set != QLatin1String("refused") && c.set != QLatin1String("failure");
+    const bool hasStatus = c.set != QLatin1String("refused")
+        && c.set != QLatin1String("failure")
+        && c.set != QLatin1String("no-status-cap")
+        && c.set != QLatin1String("incompatible-version");
     const bool expectFingerprint = c.set == QLatin1String("edge")
         || c.set == QLatin1String("key-missing")
         || c.set == QLatin1String("short")
         || c.set == QLatin1String("unreachable")
         || c.set == QLatin1String("starting")
         || c.set == QLatin1String("access-denied");
-    // The short set's version document advertises no capabilities.
-    const QStringList details = c.set == QLatin1String("short")
+    // The short set advertises only status-json; no-status-cap and
+    // incompatible-version expose no usable detail-page capabilities.
+    const QStringList details = (c.set == QLatin1String("short")
+        || c.set == QLatin1String("no-status-cap")
+        || c.set == QLatin1String("incompatible-version"))
         ? QStringList{}
         : QStringList{QStringLiteral("detailsSection"), QStringLiteral("detailsActions")};
     c.visible(QStringLiteral("detailsSection"), !details.isEmpty());
@@ -438,6 +444,11 @@ void checkOverview(const Ctx &c)
     }
     c.outsideContent(QStringLiteral("footerRefresh"));
     if (c.set == QLatin1String("real")) {
+        const QStringList reqs = c.module->property("requests").toStringList();
+        const int firstVersion = reqs.indexOf(QStringLiteral("version"));
+        const int firstStatus = reqs.indexOf(QStringLiteral("status"));
+        check(firstVersion >= 0 && firstStatus > firstVersion,
+              QStringLiteral("version negotiation precedes status request (%1)").arg(reqs.join(QStringLiteral(", "))));
         c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
         c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Face sensors are ready"));
         c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("Login & apps"));
@@ -512,6 +523,52 @@ void checkOverview(const Ctx &c)
         c.level(QStringLiteral("templatesRow"), QStringLiteral("problem"));
         c.level(QStringLiteral("sensorsRow"), QStringLiteral("attention"));
         c.level(QStringLiteral("fingerprintRow"), QStringLiteral("good"));
+    } else if (c.set == QLatin1String("capture-blocked")) {
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+        c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Camera capture is blocked"));
+        c.nowhere(QStringLiteral("Face sensors are ready"));
+        c.level(QStringLiteral("daemonRow"), QStringLiteral("good"));
+        c.level(QStringLiteral("sensorsRow"), QStringLiteral("problem"));
+        c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("capture blocked"));
+    } else if (c.set == QLatin1String("no-status-cap")) {
+        const QStringList reqs = c.module->property("requests").toStringList();
+        check(!reqs.contains(QStringLiteral("status")),
+              QStringLiteral("status is never requested without status-json capability (%1)").arg(reqs.join(QStringLiteral(", "))));
+        c.textContains(QStringLiteral("statusMessage"), QStringLiteral("status-json"));
+        // A late/stale status failure or document from a prior session must be ignored
+        // when statusPending is false or status-json is not negotiated.
+        const QString beforeFailure = c.page->property("statusFailure").toString();
+        const QVariantMap staleStatus = {
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("contract_version"), 1},
+            {QStringLiteral("data"), QVariantMap{{QStringLiteral("daemon"), QStringLiteral("running")}}},
+        };
+        QMetaObject::invokeMethod(c.module, "emitRequestFailed",
+                                  Q_ARG(QString, QStringLiteral("status")),
+                                  Q_ARG(QString, QStringLiteral("stale status failure")));
+        QMetaObject::invokeMethod(c.module, "emitDocumentReady",
+                                  Q_ARG(QString, QStringLiteral("status")),
+                                  Q_ARG(QVariantMap, staleStatus));
+        check(c.page->property("statusFailure").toString() == beforeFailure,
+              QStringLiteral("stale status failure is ignored when status is not pending/negotiated"));
+        check(c.page->property("status").isNull(),
+              QStringLiteral("stale status document is ignored when status-json is not negotiated"));
+        // A subsequent version refusal clears stale statusFailure so versionMessage is the sole banner.
+        const QVariantMap refusedVersion = {
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("contract_version"), 1},
+            {QStringLiteral("error"), QVariantMap{{QStringLiteral("code"), QStringLiteral("not-authorized")}}},
+        };
+        QMetaObject::invokeMethod(c.module, "emitDocumentReady",
+                                  Q_ARG(QString, QStringLiteral("version")),
+                                  Q_ARG(QVariantMap, refusedVersion));
+        check(c.page->property("statusFailure").toString().isEmpty(),
+              QStringLiteral("version refusal clears stale statusFailure"));
+    } else if (c.set == QLatin1String("incompatible-version")) {
+        const QStringList reqs = c.module->property("requests").toStringList();
+        check(!reqs.contains(QStringLiteral("status")),
+              QStringLiteral("status is never requested on incompatible contract version (%1)").arg(reqs.join(QStringLiteral(", "))));
+        c.textContains(QStringLiteral("statusMessage"), QStringLiteral("incompatible"));
     } else if (c.set == QLatin1String("refused")) {
         c.textContains(QStringLiteral("statusMessage"), QStringLiteral("could not be reached"));
     } else if (c.set == QLatin1String("failure")) {
@@ -737,6 +794,23 @@ void checkLogin(const Ctx &c)
         // This machine's own login screen, not wired.
         c.level(QStringLiteral("surface-lightdm"), QStringLiteral("attention"));
         c.level(QStringLiteral("surface-sudo"), QStringLiteral("good"));
+        c.visible(QStringLiteral("surface-plasmalogin"));
+        c.showsTextContaining(QStringLiteral("surface-plasmalogin"), QStringLiteral("face on an empty Enter"));
+        c.visible(QStringLiteral("surface-cosmic-greeter"));
+        c.level(QStringLiteral("surface-cosmic-greeter"), QStringLiteral("good"));
+        c.showsTextContaining(QStringLiteral("surface-cosmic-greeter"), QStringLiteral("type yes"));
+        {
+            const QQuickItem *cosmic = c.item(QStringLiteral("surface-cosmic-greeter"));
+            bool hasEmptyEnter = false;
+            if (cosmic != nullptr) {
+                for (const QQuickItem *inner : allItems(const_cast<QQuickItem *>(cosmic))) {
+                    hasEmptyEnter = hasEmptyEnter
+                        || (shown(inner) && textOf(inner).contains(QLatin1String("empty Enter")));
+                }
+            }
+            check(!hasEmptyEnter,
+                  QStringLiteral("surface-cosmic-greeter does not advise empty Enter"));
+        }
     } else if (c.set == QLatin1String("empty")) {
         c.visible(QStringLiteral("noSurfaces"));
         c.level(QStringLiteral("managerRow"), QStringLiteral("unknown"));
@@ -990,6 +1064,10 @@ int main(int argc, char **argv)
             "        \"bad-entry\",\n"
             "        {checkId: \"install-hygiene\", checkState: \"warn\", shown: \"extra binary at /home/bob/bin/irlume\"}\n"
             "    ])\n"
+            "    readonly property string modeCosmic: L.loginMode(\"on-demand\", \"cosmic-greeter\")\n"
+            "    readonly property string modeCosmicPath: L.loginMode(\"on-demand\", \"/etc/pam.d/cosmic-greeter\")\n"
+            "    readonly property string modePlasma: L.loginMode(\"on-demand\", \"plasmalogin\")\n"
+            "    readonly property string modeDefault: L.loginMode(\"on-demand\")\n"
             "}\n"),
             QUrl(QStringLiteral("qrc:/kcm/kcm_irlume/labels_test.qml")));
         std::unique_ptr<QObject> probe(comp.create());
@@ -1070,6 +1148,14 @@ int main(int argc, char **argv)
             const QString arrSummary = probe->property("summaryFromArray").toString();
             check(arrSummary == QLatin1String("irlume diagnostics summary\n[WARN] install-hygiene\nPassing: 0, Informational: 0"),
                   QStringLiteral("formatDiagnosticsSummary omits arbitrary details, skips invalid items, and trims blank version"));
+            check(probe->property("modeCosmic").toString() == QLatin1String("type yes at the prompt for face"),
+                  QStringLiteral("loginMode uses type-yes wording for cosmic-greeter"));
+            check(probe->property("modeCosmicPath").toString() == QLatin1String("type yes at the prompt for face"),
+                  QStringLiteral("loginMode handles path-qualified cosmic-greeter surface id"));
+            check(probe->property("modePlasma").toString() == QLatin1String("face on an empty Enter"),
+                  QStringLiteral("loginMode keeps empty-Enter wording for plasmalogin"));
+            check(probe->property("modeDefault").toString() == QLatin1String("face on an empty Enter"),
+                  QStringLiteral("loginMode defaults to empty-Enter wording when surface id is omitted"));
         }
     }
     // Exercise the production IrlumeKcm::copyToClipboard() directly on the real

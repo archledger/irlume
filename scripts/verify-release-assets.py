@@ -21,7 +21,7 @@ import sys
 import tarfile
 import tempfile
 
-from release_sbom import validate_sbom
+from release_sbom import HISTORICAL_PRE_PAM_VIEW_CRATES, SHIPPED_CRATES, validate_sbom
 
 ROOT = Path(__file__).resolve().parent.parent
 FINGERPRINT = "F35053398E3C80FE20891B82C10B8492BD7F30C6"
@@ -300,16 +300,126 @@ def inspect_rpm_stream(path, failure, *, check_builder_paths=True):
     return findings
 
 
-def package_format(name):
-    if name.startswith("irlume_") and name.endswith(".deb"):
-        return "deb"
-    if name.startswith("irlume-") and name.endswith(".pkg.tar.zst"):
-        return "arch"
-    if name.endswith(".cdx.json") or name.endswith("vex.json"):
-        return "metadata"
-    if name.startswith("irlume-selinux-") and name.endswith(".rpm"):
-        return "rpm"
+DEB_RE = re.compile(
+    r"^irlume_([0-9]+\.[0-9]+\.[0-9]+(?:[+~.-][A-Za-z0-9.+-]*)?)_([A-Za-z0-9]+)\.deb$"
+)
+ARCH_KCM_RE = re.compile(
+    r"^irlume-kcm-([0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+~-]*)?)-([0-9]+)-x86_64\.pkg\.tar\.zst$"
+)
+ARCH_BASE_RE = re.compile(
+    r"^irlume-([0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+~-]*)?)-([0-9]+)-x86_64\.pkg\.tar\.zst$"
+)
+SBOM_RE = re.compile(
+    r"^irlume-([0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+~-]*)?)-sbom-([a-z0-9-]+)\.cdx\.json$"
+)
+VEX_RE = re.compile(
+    r"^irlume-([0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+~-]*)?)-vex\.json$"
+)
+RPM_RE = re.compile(
+    r"^irlume-selinux-([0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+~-]*)?)-([0-9][A-Za-z0-9._]*)\.rpm$"
+)
+CORE_VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def core_version(version):
+    match = CORE_VERSION_RE.match(version)
+    if match is None:
+        raise ValueError(f"unparseable release version: {version}")
+    return tuple(int(part) for part in match.groups())
+
+
+def canonical_version(version):
+    return version.replace("-", "").replace("~", "")
+
+
+def classify_asset(name):
+    match = DEB_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "deb", "role": "deb", "version": match.group(1), "arch": match.group(2)}
+    match = ARCH_KCM_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "arch", "role": "arch-kcm", "version": match.group(1)}
+    match = ARCH_BASE_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "arch", "role": "arch-base", "version": match.group(1)}
+    match = SBOM_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "metadata", "role": "sbom", "version": match.group(1), "crate": match.group(2)}
+    match = VEX_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "metadata", "role": "vex", "version": match.group(1)}
+    match = RPM_RE.fullmatch(name)
+    if match is not None:
+        return {"format": "rpm", "role": "rpm", "version": match.group(1)}
     raise ValueError(f"unsupported package: {name}")
+
+
+def package_format(name):
+    return classify_asset(name)["format"]
+
+
+def verify_inventory(classified, required, require_metadata=True, allow_no_metadata=False):
+    formats = {info["format"] for info in classified.values()}
+    if not set(required) <= formats:
+        raise ValueError("required package formats missing: " + ", ".join(sorted(set(required) - formats)))
+    if require_metadata and "metadata" not in formats and not allow_no_metadata:
+        raise ValueError(
+            "no SBOM/VEX metadata assets in the manifest; every current release ships "
+            "them (use --allow-no-metadata only for historical releases)"
+        )
+    if not classified:
+        return
+
+    canonical_versions = {canonical_version(info["version"]) for info in classified.values()}
+    if len(canonical_versions) != 1:
+        raw_versions = sorted({info["version"] for info in classified.values()})
+        raise ValueError("mixed release versions in manifest: " + ", ".join(raw_versions))
+
+    # Prefer a deb or metadata version as the display version (preserves hyphens on prereleases).
+    release_ver = next(
+        (info["version"] for info in classified.values() if info["format"] in {"deb", "metadata"}),
+        next(iter(classified.values()))["version"],
+    )
+    ver_tuple = core_version(release_ver)
+
+    if "deb" in required:
+        if not any(info["role"] == "deb" and info["arch"] == "amd64" for info in classified.values()):
+            raise ValueError(f"missing required Debian amd64 package: irlume_{release_ver}_amd64.deb")
+
+    if "arch" in required:
+        if not any(info["role"] == "arch-base" for info in classified.values()):
+            raise ValueError(f"missing required Arch base package for {release_ver}")
+        # The irlume-kcm split package shipped starting in v0.14.0.
+        if ver_tuple >= (0, 14, 0) and not any(info["role"] == "arch-kcm" for info in classified.values()):
+            raise ValueError(f"missing required Arch KCM package (irlume-kcm) for {release_ver}")
+
+    sbom_crates = {info["crate"] for info in classified.values() if info["role"] == "sbom"}
+    has_vex = any(info["role"] == "vex" for info in classified.values())
+    allowed_crates = set(SHIPPED_CRATES)
+    # Historical v0.14.0 through v0.17.0 releases carried sbom-kcm-arch.cdx.json (#1510).
+    if (0, 14, 0) <= ver_tuple <= (0, 17, 0):
+        allowed_crates.add("kcm-arch")
+    unexpected_crates = sorted(sbom_crates - allowed_crates)
+    if unexpected_crates:
+        raise ValueError(
+            "unexpected SBOM crate(s) for "
+            + release_ver
+            + ": "
+            + ", ".join(unexpected_crates)
+        )
+
+    if require_metadata and not allow_no_metadata and ver_tuple >= (0, 13, 0):
+        expected_crates = (
+            SHIPPED_CRATES if ver_tuple >= (0, 17, 0) else HISTORICAL_PRE_PAM_VIEW_CRATES
+        )
+        missing_crates = [crate for crate in expected_crates if crate not in sbom_crates]
+        if missing_crates:
+            raise ValueError(
+                "missing required SBOM asset(s): "
+                + ", ".join(f"irlume-{release_ver}-sbom-{crate}.cdx.json" for crate in missing_crates)
+            )
+        if not has_vex:
+            raise ValueError(f"missing required OpenVEX asset: irlume-{release_ver}-vex.json")
 
 
 def verify(directory, key, fingerprint, required, require_metadata=True,
@@ -329,7 +439,7 @@ def verify(directory, key, fingerprint, required, require_metadata=True,
             raise ValueError("signature verification failed: unexpected signer")
 
     packages = {}
-    formats = set()
+    classified = {}
     for line in manifest.read_text(encoding="ascii").splitlines():
         match = LINE.fullmatch(line)
         if match is None:
@@ -337,7 +447,7 @@ def verify(directory, key, fingerprint, required, require_metadata=True,
         digest, name = match.groups()
         if name in packages:
             raise ValueError(f"duplicate manifest entry: {name}")
-        formats.add(package_format(name))
+        classified[name] = classify_asset(name)
         path = directory / name
         regular(path)
         with path.open("rb") as stream:
@@ -345,13 +455,8 @@ def verify(directory, key, fingerprint, required, require_metadata=True,
         if actual != digest:
             raise ValueError(f"checksum mismatch: {name}")
         packages[name] = digest
-    if not set(required) <= formats:
-        raise ValueError("required package formats missing: " + ", ".join(sorted(set(required) - formats)))
-    if require_metadata and "metadata" not in formats and not allow_no_metadata:
-        raise ValueError(
-            "no SBOM/VEX metadata assets in the manifest; every current release ships "
-            "them (use --allow-no-metadata only for historical releases)"
-        )
+    verify_inventory(classified, required, require_metadata=require_metadata,
+                     allow_no_metadata=allow_no_metadata)
 
     for path in directory.iterdir():
         regular(path)

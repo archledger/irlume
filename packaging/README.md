@@ -48,10 +48,17 @@ or camera action at launch. A working terminal emulator remains necessary;
 All four FHS package recipes own the entry and SVG icon, so package removal
 removes them. Nix installs both under `$out/share` and binds Exec/TryExec to
 `$out/bin/irlume`; removing the package from the active profile/system removes
-its menu integration. The source host installer uses `/usr/local/share` and
-`/usr/local/bin/irlume`; source uninstall removes only its two desktop assets,
-leaving package-owned entries and user overrides alone. A source launcher has
-the same desktop ID as the packaged one and takes precedence while installed.
+its menu integration. The source host installer (`scripts/install-host.sh`) uses
+`/usr/local/share` and `/usr/local/bin/irlume`, copies the concrete versioned
+ONNX Runtime shared library and model weights into root-owned `0755`/`0644`
+`/usr/local/share/irlume/`, uses root-owned `0700` `/var/lib/irlume` with
+`packaging/tmpfiles.d/irlume.conf` (and loads `packaging/apparmor/usr.local.bin.irlumed`
+when AppArmor is active), derives `/etc/systemd/system/irlumed.service`
+hardening from `packaging/systemd/irlumed.service`, and restarts an
+already-running `irlumed` on upgrades; source uninstall removes only its two
+desktop assets, leaving package-owned entries and user overrides alone. A source
+launcher has the same desktop ID as the packaged one and takes precedence while
+installed.
 
 `scripts/check-packaging-parity.sh` requires Python 3 and `desktop-file-validate`
 (desktop-file-utils). It runs `scripts/test-desktop-integration.py`, which
@@ -72,7 +79,9 @@ These checks do not launch the TUI or prove desktop-session compatibility.
   assets are built from `arch/PKGBUILD` in a clean, digest-pinned container by
   `arch/build-arch-container.sh` at `/build`, keeping host paths and the host
   package list out of `.BUILDINFO`. The recipe adds two path mappings, so that
-  no directory of the build account ends up in the binaries, and passes the
+  no directory of the build account ends up in the binaries, binds
+  `CARGO_TARGET_DIR` explicitly to `$srcdir/irlume/target` so an inherited
+  environment override cannot package stale binaries, and passes the
   compiler flags to cargo in `CARGO_ENCODED_RUSTFLAGS`: a `RUSTFLAGS` you
   export is carried over, a `rustflags` entry of your `~/.cargo/config.toml` is
   not read. Depends on `onnxruntime` (system pkg is current), `tpm2-tss`,
@@ -111,10 +120,14 @@ These checks do not launch the TUI or prove desktop-session compatibility.
 - **Debian** (and Ubuntu series the PPA doesn't cover), `debian/` via nfpm or
   dpkg-buildpackage: **bundles onnxruntime** (the archive ships 1.22; irlume
   needs ≥1.24); ships the AppArmor profile; PAM to the multiarch dir. The
-  universal `.deb` is built on debian:12 (`debian/build-deb-container.sh`) and
-  declares `libc6 (>= 2.35)`, the measured floor of its binaries, so it covers
-  Debian 12+ and Ubuntu 22.04+ and refuses cleanly on anything older. Update
-  path: a `.deb` from GitHub Releases via `irlume update`.
+  universal `.deb` is built on debian:12 (`debian/build-deb-container.sh`),
+  binds `CARGO_TARGET_DIR` to the repo `target/` directory during standard
+  builds, and declares `libc6 (>= 2.35)`, verifying the glibc 2.35 floor across
+  all seven shipped Rust binaries and shared libraries (`irlume`, `irlumed`,
+  `libpam_irlume.so`, `libpam_irlume_view.so`, `irlume-kwallet-init`,
+  `irlume-gkr-unlock`, and `irlume-password-verify`), so it covers Debian 12+
+  and Ubuntu 22.04+ and refuses cleanly on anything older. Update path: a
+  `.deb` from GitHub Releases via `irlume update`.
 
 ## TFLite C runtime (native .tflite models, #295)
 

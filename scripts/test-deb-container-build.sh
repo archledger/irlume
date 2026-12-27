@@ -138,3 +138,79 @@ for mode in --offline --litert-capable; do
     test ! -e "$CALLS"
 done
 echo 'PASS: both offline builds require the signed 0.20.0 donor digest before extraction.'
+
+# Verify standard build-deb.sh binds CARGO_TARGET_DIR to $REPO/target and
+# checks the glibc floor across all seven shipped Rust artifacts (not just 4).
+std="$tmp/std-repo"
+mkdir -p "$std/packaging/debian" "$std/scripts" "$std/target/release" "$tmp/std-bin" "$tmp/external-target"
+cp -- "$repo/packaging/debian/"{build-deb.sh,nfpm.yaml} "$std/packaging/debian/"
+cat > "$std/scripts/fetch-models.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$std/scripts/fetch-models.sh"
+for artifact in irlume irlumed libpam_irlume.so libpam_irlume_view.so \
+                irlume-kwallet-init irlume-gkr-unlock irlume-password-verify; do
+    printf 'stale\n' > "$std/target/release/$artifact"
+done
+cat > "$tmp/std-bin/nfpm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$tmp/std-bin/cargo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${CARGO_TARGET_DIR:-<unset>}" > "$TEST_CARGO_TARGET_LOG"
+mkdir -p "$CARGO_TARGET_DIR/release"
+for a in irlume irlumed libpam_irlume.so libpam_irlume_view.so \
+         irlume-kwallet-init irlume-gkr-unlock irlume-password-verify; do
+    printf 'fresh\n' > "$CARGO_TARGET_DIR/release/$a"
+done
+EOF
+cat > "$tmp/std-bin/objdump" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$TEST_OBJDUMP_ARGS"
+shift # -T
+for p in "$@"; do
+    base="$(basename "$p")"
+    if [ "$base" = "${TEST_HIGH_GLIBC_ARTIFACT:-}" ]; then
+        printf '0000000000000000      DF *UND*  0000000000000000  GLIBC_2.38  foo\n'
+    else
+        printf '0000000000000000      DF *UND*  0000000000000000  GLIBC_2.35  bar\n'
+    fi
+done
+EOF
+cat > "$tmp/std-bin/curl" <<'EOF'
+#!/bin/sh
+# Stop cleanly right after the glibc floor check succeeds.
+exit 42
+EOF
+chmod +x "$tmp/std-bin"/{nfpm,cargo,objdump,curl}
+
+# All 7 artifacts within 2.35 -> binds CARGO_TARGET_DIR, overwrites stale target, passes floor check.
+rc=0
+PATH="$tmp/std-bin:$PATH" CARGO_TARGET_DIR="$tmp/external-target" \
+    TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
+    bash "$std/packaging/debian/build-deb.sh" > "$tmp/std-ok.log" 2>&1 || rc=$?
+[ "$rc" -eq 42 ] || { echo "FAIL: expected stop at curl after floor check, got rc=$rc" >&2; cat "$tmp/std-ok.log" >&2; exit 1; }
+grep -Fx "$std/target" "$tmp/cargo-target.log"
+grep -Fx 'fresh' "$std/target/release/irlumed"
+grep -Fx 'glibc floor ok: binaries need 2.35, package declares >= 2.35' "$tmp/std-ok.log"
+for artifact in irlume irlumed libpam_irlume.so libpam_irlume_view.so \
+                irlume-kwallet-init irlume-gkr-unlock irlume-password-verify; do
+    grep -Fx "$std/target/release/$artifact" "$tmp/objdump-args.log" \
+      || { echo "FAIL: objdump did not check $artifact" >&2; exit 1; }
+done
+
+# Each of the three previously omitted artifacts exceeding GLIBC_2.35 must fail the build.
+for high in libpam_irlume_view.so irlume-kwallet-init irlume-gkr-unlock; do
+    if PATH="$tmp/std-bin:$PATH" CARGO_TARGET_DIR="$tmp/external-target" \
+        TEST_CARGO_TARGET_LOG="$tmp/cargo-target.log" TEST_OBJDUMP_ARGS="$tmp/objdump-args.log" \
+        TEST_HIGH_GLIBC_ARTIFACT="$high" \
+        bash "$std/packaging/debian/build-deb.sh" > "$tmp/std-high.log" 2>&1; then
+        echo "FAIL: $high with GLIBC_2.38 was not rejected" >&2
+        exit 1
+    fi
+    grep -F 'binaries need glibc 2.38 but nfpm.yaml declares libc6 (>= 2.35)' "$tmp/std-high.log" \
+      || { cat "$tmp/std-high.log" >&2; exit 1; }
+done
+echo 'PASS: Debian standard build binds CARGO_TARGET_DIR and enforces glibc floor across all 7 Rust artifacts.'

@@ -47,6 +47,11 @@ int IrlumeFixtureKcm::outstanding() const
     return m_outstanding;
 }
 
+QStringList IrlumeFixtureKcm::requests() const
+{
+    return m_requests;
+}
+
 QStringList IrlumeFixtureKcm::launches() const
 {
     return m_launches;
@@ -59,6 +64,8 @@ QString IrlumeFixtureKcm::lastCopied() const
 
 void IrlumeFixtureKcm::request(const QString &name)
 {
+    m_requests << name;
+    Q_EMIT requestsChanged();
     if (!kKnown.contains(name)) {
         Q_EMIT requestFailed(name, QStringLiteral("unknown request"));
         return;
@@ -117,6 +124,16 @@ void IrlumeFixtureKcm::copyToClipboard(const QString &text)
 void IrlumeFixtureKcm::failLaunch(const QString &origin, const QString &reason)
 {
     Q_EMIT launchFailed(origin, reason);
+}
+
+void IrlumeFixtureKcm::emitDocumentReady(const QString &name, const QVariantMap &doc)
+{
+    Q_EMIT documentReady(name, doc);
+}
+
+void IrlumeFixtureKcm::emitRequestFailed(const QString &name, const QString &reason)
+{
+    Q_EMIT requestFailed(name, reason);
 }
 
 #include "standin.moc"

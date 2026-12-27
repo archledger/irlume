@@ -799,6 +799,7 @@ APPARMOR_RUNTIME_RULES=(
   "/ r,"
   "/var/ r,"
   "/var/lib/ r,"
+  "/run/lock/irlume/ rw,"
   "/run/lock/irlume/irlume-emitter-*.lock rwk,"
   "/run/lock/irlume-emitter-*.lock rwk,"
   "/var/lib/irlume/ir-emitter-stream/*.lock rwk,"

@@ -4,6 +4,7 @@
 """Release gate regressions using actual signatures and disposable packages."""
 import base64
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -11,11 +12,21 @@ import sys
 import tempfile
 import unittest
 
+from release_sbom import HISTORICAL_PRE_PAM_VIEW_CRATES, SHIPPED_CRATES
+
 SCRIPT = Path(__file__).with_name("verify-release-assets.py")
 CLEAN_PKGINFO = "pkgname = irlume\npkgver = 99.0.0-1\narch = x86_64\n"
+CLEAN_KCM_PKGINFO = "pkgname = irlume-kcm\npkgver = 99.0.0-1\narch = x86_64\n"
 CLEAN_BUILDINFO = (
     "format = 2\n"
     "pkgname = irlume\n"
+    "pkgver = 99.0.0-1\n"
+    "builddir = /build\n"
+    "startdir = /startdir\n"
+)
+CLEAN_KCM_BUILDINFO = (
+    "format = 2\n"
+    "pkgname = irlume-kcm\n"
     "pkgver = 99.0.0-1\n"
     "builddir = /build\n"
     "startdir = /startdir\n"
@@ -103,6 +114,12 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
             ".BUILDINFO": CLEAN_BUILDINFO,
             "usr/bin/irlume": CLEAN_ELF,
         })
+        cls.arch_kcm = cls.root / "fixture-kcm.pkg.tar.zst"
+        cls.build_arch(cls.root / "arch-kcm", cls.arch_kcm, files={
+            ".PKGINFO": CLEAN_KCM_PKGINFO,
+            ".BUILDINFO": CLEAN_KCM_BUILDINFO,
+            "usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_irlume.so": CLEAN_ELF,
+        })
         cls.rpm = cls.build_rpm(cls.root)
 
     @classmethod
@@ -110,23 +127,34 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
         subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], check=True)
         cls.scratch.cleanup()
 
+    def write_sbom(self, name, version="99.0.0"):
+        (self.assets / name).write_text(json.dumps({
+            "bomFormat": "CycloneDX", "specVersion": "1.3",
+            "components": [{"name": "fixture", "version": version}],
+        }) + "\n")
+
+    def write_vex(self, name):
+        (self.assets / name).write_text(json.dumps({
+            "@context": "https://openvex.dev/ns", "statements": [],
+        }) + "\n")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=self.root, prefix="assets-")
         self.addCleanup(self.temp.cleanup)
         self.assets = Path(self.temp.name)
         self.deb_name = "irlume_99.0.0_amd64.deb"
         self.arch_name = "irlume-99.0.0-1-x86_64.pkg.tar.zst"
+        self.arch_kcm_name = "irlume-kcm-99.0.0-1-x86_64.pkg.tar.zst"
         (self.assets / self.deb_name).write_bytes(self.deb.read_bytes())
         (self.assets / self.arch_name).write_bytes(self.arch.read_bytes())
+        (self.assets / self.arch_kcm_name).write_bytes(self.arch_kcm.read_bytes())
+        self.sbom_names = [f"irlume-99.0.0-sbom-{crate}.cdx.json" for crate in SHIPPED_CRATES]
+        for sbom_name in self.sbom_names:
+            self.write_sbom(sbom_name)
         self.sbom_name = "irlume-99.0.0-sbom-daemon.cdx.json"
-        (self.assets / self.sbom_name).write_text(json.dumps({
-            "bomFormat": "CycloneDX", "specVersion": "1.3",
-            "components": [{"name": "fixture", "version": "99.0.0"}],
-        }) + "\n")
         self.vex_name = "irlume-99.0.0-vex.json"
-        (self.assets / self.vex_name).write_text(json.dumps({
-            "@context": "https://openvex.dev/ns", "statements": [],
-        }) + "\n")
+        self.write_vex(self.vex_name)
+        self.all_assets = [self.deb_name, self.arch_name, self.arch_kcm_name, *self.sbom_names, self.vex_name]
         self.sign()
 
     def sign(self, manifest=None):
@@ -149,11 +177,80 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
     def test_complete_release_passes(self):
         got = self.verify()
         self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertIn("4 packages", got.stdout)
+        self.assertIn(f"{len(self.all_assets)} packages", got.stdout)
+
+    def test_verifier_sbom_crates_match_generator(self):
+        spec = importlib.util.spec_from_file_location("gen_sbom", Path(__file__).with_name("generate-release-sbom.py"))
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        self.assertEqual(tuple(gen.CRATES), tuple(SHIPPED_CRATES))
+
+    def test_missing_each_required_component_is_refused(self):
+        cases = [
+            (self.deb_name, "required package formats missing"),
+            (self.arch_name, "missing required Arch base package"),
+            (self.arch_kcm_name, "missing required Arch KCM package"),
+            (self.vex_name, "missing required OpenVEX asset"),
+            *[(f"irlume-99.0.0-sbom-{crate}.cdx.json", f"irlume-99.0.0-sbom-{crate}.cdx.json")
+              for crate in SHIPPED_CRATES],
+        ]
+        for missing, expected in cases:
+            with self.subTest(missing=missing):
+                saved = (self.assets / missing).read_bytes()
+                (self.assets / missing).unlink()
+                try:
+                    self.sign()
+                    self.refuses(expected)
+                finally:
+                    (self.assets / missing).write_bytes(saved)
+                    self.sign()
+
+    def test_deb_arm64_alone_does_not_satisfy_required_amd64_deb(self):
+        (self.assets / self.deb_name).unlink()
+        (self.assets / "irlume_99.0.0_arm64.deb").write_bytes(self.deb.read_bytes())
+        self.sign()
+        self.refuses("missing required Debian amd64 package")
+
+    def test_mixed_versions_in_manifest_are_refused(self):
+        (self.assets / self.vex_name).unlink()
+        self.write_vex("irlume-0.19.1-vex.json")
+        self.sign()
+        self.refuses("mixed release versions in manifest")
+
+    def test_current_release_rejects_retired_kcm_arch_sbom(self):
+        self.write_sbom("irlume-99.0.0-sbom-kcm-arch.cdx.json")
+        self.sign()
+        self.refuses("unexpected SBOM crate(s)")
+
+    def test_historical_release_inventories_are_preserved(self):
+        # v0.13.0: deb + Arch base only (no KCM) + 6 pre-pam-view SBOMs + VEX.
+        for p in list(self.assets.iterdir()):
+            p.unlink()
+        (self.assets / "irlume_0.13.0_amd64.deb").write_bytes(self.deb.read_bytes())
+        (self.assets / "irlume-0.13.0-1-x86_64.pkg.tar.zst").write_bytes(self.arch.read_bytes())
+        for crate in HISTORICAL_PRE_PAM_VIEW_CRATES:
+            self.write_sbom(f"irlume-0.13.0-sbom-{crate}.cdx.json", version="0.13.0")
+        self.write_vex("irlume-0.13.0-vex.json")
+        self.sign()
+        got_013 = self.verify()
+        self.assertEqual(got_013.returncode, 0, got_013.stderr)
+
+        # v0.16.0: deb + Arch base + Arch KCM + 6 pre-pam-view SBOMs + kcm-arch SBOM + VEX.
+        for p in list(self.assets.iterdir()):
+            p.unlink()
+        (self.assets / "irlume_0.16.0_amd64.deb").write_bytes(self.deb.read_bytes())
+        (self.assets / "irlume-0.16.0-1-x86_64.pkg.tar.zst").write_bytes(self.arch.read_bytes())
+        (self.assets / "irlume-kcm-0.16.0-1-x86_64.pkg.tar.zst").write_bytes(self.arch_kcm.read_bytes())
+        for crate in (*HISTORICAL_PRE_PAM_VIEW_CRATES, "kcm-arch"):
+            self.write_sbom(f"irlume-0.16.0-sbom-{crate}.cdx.json", version="0.16.0")
+        self.write_vex("irlume-0.16.0-vex.json")
+        self.sign()
+        got_016 = self.verify()
+        self.assertEqual(got_016.returncode, 0, got_016.stderr)
 
     def test_metadata_missing_is_refused_for_current_releases(self):
-        (self.assets / self.sbom_name).unlink()
-        (self.assets / self.vex_name).unlink()
+        for name in (*self.sbom_names, self.vex_name):
+            (self.assets / name).unlink()
         self.sign()
         self.refuses("no SBOM/VEX metadata assets")
         got = self.verify("--allow-no-metadata")
@@ -206,7 +303,7 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
         self.assertEqual(got.returncode, 0, got.stderr)
         rows = base64.b64decode(got.stdout.strip(), validate=True).decode().splitlines()
         expected = [hashlib.sha256((self.assets / n).read_bytes()).hexdigest() + "  " + n
-                    for n in sorted([self.deb_name, self.arch_name, self.sbom_name, self.vex_name])]
+                    for n in sorted(self.all_assets)]
         self.assertEqual(rows, expected)
 
     def assert_subjects(self, names):
@@ -220,13 +317,13 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
         name = "irlume-selinux-99.0.0-1.noarch.rpm"
         (self.assets / name).write_bytes(self.rpm.read_bytes())
         self.sign()
-        self.assert_subjects([self.deb_name, self.arch_name, self.sbom_name, self.vex_name, name])
+        self.assert_subjects([*self.all_assets, name])
 
     def test_multiple_packages_of_one_format_are_attested(self):
         name = "irlume_99.0.0_arm64.deb"
         (self.assets / name).write_bytes(self.deb.read_bytes())
         self.sign()
-        self.assert_subjects([self.deb_name, self.arch_name, self.sbom_name, self.vex_name, name])
+        self.assert_subjects([*self.all_assets, name])
 
     def test_corrupt_but_signed_rpm_fails_structure_check(self):
         (self.assets / "irlume-selinux-99.0.0-1.noarch.rpm").write_bytes(b"not an rpm")
@@ -301,6 +398,7 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
 
     def test_arch_cannot_silently_disappear_from_manifest(self):
         (self.assets / self.arch_name).unlink()
+        (self.assets / self.arch_kcm_name).unlink()
         self.sign()
         self.refuses("required package formats")
 

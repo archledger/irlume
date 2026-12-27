@@ -99,9 +99,15 @@ build() {
     if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
         features=(--features irlume-daemon/litert-backend)
     fi
-    # Bind Cargo's output directory to the tree package_irlume() collects from,
-    # so an inherited CARGO_TARGET_DIR cannot leave stale binaries packaged.
-    CARGO_TARGET_DIR="$srcdir/irlume/target" cargo build --release --locked "${features[@]}"
+    local cargo_target="x86_64-unknown-linux-gnu"
+    if [[ -n "${CARGO_BUILD_TARGET:-}" && "$CARGO_BUILD_TARGET" != "$cargo_target" ]]; then
+        printf '==> ERROR: unsupported CARGO_BUILD_TARGET=%s (expected %s)\n' "$CARGO_BUILD_TARGET" "$cargo_target" >&2
+        return 1
+    fi
+    # Bind Cargo's output directory and target triple explicitly so neither an
+    # inherited CARGO_TARGET_DIR nor CARGO_BUILD_TARGET / build.target can
+    # redirect compilation while package_irlume() collects stale flat binaries.
+    CARGO_TARGET_DIR="$srcdir/irlume/target" cargo build --release --locked --target "$cargo_target" "${features[@]}"
     # Plasma System Settings module (split package irlume-kcm).
     cmake -S kcm -B kcm-build
     cmake --build kcm-build
@@ -145,18 +151,18 @@ package_irlume() {
     # irlumed while irlume stays installed.
     install=irlume.install
     cd "$srcdir/irlume"
-    install -Dm0755 target/release/irlumed "$pkgdir/usr/bin/irlumed"
-    install -Dm0755 target/release/irlume  "$pkgdir/usr/bin/irlume"
+    install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlumed "$pkgdir/usr/bin/irlumed"
+    install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume  "$pkgdir/usr/bin/irlume"
     install -Dm0644 packaging/desktop/io.github.archledger.Irlume.desktop "$pkgdir/usr/share/applications/io.github.archledger.Irlume.desktop"
     install -Dm0644 packaging/desktop/io.github.archledger.Irlume.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.archledger.Irlume.svg"
-    install -Dm0644 target/release/libpam_irlume.so "$pkgdir/usr/lib/security/pam_irlume.so"
-    install -Dm0644 target/release/libpam_irlume_view.so "$pkgdir/usr/lib/security/pam_irlume_view.so"
+    install -Dm0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume.so "$pkgdir/usr/lib/security/pam_irlume.so"
+    install -Dm0644 target/x86_64-unknown-linux-gnu/release/libpam_irlume_view.so "$pkgdir/usr/lib/security/pam_irlume_view.so"
     # KDE wallet handoff helper. Not in /usr/bin: it is not a command a user
     # runs, it takes a secret on stdin, and it is only meaningful inside a PAM
     # transaction.
-    install -Dm0755 target/release/irlume-kwallet-init "$pkgdir/usr/libexec/irlume/irlume-kwallet-init"
-    install -Dm0755 target/release/irlume-gkr-unlock "$pkgdir/usr/libexec/irlume/irlume-gkr-unlock"
-    install -Dm0755 target/release/irlume-password-verify "$pkgdir/usr/libexec/irlume-password-verify"
+    install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-kwallet-init "$pkgdir/usr/libexec/irlume/irlume-kwallet-init"
+    install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-gkr-unlock "$pkgdir/usr/libexec/irlume/irlume-gkr-unlock"
+    install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume-password-verify "$pkgdir/usr/libexec/irlume-password-verify"
     install -Dm0644 packaging/pam/irlume-retry-reset "$pkgdir/etc/pam.d/irlume-retry-reset"
     # One line per model, deliberately not a loop over basenames. The loop that
     # used to be here was keyed on ".onnx", so the mesh model could not join it

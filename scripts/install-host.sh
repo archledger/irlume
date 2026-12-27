@@ -8,6 +8,20 @@
 #   sudo bash scripts/install-host.sh --ort /path/to/libonnxruntime.so.1.32.0
 set -euo pipefail
 
+WORK_DIR=""
+TEMP_FILES=()
+cleanup() {
+    if (( ${#TEMP_FILES[@]} )); then
+        rm -f -- "${TEMP_FILES[@]}"
+    fi
+    if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
+        rm -rf -- "$WORK_DIR"
+    fi
+}
+trap cleanup EXIT
+WORK_DIR="$(mktemp -d)"
+chmod 0700 "$WORK_DIR"
+
 ORT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -86,39 +100,569 @@ if [[ -e "$ORT_COMPANION" || -L "$ORT_COMPANION" ]]; then
     fi
 fi
 
-# Refuse to silently strand enrollments or sealed keyring tokens if an existing
-# unit points at a non-empty legacy IRLUME_STATE_DIR (such as ~/.local/share/irlume)
-# while /var/lib/irlume does not yet hold migrated state.
-existing_state_dir=""
-if [[ -f /etc/systemd/system/irlumed.service && ! -L /etc/systemd/system/irlumed.service ]]; then
-    existing_state_dir="$(
-        sed -nE \
-            -e 's/^[[:space:]]*Environment="IRLUME_STATE_DIR=([^"]+)"[[:space:]]*$/\1/p' \
-            -e 's/^[[:space:]]*Environment=IRLUME_STATE_DIR=([^[:space:]]+)[[:space:]]*$/\1/p' \
-            /etc/systemd/system/irlumed.service | tail -n 1
-    )"
-    existing_state_dir="${existing_state_dir%/}"
+# Parse systemd Environment= value into whitespace-separated tokens, honoring
+# single quotes, double quotes, and backslash escapes. Fails closed on malformed
+# quoting so a legacy IRLUME_STATE_DIR cannot slip past the migration guard.
+parse_systemd_env_tokens() {
+    local input="$1"
+    local i=0 len=${#input} ch next tok="" quote="" in_tok=0 bs="\\"
+    PARSED_ENV_TOKENS=()
+    while (( i < len )); do
+        ch="${input:i:1}"
+        if [[ -z "$quote" ]]; then
+            if [[ "$ch" =~ [[:space:]] ]]; then
+                if (( in_tok )); then
+                    PARSED_ENV_TOKENS+=("$tok")
+                    tok=""
+                    in_tok=0
+                fi
+                i=$((i + 1))
+                continue
+            fi
+            in_tok=1
+            if [[ "$ch" == '"' || "$ch" == "'" ]]; then
+                quote="$ch"
+                i=$((i + 1))
+                continue
+            fi
+            if [[ "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                    return 1
+                fi
+                next="${input:i+1:1}"
+                tok+="$next"
+                i=$((i + 2))
+                continue
+            fi
+            tok+="$ch"
+            i=$((i + 1))
+        elif [[ "$quote" == "'" ]]; then
+            if [[ "$ch" == "'" ]]; then
+                quote=""
+                i=$((i + 1))
+            elif [[ "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                    return 1
+                fi
+                next="${input:i+1:1}"
+                tok+="$next"
+                i=$((i + 2))
+            else
+                tok+="$ch"
+                i=$((i + 1))
+            fi
+        else
+            if [[ "$ch" == '"' ]]; then
+                quote=""
+                i=$((i + 1))
+            elif [[ "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                    return 1
+                fi
+                next="${input:i+1:1}"
+                case "$next" in
+                    '"'|"$bs") tok+="$next" ;;
+                    n) tok+=$'\n' ;;
+                    t) tok+=$'\t' ;;
+                    r) tok+=$'\r' ;;
+                    *) tok+="${bs}${next}" ;;
+                esac
+                i=$((i + 2))
+            else
+                tok+="$ch"
+                i=$((i + 1))
+            fi
+        fi
+    done
+    if [[ -n "$quote" ]]; then
+        return 1
+    fi
+    if (( in_tok )); then
+        PARSED_ENV_TOKENS+=("$tok")
+    fi
+    return 0
+}
+
+# Unquote a systemd EnvironmentFile= assignment value (matching single or double
+# quotes, or unquoted text). Fails closed on unclosed quotes.
+parse_envfile_value() {
+    local val="$1" bs="\\"
+    # Trim leading and trailing horizontal whitespace.
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ -z "$val" ]]; then
+        PARSED_ENVFILE_VALUE=""
+        return 0
+    fi
+    local first="${val:0:1}"
+    if [[ "$first" == '"' || "$first" == "'" ]]; then
+        if (( ${#val} < 2 )) || [[ "${val: -1}" != "$first" ]]; then
+            return 1
+        fi
+        local inner="${val:1:${#val}-2}"
+        if [[ "$first" == "'" ]]; then
+            PARSED_ENVFILE_VALUE="$inner"
+            return 0
+        fi
+        local i=0 len=${#inner} ch next out=""
+        while (( i < len )); do
+            ch="${inner:i:1}"
+            if [[ "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                    return 1
+                fi
+                next="${inner:i+1:1}"
+                case "$next" in
+                    '"'|"$bs") out+="$next" ;;
+                    n) out+=$'\n' ;;
+                    t) out+=$'\t' ;;
+                    r) out+=$'\r' ;;
+                    *) out+="${bs}${next}" ;;
+                esac
+                i=$((i + 2))
+            elif [[ "$ch" == '"' ]]; then
+                return 1
+            else
+                out+="$ch"
+                i=$((i + 1))
+            fi
+        done
+        PARSED_ENVFILE_VALUE="$out"
+        return 0
+    fi
+    PARSED_ENVFILE_VALUE="$val"
+    return 0
+}
+
+# Inspect a single systemd unit or drop-in file for [Service] Environment= and
+# EnvironmentFile= entries, updating UNIT_* and (for drop-ins) DROPIN_* state.
+inspect_systemd_unit_file() {
+    local file="$1" is_dropin="${2:-0}"
+    local section="" line="" raw="" trimmed="" key="" val="" tok="" bs="\\"
+    local continuing=0
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        raw="${raw%$'\r'}"
+        trimmed="${raw#"${raw%%[![:space:]]*}"}"
+        if (( continuing )); then
+            # systemd ignores comment lines inside backslash continuations.
+            if [[ "$trimmed" == '#'* || "$trimmed" == ';'* ]]; then
+                continue
+            fi
+            line+=" $raw"
+        else
+            if [[ -z "$trimmed" || "$trimmed" == '#'* || "$trimmed" == ';'* ]]; then
+                continue
+            fi
+            line="$raw"
+        fi
+        if [[ "$line" == *"$bs" ]]; then
+            line="${line%"$bs"}"
+            continuing=1
+            continue
+        fi
+        continuing=0
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\][[:space:]]*$ ]]; then
+            section="${BASH_REMATCH[1]}"
+        elif [[ "$section" == "Service" ]] && [[ "$line" =~ ^[[:space:]]*(Environment|EnvironmentFile)[[:space:]]*=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            if [[ "$key" == "Environment" ]]; then
+                if [[ -z "${val%"${val##*[![:space:]]}"}" ]]; then
+                    UNIT_ENV_STATE_DIR=""
+                    if (( is_dropin )); then
+                        DROPIN_ENV_STATE_DIR=""
+                        DROPIN_ENV_STATE_SOURCE=""
+                    fi
+                else
+                    if ! parse_systemd_env_tokens "$val"; then
+                        echo "refusing to switch IRLUME_STATE_DIR: failed to parse Environment= in $file" >&2
+                        exit 1
+                    fi
+                    for tok in "${PARSED_ENV_TOKENS[@]}"; do
+                        if [[ "$tok" == IRLUME_STATE_DIR=* ]]; then
+                            UNIT_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
+                            if (( is_dropin )); then
+                                DROPIN_ENV_STATE_DIR="${tok#IRLUME_STATE_DIR=}"
+                                DROPIN_ENV_STATE_SOURCE="$file"
+                            fi
+                        fi
+                    done
+                fi
+            else
+                val="${val%"${val##*[![:space:]]}"}"
+                if [[ -z "$val" ]]; then
+                    UNIT_ENV_FILES=()
+                    if (( is_dropin )); then
+                        DROPIN_ENV_FILES=()
+                        DROPIN_ENV_FILE_SOURCES=()
+                    fi
+                else
+                    UNIT_ENV_FILES+=("$val")
+                    if (( is_dropin )); then
+                        DROPIN_ENV_FILES+=("$val")
+                        DROPIN_ENV_FILE_SOURCES+=("$file")
+                    fi
+                fi
+            fi
+        fi
+        line=""
+    done < "$file"
+    if (( continuing )); then
+        echo "refusing to switch IRLUME_STATE_DIR: truncated line continuation in $file" >&2
+        exit 1
+    fi
+}
+
+# Inspect an EnvironmentFile= target for IRLUME_STATE_DIR assignments.
+# Sets ENVFILE_SET_STATE_DIR=1 and ENVFILE_STATE_DIR=<value> when assigned.
+inspect_systemd_env_file() {
+    local spec="$1" optional=0 path="" raw="" line="" trimmed="" continuing=0 bs="\\"
+    ENVFILE_SET_STATE_DIR=0
+    ENVFILE_STATE_DIR=""
+    if [[ "$spec" == -* ]]; then
+        optional=1
+        spec="${spec#-}"
+    fi
+    if ! parse_envfile_value "$spec"; then
+        echo "refusing to switch IRLUME_STATE_DIR: malformed EnvironmentFile= value '$spec'" >&2
+        exit 1
+    fi
+    path="$PARSED_ENVFILE_VALUE"
+    if [[ "$path" != /* ]]; then
+        echo "refusing to switch IRLUME_STATE_DIR: non-absolute EnvironmentFile= path '$path'" >&2
+        exit 1
+    fi
+    if [[ "$path" == *'*'* || "$path" == *'?'* || "$path" == *'['* ]]; then
+        echo "refusing to switch IRLUME_STATE_DIR: globbed EnvironmentFile= path '$path' requires manual inspection" >&2
+        exit 1
+    fi
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        if (( optional )); then
+            return 0
+        fi
+        echo "refusing to switch IRLUME_STATE_DIR: missing EnvironmentFile $path" >&2
+        exit 1
+    fi
+    if [[ -L "$path" || ! -f "$path" || ! -r "$path" ]]; then
+        echo "refusing to switch IRLUME_STATE_DIR: unreadable or non-regular EnvironmentFile $path" >&2
+        exit 1
+    fi
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        raw="${raw%$'\r'}"
+        trimmed="${raw#"${raw%%[![:space:]]*}"}"
+        if (( continuing )); then
+            line+="$raw"
+        else
+            if [[ -z "$trimmed" || "$trimmed" == '#'* || "$trimmed" == ';'* ]]; then
+                continue
+            fi
+            line="$trimmed"
+        fi
+        if [[ "$line" == *"$bs" ]]; then
+            line="${line%"$bs"}"
+            continuing=1
+            continue
+        fi
+        continuing=0
+        if [[ "$line" =~ ^IRLUME_STATE_DIR[[:space:]]*=(.*)$ ]]; then
+            if ! parse_envfile_value "${BASH_REMATCH[1]}"; then
+                echo "refusing to switch IRLUME_STATE_DIR: malformed assignment in EnvironmentFile $path" >&2
+                exit 1
+            fi
+            ENVFILE_SET_STATE_DIR=1
+            ENVFILE_STATE_DIR="$PARSED_ENVFILE_VALUE"
+        fi
+        line=""
+    done < "$path"
+    if (( continuing )); then
+        echo "refusing to switch IRLUME_STATE_DIR: truncated line continuation in EnvironmentFile $path" >&2
+        exit 1
+    fi
+}
+
+normalize_state_dir() {
+    local val="$1" label="$2"
+    if [[ -z "$val" ]]; then
+        NORMALIZED_STATE_DIR=""
+        return 0
+    fi
+    if [[ "$val" != /* ]]; then
+        echo "refusing to switch IRLUME_STATE_DIR: non-absolute $label '$val'" >&2
+        exit 1
+    fi
+    while [[ "$val" != "/" && "$val" == */ ]]; do
+        val="${val%/}"
+    done
+    NORMALIZED_STATE_DIR="$val"
+}
+
+# Refuse to silently strand enrollments or sealed keyring tokens if the
+# effective existing irlumed.service configuration (unit file, systemd drop-ins,
+# or EnvironmentFile=) points at a non-empty legacy IRLUME_STATE_DIR whose state
+# has not been verified as migrated to /var/lib/irlume, or if a systemd drop-in
+# would re-apply a non-/var/lib/irlume IRLUME_STATE_DIR over the new unit.
+UNIT_ENV_STATE_DIR=""
+UNIT_ENV_FILES=()
+UNIT_EFFECTIVE_STATE_DIR=""
+DROPIN_ENV_STATE_DIR=""
+DROPIN_ENV_STATE_SOURCE=""
+DROPIN_ENV_FILES=()
+DROPIN_ENV_FILE_SOURCES=()
+DROPIN_EFFECTIVE_STATE_DIR=""
+DROPIN_EFFECTIVE_SOURCE=""
+
+SYSTEMD_UNIT_DIRS=()
+for candidate_dir in \
+    /etc/systemd/system \
+    /run/systemd/system \
+    /usr/local/lib/systemd/system \
+    /usr/lib/systemd/system \
+    /lib/systemd/system; do
+    [[ -d "$candidate_dir" ]] || continue
+    dup_dir=0
+    for seen_dir in "${SYSTEMD_UNIT_DIRS[@]}"; do
+        if [[ "$candidate_dir" -ef "$seen_dir" ]]; then
+            dup_dir=1
+            break
+        fi
+    done
+    (( dup_dir )) || SYSTEMD_UNIT_DIRS+=("$candidate_dir")
+done
+
+base_unit=""
+for udir in "${SYSTEMD_UNIT_DIRS[@]}"; do
+    candidate="$udir/irlumed.service"
+    if [[ -e "$candidate" || -L "$candidate" ]]; then
+        if [[ -L "$candidate" ]]; then
+            if [[ "$(readlink "$candidate")" == "/dev/null" ]]; then
+                base_unit=""
+                break
+            fi
+            echo "refusing symlink unit file at $candidate" >&2
+            exit 1
+        fi
+        if [[ ! -f "$candidate" || ! -r "$candidate" ]]; then
+            echo "refusing unreadable or non-regular unit file at $candidate" >&2
+            exit 1
+        fi
+        base_unit="$candidate"
+        break
+    fi
+done
+if [[ -n "$base_unit" ]]; then
+    inspect_systemd_unit_file "$base_unit" 0
 fi
-if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]]; then
-    if [[ -d "$existing_state_dir" ]] \
-       && [[ -n "$(ls -A "$existing_state_dir" 2>/dev/null || true)" ]] \
-       && { [[ ! -d /var/lib/irlume ]] || [[ -z "$(ls -A /var/lib/irlume 2>/dev/null || true)" ]]; }; then
-        cat >&2 <<EOF
+
+dropin_names_raw=()
+for udir in "${SYSTEMD_UNIT_DIRS[@]}"; do
+    ddir="$udir/irlumed.service.d"
+    if [[ ! -e "$ddir" && ! -L "$ddir" ]]; then
+        continue
+    fi
+    if [[ -L "$ddir" || ! -d "$ddir" || ! -r "$ddir" || ! -x "$ddir" ]]; then
+        echo "refusing unreadable or non-directory systemd drop-in dir $ddir" >&2
+        exit 1
+    fi
+    for conf in "$ddir"/*.conf; do
+        [[ -e "$conf" || -L "$conf" ]] || continue
+        dropin_names_raw+=("$(basename "$conf")")
+    done
+done
+if (( ${#dropin_names_raw[@]} )); then
+    mapfile -t dropin_names < <(printf '%s\n' "${dropin_names_raw[@]}" | LC_ALL=C sort -u)
+    for dname in "${dropin_names[@]}"; do
+        chosen=""
+        for udir in "${SYSTEMD_UNIT_DIRS[@]}"; do
+            ddir="$udir/irlumed.service.d"
+            if [[ -e "$ddir/$dname" || -L "$ddir/$dname" ]]; then
+                chosen="$ddir/$dname"
+                break
+            fi
+        done
+        [[ -n "$chosen" ]] || continue
+        if [[ -L "$chosen" ]]; then
+            if [[ "$(readlink "$chosen")" == "/dev/null" ]]; then
+                continue
+            fi
+            echo "refusing symlink systemd drop-in $chosen" >&2
+            exit 1
+        fi
+        if [[ ! -f "$chosen" || ! -r "$chosen" ]]; then
+            echo "refusing unreadable or non-regular systemd drop-in $chosen" >&2
+            exit 1
+        fi
+        inspect_systemd_unit_file "$chosen" 1
+    done
+fi
+
+UNIT_EFFECTIVE_STATE_DIR="$UNIT_ENV_STATE_DIR"
+for env_spec in "${UNIT_ENV_FILES[@]}"; do
+    inspect_systemd_env_file "$env_spec"
+    if (( ENVFILE_SET_STATE_DIR )); then
+        UNIT_EFFECTIVE_STATE_DIR="$ENVFILE_STATE_DIR"
+    fi
+done
+
+DROPIN_EFFECTIVE_STATE_DIR="$DROPIN_ENV_STATE_DIR"
+DROPIN_EFFECTIVE_SOURCE="$DROPIN_ENV_STATE_SOURCE"
+for i in "${!DROPIN_ENV_FILES[@]}"; do
+    inspect_systemd_env_file "${DROPIN_ENV_FILES[$i]}"
+    if (( ENVFILE_SET_STATE_DIR )); then
+        DROPIN_EFFECTIVE_STATE_DIR="$ENVFILE_STATE_DIR"
+        DROPIN_EFFECTIVE_SOURCE="${DROPIN_ENV_FILE_SOURCES[$i]} (EnvironmentFile=${DROPIN_ENV_FILES[$i]})"
+    fi
+done
+
+normalize_state_dir "$UNIT_EFFECTIVE_STATE_DIR" "IRLUME_STATE_DIR"
+existing_state_dir="$NORMALIZED_STATE_DIR"
+normalize_state_dir "$DROPIN_EFFECTIVE_STATE_DIR" "drop-in IRLUME_STATE_DIR"
+dropin_state_dir="$NORMALIZED_STATE_DIR"
+
+print_migration_refusal() {
+    local legacy_dir="$1" reason="$2"
+    cat >&2 <<EOF
 refusing to switch IRLUME_STATE_DIR from existing non-empty state directory
-  $existing_state_dir
-to /var/lib/irlume because existing enrollments or keyring tokens would be stranded.
+  $legacy_dir
+to /var/lib/irlume because existing enrollments or keyring tokens would be stranded
+($reason).
 
 Migrate state manually before re-running scripts/install-host.sh:
   1. Stop the daemon:            sudo systemctl stop irlumed.service
-  2. Inspect for symlinks:       sudo find "$existing_state_dir" -type l
+  2. Inspect for symlinks:       sudo find "$legacy_dir" -type l
   3. Create /var/lib/irlume:     sudo install -d -m0700 -o root -g root /var/lib/irlume
-  4. Copy regular state files:   sudo cp -a --no-dereference "$existing_state_dir"/. /var/lib/irlume/
+  4. Copy regular state files:   sudo cp -a --no-dereference "$legacy_dir"/. /var/lib/irlume/
   5. Verify ownership/mode:      sudo chown -R root:root /var/lib/irlume && sudo chmod 0700 /var/lib/irlume
   6. Re-run scripts/install-host.sh --ort <path-to-libonnxruntime.so.X.Y.Z>
 EOF
-        exit 1
+    exit 1
+}
+
+print_conflict_refusal() {
+    local legacy_dir="$1" reason="$2"
+    cat >&2 <<EOF
+refusing to switch IRLUME_STATE_DIR from existing non-empty state directory
+  $legacy_dir
+to /var/lib/irlume because existing enrollments or keyring tokens would be stranded
+or overwritten ($reason).
+
+Do NOT blindly copy "$legacy_dir" over /var/lib/irlume, as that can overwrite
+newer state already in /var/lib/irlume. Reconcile state manually before
+re-running scripts/install-host.sh:
+  1. Stop the daemon:            sudo systemctl stop irlumed.service
+  2. Back up both directories:   save root-only copies of "$legacy_dir" and /var/lib/irlume
+  3. Inspect and diff:           compare files, symlinks, and types between "$legacy_dir" and /var/lib/irlume
+  4. Reconcile authoritative state into root-owned 0700 /var/lib/irlume
+  5. Verify ownership/mode:      sudo chown -R root:root /var/lib/irlume && sudo chmod 0700 /var/lib/irlume
+  6. Re-run scripts/install-host.sh --ort <path-to-libonnxruntime.so.X.Y.Z>
+EOF
+    exit 1
+}
+
+if [[ -n "$existing_state_dir" && "$existing_state_dir" != "/var/lib/irlume" ]]; then
+    if [[ -e "$existing_state_dir" || -L "$existing_state_dir" ]]; then
+        if [[ -L "$existing_state_dir" || ! -d "$existing_state_dir" || ! -r "$existing_state_dir" || ! -x "$existing_state_dir" ]]; then
+            echo "refusing to switch IRLUME_STATE_DIR: legacy state path $existing_state_dir is not a readable directory" >&2
+            exit 1
+        fi
+        if [[ -L /var/lib/irlume || ( -e /var/lib/irlume && ! -d /var/lib/irlume ) ]]; then
+            echo "refusing symlink or non-directory at /var/lib/irlume" >&2
+            exit 1
+        fi
+        if [[ ! -d /var/lib/irlume || ! "$existing_state_dir" -ef /var/lib/irlume ]]; then
+            legacy_list="$WORK_DIR/legacy-state-entries"
+            if ! find "$existing_state_dir" -mindepth 1 -print0 > "$legacy_list"; then
+                echo "refusing to switch IRLUME_STATE_DIR: failed to inspect legacy state directory $existing_state_dir" >&2
+                exit 1
+            fi
+            if [[ -s "$legacy_list" ]]; then
+                if [[ ! -d /var/lib/irlume ]]; then
+                    print_migration_refusal "$existing_state_dir" "/var/lib/irlume does not exist"
+                fi
+                if [[ ! -r /var/lib/irlume || ! -x /var/lib/irlume ]]; then
+                    echo "refusing to switch IRLUME_STATE_DIR: /var/lib/irlume is not readable" >&2
+                    exit 1
+                fi
+                first_missing_reason=""
+                first_conflict_reason=""
+                while IFS= read -r -d '' entry; do
+                    if [[ "$existing_state_dir" == "/" ]]; then
+                        rel="${entry#/}"
+                    else
+                        rel="${entry#"$existing_state_dir"/}"
+                    fi
+                    dst="/var/lib/irlume/$rel"
+                    if [[ -L "$entry" ]]; then
+                        [[ -n "$first_conflict_reason" ]] || first_conflict_reason="unexpected symlink $rel in legacy state directory"
+                    elif [[ -d "$entry" ]]; then
+                        if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+                            [[ -n "$first_missing_reason" ]] || first_missing_reason="directory $rel not migrated to /var/lib/irlume"
+                        elif [[ -L "$dst" || ! -d "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="directory $rel conflicts with non-directory /var/lib/irlume/$rel"
+                        elif [[ ! -r "$dst" || ! -x "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="directory /var/lib/irlume/$rel is not readable"
+                        fi
+                    elif [[ -f "$entry" ]]; then
+                        if [[ ! -r "$entry" ]]; then
+                            echo "refusing to switch IRLUME_STATE_DIR: unreadable legacy state file $entry" >&2
+                            exit 1
+                        fi
+                        if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+                            [[ -n "$first_missing_reason" ]] || first_missing_reason="state file $rel not migrated to /var/lib/irlume"
+                        elif [[ -L "$dst" || ! -f "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file $rel conflicts with non-regular /var/lib/irlume/$rel"
+                        elif [[ ! -r "$dst" ]]; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file /var/lib/irlume/$rel is not readable"
+                        elif ! cmp -s "$entry" "$dst"; then
+                            [[ -n "$first_conflict_reason" ]] || first_conflict_reason="state file $rel differs from /var/lib/irlume/$rel"
+                        fi
+                    else
+                        [[ -n "$first_conflict_reason" ]] || first_conflict_reason="non-regular entry $rel in legacy state directory"
+                    fi
+                done < "$legacy_list"
+                if [[ -n "$first_conflict_reason" ]]; then
+                    print_conflict_refusal "$existing_state_dir" "$first_conflict_reason"
+                elif [[ -n "$first_missing_reason" ]]; then
+                    print_migration_refusal "$existing_state_dir" "$first_missing_reason"
+                fi
+            fi
+        fi
     fi
 fi
+
+if [[ -n "$dropin_state_dir" && "$dropin_state_dir" != "/var/lib/irlume" ]]; then
+    cat >&2 <<EOF
+refusing to switch IRLUME_STATE_DIR: systemd drop-in
+  $DROPIN_EFFECTIVE_SOURCE
+overrides IRLUME_STATE_DIR to $dropin_state_dir, so systemd would re-apply that
+override over the new /etc/systemd/system/irlumed.service on restart.
+
+Remove or update that drop-in before re-running scripts/install-host.sh.
+EOF
+    exit 1
+fi
+
+# Stage a regular file via a temp file inside the destination directory and
+# atomic rename so reinstalling with an in-place or hardlinked source (e.g.
+# --ort /usr/local/share/irlume/onnxruntime/libonnxruntime.so) never unlinks
+# its own input before copying.
+stage_regular_file() {
+    local src="$1" dst="$2" dst_dir tmp
+    if [[ ! -L "$dst" && -d "$dst" ]]; then
+        echo "refusing unexpected directory at $dst" >&2
+        exit 1
+    fi
+    dst_dir="$(dirname "$dst")"
+    tmp="$(mktemp "$dst_dir/.irlume-stage.XXXXXX")"
+    TEMP_FILES+=("$tmp")
+    cp -- "$src" "$tmp"
+    chmod 0644 "$tmp"
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        chown root:root "$tmp"
+    fi
+    mv -fT -- "$tmp" "$dst"
+    unset 'TEMP_FILES[${#TEMP_FILES[@]}-1]'
+}
 
 # Stage ONNX Runtime and model weights into root-owned 0755/0644 storage under
 # /usr/local/share/irlume so the root daemon never loads from a user-writable
@@ -136,28 +680,10 @@ for dest_dir in /usr/local/share/irlume /usr/local/share/irlume/onnxruntime /usr
 done
 
 INSTALLED_ORT="/usr/local/share/irlume/onnxruntime/libonnxruntime.so"
-if [[ ! -L "$INSTALLED_ORT" && -d "$INSTALLED_ORT" ]]; then
-    echo "refusing unexpected directory at $INSTALLED_ORT" >&2
-    exit 1
-fi
-rm -f "$INSTALLED_ORT"
-if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-    install -m0644 -o root -g root "$ORT" "$INSTALLED_ORT"
-else
-    install -m0644 "$ORT" "$INSTALLED_ORT"
-fi
+stage_regular_file "$ORT" "$INSTALLED_ORT"
 if [[ -f "$ORT_COMPANION" ]]; then
     dest_companion="/usr/local/share/irlume/onnxruntime/libonnxruntime_providers_shared.so"
-    if [[ ! -L "$dest_companion" && -d "$dest_companion" ]]; then
-        echo "refusing unexpected directory at $dest_companion" >&2
-        exit 1
-    fi
-    rm -f "$dest_companion"
-    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-        install -m0644 -o root -g root "$ORT_COMPANION" "$dest_companion"
-    else
-        install -m0644 "$ORT_COMPANION" "$dest_companion"
-    fi
+    stage_regular_file "$ORT_COMPANION" "$dest_companion"
 fi
 
 INSTALL_MODELS=("${MODELS[@]}")
@@ -165,17 +691,7 @@ if [[ "$MESH_NAME" == "face_landmarks_detector.tflite" ]]; then
     INSTALL_MODELS+=("$MESH_NAME")
 fi
 for m in "${INSTALL_MODELS[@]}"; do
-    dest="/usr/local/share/irlume/models/$m"
-    if [[ ! -L "$dest" && -d "$dest" ]]; then
-        echo "refusing unexpected directory at $dest" >&2
-        exit 1
-    fi
-    rm -f "$dest"
-    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
-        install -m0644 -o root -g root "$REPO/models/$m" "$dest"
-    else
-        install -m0644 "$REPO/models/$m" "$dest"
-    fi
+    stage_regular_file "$REPO/models/$m" "/usr/local/share/irlume/models/$m"
 done
 INSTALLED_MESH="/usr/local/share/irlume/models/$MESH_NAME"
 
@@ -269,8 +785,7 @@ fi
 # Derive the source-installed daemon unit from packaging/systemd/irlumed.service
 # so it inherits every systemd hardening directive while binding ExecStart,
 # ORT_DYLIB_PATH, IRLUME_STATE_DIR and model paths to root-owned local paths.
-staged_unit="$(mktemp)"
-trap 'rm -f "${staged_unit:-}"' EXIT
+staged_unit="$WORK_DIR/irlumed.service"
 sed \
     -e 's|^ExecStart=/usr/bin/irlumed$|ExecStart=/usr/local/bin/irlumed\nEnvironment="ORT_DYLIB_PATH=/usr/local/share/irlume/onnxruntime/libonnxruntime.so"\nEnvironment="IRLUME_STATE_DIR=/var/lib/irlume"|' \
     -e "s|^Environment=\"IRLUME_MESH_MODEL=/usr/share/irlume/models/.*\"$|Environment=\"IRLUME_MESH_MODEL=$INSTALLED_MESH\"|" \
@@ -290,8 +805,6 @@ if grep -qE '(^ExecStart=/usr/bin/irlumed$|=/usr/share/irlume/models/)' "$staged
 fi
 install -Dm0644 "$staged_unit" /etc/systemd/system/irlumed.service
 install -Dm0644 "$REPO/packaging/systemd/irlumed.socket" /etc/systemd/system/irlumed.socket
-rm -f "$staged_unit"
-staged_unit=""
 
 # The private PAM view is prepared before LightDM, independently of irlumed.
 # Bind every helper command to this source installation's binary.
@@ -316,17 +829,54 @@ if systemctl is-active --quiet irlumed.service; then
 else
     systemctl enable --now irlumed.socket irlumed.service
 fi
-systemctl is-active irlumed.service
-main_pid="$(systemctl show -p MainPID --value irlumed.service 2>/dev/null || true)"
-if [[ "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
-    running_exe="$(readlink "/proc/$main_pid/exe")" || {
-        echo "failed to inspect /proc/$main_pid/exe for irlumed MainPID $main_pid" >&2
-        exit 1
-    }
-    expected_exe="$(readlink -f /usr/local/bin/irlumed)"
-    if [[ "$running_exe" != "$expected_exe" ]]; then
-        echo "irlumed MainPID $main_pid is running $running_exe, expected $expected_exe" >&2
+expected_exe="$(readlink -f /usr/local/bin/irlumed)"
+verify_max_polls=50
+verify_poll=0
+last_verify_err=""
+while :; do
+    unit_state="$(systemctl is-active irlumed.service 2>/dev/null || true)"
+    case "$unit_state" in
+        active|activating|reloading) ;;
+        *)
+            echo "irlumed.service stopped while verifying MainPID (state: ${unit_state:-unknown})" >&2
+            exit 1
+            ;;
+    esac
+    if ! main_pid="$(systemctl show -p MainPID --value irlumed.service)"; then
+        echo "failed to query irlumed.service MainPID via systemctl show" >&2
         exit 1
     fi
-fi
+    if [[ "$main_pid" == "0" ]]; then
+        last_verify_err="irlumed.service reported MainPID=0 after startup (state: $unit_state)"
+    elif [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+        echo "systemctl show returned invalid MainPID for irlumed.service: '${main_pid}'" >&2
+        exit 1
+    elif running_exe="$(readlink "/proc/$main_pid/exe" 2>/dev/null)"; then
+        if [[ "$running_exe" == "$expected_exe" ]]; then
+            if [[ "$unit_state" == "active" ]]; then
+                break
+            fi
+            last_verify_err="irlumed.service did not reach active state (state: $unit_state)"
+        else
+            case "$running_exe" in
+                */systemd-executor|*/systemd-executor" (deleted)"|*/systemd|*/systemd" (deleted)")
+                    last_verify_err="irlumed MainPID $main_pid is still running $running_exe, expected $expected_exe"
+                    ;;
+                *)
+                    echo "irlumed MainPID $main_pid is running $running_exe, expected $expected_exe" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+    else
+        last_verify_err="failed to inspect /proc/$main_pid/exe for irlumed MainPID $main_pid"
+    fi
+    verify_poll=$((verify_poll + 1))
+    if (( verify_poll >= verify_max_polls )); then
+        echo "$last_verify_err" >&2
+        exit 1
+    fi
+    sleep 0.2
+done
+printf '%s\n' "$unit_state"
 journalctl -u irlumed -n 6 --no-pager

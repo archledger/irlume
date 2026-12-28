@@ -24,6 +24,7 @@ pub mod ae_control;
 pub mod backend_enrollment;
 pub mod biopolicy;
 pub mod calib;
+pub mod changepoint;
 pub mod conformal;
 pub mod crypto;
 pub mod ek_cert;

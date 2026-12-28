@@ -20,6 +20,7 @@
 //! released only on a successful live+match, not the template itself.
 
 pub mod account;
+pub mod ae_control;
 pub mod backend_enrollment;
 pub mod biopolicy;
 pub mod calib;
@@ -47,6 +48,7 @@ pub mod template_key;
 pub mod tpm;
 pub mod tpm_credential;
 pub mod tpm_pcrlock;
+pub mod tracking;
 
 /// Fallible file-presence check using `symlink_metadata`, so dangling symlinks
 /// and metadata errors (such as `EACCES` or `ENOTDIR`) are surfaced instead of

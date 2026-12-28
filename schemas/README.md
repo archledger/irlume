@@ -96,6 +96,15 @@ right after a clean install. The set differs from the 0.19.1 one only in
 `engine_version` and `doctor`'s `model-cache` size (`949 MiB` -> `466 MiB`
 with the quantized `models-v2` ViT PAD).
 
+The `*-0.21.0.json` fixtures were captured the same way from the installed
+0.21.0 candidate (`b5ce3861`) in a disposable Ubuntu 26.10 guest with an
+emulated TPM (`swtpm 0.10.2`) right after a clean install. The set differs
+from the 0.20.0 one in `engine_version`, `version`'s additive
+`config-list-json` and `config-get-json` capabilities, `doctor`'s new
+`camera-profiles` check (`0 loaded`) and no-camera `capture-mode` wording,
+and `login-status` reflecting the guest's present unwired `sddm` and `kde`
+PAM services.
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

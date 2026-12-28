@@ -144,7 +144,7 @@ Guide: https://irlume.org/guides/howdy-migration/
 - Biopass (v2.x, C++17 + Tauri GUI, MIT): unified face and fingerprint suite with GUI, AI anti-spoofing, TPM keyring unlock, and ARM64 packages; relies on `linux-enable-ir-emitter` for IR emitters.
 - Winky (Python + GTK, MIT): Ubuntu 24.04 / Zorin GNOME+GDM only, face + peace-sign gesture for `sudo` and KeePassXC 2.8+, optional TPM template sealing, and experimental TPM-sealed login keyring unlock (upstream `main`, Dec 2026); no liveness model.
 - authFace (Rust static musl binary, ~20 MB, no daemon/D-Bus via `pam_exec.so`): purpose-built for immutable distros (Silverblue, Bazzite, Bluefin) with optional GTK4 GUI; IR-only with no PAD models or TPM keyring unlock.
-- Honest trade-offs for irlume today: x86-64 only (no ARM64 packages yet), larger ~324 to 336 MiB packages because quantized ViT RGB + AuraFace + FLIR ONNX weights ship offline, TUI + read-only KDE KCM instead of a native GTK4 GUI, and pre-1.0 solo-maintained status awaiting an external third-party audit.
+- Honest trade-offs for irlume today: x86-64 only (no ARM64 packages yet), larger ~325 to 337 MiB packages because quantized ViT RGB + AuraFace + FLIR ONNX weights ship offline, TUI + read-only KDE KCM instead of a native GTK4 GUI, and pre-1.0 solo-maintained status awaiting an external third-party audit.
 
 Full matrix: https://irlume.org/compare/
 

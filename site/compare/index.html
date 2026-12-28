@@ -268,7 +268,7 @@
                 </tr>
                 <tr>
                   <td class="td-strong">Packaging &amp; arch</td>
-                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~324 to 336 MiB packages bundling offline weights)</td>
+                  <td>x86-64 Fedora Copr, Ubuntu 26.04 PPA, universal <code class="inline-code">.deb</code> (Debian 12+, Ubuntu 22.04/24.04), Arch AUR, NixOS flake (~325 to 337 MiB packages bundling offline weights)</td>
                   <td>Ubuntu PPA, Debian <code class="inline-code">.deb</code>, Arch AUR, Fedora Copr, openSUSE; includes ARM64</td>
                   <td>APT, RPM/Copr, OSTree, openSUSE, Arch AUR, Nix, Flatpak (daemon requires AVX2)</td>
                   <td>Arch AUR (<code class="inline-code">facelock</code>, <code class="inline-code">-bin</code>, <code class="inline-code">-git</code>), Debian 13 &amp; Ubuntu 26.04 APT (<code class="inline-code">amd64</code>), Fedora Copr</td>
@@ -311,7 +311,7 @@
             <li><strong>Daemonless one-shot mode or LED-class IR illuminators:</strong> <strong>Facelock</strong> offers a daemonless one-shot mode alongside its persistent daemon, a built-in <code class="inline-code">hyprlock</code> config adapter, and direct <code class="inline-code">/sys/class/leds/</code> illuminator support (for media-controller hardware like Surface devices), trading away login keyring unlock and dual-spectrum PAD models.</li>
             <li><strong>Zero-layering immutable distros:</strong> <strong>authFace</strong> drops a ~20 MB static binary into <code class="inline-code">/usr/local</code> with no <code class="inline-code">rpm-ostree</code> package layering (trading away PAD models and TPM keyring unlock). On Fedora Silverblue, irlume currently uses a layered package install.</li>
             <li><strong>KeePassXC 2.8+ gesture unlock:</strong> <strong>Winky</strong> offers built-in peace-sign confirmation for <code class="inline-code">sudo</code> and KeePassXC on Ubuntu 24.04 / Zorin GNOME. irlume qualifies Bitwarden polkit unlock, not KeePassXC or 1Password.</li>
-            <li><strong>ARM64 hardware and smaller package footprints:</strong> irlume currently targets x86-64 Linux and ships ~324 to 336 MiB packages that bundle offline quantized PAD and recognition weights. <strong>Howdy v3.0.2</strong> and <strong>Biopass</strong> ship ARM64 packages.</li>
+            <li><strong>ARM64 hardware and smaller package footprints:</strong> irlume currently targets x86-64 Linux and ships ~325 to 337 MiB packages that bundle offline quantized PAD and recognition weights. <strong>Howdy v3.0.2</strong> and <strong>Biopass</strong> ship ARM64 packages.</li>
             <li><strong>Third-party audit status:</strong> irlume is pre-1.0, solo-maintained, and self-tested against ISO/IEC 30107-3 rather than lab-certified or externally audited.</li>
           </ul>
 

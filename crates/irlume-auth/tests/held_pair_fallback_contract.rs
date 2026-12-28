@@ -396,7 +396,7 @@ fn fresh_pair_enroll_and_non_managed_auth_allow_one_washout_retry_while_assess_p
         .find("ir.clear_retained_probe_frames()")
         .expect("fresh ir clear");
     let vit_clear = fresh
-        .find("self.vit_scores.clear()")
+        .find("self.clear_pad_vote_state()")
         .expect("fresh vit clear");
     let settle = fresh
         .find("irlume_camera::drain_pair_for_roi_settle(")
@@ -434,7 +434,7 @@ fn fresh_pair_enroll_and_non_managed_auth_allow_one_washout_retry_while_assess_p
         .find("ir.clear_retained_probe_frames()")
         .expect("managed ir clear");
     let m_vit = managed
-        .find("engine.vit_scores.clear()")
+        .find("engine.clear_pad_vote_state()")
         .expect("managed vit clear");
     let m_settle = managed
         .find("irlume_camera::drain_pair_for_roi_settle(")

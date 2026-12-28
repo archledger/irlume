@@ -120,7 +120,7 @@ struct CollectionState<'a> {
 
 impl<'a> CollectionState<'a> {
     fn new(engine: &'a mut Engine) -> Self {
-        engine.vit_scores.clear();
+        engine.clear_pad_vote_state();
         engine.last_attempt_facts = AttemptFacts::default();
         engine.last_sample_brightness = None;
         Self {
@@ -132,7 +132,7 @@ impl<'a> CollectionState<'a> {
 
 impl Drop for CollectionState<'_> {
     fn drop(&mut self) {
-        self.engine.vit_scores.clear();
+        self.engine.clear_pad_vote_state();
         self.engine.last_sample_brightness = None;
         if !self.retain_facts {
             self.engine.last_attempt_facts = AttemptFacts::default();
@@ -733,6 +733,8 @@ pub(super) struct SpeculativeIdentityResult {
     pub(super) rgb_norm_bbox: [f32; 4],
     pub(super) ir_norm_bbox: [f32; 4],
     pub(super) outcome: irlume_common::Result<(irlume_vision::Embedding, Vec<f32>)>,
+    pub(super) rgb_pre_norm: Option<f32>,
+    pub(super) ir_pre_norm: Option<f32>,
     pub(super) elapsed_us: u64,
 }
 
@@ -822,6 +824,8 @@ pub(super) fn run_speculative_pair_identity(
         rgb_norm_bbox,
         ir_norm_bbox,
     } = candidate;
+    let mut rgb_pre_norm = None;
+    let mut ir_pre_norm = None;
     let outcome = (|| {
         active.check()?;
         let rgb_view = align::RgbView {
@@ -838,13 +842,16 @@ pub(super) fn run_speculative_pair_identity(
         };
         let ir_chip = align::align_to_arcface(&ir_view, &ir_image.face.landmarks)?;
         active.check()?;
-        let (rgb_emb, raw_ir) = emb.embed_pair_with_rgb_tta(&rgb_chip, &ir_chip)?;
+        let (rgb_emb, rgb_norm, raw_ir, ir_norm) =
+            emb.embed_pair_with_rgb_tta_with_norms(&rgb_chip, &ir_chip)?;
         active.check()?;
         let ir_emb = match ir_adapter {
             Some(adapter) => adapter.apply(&raw_ir)?,
             None => raw_ir.to_vec(),
         };
         active.check()?;
+        rgb_pre_norm = Some(rgb_norm);
+        ir_pre_norm = Some(ir_norm);
         Ok((rgb_emb, ir_emb))
     })();
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -852,6 +859,8 @@ pub(super) fn run_speculative_pair_identity(
         rgb_norm_bbox,
         ir_norm_bbox,
         outcome,
+        rgb_pre_norm,
+        ir_pre_norm,
         elapsed_us,
     }
 }
@@ -1240,7 +1249,7 @@ impl Engine {
                         presence_retries += 1;
                         *exposure_retries_used += 1;
                         pending_samples = 0;
-                        state.engine.vit_scores.clear();
+                        state.engine.clear_pad_vote_state();
                         on_ae_oscillation_reset(state.engine, pair);
                         let sigma = brightness_tracker.max_sigma().unwrap_or(0.0);
                         brightness_tracker.clear();
@@ -1302,7 +1311,7 @@ impl Engine {
             }
             if let Some(retry_kind) = held_pair_presence_retry_kind(&prepared) {
                 // ADR-0013: retire partial votes before another presentation.
-                state.engine.vit_scores.clear();
+                state.engine.clear_pad_vote_state();
                 pending_samples = 0;
                 let mut remaining = deadline.saturating_duration_since(now());
                 if presence_retries >= MAX_HELD_PRESENCE_RETRIES
@@ -1374,7 +1383,7 @@ impl Engine {
                                     boost.clear();
                                 }
                             }
-                            state.engine.vit_scores.clear();
+                            state.engine.clear_pad_vote_state();
                         }
                         state.engine.check_request_active()?;
                         remaining = deadline.saturating_duration_since(post_settle_now);
@@ -1669,12 +1678,12 @@ impl Engine {
                 )
             }
             Err(CapturePathError::ConcurrentPair(error)) => {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 *held_pair_failed = true;
                 Err(error)
             }
             Err(CapturePathError::Other(error)) => {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 Err(error)
             }
         };
@@ -1920,7 +1929,7 @@ impl Engine {
                                 clear_guidance();
                                 rgb.clear_retained_probe_frames();
                                 ir.clear_retained_probe_frames();
-                                engine.vit_scores.clear();
+                                engine.clear_pad_vote_state();
                                 *speculative_candidate = None;
                                 tracked_roi.clear();
                                 let settle_deadline = Instant::now() + settle_cap;
@@ -1951,7 +1960,7 @@ impl Engine {
                             clear_guidance();
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
-                            engine.vit_scores.clear();
+                            engine.clear_pad_vote_state();
                             *speculative_candidate = None;
                             tracked_roi.clear();
                             ir.refresh_pending_roi_settle_bbox(washout.norm_bbox);
@@ -1973,7 +1982,7 @@ impl Engine {
                     |engine, (rgb, ir, speculative_candidate, tracked_roi)| {
                         rgb.clear_retained_probe_frames();
                         ir.clear_retained_probe_frames();
-                        engine.vit_scores.clear();
+                        engine.clear_pad_vote_state();
                         *speculative_candidate = None;
                         tracked_roi.clear();
                     },

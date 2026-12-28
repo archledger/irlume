@@ -984,7 +984,7 @@ impl Drop for CameraRequestScope<'_> {
             // The PAD vote ring and capture-setup timer are request-local; a
             // finished request must not leave them for the next one, which a
             // split diagnostic refuses as pending state.
-            self.engine.vit_scores.clear();
+            self.engine.clear_pad_vote_state();
             self.engine.capture_setup_started = None;
             if !keep {
                 self.engine.rgb_dev = rgb;

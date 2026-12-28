@@ -209,7 +209,7 @@ impl Engine {
     ) -> irlume_common::Result<Vec<CapturedScan>> {
         observer.check()?;
         // One PAD vote ring per capture loop, as on the ordinary route.
-        self.vit_scores.clear();
+        self.clear_pad_vote_state();
         // Asked to yield before the first frame: do not even lease the pair.
         if self.should_stop() {
             return Err(irlume_common::Error::Preempted(

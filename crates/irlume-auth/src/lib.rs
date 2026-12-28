@@ -158,6 +158,17 @@ pub struct Engine {
     /// the start of each authentication (`authenticate_for`), because voting
     /// across requests would mix presentations.
     vit_scores: Vec<f32>,
+    /// Synchronized request-local Phase 3 sequential shadow e-process state,
+    /// always cleared alongside `vit_scores` via [`Engine::clear_pad_vote_state`].
+    phase3_shadow_state: SequentialShadowState,
+    /// Strictly in-memory Phase 3 shadow telemetry from the most recent
+    /// qualified authentication evaluation when `IRLUME_PHASE3_SHADOW_TELEMETRY`
+    /// is enabled. Never serialized or exposed over IPC.
+    last_phase3_telemetry: Option<Phase3ShadowTelemetry>,
+    /// Optional in-memory cross-session 4-channel Conditional CTM drift monitor
+    /// (evaluated at most once per completed authentication session; never
+    /// auto-mutates templates or loosens thresholds per ADR-0017).
+    phase3_drift_guardrail: Option<irlume_core::conformal::ParallelDriftGuardrail>,
     /// Shipped IR PAD cue (`flir.onnx`, ADR-0013, default-on with the
     /// daemon's password-only switch): the FLIR classifier at its measured 0.9
     /// threshold, lit-phase IR frames, DENY-ONLY. This is the same weights
@@ -407,6 +418,20 @@ pub struct Assessment {
     /// Never serialized, never logged with biometric data, and never gates any
     /// authentication or enrollment decision.
     pub phase2_telemetry: Option<Phase2ShadowTelemetry>,
+    /// Raw pre-normalization AuraFace RGB embedding L2 norm (mean of original
+    /// and horizontal-flip TTA norms), populated strictly in memory when RGB
+    /// identity inference runs. Never serialized and never gates PR 3A verdicts.
+    pub rgb_pre_norm: Option<f32>,
+    /// Raw pre-normalization AuraFace IR embedding L2 norm, populated strictly
+    /// in memory when IR identity inference runs. Never serialized and never
+    /// gates PR 3A verdicts.
+    pub ir_pre_norm: Option<f32>,
+    /// Strictly in-memory Phase 3 calibrated LLR, PSDA, sequential e-process,
+    /// and conformal drift shadow telemetry populated during qualified
+    /// authentication evaluation when `IRLUME_PHASE3_SHADOW_TELEMETRY` is
+    /// enabled. Never serialized, never persisted, and never gates live
+    /// authentication or enrollment decisions in PR 3A.
+    pub phase3_telemetry: Option<Phase3ShadowTelemetry>,
 }
 
 /// Scalar-only, non-serialized Phase 2 near-field 3D-mesh photometry summary
@@ -524,6 +549,203 @@ pub struct Phase2ShadowTelemetry {
     pub stereo_bulk_disparity_px: Option<f32>,
     pub stereo_relief: Option<Phase2StereoReliefSummary>,
     pub flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+}
+
+/// Strictly in-memory, scalar-only Phase 3 shadow telemetry summaries attached
+/// to [`Assessment::phase3_telemetry`] and [`Engine::last_phase3_telemetry`].
+///
+/// Never serialized, never persisted, never sent over IPC, and never contains
+/// raw vectors, landmarks, usernames, or profile names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Phase3ShadowTelemetry {
+    /// Calibrated RGB PSDA log-likelihood ratio when an RGB probe and
+    /// compatible RGB enrollment gallery were available.
+    pub psda_rgb_llr: Option<f64>,
+    /// Calibrated IR PSDA log-likelihood ratio when an IR probe and compatible
+    /// IR enrollment gallery were available.
+    pub psda_ir_llr: Option<f64>,
+    /// Calibrated cross-spectral `SO(512)` IR-to-RGB PSDA log-likelihood ratio
+    /// when a valid isometric calibration and RGB gallery were available.
+    pub psda_cross_llr: Option<f64>,
+    /// Stage-2A fused identity LLR (with hard `sequential_posture()`
+    /// non-compensation blocking RGB+IR additive blending).
+    pub fused_id_llr: f64,
+    /// Stage-2B fused multi-physics PAD LLR from active-set NNLS QP weights.
+    pub fused_pad_llr: f64,
+    /// Exact 3-class Bayes Soft-Min Veto margin (`> 0.0` required for accept).
+    pub three_class_margin: f64,
+    /// Deterministic 8-step precedence decision of the outer 3-class gate.
+    pub gate_decision: irlume_core::llr_fusion::ThreeClassDecision,
+    /// Whether observed PAD cues passed the hardware-attested coverage quorum.
+    pub pad_coverage_ok: bool,
+    /// Whether any attested PAD cue reported a runtime capture anomaly.
+    pub pad_runtime_anomaly: bool,
+    /// Current `RI+AR(1)` Kalman identity test martingale log e-value.
+    pub ri_id_log_e: f64,
+    /// Current Composite-Null `RI+AR(1)` Profile-Null UI PAD log e-value.
+    pub ui_pad_log_e: f64,
+    /// Current fixed-horizon-budget Vovk-Wang bounded PAD log e-value.
+    pub avg_bounded_pad_log_e: f64,
+    /// 1-based PAD vote index where the reverse spoof e-process first crossed
+    /// the early-deny boundary, if triggered in this presentation window.
+    pub spoof_early_deny_vote: Option<u32>,
+    /// Current 4-channel Conditional CTM drift log e-value when a drift monitor
+    /// is attached in memory.
+    pub ctm_merged_log_e: Option<f64>,
+    /// Whether the Conditional CTM drift guardrail raised a fail-closed alert.
+    pub ctm_alert: bool,
+}
+
+const PHASE3_SHADOW_ENROLL_W: f64 = 200.0;
+const PHASE3_SHADOW_DEND_SPLIT_COS: f64 = 0.25;
+const PHASE3_SHADOW_TAU_ID: f64 = 4.0;
+const PHASE3_SHADOW_ALPHA_ACCEPT: f64 = 0.01;
+const PHASE3_SHADOW_ALPHA_EARLY_DENY: f64 = 0.25;
+const PHASE3_PSDA_ACCOUNT_SLOTS: usize =
+    irlume_core::storage::MAX_PROFILES * irlume_core::psda::PSDA_MAX_MODES;
+
+/// Request-local Phase 3 sequential e-process shadow state synchronized with
+/// `Engine::vit_scores` through [`Engine::clear_pad_vote_state`].
+#[derive(Clone, Debug)]
+struct SequentialShadowState {
+    ri_id: Option<irlume_core::martingale::RiAr1IdentityMartingale>,
+    ui_pad: Option<irlume_core::martingale::ProfileNullAr1PadEProcess>,
+    avg_bounded_pad: Option<irlume_core::martingale::FrameAveragedBoundedEProcess>,
+    reverse_spoof_pad: Option<irlume_core::martingale::FrameAveragedBoundedEProcess>,
+    spoof_early_deny_vote: Option<u32>,
+    frames_seen: u32,
+}
+
+impl Default for SequentialShadowState {
+    fn default() -> Self {
+        let t_max = u32::try_from(VIT_PAD_VOTE_N).unwrap_or(5);
+        Self {
+            ri_id: irlume_core::martingale::RiAr1IdentityMartingale::new(
+                -2.0, 4.0, 1.0, 2.0, 0.80, 12.0,
+            ),
+            ui_pad: irlume_core::martingale::ProfileNullAr1PadEProcess::new(
+                0.0,
+                3.0,
+                1.5,
+                2.0,
+                1.0,
+                8.0,
+                [0.2, 0.6, 0.9],
+            ),
+            avg_bounded_pad: irlume_core::martingale::FrameAveragedBoundedEProcess::new(
+                0.40,
+                0.75 / 0.40,
+                t_max,
+            ),
+            reverse_spoof_pad: irlume_core::martingale::FrameAveragedBoundedEProcess::new(
+                0.10,
+                0.75 / 0.10,
+                t_max,
+            ),
+            spoof_early_deny_vote: None,
+            frames_seen: 0,
+        }
+    }
+}
+
+impl SequentialShadowState {
+    fn reset(&mut self) {
+        if let Some(ri) = &mut self.ri_id {
+            ri.reset();
+        }
+        if let Some(ui) = &mut self.ui_pad {
+            ui.reset();
+        }
+        if let Some(avg) = &mut self.avg_bounded_pad {
+            avg.reset();
+        }
+        if let Some(rev) = &mut self.reverse_spoof_pad {
+            rev.reset();
+        }
+        self.spoof_early_deny_vote = None;
+        self.frames_seen = 0;
+    }
+
+    fn observe_pad_vote(&mut self, p_live: f64) {
+        if !p_live.is_finite() || !(0.0..=1.0).contains(&p_live) {
+            return;
+        }
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        if let Some(cal) = irlume_core::llr_fusion::BetaCalibrator::new(1.5, 1.5, 0.0) {
+            if let Some(pad_llr) = cal.evaluate(p_live) {
+                if let Some(ui) = &mut self.ui_pad {
+                    let _ = ui.update(pad_llr);
+                }
+            }
+        }
+        let log_e_accept = match &mut self.avg_bounded_pad {
+            Some(avg) => avg.update(p_live).unwrap_or(f64::NEG_INFINITY),
+            None => f64::NEG_INFINITY,
+        };
+        let p_fake = (1.0 - p_live).clamp(0.0, 1.0);
+        if let Some(rev) = &mut self.reverse_spoof_pad {
+            if let Some(log_e_deny) = rev.update(p_fake) {
+                let t_max = u32::try_from(VIT_PAD_VOTE_N).unwrap_or(5);
+                let stop = irlume_core::martingale::evaluate_non_closing_ville(
+                    log_e_accept,
+                    PHASE3_SHADOW_ALPHA_ACCEPT,
+                    Some(log_e_deny),
+                    Some(PHASE3_SHADOW_ALPHA_EARLY_DENY),
+                    self.frames_seen(),
+                    t_max,
+                );
+                if stop == irlume_core::martingale::SequentialStopDecision::EarlyDenySpoof
+                    && self.spoof_early_deny_vote.is_none()
+                {
+                    self.spoof_early_deny_vote = Some(self.frames_seen());
+                }
+            }
+        }
+    }
+
+    fn observe_id_llr(&mut self, llr_id: f64) {
+        if let Some(ri) = &mut self.ri_id {
+            let _ = ri.update(llr_id);
+        }
+    }
+
+    fn frames_seen(&self) -> u32 {
+        self.frames_seen
+    }
+
+    fn ri_id_log_e(&self) -> f64 {
+        self.ri_id.as_ref().map_or(0.0, |ri| ri.log_e())
+    }
+
+    fn ui_pad_log_e(&self) -> f64 {
+        self.ui_pad.as_ref().map_or(0.0, |ui| ui.log_e())
+    }
+
+    fn avg_bounded_pad_log_e(&self) -> f64 {
+        match &self.avg_bounded_pad {
+            Some(avg) if avg.frames() > 0 => avg.log_e(),
+            _ => 0.0,
+        }
+    }
+
+    fn spoof_early_deny_vote(&self) -> Option<u32> {
+        self.spoof_early_deny_vote
+    }
+}
+
+/// Returns `true` when Phase 3 in-memory shadow telemetry is enabled via
+/// `IRLUME_PHASE3_SHADOW_TELEMETRY` (`1`, `true`, `yes`, or `on`,
+/// case-insensitive; disabled by default).
+#[must_use]
+pub fn phase3_shadow_telemetry_enabled() -> bool {
+    std::env::var("IRLUME_PHASE3_SHADOW_TELEMETRY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -686,6 +908,309 @@ fn format_phase2_telemetry_log(telemetry: &Phase2ShadowTelemetry) -> String {
     format!(
         "phase2(shadow): rad=[{rad}] phot=[{phot}] xspec=[{xspec}] bulk_px={bulk} relief=[{relief}] fc=[{fc}]"
     )
+}
+
+fn fmt_phase3_f64(val: f64) -> String {
+    if !val.is_finite() {
+        if val.is_infinite() {
+            return if val.is_sign_negative() {
+                "-inf".into()
+            } else {
+                "+inf".into()
+            };
+        }
+        return "nan".into();
+    }
+    if val.abs() >= 1e6 {
+        format!("{val:.2e}")
+    } else {
+        format!("{val:.3}")
+    }
+}
+
+fn fmt_phase3_opt_f64(val: Option<f64>) -> String {
+    val.map_or_else(|| "n/a".into(), fmt_phase3_f64)
+}
+
+/// Formats a compact, `ADR-0008`-compliant debug log line for
+/// [`Phase3ShadowTelemetry`].
+///
+/// Always starts with `"phase3(shadow): "`, routes `gate_decision` strictly
+/// through [`irlume_core::llr_fusion::ThreeClassDecision::log_tag`], stays
+/// under 384 characters, and never emits raw vectors, landmarks, usernames,
+/// profile names, or forbidden biometric measurement words.
+#[must_use]
+pub fn format_phase3_telemetry_log(telemetry: &Phase3ShadowTelemetry) -> String {
+    let deny_v = telemetry
+        .spoof_early_deny_vote
+        .map_or_else(|| "n/a".into(), |v| v.to_string());
+    format!(
+        "phase3(shadow): psda_r={} psda_i={} psda_x={} llr_id={} llr_pad={} margin={} gate={} cov={} anom={} e_id={} e_pad={} e_avg={} deny_v={} ctm={} alert={}",
+        fmt_phase3_opt_f64(telemetry.psda_rgb_llr),
+        fmt_phase3_opt_f64(telemetry.psda_ir_llr),
+        fmt_phase3_opt_f64(telemetry.psda_cross_llr),
+        fmt_phase3_f64(telemetry.fused_id_llr),
+        fmt_phase3_f64(telemetry.fused_pad_llr),
+        fmt_phase3_f64(telemetry.three_class_margin),
+        telemetry.gate_decision.log_tag(),
+        u8::from(telemetry.pad_coverage_ok),
+        u8::from(telemetry.pad_runtime_anomaly),
+        fmt_phase3_f64(telemetry.ri_id_log_e),
+        fmt_phase3_f64(telemetry.ui_pad_log_e),
+        fmt_phase3_f64(telemetry.avg_bounded_pad_log_e),
+        deny_v,
+        fmt_phase3_opt_f64(telemetry.ctm_merged_log_e),
+        u8::from(telemetry.ctm_alert),
+    )
+}
+
+fn quantize_probe_q15_512(probe: &[f32; irlume_core::psda::PSDA_EMBED_DIM]) -> Option<[i16; 512]> {
+    let q = align::quantize_q15(probe)?;
+    <[i16; 512]>::try_from(q.0.as_slice()).ok()
+}
+
+fn score_psda_galleries_q15(
+    params: &irlume_core::psda::PsdaModelParams,
+    galleries: &[irlume_core::psda::PsdaProfileGallery],
+    probe_unit: &[f32; irlume_core::psda::PSDA_EMBED_DIM],
+    probe_w: f64,
+) -> Option<f64> {
+    if galleries.is_empty() {
+        return None;
+    }
+    let probe_q15 = quantize_probe_q15_512(probe_unit)?;
+    let probe_mu0_dot_t = if params.prior_b > 0.0 {
+        let mu0 = params.prior_mu0.as_ref()?;
+        mu0.iter()
+            .zip(probe_unit.iter())
+            .map(|(&m, &t)| f64::from(m) * f64::from(t))
+            .sum::<f64>()
+            .clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut profile_llrs: Vec<f64> = Vec::with_capacity(galleries.len());
+    for chunk in galleries.chunks(irlume_core::storage::MAX_PROFILES) {
+        let mut slot_dirs = [[0.0f32; 512]; PHASE3_PSDA_ACCOUNT_SLOTS];
+        let mut slot_active = [false; PHASE3_PSDA_ACCOUNT_SLOTS];
+        for (p_idx, gallery) in chunk.iter().enumerate() {
+            let base = p_idx * irlume_core::psda::PSDA_MAX_MODES;
+            for (m_idx, mode) in gallery.modes.iter().enumerate() {
+                if mode.active {
+                    slot_dirs[base + m_idx] = mode.unit_dir;
+                    slot_active[base + m_idx] = true;
+                }
+            }
+        }
+        let bank = align::Q15PsdaSlotBank::<PHASE3_PSDA_ACCOUNT_SLOTS>::from_unit_slots(
+            &slot_dirs,
+            &slot_active,
+        )?;
+        let dots_q30 = align::ct_psda_dots_q30(&bank, &probe_q15);
+        drop(bank);
+
+        let inv_q30 = 1.0 / (align::Q30_SCALE as f64);
+        for (p_idx, gallery) in chunk.iter().enumerate() {
+            let base = p_idx * irlume_core::psda::PSDA_MAX_MODES;
+            let mut mode_cosines = [0.0f64; irlume_core::psda::PSDA_MAX_MODES];
+            for (m_idx, cos_slot) in mode_cosines.iter_mut().enumerate() {
+                *cos_slot = (dots_q30[base + m_idx] as f64) * inv_q30;
+            }
+            if let Some(llr) = irlume_core::psda::psda_profile_calibrated_llr_from_cosines(
+                params,
+                gallery,
+                &mode_cosines,
+                probe_w,
+                probe_mu0_dot_t,
+            ) {
+                profile_llrs.push(llr);
+            }
+        }
+    }
+    irlume_core::psda::psda_account_llr(&profile_llrs, false)
+}
+
+fn map_pad_evidence_to_cue(
+    evidence: PadEvidence,
+    available_on_hw: bool,
+    cal: Option<irlume_core::llr_fusion::BetaCalibrator>,
+) -> irlume_core::llr_fusion::CueObservation {
+    use irlume_core::llr_fusion::{p_live_from_p_fake, CueAbsenceReason, CueObservation};
+
+    if !available_on_hw {
+        return CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent);
+    }
+    match evidence {
+        PadEvidence::Score(p_fake) => match p_live_from_p_fake(f64::from(p_fake)) {
+            CueObservation::Observed(p_live) => match cal.and_then(|c| c.evaluate(p_live)) {
+                Some(llr) => CueObservation::Observed(llr),
+                None => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+            },
+            CueObservation::Absent(reason) => CueObservation::Absent(reason),
+        },
+        PadEvidence::InferenceFailed => {
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+        }
+        PadEvidence::Unavailable | PadEvidence::Pending | PadEvidence::NotApplicable => {
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain)
+        }
+    }
+}
+
+fn phase3_pad_cues_from_assessment(
+    a: &Assessment,
+    ir_available: bool,
+) -> [irlume_core::llr_fusion::CueObservation; irlume_core::llr_fusion::PAD_CUE_COUNT] {
+    use irlume_core::llr_fusion::{
+        AffineCalibrator, BetaCalibrator, CueAbsenceReason, CueObservation, PadCueKind,
+        PAD_CUE_COUNT,
+    };
+    use irlume_vision::photometry::MeshPhotometryAbstainReason;
+    use irlume_vision::radiometry::PhotometryAbstainReason;
+    use irlume_vision::stereo::StereoAbstainReason;
+
+    let mut cues = [CueObservation::Absent(CueAbsenceReason::BenignAbstain); PAD_CUE_COUNT];
+    let rad_cal = AffineCalibrator::new(4.0, -1.0);
+    let phot_cal = AffineCalibrator::new(6.0, 0.0);
+    let stereo_cal = AffineCalibrator::new(1.5, -1.5);
+    let passive_cal = BetaCalibrator::new(1.5, 1.5, 0.0);
+
+    let flat_cross_washout = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| t.flat_cross)
+        .is_some_and(|fc| fc.tight_washout_flagged);
+
+    cues[PadCueKind::Radiometry.index()] = if !ir_available {
+        CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent)
+    } else if flat_cross_washout {
+        CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+    } else if let Some(rad) = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| t.radiometry.as_ref())
+    {
+        if rad.emissive_display_anomaly {
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+        } else {
+            match rad.abstain_reason {
+                None => match rad_cal.and_then(|c| c.evaluate(f64::from(rad.strobe_cov_slope))) {
+                    Some(llr) => CueObservation::Observed(llr),
+                    None => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+                },
+                Some(
+                    PhotometryAbstainReason::ExcessSaturation
+                    | PhotometryAbstainReason::SunlightWashoutLowSnr
+                    | PhotometryAbstainReason::Grey16ZeroShiftClamp
+                    | PhotometryAbstainReason::MissingOrInvertedStrobe
+                    | PhotometryAbstainReason::InvalidTimestamps
+                    | PhotometryAbstainReason::InvalidInput,
+                ) => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+                Some(
+                    PhotometryAbstainReason::ExposureTransient
+                    | PhotometryAbstainReason::InsufficientValidSupport,
+                ) => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            }
+        }
+    } else {
+        CueObservation::Absent(CueAbsenceReason::BenignAbstain)
+    };
+
+    cues[PadCueKind::Photometry.index()] = if !ir_available {
+        CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent)
+    } else if let Some(phot) = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| t.photometry.as_ref())
+    {
+        match phot.abstain_reason {
+            None => match phot.delta_r2_quad {
+                Some(dr2) => match phot_cal.and_then(|c| c.evaluate(f64::from(dr2))) {
+                    Some(llr) => CueObservation::Observed(llr),
+                    None => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+                },
+                None => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            },
+            Some(
+                MeshPhotometryAbstainReason::InvalidInput
+                | MeshPhotometryAbstainReason::RadiometryAbstained(
+                    PhotometryAbstainReason::ExcessSaturation
+                    | PhotometryAbstainReason::SunlightWashoutLowSnr
+                    | PhotometryAbstainReason::Grey16ZeroShiftClamp
+                    | PhotometryAbstainReason::InvalidInput,
+                ),
+            ) => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+            Some(_) => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        }
+    } else {
+        CueObservation::Absent(CueAbsenceReason::BenignAbstain)
+    };
+
+    cues[PadCueKind::Stereo.index()] = if !ir_available {
+        CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent)
+    } else if let Some(stereo) = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| t.stereo_relief.as_ref())
+    {
+        match stereo.abstain_reason {
+            None => match stereo.s_relief {
+                Some(s_rel) => match stereo_cal.and_then(|c| c.evaluate(s_rel)) {
+                    Some(llr) => CueObservation::Observed(llr),
+                    None => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+                },
+                None => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            },
+            Some(StereoAbstainReason::InvalidInput) => {
+                CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+            }
+            Some(_) => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        }
+    } else {
+        CueObservation::Absent(CueAbsenceReason::BenignAbstain)
+    };
+
+    cues[PadCueKind::FlirIrPad.index()] =
+        map_pad_evidence_to_cue(a.ir_pad, ir_available, passive_cal);
+    cues[PadCueKind::RgbVitOrMoire.index()] = map_pad_evidence_to_cue(a.rgb_pad, true, passive_cal);
+
+    cues
+}
+
+fn phase3_ctm_channels_from_assessment(
+    a: &Assessment,
+    fused_pad_llr: f64,
+) -> [Option<f64>; irlume_core::conformal::CTM_CHANNEL_COUNT] {
+    let ch0_snr_or_sat = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| t.radiometry.as_ref())
+        .map(|r| f64::from(r.emva_snr_est))
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            a.signals
+                .ir_saturated_frac
+                .map(f64::from)
+                .filter(|v| v.is_finite())
+        });
+    let ch1_relief = a
+        .phase2_telemetry
+        .as_ref()
+        .and_then(|t| {
+            t.photometry
+                .as_ref()
+                .and_then(|p| p.delta_r2_quad.map(f64::from))
+                .or_else(|| t.stereo_relief.as_ref().and_then(|s| s.s_relief))
+        })
+        .filter(|v| v.is_finite());
+    let ch2_pad = fused_pad_llr.is_finite().then_some(fused_pad_llr);
+    let ch3_norm = a
+        .rgb_pre_norm
+        .or(a.ir_pre_norm)
+        .map(f64::from)
+        .filter(|v| v.is_finite());
+    [ch0_snr_or_sat, ch1_relief, ch2_pad, ch3_norm]
 }
 
 fn ir_timestamp_source_id(source: irlume_camera::frame_provenance::TimestampSource) -> u8 {
@@ -1148,7 +1673,7 @@ impl Drop for SplitDiagnosticState<'_> {
     fn drop(&mut self) {
         // Admission required empty/unprepared state. Only this diagnostic's
         // votes and setup accounting can exist here, even during unwinding.
-        self.engine.vit_scores.clear();
+        self.engine.clear_pad_vote_state();
         self.engine.capture_setup_started = None;
     }
 }
@@ -6877,6 +7402,9 @@ impl Engine {
             blaze: None,
             vit_pad: None,
             vit_scores: Vec::new(),
+            phase3_shadow_state: SequentialShadowState::default(),
+            last_phase3_telemetry: None,
+            phase3_drift_guardrail: None,
             pad_ir: None,
             gate: LivenessGate::new(),
             rgb_dev: irlume_camera::DEFAULT_RGB_DEVICE.into(),
@@ -7130,7 +7658,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|signal| signal())
         {
-            self.vit_scores.clear();
+            self.clear_pad_vote_state();
             self.last_attempt_situation = None;
             return Err(irlume_common::Error::Preempted(
                 "authentication cancelled".into(),
@@ -7143,14 +7671,14 @@ impl Engine {
         self.check_request_cancelled()?;
         // RGB identification also yields to a waiting login and has its own budget.
         if let Some(Err(error)) = self.identification_control.as_ref().map(|c| c.check()) {
-            self.vit_scores.clear();
+            self.clear_pad_vote_state();
             return Err(error);
         }
         if self
             .authentication_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
-            self.vit_scores.clear();
+            self.clear_pad_vote_state();
             self.last_attempt_situation = Some(AttemptSituation::TimedOut);
             return Err(irlume_common::Error::DeadlineExpired);
         }
@@ -7216,7 +7744,7 @@ impl Engine {
                 .authentication_deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
             }
             Ok(())
         } else {
@@ -7767,18 +8295,331 @@ impl Engine {
         }
     }
 
+    /// Reset the request-local ViT PAD vote ring and synchronized Phase 3
+    /// sequential shadow state together.
+    pub(crate) fn clear_pad_vote_state(&mut self) {
+        self.vit_scores.clear();
+        self.phase3_shadow_state.reset();
+    }
+
+    /// Read-only accessor for the strictly in-memory Phase 3 shadow telemetry
+    /// computed on the most recent qualified authentication evaluation.
+    #[must_use]
+    pub fn last_phase3_telemetry(&self) -> Option<&Phase3ShadowTelemetry> {
+        self.last_phase3_telemetry.as_ref()
+    }
+
+    /// Attach or clear an optional in-memory cross-session 4-channel
+    /// Conditional CTM drift guardrail for Phase 3 shadow monitoring.
+    ///
+    /// Strictly in memory: never persists reference pools, never mutates
+    /// templates, and never loosens live thresholds (`ADR-0017`).
+    pub fn set_phase3_drift_guardrail(
+        &mut self,
+        guardrail: Option<irlume_core::conformal::ParallelDriftGuardrail>,
+    ) {
+        self.phase3_drift_guardrail = guardrail;
+    }
+
+    /// Evaluates strictly in-memory Phase 3 shadow telemetry (constant-time Q15
+    /// PSDA, Stage-2A identity fusion with `sequential_posture()` separation,
+    /// Stage-2B active-set NNLS PAD fusion, 3-class Bayes Soft-Min Veto,
+    /// synchronized sequential e-processes, and optional 4-channel CTM drift).
+    ///
+    /// Never mutates `enr`, never emits diagnostic trace events, and never
+    /// alters live authentication verdicts in PR 3A.
+    fn evaluate_phase3_shadow(
+        &mut self,
+        enr: &irlume_core::storage::Enrollment,
+        a: &mut Assessment,
+    ) {
+        use irlume_core::llr_fusion::{
+            evaluate_three_class_gate, fuse_identity_llr, fuse_pad_llr, IdentityFusionParams,
+            PadFusionParams, PadHardwareManifest,
+        };
+        use irlume_core::psda::{
+            build_dend_profile_gallery, psda_account_llr, psda_profile_calibrated_llr_from_cosines,
+            ProbeQualityCovariates, PsdaModelParams, PsdaProfileGallery, PSDA_EMBED_DIM,
+            PSDA_MAX_MODES,
+        };
+
+        let psda_params = PsdaModelParams::default_s511_shadow();
+
+        // Build per-profile RGB and IR DEND galleries strictly in memory from `enr`.
+        let mut rgb_galleries_by_profile: Vec<Option<PsdaProfileGallery>> =
+            Vec::with_capacity(enr.profiles.len());
+        let mut rgb_galleries: Vec<PsdaProfileGallery> = Vec::with_capacity(enr.profiles.len());
+        let mut ir_galleries: Vec<PsdaProfileGallery> = Vec::with_capacity(enr.profiles.len());
+        let adapter_loaded = self.ir_adapter.is_some();
+
+        for profile in &enr.profiles {
+            let mut rgb_scans: Vec<([f32; PSDA_EMBED_DIM], f64)> = Vec::new();
+            let mut ir_scans: Vec<([f32; PSDA_EMBED_DIM], f64)> = Vec::new();
+            for scan in &profile.scans {
+                if !irlume_core::storage::recognizer_space_matches(
+                    scan.embed_space.as_deref(),
+                    &self.embed_space,
+                ) {
+                    continue;
+                }
+                if let Ok(rgb_arr) = <[f32; PSDA_EMBED_DIM]>::try_from(scan.rgb.as_slice()) {
+                    rgb_scans.push((rgb_arr, PHASE3_SHADOW_ENROLL_W));
+                }
+                if scan.ir_space.as_deref() == Some(self.ir_space.as_str()) {
+                    if let Some(ir_vec) = scan.ir.as_ref() {
+                        if ir_vec.len() == PSDA_EMBED_DIM {
+                            let normalized = if adapter_loaded {
+                                align::normalize_embedding(ir_vec)
+                            } else {
+                                Some(ir_vec.clone())
+                            };
+                            if let Some(vec_norm) = normalized {
+                                if let Ok(ir_arr) =
+                                    <[f32; PSDA_EMBED_DIM]>::try_from(vec_norm.as_slice())
+                                {
+                                    ir_scans.push((ir_arr, PHASE3_SHADOW_ENROLL_W));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let rgb_gallery =
+                build_dend_profile_gallery(&psda_params, &rgb_scans, PHASE3_SHADOW_DEND_SPLIT_COS);
+            if let Some(ref g) = rgb_gallery {
+                rgb_galleries.push(g.clone());
+            }
+            rgb_galleries_by_profile.push(rgb_gallery);
+            if let Some(g) =
+                build_dend_profile_gallery(&psda_params, &ir_scans, PHASE3_SHADOW_DEND_SPLIT_COS)
+            {
+                ir_galleries.push(g);
+            }
+        }
+
+        // Centered-OFIQ quality concentration for RGB (None OFIQ -> exact 0.0 delta).
+        let rgb_cov = ProbeQualityCovariates {
+            pre_norm: a.rgb_pre_norm,
+            ofiq_sharpness: a
+                .ofiq_quality
+                .as_ref()
+                .map(|q| (q.sharpness_lap_k3_mean / 100.0).clamp(0.0, 1.0)),
+            arcface_pose_utility: a
+                .ofiq_quality
+                .as_ref()
+                .and_then(|q| q.pose_3d.map(|p| p.arcface_pose_utility)),
+            ofiq_illumination: a
+                .ofiq_quality
+                .as_ref()
+                .map(|q| f32::from(q.illumination_uniformity_q) / 100.0),
+        };
+        let rgb_w = psda_params.quality_map.concentration(&rgb_cov);
+        let ir_cov = ProbeQualityCovariates {
+            pre_norm: a.ir_pre_norm,
+            ofiq_sharpness: None,
+            arcface_pose_utility: None,
+            ofiq_illumination: None,
+        };
+        let ir_w = psda_params.quality_map.concentration(&ir_cov);
+
+        let psda_rgb_llr = a.embedding.and_then(|rgb_probe| {
+            score_psda_galleries_q15(&psda_params, &rgb_galleries, &rgb_probe, rgb_w)
+        });
+
+        let ir_probe_arr = a.ir_embedding.as_deref().and_then(|raw_ir| {
+            if raw_ir.len() != PSDA_EMBED_DIM {
+                return None;
+            }
+            if adapter_loaded {
+                let norm = align::normalize_embedding(raw_ir)?;
+                <[f32; PSDA_EMBED_DIM]>::try_from(norm.as_slice()).ok()
+            } else {
+                <[f32; PSDA_EMBED_DIM]>::try_from(raw_ir).ok()
+            }
+        });
+
+        let psda_ir_llr = ir_probe_arr.and_then(|ir_probe| {
+            score_psda_galleries_q15(&psda_params, &ir_galleries, &ir_probe, ir_w)
+        });
+
+        // Cross-spectral SO(512) IR-to-RGB PSDA using valid stored ir_calibs_v2
+        // or in-memory fitted isometric transform (raw IR space only).
+        let psda_cross_llr = if !adapter_loaded {
+            ir_probe_arr.and_then(|ir_probe| {
+                let mut cross_llrs: Vec<f64> = Vec::new();
+                for (profile, rgb_gal_opt) in
+                    enr.profiles.iter().zip(rgb_galleries_by_profile.iter())
+                {
+                    let Some(rgb_gallery) = rgb_gal_opt else {
+                        continue;
+                    };
+                    if profile.has_untagged_ir_in(&self.embed_space) {
+                        continue;
+                    }
+                    let active_calib: Option<
+                        std::borrow::Cow<'_, irlume_core::calib::IsometricCalibration>,
+                    > = if profile.ir_calibs_v2.contains_key(&self.embed_space) {
+                        match profile.calib_v2_for(&self.embed_space) {
+                            Some(cal) if cal.is_valid(PSDA_EMBED_DIM) => {
+                                Some(std::borrow::Cow::Borrowed(cal))
+                            }
+                            _ => None,
+                        }
+                    } else if self.ir_space == irlume_core::storage::IR_RAW_SPACE {
+                        let (mut ir_rows, mut rgb_rows) = (Vec::new(), Vec::new());
+                        for scan in &profile.scans {
+                            if !irlume_core::storage::recognizer_space_matches(
+                                scan.embed_space.as_deref(),
+                                &self.embed_space,
+                            ) {
+                                continue;
+                            }
+                            if scan.ir_space.as_deref() != Some(irlume_core::storage::IR_RAW_SPACE)
+                            {
+                                continue;
+                            }
+                            let Some(ir_v) = &scan.ir else { continue };
+                            if ir_v.len() != PSDA_EMBED_DIM || scan.rgb.len() != PSDA_EMBED_DIM {
+                                continue;
+                            }
+                            ir_rows.push(ir_v.clone());
+                            rgb_rows.push(scan.rgb.clone());
+                        }
+                        irlume_core::calib::fit_isometric(&ir_rows, &rgb_rows)
+                            .map(std::borrow::Cow::Owned)
+                    } else {
+                        None
+                    };
+                    let Some(cal) = active_calib else { continue };
+                    let Some(rot_vec) = cal.apply(&ir_probe) else {
+                        continue;
+                    };
+                    let Ok(rot_arr) = <[f32; PSDA_EMBED_DIM]>::try_from(rot_vec.as_slice()) else {
+                        continue;
+                    };
+                    let Some(rot_q15) = quantize_probe_q15_512(&rot_arr) else {
+                        continue;
+                    };
+                    let mut slot_dirs = [[0.0f32; 512]; PSDA_MAX_MODES];
+                    let mut slot_active = [false; PSDA_MAX_MODES];
+                    for (m_idx, mode) in rgb_gallery.modes.iter().enumerate() {
+                        if mode.active {
+                            slot_dirs[m_idx] = mode.unit_dir;
+                            slot_active[m_idx] = true;
+                        }
+                    }
+                    let Some(bank) = align::Q15PsdaSlotBank::<PSDA_MAX_MODES>::from_unit_slots(
+                        &slot_dirs,
+                        &slot_active,
+                    ) else {
+                        continue;
+                    };
+                    let dots_q30 = align::ct_psda_dots_q30(&bank, &rot_q15);
+                    drop(bank);
+                    let inv_q30 = 1.0 / (align::Q30_SCALE as f64);
+                    let mut mode_cosines = [0.0f64; PSDA_MAX_MODES];
+                    for (m_idx, cos_slot) in mode_cosines.iter_mut().enumerate() {
+                        *cos_slot = (dots_q30[m_idx] as f64) * inv_q30;
+                    }
+                    if let Some(llr) = psda_profile_calibrated_llr_from_cosines(
+                        &psda_params,
+                        rgb_gallery,
+                        &mode_cosines,
+                        ir_w,
+                        0.0,
+                    ) {
+                        cross_llrs.push(llr);
+                    }
+                }
+                psda_account_llr(&cross_llrs, false)
+            })
+        } else {
+            None
+        };
+
+        let effective_ir_llr = psda_ir_llr.or(psda_cross_llr);
+        let rgb_quality = (rgb_w / psda_params.quality_map.w_max).clamp(0.0, 1.0);
+        let ir_quality = (ir_w / psda_params.quality_map.w_max).clamp(0.0, 1.0);
+        let id_params = IdentityFusionParams::default_shadow();
+        let fused_id_llr = fuse_identity_llr(
+            psda_rgb_llr,
+            effective_ir_llr,
+            rgb_quality,
+            ir_quality,
+            a.sequential_posture(),
+            &id_params,
+        )
+        .unwrap_or(0.0);
+
+        let pad_cues = phase3_pad_cues_from_assessment(a, self.ir_available);
+        let manifest = if self.ir_available {
+            PadHardwareManifest::secure_rgb_ir()
+        } else {
+            PadHardwareManifest::convenience_rgb_only()
+        };
+        let pad_params = PadFusionParams::default_shadow();
+        let pad_out = fuse_pad_llr(&pad_cues, &manifest, &pad_params);
+        let gate = evaluate_three_class_gate(
+            fused_id_llr,
+            PHASE3_SHADOW_TAU_ID,
+            &pad_out,
+            pad_params.tau_pad,
+        );
+
+        self.phase3_shadow_state.observe_id_llr(gate.llr_id);
+
+        let (ctm_merged_log_e, ctm_alert) = match self.phase3_drift_guardrail.as_mut() {
+            Some(guardrail) => {
+                let obs = phase3_ctm_channels_from_assessment(a, gate.llr_pad);
+                let (merged, alert) = guardrail.observe_session(obs);
+                (Some(merged), alert)
+            }
+            None => (None, false),
+        };
+
+        let telemetry = Phase3ShadowTelemetry {
+            psda_rgb_llr,
+            psda_ir_llr,
+            psda_cross_llr,
+            fused_id_llr: gate.llr_id,
+            fused_pad_llr: gate.llr_pad,
+            three_class_margin: gate.llr_margin,
+            gate_decision: gate.decision,
+            pad_coverage_ok: gate.coverage_ok,
+            pad_runtime_anomaly: gate.runtime_anomaly,
+            ri_id_log_e: self.phase3_shadow_state.ri_id_log_e(),
+            ui_pad_log_e: self.phase3_shadow_state.ui_pad_log_e(),
+            avg_bounded_pad_log_e: self.phase3_shadow_state.avg_bounded_pad_log_e(),
+            spoof_early_deny_vote: self.phase3_shadow_state.spoof_early_deny_vote(),
+            ctm_merged_log_e,
+            ctm_alert,
+        };
+        if irlume_common::dbglog::on() {
+            irlume_common::dlog!("{}", format_phase3_telemetry_log(&telemetry));
+        }
+        a.phase3_telemetry = Some(telemetry);
+        self.last_phase3_telemetry = Some(telemetry);
+    }
+
     /// A produced score is not yet a completed five-score PAD decision.
     /// Both credential and enrollment admission must wait for that decision.
     /// A break in usable evidence invalidates the partial presentation window.
     fn qualify_rgb_pad_evidence(&mut self, a: &mut Assessment) {
         match a.rgb_pad {
             PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Live => {
+                if phase3_shadow_telemetry_enabled() {
+                    if let irlume_core::llr_fusion::CueObservation::Observed(p_live) =
+                        irlume_core::llr_fusion::p_live_from_p_fake(f64::from(p))
+                    {
+                        self.phase3_shadow_state.observe_pad_vote(p_live);
+                    }
+                }
                 if self.vit_scores.len() < VIT_PAD_VOTE_N {
                     a.rgb_pad = PadEvidence::Pending;
                 }
             }
             _ => {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 if matches!(a.rgb_pad, PadEvidence::Score(p) if !p.is_finite()) {
                     a.rgb_pad = PadEvidence::InferenceFailed;
                 }
@@ -7994,7 +8835,7 @@ impl Engine {
         // One-shot entry: no authenticate_for/capture_scans ran to clear the
         // ViT vote ring, so repeated assess() calls must not accumulate a
         // cross-presentation vote (GLM review finding 2).
-        self.vit_scores.clear();
+        self.clear_pad_vote_state();
         // The setup interval runs from here to the start of the capture
         // route; a caller's scope learns the camera was reached from that
         // mark even when the capture is cancelled before a stage reports.
@@ -8066,7 +8907,7 @@ impl Engine {
                                             reason: irlume_common::diagnostics::RuntimeViolationLabel::ConcurrentCaptureFailure,
                                         },
                                     );
-                                    self.vit_scores.clear();
+                                    self.clear_pad_vote_state();
                                     selection.demote_operation();
                                 } else {
                                     return Ok(assessment);
@@ -8442,16 +9283,16 @@ impl Engine {
         } = self.assess_rgb_only_frame_deferred(rgb, diagnostics)?;
         self.check_request_active()?;
         report_existing_rgb(observer, rgb_image.as_ref());
-        let embedding = match rgb_image {
+        let (embedding, rgb_pre_norm) = match rgb_image {
             Some(image) => {
                 let view = align::RgbView {
                     data: &image.data,
                     width: image.width,
                     height: image.height,
                 };
-                let emb = self
+                let (emb, norm) = self
                     .emb
-                    .embed_tta(&align::align_to_arcface(&view, &image.face.landmarks)?)?;
+                    .embed_tta_with_norm(&align::align_to_arcface(&view, &image.face.landmarks)?)?;
                 self.check_request_active()?;
                 if self.rgb_ofiq_eligible(&assessment) {
                     assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
@@ -8460,11 +9301,12 @@ impl Engine {
                         image.rescue_mesh.as_deref(),
                     );
                 }
-                Some(emb)
+                (Some(emb), Some(norm))
             }
-            None => None,
+            None => (None, None),
         };
         assessment.embedding = embedding;
+        assessment.rgb_pre_norm = rgb_pre_norm;
         Ok(assessment)
     }
 
@@ -8655,6 +9497,9 @@ impl Engine {
             high_backlighting,
             ofiq_quality: None,
             phase2_telemetry: None,
+            rgb_pre_norm: None,
+            ir_pre_norm: None,
+            phase3_telemetry: None,
         };
         Ok(DeferredAssessment {
             assessment,
@@ -8796,7 +9641,7 @@ impl Engine {
                         if outcome == irlume_camera::ir_roi::RoiApplyOutcome::Applied {
                             rgb.clear_retained_probe_frames();
                             ir.clear_retained_probe_frames();
-                            self.vit_scores.clear();
+                            self.clear_pad_vote_state();
                             let settle_deadline = std::time::Instant::now() + settle_cap;
                             trace_ir_face_roi_settle(diagnostics, || {
                                 irlume_camera::drain_pair_for_roi_settle(rgb, ir, settle_deadline)
@@ -9229,7 +10074,7 @@ impl Engine {
                 error,
                 irlume_common::Error::Preempted(_) | irlume_common::Error::DeadlineExpired
             ) {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 self.last_attempt_situation = None;
                 return Err(if matches!(error, irlume_common::Error::DeadlineExpired) {
                     irlume_common::Error::DeadlineExpired
@@ -10031,6 +10876,9 @@ impl Engine {
                     high_backlighting: false,
                     ofiq_quality: None,
                     phase2_telemetry: None,
+                    rgb_pre_norm: None,
+                    ir_pre_norm: None,
+                    phase3_telemetry: None,
                 }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None, phase2_inputs: None });
             }
         };
@@ -10510,6 +11358,9 @@ impl Engine {
             high_backlighting,
             ofiq_quality: None,
             phase2_telemetry: None,
+            rgb_pre_norm: None,
+            ir_pre_norm: None,
+            phase3_telemetry: None,
         };
         if split_pair {
             operation.lease().validate().map_err(lease_unavailable)?;
@@ -10618,12 +11469,16 @@ impl Engine {
                 };
                 let ir_chip = align::align_to_arcface(&ir_view, &ir_image.face.landmarks)?;
                 self.check_request_active()?;
-                let (rgb_emb, raw_ir) = self.emb.embed_pair_with_rgb_tta(&rgb_chip, &ir_chip)?;
+                let (rgb_emb, rgb_norm, raw_ir, ir_norm) = self
+                    .emb
+                    .embed_pair_with_rgb_tta_with_norms(&rgb_chip, &ir_chip)?;
                 assessment.embedding = Some(rgb_emb);
+                assessment.rgb_pre_norm = Some(rgb_norm);
                 assessment.ir_embedding = Some(match &mut self.ir_adapter {
                     Some(a) => a.apply(&raw_ir)?,
                     None => raw_ir.to_vec(),
                 });
+                assessment.ir_pre_norm = Some(ir_norm);
                 self.check_request_active()?;
                 irlume_common::dlog!(
                     "[assessment-stage] embeddings: pair={}ms",
@@ -10633,7 +11488,7 @@ impl Engine {
             }
             (rgb, ir) => {
                 let started = std::time::Instant::now();
-                let (rgb_emb, rgb_for_ofiq) = match rgb {
+                let (rgb_emb, rgb_norm, rgb_for_ofiq) = match rgb {
                     Some(image) => {
                         let view = align::RgbView {
                             data: &image.data,
@@ -10641,15 +11496,17 @@ impl Engine {
                             height: image.height,
                         };
                         let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
-                        (Some(self.emb.embed_tta(&chip)?), Some(image))
+                        let (emb, norm) = self.emb.embed_tta_with_norm(&chip)?;
+                        (Some(emb), Some(norm), Some(image))
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
                 assessment.embedding = rgb_emb;
+                assessment.rgb_pre_norm = rgb_norm;
                 self.check_request_active()?;
                 let rgb_embedding_ms = started.elapsed().as_millis();
                 let started = std::time::Instant::now();
-                assessment.ir_embedding = match ir {
+                let (ir_emb, ir_norm) = match ir {
                     Some(image) => {
                         let view = align::RgbView {
                             data: &image.data,
@@ -10657,14 +11514,17 @@ impl Engine {
                             height: image.height,
                         };
                         let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
-                        let raw = self.emb.embed(&chip)?;
-                        Some(match &mut self.ir_adapter {
+                        let (raw, norm) = self.emb.embed_with_norm(&chip)?;
+                        let adapted = match &mut self.ir_adapter {
                             Some(a) => a.apply(&raw)?,
                             None => raw.to_vec(),
-                        })
+                        };
+                        (Some(adapted), Some(norm))
                     }
-                    None => None,
+                    None => (None, None),
                 };
+                assessment.ir_embedding = ir_emb;
+                assessment.ir_pre_norm = ir_norm;
                 self.check_request_active()?;
                 irlume_common::dlog!(
                     "[assessment-stage] embeddings: rgb={rgb_embedding_ms}ms ir={}ms",
@@ -11086,7 +11946,7 @@ impl Engine {
         self.begin_attempt();
         // Fresh ViT PAD vote ring per authentication: votes must not mix
         // presentations across requests (ADR-0013 protocol).
-        self.vit_scores.clear();
+        self.clear_pad_vote_state();
         self.check_request_active()?;
         let request_window = window;
         // Fingerprint mode: face is disabled so pam_fprintd drives; never engage
@@ -12391,7 +13251,7 @@ impl Engine {
                 return (Err(error), false, None);
             }
             if window != 0 && now() >= deadline {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 self.last_attempt_situation = Some(AttemptSituation::TimedOut);
                 return (Err(irlume_common::Error::DeadlineExpired), false, None);
             }
@@ -12548,7 +13408,7 @@ impl Engine {
             let expired = now() >= deadline;
             if window != 0 && expired && out.granted {
                 self.release_deferred(deferred, &now);
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 self.last_attempt_situation = Some(AttemptSituation::TimedOut);
                 return (Err(irlume_common::Error::DeadlineExpired), false, None);
             }
@@ -12619,7 +13479,7 @@ impl Engine {
                 let a = match assessment {
                     Ok(a) => a,
                     Err(error) => {
-                        self.vit_scores.clear();
+                        self.clear_pad_vote_state();
                         return Err(error);
                     }
                 };
@@ -12867,6 +13727,8 @@ impl Engine {
                                 let mut assessment = evidence.assessment;
                                 assessment.embedding = Some(rgb_emb);
                                 assessment.ir_embedding = Some(ir_emb);
+                                assessment.rgb_pre_norm = spec.rgb_pre_norm;
+                                assessment.ir_pre_norm = spec.ir_pre_norm;
                                 if self.rgb_ofiq_eligible(&assessment) {
                                     if let Some(rgb_image) = evidence.identity.0 {
                                         let rgb_view = align::RgbView {
@@ -12958,14 +13820,14 @@ impl Engine {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(CapturePathError::ConcurrentPair(error)) => {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 if let Some(failed) = held_pair_failed {
                     *failed = true;
                 }
                 return Err(error);
             }
             Err(error) => {
-                self.vit_scores.clear();
+                self.clear_pad_vote_state();
                 return Err(error.into_inner());
             }
         };
@@ -13090,9 +13952,10 @@ impl Engine {
         enr: &irlume_core::storage::Enrollment,
         _purpose: AuthenticationPurpose,
         _service: Option<&str>,
-        a: Assessment,
+        mut a: Assessment,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<Outcome> {
+        self.last_phase3_telemetry = None;
         if let Some(refusal) = self.attempt_boundary_refusal(enr, &a) {
             return Ok(refusal);
         }
@@ -13176,6 +14039,9 @@ impl Engine {
                     sequential: a.sequential_posture(),
                 },
             );
+            if phase3_shadow_telemetry_enabled() {
+                self.evaluate_phase3_shadow(enr, &mut a);
+            }
             let selected = verdict.grant();
             let (score, thr, who) = (verdict.rgb.score, verdict.rgb.threshold, &verdict.rgb.who);
             irlume_common::dlog!(
@@ -13369,7 +14235,7 @@ impl Engine {
 
         // Dark path: no RGB face, but an IR face -> IR-only liveness + IR
         // recognition (Windows-Hello-style dark operation) across all profiles.
-        if let Some(probe) = a.ir_embedding {
+        if let Some(probe) = a.ir_embedding.as_deref() {
             // SecureDark scene gate (ADR-0016): the dark path requires the
             // scene to actually BE dark. In a conclusively lit room the
             // absence of an RGB face is suspicious (an 850nm-reflective /
@@ -13391,7 +14257,10 @@ impl Engine {
                      light so the RGB camera can see you, or use your password",
                 ));
             }
-            let m = self.ir_match(enr, &probe);
+            let m = self.ir_match(enr, probe);
+            if phase3_shadow_telemetry_enabled() {
+                self.evaluate_phase3_shadow(enr, &mut a);
+            }
             if m.n_templates == 0 {
                 let reason = if enr.ir_scans().is_empty() {
                     "dark, but no IR scans enrolled; re-enroll to enable dark unlock"
@@ -13914,7 +14783,7 @@ impl Engine {
         // per-authentication reset: the 5-median vote must describe ONE
         // presentation (the enrollment), and a banner presented to enroll is
         // exactly the sustained presentation the vote exists to deny.
-        self.vit_scores.clear();
+        self.clear_pad_vote_state();
         // Reuse negotiated camera handles when concurrency is selected, but
         // arm fresh streams per assessment so inference cannot leave stale
         // queues for the next scan. If opens fail, use per-capture fallback.
@@ -13995,7 +14864,7 @@ impl Engine {
             ) {
                 Ok(scans) => return Ok(scans),
                 Err(CapturePathError::ConcurrentPair(error)) => {
-                    self.vit_scores.clear();
+                    self.clear_pad_vote_state();
                     demote_after_concurrent_capture_failure(&mut capture_mode);
                     irlume_common::dlog!("enroll: {error}; restarting RGB then IR");
                 }
@@ -21391,6 +22260,9 @@ mod engine_tests {
             high_backlighting: false,
             ofiq_quality: None,
             phase2_telemetry: None,
+            rgb_pre_norm: None,
+            ir_pre_norm: None,
+            phase3_telemetry: None,
         };
         (enr, a)
     }
@@ -25266,6 +26138,9 @@ mod engine_tests {
             high_backlighting: true,
             ofiq_quality: None,
             phase2_telemetry: None,
+            rgb_pre_norm: None,
+            ir_pre_norm: None,
+            phase3_telemetry: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
         assert_eq!(facts.rgb_face, Some((0.25, 0.75)));
@@ -25334,6 +26209,9 @@ mod engine_tests {
                 high_backlighting: false,
                 ofiq_quality: None,
                 phase2_telemetry: None,
+                rgb_pre_norm: None,
+                ir_pre_norm: None,
+                phase3_telemetry: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
         };
@@ -26762,6 +27640,8 @@ mod engine_tests {
                 rgb_norm_bbox,
                 ir_norm_bbox,
                 outcome: Ok((expected_rgb_emb, expected_ir_emb.clone())),
+                rgb_pre_norm: None,
+                ir_pre_norm: None,
                 elapsed_us: 1234,
             };
             let mut stashed = None;
@@ -26824,6 +27704,645 @@ mod engine_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phase3_telemetry_log_obeys_adr_0008_across_all_decision_variants() {
+        use irlume_core::llr_fusion::ThreeClassDecision;
+
+        let decisions = [
+            ThreeClassDecision::Accept,
+            ThreeClassDecision::IdentityRejected,
+            ThreeClassDecision::SpoofRejected,
+            ThreeClassDecision::JointMarginRejected,
+            ThreeClassDecision::InsufficientPadCoverage,
+            ThreeClassDecision::RuntimeCaptureAnomaly,
+        ];
+        let forbidden = ["embedding", "similarity", "cosine", "match", "score"];
+
+        for decision in decisions {
+            let populated = Phase3ShadowTelemetry {
+                psda_rgb_llr: Some(12.345),
+                psda_ir_llr: Some(6.789),
+                psda_cross_llr: Some(4.321),
+                fused_id_llr: 10.250,
+                fused_pad_llr: 7.125,
+                three_class_margin: 3.100,
+                gate_decision: decision,
+                pad_coverage_ok: true,
+                pad_runtime_anomaly: false,
+                ri_id_log_e: 4.500,
+                ui_pad_log_e: 3.250,
+                avg_bounded_pad_log_e: 0.420,
+                spoof_early_deny_vote: Some(3),
+                ctm_merged_log_e: Some(0.125),
+                ctm_alert: true,
+            };
+            let empty_opts = Phase3ShadowTelemetry {
+                psda_rgb_llr: None,
+                psda_ir_llr: None,
+                psda_cross_llr: None,
+                fused_id_llr: -1e12,
+                fused_pad_llr: 0.0,
+                three_class_margin: f64::NEG_INFINITY,
+                gate_decision: decision,
+                pad_coverage_ok: false,
+                pad_runtime_anomaly: true,
+                ri_id_log_e: 0.0,
+                ui_pad_log_e: f64::NAN,
+                avg_bounded_pad_log_e: f64::NEG_INFINITY,
+                spoof_early_deny_vote: None,
+                ctm_merged_log_e: None,
+                ctm_alert: false,
+            };
+
+            for tel in [populated, empty_opts] {
+                let line = format_phase3_telemetry_log(&tel);
+                assert!(
+                    line.starts_with("phase3(shadow): "),
+                    "missing phase3 shadow prefix: {line}"
+                );
+                assert!(
+                    line.len() < 384,
+                    "phase3 shadow log line too long ({} >= 384): {line}",
+                    line.len()
+                );
+                let expected_gate = format!("gate={}", decision.log_tag());
+                assert!(
+                    line.contains(&expected_gate),
+                    "expected {expected_gate} in: {line}"
+                );
+                let lower = line.to_ascii_lowercase();
+                for word in forbidden {
+                    assert!(
+                        !lower.contains(word),
+                        "ADR-0008 forbidden substring '{word}' found in: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_pad_vote_state_resets_vit_and_sequential_shadow_synchronously() {
+        struct RestorePadState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            shadow_state: SequentialShadowState,
+        }
+        impl Drop for RestorePadState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.shadow_state);
+            }
+        }
+
+        let _g = env_guard();
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_shadow = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let guard = RestorePadState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            shadow_state: saved_shadow,
+        };
+
+        for _ in 0..3 {
+            guard.engine.vit_scores.push(0.10);
+            guard.engine.phase3_shadow_state.observe_pad_vote(0.90);
+        }
+        guard.engine.phase3_shadow_state.observe_id_llr(6.0);
+
+        assert_eq!(guard.engine.vit_scores.len(), 3);
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 3);
+        assert_ne!(guard.engine.phase3_shadow_state.ri_id_log_e(), 0.0);
+        assert_ne!(guard.engine.phase3_shadow_state.ui_pad_log_e(), 0.0);
+        assert_ne!(
+            guard.engine.phase3_shadow_state.avg_bounded_pad_log_e(),
+            0.0
+        );
+
+        guard.engine.clear_pad_vote_state();
+
+        assert!(guard.engine.vit_scores.is_empty());
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 0);
+        assert_eq!(guard.engine.phase3_shadow_state.ri_id_log_e(), 0.0);
+        assert_eq!(guard.engine.phase3_shadow_state.ui_pad_log_e(), 0.0);
+        assert_eq!(
+            guard.engine.phase3_shadow_state.avg_bounded_pad_log_e(),
+            0.0
+        );
+        assert_eq!(
+            guard.engine.phase3_shadow_state.spoof_early_deny_vote(),
+            None
+        );
+
+        // Source-shape guard: across production code of all five auth runtime
+        // files, exactly ONE raw `vit_scores.clear()` remains (inside
+        // `Engine::clear_pad_vote_state` itself).
+        let lib_prod = include_str!("lib.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("lib.rs production section");
+        let managed_prod = include_str!("managed_pad.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("managed_pad.rs production section");
+        let grouped_prod = include_str!("grouped_auth.rs");
+        let split_prod = include_str!("split_runtime.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("split_runtime.rs production section");
+        let req_prod = include_str!("request_preparation.rs");
+
+        let raw_counts = [
+            ("lib.rs", lib_prod.matches("vit_scores.clear()").count()),
+            (
+                "managed_pad.rs",
+                managed_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "grouped_auth.rs",
+                grouped_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "split_runtime.rs",
+                split_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "request_preparation.rs",
+                req_prod.matches("vit_scores.clear()").count(),
+            ),
+        ];
+        assert_eq!(
+            raw_counts.iter().map(|(_, c)| *c).sum::<usize>(),
+            1,
+            "every production vit_scores.clear() must route through clear_pad_vote_state: {raw_counts:?}"
+        );
+        assert_eq!(raw_counts[0].1, 1);
+
+        // Proactive ROI arm must contain neither raw clear nor clear_pad_vote_state.
+        let proactive_arm = managed_prod
+            .split_once("IrRoiHookRequest::ProactiveApply(cand) => {")
+            .expect("proactive arm")
+            .1
+            .split_once("IrRoiHookRequest::ReactiveApplyAndSettle")
+            .expect("reactive arm")
+            .0;
+        assert!(!proactive_arm.contains("vit_scores.clear"));
+        assert!(!proactive_arm.contains("clear_pad_vote_state"));
+    }
+
+    #[test]
+    fn phase3_shadow_telemetry_populates_on_speculative_and_materialized_paths_without_altering_verdicts(
+    ) {
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        struct RestoreEngineState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            shadow_state: SequentialShadowState,
+            last_tel: Option<Phase3ShadowTelemetry>,
+            ir_available: bool,
+        }
+        impl Drop for RestoreEngineState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.shadow_state);
+                self.engine.last_phase3_telemetry = self.last_tel;
+                self.engine.ir_available = self.ir_available;
+            }
+        }
+        #[derive(Default)]
+        struct TraceRecorder(std::sync::Mutex<Vec<irlume_common::diagnostics::TraceEventKind>>);
+        impl irlume_common::diagnostics::DiagnosticSink for TraceRecorder {
+            fn emit_trace(&self, kind: irlume_common::diagnostics::TraceEventKind) {
+                self.0.lock().expect("trace lock").push(kind);
+            }
+        }
+
+        let _g = env_guard();
+        let _env_restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+        };
+        std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY");
+
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_shadow = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let saved_tel = s.engine.last_phase3_telemetry.take();
+        let saved_ir = s.engine.ir_available;
+        let guard = RestoreEngineState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            shadow_state: saved_shadow,
+            last_tel: saved_tel,
+            ir_available: saved_ir,
+        };
+        guard.engine.ir_available = true;
+
+        // 1. Vote-4 speculative consumption must thread rgb_pre_norm and
+        // ir_pre_norm onto the Vote-5 Ready Assessment (while non-deadline
+        // speculative acceptance populates ofiq_quality and keeps
+        // phase2_telemetry None when phase2_inputs is absent).
+        let SyntheticPhase2Scene {
+            rgb,
+            width: w,
+            height: h,
+            det,
+            mesh_lm,
+            pose,
+            inputs,
+        } = synthetic_phase2_paired_scene();
+        let (mut enr, mut base_v5) = pad_matching_fixture(0.15, false);
+        base_v5.embedding = None;
+        base_v5.ir_embedding = None;
+        base_v5.ir_pad = PadEvidence::Score(0.10);
+        base_v5.shipped_ir_fake = Some(0.10);
+        base_v5.ir_center_edge_ratio = 1.30;
+        base_v5.sequential_pair = false;
+        base_v5.split_pair = false;
+        let mut rgb_emb = [0.0f32; EMBED_DIM];
+        rgb_emb[0] = 1.0;
+        let mut ir_emb = vec![0.0f32; EMBED_DIM];
+        ir_emb[0] = 1.0;
+        enr.profiles[0].scans[0].embed_space = Some(guard.engine.embed_space.clone());
+        enr.profiles[0].scans[0].ir = Some(ir_emb.clone());
+        enr.profiles[0].scans[0].ir_space = Some(guard.engine.ir_space.clone());
+
+        let make_id_img = || IdentityImage {
+            data: rgb.clone(),
+            width: w,
+            height: h,
+            face: det.clone(),
+            rescue_mesh: None,
+        };
+        let v5_norm_box =
+            managed_pad::normalized_identity_bbox(&make_id_img()).expect("valid v5 bbox");
+        let spec_result = managed_pad::SpeculativeIdentityResult {
+            rgb_norm_bbox: v5_norm_box,
+            ir_norm_bbox: v5_norm_box,
+            outcome: Ok((rgb_emb, ir_emb.clone())),
+            rgb_pre_norm: Some(19.5),
+            ir_pre_norm: Some(14.2),
+            elapsed_us: 4200,
+        };
+        guard.engine.vit_scores = vec![0.15; VIT_PAD_VOTE_N];
+        let mut stashed = None;
+        let prepared = guard
+            .engine
+            .prepare_pair_authentication_with_speculative(
+                DeferredAssessment {
+                    assessment: base_v5,
+                    identity: (Some(make_id_img()), Some(make_id_img())),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                },
+                Some(1.10),
+                true,
+                &mut stashed,
+                Some(spec_result),
+                &(),
+                |_, _| panic!("Vote-5 fallback materialize must not run when speculative succeeds"),
+            )
+            .expect("speculative prepare succeeds");
+        let PreparedPairAuthentication::Ready(spec_assessment) = prepared else {
+            panic!("expected Ready assessment on Vote-5 speculative consumption");
+        };
+        assert_eq!(spec_assessment.rgb_pre_norm, Some(19.5));
+        assert_eq!(spec_assessment.ir_pre_norm, Some(14.2));
+        assert!(spec_assessment.ofiq_quality.is_some());
+        assert!(spec_assessment.phase2_telemetry.is_none());
+
+        // 2. Compare authenticate_qualified_assessment_inner with shadow
+        // telemetry OFF vs ON on identical speculative (ofiq=None, phase2=None)
+        // AND materialized (ofiq=Some, phase2=Some) assessments.
+        let make_spec_assessment = || {
+            let (_, mut a) = pad_matching_fixture(0.15, false);
+            a.embedding = Some(rgb_emb);
+            a.ir_embedding = Some(ir_emb.clone());
+            a.rgb_pre_norm = Some(19.5);
+            a.ir_pre_norm = Some(14.2);
+            a.ir_pad = PadEvidence::Score(0.10);
+            a.shipped_ir_fake = Some(0.10);
+            a.ir_center_edge_ratio = 1.30;
+            a
+        };
+        let rgb_view = align::RgbView {
+            data: &rgb,
+            width: w,
+            height: h,
+        };
+        let phase2_tel =
+            compute_phase2_shadow_telemetry(&rgb_view, &det, Some(&mesh_lm), Some(pose), &inputs);
+        let ofiq = irlume_vision::quality::OfiqQualityMetrics {
+            luminance_mean_raw: 128.0,
+            luminance_mean_q: 90,
+            luminance_var_raw: 40.0,
+            luminance_var_q: 85,
+            under_exposure_frac: 0.0,
+            under_exposure_q: 100,
+            over_exposure_frac: 0.0,
+            over_exposure_q: 100,
+            dynamic_range_bits: 7.0,
+            dynamic_range_q: 90,
+            illumination_uniformity_raw: 0.85,
+            illumination_uniformity_q: 85,
+            sharpness_lap_k1_mean: 40.0,
+            sharpness_lap_k3_mean: 60.0,
+            sharpness_lap_k5_mean: 50.0,
+            sharpness_sobel_mean: 45.0,
+            pose_3d: Some(pose),
+        };
+        let make_mat_assessment = || {
+            let mut a = make_spec_assessment();
+            a.ofiq_quality = Some(ofiq);
+            a.phase2_telemetry = Some(phase2_tel.clone());
+            a
+        };
+
+        for (label, builder) in [
+            (
+                "speculative",
+                &make_spec_assessment as &dyn Fn() -> Assessment,
+            ),
+            (
+                "materialized",
+                &make_mat_assessment as &dyn Fn() -> Assessment,
+            ),
+        ] {
+            std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY");
+            assert!(!phase3_shadow_telemetry_enabled());
+            let off_sink = TraceRecorder::default();
+            let off_out = guard
+                .engine
+                .authenticate_qualified_assessment_inner(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    builder(),
+                    &off_sink,
+                )
+                .expect("off auth");
+            assert!(
+                guard.engine.last_phase3_telemetry().is_none(),
+                "{label}: telemetry must stay None when env var is unset"
+            );
+
+            std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", "1");
+            assert!(phase3_shadow_telemetry_enabled());
+            let on_sink = TraceRecorder::default();
+            let on_out = guard
+                .engine
+                .authenticate_qualified_assessment_inner(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    builder(),
+                    &on_sink,
+                )
+                .expect("on auth");
+
+            // Bit-exact live auth outcome and TraceEventKind stream parity.
+            assert_eq!(on_out.granted, off_out.granted, "{label}: granted parity");
+            assert_eq!(on_out.live, off_out.live, "{label}: live parity");
+            assert_eq!(on_out.kind, off_out.kind, "{label}: kind parity");
+            assert_eq!(on_out.cause, off_out.cause, "{label}: cause parity");
+            assert_eq!(
+                on_out.score.to_bits(),
+                off_out.score.to_bits(),
+                "{label}: score bits parity"
+            );
+            assert_eq!(on_out.reason, off_out.reason, "{label}: reason parity");
+            assert_eq!(
+                *on_sink.0.lock().expect("on traces"),
+                *off_sink.0.lock().expect("off traces"),
+                "{label}: trace stream parity"
+            );
+
+            let tel = guard
+                .engine
+                .last_phase3_telemetry()
+                .expect("shadow telemetry populated when env=1");
+            assert!(
+                tel.psda_rgb_llr.is_some_and(f64::is_finite),
+                "{label}: finite psda_rgb_llr expected, got {:?}",
+                tel.psda_rgb_llr
+            );
+            assert!(
+                tel.psda_ir_llr.is_some_and(f64::is_finite),
+                "{label}: finite psda_ir_llr expected, got {:?}",
+                tel.psda_ir_llr
+            );
+            assert!(tel.fused_id_llr.is_finite(), "{label}: finite fused_id_llr");
+            assert!(
+                tel.fused_pad_llr.is_finite(),
+                "{label}: finite fused_pad_llr"
+            );
+            assert!(
+                tel.three_class_margin.is_finite(),
+                "{label}: finite three_class_margin"
+            );
+            if label == "materialized" {
+                assert!(
+                    tel.pad_coverage_ok,
+                    "materialized Phase 2 + passive PAD cues must satisfy coverage quorum"
+                );
+            }
+        }
+
+        // 3. Explicit rgb_ofiq_eligible production call count == 3 guard
+        // (direct Engine::assess, materialize_pair_identity, and Vote-4 speculative).
+        let prod = include_str!("lib.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("production code");
+        assert_eq!(
+            prod.matches("self.rgb_ofiq_eligible(&assessment)").count(),
+            3
+        );
+    }
+
+    #[test]
+    fn phase3_shadow_covers_sequential_dark_qualify_and_drift_guardrail() {
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        struct RestoreEngineState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            shadow_state: SequentialShadowState,
+            last_tel: Option<Phase3ShadowTelemetry>,
+            drift: Option<irlume_core::conformal::ParallelDriftGuardrail>,
+            ir_available: bool,
+        }
+        impl Drop for RestoreEngineState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.shadow_state);
+                self.engine.last_phase3_telemetry = self.last_tel;
+                self.engine.phase3_drift_guardrail = self.drift.take();
+                self.engine.ir_available = self.ir_available;
+            }
+        }
+
+        let _g = env_guard();
+        let _env_restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+        };
+        std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", "true");
+
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_shadow = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let saved_tel = s.engine.last_phase3_telemetry.take();
+        let saved_drift = s.engine.phase3_drift_guardrail.take();
+        let saved_ir = s.engine.ir_available;
+        let guard = RestoreEngineState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            shadow_state: saved_shadow,
+            last_tel: saved_tel,
+            drift: saved_drift,
+            ir_available: saved_ir,
+        };
+        guard.engine.ir_available = true;
+        guard.engine.clear_pad_vote_state();
+
+        // 1. qualify_rgb_pad_evidence feeds sequential shadow state on Live scores
+        // and clears both vit_scores and shadow state on non-Live interruption.
+        for _ in 0..3 {
+            let (_, mut a) = pad_matching_fixture(0.95, false);
+            guard.engine.vit_scores.push(0.95);
+            guard.engine.qualify_rgb_pad_evidence(&mut a);
+        }
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 3);
+        assert!(
+            guard
+                .engine
+                .phase3_shadow_state
+                .spoof_early_deny_vote()
+                .is_some(),
+            "3 strong spoof votes must trigger shadow reverse spoof early-deny"
+        );
+        let (_, mut non_live) = pad_matching_fixture(0.10, true);
+        guard.engine.qualify_rgb_pad_evidence(&mut non_live);
+        assert!(guard.engine.vit_scores.is_empty());
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 0);
+        assert_eq!(
+            guard.engine.phase3_shadow_state.spoof_early_deny_vote(),
+            None
+        );
+
+        // 2. Sequential posture strictly forbids RGB compensation in fused_id_llr.
+        let mut rgb_emb = [0.0f32; EMBED_DIM];
+        rgb_emb[0] = 1.0;
+        let mut ir_enrolled = vec![0.0f32; EMBED_DIM];
+        ir_enrolled[0] = 1.0;
+        let mut ir_impostor = vec![0.0f32; EMBED_DIM];
+        ir_impostor[1] = 1.0;
+        let (mut enr, mut seq_a) = pad_matching_fixture(0.15, false);
+        enr.profiles[0].scans[0].embed_space = Some(guard.engine.embed_space.clone());
+        enr.profiles[0].scans[0].ir = Some(ir_enrolled);
+        enr.profiles[0].scans[0].ir_space = Some(guard.engine.ir_space.clone());
+        seq_a.embedding = Some(rgb_emb);
+        seq_a.ir_embedding = Some(ir_impostor);
+        seq_a.rgb_pre_norm = Some(20.0);
+        seq_a.ir_pre_norm = Some(15.0);
+        seq_a.ir_pad = PadEvidence::Score(0.10);
+        seq_a.shipped_ir_fake = Some(0.10);
+        seq_a.ir_center_edge_ratio = 1.30;
+        seq_a.sequential_pair = true;
+
+        let _ = guard
+            .engine
+            .authenticate_qualified_assessment_inner(
+                &enr,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                seq_a,
+                &(),
+            )
+            .expect("sequential auth");
+        let seq_tel = guard
+            .engine
+            .last_phase3_telemetry()
+            .expect("sequential telemetry");
+        let psda_rgb = seq_tel.psda_rgb_llr.expect("rgb psda");
+        let psda_ir = seq_tel.psda_ir_llr.expect("ir psda");
+        assert!(
+            psda_rgb > 0.0,
+            "matching RGB should yield positive PSDA LLR"
+        );
+        assert!(
+            psda_ir < 0.0,
+            "orthogonal IR impostor should yield negative PSDA LLR"
+        );
+        assert!(
+            (seq_tel.fused_id_llr - psda_ir).abs() <= 1e-12,
+            "sequential_posture must block RGB compensation: fused={} vs ir={}",
+            seq_tel.fused_id_llr,
+            psda_ir
+        );
+
+        // 3. Dark IR-only path populates IR PSDA and optional CTM drift guardrail.
+        let pool: Vec<f64> = (0..500).map(|i| (i as f64) / 500.0).collect();
+        let guardrail = irlume_core::conformal::ParallelDriftGuardrail::new(
+            [pool.clone(), pool.clone(), pool.clone(), pool],
+            0.01,
+            0.05,
+        )
+        .expect("valid CTM guardrail");
+        guard.engine.set_phase3_drift_guardrail(Some(guardrail));
+        guard.engine.clear_pad_vote_state();
+
+        let (_, mut dark_a) = pad_matching_fixture(0.15, false);
+        dark_a.embedding = None;
+        dark_a.ir_embedding = Some({
+            let mut v = vec![0.0f32; EMBED_DIM];
+            v[0] = 1.0;
+            v
+        });
+        dark_a.ir_pre_norm = Some(16.0);
+        dark_a.rgb_frame_mean = 5.0;
+        dark_a.ir_pad = PadEvidence::Score(0.10);
+        dark_a.shipped_ir_fake = Some(0.10);
+        dark_a.ir_center_edge_ratio = 1.30;
+        let _ = guard
+            .engine
+            .authenticate_qualified_assessment_inner(
+                &enr,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                dark_a,
+                &(),
+            )
+            .expect("dark auth");
+        let dark_tel = guard
+            .engine
+            .last_phase3_telemetry()
+            .expect("dark telemetry");
+        assert!(dark_tel.psda_rgb_llr.is_none());
+        assert!(dark_tel.psda_ir_llr.is_some_and(f64::is_finite));
+        assert!(dark_tel.ctm_merged_log_e.is_some_and(f64::is_finite));
     }
 
     #[test]

@@ -401,6 +401,44 @@ pub struct Assessment {
     /// frames. Never serialized, never logged with biometric data, and never
     /// gates any authentication or enrollment decision.
     pub ofiq_quality: Option<irlume_vision::quality::OfiqQualityMetrics>,
+    /// Strictly in-memory Phase 2 radiometry, near-field photometry, stereo,
+    /// and rail-independent saturation shadow telemetry computed on
+    /// materialized Live RGB frames when Phase 2 deferred inputs are present.
+    /// Never serialized, never logged with biometric data, and never gates any
+    /// authentication or enrollment decision.
+    pub phase2_telemetry: Option<Phase2ShadowTelemetry>,
+}
+
+/// Strictly in-memory, scalar-only Phase 2 shadow telemetry summaries attached
+/// to [`Assessment::phase2_telemetry`]. Never serialized, never persisted, and
+/// never contains raw pixels, landmarks, coordinates, embeddings, or scores.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phase2ShadowTelemetry {
+    pub radiometry: Option<irlume_vision::radiometry::RadiometricQuality>,
+    pub photometry: Option<irlume_vision::photometry::MeshPhotometryMetrics>,
+    pub cross_spectral: Option<irlume_vision::photometry::CrossSpectralMaterialMetrics>,
+    pub stereo_bulk_disparity_px: Option<f32>,
+    pub stereo_relief: Option<irlume_vision::stereo::StereoReliefMetrics>,
+    pub flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+}
+
+#[cfg_attr(test, derive(Clone))]
+struct Phase2DeferredInputs {
+    ir_width: u32,
+    ir_height: u32,
+    ir_bbox: [f32; 4],
+    ir_landmarks: [(f32, f32); 5],
+    ir_white_level: Option<u8>,
+    ir_wire_pixel_format: irlume_camera::RawIrPixelFormat,
+    ir_grey16_shift: Option<u32>,
+    ir_metadata_inverted: bool,
+    ir_rotation: irlume_camera::sensor_mount::SensorRotation,
+    ir_raw_frame_snapshot: Option<irlume_camera::RawIrFrameSnapshot>,
+    strobe_burst: Option<irlume_camera::StrobeBurstTelemetry>,
+    flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+    /// Oriented gate-frame IR luma retained without cloning when `strobe_burst`
+    /// is absent so Track 2.3 NGF matching can still run.
+    ir_gate_luma: Option<Vec<u8>>,
 }
 
 struct RescueDetection {
@@ -456,6 +494,541 @@ fn format_ofiq_telemetry_log(
     )
 }
 
+fn stereo_abstain_tag(reason: Option<irlume_vision::stereo::StereoAbstainReason>) -> &'static str {
+    use irlume_vision::stereo::StereoAbstainReason;
+    match reason {
+        None => "none",
+        Some(StereoAbstainReason::InvalidInput) => "invalid_input",
+        Some(StereoAbstainReason::InsufficientMatches) => "insufficient_ngf",
+        Some(StereoAbstainReason::HomographyFailed) => "homography_failed",
+        Some(StereoAbstainReason::InvalidEpipole) => "invalid_epipole",
+        Some(StereoAbstainReason::DegenerateRelief) => "degenerate_relief",
+        Some(StereoAbstainReason::SubThresholdBaseline) => "sub_threshold_baseline",
+        Some(StereoAbstainReason::HighEpipolarNoise) => "high_epipolar_noise",
+        Some(StereoAbstainReason::CalibrationFailed) => "calibration_failed",
+        Some(StereoAbstainReason::PlanarDegeneracy) => "planar_degeneracy",
+    }
+}
+
+fn format_phase2_telemetry_log(telemetry: &Phase2ShadowTelemetry) -> String {
+    let rad = match telemetry.radiometry.as_ref() {
+        Some(r) => format!(
+            "k={:?} norm={:?} n={}/{} sat={:.3} eta={:.3} snr={:.2} beta={:.3} abs={:?}",
+            r.kernel,
+            r.exposure_norm_source,
+            r.n_lit,
+            r.n_dark,
+            r.skin_saturated_frac,
+            r.active_to_ambient_eta,
+            r.emva_snr_est,
+            r.strobe_cov_slope,
+            r.abstain_reason,
+        ),
+        None => "n/a".into(),
+    };
+    let phot = match telemetry.photometry.as_ref() {
+        Some(p) => format!(
+            "v={} uncomp={} r2_3d={} dr2_q={} huber={} nasal={} abs={:?}",
+            p.valid_vertices,
+            p.nasal_parallax_uncompensated,
+            p.r2_3d.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            p.delta_r2_quad
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            p.huber_loss_ratio_quad_over_3d
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            p.nasal_err_ratio_2d_over_3d
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            p.abstain_reason,
+        ),
+        None => "n/a".into(),
+    };
+    let xspec = match telemetry.cross_spectral.as_ref() {
+        Some(x) => format!(
+            "iqr={} brow={}",
+            x.rho_rel_skin_iqr
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            x.rho_rel_brow_contrast
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+        ),
+        None => "n/a".into(),
+    };
+    let bulk = telemetry
+        .stereo_bulk_disparity_px
+        .map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));
+    let relief = match telemetry.stereo_relief.as_ref() {
+        Some(s) => format!(
+            "ngf_n={} s_rel={} bic={} sig_p={} abs={}",
+            s.match_count,
+            s.s_relief
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.2}")),
+            s.delta_bic_pp
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.2}")),
+            s.sigma_perp_px
+                .map_or_else(|| "n/a".into(), |v| format!("{v:.2}")),
+            stereo_abstain_tag(s.abstain_reason),
+        ),
+        None => "n/a".into(),
+    };
+    let fc = match telemetry.flat_cross.as_ref() {
+        Some(f) => format!(
+            "tb={:.3} td={:.3} wash={} bl={}",
+            f.tight_bright_frac,
+            f.tight_dark_frac,
+            f.tight_washout_flagged,
+            f.extended_backlight_flagged,
+        ),
+        None => "n/a".into(),
+    };
+    format!(
+        "phase2(shadow): rad=[{rad}] phot=[{phot}] xspec=[{xspec}] bulk_px={bulk} relief=[{relief}] fc=[{fc}]"
+    )
+}
+
+fn ir_timestamp_source_id(source: irlume_camera::frame_provenance::TimestampSource) -> u8 {
+    match source {
+        irlume_camera::frame_provenance::TimestampSource::EndOfFrame => 0,
+        irlume_camera::frame_provenance::TimestampSource::StartOfExposure => 1,
+    }
+}
+
+fn eye_union_box_from_5pt(landmarks: &[(f32, f32); 5]) -> Option<[f32; 4]> {
+    let (lx, ly) = landmarks[0];
+    let (rx, ry) = landmarks[1];
+    if !(lx.is_finite() && ly.is_finite() && rx.is_finite() && ry.is_finite()) {
+        return None;
+    }
+    let iod = (rx - lx).hypot(ry - ly);
+    if !iod.is_finite() || iod < 8.0 {
+        return None;
+    }
+    let eye_w = 0.35 * iod;
+    let b = [
+        lx.min(rx) - 1.5 * eye_w,
+        ly.min(ry) - 0.75 * eye_w,
+        lx.max(rx) + 1.5 * eye_w,
+        ly.max(ry) + 0.75 * eye_w,
+    ];
+    b.iter().all(|v| v.is_finite()).then_some(b)
+}
+
+fn compute_gate_plateau_mask(
+    snapshot: &irlume_camera::RawIrFrameSnapshot,
+    rotation: irlume_camera::sensor_mount::SensorRotation,
+    oriented_w: u32,
+    oriented_h: u32,
+    face_bbox: &[f32; 4],
+) -> Option<Vec<u8>> {
+    use irlume_camera::sensor_mount::SensorRotation;
+    use irlume_camera::RawIrPixelFormat;
+    if snapshot.pixel == RawIrPixelFormat::MjpgLuma || oriented_w < 5 || oriented_h < 5 {
+        return None;
+    }
+    if rotation.oriented_dims(snapshot.width, snapshot.height) != (oriented_w, oriented_h) {
+        return None;
+    }
+    if !face_bbox.iter().all(|v| v.is_finite())
+        || face_bbox[0] >= face_bbox[2]
+        || face_bbox[1] >= face_bbox[3]
+    {
+        return None;
+    }
+    let sw = usize::try_from(snapshot.width).ok()?;
+    let sh = usize::try_from(snapshot.height).ok()?;
+    let min_row = match snapshot.pixel {
+        RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => sw,
+        RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => sw.checked_mul(2)?,
+        RawIrPixelFormat::MjpgLuma => return None,
+    };
+    if sh == 0 || snapshot.stride_bytes < min_row {
+        return None;
+    }
+    let min_bytes = (sh - 1)
+        .checked_mul(snapshot.stride_bytes)?
+        .checked_add(min_row)?;
+    if snapshot.payload.len() < min_bytes {
+        return None;
+    }
+    let w = usize::try_from(oriented_w).ok()?;
+    let h = usize::try_from(oriented_h).ok()?;
+    let len = w.checked_mul(h)?;
+    let sample = |x: usize, y: usize| -> u16 {
+        let (sx, sy) = match rotation {
+            SensorRotation::Deg0 => (x, y),
+            SensorRotation::Deg90 => (h - 1 - y, x),
+            SensorRotation::Deg180 => (w - 1 - x, h - 1 - y),
+            SensorRotation::Deg270 => (y, w - 1 - x),
+        };
+        let row = sy * snapshot.stride_bytes;
+        match snapshot.pixel {
+            RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => {
+                u16::from(snapshot.payload[row + sx])
+            }
+            RawIrPixelFormat::YuyvLuma => u16::from(snapshot.payload[row + 2 * sx]),
+            RawIrPixelFormat::Grey16 => {
+                let off = row + 2 * sx;
+                u16::from_le_bytes([snapshot.payload[off], snapshot.payload[off + 1]])
+            }
+            RawIrPixelFormat::MjpgLuma => 0,
+        }
+    };
+    let max_x = (w - 2) as isize;
+    let max_y = (h - 2) as isize;
+    let fx0 = (face_bbox[0].floor() as isize).clamp(2, max_x) as usize;
+    let fy0 = (face_bbox[1].floor() as isize).clamp(2, max_y) as usize;
+    let fx1 = (face_bbox[2].ceil() as isize).clamp(2, max_x) as usize;
+    let fy1 = (face_bbox[3].ceil() as isize).clamp(2, max_y) as usize;
+    if fx1 <= fx0 || fy1 <= fy0 {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in fy0..fy1 {
+        for x in fx0..fx1 {
+            sum += u64::from(sample(x, y));
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let avg_face_luma = sum as f64 / count as f64;
+    let mut mask = vec![0u8; len];
+    for y in 2..(h - 2) {
+        let row = y * w;
+        for x in 2..(w - 2) {
+            let p = sample(x, y);
+            if f64::from(p) > avg_face_luma
+                && p == sample(x - 2, y)
+                && p == sample(x + 2, y)
+                && p == sample(x, y - 2)
+                && p == sample(x, y + 2)
+            {
+                mask[row + x] = 1;
+            }
+        }
+    }
+    Some(mask)
+}
+
+fn linearize_rgb_luma(
+    rgb: &align::RgbView<'_>,
+    lut: &irlume_vision::radiometry::InverseCrfLut,
+) -> Option<Vec<f32>> {
+    let w = usize::try_from(rgb.width).ok()?;
+    let h = usize::try_from(rgb.height).ok()?;
+    let n = w.checked_mul(h)?;
+    if rgb.data.len() != n.checked_mul(3)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for px in rgb.data.chunks_exact(3) {
+        let r = lut.lookup(px[0]);
+        let g = lut.lookup(px[1]);
+        let b = lut.lookup(px[2]);
+        out.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    }
+    Some(out)
+}
+
+fn compute_phase2_shadow_telemetry(
+    rgb_view: &align::RgbView<'_>,
+    rgb_det: &Detection,
+    mesh_lm: Option<&[(f32, f32)]>,
+    pose_3d: Option<irlume_vision::pnp::Pose3D>,
+    inputs: &Phase2DeferredInputs,
+) -> Phase2ShadowTelemetry {
+    use irlume_camera::frame_provenance::TimestampClock;
+    use irlume_camera::RawIrPixelFormat;
+    use irlume_vision::photometry::{
+        evaluate_cross_spectral_material, evaluate_mesh_photometry, IrSamplingSource,
+        MeshPhotometryAbstainReason, MeshPhotometryConfig,
+    };
+    use irlume_vision::pnp::CameraIntrinsics;
+    use irlume_vision::radiometry::{
+        demodulate_strobe_burst, BurstCaptureStats, BurstFrameInput, BurstIllumination, CodeRange,
+        InverseCrfLut, InverseCrfModel, StrobeDemodContext, DEFAULT_MAX_BRACKET_SPAN_US,
+    };
+    use irlume_vision::stereo::{
+        compute_bulk_disparity_px, evaluate_plane_plus_parallax, extract_ngf_epipolar_matches,
+        EpipoleDirection, NgfMatchConfig,
+    };
+
+    let ir_model = if inputs.ir_wire_pixel_format == RawIrPixelFormat::Grey16 {
+        InverseCrfModel::Linear
+    } else {
+        InverseCrfModel::PowerGamma { gamma: 2.2 }
+    };
+    let ir_range = if inputs.ir_white_level == Some(235) {
+        CodeRange::Limited16To235
+    } else {
+        CodeRange::Full0To255
+    };
+    let ir_lut = InverseCrfLut::new(ir_model, ir_range, 0.0);
+    let rgb_lut = InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
+
+    // Track 2.1: linearized strobe lock-in radiometry with strict TimestampObservation checks.
+    let rad_result = inputs.strobe_burst.as_ref().and_then(|burst| {
+        let gate_frame = burst.frames.get(burst.gate_index)?;
+        let gate_ts = gate_frame.timestamp;
+        let gate_epoch = gate_ts.stream_epoch();
+        let gate_source = gate_ts.source();
+        let gate_ok = gate_ts.clock() == TimestampClock::Monotonic
+            && !gate_ts.discontinuity()
+            && gate_ts.micros() > 0;
+        let gate_plateau_mask = if inputs.ir_white_level.is_none() {
+            inputs.ir_raw_frame_snapshot.as_ref().and_then(|snap| {
+                compute_gate_plateau_mask(
+                    snap,
+                    inputs.ir_rotation,
+                    inputs.ir_width,
+                    inputs.ir_height,
+                    &inputs.ir_bbox,
+                )
+            })
+        } else {
+            None
+        };
+        let frame_inputs: Vec<BurstFrameInput<'_>> = burst
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let ts = f.timestamp;
+                let ts_ok = gate_ok
+                    && ts.clock() == TimestampClock::Monotonic
+                    && !ts.discontinuity()
+                    && ts.stream_epoch() == gate_epoch
+                    && ts.source() == gate_source
+                    && ts.micros() > 0;
+                let timestamp_us = if ts_ok {
+                    u64::try_from(ts.micros()).unwrap_or(0)
+                } else {
+                    0
+                };
+                BurstFrameInput {
+                    pixels: f.pixels.as_slice(),
+                    illumination: match f.illumination {
+                        irlume_camera::ir_metadata::Illumination::Lit => BurstIllumination::Lit,
+                        irlume_camera::ir_metadata::Illumination::Dark => BurstIllumination::Dark,
+                    },
+                    capture_stats: f.capture_stats.map(|cs| BurstCaptureStats {
+                        exposure_time_100ns: cs.exposure_time_100ns,
+                        iso_speed: cs.iso_speed,
+                    }),
+                    timestamp_us,
+                    stream_epoch: ts.stream_epoch(),
+                    discontinuity: !ts_ok,
+                    timestamp_source_id: ir_timestamp_source_id(ts.source()),
+                    plateau_mask: (idx == burst.gate_index)
+                        .then_some(gate_plateau_mask.as_deref())
+                        .flatten(),
+                    is_gate_frame: f.is_gate_frame,
+                    centroids: None,
+                }
+            })
+            .collect();
+        let ctx = StrobeDemodContext {
+            width: inputs.ir_width,
+            height: inputs.ir_height,
+            face_bbox: inputs.ir_bbox,
+            lut: ir_lut,
+            white_level: inputs.ir_white_level,
+            grey16_shift: inputs.ir_grey16_shift,
+            flat_cross_tight_washout: inputs.flat_cross.is_some_and(|fc| fc.tight_washout_flagged),
+            metadata_inverted: inputs.ir_metadata_inverted,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        Some(demodulate_strobe_burst(&frame_inputs, &ctx))
+    });
+
+    // Track 2.3 (5-point bulk disparity): runs even when FaceMesh is absent.
+    let iod_rgb_px = f64::from(
+        (rgb_det.landmarks[1].0 - rgb_det.landmarks[0].0)
+            .hypot(rgb_det.landmarks[1].1 - rgb_det.landmarks[0].1),
+    );
+    let iod_ir_px = f64::from(
+        (inputs.ir_landmarks[1].0 - inputs.ir_landmarks[0].0)
+            .hypot(inputs.ir_landmarks[1].1 - inputs.ir_landmarks[0].1),
+    );
+    let stereo_bulk_disparity_px = if iod_rgb_px.is_finite()
+        && iod_ir_px.is_finite()
+        && iod_rgb_px > 1e-3
+        && iod_ir_px > 1e-3
+        && inputs.ir_width > 0
+        && inputs.ir_height > 0
+    {
+        CameraIntrinsics::default_for_frame(rgb_view.width, rgb_view.height).and_then(|k_rgb| {
+            let gamma_f0 = iod_ir_px / iod_rgb_px;
+            let f_ir = gamma_f0 * k_rgb.fx;
+            if !f_ir.is_finite() || f_ir <= 0.0 {
+                return None;
+            }
+            let k_ir = CameraIntrinsics {
+                fx: f_ir,
+                fy: f_ir,
+                cx: f64::from(inputs.ir_width) / 2.0,
+                cy: f64::from(inputs.ir_height) / 2.0,
+            };
+            let rgb_pts = rgb_det.landmarks.map(|(x, y)| [f64::from(x), f64::from(y)]);
+            let ir_pts = inputs
+                .ir_landmarks
+                .map(|(x, y)| [f64::from(x), f64::from(y)]);
+            let r_id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            compute_bulk_disparity_px(&rgb_pts, &ir_pts, k_rgb, k_ir, &r_id, [1.0, 0.0, 0.0])
+                .map(|(d, _)| d as f32)
+                .filter(|v| v.is_finite())
+        })
+    } else {
+        None
+    };
+
+    // Track 2.3 (dense Plane+Parallax) & Track 2.2 (near-field photometry + rho_rel).
+    // Strictly reuse Phase 1's single RGB FaceMesh output; degrade cleanly to None when absent.
+    let mut photometry = None;
+    let mut cross_spectral = None;
+    let mut stereo_relief = None;
+    if let Some(lm) = mesh_lm.filter(|m| m.len() >= irlume_vision::MESH_N) {
+        if let Some(seed_rgb_to_ir) =
+            align::estimate_similarity(&rgb_det.landmarks, &inputs.ir_landmarks)
+        {
+            let epipole = EpipoleDirection::UnitDir([1.0, 0.0]);
+            let ir_len = usize::try_from(inputs.ir_width)
+                .ok()
+                .and_then(|iw| usize::try_from(inputs.ir_height).ok()?.checked_mul(iw));
+            let rad_lit = rad_result
+                .as_ref()
+                .filter(|r| ir_len.is_some_and(|n| r.lit_ref_linear.len() == n))
+                .map(|r| r.lit_ref_linear.as_slice());
+            let owned_ir_lin = if rad_lit.is_none() {
+                let raw_gate = inputs
+                    .strobe_burst
+                    .as_ref()
+                    .and_then(|b| b.frames.get(b.gate_index))
+                    .map(|f| f.pixels.as_slice())
+                    .or(inputs.ir_gate_luma.as_deref());
+                raw_gate.and_then(|px| {
+                    ir_len
+                        .filter(|&n| px.len() == n)
+                        .map(|_| px.iter().map(|&v| ir_lut.lookup(v)).collect::<Vec<f32>>())
+                })
+            } else {
+                None
+            };
+            let rgb_lin_luma = linearize_rgb_luma(rgb_view, &rgb_lut);
+            let ir_lin = rad_lit.or(owned_ir_lin.as_deref());
+            let ngf_matches = match (rgb_lin_luma.as_deref(), ir_lin) {
+                (Some(rgb_l), Some(ir_l)) => extract_ngf_epipolar_matches(
+                    rgb_l,
+                    rgb_view.width,
+                    rgb_view.height,
+                    ir_l,
+                    inputs.ir_width,
+                    inputs.ir_height,
+                    lm,
+                    &seed_rgb_to_ir,
+                    epipole,
+                    pose_3d.as_ref(),
+                    NgfMatchConfig::default(),
+                ),
+                _ => Vec::new(),
+            };
+            if iod_ir_px.is_finite() && iod_ir_px > 1e-3 && !ngf_matches.is_empty() {
+                stereo_relief = Some(evaluate_plane_plus_parallax(
+                    &ngf_matches,
+                    epipole,
+                    iod_ir_px,
+                    pose_3d.as_ref(),
+                    None,
+                ));
+            } else if iod_ir_px.is_finite() && iod_ir_px > 1e-3 && ir_lin.is_some() {
+                stereo_relief = Some(evaluate_plane_plus_parallax(
+                    &[],
+                    epipole,
+                    iod_ir_px,
+                    pose_3d.as_ref(),
+                    None,
+                ));
+            }
+
+            if let (Some(rad), Some(pose)) = (rad_result.as_ref(), pose_3d.as_ref()) {
+                let config = MeshPhotometryConfig {
+                    eye_union_box_ir: eye_union_box_from_5pt(&inputs.ir_landmarks),
+                    ..MeshPhotometryConfig::default()
+                };
+                let ngf_pairs: Vec<(u16, (f32, f32))> = ngf_matches
+                    .iter()
+                    .filter_map(|m| {
+                        let vid = m.vertex_id?;
+                        (m.ir_xy[0].is_finite() && m.ir_xy[1].is_finite())
+                            .then_some((vid, (m.ir_xy[0] as f32, m.ir_xy[1] as f32)))
+                    })
+                    .collect();
+                if !ngf_pairs.is_empty() {
+                    let ngf_src = IrSamplingSource::NgfRefinedVertices(&ngf_pairs);
+                    let ngf_phot = evaluate_mesh_photometry(rad, pose, ngf_src, &config);
+                    if ngf_phot.abstain_reason
+                        != Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
+                    {
+                        photometry = Some(ngf_phot);
+                        cross_spectral = evaluate_cross_spectral_material(
+                            rad,
+                            pose,
+                            rgb_view,
+                            &rgb_lut,
+                            lm,
+                            ngf_src,
+                            config.eye_union_box_ir,
+                        );
+                    } else {
+                        // Insufficient NGF coverage: fall back strictly to coplanar-only
+                        // sampling so fixed 4-DOF registration never drives nasal sampling.
+                        let mapped: Vec<(f32, f32)> = lm
+                            .iter()
+                            .map(|&(x, y)| seed_rgb_to_ir.apply(x, y))
+                            .collect();
+                        let coplanar = IrSamplingSource::UncompensatedCoplanarOnly(&mapped);
+                        photometry = Some(evaluate_mesh_photometry(rad, pose, coplanar, &config));
+                        cross_spectral = evaluate_cross_spectral_material(
+                            rad,
+                            pose,
+                            rgb_view,
+                            &rgb_lut,
+                            lm,
+                            coplanar,
+                            config.eye_union_box_ir,
+                        );
+                    }
+                } else {
+                    let mapped: Vec<(f32, f32)> = lm
+                        .iter()
+                        .map(|&(x, y)| seed_rgb_to_ir.apply(x, y))
+                        .collect();
+                    let coplanar = IrSamplingSource::UncompensatedCoplanarOnly(&mapped);
+                    photometry = Some(evaluate_mesh_photometry(rad, pose, coplanar, &config));
+                    cross_spectral = evaluate_cross_spectral_material(
+                        rad,
+                        pose,
+                        rgb_view,
+                        &rgb_lut,
+                        lm,
+                        coplanar,
+                        config.eye_union_box_ir,
+                    );
+                }
+            }
+        }
+    }
+
+    Phase2ShadowTelemetry {
+        radiometry: rad_result.map(|r| r.quality),
+        photometry,
+        cross_spectral,
+        stereo_bulk_disparity_px,
+        stereo_relief,
+        flat_cross: inputs.flat_cross,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PairedNormLandmarks {
     ir_landmarks: [(f32, f32); 5],
@@ -496,6 +1069,10 @@ struct DeferredAssessment<I> {
     /// concurrent auth / `Request::VerifyTest` (ADR-0048 amendment 2026-12-25);
     /// never serialized or exposed in diagnostics.
     ir_proactive_roi: Option<ir_washout_roi::IrWashoutCandidate>,
+    /// Strictly in-memory Phase 2 inputs populated only when `ir_stats` carries
+    /// `strobe_burst` or `raw_frame_snapshot`; consumed and dropped inside
+    /// `materialize_pair_identity` (or on drop).
+    phase2_inputs: Option<Phase2DeferredInputs>,
 }
 
 struct IdentityImage {
@@ -7277,8 +7854,21 @@ impl Engine {
         det: &Detection,
         rescue_mesh: Option<&[(f32, f32)]>,
     ) -> Option<irlume_vision::quality::OfiqQualityMetrics> {
+        self.compute_rgb_ofiq_telemetry_with_mesh(view, det, rescue_mesh)
+            .0
+    }
+
+    fn compute_rgb_ofiq_telemetry_with_mesh(
+        &mut self,
+        view: &align::RgbView<'_>,
+        det: &Detection,
+        rescue_mesh: Option<&[(f32, f32)]>,
+    ) -> (
+        Option<irlume_vision::quality::OfiqQualityMetrics>,
+        Option<Vec<(f32, f32)>>,
+    ) {
         if self.authentication_deadline.is_some() || self.identification_control.is_some() {
-            return None;
+            return (None, None);
         }
         let mut owned_mesh = None;
         let mesh_src = if let Some(lm) = rescue_mesh {
@@ -7307,7 +7897,7 @@ impl Engine {
         let mesh_lm: Option<&[(f32, f32)]> = rescue_mesh.or(owned_mesh.as_deref());
         let pose_3d = mesh_lm
             .and_then(|lm| irlume_vision::pnp::solve_odlt_lost(lm, view.width, view.height, None));
-        let metrics = irlume_vision::quality::measure_ofiq_quality(
+        let Some(metrics) = irlume_vision::quality::measure_ofiq_quality(
             view.data,
             view.width,
             view.height,
@@ -7315,12 +7905,14 @@ impl Engine {
             &det.landmarks,
             mesh_lm,
             pose_3d,
-        )?;
+        ) else {
+            return (None, owned_mesh);
+        };
         if irlume_common::dbglog::on() {
             let line = format_ofiq_telemetry_log(&metrics, mesh_src);
             irlume_common::dlog!("{line}");
         }
-        Some(metrics)
+        (Some(metrics), owned_mesh)
     }
 
     pub fn has_mesh(&self) -> bool {
@@ -8045,6 +8637,7 @@ impl Engine {
             paired_landmarks: None,
             high_backlighting,
             ofiq_quality: None,
+            phase2_telemetry: None,
         };
         Ok(DeferredAssessment {
             assessment,
@@ -8060,6 +8653,7 @@ impl Engine {
             ),
             ir_washout_roi: None,
             ir_proactive_roi: None,
+            phase2_inputs: None,
         })
     }
 
@@ -9419,7 +10013,8 @@ impl Engine {
                     paired_landmarks: None,
                     high_backlighting: false,
                     ofiq_quality: None,
-                }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None });
+                    phase2_telemetry: None,
+                }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None, phase2_inputs: None });
             }
         };
         if stale_pair_reason.is_some() {
@@ -9897,10 +10492,48 @@ impl Engine {
             ),
             high_backlighting,
             ofiq_quality: None,
+            phase2_telemetry: None,
         };
         if split_pair {
             operation.lease().validate().map_err(lease_unavailable)?;
         }
+        let ir_rotation = ir.sensor_rotation();
+        let phase2_inputs = if !stale_pair
+            && (ir_stats.strobe_burst.is_some() || ir_stats.raw_frame_snapshot.is_some())
+        {
+            ir_top.as_ref().map(|ir_face| {
+                let fc = flat_cross.or_else(|| {
+                    oriented_flat_cross_of(
+                        ir_stats.raw_frame_snapshot.as_ref(),
+                        Some(ir_face),
+                        ir_rotation,
+                    )
+                });
+                let strobe_burst = ir_stats.strobe_burst.take();
+                let ir_gate_luma = if strobe_burst.is_none() {
+                    Some(ir_stats.saturation_frame.take().unwrap_or(ir.data))
+                } else {
+                    None
+                };
+                Phase2DeferredInputs {
+                    ir_width: ir.width,
+                    ir_height: ir.height,
+                    ir_bbox: ir_face.bbox,
+                    ir_landmarks: ir_face.landmarks,
+                    ir_white_level: ir_stats.white_level,
+                    ir_wire_pixel_format: ir_stats.ir_wire_pixel_format,
+                    ir_grey16_shift: ir_stats.grey16_shift,
+                    ir_metadata_inverted: ir_stats.illumination_metadata_inverted,
+                    ir_rotation,
+                    ir_raw_frame_snapshot: ir_stats.raw_frame_snapshot.take(),
+                    strobe_burst,
+                    flat_cross: fc,
+                    ir_gate_luma,
+                }
+            })
+        } else {
+            None
+        };
         Ok(DeferredAssessment {
             assessment,
             identity: (
@@ -9926,6 +10559,7 @@ impl Engine {
             ),
             ir_washout_roi,
             ir_proactive_roi,
+            phase2_inputs,
         })
     }
 
@@ -9944,6 +10578,7 @@ impl Engine {
         let DeferredAssessment {
             mut assessment,
             identity: (rgb, ir),
+            phase2_inputs,
             ..
         } = evidence;
         self.check_request_active()?;
@@ -10027,11 +10662,29 @@ impl Engine {
                     width: rgb_image.width,
                     height: rgb_image.height,
                 };
-                assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
+                let (ofiq, owned_mesh) = self.compute_rgb_ofiq_telemetry_with_mesh(
                     &rgb_view,
                     &rgb_image.face,
                     rgb_image.rescue_mesh.as_deref(),
                 );
+                let pose_3d = ofiq.as_ref().and_then(|q| q.pose_3d);
+                let mesh_lm = rgb_image.rescue_mesh.as_deref().or(owned_mesh.as_deref());
+                assessment.ofiq_quality = ofiq;
+                if let Some(inputs) = phase2_inputs {
+                    let telemetry = compute_phase2_shadow_telemetry(
+                        &rgb_view,
+                        &rgb_image.face,
+                        mesh_lm,
+                        pose_3d,
+                        &inputs,
+                    );
+                    if irlume_common::dbglog::on() {
+                        let line = format_phase2_telemetry_log(&telemetry);
+                        irlume_common::dlog!("{line}");
+                    }
+                    assessment.phase2_telemetry = Some(telemetry);
+                    drop(inputs);
+                }
             }
         }
         Ok(assessment)
@@ -12202,11 +12855,33 @@ impl Engine {
                                             width: rgb_image.width,
                                             height: rgb_image.height,
                                         };
-                                        assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
-                                            &rgb_view,
-                                            &rgb_image.face,
-                                            rgb_image.rescue_mesh.as_deref(),
-                                        );
+                                        let (ofiq, owned_mesh) =
+                                            self.compute_rgb_ofiq_telemetry_with_mesh(
+                                                &rgb_view,
+                                                &rgb_image.face,
+                                                rgb_image.rescue_mesh.as_deref(),
+                                            );
+                                        let pose_3d = ofiq.as_ref().and_then(|q| q.pose_3d);
+                                        let mesh_lm = rgb_image
+                                            .rescue_mesh
+                                            .as_deref()
+                                            .or(owned_mesh.as_deref());
+                                        assessment.ofiq_quality = ofiq;
+                                        if let Some(inputs) = evidence.phase2_inputs {
+                                            let telemetry = compute_phase2_shadow_telemetry(
+                                                &rgb_view,
+                                                &rgb_image.face,
+                                                mesh_lm,
+                                                pose_3d,
+                                                &inputs,
+                                            );
+                                            if irlume_common::dbglog::on() {
+                                                let line = format_phase2_telemetry_log(&telemetry);
+                                                irlume_common::dlog!("{line}");
+                                            }
+                                            assessment.phase2_telemetry = Some(telemetry);
+                                            drop(inputs);
+                                        }
                                     }
                                 }
                                 return Ok(PreparedPairAuthentication::Ready(Box::new(assessment)));
@@ -20696,6 +21371,7 @@ mod engine_tests {
             paired_landmarks: None,
             high_backlighting: false,
             ofiq_quality: None,
+            phase2_telemetry: None,
         };
         (enr, a)
     }
@@ -24570,6 +25246,7 @@ mod engine_tests {
             paired_landmarks: None,
             high_backlighting: true,
             ofiq_quality: None,
+            phase2_telemetry: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
         assert_eq!(facts.rgb_face, Some((0.25, 0.75)));
@@ -24637,6 +25314,7 @@ mod engine_tests {
                 paired_landmarks: None,
                 high_backlighting: false,
                 ofiq_quality: None,
+                phase2_telemetry: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
         };
@@ -25210,6 +25888,7 @@ mod engine_tests {
                         identity: (Some(make_identity()), None),
                         ir_washout_roi: None,
                         ir_proactive_roi: None,
+                        phase2_inputs: None,
                     },
                     &(),
                 )
@@ -25241,6 +25920,7 @@ mod engine_tests {
                         identity: (Some(make_identity()), None),
                         ir_washout_roi: None,
                         ir_proactive_roi: None,
+                        phase2_inputs: None,
                     },
                     &(),
                 )
@@ -25263,6 +25943,7 @@ mod engine_tests {
                     identity: (Some(make_identity()), None),
                     ir_washout_roi: None,
                     ir_proactive_roi: None,
+                    phase2_inputs: None,
                 },
                 &(),
             )
@@ -25287,6 +25968,7 @@ mod engine_tests {
                     identity: (Some(make_identity()), None),
                     ir_washout_roi: None,
                     ir_proactive_roi: None,
+                    phase2_inputs: None,
                 },
                 &(),
             )
@@ -25373,6 +26055,549 @@ mod engine_tests {
         );
     }
 
+    struct SyntheticPhase2Scene {
+        rgb: Vec<u8>,
+        width: u32,
+        height: u32,
+        det: Detection,
+        mesh_lm: Vec<(f32, f32)>,
+        pose: irlume_vision::pnp::Pose3D,
+        inputs: Phase2DeferredInputs,
+    }
+
+    fn synthetic_phase2_paired_scene() -> SyntheticPhase2Scene {
+        let (w, h) = (160u32, 160u32);
+        let k = irlume_vision::pnp::CameraIntrinsics::default_for_frame(w, h)
+            .expect("non-zero frame dims");
+        let tz = 45.0_f64;
+        let pose = irlume_vision::pnp::Pose3D {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            translation_cm: [0.0, 0.0, tz as f32],
+            reproj_rms_px: 0.0,
+            ofiq_pose_q: irlume_vision::pnp::OfiqHeadPoseQuality {
+                yaw_q: 100,
+                pitch_q: 100,
+                roll_q: 100,
+            },
+            arcface_pose_utility: 1.0,
+        };
+        let proj = |p: [f64; 3]| -> (f32, f32) {
+            let z = p[2] + tz;
+            (
+                (k.fx * p[0] / z + k.cx) as f32,
+                (k.fy * p[1] / z + k.cy) as f32,
+            )
+        };
+        let mut mesh_lm = vec![(k.cx as f32, k.cy as f32); irlume_vision::MESH_N];
+        for &(id, pw, _) in &irlume_vision::pnp::RIGID_SKULL_BASIS {
+            mesh_lm[usize::from(id)] = proj(pw);
+        }
+        for v in &irlume_vision::photometry::PHOTOMETRY_SKIN_MESH {
+            mesh_lm[usize::from(v.id)] = proj(v.pos_w);
+        }
+        for v in &irlume_vision::stereo::RIGID_STEREO_VERTICES {
+            mesh_lm[usize::from(v.id)] = proj(v.pos_w_cm);
+        }
+        let le_x = 0.5 * (mesh_lm[33].0 + mesh_lm[133].0);
+        let le_y = 0.5 * (mesh_lm[33].1 + mesh_lm[133].1);
+        let re_x = 0.5 * (mesh_lm[362].0 + mesh_lm[263].0);
+        let re_y = 0.5 * (mesh_lm[362].1 + mesh_lm[263].1);
+        let lm5 = [
+            (le_x, le_y),
+            (re_x, re_y),
+            mesh_lm[4],
+            (le_x + 4.0, mesh_lm[4].1 + 14.0),
+            (re_x - 4.0, mesh_lm[4].1 + 14.0),
+        ];
+        let bbox = [40.0_f32, 30.0, 120.0, 130.0];
+        let det = Detection {
+            bbox,
+            score: 0.95,
+            landmarks: lm5,
+        };
+
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut lit_pixels = vec![0u8; (w * h) as usize];
+        let mut dark_pixels = vec![0u8; (w * h) as usize];
+        let led = [2.0_f64, -3.0, 0.0];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let xf = x as f64;
+                let yf = y as f64;
+                // Deterministic vertical stripes ensure strong horizontal
+                // epipolar gradient energy for NGF matching.
+                let stripe = 0.92 + 0.08 * (xf * 0.65).sin();
+                let xw = (xf - k.cx) / k.fx * tz;
+                let yw = (yf - k.cy) / k.fy * tz;
+                let r2 = (xw * xw + yw * yw) / 36.0;
+                let nz = -(1.0 - r2.min(0.85)).sqrt();
+                let nx = (xw / 6.0) * 0.6;
+                let ny = (yw / 6.0) * 0.6;
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+                let lx = led[0] - xw;
+                let ly = led[1] - yw;
+                let lz = led[2] - tz;
+                let d2 = lx * lx + ly * ly + lz * lz;
+                let d = d2.sqrt();
+                let cos_t = ((nx * lx + ny * ly + nz * lz) / (nlen * d)).max(0.0);
+                let active_lin = (0.48 * cos_t * (tz * tz / d2) * stripe).clamp(0.02, 0.65);
+                let amb_lin = (0.12 * stripe).clamp(0.01, 0.25);
+                let lit_lin = (amb_lin + active_lin).clamp(0.0, 0.92);
+                lit_pixels[y * w as usize + x] = (lit_lin.powf(1.0 / 2.2) * 255.0).round() as u8;
+                dark_pixels[y * w as usize + x] = (amb_lin.powf(1.0 / 2.2) * 255.0).round() as u8;
+                let r_u8 = ((0.50 * stripe).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+                let g_u8 = ((0.40 * stripe).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+                let b_u8 = ((0.35 * stripe).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+                let off = (y * w as usize + x) * 3;
+                rgb[off] = r_u8;
+                rgb[off + 1] = g_u8;
+                rgb[off + 2] = b_u8;
+            }
+        }
+
+        let mut tracker = irlume_camera::frame_provenance::TimestampTracker::new();
+        let ts0 = tracker
+            .observe(
+                100_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("ts0");
+        let ts1 = tracker
+            .observe(
+                133_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("ts1");
+        let ts2 = tracker
+            .observe(
+                166_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("ts2");
+        let cs = Some(irlume_camera::ir_metadata::FrameCaptureStats {
+            exposure_time_100ns: Some(100_000),
+            iso_speed: Some(400),
+            sensor_framerate_num: None,
+            sensor_framerate_den: None,
+        });
+        let raw_snap = irlume_camera::RawIrFrameSnapshot {
+            payload: lit_pixels.clone(),
+            pixel: irlume_camera::RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        };
+        let fc = oriented_flat_cross_of(
+            Some(&raw_snap),
+            Some(&det),
+            irlume_camera::sensor_mount::SensorRotation::Deg0,
+        );
+        let inputs = Phase2DeferredInputs {
+            ir_width: w,
+            ir_height: h,
+            ir_bbox: bbox,
+            ir_landmarks: lm5,
+            ir_white_level: Some(255),
+            ir_wire_pixel_format: irlume_camera::RawIrPixelFormat::Grey8,
+            ir_grey16_shift: None,
+            ir_metadata_inverted: false,
+            ir_rotation: irlume_camera::sensor_mount::SensorRotation::Deg0,
+            ir_raw_frame_snapshot: Some(raw_snap),
+            strobe_burst: Some(irlume_camera::StrobeBurstTelemetry {
+                frames: vec![
+                    irlume_camera::StrobeBurstFrame {
+                        pixels: lit_pixels.clone(),
+                        illumination: irlume_camera::ir_metadata::Illumination::Lit,
+                        capture_stats: cs,
+                        timestamp: ts0,
+                        is_gate_frame: true,
+                    },
+                    irlume_camera::StrobeBurstFrame {
+                        pixels: dark_pixels,
+                        illumination: irlume_camera::ir_metadata::Illumination::Dark,
+                        capture_stats: cs,
+                        timestamp: ts1,
+                        is_gate_frame: false,
+                    },
+                    irlume_camera::StrobeBurstFrame {
+                        pixels: lit_pixels,
+                        illumination: irlume_camera::ir_metadata::Illumination::Lit,
+                        capture_stats: cs,
+                        timestamp: ts2,
+                        is_gate_frame: false,
+                    },
+                ],
+                gate_index: 0,
+            }),
+            flat_cross: fc,
+            ir_gate_luma: None,
+        };
+        SyntheticPhase2Scene {
+            rgb,
+            width: w,
+            height: h,
+            det,
+            mesh_lm,
+            pose,
+            inputs,
+        }
+    }
+
+    #[test]
+    fn phase2_shadow_telemetry_populates_in_memory_without_altering_verdicts_or_fingerprints() {
+        struct RestoreVit<'a> {
+            engine: &'a mut Engine,
+            scores: Vec<f32>,
+        }
+        impl Drop for RestoreVit<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.scores);
+            }
+        }
+        let _g = env_guard();
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let guard = RestoreVit {
+            engine: &mut s.engine,
+            scores: saved_vit,
+        };
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
+
+        let SyntheticPhase2Scene {
+            rgb,
+            width: w,
+            height: h,
+            det,
+            mesh_lm,
+            pose,
+            inputs,
+        } = synthetic_phase2_paired_scene();
+        let rgb_view = align::RgbView {
+            data: &rgb,
+            width: w,
+            height: h,
+        };
+        let tel =
+            compute_phase2_shadow_telemetry(&rgb_view, &det, Some(&mesh_lm), Some(pose), &inputs);
+        let rad = tel.radiometry.as_ref().expect("radiometry populated");
+        assert_eq!(
+            rad.kernel,
+            Some(irlume_vision::radiometry::LockInKernel::DetrendedTriplet)
+        );
+        assert_eq!(rad.abstain_reason, None);
+        assert!(rad.emva_snr_est.is_finite());
+        assert!(rad.strobe_cov_slope.is_finite());
+        assert!(tel.photometry.is_some(), "photometry populated");
+        assert!(tel.cross_spectral.is_some(), "cross_spectral populated");
+        assert!(
+            tel.stereo_bulk_disparity_px.is_some_and(f32::is_finite),
+            "bulk disparity populated"
+        );
+        assert!(tel.stereo_relief.is_some(), "stereo_relief populated");
+        assert!(tel.flat_cross.is_some(), "flat_cross populated");
+
+        let line = format_phase2_telemetry_log(&tel);
+        assert!(line.starts_with("phase2(shadow): "), "{line}");
+        assert!(line.len() < 384, "line too long: {}", line.len());
+        for forbidden in ["embedding", "similarity", "cosine", "match", "score"] {
+            assert!(
+                !line.to_ascii_lowercase().contains(forbidden),
+                "unexpected {forbidden} in: {line}"
+            );
+        }
+
+        // InsufficientMatches debug name must never leak "match" into logs.
+        let mut insuf = tel.clone();
+        if let Some(ref mut rel) = insuf.stereo_relief {
+            rel.abstain_reason =
+                Some(irlume_vision::stereo::StereoAbstainReason::InsufficientMatches);
+        }
+        let insuf_line = format_phase2_telemetry_log(&insuf);
+        assert!(
+            !insuf_line.to_ascii_lowercase().contains("match"),
+            "forbidden substring in: {insuf_line}"
+        );
+
+        // Materialized verdicts, embeddings, and OFIQ must be bit-exact with
+        // and without Phase 2 shadow inputs.
+        let (_, mut base_a) = pad_matching_fixture(0.2, false);
+        base_a.embedding = None;
+        let (_, mut shadow_a) = pad_matching_fixture(0.2, false);
+        shadow_a.embedding = None;
+        let make_id = || IdentityImage {
+            data: rgb.clone(),
+            width: w,
+            height: h,
+            face: det.clone(),
+            rescue_mesh: Some(mesh_lm.clone()),
+        };
+        let baseline = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: base_a,
+                    identity: (Some(make_id()), None),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                },
+                &(),
+            )
+            .expect("baseline materialization");
+        assert!(baseline.phase2_telemetry.is_none());
+
+        let jout_before = irlume_common::journal_out::emitted_lines();
+        let with_shadow = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: shadow_a,
+                    identity: (Some(make_id()), None),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: Some(inputs.clone()),
+                },
+                &(),
+            )
+            .expect("shadow materialization");
+        let jout_delta = irlume_common::journal_out::emitted_lines() - jout_before;
+        if !irlume_common::dbglog::on() {
+            assert_eq!(jout_delta, 0);
+        }
+        assert_eq!(with_shadow.verdict, baseline.verdict);
+        assert_eq!(with_shadow.reason, baseline.reason);
+        assert_eq!(with_shadow.deny_cause, baseline.deny_cause);
+        assert_eq!(with_shadow.embedding, baseline.embedding);
+        assert_eq!(with_shadow.ir_embedding, baseline.ir_embedding);
+        assert_eq!(with_shadow.ofiq_quality, baseline.ofiq_quality);
+        assert!(with_shadow.phase2_telemetry.is_some());
+
+        // Mismatched TimestampSource, stream_epoch, and discontinuity must fail closed.
+        let mut bad_src = inputs.clone();
+        let mut other_tracker = irlume_camera::frame_provenance::TimestampTracker::new();
+        let bad_ts = other_tracker
+            .observe(
+                133_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::StartOfExposure,
+            )
+            .expect("bad_ts");
+        bad_src.strobe_burst.as_mut().expect("burst").frames[1].timestamp = bad_ts;
+        let bad_src_tel =
+            compute_phase2_shadow_telemetry(&rgb_view, &det, Some(&mesh_lm), Some(pose), &bad_src);
+        assert_eq!(
+            bad_src_tel
+                .radiometry
+                .as_ref()
+                .and_then(|r| r.abstain_reason),
+            Some(irlume_vision::radiometry::PhotometryAbstainReason::InvalidTimestamps)
+        );
+
+        let mut bad_epoch = inputs.clone();
+        let mut epoch_tracker = irlume_camera::frame_provenance::TimestampTracker::new();
+        epoch_tracker.begin_new_epoch().expect("new epoch");
+        let epoch_ts = epoch_tracker
+            .observe(
+                133_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("epoch_ts");
+        bad_epoch.strobe_burst.as_mut().expect("burst").frames[1].timestamp = epoch_ts;
+        let bad_epoch_tel = compute_phase2_shadow_telemetry(
+            &rgb_view,
+            &det,
+            Some(&mesh_lm),
+            Some(pose),
+            &bad_epoch,
+        );
+        assert_eq!(
+            bad_epoch_tel
+                .radiometry
+                .as_ref()
+                .and_then(|r| r.abstain_reason),
+            Some(irlume_vision::radiometry::PhotometryAbstainReason::InvalidTimestamps)
+        );
+
+        let mut bad_disc = inputs.clone();
+        let mut disc_tracker = irlume_camera::frame_provenance::TimestampTracker::new();
+        let _ = disc_tracker
+            .observe(
+                90_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("pre-disc");
+        disc_tracker.begin_new_epoch().expect("disc epoch");
+        let disc_ts0 = disc_tracker
+            .observe(
+                100_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("disc_ts0");
+        let disc_ts1 = disc_tracker
+            .observe(
+                133_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("disc_ts1");
+        let disc_ts2 = disc_tracker
+            .observe(
+                166_000,
+                irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("disc_ts2");
+        assert!(disc_ts0.discontinuity());
+        assert!(!disc_ts1.discontinuity() && !disc_ts2.discontinuity());
+        assert_eq!(disc_ts0.stream_epoch(), disc_ts1.stream_epoch());
+        assert_eq!(disc_ts1.stream_epoch(), disc_ts2.stream_epoch());
+        let bad_burst = bad_disc.strobe_burst.as_mut().expect("burst");
+        bad_burst.frames[0].timestamp = disc_ts0;
+        bad_burst.frames[1].timestamp = disc_ts1;
+        bad_burst.frames[2].timestamp = disc_ts2;
+        let bad_disc_tel =
+            compute_phase2_shadow_telemetry(&rgb_view, &det, Some(&mesh_lm), Some(pose), &bad_disc);
+        assert_eq!(
+            bad_disc_tel
+                .radiometry
+                .as_ref()
+                .and_then(|r| r.abstain_reason),
+            Some(irlume_vision::radiometry::PhotometryAbstainReason::InvalidTimestamps)
+        );
+
+        // Unattested ceiling (white_level == None) must derive a plateau mask
+        // from raw_frame_snapshot without substituting a hard-coded 253 ceiling.
+        let mut unattested = inputs;
+        unattested.ir_white_level = None;
+        unattested.ir_wire_pixel_format = irlume_camera::RawIrPixelFormat::Grey16;
+        let mut raw_g16 = vec![0u8; (w * h * 2) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let val: u16 = if (50..80).contains(&x) && (50..80).contains(&y) {
+                    2000
+                } else if x == 100 && y == 100 {
+                    // Isolated bright pixel near 255 equivalent must not trigger plateau.
+                    65000
+                } else {
+                    (500 + (x * 7 + y * 5)) as u16
+                };
+                let off = (y * w as usize + x) * 2;
+                raw_g16[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let g16_snap = irlume_camera::RawIrFrameSnapshot {
+            payload: raw_g16,
+            pixel: irlume_camera::RawIrPixelFormat::Grey16,
+            width: w,
+            height: h,
+            stride_bytes: (w * 2) as usize,
+        };
+        let mask = compute_gate_plateau_mask(
+            &g16_snap,
+            irlume_camera::sensor_mount::SensorRotation::Deg0,
+            w,
+            h,
+            &det.bbox,
+        )
+        .expect("plateau mask");
+        assert_eq!(mask[65 * w as usize + 65], 1, "interior plateau flagged");
+        assert_eq!(
+            mask[100 * w as usize + 100],
+            0,
+            "isolated spike not flagged"
+        );
+    }
+
+    #[test]
+    fn phase2_shadow_telemetry_degrades_gracefully_when_mesh_is_none() {
+        struct RestoreState<'a> {
+            engine: &'a mut Engine,
+            mesh: Option<irlume_vision::FaceMesh>,
+            vit_scores: Vec<f32>,
+        }
+        impl Drop for RestoreState<'_> {
+            fn drop(&mut self) {
+                self.engine.mesh = self.mesh.take();
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+            }
+        }
+        let _g = env_guard();
+        let mut s = shared();
+        let saved_mesh = s.engine.mesh.take();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let guard = RestoreState {
+            engine: &mut s.engine,
+            mesh: saved_mesh,
+            vit_scores: saved_vit,
+        };
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
+
+        let SyntheticPhase2Scene {
+            rgb,
+            width: w,
+            height: h,
+            det,
+            inputs,
+            ..
+        } = synthetic_phase2_paired_scene();
+        let rgb_view = align::RgbView {
+            data: &rgb,
+            width: w,
+            height: h,
+        };
+
+        let tel = compute_phase2_shadow_telemetry(&rgb_view, &det, None, None, &inputs);
+        assert_eq!(tel.radiometry.as_ref().and_then(|r| r.abstain_reason), None);
+        assert!(tel.flat_cross.is_some());
+        assert!(tel.stereo_bulk_disparity_px.is_some_and(f32::is_finite));
+        assert!(tel.photometry.is_none());
+        assert!(tel.cross_spectral.is_none());
+        assert!(tel.stereo_relief.is_none());
+
+        let (_, mut live_a) = pad_matching_fixture(0.2, false);
+        live_a.embedding = None;
+        let out = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: live_a,
+                    identity: (
+                        Some(IdentityImage {
+                            data: rgb,
+                            width: w,
+                            height: h,
+                            face: det,
+                            rescue_mesh: None,
+                        }),
+                        None,
+                    ),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: Some(inputs),
+                },
+                &(),
+            )
+            .expect("mesh-less materialization");
+        let mat_tel = out.phase2_telemetry.expect("phase2 telemetry populated");
+        assert_eq!(
+            mat_tel.radiometry.as_ref().and_then(|r| r.abstain_reason),
+            None
+        );
+        assert!(mat_tel.flat_cross.is_some());
+        assert!(mat_tel.stereo_bulk_disparity_px.is_some_and(f32::is_finite));
+        assert!(mat_tel.photometry.is_none());
+        assert!(mat_tel.cross_spectral.is_none());
+        assert!(mat_tel.stereo_relief.is_none());
+    }
+
     #[test]
     fn deadline_bound_ofiq_telemetry_skips_fresh_mesh_and_speculative_path_populates_ofiq() {
         struct RestoreState<'a> {
@@ -25457,6 +26682,7 @@ mod engine_tests {
                     ),
                     ir_washout_roi: None,
                     ir_proactive_roi: None,
+                    phase2_inputs: None,
                 },
                 &(),
             )
@@ -25524,6 +26750,7 @@ mod engine_tests {
                         identity: (Some(rgb_id), Some(ir_id)),
                         ir_washout_roi: None,
                         ir_proactive_roi: None,
+                        phase2_inputs: None,
                     },
                     None,
                     true,

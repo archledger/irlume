@@ -78,6 +78,7 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         paired_landmarks: None,
         high_backlighting: false,
         ofiq_quality: None,
+        phase2_telemetry: None,
     }
 }
 
@@ -457,6 +458,7 @@ pub fn managed_pair(
                         identity: (rgb.is_some().then(marker), ir.is_some().then(marker)),
                         ir_washout_roi: None,
                         ir_proactive_roi: None,
+                        phase2_inputs: None,
                     };
                     let prepared = engine
                         .prepare_pair_authentication_with(evidence, |_, mut e| {

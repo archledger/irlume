@@ -969,6 +969,7 @@ impl Engine {
                             identity: (),
                             ir_washout_roi: None,
                             ir_proactive_roi: None,
+                            phase2_inputs: None,
                         })
                     },
                     |_, evidence| Ok(evidence.assessment),

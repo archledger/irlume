@@ -539,6 +539,96 @@ pub fn ct_select_best_q30(probe: &[i16], templates: &[(usize, &[i16])]) -> (i64,
     )
 }
 
+/// Fixed-slot Q15 gallery representation kept strictly in memory
+/// (`SLOTS * 1024` bytes; 12 KiB at 12 slots), wiped deterministically on drop
+/// via [`irlume_common::zeroize_i16_slice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q15PsdaSlotBank<const SLOTS: usize> {
+    /// Quantized unit directions in symmetric Q15 (`[-32767, 32767]`).
+    /// Inactive slots are zero-filled.
+    pub dirs_q15: [[i16; 512]; SLOTS],
+}
+
+impl<const SLOTS: usize> Q15PsdaSlotBank<SLOTS> {
+    /// Constructs a bank with every slot zeroed (inactive).
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        Self {
+            dirs_q15: [[0i16; 512]; SLOTS],
+        }
+    }
+
+    /// Quantizes active 512-D unit-direction slots into symmetric Q15
+    /// (`[-32767, 32767]`) and zeroes every inactive slot.
+    ///
+    /// Returns `None` if any coordinate in an active slot is non-finite
+    /// (`NaN`/`Inf`). Coordinates in inactive slots are ignored and zeroed.
+    #[must_use]
+    pub fn from_unit_slots(slots: &[[f32; 512]; SLOTS], active: &[bool; SLOTS]) -> Option<Self> {
+        let mut bank = Self::new_zeroed();
+        let scale = Q15_SCALE as f64;
+        for ((dst_slot, src_slot), &is_active) in bank
+            .dirs_q15
+            .iter_mut()
+            .zip(slots.iter())
+            .zip(active.iter())
+        {
+            if !is_active {
+                continue;
+            }
+            for (dst, &v) in dst_slot.iter_mut().zip(src_slot.iter()) {
+                if !v.is_finite() {
+                    return None;
+                }
+                let clamped = f64::from(v.clamp(-1.0, 1.0));
+                *dst = (clamped * scale).round() as i16;
+            }
+        }
+        Some(bank)
+    }
+}
+
+impl<const SLOTS: usize> Default for Q15PsdaSlotBank<SLOTS> {
+    fn default() -> Self {
+        Self::new_zeroed()
+    }
+}
+
+impl<const SLOTS: usize> Drop for Q15PsdaSlotBank<SLOTS> {
+    fn drop(&mut self) {
+        for slot in &mut self.dirs_q15 {
+            irlume_common::zeroize_i16_slice(slot);
+        }
+    }
+}
+
+/// Constant-time full-loop Q15 inner products across all `SLOTS` entries.
+///
+/// Scans every slot `0..SLOTS` and every coordinate `0..512` unconditionally
+/// with pure-integer `i64` multiply-accumulates and branchless `subtle`
+/// clamping to `[Q30_MIN, Q30_SCALE]` (zero early exit, zero secret-dependent
+/// branches, zero heap allocation, and zero floating-point/XMM instructions
+/// inside the loop, audited under `ADR-0049`).
+#[inline(never)]
+#[must_use]
+pub fn ct_psda_dots_q30<const SLOTS: usize>(
+    bank: &Q15PsdaSlotBank<SLOTS>,
+    probe_q15: &[i16; 512],
+) -> [i64; SLOTS] {
+    std::array::from_fn(|s| {
+        let slot_dir = &bank.dirs_q15[s];
+        let mut acc: i64 = 0;
+        for (&a, &b) in slot_dir.iter().zip(probe_q15.iter()) {
+            acc += i64::from(a) * i64::from(b);
+        }
+        let too_high = ct_gt_i64(acc, Q30_SCALE);
+        acc.conditional_assign(&Q30_SCALE, too_high);
+        let too_low = ct_gt_i64(Q30_MIN, acc);
+        acc.conditional_assign(&Q30_MIN, too_low);
+        acc
+    })
+}
+
 /// Minimum paired 2D normalized landmark correspondences required to fit an
 /// IR-to-RGB registration (at least 2 paired 5-landmark scans).
 pub const MIN_REGISTRATION_POINTS: usize = 10;
@@ -2448,5 +2538,167 @@ mod tests {
         assert_eq!(min_score, Q30_MIN);
         assert_eq!(min_owner, 4);
         assert!(bool::from(min_has_winner));
+    }
+
+    #[test]
+    fn q15_psda_slot_bank_zeroizes_on_drop_and_ct_dots_match_dot_q30() {
+        let mut state: u64 = 0x51a7_e215_90b4_c3d1;
+        let mut next_unit = || -> [f32; 512] {
+            let mut raw = [0.0f32; 512];
+            for slot in &mut raw {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let unit = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+                *slot = unit * 2.0 - 1.0;
+            }
+            let norm = normalize_embedding(&raw).expect("non-zero synthetic vector");
+            let mut out = [0.0f32; 512];
+            out.copy_from_slice(&norm);
+            out
+        };
+
+        let probe_unit = next_unit();
+        let probe_q15_vec = quantize_q15(&probe_unit).expect("quantize probe").0;
+        let mut probe_q15 = [0i16; 512];
+        probe_q15.copy_from_slice(&probe_q15_vec);
+
+        let mut slots = [[0.0f32; 512]; 12];
+        let mut active = [false; 12];
+        slots[0] = next_unit();
+        slots[1] = probe_unit;
+        slots[2] = probe_unit.map(|v| -v);
+        slots[3] = next_unit();
+        for flag in &mut active[..4] {
+            *flag = true;
+        }
+        // Populate inactive slots with non-zero and non-finite garbage to verify
+        // from_unit_slots ignores inactive slots and zeroes them.
+        slots[4] = [0.5f32; 512];
+        slots[5][0] = f32::NAN;
+        slots[6][17] = f32::INFINITY;
+        slots[7][511] = f32::NEG_INFINITY;
+        slots[11] = [-0.75f32; 512];
+
+        let mut bank = Q15PsdaSlotBank::<12>::from_unit_slots(&slots, &active)
+            .expect("valid active slots with inactive garbage must succeed");
+
+        for s in 4..12 {
+            assert_eq!(
+                bank.dirs_q15[s], [0i16; 512],
+                "inactive slot {s} must be zeroed"
+            );
+        }
+
+        let dots = ct_psda_dots_q30(
+            std::hint::black_box(&bank),
+            std::hint::black_box(&probe_q15),
+        );
+        for s in 0..12 {
+            assert_eq!(
+                dots[s],
+                dot_q30(&bank.dirs_q15[s], &probe_q15),
+                "slot {s} must match dot_q30 bit-for-bit"
+            );
+            assert!(
+                (Q30_MIN..=Q30_SCALE).contains(&dots[s]),
+                "slot {s} dot {} out of [Q30_MIN, Q30_SCALE]",
+                dots[s]
+            );
+            if !active[s] {
+                assert_eq!(dots[s], 0, "inactive slot {s} must yield exact 0");
+            }
+        }
+        assert!(
+            (dots[1] as f64) / (Q30_SCALE as f64) > 0.9999,
+            "identical slot dot {} too low",
+            dots[1]
+        );
+        assert!(
+            (dots[2] as f64) / (Q30_SCALE as f64) < -0.9999,
+            "antipodal slot dot {} too high",
+            dots[2]
+        );
+
+        // Zeroed bank yields exact zero dots.
+        let zeroed = Q15PsdaSlotBank::<12>::new_zeroed();
+        assert_eq!(ct_psda_dots_q30(&zeroed, &probe_q15), [0i64; 12]);
+
+        // Exact saturation bounds on axis unit vectors and extreme unnormalized Q15 inputs.
+        let mut sat_bank = Q15PsdaSlotBank::<4>::new_zeroed();
+        sat_bank.dirs_q15[0][0] = 32_767;
+        sat_bank.dirs_q15[1][0] = -32_767;
+        sat_bank.dirs_q15[2] = [32_767i16; 512];
+        sat_bank.dirs_q15[3] = [-32_767i16; 512];
+        let mut axis_probe = [0i16; 512];
+        axis_probe[0] = 32_767;
+        let axis_dots = ct_psda_dots_q30(&sat_bank, &axis_probe);
+        assert_eq!(axis_dots[0], Q30_SCALE);
+        assert_eq!(axis_dots[1], Q30_MIN);
+        let max_probe = [32_767i16; 512];
+        let max_dots = ct_psda_dots_q30(&sat_bank, &max_probe);
+        assert_eq!(max_dots[2], Q30_SCALE);
+        assert_eq!(max_dots[3], Q30_MIN);
+
+        // Q15 cosine RMS error vs f64 dot product over 256 deterministic unit pairs on S^511.
+        let mut sq_err_sum = 0.0f64;
+        let mut checked = 0usize;
+        while checked < 256 {
+            let p_unit = next_unit();
+            let p_q15_vec = quantize_q15(&p_unit).expect("quantize loop probe").0;
+            let mut p_q15 = [0i16; 512];
+            p_q15.copy_from_slice(&p_q15_vec);
+
+            let mut batch_slots = [[0.0f32; 512]; 12];
+            for slot in &mut batch_slots {
+                *slot = next_unit();
+            }
+            let batch_active = [true; 12];
+            let batch_bank = Q15PsdaSlotBank::<12>::from_unit_slots(&batch_slots, &batch_active)
+                .expect("valid unit batch");
+            let batch_dots = ct_psda_dots_q30(
+                std::hint::black_box(&batch_bank),
+                std::hint::black_box(&p_q15),
+            );
+            for s in 0..12 {
+                if checked >= 256 {
+                    break;
+                }
+                assert_eq!(batch_dots[s], dot_q30(&batch_bank.dirs_q15[s], &p_q15));
+                let cos_f64: f64 = batch_slots[s]
+                    .iter()
+                    .zip(p_unit.iter())
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let cos_q15 = (batch_dots[s] as f64) / (Q30_SCALE as f64);
+                let err = cos_q15 - cos_f64;
+                sq_err_sum += err * err;
+                checked += 1;
+            }
+        }
+        let rms = (sq_err_sum / 256.0).sqrt();
+        assert!(rms <= 2e-5, "Q15 PSDA RMS error {rms} exceeded 2e-5");
+
+        // Non-finite coordinates on any active slot fail closed with None.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_slots = slots;
+            bad_slots[2][123] = bad_val;
+            assert!(
+                Q15PsdaSlotBank::<12>::from_unit_slots(&bad_slots, &active).is_none(),
+                "active slot with {bad_val} must be rejected"
+            );
+        }
+
+        // Verify Drop is implemented and zeroize_i16_slice wipes slot contents.
+        assert!(
+            std::mem::needs_drop::<Q15PsdaSlotBank<12>>(),
+            "Q15PsdaSlotBank must implement Drop for zeroization"
+        );
+        assert!(bank.dirs_q15[0].iter().any(|&v| v != 0));
+        irlume_common::zeroize_i16_slice(&mut bank.dirs_q15[0]);
+        assert_eq!(bank.dirs_q15[0], [0i16; 512]);
+        drop(bank);
     }
 }

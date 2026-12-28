@@ -79,7 +79,7 @@
           </g>
         </svg>
         <span>irlume</span>
-        <span class="version-chip tabular">v0.20.0</span>
+        <span class="version-chip tabular">v0.21.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -156,7 +156,7 @@
           <div class="callout callout-warn">
             <div class="callout-title">Honest pre-1.0 audit status</div>
             <p>
-              irlume is pre-1.0, solo-maintained (AI-assisted, human-directed), and has <strong>not yet undergone an independent third-party human security audit</strong>. Supported versions are <code class="inline-code">main</code>, the latest release (<code class="inline-code">v0.20.0</code>), and the nightly channel; older pre-1.0 tags do not receive backports. Independent review of the Critical and High tiers is actively welcomed.
+              irlume is pre-1.0, solo-maintained (AI-assisted, human-directed), and has <strong>not yet undergone an independent third-party human security audit</strong>. Supported versions are <code class="inline-code">main</code>, the latest release (<code class="inline-code">v0.21.0</code>), and the nightly channel; older pre-1.0 tags do not receive backports. Independent review of the Critical and High tiers is actively welcomed.
             </p>
           </div>
 
@@ -302,12 +302,12 @@
 python3 scripts/verify-release-assets.py /path/to/downloaded-assets
 
 # Online GitHub artifact attestation check (pinned to signing workflow):
-gh attestation verify irlume_0.20.0_amd64.deb \
+gh attestation verify irlume_0.21.0_amd64.deb \
   --repo archledger/irlume \
   --signer-workflow archledger/irlume/.github/workflows/slsa-provenance.yml
 
 # Offline attestation check using the downloaded release bundle:
-gh attestation verify irlume-0.20.0-1-x86_64.pkg.tar.zst \
+gh attestation verify irlume-0.21.0-1-x86_64.pkg.tar.zst \
   --bundle multiple.intoto.jsonl --repo archledger/irlume</code></pre>
           <p>
             Note from <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">VERIFY.md</a>: release packages are built outside CI, so the attestation records the exact digests confirmed by <code class="inline-code">verify-release.yml</code> and <code class="inline-code">slsa-provenance.yml</code> rather than claiming an isolated reproducible build.

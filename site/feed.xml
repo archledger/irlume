@@ -5,12 +5,21 @@
   <subtitle>Tagged Linux releases and hardware-measured security write-ups for irlume, local Rust face authentication for Linux.</subtitle>
   <link href="https://irlume.org/feed.xml" rel="self" type="application/atom+xml"/>
   <link href="https://irlume.org/releases/" rel="alternate" type="text/html"/>
-  <updated>2026-12-25T18:00:00Z</updated>
+  <updated>2026-12-27T18:00:00Z</updated>
   <author>
     <name>irlume contributors</name>
     <uri>https://irlume.org/</uri>
   </author>
   <rights>GPL-3.0-or-later</rights>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.21.0</id>
+    <title>irlume v0.21.0: typed settings registry, RGB BLC control, desktop-grade TUI, and multi-surface hardening</title>
+    <link href="https://irlume.org/releases/#v0.21.0" rel="alternate" type="text/html"/>
+    <updated>2026-12-27T00:00:00Z</updated>
+    <published>2026-12-27T00:00:00Z</published>
+    <summary>Adds the 23-key typed settings.conf registry and irlume config CLI, RGB backlight-compensation policy and cameras.d schema v3 profiles, proactive Round 1 IR Face-AE ROI, passive split-pair setup, desktop-grade TUI with Camera Controls, Inspectors, tactile ActionBars, and in-TUI sheets, plus extensive security and reliability hardening across daemon, core, vision, PAM, CLI, installers, and packaging.</summary>
+  </entry>
 
   <entry>
     <id>https://irlume.org/releases/#v0.20.0</id>

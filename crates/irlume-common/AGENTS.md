@@ -21,10 +21,11 @@ depends on it ([crates/README.md](../README.md)).
   `settings.rs` and `state_dir()` (`IRLUME_STATE_DIR`) still use `std::env`:
   never call `state_dir()` from code the PAM module runs.
 - The key=value files (`/etc/irlume/settings.conf`,
-  `/etc/irlume/cameras.conf`) are written only through `write_kv`, `write_kvs`
-  or `publish_kv_changes` (sets and removals in one publish, for
-  `split_publish`). They refuse, before any I/O, a key or value that would not
-  read back as one line, and never rebuild a file they cannot read.
+  `/etc/irlume/cameras.conf`) are written only through `write_kv`, `write_kvs`,
+  `remove_kv`, `remove_kvs` or `publish_kv_changes` (sets and removals in one
+  publish, for `split_publish`). They refuse, before any I/O, a key or value
+  that would not read back as one line, and never rebuild a file they cannot
+  read.
 - Ordinary advisory/startup selection reads `/etc/irlume/cameras.conf` through
   `read_camera_pin`. Engine request gates use `split_publish::read_camera_selection`
   to retain strict ordinary selection and split verification together;

@@ -29,6 +29,7 @@ pub mod moire;
 pub(crate) mod onnx_patch;
 pub mod pnp;
 pub mod quality;
+pub mod radiometry;
 #[cfg(feature = "tflite")]
 pub mod tflite;
 #[cfg(any(feature = "onnx", feature = "tflite"))]

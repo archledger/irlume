@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Building a telemetry-free ONNX Runtime for Linux authentication | irlume</title>
+  <title>Telemetry-Free ONNX Runtime for Linux Face Auth | irlume</title>
   <meta name="description" content="How irlume eliminates ONNX Runtime 1DS telemetry on Linux: ORT_DISABLE_TELEMETRY=1, --no_telemetry builds, and ELF symbol gates proving zero socket imports.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Building a telemetry-free ONNX Runtime for Linux authentication | irlume">
+  <meta property="og:title" content="Telemetry-Free ONNX Runtime for Linux Face Auth | irlume">
   <meta property="og:description" content="ADR-0044 engineering write-up: removing Microsoft's default-on 1DS telemetry from ONNX Runtime 1.32.0 with build-time ELF symbol and socket-import gates.">
   <meta property="og:url" content="https://irlume.org/research/telemetry-free-onnxruntime/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Building a telemetry-free ONNX Runtime for Linux authentication | irlume">
+  <meta name="twitter:title" content="Telemetry-Free ONNX Runtime for Linux Face Auth | irlume">
   <meta name="twitter:description" content="How irlume builds ONNX Runtime 1.32.0 without 1DS telemetry and enforces zero socket imports in CI (ADR-0044).">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,8 +41,9 @@
         "headline": "Building a telemetry-free ONNX Runtime for Linux authentication",
         "description": "Why Microsoft's official Linux ONNX Runtime binaries carry default-on 1DS telemetry since 1.29, and how irlume suppresses it in code and eliminates it from bundled binaries with ELF symbol gates (ADR-0044).",
         "url": "https://irlume.org/research/telemetry-free-onnxruntime/",
+        "image": "https://irlume.org/assets/og-card.png",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-28",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",

@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Linux desktops, login managers, and Bitwarden face unlock | irlume</title>
+  <title>KDE Plasma 6, GNOME &amp; Wayland Face Unlock on Linux | irlume</title>
   <meta name="description" content="How irlume works across KDE Plasma 6 (+ KCM), GNOME/GDM, SDDM, LightDM, greetd, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden polkit prompts.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Linux desktops, login managers, and Bitwarden face unlock">
+  <meta property="og:title" content="KDE Plasma 6, GNOME &amp; Wayland Face Unlock on Linux | irlume">
   <meta property="og:description" content="Exact trigger behavior and support boundaries for KDE Plasma 6, GNOME/GDM, Cinnamon, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden polkit in irlume.">
   <meta property="og:url" content="https://irlume.org/guides/desktops/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Linux desktops, login managers, and Bitwarden with irlume">
+  <meta name="twitter:title" content="KDE Plasma 6, GNOME &amp; Wayland Face Unlock on Linux | irlume">
   <meta name="twitter:description" content="How irlume integrates with KDE Plasma 6, GNOME/GDM, SDDM, COSMIC, Swaylock, Hyprlock, sudo, and Bitwarden.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,8 +41,9 @@
         "headline": "Linux desktops, login managers, and Bitwarden face unlock with irlume",
         "description": "Exact PAM trigger behavior, KDE Plasma 6 KCM details, GNOME/GDM and COSMIC rules, Bitwarden polkit setup, and XFCE screensaver limits for irlume.",
         "url": "https://irlume.org/guides/desktops/",
+        "image": "https://irlume.org/assets/og-card.png",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-26",
+        "dateModified": "2026-12-28",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -142,6 +143,13 @@
     <section class="article-section">
       <div class="wrap article-layout">
         <article class="article-body">
+          <div class="callout callout-ir">
+            <div class="callout-title">Quick answer: KDE Plasma 6, GNOME, and Wayland face unlock</div>
+            <p>
+              On KDE Plasma 6 (<code class="inline-code">plasmalogin</code> / SDDM + <code class="inline-code">kde</code> locker), GNOME 46+ (<code class="inline-code">gdm-password</code>), Cinnamon, LightDM, <code class="inline-code">greetd</code>, Hyprlock, Swaylock, <code class="inline-code">gtklock</code>, and <code class="inline-code">waylock</code>, press <strong>Enter</strong> on an empty password box to start one face scan; typing your password skips the camera. Privileged prompts (<code class="inline-code">sudo</code>, Polkit, Bitwarden) and COSMIC require hidden literal <code class="inline-code">yes</code> by default. KDE Plasma 6 also ships an optional read-only System Settings module (<code class="inline-code">irlume-kcm</code>).
+            </p>
+          </div>
+
           <h2 id="matrix">Login managers and lock screens</h2>
           <p class="table-scroll-hint">Swipe table horizontally to see all columns &rarr;</p>
           <div class="table-wrap">

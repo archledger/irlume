@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>irlume vs Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, authFace | irlume</title>
+  <title>Howdy vs Gaze vs irlume: 9 Linux Face Unlock Tools Compared</title>
   <meta name="description" content="Factual comparison of 9 Linux face auth tools: irlume, Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, and authFace on PAD, TPM keyring, and emitters.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Linux face authentication compared: irlume vs Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, authFace">
+  <meta property="og:title" content="Howdy vs Gaze vs irlume: 9 Linux Face Unlock Tools Compared">
   <meta property="og:description" content="Side-by-side comparison of 9 active Windows Hello alternatives for Linux on anti-spoofing, TPM 2.0 keyring unlock, IR emitters, UI, packaging, and honest trade-offs.">
   <meta property="og:url" content="https://irlume.org/compare/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Linux face authentication compared: 9 Windows Hello alternatives">
+  <meta name="twitter:title" content="Howdy vs Gaze vs irlume: 9 Linux Face Unlock Tools Compared">
   <meta name="twitter:description" content="Compare irlume, Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, and authFace on anti-spoofing, TPM keyring unlock, IR emitters, UI, and trade-offs.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,8 +41,9 @@
         "headline": "Linux face authentication compared: irlume vs Howdy, Gaze, Facelock, Ward, Visage, Biopass, Winky, and authFace",
         "description": "Factual technical comparison of nine Windows Hello-style face authentication tools for Linux across runtime architecture, anti-spoofing, TPM keyring unlock, IR emitters, desktop UI, packaging, and trade-offs.",
         "url": "https://irlume.org/compare/",
+        "image": "https://irlume.org/assets/og-card.png",
         "datePublished": "2026-12-22",
-        "dateModified": "2026-12-26",
+        "dateModified": "2026-12-28",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",
@@ -148,6 +149,13 @@
     <section class="article-section">
       <div class="wrap article-layout">
         <article class="article-body-wide">
+          <div class="callout callout-ir">
+            <div class="callout-title">Quick answer: Howdy vs Gaze vs irlume</div>
+            <p>
+              <strong>Howdy v3.0.2</strong> (Python + dlib) has broad distro and ARM64 packages, but ships no anti-spoofing (PAD) models, no TPM keyring unlock, and relies on external <code class="inline-code">linux-enable-ir-emitter</code> scripts. <strong>Gaze</strong> (Rust + D-Bus) adds a native GTK4 GUI (<code class="inline-code">gaze-gui</code>), MiniFASNet-V2 RGB liveness, desktop shell extensions, and TPM keyring unlock (requires AVX2). <strong>irlume v0.21.0</strong> (Rust + Unix socket) ships default-on dual-spectrum ViT RGB + FLIR IR PAD (blocking the 69/70 glossy print bypass measured on 2D IR cameras), built-in MS-XU emitter control with state restore, TPM 2.0 keyring/KWallet unlock, <code class="inline-code">fprintd</code> companion support, and GPG/SLSA-verified x86-64 packages, using a mouse-and-keyboard TUI instead of a GTK4 GUI.
+            </p>
+          </div>
+
           <h2 id="matrix">Side-by-side technical matrix</h2>
           <p>
             Every cell below comes from published project READMEs, releases, and source repositories. None of these tools replace a strong login passphrase or full-disk encryption, and every project keeps password fallback available.

@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Migrating from Howdy and linux-enable-ir-emitter to irlume | irlume</title>
+  <title>Migrate from Howdy &amp; linux-enable-ir-emitter | irlume</title>
   <meta name="description" content="Switch cleanly from Howdy and linux-enable-ir-emitter to irlume: remove pam_howdy.so, prevent IR emitter conflicts, and add RGB+IR PAD and TPM keyring unlock.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Migrating from Howdy and linux-enable-ir-emitter to irlume">
+  <meta property="og:title" content="Migrate from Howdy &amp; linux-enable-ir-emitter | irlume">
   <meta property="og:description" content="Step-by-step checklist for replacing Howdy and linux-enable-ir-emitter with irlume's native Rust daemon, built-in MS-XU emitter control, and default-on PAD.">
   <meta property="og:url" content="https://irlume.org/guides/howdy-migration/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Migrating from Howdy to irlume">
+  <meta name="twitter:title" content="Migrate from Howdy &amp; linux-enable-ir-emitter | irlume">
   <meta name="twitter:description" content="Cleanly remove pam_howdy.so and linux-enable-ir-emitter before enabling irlume on Fedora, Arch, Ubuntu, or Debian.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,6 +41,8 @@
         "name": "Migrate cleanly from Howdy and linux-enable-ir-emitter to irlume",
         "description": "Remove pam_howdy.so PAM lines and external IR emitter scripts, install irlume, verify IR emitter control safely with --dry-run, and enroll in irlume tui.",
         "url": "https://irlume.org/guides/howdy-migration/",
+        "image": "https://irlume.org/assets/og-card.png",
+        "dateModified": "2026-12-28",
         "step": [
           {
             "@type": "HowToStep",
@@ -144,6 +146,13 @@
     <section class="article-section">
       <div class="wrap article-layout">
         <article class="article-body">
+          <div class="callout callout-ir">
+            <div class="callout-title">Quick answer: switching from Howdy without camera conflicts</div>
+            <p>
+              Remove <code class="inline-code">pam_howdy.so</code> lines from <code class="inline-code">/etc/pam.d/</code> and disable <code class="inline-code">linux-enable-ir-emitter</code> services or udev rules before wiring irlume. Install irlume's native distro package (package install never touches PAM), inspect your sensor safely with <code class="inline-code">irlume doctor</code> and <code class="inline-code">sudo irlume ir-setup --dry-run</code>, then enroll and enable login surfaces in <code class="inline-code">irlume tui</code>.
+            </p>
+          </div>
+
           <h2 id="why">Why you must remove both before wiring irlume</h2>
           <p>
             Leaving <code class="inline-code">pam_howdy.so</code> active beside <code class="inline-code">pam_irlume.so</code> causes both modules to race for the same V4L2 camera nodes during login. Likewise, leaving <code class="inline-code">linux-enable-ir-emitter</code> systemd services or udev triggers enabled can overwrite UVC extension unit (MS-XU) registers that <code class="inline-code">irlumed</code> probes and restores around each capture.

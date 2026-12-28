@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Unlock GNOME Keyring and KWallet with face login and TPM 2.0 | irlume</title>
+  <title>Auto-Unlock GNOME Keyring &amp; KWallet on Face Login | irlume</title>
   <meta name="description" content="Use TPM 2.0 sealing in irlume to unlock GNOME Keyring, Fedora 45 oo7, and KDE KWallet automatically after Linux face or fingerprint login.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="Unlock GNOME Keyring and KWallet with face login and TPM 2.0">
+  <meta property="og:title" content="Auto-Unlock GNOME Keyring &amp; KWallet on Face Login | irlume">
   <meta property="og:description" content="Stop the second password prompt after Linux face or fingerprint login. Technical guide to irlume's TPM 2.0 wallet sealing, KDE KWallet, GNOME Keyring, oo7, and BIOS resealing.">
   <meta property="og:url" content="https://irlume.org/guides/tpm-keyring/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Unlock GNOME Keyring and KWallet with face login and TPM 2.0">
+  <meta name="twitter:title" content="Auto-Unlock GNOME Keyring &amp; KWallet on Face Login | irlume">
   <meta name="twitter:description" content="Automatic Linux keyring and KWallet unlock with face login via TPM 2.0 sealing in irlume.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,6 +41,8 @@
         "name": "Unlock GNOME Keyring and KDE KWallet automatically with Linux face login and TPM 2.0",
         "description": "Arm irlume's TPM 2.0 keyring envelope so a face or fingerprint login opens GNOME Keyring, Fedora 45 oo7, or KDE KWallet without a second password prompt.",
         "url": "https://irlume.org/guides/tpm-keyring/",
+        "image": "https://irlume.org/assets/og-card.png",
+        "dateModified": "2026-12-28",
         "step": [
           {
             "@type": "HowToStep",
@@ -144,6 +146,13 @@
     <section class="article-section">
       <div class="wrap article-layout">
         <article class="article-body">
+          <div class="callout callout-ir">
+            <div class="callout-title">Quick answer: stopping the second password prompt</div>
+            <p>
+              With a paired IR camera and TPM 2.0, wire your login screen (<code class="inline-code">sudo irlume login enable --apply</code>) and run <code class="inline-code">irlume keyring arm</code> as your normal desktop user (never under <code class="inline-code">sudo</code>). irlume seals the wallet secret in your TPM 2.0 and unseals it only after a live biometric match, unlocking KDE KWallet, classic GNOME Keyring, or Fedora 45 <code class="inline-code">oo7</code> automatically.
+            </p>
+          </div>
+
           <h2 id="setup">Prerequisites and arming</h2>
           <p>
             Before arming keyring unlock, verify three things on your machine: a qualified IR camera, an active TPM 2.0 (<code class="inline-code">irlume doctor</code> checks <code class="inline-code">sealed-storage</code>), and a wired login screen (<code class="inline-code">sudo irlume login enable --apply</code>).

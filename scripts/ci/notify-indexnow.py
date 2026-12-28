@@ -4,7 +4,10 @@
 """Submit canonical https://irlume.org/ sitemap URLs to IndexNow after deploy.
 
 Reads the public IndexNow verification key and canonical `<loc>` / `<lastmod>`
-entries from `site/`, optionally waits for the pushed commit's Cloudflare Pages
+entries from `site/`, optionally narrows the batch to only canonical URLs
+affected by the pushed commit diff (`--changed-only`, falling back to all
+sitemap URLs on shared asset/header/script changes, manual runs, or unavailable
+git history), optionally waits for the pushed commit's Cloudflare Pages
 deployment check run to succeed and for live https://irlume.org/sitemap.xml to
 serve the exact expected sitemap entries (avoiding premature pings while
 Cloudflare Pages is still deploying), and posts the batch to
@@ -19,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -43,6 +47,31 @@ GITHUB_REPO_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\.\.?$)[A-Za-z0-9_.-]+$"
 )
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+ZERO_COMMIT_SHA = "0" * 40
+SHARED_SITE_FILES = frozenset(
+    {
+        "site/style.css",
+        "site/noscript.css",
+        "site/app.js",
+        "site/theme-init.js",
+        "site/robots.txt",
+        "site/_headers",
+        "site/favicon.ico",
+        "site/favicon.svg",
+        "site/assets/og-card.png",
+    }
+)
+DOCS_SEARCH_FILES = frozenset(
+    {
+        "site/search.js",
+        "site/search-index.js",
+    }
+)
+HOMEPAGE_ONLY_FILES = frozenset(
+    {
+        "docs/assets/irlume-demo.gif",
+    }
+)
 
 
 def discover_indexnow_key(site_dir: Path) -> str:
@@ -94,6 +123,134 @@ def parse_sitemap_entries(xml_text: str) -> list[tuple[str, str | None]]:
 def parse_sitemap_urls(xml_text: str) -> list[str]:
     """Extract canonical https://irlume.org/... URLs from sitemap XML in document order."""
     return [url for url, _ in parse_sitemap_entries(xml_text)]
+
+
+def select_urls_for_changed_files(
+    changed_files: list[str] | None,
+    sitemap_urls: list[str],
+) -> list[str]:
+    """Map changed repo paths to affected canonical sitemap URLs in document order.
+
+    Returns all sitemap URLs when `changed_files` is `None` (diff unavailable) or
+    when a shared site-wide file (CSS, global JS, headers, robots, icons, OG card,
+    or a non-TUI asset) changed. Metadata-only files (sitemap.xml, feed.xml,
+    llms*.txt, security.txt, 404.html, IndexNow key) do not force re-submitting
+    unchanged canonical HTML pages.
+    """
+    if changed_files is None:
+        return list(sitemap_urls)
+
+    sitemap_set = set(sitemap_urls)
+    selected: set[str] = set()
+
+    for raw in changed_files:
+        path = raw.replace("\\", "/").strip()
+        while path.startswith("./"):
+            path = path[2:]
+        if not path:
+            continue
+
+        if path in SHARED_SITE_FILES:
+            return list(sitemap_urls)
+
+        if path in DOCS_SEARCH_FILES:
+            docs_url = f"{CANONICAL_PREFIX}docs/"
+            if docs_url in sitemap_set:
+                selected.add(docs_url)
+            continue
+
+        if path == "site/index.html" or path in HOMEPAGE_ONLY_FILES:
+            if CANONICAL_PREFIX in sitemap_set:
+                selected.add(CANONICAL_PREFIX)
+            continue
+
+        if path.startswith("site/assets/tui-") and path.endswith(".png"):
+            if CANONICAL_PREFIX in sitemap_set:
+                selected.add(CANONICAL_PREFIX)
+            continue
+
+        if path.startswith("site/assets/"):
+            return list(sitemap_urls)
+
+        if path.startswith("site/") and path.endswith("/index.html"):
+            rel_dir = path[len("site/") : -len("index.html")]
+            url = f"{CANONICAL_PREFIX}{rel_dir}"
+            if url in sitemap_set:
+                selected.add(url)
+
+    return [url for url in sitemap_urls if url in selected]
+
+
+def _run_git(repo_root: Path, git_args: list[str]) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return subprocess.run(
+            ["git", *git_args],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def git_changed_files(
+    repo_root: Path,
+    commit_sha: str,
+    base_sha: str | None = None,
+) -> list[str] | None:
+    """Return repo-relative paths changed in commit_sha (or base_sha..commit_sha).
+
+    Returns `None` when git history is unavailable (for example, a shallow clone
+    missing `base_sha` or a root commit without a parent) so callers can safely
+    fall back to submitting all sitemap URLs.
+    """
+    if not COMMIT_SHA_RE.fullmatch(commit_sha):
+        raise ValueError(f"Invalid 40-character commit SHA: {commit_sha!r}")
+
+    clean_base = (base_sha or "").strip()
+    if clean_base == ZERO_COMMIT_SHA:
+        clean_base = ""
+    if clean_base and not COMMIT_SHA_RE.fullmatch(clean_base):
+        raise ValueError(f"Invalid 40-character base SHA: {clean_base!r}")
+
+    head_ok = _run_git(repo_root, ["cat-file", "-e", f"{commit_sha}^{{commit}}"])
+    if head_ok is None or head_ok.returncode != 0:
+        return None
+
+    if clean_base:
+        base_ok = _run_git(repo_root, ["cat-file", "-e", f"{clean_base}^{{commit}}"])
+        if base_ok is None or base_ok.returncode != 0:
+            return None
+        proc = _run_git(
+            repo_root,
+            ["diff", "--no-renames", "--name-only", "-z", clean_base, commit_sha, "--"],
+        )
+    else:
+        parent_ok = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{commit_sha}^"])
+        if parent_ok is None or parent_ok.returncode != 0:
+            return None
+        proc = _run_git(
+            repo_root,
+            [
+                "diff-tree",
+                "--no-renames",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-m",
+                "--first-parent",
+                "-z",
+                commit_sha,
+                "--",
+            ],
+        )
+
+    if proc is None or proc.returncode != 0:
+        return None
+
+    decoded = proc.stdout.decode("utf-8", errors="surrogateescape")
+    return [entry for entry in decoded.split("\x00") if entry]
 
 
 def build_payload(key: str, urls: list[str]) -> dict[str, object]:
@@ -308,6 +465,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to the site/ directory (default: repo site/).",
     )
     parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=ROOT,
+        help="Path to the git repository root for --changed-only diff lookup (default: repo root).",
+    )
+    parser.add_argument(
         "--github-repo",
         default="",
         help="Optional owner/repo slug to wait for the commit's Cloudflare Pages check run.",
@@ -315,7 +478,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--commit-sha",
         default="",
-        help="Optional 40-char commit SHA paired with --github-repo.",
+        help="Optional 40-char commit SHA paired with --github-repo (or used with --changed-only).",
+    )
+    parser.add_argument(
+        "--base-sha",
+        default="",
+        help="Optional 40-char base commit SHA for --changed-only push ranges (all-zero SHA ignored).",
+    )
+    parser.add_argument(
+        "--changed-only",
+        action="store_true",
+        help="Submit only canonical URLs affected by changed files in git (falls back to all sitemap URLs if diff is unavailable).",
+    )
+    parser.add_argument(
+        "--changed-files",
+        nargs="*",
+        default=None,
+        help="Explicit repo-relative changed file paths (implies --changed-only without calling git).",
     )
     parser.add_argument(
         "--deploy-check-name",
@@ -346,17 +525,61 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if bool(args.github_repo) != bool(args.commit_sha):
+    if args.github_repo and not args.commit_sha:
         parser.error("--github-repo and --commit-sha must be provided together")
-    if args.github_repo:
-        if not GITHUB_REPO_RE.fullmatch(args.github_repo):
-            parser.error(f"invalid --github-repo value: {args.github_repo!r}")
-        if not COMMIT_SHA_RE.fullmatch(args.commit_sha):
-            parser.error(f"invalid --commit-sha value: {args.commit_sha!r}")
+    if args.commit_sha and not args.github_repo and not args.changed_only:
+        parser.error("--github-repo and --commit-sha must be provided together")
+    if args.github_repo and not GITHUB_REPO_RE.fullmatch(args.github_repo):
+        parser.error(f"invalid --github-repo value: {args.github_repo!r}")
+    if args.commit_sha and not COMMIT_SHA_RE.fullmatch(args.commit_sha):
+        parser.error(f"invalid --commit-sha value: {args.commit_sha!r}")
+
+    clean_base = args.base_sha.strip()
+    if clean_base == ZERO_COMMIT_SHA:
+        clean_base = ""
+    if clean_base:
+        if not args.changed_only and args.changed_files is None:
+            parser.error("--base-sha requires --changed-only")
+        if not COMMIT_SHA_RE.fullmatch(clean_base):
+            parser.error(f"invalid --base-sha value: {args.base_sha!r}")
 
     key = discover_indexnow_key(args.site_dir)
     entries = parse_sitemap_entries((args.site_dir / "sitemap.xml").read_text(encoding="utf-8"))
-    urls = [url for url, _ in entries]
+    all_urls = [url for url, _ in entries]
+
+    if args.changed_files is not None:
+        urls = select_urls_for_changed_files(args.changed_files, all_urls)
+    elif args.changed_only:
+        diff_sha = args.commit_sha
+        if not diff_sha:
+            head_proc = _run_git(args.repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            if head_proc is not None and head_proc.returncode == 0:
+                candidate = head_proc.stdout.decode("utf-8", errors="replace").strip()
+                if COMMIT_SHA_RE.fullmatch(candidate):
+                    diff_sha = candidate
+        changed = (
+            git_changed_files(args.repo_root, diff_sha, clean_base or None)
+            if diff_sha
+            else None
+        )
+        if changed is None:
+            print(
+                f"WARN: could not compute git diff; falling back to all {len(all_urls)} sitemap URLs",
+                file=sys.stderr,
+            )
+            urls = list(all_urls)
+        else:
+            urls = select_urls_for_changed_files(changed, all_urls)
+    else:
+        urls = list(all_urls)
+
+    if not urls:
+        if args.dry_run:
+            print(json.dumps({"skipped": True, "reason": "no changed canonical URLs", "urlList": []}, indent=2))
+        else:
+            print("OK: 0 changed canonical URLs; skipping IndexNow")
+        return 0
+
     payload = build_payload(key, urls)
 
     if args.dry_run:

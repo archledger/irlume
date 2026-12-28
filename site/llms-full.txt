@@ -99,8 +99,8 @@ irlume tui
 ```
 
 Interactive TUI and unified configuration (v0.21.0):
-- `irlume tui` offers a mouse-and-keyboard Simple Mode (Overview, 2x half-block framing viewfinder in Faces, and Login & Apps with TPM Wallet & Recovery) plus a 9-page Advanced Mode cockpit including Camera Controls (page `0`), live master-detail Inspectors, fuzzy Command Palette (`Ctrl+K`), searchable More actions launcher (`F2`), and `--high-contrast` accessibility mode.
-- `irlume config` provides one CLI interface for inspecting and updating all 23 `/etc/irlume/settings.conf` keys with provenance (`default`, `file`, `env`).
+- `irlume tui` offers a mouse-and-keyboard Simple Mode (Overview, 2x half-block framing viewfinder in Faces, and Login & Apps with TPM Wallet & Recovery) plus an Advanced Mode cockpit of up to 10 pages depending on camera and fingerprint hardware, including Camera Controls (page `0`), live master-detail Inspectors, fuzzy Command Palette (`Ctrl+K`), searchable More actions launcher (`F2`), and `--high-contrast` accessibility mode.
+- `irlume config` provides one CLI for inspecting and updating all 23 `/etc/irlume/settings.conf` keys with provenance (`default`, `file`, `env`).
 
 Clean rollback (Fedora, Ubuntu, Debian, Arch):
 ```sh

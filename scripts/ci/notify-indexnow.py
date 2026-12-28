@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -47,6 +48,8 @@ GITHUB_REPO_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/(?!\.\.?$)[A-Za-z0-9_.-]+$"
 )
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+WORKFLOW_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.ya?ml$")
+BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 ZERO_COMMIT_SHA = "0" * 40
 SHARED_SITE_FILES = frozenset(
     {
@@ -125,6 +128,35 @@ def parse_sitemap_urls(xml_text: str) -> list[str]:
     return [url for url, _ in parse_sitemap_entries(xml_text)]
 
 
+_ALL_URLS = object()
+
+
+def _classify_changed_path(raw: str, sitemap_set: set[str]) -> str | object | None:
+    """Map one changed repo path to a canonical URL, `_ALL_URLS`, or `None`."""
+    path = raw.replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    if not path:
+        return None
+
+    if path in SHARED_SITE_FILES:
+        return _ALL_URLS
+    if path in DOCS_SEARCH_FILES:
+        docs_url = f"{CANONICAL_PREFIX}docs/"
+        return docs_url if docs_url in sitemap_set else None
+    if path == "site/index.html" or path in HOMEPAGE_ONLY_FILES or (
+        path.startswith("site/assets/tui-") and path.endswith(".png")
+    ):
+        return CANONICAL_PREFIX if CANONICAL_PREFIX in sitemap_set else None
+    if path.startswith("site/assets/"):
+        return _ALL_URLS
+    if path.startswith("site/") and path.endswith("/index.html"):
+        rel_dir = path[len("site/") : -len("index.html")]
+        url = f"{CANONICAL_PREFIX}{rel_dir}"
+        return url if url in sitemap_set else None
+    return None
+
+
 def select_urls_for_changed_files(
     changed_files: list[str] | None,
     sitemap_urls: list[str],
@@ -142,49 +174,23 @@ def select_urls_for_changed_files(
 
     sitemap_set = set(sitemap_urls)
     selected: set[str] = set()
-
     for raw in changed_files:
-        path = raw.replace("\\", "/").strip()
-        while path.startswith("./"):
-            path = path[2:]
-        if not path:
-            continue
-
-        if path in SHARED_SITE_FILES:
+        mapped = _classify_changed_path(raw, sitemap_set)
+        if mapped is _ALL_URLS:
             return list(sitemap_urls)
-
-        if path in DOCS_SEARCH_FILES:
-            docs_url = f"{CANONICAL_PREFIX}docs/"
-            if docs_url in sitemap_set:
-                selected.add(docs_url)
-            continue
-
-        if path == "site/index.html" or path in HOMEPAGE_ONLY_FILES:
-            if CANONICAL_PREFIX in sitemap_set:
-                selected.add(CANONICAL_PREFIX)
-            continue
-
-        if path.startswith("site/assets/tui-") and path.endswith(".png"):
-            if CANONICAL_PREFIX in sitemap_set:
-                selected.add(CANONICAL_PREFIX)
-            continue
-
-        if path.startswith("site/assets/"):
-            return list(sitemap_urls)
-
-        if path.startswith("site/") and path.endswith("/index.html"):
-            rel_dir = path[len("site/") : -len("index.html")]
-            url = f"{CANONICAL_PREFIX}{rel_dir}"
-            if url in sitemap_set:
-                selected.add(url)
+        if isinstance(mapped, str):
+            selected.add(mapped)
 
     return [url for url in sitemap_urls if url in selected]
 
 
 def _run_git(repo_root: Path, git_args: list[str]) -> subprocess.CompletedProcess[bytes] | None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
     try:
         return subprocess.run(
-            ["git", *git_args],
+            [git_bin, *git_args],
             cwd=repo_root,
             capture_output=True,
             check=False,
@@ -198,12 +204,14 @@ def git_changed_files(
     repo_root: Path,
     commit_sha: str,
     base_sha: str | None = None,
+    require_ancestor: bool = False,
 ) -> list[str] | None:
     """Return repo-relative paths changed in commit_sha (or base_sha..commit_sha).
 
     Returns `None` when git history is unavailable (for example, a shallow clone
-    missing `base_sha` or a root commit without a parent) so callers can safely
-    fall back to submitting all sitemap URLs.
+    missing `base_sha`, a non-ancestor `base_sha` when `require_ancestor=True`,
+    or a root commit without a parent) so callers can safely fall back to
+    submitting all sitemap URLs.
     """
     if not COMMIT_SHA_RE.fullmatch(commit_sha):
         raise ValueError(f"Invalid 40-character commit SHA: {commit_sha!r}")
@@ -222,6 +230,10 @@ def git_changed_files(
         base_ok = _run_git(repo_root, ["cat-file", "-e", f"{clean_base}^{{commit}}"])
         if base_ok is None or base_ok.returncode != 0:
             return None
+        if require_ancestor:
+            anc = _run_git(repo_root, ["merge-base", "--is-ancestor", clean_base, commit_sha])
+            if anc is None or anc.returncode != 0:
+                return None
         proc = _run_git(
             repo_root,
             ["diff", "--no-renames", "--name-only", "-z", clean_base, commit_sha, "--"],
@@ -251,6 +263,71 @@ def git_changed_files(
 
     decoded = proc.stdout.decode("utf-8", errors="surrogateescape")
     return [entry for entry in decoded.split("\x00") if entry]
+
+
+def find_last_successful_workflow_sha(
+    repo: str,
+    workflow_file: str,
+    branch: str,
+    exclude_sha: str,
+    token: str | None = None,
+    fetcher=None,
+) -> str | None:
+    """Return the head_sha of the newest successful run for `workflow_file` on `branch`.
+
+    Excludes `exclude_sha` (the commit currently being deployed) and returns
+    `None` if the API cannot be queried or no prior successful run exists so the
+    caller can safely fall back to submitting all sitemap URLs.
+    """
+    if not GITHUB_REPO_RE.fullmatch(repo):
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
+    if not WORKFLOW_FILE_RE.fullmatch(workflow_file):
+        raise ValueError(f"Invalid workflow filename: {workflow_file!r}")
+    if not BRANCH_NAME_RE.fullmatch(branch):
+        raise ValueError(f"Invalid branch name: {branch!r}")
+    if not COMMIT_SHA_RE.fullmatch(exclude_sha):
+        raise ValueError(f"Invalid 40-character commit SHA: {exclude_sha!r}")
+
+    http_fetch = fetcher or _http_get_json
+    query = urllib.parse.urlencode(
+        {"branch": branch, "status": "success", "per_page": "10"}
+    )
+    url = (
+        f"{GITHUB_API_BASE}/repos/{repo}/actions/workflows/"
+        f"{urllib.parse.quote(workflow_file, safe='')}/runs?{query}"
+    )
+    try:
+        data = http_fetch(url, token=token)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None
+
+    runs = data.get("workflow_runs", []) if isinstance(data, dict) else []
+    if not isinstance(runs, list):
+        return None
+
+    exclude_lower = exclude_sha.lower()
+    candidates: list[dict[str, object]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            continue
+        head_sha = run.get("head_sha")
+        if (
+            isinstance(head_sha, str)
+            and COMMIT_SHA_RE.fullmatch(head_sha)
+            and head_sha.lower() != exclude_lower
+        ):
+            candidates.append(run)
+
+    if not candidates:
+        return None
+
+    latest = max(candidates, key=_safe_run_id)
+    return str(latest["head_sha"]).lower()
 
 
 def build_payload(key: str, urls: list[str]) -> dict[str, object]:
@@ -486,6 +563,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional 40-char base commit SHA for --changed-only push ranges (all-zero SHA ignored).",
     )
     parser.add_argument(
+        "--since-last-success-workflow",
+        default="",
+        help="Optional GitHub Actions workflow filename (e.g. indexnow.yml) to diff from the last successful run on --workflow-branch, recovering superseded or failed pushes.",
+    )
+    parser.add_argument(
+        "--workflow-branch",
+        default="main",
+        help="Branch name queried with --since-last-success-workflow (default: 'main').",
+    )
+    parser.add_argument(
         "--changed-only",
         action="store_true",
         help="Submit only canonical URLs affected by changed files in git (falls back to all sitemap URLs if diff is unavailable).",
@@ -525,9 +612,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    changed_mode = args.changed_only or args.changed_files is not None
     if args.github_repo and not args.commit_sha:
         parser.error("--github-repo and --commit-sha must be provided together")
-    if args.commit_sha and not args.github_repo and not args.changed_only:
+    if args.commit_sha and not args.github_repo and not changed_mode:
         parser.error("--github-repo and --commit-sha must be provided together")
     if args.github_repo and not GITHUB_REPO_RE.fullmatch(args.github_repo):
         parser.error(f"invalid --github-repo value: {args.github_repo!r}")
@@ -538,10 +626,24 @@ def main(argv: list[str] | None = None) -> int:
     if clean_base == ZERO_COMMIT_SHA:
         clean_base = ""
     if clean_base:
-        if not args.changed_only and args.changed_files is None:
+        if not changed_mode:
             parser.error("--base-sha requires --changed-only")
         if not COMMIT_SHA_RE.fullmatch(clean_base):
             parser.error(f"invalid --base-sha value: {args.base_sha!r}")
+
+    workflow_file = args.since_last_success_workflow.strip()
+    if workflow_file:
+        if not args.changed_only or not args.github_repo or not args.commit_sha:
+            parser.error(
+                "--since-last-success-workflow requires --changed-only, --github-repo, and --commit-sha"
+            )
+        if not WORKFLOW_FILE_RE.fullmatch(workflow_file):
+            parser.error(f"invalid --since-last-success-workflow value: {workflow_file!r}")
+        if not BRANCH_NAME_RE.fullmatch(args.workflow_branch):
+            parser.error(f"invalid --workflow-branch value: {args.workflow_branch!r}")
+
+    raw_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    token = raw_token.strip() or None
 
     key = discover_indexnow_key(args.site_dir)
     entries = parse_sitemap_entries((args.site_dir / "sitemap.xml").read_text(encoding="utf-8"))
@@ -557,14 +659,40 @@ def main(argv: list[str] | None = None) -> int:
                 candidate = head_proc.stdout.decode("utf-8", errors="replace").strip()
                 if COMMIT_SHA_RE.fullmatch(candidate):
                     diff_sha = candidate
-        changed = (
-            git_changed_files(args.repo_root, diff_sha, clean_base or None)
-            if diff_sha
-            else None
-        )
+
+        diff_base: str | None = clean_base or None
+        require_ancestor = False
+        history_unverified = False
+        if workflow_file and not args.dry_run:
+            last_ok = find_last_successful_workflow_sha(
+                repo=args.github_repo,
+                workflow_file=workflow_file,
+                branch=args.workflow_branch,
+                exclude_sha=args.commit_sha,
+                token=token,
+            )
+            if last_ok is None:
+                history_unverified = True
+            else:
+                diff_base = last_ok
+                require_ancestor = True
+
+        if history_unverified:
+            changed = None
+        elif diff_sha:
+            changed = git_changed_files(
+                args.repo_root,
+                diff_sha,
+                diff_base,
+                require_ancestor=require_ancestor,
+            )
+        else:
+            changed = None
+
         if changed is None:
             print(
-                f"WARN: could not compute git diff; falling back to all {len(all_urls)} sitemap URLs",
+                f"WARN: could not verify changed files since last successful run; "
+                f"falling back to all {len(all_urls)} sitemap URLs",
                 file=sys.stderr,
             )
             urls = list(all_urls)
@@ -590,8 +718,6 @@ def main(argv: list[str] | None = None) -> int:
         wait_budget = float(max(args.wait_seconds, 0))
         deadline = time.monotonic() + wait_budget
         if args.github_repo:
-            raw_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-            token = raw_token.strip() or None
             state, detail = wait_for_deploy_check(
                 repo=args.github_repo,
                 commit_sha=args.commit_sha,

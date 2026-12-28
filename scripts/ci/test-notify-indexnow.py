@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -534,9 +535,12 @@ class NotifyIndexNowTests(unittest.TestCase):
                 "PATH": "/usr/bin:/bin",
             }
 
+            git_bin = shutil.which("git")
+            assert git_bin is not None
+
             def git(*args: str) -> str:
                 proc = subprocess.run(
-                    ["git", *args],
+                    [git_bin, *args],
                     cwd=repo,
                     env=env,
                     capture_output=True,
@@ -574,11 +578,89 @@ class NotifyIndexNowTests(unittest.TestCase):
             )
             # Explicit multi-commit range sha1..sha3 sees both changed files.
             self.assertEqual(
-                sorted(MOD.git_changed_files(repo, sha3, sha1) or []),
+                sorted(MOD.git_changed_files(repo, sha3, sha1, require_ancestor=True) or []),
                 ["site/compare/index.html", "site/index.html"],
+            )
+            # Non-ancestor base commit fails closed when require_ancestor=True.
+            self.assertIsNone(
+                MOD.git_changed_files(repo, sha1, sha3, require_ancestor=True)
             )
             # Missing base commit (shallow clone exceeding fetch-depth) returns None.
             self.assertIsNone(MOD.git_changed_files(repo, sha3, "f" * 40))
+
+    def test_find_last_successful_workflow_sha_selects_newest_prior_run(self) -> None:
+        current = "c" * 40
+        older = "a" * 40
+        newer = "b" * 40
+
+        def fake_fetch(url: str, token: str | None = None) -> dict[str, object]:
+            self.assertIn("/repos/archledger/irlume/actions/workflows/indexnow.yml/runs?", url)
+            self.assertIn("branch=main", url)
+            self.assertIn("status=success", url)
+            self.assertEqual(token, "tok")
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 30,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": current,
+                    },
+                    {
+                        "id": 25,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": "d" * 40,
+                    },
+                    {
+                        "id": 10,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": older,
+                    },
+                    {
+                        "id": 20,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": newer,
+                    },
+                ]
+            }
+
+        self.assertEqual(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                token="tok",
+                fetcher=fake_fetch,
+            ),
+            newer,
+        )
+
+        # Transient API error or no prior successful run returns None.
+        def failing_fetch(url: str, token: str | None = None) -> dict[str, object]:
+            raise urllib.error.HTTPError(url, 503, "Unavailable", email.message.Message(), io.BytesIO(b""))
+
+        self.assertIsNone(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                fetcher=failing_fetch,
+            )
+        )
+        self.assertIsNone(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                fetcher=lambda _u, token=None: {"workflow_runs": []},
+            )
+        )
 
     def test_main_changed_files_dry_run_skip_and_fallback(self) -> None:
         # Changed single page submits only that URL.
@@ -661,11 +743,91 @@ class NotifyIndexNowTests(unittest.TestCase):
         ):
             rc = MOD.main(["--changed-only", "--commit-sha", "e" * 40, "--dry-run"])
         self.assertEqual(rc, 0)
-        git_mock.assert_called_once_with(MOD.ROOT, "e" * 40, None)
+        git_mock.assert_called_once_with(MOD.ROOT, "e" * 40, None, require_ancestor=False)
         self.assertEqual(
             json.loads(buf.getvalue())["urlList"],
             ["https://irlume.org/guides/desktops/"],
         )
+
+        # --changed-files implies changed-only mode even when paired with --commit-sha alone.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = MOD.main(
+                [
+                    "--commit-sha",
+                    "e" * 40,
+                    "--changed-files",
+                    "site/compare/index.html",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(buf.getvalue())["urlList"],
+            ["https://irlume.org/compare/"],
+        )
+
+        # --since-last-success-workflow diffs from the last successful workflow SHA
+        # (recovering superseded/failed pushes) and falls back to all URLs if unknown.
+        with (
+            mock.patch.object(
+                MOD, "find_last_successful_workflow_sha", return_value="1" * 40
+            ) as last_ok_mock,
+            mock.patch.object(
+                MOD,
+                "git_changed_files",
+                return_value=["site/compare/index.html", "site/hardware/index.html"],
+            ) as git_mock,
+            mock.patch.object(MOD, "submit_indexnow", return_value=(200, "")) as submit_mock,
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "3" * 40,
+                    "--base-sha",
+                    "2" * 40,
+                    "--changed-only",
+                    "--since-last-success-workflow",
+                    "indexnow.yml",
+                    "--skip-wait",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            last_ok_mock.assert_called_once()
+            git_mock.assert_called_once_with(
+                MOD.ROOT, "3" * 40, "1" * 40, require_ancestor=True
+            )
+            submitted = submit_mock.call_args[0][0]
+            self.assertEqual(
+                submitted["urlList"],
+                ["https://irlume.org/compare/", "https://irlume.org/hardware/"],
+            )
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(MOD, "find_last_successful_workflow_sha", return_value=None),
+            mock.patch.object(MOD, "submit_indexnow", return_value=(200, "")) as submit_mock,
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "3" * 40,
+                    "--base-sha",
+                    "2" * 40,
+                    "--changed-only",
+                    "--since-last-success-workflow",
+                    "indexnow.yml",
+                    "--skip-wait",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("falling back to all", err_buf.getvalue())
+            self.assertGreaterEqual(len(submit_mock.call_args[0][0]["urlList"]), 22)
 
     def test_workflow_passes_commit_sha_and_least_privilege_permissions(self) -> None:
         workflow = (MOD.ROOT / ".github/workflows/indexnow.yml").read_text(encoding="utf-8")
@@ -673,12 +835,11 @@ class NotifyIndexNowTests(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("checks: read", workflow)
-        self.assertIn("fetch-depth: 2", workflow)
+        self.assertIn("actions: read", workflow)
+        self.assertIn("fetch-depth: 20", workflow)
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
         self.assertIn("EVENT_NAME: ${{ github.event_name }}", workflow)
-        self.assertIn("BASE_SHA: ${{ github.event.before }}", workflow)
-        self.assertIn("--changed-only", workflow)
-        self.assertIn('--base-sha "$BASE_SHA"', workflow)
+        self.assertIn("--changed-only --since-last-success-workflow indexnow.yml", workflow)
         self.assertIn('--github-repo "$GITHUB_REPOSITORY"', workflow)
         self.assertIn('--commit-sha "$GITHUB_SHA"', workflow)
 

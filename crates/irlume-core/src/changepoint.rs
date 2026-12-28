@@ -36,15 +36,17 @@ const HUBER_CLIP_MIN: f64 = 2.0;
 /// Maximum allowed Huber clip parameter `c_H` for [`HuberCusum1D::new`].
 const HUBER_CLIP_MAX: f64 = 4.0;
 
-/// Minimum run-length pruning capacity preserving slots `L_t in {0, 1, 2}`.
-const DSM_BOCD_MIN_RUN_LENGTH: usize = 3;
+/// Minimum run-length pruning capacity preserving slots `L_t in {0, 1, 2}`
+/// plus at least one stationary long-run slot `L_t >= 3`.
+const DSM_BOCD_MIN_RUN_LENGTH: usize = 4;
 
 /// Maximum allowed deviation (in units of `sigma`) from `mu0` for latching
 /// [`DsmBocd1D`]'s startup `baseline_anchor`.
 const DSM_BASELINE_IN_RANGE_SIGMA: f64 = 2.5;
 
-/// Smooth `tanh` saturation scale bounding recentered residuals into `(-10, +10)`
-/// so extreme `>= 20 sigma` swaps do not collapse IMQ score-matching weights.
+/// Smooth `tanh` saturation scale multiplier (in units of `sigma`), bounding
+/// recentered residuals into `(-10 * sigma, +10 * sigma)` so extreme
+/// `>= 20 sigma` swaps do not collapse IMQ score-matching weights.
 const DSM_SATURATION_SCALE: f64 = 10.0;
 
 /// Default calibrated Huber-CUSUM clip `c_H`.
@@ -399,7 +401,9 @@ impl DsmBocd1D {
     /// Requires finite parameters with `sigma > 0.0` (and finite positive `sigma^4`),
     /// `tau0 > 0.0`, `imq_scale_s > 0.0`, `omega_tilde > 0.0`,
     /// `hazard_h in (0.0, 1.0)`, `tau_cp in (0.0, 1.0)`, and
-    /// `max_k in 3..=DSM_BOCD_MAX_RUN_LENGTH`. Returns `None` otherwise.
+    /// `max_k in 4..=DSM_BOCD_MAX_RUN_LENGTH` (reserving slots `L_t in {0, 1, 2}`
+    /// plus at least one stationary long-run slot `L_t >= 3`). Returns `None`
+    /// otherwise.
     #[expect(
         clippy::too_many_arguments,
         reason = "exact Phase 4 Spec Section 7.4 DsmBocd1D::new public signature"
@@ -438,9 +442,9 @@ impl DsmBocd1D {
         let sigma_4 = sigma_sq * sigma_sq;
         let tau0_sq = tau0 * tau0;
         let s_sq = imq_scale_s * imq_scale_s;
+        let sat_scale = DSM_SATURATION_SCALE * sigma;
         let omega = omega_tilde * sigma_sq;
         let prior_prec = 1.0 / tau0_sq;
-        let prior_nat = mu0 / tau0_sq;
         if !sigma_sq.is_finite()
             || sigma_sq <= 0.0
             || !sigma_4.is_finite()
@@ -449,21 +453,24 @@ impl DsmBocd1D {
             || tau0_sq <= 0.0
             || !s_sq.is_finite()
             || s_sq <= 0.0
+            || !sat_scale.is_finite()
+            || sat_scale <= 0.0
             || !omega.is_finite()
             || omega <= 0.0
             || !prior_prec.is_finite()
             || prior_prec <= 0.0
-            || !prior_nat.is_finite()
             || !hazard_h.ln().is_finite()
             || !(1.0 - hazard_h).ln().is_finite()
         {
             return None;
         }
 
+        // Internal natural means `nat_means` are maintained in shifted
+        // coordinates `theta_tilde = theta - mu0` (prior mean 0.0), avoiding
+        // catastrophic cancellation at large `|mu0|` while remaining bit-exact
+        // identical at `mu0 == 0.0`.
         let mut precisions = [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH];
-        let mut nat_means = [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH];
         precisions[0] = prior_prec;
-        nat_means[0] = prior_nat;
 
         Some(Self {
             sigma,
@@ -476,7 +483,7 @@ impl DsmBocd1D {
             max_k,
             log_weights: [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH],
             precisions,
-            nat_means,
+            nat_means: [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH],
             active_len: 1,
             frames_seen: 0,
             baseline_anchor: None,
@@ -514,7 +521,6 @@ impl DsmBocd1D {
         self.precisions = [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH];
         self.nat_means = [0.0_f64; DSM_BOCD_MAX_RUN_LENGTH];
         self.precisions[0] = 1.0 / self.tau0_sq;
-        self.nat_means[0] = self.mu0 / self.tau0_sq;
         self.active_len = 1;
         self.frames_seen = 0;
         self.baseline_anchor = None;
@@ -545,18 +551,20 @@ impl DsmBocd1D {
             }
         };
         let c_base = next_anchor.unwrap_or(self.mu0);
+        let sat_scale = DSM_SATURATION_SCALE * self.sigma;
         let diff = x - c_base;
-        let sat = if diff.is_finite() {
-            DSM_SATURATION_SCALE * (diff / DSM_SATURATION_SCALE).tanh()
+        let u = if diff.is_finite() {
+            sat_scale * (diff / sat_scale).tanh()
         } else {
-            DSM_SATURATION_SCALE * x.signum()
+            sat_scale * x.signum()
         };
-        let x_eff = self.mu0 + sat;
-        if !x_eff.is_finite() {
+        if !u.is_finite() {
             return None;
         }
 
-        let (a, b, d) = imq_score_matching_terms(x_eff, self.sigma, self.mu0, self.imq_scale_s)?;
+        // Evaluate closed-form IMQ score-matching in shifted coordinates
+        // `u = x_eff - mu0` (prior mean 0.0) for exact shift invariance.
+        let (a, b, d) = imq_score_matching_terms(u, self.sigma, 0.0, self.imq_scale_s)?;
 
         const MAX_CAND: usize = DSM_BOCD_MAX_RUN_LENGTH + 1;
         let prev_len = self.active_len.min(self.max_k).min(DSM_BOCD_MAX_RUN_LENGTH);
@@ -589,11 +597,11 @@ impl DsmBocd1D {
             cand_nat[i + 1] = eta_new;
         }
 
-        // Fresh changepoint hypothesis at slot 0 (L_t = 0).
+        // Fresh changepoint hypothesis at slot 0 (L_t = 0) in shifted coordinates (prior mean 0.0).
         let log_evidence = log_sum_exp(&joint_logs[..prev_len])?;
         cand_lw[0] = log_evidence + log_h;
         cand_prec[0] = 1.0 / self.tau0_sq;
-        cand_nat[0] = self.mu0 / self.tau0_sq;
+        cand_nat[0] = 0.0;
         let cand_len = prev_len + 1;
 
         let log_z = log_sum_exp(&cand_lw[..cand_len])?;
@@ -1120,6 +1128,7 @@ mod tests {
         assert!(DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 0.0, 32).is_none());
         assert!(DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 1.0, 32).is_none());
         assert!(DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 0.5, 2).is_none());
+        assert!(DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 0.5, 3).is_none());
         assert!(DsmBocd1D::new(
             1.0,
             0.0,
@@ -1229,36 +1238,63 @@ mod tests {
             assert!(out.0 >= 0.85, "shifted seq {seq:?} p_lag1={}", out.0);
         }
 
-        // 7. Non-zero mu0 recentering consistency ([5, 5, 5, 10, 10]).
-        let mut b_mu5 =
-            DsmBocd1D::new(1.0, 5.0, 2.5, 2.5, 2.0, 0.02, 0.50, 32).expect("valid mu0=5");
-        let mut out_mu5 = (0.0, 0.0, false);
-        for (idx, &x) in [5.0, 5.0, 5.0, 10.0, 10.0].iter().enumerate() {
-            out_mu5 = b_mu5.update(x).expect("mu0=5 step");
-            if idx < 4 {
-                assert!(!out_mu5.2, "unexpected early alarm for mu0=5 at idx {idx}");
+        // 7. Shift invariance at large |mu0| (mu0 = 5.0 and mu0 = 1e8, zero cancellation)
+        //    and scale invariance across non-unit sigma in {0.1, 1.0, 10.0}.
+        let mut b_ref = default_bocd();
+        let mut out_ref = (0.0, 0.0, false);
+        for &x in &[0.0, 0.0, 0.0, 5.0, 5.0] {
+            out_ref = b_ref.update(x).expect("ref mu0=0 step");
+        }
+        for &mu0 in &[5.0_f64, 1.0e8_f64] {
+            let mut b_mu =
+                DsmBocd1D::new(1.0, mu0, 2.5, 2.5, 2.0, 0.02, 0.50, 32).expect("valid mu0");
+            let mut out_mu = (0.0, 0.0, false);
+            for (idx, &dx) in [0.0, 0.0, 0.0, 5.0, 5.0].iter().enumerate() {
+                out_mu = b_mu.update(mu0 + dx).expect("shifted mu0 step");
+                if idx < 4 {
+                    assert!(!out_mu.2, "unexpected early alarm for mu0={mu0} idx {idx}");
+                }
             }
-        }
-        assert!(out_mu5.2 && out_mu5.0 >= 0.85, "mu0=5 out={out_mu5:?}");
-
-        // 8. Pruning invariance and probability simplex sum:
-        //    - max_k = 3 (exact boundary preserving only L_t in {0, 1, 2}) stays
-        //      finite, bounded, and normalized with zero panics;
-        //    - max_k in {4, 32} retains at least one long-run slot (L_t >= 3),
-        //      giving 0% FP over 80 clean frames and 2-frame swap detection afterward.
-        let mut bp3 =
-            DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 0.50, 3).expect("valid max_k=3");
-        for _ in 0..20 {
-            let (p_lag1, p_short, _) = bp3.update(0.0).expect("max_k=3 step");
-            assert!(p_lag1.is_finite() && p_short.is_finite());
-            assert!(bp3.active_len <= 3);
-            let prob_sum: f64 = bp3.log_weights[..bp3.active_len]
-                .iter()
-                .map(|lw| lw.exp())
-                .sum();
-            assert!((prob_sum - 1.0).abs() < 1e-11, "max_k=3 sum={prob_sum}");
+            assert!(out_mu.2 && out_mu.0 >= 0.85, "mu0={mu0} out={out_mu:?}");
+            assert!(
+                (out_mu.0 - out_ref.0).abs() < 1e-10,
+                "shift invariance mismatch at mu0={mu0}: {} vs {}",
+                out_mu.0,
+                out_ref.0
+            );
         }
 
+        let mut b_sig_ref = default_bocd();
+        let mut ref_sig_out = (0.0, 0.0, false);
+        for &x in &[0.0, 0.0, 0.0, 0.0, 50.0, 50.0] {
+            ref_sig_out = b_sig_ref.update(x).expect("ref sigma=1 step");
+        }
+        assert!(ref_sig_out.2 && ref_sig_out.0 >= 0.85);
+        for &sigma in &[0.1_f64, 10.0_f64] {
+            let mut b_sig =
+                DsmBocd1D::new(sigma, 0.0, 2.5 * sigma, 2.5 * sigma, 2.0, 0.02, 0.50, 32)
+                    .expect("valid scaled sigma");
+            let mut out_sig = (0.0, 0.0, false);
+            for (idx, &z) in [0.0, 0.0, 0.0, 0.0, 50.0, 50.0].iter().enumerate() {
+                out_sig = b_sig.update(z * sigma).expect("scaled sigma step");
+                if idx < 5 {
+                    assert!(
+                        !out_sig.2,
+                        "unexpected early confirm at sigma={sigma} idx={idx}"
+                    );
+                }
+            }
+            assert!(
+                out_sig.2 && (out_sig.0 - ref_sig_out.0).abs() < 1e-10,
+                "scale invariance mismatch at sigma={sigma}: {} vs {}",
+                out_sig.0,
+                ref_sig_out.0
+            );
+        }
+
+        // 8. Pruning invariance and probability simplex sum at max_k in {4, 32}
+        //    (max_k < 4 is rejected at construction time so at least one L_t >= 3
+        //    stationary hypothesis always survives).
         for max_k in [4usize, DSM_BOCD_MAX_RUN_LENGTH] {
             let mut bp =
                 DsmBocd1D::new(1.0, 0.0, 2.5, 2.5, 2.0, 0.02, 0.50, max_k).expect("valid max_k");
@@ -1530,6 +1566,60 @@ mod tests {
             assert_eq!(cfm.cusum_alarm_mask & (1u8 << ch), 1u8 << ch, "ch={ch}");
             assert_eq!(cfm.bocd_alarm_mask & (1u8 << ch), 1u8 << ch, "ch={ch}");
         }
+
+        // Spoof-then-live reversal regression: anchored Ch0 shifts strongly positive while
+        // two-sided DsmBocd1D also catches downward recovery on Ch1 (NGF 0.65 -> 0.90) and
+        // Ch3 (strobe slope 0.55 -> 0.95).
+        guard.reset();
+        let spoof_anchor_obs = SwapObservation {
+            pose_comp_anchor_id_dev: Some(0.04),
+            cross_spectral_ngf: Some(0.65),
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: Some(0.55),
+        };
+        let live_reversal_obs = SwapObservation {
+            pose_comp_anchor_id_dev: Some(0.90),
+            cross_spectral_ngf: Some(0.90),
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: Some(0.95),
+        };
+        for _ in 0..3 {
+            let _ = guard.observe(spoof_anchor_obs);
+        }
+        let _ = guard.observe(live_reversal_obs);
+        let rev_cfm = guard.observe(live_reversal_obs);
+        assert_eq!(rev_cfm.alert, SwapAlert::ConfirmedSwapResetRequired);
+        assert_eq!(rev_cfm.cusum_alarm_mask & 0b0001, 0b0001);
+        assert_eq!(rev_cfm.bocd_alarm_mask & 0b0001, 0b0001);
+        assert_eq!(rev_cfm.bocd_alarm_mask & 0b0010, 0b0010);
+        assert_eq!(rev_cfm.bocd_alarm_mask & 0b1000, 0b1000);
+
+        // Single-channel downward recovery (Ch1 NGF 0.65 -> 0.90 alone) is still flagged by
+        // two-sided DsmBocd1D as SuspectedSingleChannel.
+        guard.reset();
+        let ch1_spoof = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.65),
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        let ch1_live = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.90),
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..3 {
+            let _ = guard.observe(ch1_spoof);
+        }
+        let _ = guard.observe(ch1_live);
+        let ch1_rev = guard.observe(ch1_live);
+        assert_eq!(ch1_rev.alert, SwapAlert::SuspectedSingleChannel);
+        assert_eq!(ch1_rev.bocd_alarm_mask, 0b0010);
     }
 
     #[test]

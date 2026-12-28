@@ -106,46 +106,58 @@
     const DEMO_SHOT = {
       src: "assets/irlume-demo.gif",
       still: "assets/tui-step-overview.png",
-      alt: "irlume TUI animated walkthrough: Simple Mode Overview, Faces, pixel-free framing guide, Login and Apps with TPM Password Wallet, and Advanced Mode Diagnostics",
-      caption: "Real capture of irlume tui (mouse + keyboard): Simple Mode for quick setup, plus an Advanced Mode cockpit for camera diagnostics and settings."
+      alt: "irlume TUI animated walkthrough: Simple Mode Overview, Faces, 2x half-block framing viewfinder, Login and Apps PAM matrix with TPM Password Wallet, Advanced Mode Diagnostics, Cameras, Camera Controls, and Ctrl+K Command Palette",
+      caption: "Real capture of irlume tui (mouse + keyboard): Simple Mode for quick setup, plus a 9-page Advanced Mode cockpit with Camera Controls, master-detail Inspectors, and Ctrl+K Command Palette."
     };
 
     const ADV_SLIDES = [
       {
         label: "Diagnostics",
         src: "assets/tui-adv-diagnostics.png",
-        alt: "irlume TUI Advanced Mode Diagnostics (6): 8-page sidebar screenshot, live daemon, camera, PAD, TPM 2.0 checks, PCR policy, and one-key repair",
-        caption: "Advanced Mode Diagnostics (6): live daemon, camera, anti-spoofing, and TPM PCR policy checks plus one-key repair (current Advanced Mode exposes 9 pages on a paired RGB + IR host, or 10 with a fingerprint reader, adding 0 Camera Controls)."
+        alt: "irlume TUI Advanced Mode Diagnostics (6): 9-page sidebar, proportional segmented health bar, category filter pills, inline one-key repair, and right-hand Inspector",
+        caption: "Advanced Mode Diagnostics (6): 9-page cockpit with segmented health bar, category filter pills, live daemon, camera, PAD, and TPM PCR checks, plus inline one-key repair and Inspector details."
       },
       {
         label: "Cameras",
         src: "assets/tui-adv-cameras.png",
-        alt: "irlume TUI Advanced Mode Cameras (7): paired Logitech BRIO RGB and IR streams, capture schedule, emitter diagnostics, and Tune Capture",
-        caption: "Advanced Mode Cameras (7): inspect paired RGB + IR device nodes, capture schedule qualification, emitter status, and run Tune Capture."
+        alt: "irlume TUI Advanced Mode Cameras (7): paired Logitech BRIO RGB and IR topology card, qualified capture schedule, capture latency sparkline Inspector, and IR emitter controls",
+        caption: "Advanced Mode Cameras (7): RGB + IR pair topology cards, qualified capture schedule, capture latency sparkline Inspector, emitter controls, and Tune Capture."
+      },
+      {
+        label: "Camera Controls",
+        src: "assets/tui-adv-camera-controls.png",
+        alt: "irlume TUI Advanced Mode Camera Controls (0): RGB lighting, IR washout, and hardware policy toggles with inline segmented switches, provenance Inspector, and on-demand V4L2 inspect",
+        caption: "Advanced Mode Camera Controls (0): tune RGB lighting, IR washout, and hardware policy with inline switches, live provenance Inspector, and on-demand V4L2 inspect."
       },
       {
         label: "Preferences",
         src: "assets/tui-adv-preferences.png",
-        alt: "irlume TUI Advanced Mode Preferences (8): clickable security switches for face sensor policy, inference backend, and privileged prompt consent",
-        caption: "Advanced Mode Preferences (8): clickable inline switches for sensor policy, inference backend status, privileged consent, and external camera controls."
+        alt: "irlume TUI Advanced Mode Preferences (8): unified security switches for face sensor policy, privileged confirmation, biopolicy, and inference backend with live Inspector",
+        caption: "Advanced Mode Preferences (8): clickable inline switches for sensor policy, privileged confirmation, biopolicy, and inference backend status alongside live Inspector guidance."
       },
       {
         label: "Password Wallet",
         src: "assets/tui-adv-wallet.png",
-        alt: "irlume TUI Advanced Mode Password Wallet (3): TPM 2.0 sealing status, Tier 2 pcrlock policy, and keyring/KWallet arm controls",
-        caption: "Advanced Mode Password Wallet (3): manage TPM 2.0 keyring and KWallet auto-unseal, inspect your PCR sealing tier, or re-seal after a password change."
+        alt: "irlume TUI Advanced Mode Password Wallet (3): live 3-node TPM 2.0 unlock pipeline, Tier 2 pcrlock policy, keyring and KWallet arm controls, and Inspector guide",
+        caption: "Advanced Mode Password Wallet (3): live 3-node TPM 2.0 unlock pipeline, Tier 2 pcrlock status, GNOME Keyring and KWallet auto-unseal, and re-seal controls."
       },
       {
         label: "Recovery",
         src: "assets/tui-adv-recovery.png",
-        alt: "irlume TUI Advanced Mode Recovery (4): offline template key recovery passphrase backup and restore after TPM clear or firmware update",
-        caption: "Advanced Mode Recovery (4): set or rotate your offline 12+ character recovery passphrase to restore encrypted templates after a TPM clear or BIOS update."
+        alt: "irlume TUI Advanced Mode Recovery (4): 3-slot Recovery Vault card and offline template key recovery passphrase guide after TPM clear or firmware update",
+        caption: "Advanced Mode Recovery (4): 3-slot Recovery Vault and offline 12+ character passphrase guide to restore encrypted templates after a TPM clear or BIOS update."
+      },
+      {
+        label: "Command Palette",
+        src: "assets/tui-adv-palette.png",
+        alt: "irlume TUI fuzzy Command Palette (Ctrl+K): live subsequence search with highlighted match spans across sheets, screens, Camera Controls, and all 23 settings",
+        caption: "Command Palette (Ctrl+K): instant fuzzy search across in-TUI sheets, screens, Camera Controls, and all 23 settings with highlighted match spans and right-aligned badges."
       },
       {
         label: "More actions",
         src: "assets/tui-adv-more.png",
         alt: "irlume TUI More actions (F2) launcher: searchable CLI task menu for auth testing, capture tuning, diagnostic traces, and support reports",
-        caption: "More actions (F2): searchable CLI task launcher for auth tests, custom scan counts, capture tuning, diagnostic traces, and share-safe support reports (press Ctrl+K for the fuzzy Command Palette)."
+        caption: "More actions (F2): searchable CLI task launcher for auth tests, custom scan counts, capture tuning, diagnostic traces, and share-safe support reports."
       }
     ];
 
@@ -229,13 +241,13 @@
       {
         src: "assets/tui-step-enroll.png",
         meta: "Step 1/4 \u00B7 Simple Mode: 2 Faces",
-        alt: "irlume tui Simple Mode step 1: pixel-free framing guide capturing 6 of 10 encrypted face embeddings locally with no photos saved",
+        alt: "irlume tui Simple Mode step 1: 2x half-block framing viewfinder and qualitative gauges capturing 6 of 10 encrypted face embeddings locally with no photos saved",
         caption: "Step 1 of 4: camera frames stay inside irlumed; first enrollment measures your camera pair's capture schedule once and saves encrypted embeddings."
       },
       {
         src: "assets/tui-step-pam.png",
         meta: "Step 2/4 \u00B7 Simple Mode: 5 Login & Apps",
-        alt: "irlume tui Simple Mode step 2: Login and Apps PAM wiring for greeter, lock screen, sudo, polkit, plus one-key un-wire recovery",
+        alt: "irlume tui Simple Mode step 2: Login and Apps PAM integration matrix for greeter, lock screen, sudo, and polkit, plus one-key un-wire recovery",
         caption: "Step 2 of 4: wire login and lock screen (w), plus optional face-sudo (u) and Polkit app prompts (p). Press x to un-wire everything (blocked while a GNOME token-backed wallet is armed to protect keyring access)."
       },
       {
@@ -247,7 +259,7 @@
       {
         src: "assets/tui-step-overview.png",
         meta: "Step 4/4 \u00B7 Simple Mode: 1 Overview",
-        alt: "irlume tui Simple Mode step 4: Overview showing Face unlock is ready with Test Recognition shortcut",
+        alt: "irlume tui Simple Mode step 4: Overview Hero readiness card showing Face unlock is ready alongside clickable subsystem tiles and Test Recognition shortcut",
         caption: "Step 4 of 4: press i from any screen (or run irlume identify) to confirm live unlock (~1 to 2.5 s on integrated IR; longer on some external USB cams) before locking your screen."
       }
     ];

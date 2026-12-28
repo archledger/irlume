@@ -56,7 +56,7 @@ Note: Fingerprint shows the selected method without promising face availability 
 
 ## Overview
 
-![irlume TUI Overview showing last unlock result, hardware status, and recommended action](../assets/tui-overview.png)
+![irlume TUI Overview showing Hero readiness card, clickable 2x2 subsystem tiles, and right-hand System summary Inspector](../assets/tui-overview.png)
 
 Overview leads with the header account's last face attempt from the daemon's attempt record ([ADR-0030](../architecture/adr/0030-tui-interaction-model.md) §2, §5):
 
@@ -97,7 +97,7 @@ Available in **Advanced Mode** (`0`, `--page camera-controls`, `[o]` from Camera
 
 ## Enrollment framing guide
 
-![irlume TUI enrollment framing guide showing centered marker and scan progress](../assets/tui-framing-guide.png)
+![irlume TUI enrollment framing guide showing 2x half-block silhouette, qualitative Framing/Light/IR gauges, and scan progress](../assets/tui-framing-guide.png)
 
 When terminal dimensions allow, enrollment centers the instruction, framing box, and accepted scan count:
 
@@ -154,7 +154,7 @@ Manages greeter, lock screen, `sudo`, polkit, and Bitwarden app unlock in a stru
 
 ## Diagnostics
 
-![irlume TUI Diagnostics in wide layout with right-hand details column and one-key repair](../assets/tui-diagnostics.png)
+![irlume TUI Diagnostics in wide layout with 9-page sidebar, segmented health bar, filter pills, inline Fix button, and right-hand Inspector](../assets/tui-diagnostics.png)
 
 Shows a top proportional segmented **Health Summary Bar** (real passed, advisory, failed, and unknown counts) and clickable category filter pills (`All`, `Failed`, `Advisory`, `Unknown`, `Passed`; keyboard `c` cycles categories) followed by expandable check rows with inline clickable `[ Fix ]` / `[ Fix (sudo) ]` badges on actionable findings (`Enter` or second click expands in place without mutating state; wide `>= 120` column terminals also display the selected check's full diagnosis, fix, and a clickable **`[y] Copy Command`** button using safe OSC 52 when a safe runnable CLI command applies in a scrollable right-hand Inspector column with wheel/`Alt+↑`/`Alt+↓`/scrollbar navigation), then platform facts (TPM, Secure Boot, boot mode, PCR policy) and a wrapping tactile action toolbar.
 

@@ -404,6 +404,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Sun Dec 27 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.21.0-1
+- Add the typed /etc/irlume/settings.conf registry, live SettingsStatus IPC, and irlume config CLI (list/get/set/reset with Machine API Contract 1 --json)
+- Add RGB backlight-compensation policy controls (rgb_blc, rgb_blc_policy, profile_rgb_blc), cameras.d schema v3 preferred_rgb_blc with closed-loop settle, proactive Round-1 native-IR Face-AE ROI (ADR-0048), passive split-pair setup, MIPI/ISP census detection, vendor IR emitter safety denylist and fallbacks, and Realtek/SunplusIT IR framing support
+- Upgrade irlume tui with Camera Controls, unified Preferences, master-detail Inspectors, tactile ActionBars, status cards, visual pipelines, 2x Half-Block/Braille viewfinder, fuzzy Command Palette, in-TUI sheets, and WCAG AA adaptive theming
+- Harden daemon, CLI, PAM, unlock helpers, vision DSO loading, installers, AppArmor, systemd socket verification (NETLINK_SOCK_DIAG + RestartPreventExitStatus=75), and packaging parity (SPDX conjunction, %license tags, ExclusiveArch x86_64)
+
 * Thu Dec 24 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.20.0-1
 - Pin immutable models-v2 release with selective post-GELU-exempt quantized ViT PAD (85.81 MiB, -73.8% model size, 1.39-1.78x faster CPU inference; ADR-0013 amendment 2026-12-23) and guard MatMulNBits prepacked cache builds on ORT >= 1.32.0 with cold self-test (ADR-0047 amendment 2026-12-23)
 - Defer grouped sequential final IrSession release past authentication decision delivery (ADR-0027 amendment 2026-12-24), removing 1.3-1.6 s of USB STREAMOFF teardown from sequential-only unlock paths

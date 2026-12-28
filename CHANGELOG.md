@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-27
+
 ### Added
 
 - Add a single typed `/etc/irlume/settings.conf` registry
@@ -292,7 +294,7 @@ All notable changes to irlume are documented here. This project adheres to
   Cards** and labeled Capture Latency Sparkline (`latest`, `avg`, sample count)
   to **Cameras**, and unify all 7 **Preferences** controls onto **Camera
   Controls**' 2-line row grammar including positive **Require Confirmation**
-  and env-locked **Enforce Biopolicy**.
+  and env-locked **Enforce Biopolicy** (`#1717`).
 
 - Point repository entry points, Cargo workspace and member crate metadata,
   packaging recipes (Arch, Fedora, Debian/PPA, Nix, `nix/package-kcm.nix`,
@@ -328,6 +330,68 @@ All notable changes to irlume are documented here. This project adheres to
   strobe metadata (ADR-0048 §7, `#1665`).
 
 ### Security
+
+- Harden CLI PAM wiring, host-wide uninstall lockout guards, SRK retention,
+  and root-owned module checks (`#1721`): scan `/etc/pam.d`, `/usr/lib/pam.d`,
+  `/lib/pam.d`, `/usr/etc/pam.d` (recursing subdirectories and following
+  `include`/`substack`/`@include` directives with bounded BFS and cycle
+  deduplication), and `/etc/pam.conf` fail-closed before uninstall removes
+  `pam_irlume.so`; harden uninstall against unprivileged local DoS and SRK
+  retention poisoning while preserving root-owned envelopes in legacy
+  user-owned keyring directories via single-link checks; remove recognized
+  systemd drop-ins via `O_DIRECTORY | O_NOFOLLOW` + `unlinkat` and require
+  conclusive `LC_ALL=C` package-origin detection before teardown; require
+  native-ELF core PAM module anchoring and `O_PATH | O_NOFOLLOW` root-owned
+  non-writable ancestry checks in `pam_module_installed` (removing
+  `/usr/local/lib*`); route all production PAM and fingerprint writes through
+  Expect-checked atomic replacement with validated backup restores and
+  parent-directory `fsync`s; preserve customized `omarchy-lock-fingerprint`
+  files and non-UTF-8/unreadable Bitwarden policies with exclusive publish;
+  fast-reclaim foreign-owned `/run/lock/irlume-pam.lock` leases with
+  post-exchange rechecks; and force `SYSTEMCTL_FORCE_BUS=1` in GDM autologin
+  inspection for AppArmor + systemd >= 257 compatibility.
+
+- Harden TUI privileged launch, `DoctorSheet` fix extraction, and config reset
+  guards (`#1720`): validate `current_exe()` and fallback paths via
+  fd-anchored `openat(O_PATH | O_NOFOLLOW)` + `readlinkat` in
+  `resolve_privileged_self_exe` (preserving NixOS `1775` `/nix/store` symlinks
+  while rejecting Debian/Ubuntu `2775` `/usr/local/bin` and untrusted symlinks)
+  before handing off to `sudo`; restrict `DoctorSheet` command extraction to an
+  explicit read-only/constructive subcommand allowlist (requiring `0x81`
+  persistent TPM handles, preserving shell-single-quoted `--user` scoping, and
+  rejecting control/BiDi characters in target usernames); and enforce
+  `guard_daemon_security_available` across every key in
+  `ConfigResetTarget::Section` alongside `daemon_up` checks.
+
+- Harden `irlume-camera` emitter lock and camera-pinning boundaries (`#1706`):
+  open emitter lock directories via `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+  with non-writable group/other mode checks and open lock leaves via `openat`
+  with `O_NOFOLLOW | O_NONBLOCK` + `fstat` `S_ISREG`/owner verification before
+  mirroring ACLs/modes or taking `flock`; and add fd-bound `verify_pinned_fd`
+  (`fstat S_ISCHR` -> `/sys/dev/char/<major>:<minor>` -> physical camera, pin,
+  and `forbid_external_cameras` enforcement) immediately after `open_video`
+  across all ordinary opens and `CameraLease` checks to close path-vs-fd TOCTOU.
+
+- Harden `irlume tui` single-instance guards and root `SystemCommand` lookup
+  (`#1704`): disable `acquire_guard` without touching `$XDG_RUNTIME_DIR` under
+  root elevation wrappers (`SUDO_USER`, `DOAS_USER`, `PKEXEC_UID`), validate
+  runtime/guard directories with `O_DIRECTORY | O_NOFOLLOW` and `0700`
+  ownership checks, open lock leaves via `openat(O_NOFOLLOW | O_NONBLOCK)` with
+  `fchmod`, and expand `irlume_common::platform::SystemCommand` to 30
+  fixed-prefix tools (searching `/run/wrappers/bin` first for `sudo` on NixOS)
+  without `PATH` fallback or `sh -c` wrappers.
+
+- Harden security-policy parsing, `VerifyTest` preemption, bounded config I/O,
+  and root ONNX protobuf validation (`#1702`): parse `enforce_biopolicy`,
+  `forbid_external_cameras`, and `privileged_face_consent` fail-closed via
+  `strict_setting` and `client::secure_env` (ignoring env overrides in
+  setuid/`AT_SECURE` callers and failing closed on malformed/duplicate config
+  lines or invalid env values); enforce the `MAX_CONFIG_FILE_BYTES` (64 KiB)
+  read/write cap on `settings.conf` and `cameras.conf`; install a scoped
+  cancellation signal on `Request::VerifyTest` so incoming PAM `Class::Auth`
+  preempts immediately; redact `ModelCacheStatus::Fallback` details for
+  non-root peers in `Response::Health`; and reject `>32-bit` protobuf tags and
+  `TensorProto.data_location > 1` in `onnx_proto.rs`.
 
 - Harden source installation, PAM keyring deployment, Fedora/PPA Cargo artifact
   binding, and hardware emitter test harnesses (`#1718`): validate trusted
@@ -436,9 +500,41 @@ All notable changes to irlume are documented here. This project adheres to
   resolve pending secondary intent journals in `ListProfiles`; bound startup
   sweep/key-migration locks under watchdog supervision; record post-selection
   `attempt.camera` across normal and panic paths; guard `PenaltyBox` thread
-  spawn failure and byte-level `unit_key_hex` parsing in `attempt_record.rs`.
+  spawn failure and byte-level `unit_key_hex` parsing in `attempt_record.rs`
+  (`#1722`).
 
 ### Fixed
+
+- Fix CLI rollback snapshot generations, PAM line assembly, non-root backup
+  checks, dpkg status classification, and Bitwarden TUI state reporting
+  (`#1721`): allocate fresh rollback snapshot generations per independent
+  unconfirmed rollback while reusing legacy `<id>.before-rollback` directories
+  when resuming interrupted rollbacks; require both live and sidecar completion
+  in public rollback `done` state; bind greeter recipe flags into Machine API
+  plan IDs, refuse machine apply before the first PAM write on unreadable login
+  recipes, and enforce `caps_established()` and effective-method reachability;
+  align PAM continuation joining and CR handling with upstream Linux-PAM
+  `_pam_line_assemble`; allow non-root `read_checked_backup` inspection of
+  root-owned `/etc/pam.d` backups while keeping strict effective-uid checks on
+  restore; classify healthy residual-config dpkg states (`deinstall ok
+  config-files`) as absent; and surface `bitwarden::tui_state()` I/O errors
+  explicitly on the TUI `b` shortcut.
+
+- Fix TUI enrollment cancellation, state/focus parity, split-pane layout, and
+  light-theme contrast defects (`#1720`): cancel parked enrollment on
+  navigation, filter bar, Activity History, and actions; isolate Enrollment
+  Result input and scroll from hidden Faces actions; bind Diagnostics context
+  menus to stable `(label, fix_id)` within filtered rows; align Biopolicy,
+  `probes.debug_tracing`, Overview readiness (including healthy
+  fingerprint-only hosts), Wallet trigger derivation, Enrollment hardware
+  warnings, recognizer-aware 30-scan Faces capacity, affirmative `meets_floor`
+  checks in `CameraDiagSheet`, and 512-byte `TextInput` reporting; clear `F6`
+  focus on navigation, exit inline filter editing on Activity clicks, register
+  both lines of Preferences rows for right-click menus, sync paused
+  `LogsDrawer` viewports on resize, add clickable Cancel buttons on running
+  sheets, reserve Wallet pipeline and Diagnostics Fix badge widths at 35%/45%
+  splits, and adapt light-theme foregrounds to measured OSC 11 / `#C0C0C0`
+  backgrounds for `>= 4.5:1` AA contrast.
 
 - Harden runtime library loading, unlock helpers, camera qualification reads,
   PAM wait fallback deadlines, and KCM PAM error display: enforce root-only
@@ -457,7 +553,8 @@ All notable changes to irlume are documented here. This project adheres to
   checks; enforce the shared wait deadline on `unseal` + `wait` fallback
   identity verification in `irlume-pam`; and display PAM `read_error` states
   (`"unreadable"`, `"non-utf8"`, and unknown values) explicitly in KCM
-  `LoginPage.qml` instead of misreporting unreadable stacks as `"Not wired"`.
+  `LoginPage.qml` instead of misreporting unreadable stacks as `"Not wired"`
+  (`#1719`).
 
 - Harden `irlumed`, `irlume-core`, `irlume-common`, `irlume-auth`,
   `irlume-vision`, and `irlume-gkr-unlock` durability, security boundaries, and
@@ -488,7 +585,54 @@ All notable changes to irlume are documented here. This project adheres to
   `dbus 0.9.12` errors in `lid_state`; record sequential grouped capture
   durations in attempt records; preserve `[0, 0, 1]` at identity `gamma(1.0)`;
   and distinguish no-camera (`CameraUnavailable`) from RGB-only convenience
-  refusals.
+  refusals (`#1712`).
+
+- Fix daemon arbiter slot accounting, request zeroization, split-publish
+  durability, liveness/vision parity, and test harness reliability (`#1708`):
+  scope `Arbiter::finish` `camera_slots` release to `Class::Camera && uid != 0`,
+  read daemon IPC requests into pre-allocated `Zeroizing` buffers, distinguish
+  `AtomicWrite::VisibleNotDurable` in `set_camera_devices_with`, deduplicate
+  config updates deterministically, rewrite and `fsync` `.high-water` across
+  split sweeps and empty publishes with non-blocking startup lock checks, emit
+  IR-only stage timings and `DiagnosticTraceRoute` (`IrAmbientShare`) accuracy,
+  cap `apply_luma_map` gain by RGB channel headroom to preserve hue on
+  `gamma()`, and adopt RAII `MockServer` and `DaemonGuard` test harnesses.
+
+- Fix paired-rate stream attribution and capture cancellation checkpoints
+  (`#1706`): preserve originating stream role via `PairedRateError` so IR
+  errors (including `EBUSY` holder lookup and privacy refusals) map to the IR
+  node, and check cancellation after `probe_rgb_control_diagnostics` and before
+  warm-up retry sleeps.
+
+- Fix TUI reconnect handling, `systemctl` enable/restart split, `DoctorSheet`
+  failure display, and CLI flag parsing (`#1704`): drop stale `Worker::Live`
+  replies across reconnects, preserve Diagnostics camera refreshes across live
+  invalidation, split `systemctl enable` and `restart`, prioritize visible
+  error banners over quit prompts, verify trusted `systemctl` before editing
+  debug drop-ins, and exit `2` on unknown flags in `irlume update` and
+  `irlume ir-setup`.
+
+- Close trace summary, passive TUI doctor, Machine API, and CLI config-writer
+  parity gaps (`#1703`): report Schema 8 IR Face-AE ROI application/settlement
+  accurately in `irlume trace summary`/`explain`, wire strictly passive
+  `rgb-usb-streaming`, MIPI/ISP census, and `camera-profiles` checks into TUI
+  Diagnostics, preserve env-overridden `ForbidExternalCameras`,
+  `EnforceBiopolicy`, and `PrivilegedFaceConsent` file provenance across light
+  polls, update NixOS config paths and `sudo irlume selinux load` guidance,
+  upgrade `CameraDiagSheet` to `CameraDiagnosticsWithOptions` with compact
+  footer wrapping, fix `--contract` flag ordering and valued-flag guards, move
+  PAM atomic writes to `fchown` before `set_permissions`, and make
+  `irlume retry --help` reachable.
+
+- Settle RGB-only and dark IR-only PAD Schema 8 Decision traces, align live IR
+  clipping coaching to `IR_SATURATED_FRAC_MAX` (`0.10`), use checked arithmetic
+  in `eye_glint`, align `IRLUME_PROFILE_RGB_FORMAT=ignore`, preserve ADR-0021
+  cached rate evidence on cooperative cancellation/deadline expiry, clear
+  exploratory XU journals on pre-write errors and aborts, enforce XU
+  `bControlSize`/DFU/duplicate checks, honor `RgbBlcPolicy::Keep` in RGB
+  control diagnostics, align `RoiSessionCore` with `RgbRoiCore`, harden
+  `profiles::load_one` with `O_NOFOLLOW | O_NONBLOCK` + bounded reads, guard
+  `nv12_to_rgb` bounds, and accept non-zero PCI domains (`#1701`).
 
 - Harden CLI PAM wiring, non-UTF-8 PAM uninstall safety, `doctor` diagnostics,
   and Machine API rollback/error handling (`#1713`): replace UTF-8-only PAM
@@ -621,7 +765,7 @@ All notable changes to irlume are documented here. This project adheres to
   troubleshooting, hardware, and 9-tool comparison pages for `settings.conf` /
   TUI / MIPI-ISP / RGB PAD parity, and warn against dropping
   `attach_disconnected` when enabling AppArmor complain mode in
-  `packaging/apparmor/` (`#1213`).
+  `packaging/apparmor/` (`#1213`, `#1700`).
 
 - Align Fedora and Nix packaging license metadata with shipped components:
   declare the Fedora SPDX conjunction (`GPL-3.0-or-later AND Apache-2.0 AND
@@ -4013,7 +4157,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 Older releases (`0.15.0` back to `0.1.0`) are preserved verbatim in [docs/changelog-archive.md](docs/changelog-archive.md).
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/archledger/irlume/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/archledger/irlume/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/archledger/irlume/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/archledger/irlume/compare/v0.18.0...v0.19.0

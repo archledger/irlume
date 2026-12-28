@@ -1142,6 +1142,9 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
 /// Gauss-Newton refinement at `2x` and `1x`; falls back to `2x` coarse search
 /// on tiny ROIs; zero ONNX calls).
 ///
+/// `anchor_valid` and `moving_valid` treat `0` as invalid and any non-zero byte
+/// as valid.
+///
 /// Returns `dst_to_src` mapping anchor pixel coordinates `(x, y)` to moving
 /// pixel coordinates `(x + dx, y + dy)`, bounded to `+-8 px` per axis and
 /// `12%` of `max(width, height)`. Fails closed to `None` on invalid inputs,
@@ -1149,6 +1152,28 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
 /// structure tensors.
 #[must_use]
 pub fn align_burst_frame_same_phase(
+    anchor: &[f32],
+    anchor_valid: &[u8],
+    moving: &[f32],
+    moving_valid: &[u8],
+    width: u32,
+    height: u32,
+    face_bbox: [f32; 4],
+) -> Option<Affine2> {
+    let av_norm: std::borrow::Cow<'_, [u8]> = if anchor_valid.iter().any(|&v| v > 1) {
+        std::borrow::Cow::Owned(anchor_valid.iter().map(|&v| u8::from(v != 0)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(anchor_valid)
+    };
+    let mv_norm: std::borrow::Cow<'_, [u8]> = if moving_valid.iter().any(|&v| v > 1) {
+        std::borrow::Cow::Owned(moving_valid.iter().map(|&v| u8::from(v != 0)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(moving_valid)
+    };
+    align_burst_frame_same_phase_01(anchor, &av_norm, moving, &mv_norm, width, height, face_bbox)
+}
+
+fn align_burst_frame_same_phase_01(
     anchor: &[f32],
     anchor_valid: &[u8],
     moving: &[f32],
@@ -2307,6 +2332,19 @@ fn estimate_temporal_sigma_frame(input: &TemporalNoiseInput<'_>) -> Option<f64> 
     let b_img = &input.aligned[b];
     let av = &input.aligned_valid[a];
     let bv = &input.aligned_valid[b];
+    let min_len = input.roi.3.saturating_mul(input.w);
+    debug_assert!(
+        a_img.len() >= min_len && b_img.len() >= min_len,
+        "temporal noise frames must remain populated (not moved into ambient_l)"
+    );
+    if a_img.len() < min_len
+        || b_img.len() < min_len
+        || av.len() < min_len
+        || bv.len() < min_len
+        || input.valid.len() < min_len
+    {
+        return None;
+    }
     let mut diffs = Vec::with_capacity((input.roi.3 - input.roi.1) * (input.roi.2 - input.roi.0));
     let mut first_d: Option<f32> = None;
     let mut all_equal = true;
@@ -2408,6 +2446,18 @@ fn compute_strobe_cov_slope(
     input: &CovSlopeInput<'_>,
     lit_med_override: Option<f64>,
 ) -> (f64, f64) {
+    let min_len = input.roi.3.saturating_mul(input.w);
+    debug_assert!(
+        input.lit_ref.len() >= min_len,
+        "covariance reference Lit frame must remain populated"
+    );
+    if input.lit_ref.len() < min_len
+        || input.lit_ref_valid.len() < min_len
+        || input.active_delta_l.len() < min_len
+        || input.valid.len() < min_len
+    {
+        return (0.0, 0.0);
+    }
     let lit_med = match lit_med_override {
         Some(m) => m,
         None => {
@@ -2647,7 +2697,7 @@ pub fn demodulate_strobe_burst(
         if i == anchor_idx || transient[i] || f.illumination != BurstIllumination::Lit {
             continue;
         }
-        if let Some(t) = align_burst_frame_same_phase(
+        if let Some(t) = align_burst_frame_same_phase_01(
             &norm_linear[anchor_idx],
             &raw_valid[anchor_idx],
             &norm_linear[i],
@@ -3083,10 +3133,12 @@ pub fn demodulate_strobe_burst(
         })
         .unwrap_or(anchor_idx);
     let cov_w_ref = weights[cov_ref_idx];
+    let cov_ref_mask_covered = participating[cov_ref_idx] || !frame_has_sat[cov_ref_idx];
     let lit_med_override = if (cov_ref_idx == anchor_idx
         || transforms[cov_ref_idx].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         && scales[cov_ref_idx] == 1.0
         && ctx.lut.monotone_non_decreasing
+        && cov_ref_mask_covered
     {
         roi_u8_median_masked(frames[cov_ref_idx].pixels, &valid_mask, wu, roi, &ctx.lut)
     } else {
@@ -4484,6 +4536,107 @@ mod tests {
         assert!(
             (t.m[2] - 3.0).abs() <= 0.5 && (t.m[5] - (-1.0)).abs() <= 0.5,
             "unexpected NGF shift: ({}, {})",
+            t.m[2],
+            t.m[5]
+        );
+    }
+
+    #[test]
+    fn disjoint_non_participating_lit_saturation_does_not_leak_into_spec_thresh() {
+        let (w, h) = (64u32, 64u32);
+        let bbox = [16.0, 16.0, 48.0, 48.0];
+        let pat = |x: usize, y: usize| -> f64 {
+            let sx = ((x as f64 - 32.0) * 0.35).sin();
+            let cy = ((y as f64 - 32.0) * 0.35).cos();
+            0.5 + 0.5 * sx * cy
+        };
+        let l0 = make_face_frame(w, h, |x, y| quantize_u8(0.14 + 0.12 * pat(x, y)));
+        let d1 = make_face_frame(w, h, |x, y| {
+            if (16..48).contains(&x) && (43..48).contains(&y) {
+                quantize_u8(0.14 + 0.12 * pat(x, y))
+            } else {
+                quantize_u8(0.04 + 0.02 * pat(x, y))
+            }
+        });
+        let l2 = l0.clone();
+        // Trailing non-participating Lit frame (weights[3] == 0.0) in a
+        // [Lit, Dark, Lit, Lit] burst: upper 59% of the face ROI is saturated
+        // (255 >= white_level 254), middle 25% is diffuse (~0.20), and bottom
+        // 16% has an unsaturated specular highlight (0.78 > 2.5 * 0.20) with
+        // zero active_delta_l. Masking saturated pixels in Lit_3 must keep
+        // lit_med near 0.20 so the 0.78 highlight is rejected instead of
+        // dragging strobe_cov_slope negative.
+        let l3 = make_face_frame(w, h, |x, y| {
+            if (16..48).contains(&x) && (16..35).contains(&y) {
+                255
+            } else if (16..48).contains(&x) && (43..48).contains(&y) {
+                quantize_u8(0.78)
+            } else {
+                quantize_u8(0.14 + 0.12 * pat(x, y))
+            }
+        });
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut: InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0),
+            white_level: Some(254),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, true),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+                frame_input(&l3, BurstIllumination::Lit, 49_000, None, false),
+            ],
+            &ctx,
+        );
+        assert_eq!(res.quality.abstain_reason, None);
+        assert_eq!(res.quality.skin_saturated_frac, 0.0);
+        assert!(
+            res.quality.strobe_cov_slope > 0.70,
+            "saturated pixels from non-participating Lit_3 leaked into lit_med/spec_thresh: slope={}",
+            res.quality.strobe_cov_slope
+        );
+    }
+
+    #[test]
+    fn align_burst_frame_same_phase_accepts_non_binary_truthy_valid_masks() {
+        let (w, h) = (64u32, 64u32);
+        let bbox = [16.0, 16.0, 48.0, 48.0];
+        let pat = |x: f64, y: f64| -> f32 {
+            let g1 = (-((x - 30.0).powi(2) + (y - 31.0).powi(2)) / 24.0).exp();
+            let g2 = 0.6 * (-((x - 36.0).powi(2) + (y - 27.0).powi(2)) / 14.0).exp();
+            let wave = 0.08 * (x * 0.25).sin() * (y * 0.25).cos();
+            (0.20 + 0.50 * (g1 + g2) + wave) as f32
+        };
+        let anchor: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| pat((i % w as usize) as f64, (i / w as usize) as f64))
+            .collect();
+        // moving(x + 2.5, y - 1.5) == anchor(x, y)
+        let moving: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| pat((i % w as usize) as f64 - 2.5, (i / w as usize) as f64 + 1.5))
+            .collect();
+        // Disjoint truthy bitmasks (2 & 4 == 0) must still be treated as valid.
+        let anchor_valid = vec![2u8; (w * h) as usize];
+        let moving_valid = vec![4u8; (w * h) as usize];
+        let t = align_burst_frame_same_phase(
+            &anchor,
+            &anchor_valid,
+            &moving,
+            &moving_valid,
+            w,
+            h,
+            bbox,
+        )
+        .expect("non-binary truthy masks must align cleanly");
+        assert!(
+            (t.m[2] - 2.5).abs() <= 0.15 && (t.m[5] - (-1.5)).abs() <= 0.15,
+            "unexpected shift with non-binary truthy masks: ({}, {})",
             t.m[2],
             t.m[5]
         );

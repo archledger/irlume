@@ -1672,7 +1672,7 @@ pub fn evaluate_mesh_photometry(
     let (rows_final, theta_final, lx_final, ly_final) = match build_nf_rows(&samples, [lx1, ly1])
         .and_then(|rows_p2| {
             let theta_p2 = fit_equilibrated_ls(&rows_p2, &ys, &weights, TIKHONOV_REL)?;
-            if theta_p2[0] <= 0.0 || !theta_p2[0].is_finite() {
+            if !theta_p2.iter().all(|v| v.is_finite()) || theta_p2[0] <= 0.0 {
                 return None;
             }
             let lx2 = (theta_p2[1] / theta_p2[0]).clamp(-LED_CLAMP_CM, LED_CLAMP_CM);

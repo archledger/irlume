@@ -3076,7 +3076,9 @@ fn run_gate_stereo(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value {
         let auc_ngf = roc_auc(&ngf_gen_s, &ngf_spoof_s);
         if b_mm >= 10.0
             && tz_cm <= 50.0
-            && (auc_s.is_none_or(|a| a < 0.99) || auc_bic.is_none_or(|a| a < 0.99))
+            && (auc_s.is_none_or(|a| a < 0.99)
+                || auc_bic.is_none_or(|a| a < 0.99)
+                || auc_ngf.is_none_or(|a| a < 0.99))
         {
             relief_pass = false;
         }

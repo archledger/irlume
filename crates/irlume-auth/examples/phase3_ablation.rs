@@ -4054,6 +4054,45 @@ fn estimate_lag1_rho(series_list: &[Vec<f64>]) -> Option<f64> {
     pearson_r(&xs, &ys)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CompositeNullMeanEnvelopes {
+    raw_spoof_mu_tr: f64,
+    raw_live_mu_tr: f64,
+    mu0_max: f64,
+    mu1: f64,
+    rev_mu0_max: f64,
+    rev_mu1: f64,
+}
+
+/// Computes forward (`H_0 = spoof` on `+pad_llr`) and reverse (`H_0 = live` on `-pad_llr`)
+/// composite-null mean ceilings without ever pulling a null ceiling down below the empirical
+/// train null mean or `q75`. Only the design alternative (`mu1`, `rev_mu1`) is shifted away
+/// by at least `0.5` nats so `Theta_true subseteq Theta_0` always holds.
+fn compute_composite_null_mean_envelopes(
+    tr_spoof_means: &[f64],
+    tr_live_means: &[f64],
+) -> CompositeNullMeanEnvelopes {
+    let raw_spoof_mu_tr = mean_f64(tr_spoof_means).unwrap_or(-2.0);
+    let raw_live_mu_tr = mean_f64(tr_live_means).unwrap_or(2.0);
+    let mu0_max = quantile_f64(tr_spoof_means, 0.75)
+        .unwrap_or(raw_spoof_mu_tr)
+        .max(raw_spoof_mu_tr);
+    let mu1 = raw_live_mu_tr.max(mu0_max + 0.5);
+    let tr_neg_live_means: Vec<f64> = tr_live_means.iter().map(|&m| -m).collect();
+    let rev_mu0_max = quantile_f64(&tr_neg_live_means, 0.75)
+        .unwrap_or(-raw_live_mu_tr)
+        .max(-raw_live_mu_tr);
+    let rev_mu1 = (-raw_spoof_mu_tr).max(rev_mu0_max + 0.5);
+    CompositeNullMeanEnvelopes {
+        raw_spoof_mu_tr,
+        raw_live_mu_tr,
+        mu0_max,
+        mu1,
+        rev_mu0_max,
+        rev_mu1,
+    }
+}
+
 fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     // 1. Fit BetaCalibrator & conservative spoof/live envelopes strictly on train split.
     let mut tr_live_p = Vec::new();
@@ -4119,10 +4158,7 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
 
     let rho1_spoof = estimate_lag1_rho(&tr_spoof_series);
     let rho1_live = estimate_lag1_rho(&tr_live_series);
-    let spoof_mu_tr = mean_f64(&tr_spoof_means).unwrap_or(-2.0);
-    let live_mu_tr = mean_f64(&tr_live_means)
-        .unwrap_or(2.0)
-        .max(spoof_mu_tr + 0.5);
+    let mean_env = compute_composite_null_mean_envelopes(&tr_spoof_means, &tr_live_means);
     let tau_b_spoof = std_f64(&tr_spoof_means).unwrap_or(1.5).max(0.25);
     let sigma_w_spoof = mean_f64(&tr_spoof_within_vars)
         .unwrap_or(1.0)
@@ -4133,15 +4169,9 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         .unwrap_or(1.0)
         .sqrt()
         .max(0.25);
-    // Conservative upper envelopes (1.5x train SD) so true test spoof distribution lies inside H_0.
-    let mu0_max = quantile_f64(&tr_spoof_means, 0.75)
-        .unwrap_or(spoof_mu_tr)
-        .min(live_mu_tr - 0.5);
+    // Conservative upper envelopes (1.5x spoof SD, 1.25x live SD) so true test nulls lie inside H_0.
     let sigma_w_env = (1.5 * sigma_w_spoof).max(0.5);
     let tau_b_env = (1.5 * tau_b_spoof).max(0.5);
-    // Reverse early-deny process on `-pad_llr` (`H_0 = live`, `H_1 = spoof`).
-    let rev_mu0_max = -live_mu_tr;
-    let rev_mu1 = (-spoof_mu_tr).max(rev_mu0_max + 0.5);
     let rev_sigma_w_env = (1.25 * sigma_w_live).max(0.25);
     let rev_tau_b_env = (1.25 * tau_b_live).max(0.25);
 
@@ -4178,8 +4208,8 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             n_vids += 1;
             let t_max = u32::try_from(frames.len().min(30)).unwrap_or(30);
             let mut ui = ProfileNullAr1PadEProcess::new(
-                mu0_max,
-                live_mu_tr,
+                mean_env.mu0_max,
+                mean_env.mu1,
                 sigma_w_env,
                 tau_b_env,
                 tau_b_env.min(0.5),
@@ -4197,8 +4227,8 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 5,
             );
             let mut rev_ui_deny = ProfileNullAr1PadEProcess::new(
-                rev_mu0_max,
-                rev_mu1,
+                mean_env.rev_mu0_max,
+                mean_env.rev_mu1,
                 rev_sigma_w_env,
                 rev_tau_b_env,
                 rev_tau_b_env,
@@ -4344,12 +4374,15 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         "train_spoof_lag1_rho": json_opt(rho1_spoof),
         "train_live_lag1_rho": json_opt(rho1_live),
         "train_envelopes": {
-            "mu0_max": mu0_max,
-            "mu1": live_mu_tr,
+            "raw_spoof_mu_tr": mean_env.raw_spoof_mu_tr,
+            "raw_live_mu_tr": mean_env.raw_live_mu_tr,
+            "train_mean_llr_gap": mean_env.raw_live_mu_tr - mean_env.raw_spoof_mu_tr,
+            "mu0_max": mean_env.mu0_max,
+            "mu1": mean_env.mu1,
             "sigma_w_env": sigma_w_env,
             "tau_b_env": tau_b_env,
-            "rev_mu0_max": rev_mu0_max,
-            "rev_mu1": rev_mu1,
+            "rev_mu0_max": mean_env.rev_mu0_max,
+            "rev_mu1": mean_env.rev_mu1,
             "rev_sigma_w_env": rev_sigma_w_env,
             "rev_tau_b_env": rev_tau_b_env,
             "m0_spoof_p_live": m0_spoof_p_live,
@@ -6268,5 +6301,49 @@ mod tests {
         assert!(lo.is_finite() && lo.abs() < 1e-12, "lo={lo}");
         let zero = softplus_f64(0.0);
         assert!((zero - std::f64::consts::LN_2).abs() < 1e-12, "zero={zero}");
+    }
+
+    #[test]
+    fn composite_null_mean_envelopes_preserve_null_containment_on_low_separation() {
+        // Empirical live-vs-spoof mean separation is only ~0.22 nats (< 0.50 design floor).
+        // Null ceilings (mu0_max, rev_mu0_max) must NEVER be pulled down below empirical null
+        // means or q75; only design alternatives (mu1, rev_mu1) shift upward by >= 0.5 nats.
+        let tr_spoof = [-0.55, -0.30, -0.15, 0.05, 0.25];
+        let tr_live = [-0.15, 0.00, 0.10, 0.20, 0.25];
+        let raw_sp = mean_f64(&tr_spoof).expect("spoof mean");
+        let raw_lv = mean_f64(&tr_live).expect("live mean");
+        assert!(raw_lv - raw_sp < 0.5, "fixture must be low-separation");
+
+        let env = compute_composite_null_mean_envelopes(&tr_spoof, &tr_live);
+        let q75_sp = quantile_f64(&tr_spoof, 0.75).expect("q75 spoof");
+        let neg_live: Vec<f64> = tr_live.iter().map(|&m| -m).collect();
+        let q75_neg_lv = quantile_f64(&neg_live, 0.75).expect("q75 -live");
+
+        assert!((env.raw_spoof_mu_tr - raw_sp).abs() < 1e-12);
+        assert!((env.raw_live_mu_tr - raw_lv).abs() < 1e-12);
+        assert!(
+            env.mu0_max >= q75_sp.max(raw_sp) - 1e-12,
+            "forward mu0_max must preserve q75/mean null containment: got {}, want >= {}",
+            env.mu0_max,
+            q75_sp.max(raw_sp)
+        );
+        assert!(
+            env.rev_mu0_max >= q75_neg_lv.max(-raw_lv) - 1e-12,
+            "reverse rev_mu0_max must preserve q75(-live)/-mean null containment: got {}, want >= {}",
+            env.rev_mu0_max,
+            q75_neg_lv.max(-raw_lv)
+        );
+        assert!(
+            env.mu1 >= env.mu0_max + 0.5 - 1e-12,
+            "forward alternative must maintain >= 0.5 separation: mu0_max={}, mu1={}",
+            env.mu0_max,
+            env.mu1
+        );
+        assert!(
+            env.rev_mu1 >= env.rev_mu0_max + 0.5 - 1e-12,
+            "reverse alternative must maintain >= 0.5 separation: rev_mu0_max={}, rev_mu1={}",
+            env.rev_mu0_max,
+            env.rev_mu1
+        );
     }
 }

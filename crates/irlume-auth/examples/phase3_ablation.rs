@@ -277,6 +277,14 @@ fn evenly_spaced_indices(len: usize, cap: usize) -> Vec<usize> {
     (0..cap).map(|i| i * (len - 1) / (cap - 1)).collect()
 }
 
+fn softplus_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
 fn sigmoid_f64(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
@@ -427,11 +435,11 @@ fn fit_beta_calibrator(live_p: &[f64], spoof_p: &[f64]) -> Option<BetaCalibrator
         let mut loss = 0.0;
         for &p in live_p {
             let eta = cal.evaluate(p).unwrap_or(0.0);
-            loss += inv_n1 * (-eta).exp().ln_1p();
+            loss += inv_n1 * softplus_f64(-eta);
         }
         for &p in spoof_p {
             let eta = cal.evaluate(p).unwrap_or(0.0);
-            loss += inv_n0 * eta.exp().ln_1p();
+            loss += inv_n0 * softplus_f64(eta);
         }
         loss
     };
@@ -1094,13 +1102,17 @@ impl RealDatasetCache {
             return Ok(());
         }
         let base = datasets_root.join("oulu_casia_nir");
-        let per_light = (max_per_id / 3).clamp(1, 6);
+        let per_light = (max_per_id / 3).clamp(4, 6);
+        let lightings = ["Strong", "Weak", "Dark"];
         for (modality, use_tta, store) in [
             ("NI", false, &mut self.oulu_ni_by_id),
             ("VL", true, &mut self.oulu_vl_by_id),
         ] {
-            let mut batch_meta: Vec<(String, &'static str, PathBuf)> = Vec::new();
-            for lighting in ["Strong", "Weak", "Dark"] {
+            // Collect per-(id, lighting) paths, then interleave across [Strong, Weak, Dark]
+            // by expression round so enrollment prefixes and fixed probe tails are both
+            // lighting-balanced across N.
+            let mut per_id_light: BTreeMap<String, [Vec<PathBuf>; 3]> = BTreeMap::new();
+            for (li, lighting) in lightings.iter().enumerate() {
                 let ldir = base.join(modality).join(lighting);
                 for subj_dir in list_sorted_dirs(&ldir)? {
                     let id = subj_dir
@@ -1109,19 +1121,30 @@ impl RealDatasetCache {
                         .unwrap_or_default();
                     let exprs = list_sorted_dirs(&subj_dir)?;
                     let e_idxs = evenly_spaced_indices(exprs.len(), per_light);
+                    let entry = per_id_light.entry(id).or_default();
                     for ei in e_idxs {
                         let frames = list_sorted_images(&exprs[ei], &["jpeg", "jpg"])?;
                         if frames.is_empty() {
                             continue;
                         }
                         let mid = frames.len() / 2;
-                        batch_meta.push((id.clone(), lighting, frames[mid].clone()));
+                        entry[li].push(frames[mid].clone());
                     }
                 }
             }
-            let paths: Vec<PathBuf> = batch_meta.iter().map(|m| m.2.clone()).collect();
+            let mut batch_meta: Vec<(String, PathBuf)> = Vec::new();
+            for (id, by_light) in per_id_light {
+                for r in 0..per_light {
+                    for light_paths in &by_light {
+                        if let Some(p) = light_paths.get(r) {
+                            batch_meta.push((id.clone(), p.clone()));
+                        }
+                    }
+                }
+            }
+            let paths: Vec<PathBuf> = batch_meta.iter().map(|m| m.1.clone()).collect();
             let imgs = load_images_chunked(&paths, 64);
-            for ((id, _lighting, _), img_res) in batch_meta.into_iter().zip(imgs.into_iter()) {
+            for ((id, _), img_res) in batch_meta.into_iter().zip(imgs.into_iter()) {
                 if let Ok(img) = img_res {
                     if let Some((emb, pre_norm)) = models.embed_frame(&img, use_tta) {
                         store
@@ -1588,32 +1611,31 @@ fn eval_multi_template_benchmark(
     .map(|(_, t)| t)
     .unwrap_or(4.0);
 
-    // 3. Evaluate across N in n_grid on held-out test identities.
+    // 3. Evaluate across N in n_grid on a CONSTANT held-out test gallery cohort and FIXED
+    //    disjoint probe tail (`scans[max_n..]`) so identical subjects and identical probe sets
+    //    are compared across every N with zero cohort shift or probe-pose confounding.
+    let max_n = n_grid.iter().copied().max().unwrap_or(1);
+    let constant_galleries: Vec<usize> = test_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.len() > max_n)
+        .map(|(i, _)| i)
+        .collect();
+    if constant_galleries.len() < 2 {
+        return Err(format!(
+            "{dataset_name}: fewer than 2 held-out test identities with > {max_n} scans"
+        ));
+    }
+
     let mut rows = Vec::new();
     let mut heur_fars = Vec::new();
     let mut psda_fars = Vec::new();
     let mut dend_fars = Vec::new();
-    let mut heur_fnmr_1e3_max = 0.0_f64;
-    let mut psda_fnmr_1e3_max = 0.0_f64;
-    let mut dend_fnmr_1e3_max = 0.0_f64;
+    let mut psda_fnmr_1e3_le_heur_all_n = true;
+    let mut dend_fnmr_1e3_le_heur_all_n = true;
     let mut total_test_imp_n1 = 0usize;
 
     for &n_tpl in n_grid {
-        let eligible_galleries: Vec<usize> = test_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.len() > n_tpl)
-            .map(|(i, _)| i)
-            .collect();
-        if eligible_galleries.len() < 2 {
-            rows.push(json!({
-                "n_templates": n_tpl,
-                "eligible_test_identities": eligible_galleries.len(),
-                "status": "insufficient_scans_per_identity",
-            }));
-            continue;
-        }
-
         let mut g_max = Vec::new();
         let mut i_max = Vec::new();
         let mut g_psda = Vec::new();
@@ -1622,7 +1644,7 @@ fn eval_multi_template_benchmark(
         let mut i_dend = Vec::new();
         let mut dend_modes_sum = 0usize;
 
-        for &gi in &eligible_galleries {
+        for &gi in &constant_galleries {
             let scans = &test_ids[gi];
             let enroll = &scans[..n_tpl];
             let enroll_weighted: Vec<([f32; PSDA_EMBED_DIM], f64)> = enroll
@@ -1636,7 +1658,7 @@ fn eval_multi_template_benchmark(
                     .ok_or_else(|| format!("{dataset_name}: test DEND gallery failed"))?;
             dend_modes_sum += usize::from(gal_dend.active_modes);
 
-            let gen_probes = &scans[n_tpl..];
+            let gen_probes = &scans[max_n..];
             for probe in gen_probes.iter().take(5) {
                 let best_c = enroll
                     .iter()
@@ -1656,7 +1678,7 @@ fn eval_multi_template_benchmark(
                 if tj == gi {
                     continue;
                 }
-                for probe in other.iter().take(2) {
+                for probe in other.iter().rev().take(2) {
                     let best_c = enroll
                         .iter()
                         .map(|e| f64::from(cosine(&e.emb, &probe.emb)))
@@ -1699,19 +1721,20 @@ fn eval_multi_template_benchmark(
         heur_fars.push(heur_far);
         psda_fars.push(psda_far);
         dend_fars.push(dend_far);
-        heur_fnmr_1e3_max = heur_fnmr_1e3_max.max(heur_fnmr_1e3);
-        psda_fnmr_1e3_max = psda_fnmr_1e3_max.max(psda_fnmr_1e3);
-        dend_fnmr_1e3_max = dend_fnmr_1e3_max.max(dend_fnmr_1e3);
+        let row_psda_fnmr_ok = psda_fnmr_1e3 <= heur_fnmr_1e3 + 1e-12;
+        let row_dend_fnmr_ok = dend_fnmr_1e3 <= heur_fnmr_1e3 + 1e-12;
+        psda_fnmr_1e3_le_heur_all_n &= row_psda_fnmr_ok;
+        dend_fnmr_1e3_le_heur_all_n &= row_dend_fnmr_ok;
 
         let psda_psr = evaluate_proper_scoring_rules(&g_psda, &i_psda, 0.01);
         let dend_psr = evaluate_proper_scoring_rules(&g_dend, &i_dend, 0.01);
 
         rows.push(json!({
             "n_templates": n_tpl,
-            "eligible_test_identities": eligible_galleries.len(),
+            "eligible_test_identities": constant_galleries.len(),
             "n_genuine_trials": g_max.len(),
             "n_impostor_trials": i_max.len(),
-            "mean_dend_modes": dend_modes_sum as f64 / eligible_galleries.len() as f64,
+            "mean_dend_modes": dend_modes_sum as f64 / constant_galleries.len() as f64,
             "heuristic_scaled_threshold": heur_thr,
             "heuristic_far_at_scaled_thr": heur_far,
             "heuristic_fnmr_at_scaled_thr": heur_fnmr_fixed,
@@ -1721,11 +1744,13 @@ fn eval_multi_template_benchmark(
             "psda_far_at_fixed_thr": psda_far,
             "psda_fnmr_at_fixed_thr": psda_fnmr_fixed,
             "psda_fnmr_at_fmr_1e3": psda_fnmr_1e3,
+            "psda_fnmr_1e3_le_heuristic": row_psda_fnmr_ok,
             "psda_eer": json_opt(eer_from_scores(&g_psda, &i_psda)),
             "psda_psr": psda_psr.as_ref().map(psr_json),
             "dend_far_at_fixed_thr": dend_far,
             "dend_fnmr_at_fixed_thr": dend_fnmr_fixed,
             "dend_fnmr_at_fmr_1e3": dend_fnmr_1e3,
+            "dend_fnmr_1e3_le_heuristic": row_dend_fnmr_ok,
             "dend_eer": json_opt(eer_from_scores(&g_dend, &i_dend)),
             "dend_psr": dend_psr.as_ref().map(psr_json),
         }));
@@ -1768,6 +1793,8 @@ fn eval_multi_template_benchmark(
         "dataset": dataset_name,
         "train_identities": train_ids.len(),
         "test_identities": test_ids.len(),
+        "constant_gallery_cohort_size": constant_galleries.len(),
+        "fixed_probe_tail_start_index": max_n,
         "em_prior_b": prior_b,
         "em_within_w": w_em,
         "calib_alpha": raw_params.calib_alpha,
@@ -1784,7 +1811,8 @@ fn eval_multi_template_benchmark(
         "psda_flatter_or_equal_far": psda_far_span <= heur_far_span + 1e-12,
         "dend_flatter_or_equal_far": dend_far_span <= heur_far_span + 1e-12,
         "psda_zero_upward_far_leak": psda_upward_leak <= heur_upward_leak + 1e-12,
-        "psda_fnmr_1e3_le_heuristic": psda_fnmr_1e3_max <= heur_fnmr_1e3_max + 1e-12,
+        "psda_fnmr_1e3_le_heuristic": psda_fnmr_1e3_le_heur_all_n,
+        "dend_fnmr_1e3_le_heuristic": dend_fnmr_1e3_le_heur_all_n,
         "iso_rule_of_30_min_pairs_fmr_1e3": 30_000,
         "iso_rule_of_30_min_pairs_fmr_1e4": 300_000,
         "n1_impostor_pairs": total_test_imp_n1,
@@ -2140,7 +2168,10 @@ fn run_gate_3_1_psda(
             eval_multi_template_benchmark(&lfw_ids, &[1, 5, 10, 30], 0.30, "lfw_rgb", true)?;
         real_map.insert("lfw".to_string(), lfw_res);
 
-        // 6b. CFP-W (frontal + profile pose diversity; load 12 images per ID so N = 10 has probes).
+        // 6b. CFP-W (frontal + profile pose diversity): load all 10 frontal + 4 profile images,
+        //     interleave the enrollment prefix (`8` frontal + `2` profile) and place a fixed
+        //     pose-balanced probe tail (`2` frontal + `2` profile) at indices `10..14` so every
+        //     N in {1, 5, 10} evaluates the exact same 50% frontal / 50% profile probe set.
         let cfp_dir = datasets_root.join("cfpw").join("Data").join("Images");
         let cfp_dirs = list_sorted_dirs(&cfp_dir)?;
         let cfp_cap = if max_per_id == usize::MAX {
@@ -2153,31 +2184,61 @@ fn run_gate_3_1_psda(
         for si in cfp_idxs {
             let front = list_sorted_images(&cfp_dirs[si].join("frontal"), &["jpg", "jpeg"])?;
             let prof = list_sorted_images(&cfp_dirs[si].join("profile"), &["jpg", "jpeg"])?;
-            let mut picked = Vec::new();
-            let p_cap = prof.len().min(4);
-            let f_cap = max_per_id
-                .max(12)
-                .saturating_sub(p_cap)
-                .min(front.len())
-                .max(2);
-            for i in evenly_spaced_indices(front.len(), f_cap) {
-                picked.push((front[i].clone(), "frontal"));
-            }
-            for i in evenly_spaced_indices(prof.len(), p_cap) {
-                picked.push((prof[i].clone(), "profile"));
-            }
-            let paths: Vec<PathBuf> = picked.iter().map(|(p, _)| p.clone()).collect();
-            let decoded = load_images_chunked(&paths, 64);
-            let mut samples = Vec::new();
-            for ((_, _tag), img_res) in picked.into_iter().zip(decoded.into_iter()) {
-                if let Ok(img) = img_res {
-                    if let Some((emb, pre_norm)) = m.embed_frame(&img, true) {
-                        samples.push(EmbedSample { emb, pre_norm });
-                    }
+            let f_paths: Vec<PathBuf> = evenly_spaced_indices(front.len(), front.len().min(10))
+                .into_iter()
+                .map(|i| front[i].clone())
+                .collect();
+            let p_paths: Vec<PathBuf> = evenly_spaced_indices(prof.len(), prof.len().min(4))
+                .into_iter()
+                .map(|i| prof[i].clone())
+                .collect();
+            let mut f_samples = Vec::new();
+            for img in load_images_chunked(&f_paths, 64).into_iter().flatten() {
+                if let Some((emb, pre_norm)) = m.embed_frame(&img, true) {
+                    f_samples.push(EmbedSample { emb, pre_norm });
                 }
             }
-            if samples.len() >= 2 {
-                cfp_ids.push(samples);
+            let mut p_samples = Vec::new();
+            for img in load_images_chunked(&p_paths, 64).into_iter().flatten() {
+                if let Some((emb, pre_norm)) = m.embed_frame(&img, true) {
+                    p_samples.push(EmbedSample { emb, pre_norm });
+                }
+            }
+            if f_samples.len() >= 4 && p_samples.len() >= 3 {
+                // Reserve last 2 frontal + last 2 profile as the invariant pose-balanced probe tail.
+                let mut probe_tail = Vec::with_capacity(4);
+                let f_split = f_samples.len() - 2;
+                let p_split = p_samples.len() - 2;
+                let f_probes: Vec<EmbedSample> = f_samples.drain(f_split..).collect();
+                let p_probes: Vec<EmbedSample> = p_samples.drain(p_split..).collect();
+                for (fp, pp) in f_probes.into_iter().zip(p_probes.into_iter()) {
+                    probe_tail.push(fp);
+                    probe_tail.push(pp);
+                }
+                // Interleave remaining frontal + profile scans for enrollment prefix.
+                let mut ordered = Vec::with_capacity(f_samples.len() + p_samples.len() + 4);
+                let mut f_it = f_samples.into_iter();
+                let mut p_it = p_samples.into_iter();
+                loop {
+                    let mut pushed = false;
+                    for _ in 0..3 {
+                        if let Some(fs) = f_it.next() {
+                            ordered.push(fs);
+                            pushed = true;
+                        }
+                    }
+                    if let Some(ps) = p_it.next() {
+                        ordered.push(ps);
+                        pushed = true;
+                    }
+                    if !pushed {
+                        break;
+                    }
+                }
+                ordered.extend(probe_tail);
+                if ordered.len() >= 11 {
+                    cfp_ids.push(ordered);
+                }
             }
         }
         let cfp_res = eval_multi_template_benchmark(
@@ -2189,7 +2250,7 @@ fn run_gate_3_1_psda(
         )?;
         real_map.insert("cfpw".to_string(), cfp_res);
 
-        // 6c. CBSR NIR (all 197 IDs, pure-Rust BMP, plain embed_with_norm).
+        // 6c. CBSR NIR (all 197 IDs, pure-Rust BMP, plain embed_with_norm; >= 12 scans for fixed probes).
         let cbsr_dir = datasets_root
             .join("cbsr_nir")
             .join("NIR_face_dataset")
@@ -2205,7 +2266,7 @@ fn run_gate_3_1_psda(
             cbsr_by_id.entry(subj).or_default().push(p);
         }
         let mut cbsr_ids: Vec<Vec<EmbedSample>> = Vec::with_capacity(cbsr_by_id.len());
-        let cbsr_per_id = max_per_id.clamp(11, 20);
+        let cbsr_per_id = max_per_id.clamp(12, 20);
         for (_, paths) in cbsr_by_id {
             let idxs = evenly_spaced_indices(paths.len(), cbsr_per_id);
             let mut samples = Vec::new();
@@ -2428,19 +2489,36 @@ fn run_gate_3_1_psda(
         }
         real_map.insert("aligned_fr_bundle".to_string(), Value::Object(bundle_map));
 
-        // Require LFW multi-template check (N in {1,5,10,30}) to verify real-dataset behavior honestly.
-        if let Some(lfw_v) = real_map.get("lfw") {
-            let flatter = lfw_v["psda_flatter_or_equal_far"]
-                .as_bool()
-                .unwrap_or(false)
-                || lfw_v["dend_flatter_or_equal_far"]
-                    .as_bool()
-                    .unwrap_or(false);
-            let fnmr_ok = lfw_v["psda_fnmr_1e3_le_heuristic"]
-                .as_bool()
-                .unwrap_or(false);
-            real_multi_ok = flatter && fnmr_ok;
-        }
+        // Gate ALL four real multi-template benchmarks (fail closed if any dataset is absent
+        // or fails strict FAR-span / per-N FNMR criteria).
+        let eval_ds_ok = |ds: Option<&Value>| -> bool {
+            let Some(v) = ds else {
+                return false;
+            };
+            let flatter = v["psda_flatter_or_equal_far"].as_bool().unwrap_or(false)
+                || v["dend_flatter_or_equal_far"].as_bool().unwrap_or(false);
+            let fnmr_ok = v["psda_fnmr_1e3_le_heuristic"].as_bool().unwrap_or(false);
+            flatter && fnmr_ok
+        };
+        let lfw_ok = eval_ds_ok(real_map.get("lfw"));
+        let cfpw_ok = eval_ds_ok(real_map.get("cfpw"));
+        let cbsr_ok = eval_ds_ok(real_map.get("cbsr_nir"));
+        let oulu_ok = eval_ds_ok(
+            real_map
+                .get("oulu_casia_nir")
+                .and_then(|v| v.get("ni_multi_template")),
+        );
+        real_multi_ok = lfw_ok && cfpw_ok && cbsr_ok && oulu_ok;
+        real_map.insert(
+            "multi_template_gate_summary".to_string(),
+            json!({
+                "lfw_pass": lfw_ok,
+                "cfpw_pass": cfpw_ok,
+                "cbsr_nir_pass": cbsr_ok,
+                "oulu_casia_nir_pass": oulu_ok,
+                "all_real_multi_template_pass": real_multi_ok,
+            }),
+        );
     }
 
     let math_ok = max_rel_255 <= 1e-15
@@ -2992,9 +3070,17 @@ fn run_gate_3_2_fusion(
         let psr_oulu_corr = evaluate_proper_scoring_rules(&te_corr_g, &te_corr_i, 0.01);
         let psr_oulu_naive = evaluate_proper_scoring_rules(&te_naive_g, &te_naive_i, 0.01);
         let psr_oulu_leg = evaluate_proper_scoring_rules(&te_leg_g, &te_leg_i, 0.01);
-        if let (Some(pc), Some(pl)) = (&psr_oulu_corr, &psr_oulu_leg) {
-            real_fusion_ok &= pc.c_llr < pl.c_llr && pc.c_llr_cal < pl.c_llr_cal;
-        }
+        // Fail closed when any real-dataset PSR is None; require correlated LLR to beat
+        // legacy fusion.rs Platt mean AND not regress vs naive LLR sum.
+        real_fusion_ok &= match (&psr_oulu_corr, &psr_oulu_naive, &psr_oulu_leg) {
+            (Some(pc), Some(pn), Some(pl)) => {
+                pc.c_llr < pl.c_llr
+                    && pc.c_llr_cal < pl.c_llr_cal
+                    && pc.c_llr <= pn.c_llr + 1e-12
+                    && pc.c_llr_cal <= pn.c_llr_cal + 1e-12
+            }
+            _ => false,
+        };
 
         // 7b. Committed docs/pad-results/*.jsonl IR physics cue calibration & correlation.
         let ce_path = repo_root
@@ -3007,15 +3093,37 @@ fn run_gate_3_2_fusion(
             .join("pad-results")
             .join("2026-08-04-landmark-relief.jsonl");
         let pad_results_relief = eval_pad_results_landmark_relief(&lr_path)?;
+        real_fusion_ok &= pad_results_ce["nnls_qp_psr"].is_object()
+            && pad_results_relief["nnls_qp_psr"].is_object();
 
         // 7c. Real PadVit Beta calibration on oulu_npu & casia_fasd + tandem t-EER.
         let npu_scored = cache.ensure_oulu_npu(datasets_root, m)?.to_vec();
         let npu_beta = eval_oulu_npu_beta(&npu_scored)?;
+        let npu_beta_ok = match (
+            npu_beta["raw_logit_psr"]["c_llr"].as_f64(),
+            npu_beta["beta_calibrated_psr"]["c_llr"].as_f64(),
+            npu_beta["raw_logit_psr"]["c_llr_cal"].as_f64(),
+            npu_beta["beta_calibrated_psr"]["c_llr_cal"].as_f64(),
+        ) {
+            (Some(rc), Some(bc), Some(rcal), Some(bcal)) => bc < rc && bcal < rcal,
+            _ => false,
+        };
+        real_fusion_ok &= npu_beta_ok;
 
         let casia_vids = cache
             .ensure_casia_fasd(datasets_root, m, max_videos, max_frames_per_video)?
             .to_vec();
         let casia_beta = eval_casia_beta(&casia_vids)?;
+        let casia_beta_ok = match (
+            casia_beta["test_excl_hr1_raw_logit_psr"]["c_llr"].as_f64(),
+            casia_beta["test_excl_hr1_beta_psr"]["c_llr"].as_f64(),
+            casia_beta["test_excl_hr1_raw_logit_psr"]["c_llr_cal"].as_f64(),
+            casia_beta["test_excl_hr1_beta_psr"]["c_llr_cal"].as_f64(),
+        ) {
+            (Some(rc), Some(bc), Some(rcal), Some(bcal)) => bc < rc && bcal < rcal,
+            _ => false,
+        };
+        real_fusion_ok &= casia_beta_ok;
 
         // Compute concurrent t-EER pairing held-out OULU-CASIA identity LLRs with OULU-NPU PAD LLRs.
         let t_eer_real = {
@@ -3128,10 +3236,52 @@ fn run_gate_3_2_fusion(
     }))
 }
 
+fn split_blocks_contiguous(
+    blocks: &BTreeMap<String, Vec<[f64; 3]>>,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let mut train = Vec::new();
+    let mut test = Vec::new();
+    for rows in blocks.values() {
+        let mid = rows.len() / 2;
+        train.extend_from_slice(&rows[..mid]);
+        test.extend_from_slice(&rows[mid..]);
+    }
+    (train, test)
+}
+
+fn class_conditional_corr_3x3(
+    bf_tr: &[[f64; 3]],
+    sp_tr: &[[f64; 3]],
+) -> ([f64; 3], [f64; 3], [[f64; PAD_CUE_COUNT]; PAD_CUE_COUNT]) {
+    let pairs = [(0usize, 1usize), (0, 2), (1, 2)];
+    let mut r_bf = [0.0_f64; 3];
+    let mut r_sp = [0.0_f64; 3];
+    let mut r_emp = [[0.0_f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
+    for (i, row) in r_emp.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for (idx, &(i, j)) in pairs.iter().enumerate() {
+        let bf_i: Vec<f64> = bf_tr.iter().map(|r| r[i]).collect();
+        let bf_j: Vec<f64> = bf_tr.iter().map(|r| r[j]).collect();
+        let sp_i: Vec<f64> = sp_tr.iter().map(|r| r[i]).collect();
+        let sp_j: Vec<f64> = sp_tr.iter().map(|r| r[j]).collect();
+        let rb = pearson_r(&bf_i, &bf_j).unwrap_or(0.0);
+        let rs = pearson_r(&sp_i, &sp_j).unwrap_or(0.0);
+        r_bf[idx] = rb;
+        r_sp[idx] = rs;
+        let avg = 0.5 * (rb + rs);
+        r_emp[i][j] = avg;
+        r_emp[j][i] = avg;
+    }
+    (r_bf, r_sp, r_emp)
+}
+
 fn eval_pad_results_center_edge(path: &Path) -> Result<Value, String> {
     let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut bf_rows = Vec::new();
-    let mut sp_rows = Vec::new();
+    let mut bf_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+    let mut sp_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+    let mut n_bf = 0usize;
+    let mut n_sp = 0usize;
     for line_res in BufReader::new(f).lines() {
         let line = line_res.map_err(|e| format!("read {}: {e}", path.display()))?;
         if line.trim().is_empty() {
@@ -3140,47 +3290,29 @@ fn eval_pad_results_center_edge(path: &Path) -> Result<Value, String> {
         let v: Value =
             serde_json::from_str(&line).map_err(|e| format!("parse {}: {e}", path.display()))?;
         let kind = v["kind"].as_str().unwrap_or("");
+        let species = v["species"].as_str().unwrap_or("unknown").to_string();
         let ce = v["ir_center_edge_ratio"].as_f64();
         let br = v["ir_brightness"].as_f64();
         let irs = v["ir_score"].as_f64();
         if let (Some(c), Some(b), Some(s)) = (ce, br, irs) {
             if c.is_finite() && b.is_finite() && s.is_finite() {
                 if kind == "bonafide" {
-                    bf_rows.push([c, b, s]);
+                    bf_blocks.entry(species).or_default().push([c, b, s]);
+                    n_bf += 1;
                 } else if kind == "attack" {
-                    sp_rows.push([c, b, s]);
+                    sp_blocks.entry(species).or_default().push([c, b, s]);
+                    n_sp += 1;
                 }
             }
         }
     }
-    if bf_rows.len() < 4 || sp_rows.len() < 4 {
+    if n_bf < 4 || n_sp < 4 {
         return Err("insufficient rows in 2026-08-02-center-edge-corpus.jsonl".to_string());
     }
-    // Even/odd deterministic split for fit -> eval.
-    let (bf_tr, bf_te): (Vec<[f64; 3]>, Vec<[f64; 3]>) =
-        bf_rows
-            .iter()
-            .enumerate()
-            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &r)| {
-                if i % 2 == 0 {
-                    a.push(r);
-                } else {
-                    b.push(r);
-                }
-                (a, b)
-            });
-    let (sp_tr, sp_te): (Vec<[f64; 3]>, Vec<[f64; 3]>) =
-        sp_rows
-            .iter()
-            .enumerate()
-            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &r)| {
-                if i % 2 == 0 {
-                    a.push(r);
-                } else {
-                    b.push(r);
-                }
-                (a, b)
-            });
+    // Contiguous temporal first-half -> second-half split per species block
+    // (eliminates adjacent-frame even/odd leakage).
+    let (bf_tr, bf_te) = split_blocks_contiguous(&bf_blocks);
+    let (sp_tr, sp_te) = split_blocks_contiguous(&sp_blocks);
 
     let fit_col = |col: usize| -> Option<AffineCalibrator> {
         let t: Vec<f64> = bf_tr.iter().map(|r| r[col]).collect();
@@ -3191,22 +3323,7 @@ fn eval_pad_results_center_edge(path: &Path) -> Result<Value, String> {
     let c1 = fit_col(1).ok_or("fit ir_brightness")?;
     let c2 = fit_col(2).ok_or("fit ir_score")?;
 
-    let mut r_emp = [[0.0_f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
-    for (i, row) in r_emp.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    let cols_tr: [Vec<f64>; 3] = [
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[0]).collect(),
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[1]).collect(),
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[2]).collect(),
-    ];
-    for i in 0..3 {
-        for j in (i + 1)..3 {
-            let rho = pearson_r(&cols_tr[i], &cols_tr[j]).unwrap_or(0.0);
-            r_emp[i][j] = rho;
-            r_emp[j][i] = rho;
-        }
-    }
+    let (r_bf, r_atk, r_emp) = class_conditional_corr_3x3(&bf_tr, &sp_tr);
     let r_hat = ledoit_wolf_shrink_correlation(&r_emp, 0.20).ok_or("lw shrink center_edge")?;
     let mask = 0b00111u8;
     let weights = solve_nnls_pad_weights(&r_hat, mask).ok_or("nnls center_edge")?;
@@ -3229,12 +3346,19 @@ fn eval_pad_results_center_edge(path: &Path) -> Result<Value, String> {
     let (sp_m0, sp_naive, sp_nnls) = eval_split(&sp_te);
 
     Ok(json!({
-        "rows_bonafide": bf_rows.len(),
-        "rows_attack": sp_rows.len(),
+        "rows_bonafide": n_bf,
+        "rows_attack": n_sp,
+        "split_method": "contiguous_first_half_train_second_half_test_per_species_block",
         "cues": ["ir_center_edge_ratio", "ir_brightness", "ir_score"],
-        "empirical_corr_01": r_emp[0][1],
-        "empirical_corr_02": r_emp[0][2],
-        "empirical_corr_12": r_emp[1][2],
+        "bonafide_corr_01": r_bf[0],
+        "bonafide_corr_02": r_bf[1],
+        "bonafide_corr_12": r_bf[2],
+        "attack_corr_01": r_atk[0],
+        "attack_corr_02": r_atk[1],
+        "attack_corr_12": r_atk[2],
+        "class_conditional_avg_corr_01": r_emp[0][1],
+        "class_conditional_avg_corr_02": r_emp[0][2],
+        "class_conditional_avg_corr_12": r_emp[1][2],
         "nnls_weights": [weights[0], weights[1], weights[2]],
         "center_edge_only_psr": evaluate_proper_scoring_rules(&bf_m0, &sp_m0, 0.05).as_ref().map(psr_json),
         "naive_sum_psr": evaluate_proper_scoring_rules(&bf_naive, &sp_naive, 0.05).as_ref().map(psr_json),
@@ -3245,8 +3369,10 @@ fn eval_pad_results_center_edge(path: &Path) -> Result<Value, String> {
 
 fn eval_pad_results_landmark_relief(path: &Path) -> Result<Value, String> {
     let f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut bf = Vec::new();
-    let mut sp = Vec::new();
+    let mut bf_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+    let mut sp_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+    let mut n_bf = 0usize;
+    let mut n_sp = 0usize;
     for line_res in BufReader::new(f).lines() {
         let line = line_res.map_err(|e| format!("read {}: {e}", path.display()))?;
         if line.trim().is_empty() {
@@ -3255,6 +3381,8 @@ fn eval_pad_results_landmark_relief(path: &Path) -> Result<Value, String> {
         let v: Value =
             serde_json::from_str(&line).map_err(|e| format!("parse {}: {e}", path.display()))?;
         let cond = v["condition"].as_str().unwrap_or("");
+        let sess = v["session"].as_str().unwrap_or("unknown");
+        let block_key = format!("{sess}::{cond}");
         let (Some(cheek), Some(chin), Some(fh), Some(nose), Some(sock)) = (
             v["cheek"].as_f64(),
             v["chin"].as_f64(),
@@ -3267,34 +3395,21 @@ fn eval_pad_results_landmark_relief(path: &Path) -> Result<Value, String> {
         if chin > 1.0 && sock > 1.0 {
             let feats = [cheek / chin, fh / chin, nose / sock];
             if cond.starts_with("face") {
-                bf.push(feats);
+                bf_blocks.entry(block_key).or_default().push(feats);
+                n_bf += 1;
             } else if cond.starts_with("banner") {
-                sp.push(feats);
+                sp_blocks.entry(block_key).or_default().push(feats);
+                n_sp += 1;
             }
         }
     }
-    let (bf_tr, bf_te): (Vec<[f64; 3]>, Vec<[f64; 3]>) =
-        bf.iter()
-            .enumerate()
-            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &r)| {
-                if i % 2 == 0 {
-                    a.push(r);
-                } else {
-                    b.push(r);
-                }
-                (a, b)
-            });
-    let (sp_tr, sp_te): (Vec<[f64; 3]>, Vec<[f64; 3]>) =
-        sp.iter()
-            .enumerate()
-            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (i, &r)| {
-                if i % 2 == 0 {
-                    a.push(r);
-                } else {
-                    b.push(r);
-                }
-                (a, b)
-            });
+    if n_bf < 4 || n_sp < 4 {
+        return Err("insufficient rows in 2026-08-04-landmark-relief.jsonl".to_string());
+    }
+    // Contiguous temporal first-half -> second-half split per (session, condition) block.
+    let (bf_tr, bf_te) = split_blocks_contiguous(&bf_blocks);
+    let (sp_tr, sp_te) = split_blocks_contiguous(&sp_blocks);
+
     let c0 = fit_affine_logistic(
         &bf_tr.iter().map(|r| r[0]).collect::<Vec<_>>(),
         &sp_tr.iter().map(|r| r[0]).collect::<Vec<_>>(),
@@ -3311,22 +3426,7 @@ fn eval_pad_results_landmark_relief(path: &Path) -> Result<Value, String> {
     )
     .ok_or("fit relief nose/socket")?;
 
-    let mut r_emp = [[0.0_f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
-    for (i, row) in r_emp.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    let cols_tr: [Vec<f64>; 3] = [
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[0]).collect(),
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[1]).collect(),
-        bf_tr.iter().chain(sp_tr.iter()).map(|r| r[2]).collect(),
-    ];
-    for i in 0..3 {
-        for j in (i + 1)..3 {
-            let rho = pearson_r(&cols_tr[i], &cols_tr[j]).unwrap_or(0.0);
-            r_emp[i][j] = rho;
-            r_emp[j][i] = rho;
-        }
-    }
+    let (r_bf, r_atk, r_emp) = class_conditional_corr_3x3(&bf_tr, &sp_tr);
     let r_hat = ledoit_wolf_shrink_correlation(&r_emp, 0.20).ok_or("lw shrink relief")?;
     let w = solve_nnls_pad_weights(&r_hat, 0b00111u8).ok_or("nnls relief")?;
     let eval = |rows: &[[f64; 3]]| -> (Vec<f64>, Vec<f64>) {
@@ -3344,15 +3444,23 @@ fn eval_pad_results_landmark_relief(path: &Path) -> Result<Value, String> {
     let (bf_naive, bf_nnls) = eval(&bf_te);
     let (sp_naive, sp_nnls) = eval(&sp_te);
     Ok(json!({
-        "rows_bonafide": bf.len(),
-        "rows_attack": sp.len(),
+        "rows_bonafide": n_bf,
+        "rows_attack": n_sp,
+        "split_method": "contiguous_first_half_train_second_half_test_per_session_condition_block",
         "cues": ["cheek_over_chin", "forehead_over_chin", "nose_over_socket"],
-        "empirical_corr_01": r_emp[0][1],
-        "empirical_corr_02": r_emp[0][2],
-        "empirical_corr_12": r_emp[1][2],
+        "bonafide_corr_01": r_bf[0],
+        "bonafide_corr_02": r_bf[1],
+        "bonafide_corr_12": r_bf[2],
+        "attack_corr_01": r_atk[0],
+        "attack_corr_02": r_atk[1],
+        "attack_corr_12": r_atk[2],
+        "class_conditional_avg_corr_01": r_emp[0][1],
+        "class_conditional_avg_corr_02": r_emp[0][2],
+        "class_conditional_avg_corr_12": r_emp[1][2],
         "nnls_weights": [w[0], w[1], w[2]],
         "naive_sum_psr": evaluate_proper_scoring_rules(&bf_naive, &sp_naive, 0.05).as_ref().map(psr_json),
         "nnls_qp_psr": evaluate_proper_scoring_rules(&bf_nnls, &sp_nnls, 0.05).as_ref().map(psr_json),
+        "within_capture_autocorrelation_caveat": "corpus spans only 2 capture dates (2026-08-02 and 2026-08-04); contiguous block halving removes adjacent-frame leakage within conditions",
     }))
 }
 
@@ -3966,11 +4074,11 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     }
     let beta = fit_beta_calibrator(&tr_live_p, &tr_spoof_p).ok_or("casia seq beta fit")?;
 
-    let to_llrs = |v: &CasiaVideoScored| -> Vec<f64> {
+    let paired_frames = |v: &CasiaVideoScored| -> Vec<(f64, f64)> {
         v.p_fakes
             .iter()
             .filter_map(|&pf| match p_live_from_p_fake(pf) {
-                CueObservation::Observed(pl) => beta.evaluate(pl),
+                CueObservation::Observed(pl) => beta.evaluate(pl).map(|llr| (pf, llr)),
                 CueObservation::Absent(_) => None,
             })
             .collect()
@@ -3986,7 +4094,7 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         if !v.is_train {
             continue;
         }
-        let ls = to_llrs(v);
+        let ls: Vec<f64> = paired_frames(v).into_iter().map(|(_, llr)| llr).collect();
         if ls.len() < 2 {
             continue;
         }
@@ -4015,27 +4123,27 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     let live_mu_tr = mean_f64(&tr_live_means)
         .unwrap_or(2.0)
         .max(spoof_mu_tr + 0.5);
-    let tau_b_spoof = std_f64(&tr_spoof_means).unwrap_or(1.5).max(0.5);
+    let tau_b_spoof = std_f64(&tr_spoof_means).unwrap_or(1.5).max(0.25);
     let sigma_w_spoof = mean_f64(&tr_spoof_within_vars)
         .unwrap_or(1.0)
         .sqrt()
-        .max(0.5);
-    let tau_b_live = std_f64(&tr_live_means).unwrap_or(1.5).max(0.5);
+        .max(0.25);
+    let tau_b_live = std_f64(&tr_live_means).unwrap_or(1.5).max(0.25);
     let sigma_w_live = mean_f64(&tr_live_within_vars)
         .unwrap_or(1.0)
         .sqrt()
-        .max(0.5);
+        .max(0.25);
     // Conservative upper envelopes (1.5x train SD) so true test spoof distribution lies inside H_0.
     let mu0_max = quantile_f64(&tr_spoof_means, 0.75)
         .unwrap_or(spoof_mu_tr)
         .min(live_mu_tr - 0.5);
-    let sigma_w_env = (1.5 * sigma_w_spoof).max(1.0);
-    let tau_b_env = (1.5 * tau_b_spoof).max(1.0);
+    let sigma_w_env = (1.5 * sigma_w_spoof).max(0.5);
+    let tau_b_env = (1.5 * tau_b_spoof).max(0.5);
     // Reverse early-deny process on `-pad_llr` (`H_0 = live`, `H_1 = spoof`).
     let rev_mu0_max = -live_mu_tr;
     let rev_mu1 = (-spoof_mu_tr).max(rev_mu0_max + 0.5);
-    let rev_sigma_w_env = (1.25 * sigma_w_live).max(0.5);
-    let rev_tau_b_env = (1.25 * tau_b_live).max(0.5);
+    let rev_sigma_w_env = (1.25 * sigma_w_live).max(0.25);
+    let rev_tau_b_env = (1.25 * tau_b_live).max(0.25);
 
     // True train null means `m0` for FrameAveragedBoundedEProcess (per Spec Sec. 5.4 R2-M1).
     let m0_spoof_p_live = mean_f64(&tr_spoof_p).unwrap_or(0.45).clamp(0.05, 0.85);
@@ -4063,20 +4171,20 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         let mut med5_deny_hits = 0usize;
 
         for v in group {
-            let ls = to_llrs(v);
-            if ls.is_empty() {
+            let frames = paired_frames(v);
+            if frames.is_empty() {
                 continue;
             }
             n_vids += 1;
-            let t_max = u32::try_from(ls.len().min(30)).unwrap_or(30);
+            let t_max = u32::try_from(frames.len().min(30)).unwrap_or(30);
             let mut ui = ProfileNullAr1PadEProcess::new(
                 mu0_max,
                 live_mu_tr,
                 sigma_w_env,
                 tau_b_env,
-                0.5,
+                tau_b_env.min(0.5),
                 10.0,
-                [0.2, 0.6, 0.9],
+                [0.2, 0.7, 0.97],
             );
             let mut avg = FrameAveragedBoundedEProcess::new(
                 m0_spoof_p_live,
@@ -4093,15 +4201,15 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 rev_mu1,
                 rev_sigma_w_env,
                 rev_tau_b_env,
-                0.25,
+                rev_tau_b_env,
                 10.0,
-                [0.2, 0.6, 0.9],
+                [0.2, 0.7, 0.97],
             );
             let (mut hit_ui, mut hit_avg, mut hit_mrg, mut hit_iid) = (false, false, false, false);
             let mut avg_deny_frame: Option<usize> = None;
             let mut rev_ui_deny_frame: Option<usize> = None;
             let mut iid_sum = 0.0_f64;
-            for (idx, (&llr, &pf)) in ls.iter().zip(v.p_fakes.iter()).enumerate() {
+            for (idx, &(pf, llr)) in frames.iter().enumerate() {
                 let pl = (1.0 - pf).clamp(0.0, 1.0);
                 iid_sum += llr;
                 if iid_sum >= thr_accept {
@@ -4170,8 +4278,9 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             } else {
                 rev_ui_deny_frames.push(5.0);
             }
-            if v.p_fakes.len() >= 5 {
-                let med5 = median_f64(&v.p_fakes[..5]).unwrap_or(0.0);
+            if frames.len() >= 5 {
+                let first5_pf: Vec<f64> = frames.iter().take(5).map(|&(pf, _)| pf).collect();
+                let med5 = median_f64(&first5_pf).unwrap_or(0.0);
                 if med5 >= 0.55 {
                     med5_deny_hits += 1;
                 }
@@ -4580,7 +4689,13 @@ fn run_gate_3_4_conformal(
         let npu_rep = eval_oulu_npu_conformal(&npu_scored)?;
         real_conformal_ok &= npu_rep["asymmetric_audit_succeeded"]
             .as_bool()
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && npu_rep["all_test_pai_apcer_le_alpha"]
+                .as_bool()
+                .unwrap_or(false)
+            && npu_rep["qr_coverage_in_expected_range"]
+                .as_bool()
+                .unwrap_or(false);
         real_map.insert("oulu_npu".to_string(), npu_rep);
 
         let casia_vids = cache
@@ -4873,6 +4988,13 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         }
     }
 
+    let all_test_pai_apcer_le_alpha = !test_pai_apcers.is_empty()
+        && test_pai_apcers
+            .iter()
+            .all(|v| v["test_apcer"].as_f64().is_some_and(|a| a <= 0.05 + 1e-12));
+    let qr_coverage_in_expected_range =
+        test_qr_coverage.is_some_and(|c| c.is_finite() && c >= 0.80);
+
     Ok(json!({
         "total_users": users.len(),
         "cal_users": cal_users.len(),
@@ -4884,6 +5006,8 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         },
         "per_pai_cal_pac": pai_pac_rows,
         "asymmetric_audit_succeeded": audit.is_some(),
+        "all_test_pai_apcer_le_alpha": all_test_pai_apcer_le_alpha,
+        "qr_coverage_in_expected_range": qr_coverage_in_expected_range,
         "worst_case_pai_name": audit.as_ref().map(|a| a.worst_case_pai_name),
         "worst_case_pai_threshold": json_opt(audit.as_ref().map(|a| a.worst_case_pai_threshold)),
         "clustered_groups": audit.as_ref().map(|a| {
@@ -5553,7 +5677,7 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
     let p95_total_ms = quantile_f64(&total_ms, 0.95).unwrap_or(f64::NAN);
     let latency_ok = med_total_ms.is_finite() && med_total_ms < 0.50;
 
-    // 4. Optional repo invariant diagnostics (rgb_ofiq_eligible count == 2; subtle out of irlume-core).
+    // 4. Required repo invariant diagnostics (fail closed if unreadable).
     let auth_lib_path = repo_root.join("crates/irlume-auth/src/lib.rs");
     let core_toml_path = repo_root.join("crates/irlume-core/Cargo.toml");
     let ofiq_count = fs::read_to_string(&auth_lib_path).ok().map(|src| {
@@ -5563,8 +5687,7 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
     let core_has_subtle = fs::read_to_string(&core_toml_path)
         .ok()
         .map(|s| s.contains("subtle"));
-    let repo_invariants_ok =
-        ofiq_count.is_none_or(|c| c == 2) && core_has_subtle.is_none_or(|b| !b);
+    let repo_invariants_ok = ofiq_count == Some(2) && core_has_subtle == Some(false);
 
     let pass = permissive_failures == 0 && adr0008_ok && latency_ok && repo_invariants_ok;
 
@@ -6062,5 +6185,88 @@ mod tests {
             Some(3),
             "interleaved split must place 3 of 6 high-count IDs in test: {n30_row}"
         );
+        // Constant-cohort invariant (I3): N=1 and N=30 must evaluate the exact same
+        // gallery cohort, genuine trial count, and impostor trial count.
+        let n1_row = rep["by_n"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["n_templates"] == 1))
+            .expect("n=1 row");
+        assert_eq!(
+            n1_row["eligible_test_identities"], n30_row["eligible_test_identities"],
+            "cohort must remain constant across N"
+        );
+        assert_eq!(
+            n1_row["n_genuine_trials"], n30_row["n_genuine_trials"],
+            "fixed probe set count must remain constant across N"
+        );
+        assert_eq!(
+            n1_row["n_impostor_trials"], n30_row["n_impostor_trials"],
+            "impostor trial count must remain constant across N"
+        );
+    }
+
+    #[test]
+    fn pad_results_class_conditional_corr_and_contiguous_block_split() {
+        // Build two blocks with strong positive pooled correlation (+0.9+) but negative
+        // within-class correlation (-0.9+) between cue 0 and cue 2 (Simpson's paradox).
+        let mut bf_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+        let mut sp_blocks: BTreeMap<String, Vec<[f64; 3]>> = BTreeMap::new();
+        let mut bf_seq = Vec::new();
+        let mut sp_seq = Vec::new();
+        for i in 0..10usize {
+            let t = i as f64;
+            bf_seq.push([10.0 + t, 10.0 + 0.5 * t, 10.0 - t]);
+            sp_seq.push([0.0 + t, 0.0 + 0.5 * t, 0.0 - t]);
+        }
+        bf_blocks.insert("s1".to_string(), bf_seq);
+        sp_blocks.insert("s1".to_string(), sp_seq);
+
+        let (bf_tr, bf_te) = split_blocks_contiguous(&bf_blocks);
+        let (sp_tr, sp_te) = split_blocks_contiguous(&sp_blocks);
+        assert_eq!(bf_tr.len(), 5);
+        assert_eq!(bf_te.len(), 5);
+        // Contiguous split: all train elements precede all test elements.
+        assert!(bf_tr.last().expect("tr").first().expect("c0") < bf_te[0].first().expect("c0"));
+        assert!(sp_tr.last().expect("tr").first().expect("c0") < sp_te[0].first().expect("c0"));
+
+        let (r_bf, r_atk, r_emp) = class_conditional_corr_3x3(&bf_tr, &sp_tr);
+        assert!(
+            r_bf[0] > 0.99,
+            "within-bf r01 should be +1, got {}",
+            r_bf[0]
+        );
+        assert!(
+            r_bf[1] < -0.99 && r_atk[1] < -0.99 && r_emp[0][2] < -0.99,
+            "class-conditional r02 must preserve negative within-class correlation: bf={}, atk={}, avg={}",
+            r_bf[1],
+            r_atk[1],
+            r_emp[0][2]
+        );
+    }
+
+    #[test]
+    fn gate_3_5_fails_closed_when_repo_root_is_unreadable() {
+        let rep = run_gate_3_5_hygiene(DEFAULT_SEED, Path::new("/nonexistent/irlume/repo"))
+            .expect("gate 3.5 returns report");
+        assert_eq!(
+            rep["repo_invariants"]["pass"].as_bool(),
+            Some(false),
+            "unreadable repo_root must fail closed: {rep}"
+        );
+        assert_eq!(
+            rep["pass"].as_bool(),
+            Some(false),
+            "gate 3.5 must fail closed when repo invariants cannot be verified: {rep}"
+        );
+    }
+
+    #[test]
+    fn softplus_f64_handles_extreme_magnitudes_without_overflow() {
+        let hi = softplus_f64(1000.0);
+        let lo = softplus_f64(-1000.0);
+        assert!(hi.is_finite() && (hi - 1000.0).abs() < 1e-12, "hi={hi}");
+        assert!(lo.is_finite() && lo.abs() < 1e-12, "lo={lo}");
+        let zero = softplus_f64(0.0);
+        assert!((zero - std::f64::consts::LN_2).abs() < 1e-12, "zero={zero}");
     }
 }

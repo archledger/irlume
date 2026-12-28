@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use irlume_camera::frame_provenance::{TimestampClock, TimestampSource};
 use irlume_camera::ir_metadata::{FrameCaptureStats, Illumination};
+use irlume_camera::ir_roi::RoiApplyOutcome;
 use irlume_camera::realtek_ir_crop::IrMetadataCrop;
 use irlume_camera::{
     capture_pair_with, capture_rgb_denoised, drain_pair_for_roi_settle, establish_pair_rate, lease,
@@ -44,6 +45,7 @@ use phase2_hw_common::{
 };
 
 const SEQUENTIAL_IR_BUDGET: Duration = Duration::from_millis(3500);
+const SEQUENTIAL_POST_BURST_HEADROOM: Duration = Duration::from_millis(1000);
 const CONCURRENT_ROI_SETTLE_BUDGET: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -446,8 +448,10 @@ fn accumulate_chained_burst_frames(
     }
 
     entries.sort_by(|a, b| {
-        a.timestamp_us
-            .cmp(&b.timestamp_us)
+        a.manifest
+            .stream_epoch
+            .cmp(&b.manifest.stream_epoch)
+            .then_with(|| a.timestamp_us.cmp(&b.timestamp_us))
             .then_with(|| a.sub_burst_index.cmp(&b.sub_burst_index))
             .then_with(|| a.seq.cmp(&b.seq))
     });
@@ -539,8 +543,10 @@ fn now_utc_iso8601() -> String {
 }
 
 fn video_node_name(dev_path: &str) -> Option<String> {
-    let name = Path::new(dev_path).file_name()?.to_str()?;
-    if name.starts_with("video") && name[5..].bytes().all(|b| b.is_ascii_digit()) {
+    let resolved = fs::canonicalize(dev_path).unwrap_or_else(|_| PathBuf::from(dev_path));
+    let name = resolved.file_name()?.to_str()?;
+    let digits = name.strip_prefix("video")?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         Some(name.to_string())
     } else {
         None
@@ -823,6 +829,16 @@ fn detect_ir_face_norm_bbox(
     Ok(Some([x0, y0, x1, y1]))
 }
 
+fn should_settle_after_roi_apply(outcome: RoiApplyOutcome) -> bool {
+    outcome == RoiApplyOutcome::Applied
+}
+
+fn sequential_roi_settle_deadline(t_ir_open: Instant, now: Instant) -> Option<Instant> {
+    let settle_deadline = t_ir_open
+        .checked_add(SEQUENTIAL_IR_BUDGET.saturating_sub(SEQUENTIAL_POST_BURST_HEADROOM))?;
+    (now < settle_deadline).then_some(settle_deadline)
+}
+
 fn capture_concurrent_trial(
     args: &CliArgs,
     out_dir: &Path,
@@ -850,8 +866,16 @@ fn capture_concurrent_trial(
         .session_for_pair_with_control(&control)
         .map_err(|e| format!("IR pair session start failed: {e}"))?;
 
-    let stratum_dir = out_dir.join(args.stratum.as_str());
-    let res = (|| -> Result<(), String> {
+    struct PendingWrite {
+        dir_name: String,
+        roi_phase: RoiPhase,
+        rgb: Frame,
+        ir: Frame,
+        primary_stats: IrCaptureStats,
+        extra_stats: Vec<IrCaptureStats>,
+    }
+
+    let captured = (|| -> Result<Vec<PendingWrite>, String> {
         establish_pair_rate(&mut rgb_session, &mut ir_session)
             .map_err(|e| format!("pair rate establishment failed: {e}"))?;
 
@@ -865,126 +889,127 @@ fn capture_concurrent_trial(
         let (ir_frame, primary_stats) = ir_res.map_err(|e| format!("IR capture failed: {e}"))?;
 
         if args.ir_roi {
-            let (pre_manifest, pre_pixels) = build_trial_bundle_data(&TrialCaptureInput {
-                args,
-                campaign_t0,
-                trial_index,
-                roi_phase: RoiPhase::PreSettle,
-                rgb: &rgb_frame,
-                ir: &ir_frame,
-                primary_stats: &primary_stats,
-                extra_stats: &[],
-            });
-            write_and_report_trial(
-                &stratum_dir.join(format!("trial_{trial_index:03}_pre")),
-                &pre_manifest,
-                &rgb_frame,
-                &ir_frame,
-                &pre_pixels,
-                &primary_stats,
-            )?;
-
             let maybe_bbox = match detector {
                 Some(det) => detect_ir_face_norm_bbox(det, &ir_frame)?,
                 None => None,
             };
+            let mut writes = vec![PendingWrite {
+                dir_name: format!("trial_{trial_index:03}_pre"),
+                roi_phase: RoiPhase::PreSettle,
+                rgb: rgb_frame,
+                ir: ir_frame,
+                primary_stats,
+                extra_stats: Vec::new(),
+            }];
+
             if let Some(norm_bbox) = maybe_bbox {
                 let outcome = ir_session.apply_face_roi(norm_bbox);
                 println!("roi_apply={outcome:?}");
-                let settle = drain_pair_for_roi_settle(
-                    &mut rgb_session,
-                    &mut ir_session,
-                    Instant::now() + CONCURRENT_ROI_SETTLE_BUDGET,
-                )
-                .map_err(|e| format!("concurrent ROI settle drain failed: {e}"))?;
-                println!(
-                    "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
-                    settle.ir_frames, settle.lit_frames, settle.rgb_frames
-                );
+                if should_settle_after_roi_apply(outcome) {
+                    let settle = drain_pair_for_roi_settle(
+                        &mut rgb_session,
+                        &mut ir_session,
+                        Instant::now() + CONCURRENT_ROI_SETTLE_BUDGET,
+                    )
+                    .map_err(|e| format!("concurrent ROI settle drain failed: {e}"))?;
+                    println!(
+                        "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
+                        settle.ir_frames, settle.lit_frames, settle.rgb_frames
+                    );
 
-                let (post_rgb_res, post_ir_res) = capture_pair_with(
-                    &mut rgb_session,
-                    &mut ir_session,
-                    |rgb| rgb.denoised(),
-                    |ir| ir.capture_with_stats(),
-                );
-                let post_rgb =
-                    post_rgb_res.map_err(|e| format!("post-settle RGB capture failed: {e}"))?;
-                let (post_ir, post_primary_stats) =
-                    post_ir_res.map_err(|e| format!("post-settle IR capture failed: {e}"))?;
-
-                let mut extra_stats = Vec::new();
-                for _ in 1..args.chained_bursts {
-                    let (_r, extra_ir) = capture_pair_with(
+                    let (post_rgb_res, post_ir_res) = capture_pair_with(
                         &mut rgb_session,
                         &mut ir_session,
                         |rgb| rgb.denoised(),
                         |ir| ir.capture_with_stats(),
                     );
-                    let (_frame, stats) = extra_ir
-                        .map_err(|e| format!("chained post-settle IR capture failed: {e}"))?;
-                    extra_stats.push(stats);
+                    let post_rgb =
+                        post_rgb_res.map_err(|e| format!("post-settle RGB capture failed: {e}"))?;
+                    let (post_ir, post_primary_stats) =
+                        post_ir_res.map_err(|e| format!("post-settle IR capture failed: {e}"))?;
+
+                    let mut extra_stats = Vec::new();
+                    for _ in 1..args.chained_bursts {
+                        let (extra_rgb, extra_ir) = capture_pair_with(
+                            &mut rgb_session,
+                            &mut ir_session,
+                            |rgb| rgb.denoised(),
+                            |ir| ir.capture_with_stats(),
+                        );
+                        let _ = extra_rgb
+                            .map_err(|e| format!("chained post-settle RGB capture failed: {e}"))?;
+                        let (_frame, stats) = extra_ir
+                            .map_err(|e| format!("chained post-settle IR capture failed: {e}"))?;
+                        extra_stats.push(stats);
+                    }
+                    writes.push(PendingWrite {
+                        dir_name: format!("trial_{trial_index:03}_post"),
+                        roi_phase: RoiPhase::PostSettle,
+                        rgb: post_rgb,
+                        ir: post_ir,
+                        primary_stats: post_primary_stats,
+                        extra_stats,
+                    });
+                } else {
+                    println!("roi_applied=false roi_outcome={outcome:?} skipping_post_settle=true");
                 }
-                let (post_manifest, post_pixels) = build_trial_bundle_data(&TrialCaptureInput {
-                    args,
-                    campaign_t0,
-                    trial_index,
-                    roi_phase: RoiPhase::PostSettle,
-                    rgb: &post_rgb,
-                    ir: &post_ir,
-                    primary_stats: &post_primary_stats,
-                    extra_stats: &extra_stats,
-                });
-                write_and_report_trial(
-                    &stratum_dir.join(format!("trial_{trial_index:03}_post")),
-                    &post_manifest,
-                    &post_rgb,
-                    &post_ir,
-                    &post_pixels,
-                    &post_primary_stats,
-                )?;
             } else {
                 println!("roi_face_detected=false skipping_post_settle=true");
             }
+            Ok(writes)
         } else {
             let mut extra_stats = Vec::new();
             for _ in 1..args.chained_bursts {
-                let (_r, extra_ir) = capture_pair_with(
+                let (extra_rgb, extra_ir) = capture_pair_with(
                     &mut rgb_session,
                     &mut ir_session,
                     |rgb| rgb.denoised(),
                     |ir| ir.capture_with_stats(),
                 );
+                let _ =
+                    extra_rgb.map_err(|e| format!("chained concurrent RGB capture failed: {e}"))?;
                 let (_frame, stats) =
                     extra_ir.map_err(|e| format!("chained concurrent IR capture failed: {e}"))?;
                 extra_stats.push(stats);
             }
-            let (manifest, burst_pixels) = build_trial_bundle_data(&TrialCaptureInput {
-                args,
-                campaign_t0,
-                trial_index,
+            Ok(vec![PendingWrite {
+                dir_name: format!("trial_{trial_index:03}"),
                 roi_phase: RoiPhase::None,
-                rgb: &rgb_frame,
-                ir: &ir_frame,
-                primary_stats: &primary_stats,
-                extra_stats: &extra_stats,
-            });
-            write_and_report_trial(
-                &stratum_dir.join(format!("trial_{trial_index:03}")),
-                &manifest,
-                &rgb_frame,
-                &ir_frame,
-                &burst_pixels,
-                &primary_stats,
-            )?;
+                rgb: rgb_frame,
+                ir: ir_frame,
+                primary_stats,
+                extra_stats,
+            }])
         }
-        Ok(())
     })();
 
-    // ADR-0027 release order: drop RGB before IR on both success and error.
+    // ADR-0027 release order: drop RGB before IR on both success and error,
+    // and perform disk writes only after live streams are closed.
     drop(rgb_session);
     drop(ir_session);
-    res
+
+    let stratum_dir = out_dir.join(args.stratum.as_str());
+    for item in captured? {
+        let (manifest, burst_pixels) = build_trial_bundle_data(&TrialCaptureInput {
+            args,
+            campaign_t0,
+            trial_index,
+            roi_phase: item.roi_phase,
+            rgb: &item.rgb,
+            ir: &item.ir,
+            primary_stats: &item.primary_stats,
+            extra_stats: &item.extra_stats,
+        });
+        write_and_report_trial(
+            &stratum_dir.join(&item.dir_name),
+            &manifest,
+            &item.rgb,
+            &item.ir,
+            &burst_pixels,
+            &item.primary_stats,
+        )?;
+    }
+    Ok(())
 }
 
 fn capture_sequential_trial(
@@ -999,16 +1024,69 @@ fn capture_sequential_trial(
         .map_err(|e| format!("sequential RGB capture failed: {e}"))?;
 
     let ir_cam = IrCamera::open(&args.ir).map_err(|e| format!("IR camera open failed: {e}"))?;
+    // Start timing BEFORE session() because IrSessionStartup::Fixed enables the
+    // emitter and runs warm-up/rate-fill frames before returning.
+    let t_ir_open = Instant::now();
     let mut ir_session = ir_cam
         .session()
         .map_err(|e| format!("IR session start failed: {e}"))?;
-    let t_ir_open = Instant::now();
     let stratum_dir = out_dir.join(args.stratum.as_str());
 
     if args.ir_roi {
         let (ir_pre_frame, pre_stats) = ir_session
             .capture_with_stats()
             .map_err(|e| format!("sequential pre-settle IR capture failed: {e}"))?;
+
+        let maybe_bbox = match detector {
+            Some(det) => detect_ir_face_norm_bbox(det, &ir_pre_frame)?,
+            None => None,
+        };
+        let mut post_capture: Option<(Frame, IrCaptureStats, Vec<IrCaptureStats>)> = None;
+
+        if let Some(norm_bbox) = maybe_bbox {
+            let outcome = ir_session.apply_face_roi(norm_bbox);
+            println!("roi_apply={outcome:?}");
+            if should_settle_after_roi_apply(outcome) {
+                if let Some(settle_deadline) =
+                    sequential_roi_settle_deadline(t_ir_open, Instant::now())
+                {
+                    let settle = ir_session
+                        .drain_for_roi_settle(settle_deadline)
+                        .map_err(|e| format!("sequential IR ROI settle drain failed: {e}"))?;
+                    println!(
+                        "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
+                        settle.ir_frames, settle.lit_frames, settle.rgb_frames
+                    );
+
+                    let (ir_post_frame, post_primary_stats) = ir_session
+                        .capture_with_stats()
+                        .map_err(|e| format!("sequential post-settle IR capture failed: {e}"))?;
+                    let mut extra_stats = Vec::new();
+                    for _ in 1..args.chained_bursts {
+                        if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
+                            break;
+                        }
+                        let (_frame, stats) = ir_session.capture_with_stats().map_err(|e| {
+                            format!("chained sequential post-settle IR capture failed: {e}")
+                        })?;
+                        extra_stats.push(stats);
+                    }
+                    post_capture = Some((ir_post_frame, post_primary_stats, extra_stats));
+                } else {
+                    println!("roi_settle_budget_exhausted=true skipping_post_settle=true");
+                }
+            } else {
+                println!("roi_applied=false roi_outcome={outcome:?} skipping_post_settle=true");
+            }
+        } else {
+            println!("roi_face_detected=false skipping_post_settle=true");
+        }
+
+        // Tear down IR stream (and restore ROI via RAII) before any disk I/O so
+        // ASUS's ~6 s emitter eye-safety cliff is never approached.
+        drop(ir_session);
+        drop(ir_cam);
+
         let (pre_manifest, pre_pixels) = build_trial_bundle_data(&TrialCaptureInput {
             args,
             campaign_t0,
@@ -1028,37 +1106,7 @@ fn capture_sequential_trial(
             &pre_stats,
         )?;
 
-        let maybe_bbox = match detector {
-            Some(det) => detect_ir_face_norm_bbox(det, &ir_pre_frame)?,
-            None => None,
-        };
-        if let Some(norm_bbox) = maybe_bbox {
-            let outcome = ir_session.apply_face_roi(norm_bbox);
-            println!("roi_apply={outcome:?}");
-            let settle = ir_session
-                .drain_for_roi_settle(t_ir_open + SEQUENTIAL_IR_BUDGET)
-                .map_err(|e| format!("sequential IR ROI settle drain failed: {e}"))?;
-            println!(
-                "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
-                settle.ir_frames, settle.lit_frames, settle.rgb_frames
-            );
-
-            let (ir_post_frame, post_primary_stats) = ir_session
-                .capture_with_stats()
-                .map_err(|e| format!("sequential post-settle IR capture failed: {e}"))?;
-            let mut extra_stats = Vec::new();
-            for _ in 1..args.chained_bursts {
-                if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
-                    break;
-                }
-                let (_frame, stats) = ir_session.capture_with_stats().map_err(|e| {
-                    format!("chained sequential post-settle IR capture failed: {e}")
-                })?;
-                extra_stats.push(stats);
-            }
-            drop(ir_session);
-            drop(ir_cam);
-
+        if let Some((ir_post_frame, post_primary_stats, extra_stats)) = post_capture {
             let (post_manifest, post_pixels) = build_trial_bundle_data(&TrialCaptureInput {
                 args,
                 campaign_t0,
@@ -1077,10 +1125,6 @@ fn capture_sequential_trial(
                 &post_pixels,
                 &post_primary_stats,
             )?;
-        } else {
-            drop(ir_session);
-            drop(ir_cam);
-            println!("roi_face_detected=false skipping_post_settle=true");
         }
     } else {
         let (ir_frame, primary_stats) = ir_session
@@ -2181,5 +2225,201 @@ mod tests {
         }
         assert!(!line.contains("/dev/"));
         assert!(!line.contains("serial"));
+    }
+
+    #[test]
+    fn roi_apply_gate_and_sequential_settle_headroom_contracts() {
+        // Only RoiApplyOutcome::Applied authorizes ROI settle draining and post_settle recording.
+        assert!(should_settle_after_roi_apply(RoiApplyOutcome::Applied));
+        for non_applied in [
+            RoiApplyOutcome::Disabled,
+            RoiApplyOutcome::Unsupported,
+            RoiApplyOutcome::Rejected,
+            RoiApplyOutcome::Contended,
+            RoiApplyOutcome::CircuitBroken("test"),
+        ] {
+            assert!(
+                !should_settle_after_roi_apply(non_applied),
+                "non-Applied outcome must skip settle and post_settle: {non_applied:?}"
+            );
+        }
+
+        // Sequential settle deadline reserves SEQUENTIAL_POST_BURST_HEADROOM (1000 ms) inside
+        // SEQUENTIAL_IR_BUDGET (3500 ms) -> cap at t_ir_open + 2500 ms.
+        let t0 = Instant::now();
+        let expected_cap = t0 + Duration::from_millis(2500);
+        assert_eq!(
+            sequential_roi_settle_deadline(t0, t0 + Duration::from_millis(1200)),
+            Some(expected_cap)
+        );
+        assert_eq!(
+            sequential_roi_settle_deadline(t0, t0 + Duration::from_millis(2499)),
+            Some(expected_cap)
+        );
+        assert_eq!(
+            sequential_roi_settle_deadline(t0, t0 + Duration::from_millis(2500)),
+            None
+        );
+        assert_eq!(
+            sequential_roi_settle_deadline(t0, t0 + Duration::from_millis(3200)),
+            None
+        );
+
+        // video_node_name rejects bare "video" and resolves persistent V4L2 symlinks.
+        assert_eq!(video_node_name("/dev/video0").as_deref(), Some("video0"));
+        assert_eq!(video_node_name("/dev/video"), None);
+        assert_eq!(video_node_name("/dev/videoX"), None);
+        let root = PrivateTempDir::new("v4l-symlink");
+        let fake_node = root.path().join("video2");
+        fs::write(&fake_node, b"").expect("create fake node file");
+        let by_id_link = root.path().join("usb-Camera-video-index0");
+        std::os::unix::fs::symlink(&fake_node, &by_id_link).expect("create by-id symlink");
+        assert_eq!(
+            video_node_name(by_id_link.to_str().expect("utf8 path")).as_deref(),
+            Some("video2")
+        );
+
+        // Multi-epoch chained bursts sort by stream_epoch ahead of timestamp_us.
+        let mut tracker = TimestampTracker::new();
+        let t_e0 = tracker
+            .observe(
+                5_000_000,
+                TimestampClock::Monotonic,
+                TimestampSource::EndOfFrame,
+            )
+            .expect("obs epoch 0");
+        tracker.begin_new_epoch().expect("bump epoch");
+        let t_e1 = tracker
+            .observe(
+                100_000,
+                TimestampClock::Monotonic,
+                TimestampSource::EndOfFrame,
+            )
+            .expect("obs epoch 1");
+        let b_e1 = StrobeBurstTelemetry {
+            frames: vec![StrobeBurstFrame {
+                pixels: vec![90; 4],
+                illumination: Illumination::Lit,
+                capture_stats: None,
+                timestamp: t_e1,
+                is_gate_frame: true,
+            }],
+            gate_index: 0,
+        };
+        let b_e0 = StrobeBurstTelemetry {
+            frames: vec![StrobeBurstFrame {
+                pixels: vec![80; 4],
+                illumination: Illumination::Dark,
+                capture_stats: None,
+                timestamp: t_e0,
+                is_gate_frame: false,
+            }],
+            gate_index: 0,
+        };
+        let ordered = accumulate_chained_burst_frames(&[Some(&b_e1), Some(&b_e0)], 0);
+        assert_eq!(ordered.manifests.len(), 2);
+        assert_eq!(ordered.manifests[0].stream_epoch, 0);
+        assert_eq!(ordered.manifests[1].stream_epoch, 1);
+        assert_eq!(ordered.gate_index, Some(1));
+
+        // Reader rejects symlinked files and duplicate burst frame paths.
+        let bundle_dir = validate_local_private_dir(&root.path().join("trial_001"), true)
+            .expect("create bundle dir");
+        let rgb = vec![10u8; 4 * 4 * 3];
+        let ir = vec![20u8; 4 * 4];
+        let manifest = TrialManifest {
+            schema: BUNDLE_SCHEMA_V1.to_string(),
+            stratum: Stratum::BonafideFrontal,
+            trial_index: 1,
+            roi_phase: RoiPhase::None,
+            chained_bursts: 1,
+            crf_meta: None,
+            mode: CaptureMode::Sequential,
+            rgb: RgbFrameManifest {
+                width: 4,
+                height: 4,
+                sensor_rotation: SensorRotation::Deg0,
+                capture_start_offset_us: 0,
+                capture_end_offset_us: 10,
+            },
+            ir: IrFrameManifest {
+                width: 4,
+                height: 4,
+                sensor_rotation: SensorRotation::Deg0,
+                ir_metadata_crop: "none".to_string(),
+                ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                white_level: Some(255),
+                grey16_shift: None,
+                metadata_inverted: false,
+                ambient_observed: true,
+                camera_classified_frames: 2,
+                camera_lit_frames: 1,
+                gate_index: Some(0),
+                lit_mean: 20.0,
+                ambient_mean: 10.0,
+                rgb_ir_skew_ms: 0.0,
+            },
+            raw_gate_snapshot: None,
+            burst_frames: vec![
+                BurstFrameManifest {
+                    index: 0,
+                    sub_burst_index: 0,
+                    file: format!("{IR_BURST_DIR}/frame_00.pgm"),
+                    illumination: BurstIllumination::Lit,
+                    capture_stats: None,
+                    timestamp_us: 100,
+                    clock: "Monotonic".to_string(),
+                    source: "EndOfFrame".to_string(),
+                    stream_epoch: 0,
+                    discontinuity: false,
+                    mean_luma: 20.0,
+                    is_gate_frame: true,
+                },
+                BurstFrameManifest {
+                    index: 1,
+                    sub_burst_index: 0,
+                    file: format!("{IR_BURST_DIR}/frame_01.pgm"),
+                    illumination: BurstIllumination::Dark,
+                    capture_stats: None,
+                    timestamp_us: 200,
+                    clock: "Monotonic".to_string(),
+                    source: "EndOfFrame".to_string(),
+                    stream_epoch: 0,
+                    discontinuity: false,
+                    mean_luma: 10.0,
+                    is_gate_frame: false,
+                },
+            ],
+        };
+        write_trial_bundle(
+            &bundle_dir,
+            &manifest,
+            &rgb,
+            &ir,
+            &[ir.as_slice(), ir.as_slice()],
+            None,
+        )
+        .expect("write baseline trial");
+
+        // Duplicate burst file in manifest.json must be rejected by reader.
+        let m_path = bundle_dir.join(MANIFEST_FILE);
+        let orig_manifest = fs::read_to_string(&m_path).expect("read manifest");
+        let dup_manifest = orig_manifest.replace("frame_01.pgm", "frame_00.pgm");
+        fs::write(&m_path, &dup_manifest).expect("write dup manifest");
+        assert!(
+            read_trial_bundle(&bundle_dir).is_err(),
+            "reader must reject duplicate burst frame paths"
+        );
+        fs::write(&m_path, &orig_manifest).expect("restore manifest");
+
+        // Symlinked rgb.ppm must be rejected by reader.
+        let real_rgb = root.path().join("external.ppm");
+        fs::copy(bundle_dir.join(RGB_FILE), &real_rgb).expect("copy rgb");
+        fs::remove_file(bundle_dir.join(RGB_FILE)).expect("remove rgb");
+        std::os::unix::fs::symlink(&real_rgb, bundle_dir.join(RGB_FILE)).expect("symlink rgb");
+        assert!(
+            read_trial_bundle(&bundle_dir).is_err(),
+            "reader must reject symlinked rgb.ppm"
+        );
     }
 }

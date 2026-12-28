@@ -4,6 +4,7 @@
 //! Replay-side codecs, deserializers, and SHA-256 integrity verifiers for
 //! `phase2_hw_bundle/v1`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -165,13 +166,26 @@ fn parse_pnm(
     Ok((width, height, payload.to_vec()))
 }
 
+fn read_regular_file_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("failed to inspect {label}: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{label} must be a non-symlink regular file"));
+    }
+    fs::read(path).map_err(|e| format!("failed to read {label}: {e}"))
+}
+
+fn read_regular_file_string(path: &Path, label: &str) -> Result<String, String> {
+    let bytes = read_regular_file_bytes(path, label)?;
+    String::from_utf8(bytes).map_err(|_| format!("{label} is not valid UTF-8"))
+}
+
 fn read_ppm_p6(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read PPM file: {e}"))?;
+    let bytes = read_regular_file_bytes(path, "PPM file")?;
     parse_pnm(&bytes, PPM_MAGIC, 3)
 }
 
 fn read_pgm_p5(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read PGM file: {e}"))?;
+    let bytes = read_regular_file_bytes(path, "PGM file")?;
     parse_pnm(&bytes, PGM_MAGIC, 1)
 }
 
@@ -346,8 +360,7 @@ fn parse_capture_stats(val: &Value) -> Result<Option<CaptureStatsManifest>, Stri
 }
 
 fn read_campaign_manifest(campaign_dir: &Path) -> Result<CampaignManifest, String> {
-    let raw = fs::read_to_string(campaign_dir.join(CAMPAIGN_FILE))
-        .map_err(|e| format!("failed to read campaign.json: {e}"))?;
+    let raw = read_regular_file_string(&campaign_dir.join(CAMPAIGN_FILE), CAMPAIGN_FILE)?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid campaign.json: {e}"))?;
     let obj = val
@@ -389,8 +402,7 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
         .ok_or_else(|| "trial directory has invalid UTF-8 name".to_string())?
         .to_string();
 
-    let raw = fs::read_to_string(trial_dir.join(MANIFEST_FILE))
-        .map_err(|e| format!("failed to read manifest.json: {e}"))?;
+    let raw = read_regular_file_string(&trial_dir.join(MANIFEST_FILE), MANIFEST_FILE)?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid manifest.json: {e}"))?;
     let obj = val
@@ -463,6 +475,7 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
         .and_then(Value::as_array)
         .ok_or_else(|| "missing or non-array field 'burst_frames'".to_string())?;
     let mut burst_frames = Vec::with_capacity(burst_arr.len());
+    let mut seen_burst_files: BTreeSet<String> = BTreeSet::new();
     for entry in burst_arr {
         let b = entry
             .as_object()
@@ -470,6 +483,9 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
         let file = get_str(b, "file")?.to_string();
         if !is_safe_burst_rel_path(&file) {
             return Err(format!("unsafe burst frame path '{file}'"));
+        }
+        if !seen_burst_files.insert(file.clone()) {
+            return Err(format!("duplicate burst frame path '{file}'"));
         }
         let capture_stats = match b.get("capture_stats") {
             None => None,
@@ -531,8 +547,8 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
     let raw_gate = match &raw_gate_snapshot {
         None => None,
         Some(meta) => {
-            let bytes = fs::read(trial_dir.join(IR_RAW_GATE_FILE))
-                .map_err(|e| format!("failed to read ir_raw_gate.bin: {e}"))?;
+            let bytes =
+                read_regular_file_bytes(&trial_dir.join(IR_RAW_GATE_FILE), IR_RAW_GATE_FILE)?;
             if bytes.len() != meta.byte_len {
                 return Err(format!(
                     "ir_raw_gate.bin length {} disagrees with manifest byte_len {}",

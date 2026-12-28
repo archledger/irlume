@@ -24,14 +24,15 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 
 <br>
 
-<img src="docs/assets/irlume-demo.gif" alt="irlume TUI walkthrough: Simple Mode Overview, Faces and pixel-free enrollment framing guide, Login and Apps with inline TPM Password Wallet, switching to Advanced Mode Diagnostics, and More actions (F2)" width="760">
+<img src="docs/assets/irlume-demo.gif" alt="irlume TUI walkthrough: Simple Mode Overview Hero readiness card and 2x2 tiles, Faces and 2x half-block enrollment framing viewfinder, Login and Apps PAM matrix with inline TPM Password Wallet, 9-page Advanced Mode Diagnostics, Cameras, Camera Controls, 3-node TPM Unlock Pipeline, and Ctrl+K Command Palette" width="760">
 
 <sub>Rendered directly from the current <code>irlume tui</code> interface using
-synthetic sample data: Simple Mode Overview, Faces, the pixel-free enrollment
-framing guide, Login &amp; Apps with inline TPM 2.0 Password Wallet, switching
-to Advanced Mode Diagnostics, and <code>F2</code> More actions. See
-[TUI.md](docs/reference/TUI.md) for static screenshots and controls, and
-[COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
+synthetic sample data: Simple Mode Overview and Faces, the 2x half-block
+enrollment framing viewfinder, Login &amp; Apps PAM matrix with inline TPM 2.0
+Password Wallet, the 9-page Advanced Mode cockpit (Diagnostics, Cameras,
+Camera Controls, and TPM Unlock Pipeline), and the <code>Ctrl+K</code> fuzzy
+Command Palette. See [TUI.md](docs/reference/TUI.md) for static screenshots
+and controls, and [COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
 
 </div>
 

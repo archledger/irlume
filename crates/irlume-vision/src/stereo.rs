@@ -1392,6 +1392,12 @@ pub struct StereoReliefMetrics {
     pub protruding_count: usize,
     pub homography_rgb_to_ir: Option<[[f64; 3]; 3]>,
     pub sigma_perp_px: Option<f64>,
+    /// Signed matched-filter Z-score `S_relief`.
+    ///
+    /// With pure reference-plane homography weighting (`w_prot = 0.0`), the
+    /// linearized null dispersion on flat prints is `std(S_relief) ~ 1.15..1.18`
+    /// rather than `1.00`; PR 2B threshold tuning should account for this
+    /// leverage factor and pair `S_relief` with `delta_bic_pp`.
     pub s_relief: Option<f64>,
     pub beta_relief: Option<f64>,
     pub beta_raw_px_per_cm: Option<f64>,
@@ -1781,7 +1787,9 @@ fn jacobi_svd<const N: usize>(cols: &[[f64; N]; N]) -> Option<JacobiSvd<N>> {
 type Mat3 = [[f64; 3]; 3];
 type Svd3 = (Mat3, [f64; 3], Mat3);
 
-/// Factor a row-major `3 x 3` matrix as `U * diag(s) * V^T` with `U, V in SO(3)`.
+/// Factor a row-major `3 x 3` matrix as `U * diag(s) * V^T` with `U, V in O(3)`
+/// and `det(V) = +1` (when `det(m) < 0` and `s[2] > 1e-15`, `det(U) = -1` to keep
+/// all singular values non-negative).
 fn svd_3x3_so3(m: &Mat3) -> Option<Svd3> {
     let cols: [[f64; 3]; 3] = std::array::from_fn(|c| std::array::from_fn(|r| m[r][c]));
     let svd = jacobi_svd::<3>(&cols)?;
@@ -2721,13 +2729,20 @@ pub fn extract_ngf_epipolar_matches(
         || ir_h < 5
         || rgb_landmarks.len() < MESH_MIN_LANDMARKS
         || config.patch_radius == 0
+        || config.patch_radius > 16
         || !config.search_iod_frac.is_finite()
         || config.search_iod_frac <= 0.0
+        || config.search_iod_frac > 1.0
         || !config.min_peak_score.is_finite()
+        || !(0.0..=1.0).contains(&config.min_peak_score)
         || !config.min_prominence.is_finite()
+        || !(0.0..=1.0).contains(&config.min_prominence)
         || !config.min_epi_grad_energy.is_finite()
+        || config.min_epi_grad_energy < 0.0
         || !config.eta_p90_frac.is_finite()
+        || config.eta_p90_frac < 0.0
         || !config.eta_floor.is_finite()
+        || config.eta_floor <= 0.0
         || !seed_rgb_to_ir.m.iter().all(|v| v.is_finite())
     {
         return Vec::new();
@@ -2745,10 +2760,21 @@ pub fn extract_ngf_epipolar_matches(
     {
         return Vec::new();
     }
-    if !rgb_landmarks[..MESH_MIN_LANDMARKS]
-        .iter()
-        .all(|&(x, y)| x.is_finite() && y.is_finite())
-    {
+    let required_lm_ok = RIGID_STEREO_VERTICES.iter().all(|v| {
+        let (x, y) = rgb_landmarks[usize::from(v.id)];
+        x.is_finite() && y.is_finite()
+    }) && [
+        LEFT_EYE_OUTER,
+        LEFT_EYE_INNER,
+        RIGHT_EYE_INNER,
+        RIGHT_EYE_OUTER,
+    ]
+    .iter()
+    .all(|&id| {
+        let (x, y) = rgb_landmarks[id];
+        x.is_finite() && y.is_finite()
+    });
+    if !required_lm_ok {
         return Vec::new();
     }
     let Some(inv_seed) = seed_rgb_to_ir.invert() else {
@@ -2810,7 +2836,9 @@ pub fn extract_ngf_epipolar_matches(
     let roi_len = roi_w * roi_h;
 
     // Scale/roll-equalized anti-aliased warp of RGB luma into IR ROI grid.
-    let ds = f64::from(inv_seed.m[0]).hypot(f64::from(inv_seed.m[3]));
+    let ds_col0 = f64::from(inv_seed.m[0]).hypot(f64::from(inv_seed.m[3]));
+    let ds_col1 = f64::from(inv_seed.m[1]).hypot(f64::from(inv_seed.m[4]));
+    let ds = ds_col0.max(ds_col1);
     let supersample = if ds > 1.2 {
         (ds.ceil() as usize).clamp(2, NGF_MAX_SUPERSAMPLE)
     } else {
@@ -2896,7 +2924,17 @@ pub fn extract_ngf_epipolar_matches(
         None => (None, canonical_mean_ref_z()),
     };
     let r = config.patch_radius as isize;
-    let patch_area = ((2 * config.patch_radius + 1) * (2 * config.patch_radius + 1)) as f64;
+    let Some(patch_side) = config
+        .patch_radius
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+    else {
+        return Vec::new();
+    };
+    let Some(patch_cells) = patch_side.checked_mul(patch_side) else {
+        return Vec::new();
+    };
+    let patch_area = patch_cells as f64;
     let search_len = (2 * search_half + 1) as usize;
     let mut scores = vec![0.0_f64; search_len];
     let mut out = Vec::with_capacity(RIGID_STEREO_VERTEX_COUNT);
@@ -3059,7 +3097,7 @@ pub fn extract_ngf_epipolar_matches(
             rgb_xy: [f64::from(rx_f), f64::from(ry_f)],
             ir_xy,
             canon_relief_cm: dz,
-            weight: peak.clamp(config.min_peak_score, 1.0),
+            weight: peak.clamp(config.min_peak_score.min(1.0), 1.0),
         });
     }
     out
@@ -3421,12 +3459,8 @@ pub fn evaluate_plane_plus_parallax(
 
     let beta_raw = s_pz / s_zz;
     let s_relief = s_pz / (sigma_perp * s_w2z2.sqrt());
-    let yaw_cos = pose.map_or(1.0, |p| {
-        if p.yaw_deg.is_finite() {
-            f64::from(p.yaw_deg).to_radians().cos().max(YAW_COS_FLOOR)
-        } else {
-            1.0
-        }
+    let yaw_cos = pose_opt.map_or(1.0, |p| {
+        f64::from(p.yaw_deg).to_radians().cos().max(YAW_COS_FLOOR)
     });
     let iod_ir_3d = iod_ir_px / yaw_cos;
     let beta_relief = s_pz / (iod_ir_3d * iod_ir_3d * s_zz);
@@ -3586,8 +3620,8 @@ pub fn fit_bulk_scale_model(
     if med_iod <= MIN_IOD_PX {
         return None;
     }
-    let min_iod = iods_sorted[0];
-    let max_iod = iods_sorted[iods_sorted.len() - 1];
+    let min_iod = iods.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_iod = iods.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span_frac = (max_iod - min_iod) / med_iod;
 
     if span_frac < MIN_BULK_IOD_SPAN_FRAC {
@@ -3726,7 +3760,68 @@ pub fn evaluate_bulk_scale(
     }
 }
 
+fn dlt_degeneracy_separated(s0: f64, s7: f64, s8: f64) -> (f64, bool) {
+    let ratio = s7 / s8.max(1e-30);
+    let separated = s0.is_finite()
+        && s7.is_finite()
+        && s8.is_finite()
+        && s7 > 1e-10 * s0
+        && ratio >= MIN_DLT_S7_OVER_S8;
+    (ratio, separated)
+}
+
+fn normalized_dlt_degeneracy_check(
+    rgb_pts: &[[f64; 2]],
+    ir_pts: &[[f64; 2]],
+) -> Option<(f64, bool)> {
+    let n = rgb_pts.len();
+    if n < 9 || n != ir_pts.len() {
+        return None;
+    }
+    let unit_w = vec![1.0_f64; n];
+    let (_, _, n_rgb) = hartley_normalize_2d_weighted(rgb_pts, &unit_w)?;
+    let (_, _, n_ir) = hartley_normalize_2d_weighted(ir_pts, &unit_w)?;
+    let mut a_rows = Vec::with_capacity(n);
+    for (p, q) in n_rgb.iter().zip(&n_ir) {
+        let [u, v] = *p;
+        let [up, vp] = *q;
+        a_rows.push([up * u, up * v, up, vp * u, vp * v, vp, u, v, 1.0]);
+    }
+    let r_cols = householder_qr_cols_9(&mut a_rows)?;
+    let svd_a = jacobi_svd::<9>(&r_cols)?;
+    Some(dlt_degeneracy_separated(
+        svd_a.sigmas[0],
+        svd_a.sigmas[7],
+        svd_a.sigmas[8],
+    ))
+}
+
+fn weighted_sampson_cost(
+    f: &[[f64; 3]; 3],
+    rgb_pts: &[[f64; 2]],
+    ir_pts: &[[f64; 2]],
+    weights: &[f64],
+) -> f64 {
+    let mut cost = 0.0;
+    for ((&x, &xp), &wi) in rgb_pts.iter().zip(ir_pts).zip(weights) {
+        if wi <= 0.0 {
+            continue;
+        }
+        if let Some((e, _)) = sampson_signed_and_rek(f, x, xp) {
+            cost += wi * e * e;
+        } else {
+            return f64::INFINITY;
+        }
+    }
+    cost
+}
+
 /// Fit a unit-norm rank-2 fundamental matrix via Bartoli-Sturm 7-DOF Sampson LM.
+///
+/// Requires at least `n >= 9` finite correspondences (so Householder QR yields
+/// a full `9 x 9` upper-triangular system and exact `s[7] / s[8]` ratio). When
+/// `relief_hint` is `None`, the returned epipole uses the deterministic
+/// largest-magnitude-component-positive sign convention.
 #[must_use]
 pub fn fit_fundamental_sampson_lm(
     rgb_pts: &[[f64; 2]],
@@ -3760,7 +3855,8 @@ pub fn fit_fundamental_sampson_lm(
     }
     let r_cols = householder_qr_cols_9(&mut a_rows)?;
     let svd_a = jacobi_svd::<9>(&r_cols)?;
-    let dlt_s7_over_s8 = svd_a.sigmas[7] / svd_a.sigmas[8].max(1e-30);
+    let (dlt_s7_over_s8, dlt_separated) =
+        dlt_degeneracy_separated(svd_a.sigmas[0], svd_a.sigmas[7], svd_a.sigmas[8]);
     let fv0 = svd_a.v_cols[8];
     let mut f_tilde = [
         [fv0[0], fv0[1], fv0[2]],
@@ -3819,15 +3915,13 @@ pub fn fit_fundamental_sampson_lm(
                     if let Some((fpx_w, _)) =
                         enforce_exact_rank2_unit_norm(&f_from_t_mat(&t_ir, &ftw, &t_rgb))
                     {
-                        if let Some((rms_w, _)) = sampson_and_rek_rms(&fpx_w, rgb_pts, ir_pts) {
-                            let rms_cur = sampson_and_rek_rms(&f_cur_px, rgb_pts, ir_pts)
-                                .map_or(f64::INFINITY, |(r, _)| r);
-                            if rms_w < rms_cur {
-                                u_f = uw;
-                                v_f = vw;
-                                phi = phiw;
-                                f_cur_px = fpx_w;
-                            }
+                        let cost_w = weighted_sampson_cost(&fpx_w, rgb_pts, ir_pts, &w);
+                        let cost_cur = weighted_sampson_cost(&f_cur_px, rgb_pts, ir_pts, &w);
+                        if cost_w < cost_cur {
+                            u_f = uw;
+                            v_f = vw;
+                            phi = phiw;
+                            f_cur_px = fpx_w;
                         }
                     }
                 }
@@ -3862,7 +3956,7 @@ pub fn fit_fundamental_sampson_lm(
     let mut lambda = 1e-3_f64;
     let mut last_jtj = [[0.0; 7]; 7];
 
-    for _ in 0..25 {
+    'lm: for _ in 0..25 {
         let mut jtj = [[0.0; 7]; 7];
         let mut jtr = [0.0; 7];
         let mut cols_j: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::with_capacity(n));
@@ -3971,7 +4065,7 @@ pub fn fit_fundamental_sampson_lm(
                     lambda = (lambda * 0.3).max(1e-12);
                     accepted = true;
                     if improvement <= 1e-10 * cur_cost.max(1.0) {
-                        break;
+                        break 'lm;
                     }
                     break;
                 }
@@ -3991,7 +4085,7 @@ pub fn fit_fundamental_sampson_lm(
     let epipole_ir = orient_epipole_sign(raw_epipole, rgb_pts, ir_pts, relief_hint);
     let (sampson_rms_px, kanatani_rek_px) = sampson_and_rek_rms(&f_final, rgb_pts, ir_pts)?;
     let hessian_cond = hessian_condition_number::<7>(&last_jtj);
-    let tier = if dlt_s7_over_s8 >= MIN_DLT_S7_OVER_S8 && hessian_cond < MAX_HESSIAN_COND {
+    let tier = if dlt_separated && hessian_cond < MAX_HESSIAN_COND {
         CalibrationTier::TierBProjective3D
     } else {
         CalibrationTier::TierABaselineAxis
@@ -4109,7 +4203,7 @@ pub fn fit_coplanar_extrinsics_tz0(
         let mut lambda = 1e-3_f64;
         let mut last_jtj = [[0.0; 5]; 5];
 
-        for _ in 0..30 {
+        'lm: for _ in 0..30 {
             let mut cols_j: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::with_capacity(n));
             let mut jac_ok = true;
             for k in 0..5 {
@@ -4205,7 +4299,7 @@ pub fn fit_coplanar_extrinsics_tz0(
                         lambda = (lambda * 0.3).max(1e-12);
                         accepted = true;
                         if improvement <= 1e-12 * cur_cost.max(1.0) {
-                            break;
+                            break 'lm;
                         }
                         break;
                     }
@@ -4258,7 +4352,8 @@ pub fn fit_coplanar_extrinsics_tz0(
     };
     let (sampson_rms_px, kanatani_rek_px) = sampson_and_rek_rms(&f, rgb_pts, ir_pts)?;
     let hessian_cond = hessian_condition_number::<5>(&jtj_best);
-    let tier = if hessian_cond < MAX_HESSIAN_COND && sampson_rms_px.is_finite() {
+    let dlt_separated = normalized_dlt_degeneracy_check(rgb_pts, ir_pts).is_some_and(|(_, ok)| ok);
+    let tier = if dlt_separated && hessian_cond < MAX_HESSIAN_COND && sampson_rms_px.is_finite() {
         CalibrationTier::TierBProjective3D
     } else {
         CalibrationTier::TierABaselineAxis
@@ -5235,5 +5330,167 @@ mod tests {
             pooled_enrollment_torr_gric(&[[0.0, 0.0]; 8], &[[0.0, 0.0]; 8], &id, &id, 0.0),
             None
         );
+    }
+
+    #[test]
+    fn bulk_scale_model_handles_unsorted_n40_without_partition_min_max_bug() {
+        // Unsorted sequence of 40 observations with IOD in 100..=139 px (span ~32.6% >> 12%),
+        // chosen so select_nth_unstable_by alone fails to place max at [len - 1].
+        let mut obs = Vec::with_capacity(40);
+        let mut order: Vec<usize> = (0..40).collect();
+        // Deterministic Fisher-Yates permutation using the local LCG.
+        let mut rng = 0xfeed_face_0000_0040u64;
+        for i in (1..order.len()).rev() {
+            let j = (lcg_next(&mut rng) * ((i + 1) as f64)) as usize;
+            order.swap(i, j.min(i));
+        }
+        let delta0_true = 12.0;
+        let kappa_true = 0.08;
+        for idx in order {
+            let iod = 100.0 + (idx as f64);
+            obs.push(BulkScaleObservation {
+                face_center_rgb_x: 640.0,
+                iod_rgb_px: iod,
+                yaw_deg: Some(0.0),
+                d_meas_px: delta0_true + kappa_true * iod,
+            });
+        }
+        let calib = fit_bulk_scale_model(&obs, 640.0, false).expect("n=40 bulk scale fit");
+        match calib {
+            BulkScaleCalibration::FullLinear {
+                delta0_px, kappa, ..
+            } => {
+                assert!((delta0_px - delta0_true).abs() < 1e-6);
+                assert!((kappa - kappa_true).abs() < 1e-6);
+            }
+            BulkScaleCalibration::SingleDepthAnchor { .. } => {
+                panic!("n=40 unsorted observations falsely downgraded to SingleDepthAnchor");
+            }
+        }
+    }
+
+    #[test]
+    fn coplanar_tz0_degrades_noisy_single_plane_enrollment_to_tier_a() {
+        let k_rgb = CameraIntrinsics {
+            fx: 900.0,
+            fy: 900.0,
+            cx: 640.0,
+            cy: 360.0,
+        };
+        let k_ir = CameraIntrinsics {
+            fx: 620.0,
+            fy: 620.0,
+            cx: 320.0,
+            cy: 200.0,
+        };
+        let r_true = rot_from_omega([
+            1.4_f64.to_radians(),
+            -2.1_f64.to_radians(),
+            1.6_f64.to_radians(),
+        ]);
+        let theta_b_true = 18.0_f64.to_radians();
+        let t_true = [1.5 * theta_b_true.cos(), 1.5 * theta_b_true.sin(), 0.0];
+        let mut rng = 0xdead_beef_c0de_1234u64;
+        let mut rgb_plane = Vec::with_capacity(RIGID_STEREO_VERTICES.len());
+        let mut ir_plane = Vec::with_capacity(RIGID_STEREO_VERTICES.len());
+        for v in &RIGID_STEREO_VERTICES {
+            let p_rgb = [v.pos_w_cm[0], v.pos_w_cm[1], 50.0];
+            let rp = mv3(&r_true, p_rgb);
+            let p_ir = [rp[0] + t_true[0], rp[1] + t_true[1], rp[2] + t_true[2]];
+            let ur = project_k(p_rgb, k_rgb);
+            let ui = project_k(p_ir, k_ir);
+            rgb_plane.push([
+                ur[0] + 0.35 * lcg_gauss(&mut rng),
+                ur[1] + 0.35 * lcg_gauss(&mut rng),
+            ]);
+            ir_plane.push([
+                ui[0] + 0.35 * lcg_gauss(&mut rng),
+                ui[1] + 0.35 * lcg_gauss(&mut rng),
+            ]);
+        }
+        let fit = fit_coplanar_extrinsics_tz0(
+            &rgb_plane,
+            &ir_plane,
+            k_rgb,
+            k_ir.cx,
+            k_ir.cy,
+            k_ir.fx / k_rgb.fx,
+            None,
+        )
+        .expect("planar fit returns TierABaselineAxis");
+        assert_eq!(fit.tier, CalibrationTier::TierABaselineAxis);
+    }
+
+    #[test]
+    fn ngf_matcher_fails_closed_on_invalid_config_bounds() {
+        let img = vec![0.5f32; 64 * 64];
+        let lm = vec![(32.0f32, 32.0f32); 468];
+        let seed = Affine2 {
+            m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+        let epi = EpipoleDirection::UnitDir([1.0, 0.0]);
+        let bad_configs = [
+            NgfMatchConfig {
+                patch_radius: 0,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                patch_radius: 17,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                patch_radius: usize::MAX,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                min_peak_score: 1.5,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                min_peak_score: -0.1,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                min_peak_score: f64::NAN,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                min_prominence: -0.01,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                min_epi_grad_energy: -1.0,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                eta_p90_frac: -0.05,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                eta_floor: 0.0,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                eta_floor: -1e-3,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                search_iod_frac: f64::NAN,
+                ..NgfMatchConfig::default()
+            },
+            NgfMatchConfig {
+                search_iod_frac: 1.5,
+                ..NgfMatchConfig::default()
+            },
+        ];
+        for cfg in bad_configs {
+            assert!(
+                extract_ngf_epipolar_matches(
+                    &img, 64, 64, &img, 64, 64, &lm, &seed, epi, None, cfg
+                )
+                .is_empty(),
+                "expected empty matches for invalid config {cfg:?}"
+            );
+        }
     }
 }

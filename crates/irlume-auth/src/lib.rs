@@ -866,9 +866,10 @@ fn phase4_srgb_lut() -> &'static irlume_vision::radiometry::InverseCrfLut {
     })
 }
 
-/// Fast stride-2 histogram estimator of linearized face-ROI median radiance,
-/// ceiling-saturated pixel fraction, and black-crushed pixel fraction for
-/// Stage A shadow AE observation (`< 0.02 ms`).
+/// Fast stride-2 histogram estimator of linearized face-core (`Omega_face`,
+/// 12.5% horizontal / 10.0% vertical inset per Spec Section 5.1) median
+/// radiance, ceiling-saturated pixel fraction, and black-crushed pixel
+/// fraction for Stage A shadow AE observation (`< 0.02 ms`).
 fn phase4_rgb_roi_ae_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<(f64, f64, f64)> {
     if w == 0 || h == 0 || !bbox.iter().all(|v| v.is_finite()) {
         return None;
@@ -879,10 +880,32 @@ fn phase4_rgb_roi_ae_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Optio
     if rgb.len() < total_bytes {
         return None;
     }
-    let x0 = (bbox[0].max(0.0).floor() as usize).min(wu);
-    let y0 = (bbox[1].max(0.0).floor() as usize).min(hu);
-    let x1 = (bbox[2].max(0.0).ceil() as usize).min(wu);
-    let y1 = (bbox[3].max(0.0).ceil() as usize).min(hu);
+    let wf = wu as f64;
+    let hf = hu as f64;
+    let bx0 = f64::from(bbox[0]).clamp(0.0, wf);
+    let by0 = f64::from(bbox[1]).clamp(0.0, hf);
+    let bx1 = f64::from(bbox[2]).clamp(0.0, wf);
+    let by1 = f64::from(bbox[3]).clamp(0.0, hf);
+    if bx1 <= bx0 || by1 <= by0 {
+        return None;
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    let (x0, x1, y0, y1) = if bw >= 16.0 && bh >= 16.0 {
+        (
+            (bx0 + 0.125 * bw).floor().clamp(0.0, wf) as usize,
+            (bx1 - 0.125 * bw).ceil().clamp(0.0, wf) as usize,
+            (by0 + 0.10 * bh).floor().clamp(0.0, hf) as usize,
+            (by1 - 0.10 * bh).ceil().clamp(0.0, hf) as usize,
+        )
+    } else {
+        (
+            bx0.floor().clamp(0.0, wf) as usize,
+            bx1.ceil().clamp(0.0, wf) as usize,
+            by0.floor().clamp(0.0, hf) as usize,
+            by1.ceil().clamp(0.0, hf) as usize,
+        )
+    };
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -1063,12 +1086,13 @@ struct Phase4ShadowState {
     swap_guard: irlume_core::changepoint::SwapChangePointGuard,
     last_per_vote: Option<Phase4ShadowTelemetry>,
     votes_seen: u32,
-    anchor_embedding_pose: Option<([f32; EMBED_DIM], [f64; 3])>,
+    anchor_embedding_pose: Option<([f32; EMBED_DIM], Option<[f64; 3]>)>,
     last_tracker_gate: Option<irlume_core::tracking::KalmanGateStatus>,
     last_tracker_mahalanobis_sq: Option<f64>,
     last_tracker_speed_px_s: Option<f64>,
     last_ae_status: Option<irlume_core::ae_control::AeStatus>,
     last_swap_output: irlume_core::changepoint::SwapGuardOutput,
+    pending_stage_a_swap: Option<(irlume_core::changepoint::SwapGuardOutput, bool)>,
 }
 
 impl Default for Phase4ShadowState {
@@ -1096,6 +1120,7 @@ impl Default for Phase4ShadowState {
             last_tracker_speed_px_s: None,
             last_ae_status: None,
             last_swap_output: empty_swap_guard_output(),
+            pending_stage_a_swap: None,
         }
     }
 }
@@ -1149,6 +1174,7 @@ impl Phase4ShadowState {
         self.last_tracker_speed_px_s = None;
         self.last_ae_status = None;
         self.last_swap_output = empty_swap_guard_output();
+        self.pending_stage_a_swap = None;
     }
 
     #[cfg(test)]
@@ -1183,6 +1209,16 @@ impl Phase4ShadowState {
         use irlume_core::ae_control::AeMeasurement;
         use irlume_core::changepoint::SwapObservation;
         use irlume_core::tracking::KalmanGateStatus;
+
+        // Clear per-vote outputs before processing the current vote so missing
+        // detections, degenerate boxes, Initialized, or DropoutReset never
+        // carry stale prior-vote tracker/AE/swap telemetry forward.
+        self.last_tracker_gate = None;
+        self.last_tracker_mahalanobis_sq = None;
+        self.last_tracker_speed_px_s = None;
+        self.last_ae_status = None;
+        self.last_swap_output = empty_swap_guard_output();
+        self.pending_stage_a_swap = None;
 
         let origin = *self.session_origin.get_or_insert(captured.end);
         let ts_sec = captured.end.saturating_duration_since(origin).as_secs_f64();
@@ -1254,13 +1290,15 @@ impl Phase4ShadowState {
         }
 
         if tracker_d2.is_some() || tracker_swap_reset || strobe_cov_slope.is_some() {
-            self.last_swap_output = self.swap_guard.observe(SwapObservation {
+            let out = self.swap_guard.observe(SwapObservation {
                 pose_comp_anchor_id_dev: None,
                 cross_spectral_ngf: None,
                 tracker_mahalanobis_sq: tracker_d2,
                 tracker_swap_reset,
                 strobe_cov_slope,
             });
+            self.last_swap_output = out;
+            self.pending_stage_a_swap = Some((out, tracker_swap_reset));
         }
 
         self.last_per_vote = Some(Phase4ShadowTelemetry {
@@ -1312,13 +1350,13 @@ impl Phase4ShadowState {
             Some(p)
                 if p.yaw_deg.is_finite() && p.pitch_deg.is_finite() && p.roll_deg.is_finite() =>
             {
-                [
+                Some([
                     f64::from(p.yaw_deg),
                     f64::from(p.pitch_deg),
                     f64::from(p.roll_deg),
-                ]
+                ])
             }
-            _ => [0.0, 0.0, 0.0],
+            _ => None,
         };
         match self.anchor_embedding_pose {
             None => {
@@ -1339,11 +1377,15 @@ impl Phase4ShadowState {
                     return None;
                 }
                 let cos = (dot / denom).clamp(-1.0, 1.0);
+                let [dyaw, dpitch, droll] = match (pose_deg, anchor_pose) {
+                    (Some(cur), Some(anc)) => [cur[0] - anc[0], cur[1] - anc[1], cur[2] - anc[2]],
+                    _ => [0.0, 0.0, 0.0],
+                };
                 irlume_core::changepoint::pose_compensated_anchor_id_dev(
                     cos,
-                    pose_deg[0] - anchor_pose[0],
-                    pose_deg[1] - anchor_pose[1],
-                    pose_deg[2] - anchor_pose[2],
+                    dyaw,
+                    dpitch,
+                    droll,
                     PHASE4_POSE_COMP_BETA_PER_DEG,
                 )
             }
@@ -1355,27 +1397,36 @@ impl Phase4ShadowState {
         inputs: Phase4MaterializedInputs<'_>,
     ) -> Phase4ShadowTelemetry {
         use irlume_core::changepoint::SwapObservation;
-        use irlume_core::tracking::KalmanGateStatus;
 
+        // Consume same-vote Stage A swap output once so stale prior-vote
+        // alarms, ChannelAnomaly, or TrackSwapReset never leak into later votes.
+        let (stage_a_out, stage_a_reset) = match self.pending_stage_a_swap.take() {
+            Some((out, reset)) => (Some(out), reset),
+            None => (None, false),
+        };
         let ch0 = inputs
             .embedding
             .and_then(|emb| self.observe_embedding_anchor(emb, inputs.pose_3d));
-        let tracker_swap_reset = self.last_tracker_gate == Some(KalmanGateStatus::TrackSwapReset);
-        if ch0.is_some() || inputs.cross_spectral_ngf.is_some() || inputs.strobe_cov_slope.is_some()
-        {
+        let has_stage_b = ch0.is_some()
+            || inputs.cross_spectral_ngf.is_some()
+            || inputs.strobe_cov_slope.is_some();
+        self.last_swap_output = if has_stage_b {
             let stage_b_out = self.swap_guard.observe(SwapObservation {
                 pose_comp_anchor_id_dev: ch0,
                 cross_spectral_ngf: inputs.cross_spectral_ngf,
                 tracker_mahalanobis_sq: None,
-                tracker_swap_reset,
+                tracker_swap_reset: false,
                 strobe_cov_slope: inputs.strobe_cov_slope,
             });
-            self.last_swap_output = combine_same_vote_swap_outputs(
-                self.last_swap_output,
-                stage_b_out,
-                tracker_swap_reset,
-            );
-        }
+            match stage_a_out {
+                Some(a_out) => combine_same_vote_swap_outputs(a_out, stage_b_out, stage_a_reset),
+                None => stage_b_out,
+            }
+        } else if let Some(a_out) = stage_a_out {
+            a_out
+        } else {
+            empty_swap_guard_output()
+        };
 
         let noise = inputs.forensics.and_then(|f| f.noise);
         let tel = Phase4ShadowTelemetry {
@@ -30450,7 +30501,22 @@ mod engine_tests {
             on_sig.rgb_moire_score.to_bits(),
             off_sig.rgb_moire_score.to_bits()
         );
-        assert_eq!(on_tr.len(), off_tr.len());
+        let normalize_traces = |traces: &[irlume_common::diagnostics::TraceEventKind]| {
+            traces
+                .iter()
+                .cloned()
+                .map(|ev| match ev {
+                    irlume_common::diagnostics::TraceEventKind::StageTiming { stage, .. } => {
+                        irlume_common::diagnostics::TraceEventKind::StageTiming {
+                            stage,
+                            elapsed_us: 0,
+                        }
+                    }
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(normalize_traces(&on_tr), normalize_traces(&off_tr));
         assert_eq!(on_votes, 5);
         let stage_a_tel = on_snap.expect("Stage A snapshot populated after 5 votes");
         assert_eq!(stage_a_tel.tracker_gate, Some(KalmanGateStatus::Nominal));
@@ -30586,7 +30652,7 @@ mod engine_tests {
             phase2_telemetry: Option<Phase2ShadowTelemetry>,
             phase4_telemetry: Option<Phase4ShadowTelemetry>,
             outcome: Outcome,
-            mat_trace_count: usize,
+            mat_traces: Vec<irlume_common::diagnostics::TraceEventKind>,
             auth_traces: Vec<irlume_common::diagnostics::TraceEventKind>,
             last_phase4: Option<Phase4ShadowTelemetry>,
         }
@@ -30669,7 +30735,7 @@ mod engine_tests {
                     )
                     .expect("auth succeeds");
                 let last_phase4 = mesh_guard.engine.last_phase4_telemetry().copied();
-                let mat_trace_count = mat_sink.0.lock().expect("mat traces").len();
+                let mat_traces = mat_sink.0.lock().expect("mat traces").clone();
                 let auth_traces = auth_sink.0.lock().expect("auth traces").clone();
                 MatSnapshot {
                     verdict,
@@ -30678,7 +30744,7 @@ mod engine_tests {
                     phase2_telemetry,
                     phase4_telemetry,
                     outcome,
-                    mat_trace_count,
+                    mat_traces,
                     auth_traces,
                     last_phase4,
                 }
@@ -30724,8 +30790,9 @@ mod engine_tests {
                 "{label}: reason parity"
             );
             assert_eq!(
-                on.mat_trace_count, off.mat_trace_count,
-                "{label}: materialize trace count parity"
+                normalize_traces(&on.mat_traces),
+                normalize_traces(&off.mat_traces),
+                "{label}: materialize trace stream parity"
             );
             assert_eq!(
                 on.auth_traces, off.auth_traces,
@@ -30856,6 +30923,513 @@ mod engine_tests {
             let t4 = make_mat(&mut st, &emb_impostor);
             assert_eq!(t4.swap_alert, SwapAlert::ConfirmedSwapResetRequired);
             assert!(t4.swap_max_cusum > 0.0);
+        }
+    }
+
+    #[test]
+    fn phase4_round1_review_regressions_cross_vote_isolation_pose_fail_closed_ae_inset_and_no_ch2_double_count(
+    ) {
+        use irlume_core::ae_control::AeStatus;
+        use irlume_core::changepoint::{SwapAlert, SwapChangePointGuard, SwapObservation};
+        use irlume_core::tracking::KalmanGateStatus;
+
+        let (w, h) = (160u32, 160u32);
+        let rgb_mid = vec![128u8; (w * h * 3) as usize];
+        let det_at = |dx: f32, dy: f32| Detection {
+            bbox: [40.0 + dx, 30.0 + dy, 120.0 + dx, 130.0 + dy],
+            score: 0.95,
+            landmarks: [
+                (64.0 + dx, 62.0 + dy),
+                (96.0 + dx, 62.0 + dy),
+                (80.0 + dx, 82.0 + dy),
+                (68.0 + dx, 102.0 + dy),
+                (92.0 + dx, 102.0 + dy),
+            ],
+        };
+        let t0 = std::time::Instant::now();
+        let win_ms = |ms: u64| {
+            let ts = t0 + std::time::Duration::from_millis(ms);
+            irlume_camera::CaptureWindow { start: ts, end: ts }
+        };
+
+        // I1(a): Vote 4 Ch2 suspicion followed by Vote 5 DropoutReset + Stage B
+        // Ch1 suspicion must NOT OR Vote 4's stale Ch2 mask into Vote 5 to
+        // falsely escalate to ConfirmedSwapResetRequired.
+        {
+            let mut st = Phase4ShadowState::default();
+            // Frame 1 initializes tracker; frames 2..4 inject non-coherent hard
+            // spikes (no coherent 2-frame TrackSwapReset) so Ch2 CUSUM alarms
+            // (`SuspectedSingleChannel` with cm = 0b0100, bm = 0).
+            st.observe_per_vote(
+                win_ms(0),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(0.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            // Alternate far-apart non-coherent spike offsets so each frame is a
+            // TrackerInnovationSpike (never coherent TrackSwapReset) until Ch2
+            // CUSUM raises SuspectedSingleChannel.
+            let mut saw_ch2_susp = false;
+            let mut t_ms = 33u64;
+            for step in 0..4u64 {
+                let offset = if step % 2 == 0 { 80.0 } else { -80.0 };
+                st.observe_per_vote(
+                    win_ms(t_ms),
+                    &rgb_mid,
+                    w,
+                    h,
+                    Some(&det_at(offset, 0.0)),
+                    Some(128.0),
+                    None,
+                );
+                let snap = st.snapshot().expect("snapshot populated");
+                assert_eq!(
+                    snap.tracker_gate,
+                    Some(KalmanGateStatus::TrackerInnovationSpike)
+                );
+                if snap.swap_alert == SwapAlert::SuspectedSingleChannel {
+                    saw_ch2_susp = true;
+                    break;
+                }
+                t_ms += 33;
+            }
+            assert!(
+                saw_ch2_susp,
+                "expected single-channel Ch2 CUSUM suspicion before dropout"
+            );
+
+            // Vote 5: DropoutReset (dt = 500 ms > 250 ms) clears prior-vote swap
+            // state so Vote 4's Ch2 mask cannot carry into Vote 5.
+            let dropout_ms = t_ms + 500;
+            st.observe_per_vote(
+                win_ms(dropout_ms),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(0.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            let after_dropout = st.snapshot().expect("dropout snapshot");
+            assert_eq!(
+                after_dropout.tracker_gate,
+                Some(KalmanGateStatus::DropoutReset)
+            );
+            assert_eq!(
+                after_dropout.swap_alert,
+                SwapAlert::Stationary,
+                "DropoutReset vote must not carry stale Vote 4 swap suspicion"
+            );
+            assert_eq!(after_dropout.swap_max_cusum, 0.0);
+
+            // Seed Ch1 CUSUM with one moderate drop (still Stationary) then a
+            // second drop on the dropout-reset Vote 5 that triggers single-channel
+            // Ch1 CUSUM only (`SuspectedSingleChannel`, NOT ConfirmedSwapResetRequired).
+            let mut st_ch1 = Phase4ShadowState::default();
+            // Pre-warm Ch1 once on an earlier materialized call (still below threshold).
+            let m1 = st_ch1.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.50),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert_eq!(m1.swap_alert, SwapAlert::Stationary);
+            // Now drive Vote 4 Ch2 suspicion followed by Vote 5 DropoutReset.
+            st_ch1.observe_per_vote(
+                win_ms(0),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(0.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            let mut t2_ms = 33u64;
+            for step in 0..4u64 {
+                let offset = if step % 2 == 0 { 80.0 } else { -80.0 };
+                st_ch1.observe_per_vote(
+                    win_ms(t2_ms),
+                    &rgb_mid,
+                    w,
+                    h,
+                    Some(&det_at(offset, 0.0)),
+                    Some(128.0),
+                    None,
+                );
+                if st_ch1
+                    .snapshot()
+                    .is_some_and(|s| s.swap_alert == SwapAlert::SuspectedSingleChannel)
+                {
+                    break;
+                }
+                t2_ms += 33;
+            }
+            assert_eq!(
+                st_ch1.snapshot().expect("ch2 susp").swap_alert,
+                SwapAlert::SuspectedSingleChannel
+            );
+            st_ch1.observe_per_vote(
+                win_ms(t2_ms + 500),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(0.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            assert_eq!(
+                st_ch1.snapshot().expect("dropout").swap_alert,
+                SwapAlert::Stationary
+            );
+            // Vote 5 Stage B: second Ch1 drop triggers single-channel Ch1 CUSUM
+            // (`cm = 0b0010, bm = 0`); must remain SuspectedSingleChannel.
+            let v5_tel = st_ch1.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.50),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert_eq!(
+                v5_tel.swap_alert,
+                SwapAlert::SuspectedSingleChannel,
+                "Vote 5 Stage B single-channel Ch1 suspicion after DropoutReset must not falsely escalate using stale Vote 4 Ch2 mask"
+            );
+        }
+
+        // I1(b): ChannelAnomaly and high max_cusum_stat on frame t must NOT
+        // latch permanently onto subsequent clean materialized frames.
+        {
+            let mut st = Phase4ShadowState::default();
+            let anom = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(f64::NAN),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert_eq!(anom.swap_alert, SwapAlert::ChannelAnomaly);
+
+            let clean = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.85),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert_eq!(
+                clean.swap_alert,
+                SwapAlert::Stationary,
+                "ChannelAnomaly from frame t must not latch onto clean frame t+1"
+            );
+
+            // Elevate Ch1 CUSUM, then return to high NGF and verify max_cusum
+            // strictly decreases rather than monotonically latching.
+            let elevated = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.50),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert!(elevated.swap_max_cusum > 1.0);
+            let recovered = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.90),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert!(
+                recovered.swap_max_cusum < elevated.swap_max_cusum,
+                "swap_max_cusum must decay on clean frames instead of monotonically latching: {} vs {}",
+                recovered.swap_max_cusum,
+                elevated.swap_max_cusum
+            );
+        }
+
+        // I1(c): Missing rgb_top == None or degenerate bbox must clear prior
+        // vote tracker/AE/swap telemetry (including TrackSwapReset).
+        {
+            let mut st = Phase4ShadowState::default();
+            st.observe_per_vote(
+                win_ms(0),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(0.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            // Two coherent large jumps trigger TrackSwapReset.
+            st.observe_per_vote(
+                win_ms(33),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(60.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            st.observe_per_vote(
+                win_ms(66),
+                &rgb_mid,
+                w,
+                h,
+                Some(&det_at(61.0, 0.0)),
+                Some(128.0),
+                None,
+            );
+            let swap_snap = st.snapshot().expect("swap reset snapshot");
+            assert_eq!(
+                swap_snap.tracker_gate,
+                Some(KalmanGateStatus::TrackSwapReset)
+            );
+            assert_eq!(swap_snap.swap_alert, SwapAlert::ConfirmedSwapResetRequired);
+
+            // Missing RGB face (e.g. IrOnly) must clear all per-vote fields.
+            st.observe_per_vote(win_ms(99), &rgb_mid, w, h, None, None, None);
+            let miss_snap = st.snapshot().expect("missing-face snapshot");
+            assert!(miss_snap.tracker_gate.is_none());
+            assert!(miss_snap.tracker_mahalanobis_sq.is_none());
+            assert!(miss_snap.tracker_speed_px_s.is_none());
+            assert!(miss_snap.ae_shadow_status.is_none());
+            assert_eq!(miss_snap.swap_alert, SwapAlert::Stationary);
+            assert_eq!(miss_snap.swap_max_cusum, 0.0);
+
+            // Subsequent Stage B merge must not inherit the cleared TrackSwapReset.
+            let clean_mat = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(0.86),
+                bayer_purple_excess: None,
+                strobe_cov_slope: None,
+                embedding: None,
+                pose_3d: None,
+            });
+            assert_eq!(clean_mat.swap_alert, SwapAlert::Stationary);
+
+            // Degenerate bbox (zero width/height) must also clear tracker/swap state.
+            let mut bad_det = det_at(0.0, 0.0);
+            bad_det.bbox = [50.0, 50.0, 50.0, 50.0];
+            st.observe_per_vote(win_ms(132), &rgb_mid, w, h, Some(&bad_det), None, None);
+            let degen_snap = st.snapshot().expect("degenerate bbox snapshot");
+            assert!(degen_snap.tracker_gate.is_none());
+            assert!(degen_snap.tracker_mahalanobis_sq.is_none());
+            assert!(degen_snap.tracker_speed_px_s.is_none());
+            assert_eq!(degen_snap.swap_alert, SwapAlert::Stationary);
+        }
+
+        // I2: Missing pose_3d on either anchor or probe must fail closed to
+        // zero pose delta (no spurious pose credit from [0, 0, 0] substitution).
+        {
+            let pose_with_yaw = |yaw_deg: f32| irlume_vision::pnp::Pose3D {
+                yaw_deg,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                translation_cm: [0.0, 0.0, 45.0],
+                reproj_rms_px: 0.0,
+                ofiq_pose_q: irlume_vision::pnp::OfiqHeadPoseQuality {
+                    yaw_q: 100,
+                    pitch_q: 100,
+                    roll_q: 100,
+                },
+                arcface_pose_utility: 1.0,
+            };
+            let mut emb0 = [0.0_f32; EMBED_DIM];
+            emb0[0] = 1.0;
+            let mut emb1 = [0.0_f32; EMBED_DIM];
+            // Unit vector with dot(emb0, emb1) = 0.70 -> raw dev = 0.30.
+            emb1[0] = 0.70;
+            emb1[1] = (1.0_f32 - 0.70_f32 * 0.70_f32).sqrt();
+
+            // Case 1: anchor pose Some(20 deg), probe pose None -> zero pose credit.
+            let mut st1 = Phase4ShadowState::default();
+            assert!(st1
+                .observe_embedding_anchor(&emb0, Some(pose_with_yaw(20.0)))
+                .is_none());
+            let dev_probe_none = st1
+                .observe_embedding_anchor(&emb1, None)
+                .expect("valid anchor dev");
+            assert!(
+                (dev_probe_none - 0.30).abs() < 1e-5,
+                "missing probe pose must yield zero pose credit (expected ~0.30, got {dev_probe_none})"
+            );
+
+            // Case 2: anchor pose None, probe pose Some(20 deg) -> zero pose credit.
+            let mut st2 = Phase4ShadowState::default();
+            assert!(st2.observe_embedding_anchor(&emb0, None).is_none());
+            let dev_anchor_none = st2
+                .observe_embedding_anchor(&emb1, Some(pose_with_yaw(20.0)))
+                .expect("valid anchor dev");
+            assert!(
+                (dev_anchor_none - 0.30).abs() < 1e-5,
+                "missing anchor pose must yield zero pose credit (expected ~0.30, got {dev_anchor_none})"
+            );
+
+            // Case 3: both poses valid (0 -> 20 deg) -> compensated by 0.0113 * 20 = 0.226.
+            let mut st3 = Phase4ShadowState::default();
+            assert!(st3
+                .observe_embedding_anchor(&emb0, Some(pose_with_yaw(0.0)))
+                .is_none());
+            let dev_both_valid = st3
+                .observe_embedding_anchor(&emb1, Some(pose_with_yaw(20.0)))
+                .expect("valid compensated dev");
+            let expected_comp = 0.30 - PHASE4_POSE_COMP_BETA_PER_DEG * 20.0;
+            assert!(
+                (dev_both_valid - expected_comp).abs() < 1e-5,
+                "both valid poses must apply pose compensation (expected {expected_comp}, got {dev_both_valid})"
+            );
+        }
+
+        // I3: phase4_rgb_roi_ae_stats applies 12.5% H / 10.0% V face-core inset
+        // so bright backlit window corners in the outer 40% of bbox do not trip
+        // CensoredSaturationBackoff on a dim interior skin face.
+        {
+            let mut rgb_backlit = vec![255u8; (w * h * 3) as usize];
+            let bbox = [20.0_f32, 20.0, 120.0, 120.0]; // 100x100 -> inset [32..108) x [30..110)
+            for y in 30..110usize {
+                for x in 32..108usize {
+                    let off = (y * w as usize + x) * 3;
+                    rgb_backlit[off] = 60;
+                    rgb_backlit[off + 1] = 60;
+                    rgb_backlit[off + 2] = 60;
+                }
+            }
+            let (med_lin, sat_frac, dark_frac) =
+                phase4_rgb_roi_ae_stats(&rgb_backlit, w, h, &bbox).expect("inset AE stats");
+            let expected_lin = f64::from(phase4_srgb_lut().lookup(60));
+            assert!(
+                (med_lin - expected_lin).abs() < 1e-6,
+                "inset median must reflect dim interior skin (got {med_lin}, expected {expected_lin})"
+            );
+            assert_eq!(
+                sat_frac, 0.0,
+                "saturated outer bbox corners outside 12.5% H / 10% V inset must not inflate sat_frac"
+            );
+            assert_eq!(dark_frac, 0.0);
+
+            let mut st = Phase4ShadowState::default();
+            let det_bl = Detection {
+                bbox,
+                score: 0.95,
+                landmarks: [
+                    (52.0, 56.0),
+                    (88.0, 56.0),
+                    (70.0, 72.0),
+                    (56.0, 90.0),
+                    (84.0, 90.0),
+                ],
+            };
+            st.observe_per_vote(
+                win_ms(0),
+                &rgb_backlit,
+                w,
+                h,
+                Some(&det_bl),
+                Some(60.0),
+                None,
+            );
+            let snap = st.snapshot().expect("backlit snapshot");
+            assert_ne!(
+                snap.ae_shadow_status,
+                Some(AeStatus::CensoredSaturationBackoff),
+                "bright outer corners must not trigger false CensoredSaturationBackoff"
+            );
+        }
+
+        // M1: Same-vote Stage A + Stage B on Vote 5 must NOT double-count Ch2
+        // (exact bit-for-bit parity against a standalone SwapChangePointGuard
+        // oracle fed 1 Ch2 update per vote plus 1 Vote-5 Ch1/Ch3 update).
+        {
+            let mut st = Phase4ShadowState::default();
+            let mut oracle = SwapChangePointGuard::default_calibrated();
+            let mut last_oracle_a = empty_swap_guard_output();
+            for v in 0..5u64 {
+                // Gentle monotonic drift so Kalman produces real finite d2 > 0
+                // on Votes 2..5 (`Nominal` / `SoftInflated`).
+                let dx = (v as f32) * 1.5;
+                st.observe_per_vote(
+                    win_ms(v * 33),
+                    &rgb_mid,
+                    w,
+                    h,
+                    Some(&det_at(dx, 0.0)),
+                    Some(128.0),
+                    None,
+                );
+                let snap = st.snapshot().expect("vote snapshot");
+                if v >= 1 {
+                    let d2 = snap.tracker_mahalanobis_sq.expect("finite d2 on vote >= 2");
+                    last_oracle_a = oracle.observe(SwapObservation {
+                        pose_comp_anchor_id_dev: None,
+                        cross_spectral_ngf: None,
+                        tracker_mahalanobis_sq: Some(d2),
+                        tracker_swap_reset: snap.tracker_gate
+                            == Some(KalmanGateStatus::TrackSwapReset),
+                        strobe_cov_slope: None,
+                    });
+                    assert_eq!(
+                        snap.swap_max_cusum.to_bits(),
+                        last_oracle_a.max_cusum_stat.to_bits(),
+                        "Stage A vote {v} CUSUM must match oracle"
+                    );
+                }
+            }
+            let ngf_v5 = 0.84;
+            let slope_v5 = 0.82;
+            let tel_v5 = st.merge_materialized(Phase4MaterializedInputs {
+                forensics: None,
+                relight: None,
+                emitter_off: None,
+                cross_spectral_ngf: Some(ngf_v5),
+                bayer_purple_excess: None,
+                strobe_cov_slope: Some(slope_v5),
+                embedding: None,
+                pose_3d: None,
+            });
+            let oracle_b = oracle.observe(SwapObservation {
+                pose_comp_anchor_id_dev: None,
+                cross_spectral_ngf: Some(ngf_v5),
+                tracker_mahalanobis_sq: None,
+                tracker_swap_reset: false,
+                strobe_cov_slope: Some(slope_v5),
+            });
+            let expected = combine_same_vote_swap_outputs(last_oracle_a, oracle_b, false);
+            assert_eq!(tel_v5.swap_alert, expected.alert);
+            assert_eq!(
+                tel_v5.swap_max_cusum.to_bits(),
+                expected.max_cusum_stat.to_bits(),
+                "Vote 5 merged CUSUM must match single-Ch2-count oracle bit-exact"
+            );
+            assert_eq!(
+                tel_v5.swap_max_bocd_lag1.to_bits(),
+                expected.max_bocd_lag1_prob.to_bits(),
+                "Vote 5 merged BOCD lag-1 prob must match single-Ch2-count oracle bit-exact"
+            );
         }
     }
 

@@ -2,7 +2,7 @@
 
 > Windows Hello-style local face and fingerprint authentication for Linux, written in Rust (GPL-3.0-or-later). Built with default-on dual-spectrum RGB and IR anti-spoofing, TPM 2.0 sealed templates and automatic GNOME Keyring / KDE KWallet unlock, built-in UVC MS-XU IR emitter control, and always-available password fallback.
 
-Current release: v0.20.0 (x86-64 Linux, systemd, PAM).
+Current release: v0.21.0 (x86-64 Linux, systemd, PAM).
 Canonical site: https://irlume.org/
 Source code: https://github.com/archledger/irlume
 AlternativeTo: https://alternativeto.net/software/irlume/about/
@@ -17,7 +17,7 @@ Security contact (RFC 9116): https://irlume.org/.well-known/security.txt
 - [Validated Linux IR cameras and emitters](https://irlume.org/hardware/): Measured laptops and USB Windows Hello cameras, built-in MS-XU emitter table, and read-only checks for unlisted hardware.
 - [Security model and 30-minute audit](https://irlume.org/security/): Component risk tiers, unsafe Rust inventory, 5-step critical-path audit tour, GPG + SLSA release verification, and disclosure timelines.
 - [Privacy and zero-telemetry posture](https://irlume.org/privacy/): Embeddings-only storage, ADR-0044 telemetry-free ONNX Runtime, share-safe diagnostics, and zero-cookie website CSP.
-- [Releases and changelog](https://irlume.org/releases/): Tagged release highlights from v0.20.0 through v0.16.0 with Atom feed and checksum links.
+- [Releases and changelog](https://irlume.org/releases/): Tagged release highlights from v0.21.0 through v0.16.0 with Atom feed and checksum links.
 
 ## Reference, troubleshooting, and FAQ
 

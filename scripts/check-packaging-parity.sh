@@ -326,7 +326,7 @@ for artifact in "${AUTH_PAYLOAD[@]}"; do
     fail=1
   fi
 done
-if ! uncommented nix/module.nix | grep -Fq 'irlume-retry-reset.text = lib.mkForce (builtins.readFile ../packaging/pam/irlume-retry-reset)'; then
+if ! uncommented nix/module.nix | grep -F 'irlume-retry-reset.text = lib.mkForce (builtins.readFile ../packaging/pam/irlume-retry-reset)' >/dev/null; then
   echo "  MISS  nix/module.nix dedicated password-only retry reset service"
   fail=1
 fi
@@ -1014,13 +1014,13 @@ for lane in packaging/tmpfiles.d/irlume.conf nix/module.nix; do
     fail=1
   fi
 done
-if uncommented packaging/systemd/irlumed.service | grep -Fqx "RestartPreventExitStatus=75"; then
+if uncommented packaging/systemd/irlumed.service | grep -Fx "RestartPreventExitStatus=75" >/dev/null; then
   printf '  ok    %-34s %s\n' "stale-socket restart guard" "packaging/systemd/irlumed.service"
 else
   printf '  MISS  %-34s %s\n' "stale-socket restart guard" "packaging/systemd/irlumed.service"
   fail=1
 fi
-if uncommented nix/module.nix | grep -Fq "RestartPreventExitStatus = 75;"; then
+if uncommented nix/module.nix | grep -F "RestartPreventExitStatus = 75;" >/dev/null; then
   printf '  ok    %-34s %s\n' "stale-socket restart guard" "nix/module.nix"
 else
   printf '  MISS  %-34s %s\n' "stale-socket restart guard" "nix/module.nix"

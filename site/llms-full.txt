@@ -1,4 +1,4 @@
-# irlume: Complete Technical Reference (v0.20.0)
+# irlume: Complete Technical Reference (v0.21.0)
 
 > Local Windows Hello-style face and fingerprint authentication for x86-64 Linux, written in Rust (GPL-3.0-or-later, no CLA). Runs 100% offline with zero telemetry, default-on RGB + IR anti-spoofing, TPM 2.0 sealed templates and keyring unlock, built-in UVC MS-XU IR emitter control, and always-available password fallback.
 
@@ -56,7 +56,7 @@ sudo irlume ir-setup --dry-run
 
 Full matrix: https://irlume.org/hardware/
 
-## Installation by Linux distribution (v0.20.0)
+## Installation by Linux distribution (v0.21.0)
 
 Fedora (Copr, x86-64; optional `irlume-kcm` for KDE Plasma 6):
 ```sh
@@ -76,9 +76,9 @@ sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume
 ```
 
 Debian 12+ and Ubuntu 22.04 / 24.04 (plus Mint, Pop!_OS, Zorin, elementary):
-Download `irlume_0.20.0_amd64.deb`, `SHA256SUMS`, and `SHA256SUMS.asc` from GitHub Releases, verify the GPG signature, then:
+Download `irlume_0.21.0_amd64.deb`, `SHA256SUMS`, and `SHA256SUMS.asc` from GitHub Releases, verify the GPG signature, then:
 ```sh
-sudo apt install ./irlume_0.20.0_amd64.deb
+sudo apt install ./irlume_0.21.0_amd64.deb
 ```
 Guide: https://irlume.org/guides/ubuntu/
 
@@ -88,7 +88,7 @@ Guide: https://irlume.org/guides/nixos/
 
 Release-pinned installer script (inspect first):
 ```sh
-curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.21.0/scripts/install.sh -o install.sh
 less install.sh && sh install.sh
 ```
 

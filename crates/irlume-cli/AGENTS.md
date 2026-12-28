@@ -85,7 +85,7 @@ where older pages break them.
   root asks first, through the confirmation dialog (`ConfirmAct`) or, for a
   flow that collects text, a typed entry (`Pending`).
 - Global keys are fixed (docs/reference/TUI.md "Keys that mean the same thing on every
-  page"): `1`-`9`, Tab, Shift-Tab, arrows, `j`, `k`, `g`, `G`, `h`, `v`, `?`,
+  page"): `0`-`9`, Tab, Shift-Tab, arrows, `j`, `k`, `g`, `G`, `h`, `v`, `?`,
   `q`, `M`, `A`, `L`, `r` (refresh only), `i` (Test Recognition only), Home,
   End, PageUp, PageDown, F2, F3, F4, F6. `on_key` takes all but `r` and `i`
   before any page arm; pages bind those two in `on_action`, with only that

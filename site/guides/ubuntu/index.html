@@ -45,7 +45,7 @@
           {
             "@type": "HowToStep",
             "name": "Install the PPA or verified universal .deb",
-            "text": "Use ppa:archledger/irlume on Ubuntu 26.04, or download irlume_0.20.0_amd64.deb from GitHub Releases, verify SHA256SUMS.asc, and run sudo apt install ./irlume_0.20.0_amd64.deb."
+            "text": "Use ppa:archledger/irlume on Ubuntu 26.04, or download irlume_0.21.0_amd64.deb from GitHub Releases, verify SHA256SUMS.asc, and run sudo apt install ./irlume_0.21.0_amd64.deb."
           },
           {
             "@type": "HowToStep",
@@ -89,7 +89,7 @@
           </g>
         </svg>
         <span>irlume</span>
-        <span class="version-chip tabular">v0.20.0</span>
+        <span class="version-chip tabular">v0.21.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -136,7 +136,7 @@
         </p>
         <div class="page-meta">
           <span>Channels: Ubuntu 26.04 PPA &amp; universal .deb</span>
-          <span>Release: v0.20.0</span>
+          <span>Release: v0.21.0</span>
           <span>GLIBC floor: &gt;= 2.35</span>
         </div>
       </div>
@@ -158,16 +158,16 @@ sudo apt install irlume-kcm</code></pre>
 
           <h2 id="deb">Debian 12+, Ubuntu 22.04 / 24.04, Mint, and Pop!_OS</h2>
           <p>
-            The universal <code class="inline-code">.deb</code> bundles the telemetry-free ONNX Runtime and offline PAD models (targeting GLIBC &gt;= 2.35, no Python or pip stack). Download the package and signed checksums from <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">GitHub Releases v0.20.0</a>, verify the GPG signature, then install with <code class="inline-code">apt</code>:
+            The universal <code class="inline-code">.deb</code> bundles the telemetry-free ONNX Runtime and offline PAD models (targeting GLIBC &gt;= 2.35, no Python or pip stack). Download the package and signed checksums from <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.21.0" target="_blank" rel="noopener noreferrer">GitHub Releases v0.21.0</a>, verify the GPG signature, then install with <code class="inline-code">apt</code>:
           </p>
           <pre class="cmd-pre"><code>gpg --recv-keys F35053398E3C80FE20891B82C10B8492BD7F30C6
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt install ./irlume_0.20.0_amd64.deb</code></pre>
+sudo apt install ./irlume_0.21.0_amd64.deb</code></pre>
           <p>
             You can also inspect and run the release-pinned installer script, which pins the same GPG fingerprint automatically:
           </p>
-          <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.20.0/scripts/install.sh -o install.sh
+          <pre class="cmd-pre"><code>curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.21.0/scripts/install.sh -o install.sh
 less install.sh && sh install.sh</code></pre>
           <p>
             The universal <code class="inline-code">.deb</code> does not include <code class="inline-code">irlume-kcm</code> because Debian 12 lacks KDE Frameworks 6.

@@ -584,7 +584,7 @@ fn fit_crf_strobe_superposition(
         residual_rms: None,
         ambient_ratio: Some(amb_ratio),
         sample_count: valid.len(),
-        pass: best_eps < 0.08 && amb_ratio >= 3.0,
+        pass: best_eps < 0.08 && amb_ratio >= 3.0 && valid.len() >= 4,
     })
 }
 
@@ -820,6 +820,7 @@ struct CaptureStatsLagSummary {
     segment_count: usize,
     longest_segment_len: usize,
     phase_alternating_ae: bool,
+    lag0_dominates: bool,
     active_residual_capture_stats: Option<f64>,
     active_residual_uncompensated: Option<f64>,
     active_residual_border_only: Option<f64>,
@@ -873,22 +874,36 @@ fn split_contiguous_segments(frames: &[BurstFrameManifest]) -> Vec<Range<usize>>
     let nominal_us = infer_nominal_period_us(frames);
     let max_dt = 1.5 * nominal_us;
     let mut segments = Vec::new();
-    let mut seg_start = 0usize;
-    for i in 1..frames.len() {
-        let prev = &frames[i - 1];
-        let cur = &frames[i];
-        let broken = cur.discontinuity
-            || cur.stream_epoch != prev.stream_epoch
-            || cur.clock != prev.clock
-            || cur.source != prev.source
-            || cur.timestamp_us <= prev.timestamp_us
-            || ((cur.timestamp_us - prev.timestamp_us) as f64) > max_dt;
-        if broken {
-            segments.push(seg_start..i);
-            seg_start = i;
+    let mut seg_start: Option<usize> = None;
+    for (i, cur) in frames.iter().enumerate() {
+        let valid_ts = !cur.discontinuity && cur.clock == "Monotonic" && cur.timestamp_us > 0;
+        if !valid_ts {
+            if let Some(start) = seg_start.take() {
+                segments.push(start..i);
+            }
+            continue;
+        }
+        match seg_start {
+            None => {
+                seg_start = Some(i);
+            }
+            Some(start) => {
+                let prev = &frames[i - 1];
+                let broken = cur.stream_epoch != prev.stream_epoch
+                    || cur.clock != prev.clock
+                    || cur.source != prev.source
+                    || cur.timestamp_us <= prev.timestamp_us
+                    || ((cur.timestamp_us - prev.timestamp_us) as f64) > max_dt;
+                if broken {
+                    segments.push(start..i);
+                    seg_start = Some(i);
+                }
+            }
         }
     }
-    segments.push(seg_start..frames.len());
+    if let Some(start) = seg_start {
+        segments.push(start..frames.len());
+    }
     segments
 }
 
@@ -946,7 +961,45 @@ fn compute_phase_lag_correlations(
     (rs, counts)
 }
 
-fn compute_scalar_active_residuals(seg: &[BurstFrameManifest]) -> (Option<f64>, Option<f64>) {
+fn linearize_luma_code(code: f64, lut: Option<&InverseCrfLut>) -> f64 {
+    match lut {
+        Some(l) => {
+            let clamped = code.clamp(0.0, 255.0);
+            let lo = clamped.floor() as u8;
+            let hi = clamped.ceil() as u8;
+            let frac = clamped - f64::from(lo);
+            let raw = if lo == hi {
+                f64::from(l.lookup(lo))
+            } else {
+                f64::from(l.lookup(lo)) * (1.0 - frac) + f64::from(l.lookup(hi)) * frac
+            };
+            (raw - f64::from(l.black_pedestal())).max(0.0)
+        }
+        None => code,
+    }
+}
+
+fn frame_mean_linear(pixels: &[u8], lut: Option<&InverseCrfLut>) -> Option<f64> {
+    if pixels.is_empty() {
+        return None;
+    }
+    let sum: f64 = match lut {
+        Some(l) => {
+            let ped = f64::from(l.black_pedestal());
+            pixels
+                .iter()
+                .map(|&p| (f64::from(l.lookup(p)) - ped).max(0.0))
+                .sum()
+        }
+        None => pixels.iter().map(|&p| f64::from(p)).sum(),
+    };
+    Some(sum / (pixels.len() as f64))
+}
+
+fn compute_scalar_active_residuals(
+    seg: &[BurstFrameManifest],
+    lut: Option<&InverseCrfLut>,
+) -> (Option<f64>, Option<f64>) {
     let mut deltas_cs = Vec::new();
     let mut deltas_unc = Vec::new();
     let mut e_ref: Option<f64> = None;
@@ -965,7 +1018,9 @@ fn compute_scalar_active_residuals(seg: &[BurstFrameManifest]) -> (Option<f64>, 
         if !lit.mean_luma.is_finite() || !dark.mean_luma.is_finite() {
             continue;
         }
-        deltas_unc.push(lit.mean_luma - dark.mean_luma);
+        let lit_lin = linearize_luma_code(lit.mean_luma, lut);
+        let dark_lin = linearize_luma_code(dark.mean_luma, lut);
+        deltas_unc.push(lit_lin - dark_lin);
         if let (Some(el), Some(ed)) = (
             capture_stats_exposure(lit.capture_stats),
             capture_stats_exposure(dark.capture_stats),
@@ -973,7 +1028,7 @@ fn compute_scalar_active_residuals(seg: &[BurstFrameManifest]) -> (Option<f64>, 
             let er = *e_ref.get_or_insert(el);
             let norm_l = el / er;
             let norm_d = ed / er;
-            deltas_cs.push(lit.mean_luma / norm_l - dark.mean_luma / norm_d);
+            deltas_cs.push(lit_lin / norm_l - dark_lin / norm_d);
         }
     }
 
@@ -990,14 +1045,21 @@ fn compute_scalar_active_residuals(seg: &[BurstFrameManifest]) -> (Option<f64>, 
     (cv_of(&deltas_cs), cv_of(&deltas_unc))
 }
 
-fn outer_border_mean_u8(pixels: &[u8], w: u32, h: u32, face_bbox: Option<[f32; 4]>) -> Option<f64> {
+fn outer_border_mean_linear(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    face_bbox: Option<[f32; 4]>,
+    lut: Option<&InverseCrfLut>,
+) -> Option<f64> {
     let wu = usize::try_from(w).ok()?;
     let hu = usize::try_from(h).ok()?;
     if wu == 0 || hu == 0 || pixels.len() != wu.checked_mul(hu)? {
         return None;
     }
-    let mut sum = 0u64;
+    let mut sum = 0.0_f64;
     let mut count = 0u64;
+    let ped = lut.map_or(0.0_f64, |l| f64::from(l.black_pedestal()));
     let (fx0, fy0, fx1, fy1) = match face_bbox {
         Some(b) if b.iter().all(|v| v.is_finite()) => (b[0], b[1], b[2], b[3]),
         _ => (
@@ -1015,11 +1077,15 @@ fn outer_border_mean_u8(pixels: &[u8], w: u32, h: u32, face_bbox: Option<[f32; 4
             if xf >= fx0 && xf <= fx1 && yf >= fy0 && yf <= fy1 {
                 continue;
             }
-            sum += u64::from(pixels[row + x]);
+            let val = match lut {
+                Some(l) => (f64::from(l.lookup(pixels[row + x])) - ped).max(0.0),
+                None => f64::from(pixels[row + x]),
+            };
+            sum += val;
             count += 1;
         }
     }
-    (count > 0).then_some((sum as f64) / (count as f64))
+    (count > 0).then_some(sum / (count as f64))
 }
 
 fn compute_border_only_active_residual(
@@ -1028,6 +1094,7 @@ fn compute_border_only_active_residual(
     w: u32,
     h: u32,
     face_bbox: Option<[f32; 4]>,
+    lut: Option<&InverseCrfLut>,
 ) -> Option<f64> {
     if frames.len() != pixels.len() || frames.len() < 4 {
         return None;
@@ -1037,6 +1104,7 @@ fn compute_border_only_active_residual(
     let seg_f = &frames[best_seg.clone()];
     let seg_p = &pixels[best_seg];
 
+    let min_border = if lut.is_some() { 1e-4 } else { 1.0 };
     let mut ref_lit_border: Option<f64> = None;
     let mut ref_dark_border: Option<f64> = None;
     let mut deltas = Vec::new();
@@ -1049,15 +1117,19 @@ fn compute_border_only_active_residual(
         } else {
             (i, i - 1)
         };
-        let bl = outer_border_mean_u8(&seg_p[li], w, h, face_bbox)?;
-        let bd = outer_border_mean_u8(&seg_p[di], w, h, face_bbox)?;
-        if bl <= 1.0 || bd <= 1.0 {
+        let bl = outer_border_mean_linear(&seg_p[li], w, h, face_bbox, lut)?;
+        let bd = outer_border_mean_linear(&seg_p[di], w, h, face_bbox, lut)?;
+        if bl <= min_border || bd <= min_border {
             continue;
         }
         let rl = *ref_lit_border.get_or_insert(bl);
         let rd = *ref_dark_border.get_or_insert(bd);
-        let lit_norm = seg_f[li].mean_luma / (bl / rl);
-        let dark_norm = seg_f[di].mean_luma / (bd / rd);
+        let lit_lin = frame_mean_linear(&seg_p[li], lut)
+            .unwrap_or_else(|| linearize_luma_code(seg_f[li].mean_luma, lut));
+        let dark_lin = frame_mean_linear(&seg_p[di], lut)
+            .unwrap_or_else(|| linearize_luma_code(seg_f[di].mean_luma, lut));
+        let lit_norm = lit_lin / (bl / rl);
+        let dark_norm = dark_lin / (bd / rd);
         deltas.push(lit_norm - dark_norm);
     }
     if deltas.len() < 2 {
@@ -1067,8 +1139,12 @@ fn compute_border_only_active_residual(
     (mean.abs() > 1e-6).then_some(std / mean.abs())
 }
 
-/// Evaluate raw-index `CaptureStats` lag cross-correlation (`HW-2`).
-fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagSummary {
+/// Evaluate raw-index `CaptureStats` lag cross-correlation (`HW-2`) with optional
+/// inverse-CRF linearization for active-signal residuals.
+fn evaluate_capture_stats_lag_with_lut(
+    frames: &[BurstFrameManifest],
+    lut: Option<&InverseCrfLut>,
+) -> CaptureStatsLagSummary {
     let segments = split_contiguous_segments(frames);
     let segment_count = segments.len();
     let longest_segment_len = segments.iter().map(Range::len).max().unwrap_or(0);
@@ -1082,6 +1158,7 @@ fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagS
         segment_count,
         longest_segment_len,
         phase_alternating_ae: false,
+        lag0_dominates: false,
         active_residual_capture_stats: None,
         active_residual_uncompensated: None,
         active_residual_border_only: None,
@@ -1126,7 +1203,7 @@ fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagS
     };
 
     let (active_residual_capture_stats, active_residual_uncompensated) =
-        compute_scalar_active_residuals(seg);
+        compute_scalar_active_residuals(seg, lut);
 
     if lit_frames.len() < 6 {
         return CaptureStatsLagSummary {
@@ -1209,7 +1286,7 @@ fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagS
     let residual_ok = match (active_residual_capture_stats, active_residual_uncompensated) {
         (Some(cs), Some(unc)) => cs < 0.05 && cs < unc,
         (Some(cs), None) => cs < 0.05,
-        _ => true,
+        (None, _) => false,
     };
 
     CaptureStatsLagSummary {
@@ -1221,11 +1298,17 @@ fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagS
         segment_count,
         longest_segment_len,
         phase_alternating_ae,
+        lag0_dominates,
         active_residual_capture_stats,
         active_residual_uncompensated,
         active_residual_border_only: None,
         hw2_lag_passed: lag0_dominates && residual_ok,
     }
+}
+
+#[cfg(test)]
+fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagSummary {
+    evaluate_capture_stats_lag_with_lut(frames, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,6 +1385,30 @@ const fn primary_photometry_sampling_for_mode(mode: CaptureMode) -> PrimaryPhoto
     }
 }
 
+fn select_primary_stereo<'a>(
+    choice: StereoFrontendChoice,
+    ngf: Option<&'a StereoReliefMetrics>,
+    dual: Option<&'a StereoReliefMetrics>,
+) -> Option<&'a StereoReliefMetrics> {
+    match choice {
+        StereoFrontendChoice::RgbMasterNgfEpipolar => ngf,
+        StereoFrontendChoice::DualFaceMesh => dual,
+        StereoFrontendChoice::SubThresholdBaseline => None,
+    }
+}
+
+fn select_stereo_auc(
+    choice: StereoFrontendChoice,
+    ngf_auc: Option<f64>,
+    dual_auc: Option<f64>,
+) -> Option<f64> {
+    match choice {
+        StereoFrontendChoice::RgbMasterNgfEpipolar => ngf_auc,
+        StereoFrontendChoice::DualFaceMesh => dual_auc,
+        StereoFrontendChoice::SubThresholdBaseline => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HW-6: Contiguous Alternating Window Slicer
 // ---------------------------------------------------------------------------
@@ -1319,7 +1426,7 @@ fn slice_contiguous_alternating_window(
 
     for start in 0..=(frames.len() - target_len) {
         let win = &frames[start..(start + target_len)];
-        if win[0].discontinuity {
+        if win[0].discontinuity || win[0].clock != "Monotonic" || win[0].timestamp_us == 0 {
             continue;
         }
         let epoch0 = win[0].stream_epoch;
@@ -1329,6 +1436,8 @@ fn slice_contiguous_alternating_window(
             let prev = &win[i - 1];
             let cur = &win[i];
             if cur.discontinuity
+                || cur.clock != "Monotonic"
+                || cur.timestamp_us == 0
                 || cur.stream_epoch != epoch0
                 || cur.source.as_str() != src0
                 || cur.illumination == prev.illumination
@@ -2027,11 +2136,35 @@ struct TrialIntermediate {
     latency_rad_n3_ms: Option<f64>,
     latency_rad_n8_ms: Option<f64>,
     latency_phot_ms: Option<f64>,
+    single_ir_mesh_ms: Option<f64>,
+    single_dual_extract_ms: Option<f64>,
+    single_ngf_extract_ms: Option<f64>,
     latency_stereo_ngf_ms: Option<f64>,
     latency_stereo_dual_ms: Option<f64>,
     latency_flat_cross_ms: Option<f64>,
     lk_converged: Option<bool>,
     lk_disp_px: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateStatus {
+    Pass,
+    Fail,
+    NotRun,
+}
+
+impl GateStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::NotRun => "NOT_RUN",
+        }
+    }
+
+    const fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2049,7 +2182,10 @@ struct Hw1CampaignSummary {
 struct Hw2CampaignSummary {
     ae_sync_trials: usize,
     valid_lag_trials: usize,
+    lag_aligned_trials: usize,
+    lag_mismatched_trials: usize,
     passed_lag_trials: usize,
+    lag_sync_verified: bool,
     median_r_lit_0: Option<f64>,
     median_r_lit_m1: Option<f64>,
     median_r_lit_p1: Option<f64>,
@@ -2069,6 +2205,7 @@ struct StereoCalibSummary {
     torr_gric: Option<TorrGricResult>,
     bulk_calib: Option<BulkScaleCalibration>,
     epipole: EpipoleDirection,
+    gamma_init: f64,
     enroll_baseline_ngf: Option<f64>,
     enroll_baseline_dual: Option<f64>,
 }
@@ -2115,12 +2252,244 @@ struct Hw7Summary {
     window_ext_detected: usize,
     true_washout_total: usize,
     true_washout_recalled: usize,
+    unknown_rail_total: usize,
+    unknown_rail_washout_flagged: usize,
+    unknown_rail_gt10_count: usize,
+    unknown_rail_total_plateau_flagged: usize,
+    unknown_rail_indoor_total: usize,
+    unknown_rail_indoor_fp: usize,
+    unknown_rail_glasses_total: usize,
+    unknown_rail_glasses_fp: usize,
+    unknown_rail_window_total: usize,
+    unknown_rail_window_face_fp: usize,
+    unknown_rail_window_ext_detected: usize,
+    unknown_rail_washout_stratum_total: usize,
+    unknown_rail_washout_stratum_recalled: usize,
     roi_settle_pairs: usize,
     roi_settle_monotonic_drops: usize,
     mild_specular_confusion: Hw7Confusion,
     overall_confusion: Hw7Confusion,
     total_plateau_flagged_count: usize,
     alt_9tap_max_unclipped: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hw3AttackCounts {
+    attacks_total: usize,
+    attacks_accepted: usize,
+    attacks_abstained: usize,
+    vinyl_total: usize,
+    vinyl_accepted: usize,
+    vinyl_abstained: usize,
+}
+
+fn record_hw3_attack_verdict(counts: &mut Hw3AttackCounts, stratum: Stratum, phase2_verdict: &str) {
+    if !is_attack_stratum(stratum) {
+        return;
+    }
+    counts.attacks_total += 1;
+    // Under Irlume's deny-only PAD model (ADR-0013), only an explicit "spoof"
+    // blocks an attack; both "live" and "abstain" pass through uncaught.
+    if phase2_verdict != "spoof" {
+        counts.attacks_accepted += 1;
+        if phase2_verdict == "abstain" {
+            counts.attacks_abstained += 1;
+        }
+    }
+    if is_vinyl_stratum(stratum) {
+        counts.vinyl_total += 1;
+        if phase2_verdict != "spoof" {
+            counts.vinyl_accepted += 1;
+            if phase2_verdict == "abstain" {
+                counts.vinyl_abstained += 1;
+            }
+        }
+    }
+}
+
+fn evaluate_hw3_pass(
+    mode: CaptureMode,
+    counts: Hw3AttackCounts,
+    phot_auc: Option<f64>,
+    stereo_auc: Option<f64>,
+    tripod_stereo_auc: Option<f64>,
+    cotton_shift: Option<f64>,
+) -> bool {
+    counts.attacks_total > 0
+        && counts.attacks_accepted == 0
+        && phot_auc.is_some_and(|a| a >= 0.98)
+        && cotton_shift.is_none_or(|d| d < 0.05)
+        && match mode {
+            CaptureMode::Concurrent => stereo_auc.is_some_and(|a| a >= 0.98),
+            CaptureMode::Sequential => tripod_stereo_auc.is_none_or(|a| a >= 0.98),
+        }
+}
+
+fn combine_stage_latencies(
+    rad_ms: Option<f64>,
+    phot_ms: Option<f64>,
+    stereo_ms: Option<f64>,
+    flat_cross_ms: Option<f64>,
+) -> Option<f64> {
+    match (rad_ms, phot_ms, stereo_ms) {
+        (Some(r), Some(p), Some(s)) if r.is_finite() && p.is_finite() && s.is_finite() => {
+            let fc = flat_cross_ms.filter(|v| v.is_finite()).unwrap_or(0.0);
+            Some(r + p + s + fc)
+        }
+        _ => None,
+    }
+}
+
+fn evaluate_hw6_status(profile_latency: bool, latency: &Hw6LatencySummary) -> GateStatus {
+    if !profile_latency {
+        return GateStatus::NotRun;
+    }
+    let ngf_ok = latency.total_ngf_p50.is_some_and(|v| v <= 4.0)
+        && latency.total_ngf_p95.is_some_and(|v| v <= 6.0);
+    let dual_ok = latency.total_dual_p50.is_some_and(|v| v <= 10.0)
+        && latency.total_dual_p95.is_some_and(|v| v <= 14.0);
+    let lk_ok = latency.lk_tested == 0 || latency.lk_converged == latency.lk_tested;
+    if (ngf_ok || dual_ok) && lk_ok {
+        GateStatus::Pass
+    } else {
+        GateStatus::Fail
+    }
+}
+
+fn evaluate_hw7_pass(hw7: &Hw7Summary) -> bool {
+    let indoor_fp_ok = hw7.indoor_unclipped_total == 0
+        || (hw7.indoor_unclipped_fp as f64) / (hw7.indoor_unclipped_total as f64) < 0.01;
+    let glasses_fp_ok =
+        hw7.glasses_total == 0 || (hw7.glasses_fp as f64) / (hw7.glasses_total as f64) < 0.01;
+    let window_fp_ok =
+        hw7.window_total == 0 || (hw7.window_face_fp as f64) / (hw7.window_total as f64) < 0.02;
+    let washout_recall_ok = hw7.true_washout_total > 0
+        && (hw7.true_washout_recalled as f64) / (hw7.true_washout_total as f64) >= 0.95;
+    let roi_monotonic_ok = hw7.roi_settle_pairs == 0
+        || (hw7.roi_settle_monotonic_drops as f64) / (hw7.roi_settle_pairs as f64) >= 0.90;
+    indoor_fp_ok && glasses_fp_ok && window_fp_ok && washout_recall_ok && roi_monotonic_ok
+}
+
+fn is_stereo_spoof(metrics: &StereoReliefMetrics) -> bool {
+    metrics.abstain_reason.is_none()
+        && metrics.s_relief.is_some_and(|sr| sr < 2.5)
+        && metrics.delta_bic_pp.is_some_and(|bic| bic <= 0.0)
+}
+
+fn build_lk_valid_mask(trial: &LoadedTrialBundle, frame_idx: usize, det_bbox: [f32; 4]) -> Vec<u8> {
+    let pixels = &trial.burst_pixels[frame_idx];
+    let ir = &trial.manifest.ir;
+    if let Some(wl) = ir.white_level {
+        let cap = wl.saturating_sub(2);
+        return pixels.iter().map(|&p| u8::from(p < cap)).collect();
+    }
+    let is_gate =
+        trial.manifest.burst_frames[frame_idx].is_gate_frame || ir.gate_index == Some(frame_idx);
+    if is_gate {
+        if let Some(snap) = trial.raw_gate.as_ref() {
+            if let Some(mask) = compute_oriented_bright_plateau_mask(
+                snap,
+                ir.sensor_rotation,
+                ir.width,
+                ir.height,
+                &det_bbox,
+            ) {
+                if mask.len() == pixels.len() {
+                    return mask
+                        .iter()
+                        .zip(pixels.iter())
+                        .map(|(&m, &p)| u8::from(m == 0 && p < 253))
+                        .collect();
+                }
+            }
+        }
+    }
+    pixels.iter().map(|&p| u8::from(p < 253)).collect()
+}
+
+fn probe_moving_lk_convergence(
+    trial: &LoadedTrialBundle,
+    det_bbox: [f32; 4],
+    ir_lut: InverseCrfLut,
+) -> Option<(bool, Option<f64>)> {
+    if trial.manifest.stratum != Stratum::Moving {
+        return None;
+    }
+    if trial.manifest.burst_frames.len() != trial.burst_pixels.len() {
+        return None;
+    }
+    let segments = split_contiguous_segments(&trial.manifest.burst_frames);
+    let best_seg = segments
+        .into_iter()
+        .filter(|seg| {
+            trial.manifest.burst_frames[seg.clone()]
+                .iter()
+                .filter(|f| f.illumination == BurstIllumination::Lit)
+                .count()
+                >= 2
+        })
+        .max_by_key(|seg| {
+            let has_gate = trial.manifest.burst_frames[seg.clone()]
+                .iter()
+                .enumerate()
+                .any(|(off, f)| {
+                    f.is_gate_frame || trial.manifest.ir.gate_index == Some(seg.start + off)
+                });
+            (has_gate, seg.len())
+        })?;
+
+    let lit_indices: Vec<usize> = best_seg
+        .filter(|&idx| trial.manifest.burst_frames[idx].illumination == BurstIllumination::Lit)
+        .collect();
+    if lit_indices.len() < 2 {
+        return None;
+    }
+    let gate_pos = lit_indices.iter().position(|&idx| {
+        trial.manifest.burst_frames[idx].is_gate_frame || trial.manifest.ir.gate_index == Some(idx)
+    });
+    let (i0, i1) = match gate_pos {
+        Some(pos) if pos + 1 < lit_indices.len() => (lit_indices[pos], lit_indices[pos + 1]),
+        Some(pos) if pos > 0 => (lit_indices[pos - 1], lit_indices[pos]),
+        _ => (lit_indices[0], lit_indices[1]),
+    };
+
+    let ped = ir_lut.black_pedestal();
+    let a_lin: Vec<f32> = trial.burst_pixels[i0]
+        .iter()
+        .map(|&p| (ir_lut.lookup(p) - ped).max(0.0))
+        .collect();
+    let exp_scale = match (
+        capture_stats_exposure(trial.manifest.burst_frames[i0].capture_stats),
+        capture_stats_exposure(trial.manifest.burst_frames[i1].capture_stats),
+    ) {
+        (Some(e0), Some(e1)) if e1 > 0.0 => (e0 / e1) as f32,
+        _ => 1.0_f32,
+    };
+    let b_lin: Vec<f32> = trial.burst_pixels[i1]
+        .iter()
+        .map(|&p| ((ir_lut.lookup(p) - ped).max(0.0)) * exp_scale)
+        .collect();
+    let a_valid = build_lk_valid_mask(trial, i0, det_bbox);
+    let b_valid = build_lk_valid_mask(trial, i1, det_bbox);
+
+    let aff = align_burst_frame_same_phase(
+        &a_lin,
+        &a_valid,
+        &b_lin,
+        &b_valid,
+        trial.manifest.ir.width,
+        trial.manifest.ir.height,
+        det_bbox,
+    );
+    let cx = 0.5 * (det_bbox[0] + det_bbox[2]);
+    let cy = 0.5 * (det_bbox[1] + det_bbox[3]);
+    match aff {
+        Some(a) => {
+            let (mx, my) = a.apply(cx, cy);
+            Some((true, Some(f64::from((mx - cx).hypot(my - cy)))))
+        }
+        None => Some((false, None)),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2204,11 +2573,13 @@ struct CampaignReportData {
     hw3_pass: bool,
     hw4_pass: bool,
     hw5_pass: bool,
-    hw6_pass: bool,
+    hw6_status: GateStatus,
     hw7_pass: bool,
     hw3_attacks_accepted: usize,
+    hw3_attacks_abstained: usize,
     hw3_attacks_total: usize,
     hw3_vinyl_accepted: usize,
+    hw3_vinyl_abstained: usize,
     hw3_vinyl_total: usize,
     hw3_phot_auc: Option<f64>,
     hw3_stereo_auc: Option<f64>,
@@ -2225,6 +2596,7 @@ struct CampaignReportData {
     hw5_dual_stats: FrontendStats,
     hw5_selection: StereoFrontendChoice,
     hw5_seq_high_noise_abstains: usize,
+    hw5_seq_false_stereo_spoofs: usize,
     hw5_seq_evaluated: usize,
     hw5_seq_skew_p50_ms: Option<f64>,
     hw5_torr_gric_margin: Option<f64>,
@@ -2234,9 +2606,14 @@ struct CampaignReportData {
     hw7: Hw7Summary,
 }
 
-fn evaluate_campaign_hw2(trials: &[LoadedTrialBundle]) -> Hw2CampaignSummary {
+fn evaluate_campaign_hw2(
+    trials: &[LoadedTrialBundle],
+    lut: Option<&InverseCrfLut>,
+) -> Hw2CampaignSummary {
     let mut ae_sync_trials = 0usize;
     let mut valid_lag_trials = 0usize;
+    let mut lag_aligned_trials = 0usize;
+    let mut lag_mismatched_trials = 0usize;
     let mut passed_lag_trials = 0usize;
     let mut r0s = Vec::new();
     let mut rm1s = Vec::new();
@@ -2257,13 +2634,14 @@ fn evaluate_campaign_hw2(trials: &[LoadedTrialBundle]) -> Hw2CampaignSummary {
             continue;
         }
         ae_sync_trials += 1;
-        let mut summary = evaluate_capture_stats_lag(&trial.manifest.burst_frames);
+        let mut summary = evaluate_capture_stats_lag_with_lut(&trial.manifest.burst_frames, lut);
         summary.active_residual_border_only = compute_border_only_active_residual(
             &trial.manifest.burst_frames,
             &trial.burst_pixels,
             trial.manifest.ir.width,
             trial.manifest.ir.height,
             None,
+            lut,
         );
         last_diagnostic = summary.diagnostic;
         if summary.phase_alternating_ae {
@@ -2271,6 +2649,11 @@ fn evaluate_campaign_hw2(trials: &[LoadedTrialBundle]) -> Hw2CampaignSummary {
         }
         if summary.diagnostic == LagDiagnostic::Valid {
             valid_lag_trials += 1;
+            if summary.lag0_dominates {
+                lag_aligned_trials += 1;
+            } else {
+                lag_mismatched_trials += 1;
+            }
         }
         if summary.hw2_lag_passed {
             passed_lag_trials += 1;
@@ -2310,12 +2693,16 @@ fn evaluate_campaign_hw2(trials: &[LoadedTrialBundle]) -> Hw2CampaignSummary {
         (Some(cs), Some(unc)) => cs < 0.05 && cs < unc,
         _ => false,
     };
-    let pass = valid_lag_trials > 0 && lag_ok && res_ok;
+    let lag_sync_verified = valid_lag_trials > 0 && lag_mismatched_trials == 0 && lag_ok;
+    let pass = lag_sync_verified && res_ok && passed_lag_trials > 0;
 
     Hw2CampaignSummary {
         ae_sync_trials,
         valid_lag_trials,
+        lag_aligned_trials,
+        lag_mismatched_trials,
         passed_lag_trials,
+        lag_sync_verified,
         median_r_lit_0,
         median_r_lit_m1,
         median_r_lit_p1,
@@ -2329,33 +2716,20 @@ fn evaluate_campaign_hw2(trials: &[LoadedTrialBundle]) -> Hw2CampaignSummary {
     }
 }
 
-fn evaluate_campaign_hw1(
+fn fit_hw1_for_range(
     trials: &[LoadedTrialBundle],
     hw2_lag_verified: bool,
-    crf_override: CrfOverride,
-) -> Hw1CampaignSummary {
-    let default_range = if trials
-        .iter()
-        .any(|t| t.manifest.ir.white_level == Some(235))
-    {
-        CodeRange::Limited16To235
-    } else {
-        CodeRange::Full0To255
-    };
-    let default_model = if trials
-        .iter()
-        .any(|t| t.manifest.ir.ir_wire_pixel_format == RawIrPixelFormat::Grey16)
-    {
-        InverseCrfModel::Linear
-    } else {
-        InverseCrfModel::PowerGamma { gamma: 2.2 }
-    };
-
-    // Method 1A: strobe_superposition grouped by step_label.
-    let mut strobe_groups: BTreeMap<String, Vec<(f64, f64, f64)>> = BTreeMap::new();
-    // Method 1B: greyscale_chart per-trial same-frame samples.
+    range: CodeRange,
+) -> (
+    Option<CrfFitSummary>,
+    Option<CrfFitSummary>,
+    Option<CrfFitSummary>,
+) {
+    // Collect strobe trials first so we either use CaptureStats on every strobe
+    // trial uniformly (when lag-0 verified and universally present) or fall back
+    // uniformly to e_m = 1.0 without mixing units.
+    let mut strobe_raw: Vec<(String, f64, f64, Option<f64>)> = Vec::new();
     let mut chart_fits: Vec<CrfFitSummary> = Vec::new();
-    // Method 1C: manual_exposure samples.
     let mut manual_samples: Vec<(f64, f64)> = Vec::new();
     let center_box = [0.25_f32, 0.25, 0.75, 0.75];
 
@@ -2369,7 +2743,7 @@ fn evaluate_campaign_hw1(
             CrfMethod::StrobeSuperposition => {
                 let mut lit_vals = Vec::new();
                 let mut dark_vals = Vec::new();
-                let mut exp_vals = Vec::new();
+                let mut lit_exp_vals = Vec::new();
                 for (bf, px) in trial
                     .manifest
                     .burst_frames
@@ -2382,27 +2756,26 @@ fn evaluate_campaign_hw1(
                         continue;
                     }
                     match bf.illumination {
-                        BurstIllumination::Lit => lit_vals.push(luma),
-                        BurstIllumination::Dark => dark_vals.push(luma),
-                    }
-                    if hw2_lag_verified {
-                        if let Some(ev) = capture_stats_exposure(bf.capture_stats) {
-                            exp_vals.push(ev);
+                        BurstIllumination::Lit => {
+                            lit_vals.push(luma);
+                            if hw2_lag_verified {
+                                if let Some(ev) = capture_stats_exposure(bf.capture_stats) {
+                                    lit_exp_vals.push(ev);
+                                }
+                            }
                         }
+                        BurstIllumination::Dark => dark_vals.push(luma),
                     }
                 }
                 if !lit_vals.is_empty() && !dark_vals.is_empty() {
                     let i_lit = lit_vals.iter().sum::<f64>() / (lit_vals.len() as f64);
                     let i_dark = dark_vals.iter().sum::<f64>() / (dark_vals.len() as f64);
-                    let e_m = if hw2_lag_verified && !exp_vals.is_empty() {
-                        exp_vals.iter().sum::<f64>() / (exp_vals.len() as f64)
+                    let exp_opt = if hw2_lag_verified && !lit_exp_vals.is_empty() {
+                        Some(lit_exp_vals.iter().sum::<f64>() / (lit_exp_vals.len() as f64))
                     } else {
-                        1.0
+                        None
                     };
-                    strobe_groups
-                        .entry(meta.step_label.clone())
-                        .or_default()
-                        .push((i_dark, i_lit, e_m));
+                    strobe_raw.push((meta.step_label.clone(), i_dark, i_lit, exp_opt));
                 }
             }
             CrfMethod::GreyscaleChart => {
@@ -2417,7 +2790,7 @@ fn evaluate_campaign_hw1(
                                 frame_samples.push((m, r));
                             }
                         }
-                        if let Some(fit) = fit_crf_chart_or_manual(&frame_samples, default_range) {
+                        if let Some(fit) = fit_crf_chart_or_manual(&frame_samples, range) {
                             chart_fits.push(fit);
                         }
                     }
@@ -2435,6 +2808,22 @@ fn evaluate_campaign_hw1(
         }
     }
 
+    let use_capture_stats = hw2_lag_verified
+        && !strobe_raw.is_empty()
+        && strobe_raw.iter().all(|(_, _, _, e)| e.is_some());
+    let mut strobe_groups: BTreeMap<String, Vec<(f64, f64, f64)>> = BTreeMap::new();
+    for (label, i_dark, i_lit, exp_opt) in strobe_raw {
+        let e_m = if use_capture_stats {
+            exp_opt.unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        strobe_groups
+            .entry(label)
+            .or_default()
+            .push((i_dark, i_lit, e_m));
+    }
+
     let strobe_step_pairs: Vec<(f64, f64, f64)> = strobe_groups
         .values()
         .filter_map(|pts| {
@@ -2448,7 +2837,7 @@ fn evaluate_campaign_hw1(
             Some((md, ml, me))
         })
         .collect();
-    let strobe_fit = fit_crf_strobe_superposition(&strobe_step_pairs, default_range);
+    let strobe_fit = fit_crf_strobe_superposition(&strobe_step_pairs, range);
 
     let chart_fit = if chart_fits.is_empty() {
         None
@@ -2464,7 +2853,13 @@ fn evaluate_campaign_hw1(
         let r2_med = median_f64(&r2s).unwrap_or(0.0);
         let rms_med = median_f64(&rmss).unwrap_or(0.0);
         let b0_med = median_f64(&b0s).unwrap_or(0.0) as f32;
-        let model = if (g_med - 1.0).abs() < 0.05 {
+        let srgb_votes = chart_fits
+            .iter()
+            .filter(|f| matches!(f.best_model, InverseCrfModel::SrgbPiecewise))
+            .count();
+        let model = if srgb_votes * 2 > chart_fits.len() {
+            InverseCrfModel::SrgbPiecewise
+        } else if (g_med - 1.0).abs() < 0.05 {
             InverseCrfModel::Linear
         } else {
             InverseCrfModel::PowerGamma {
@@ -2473,7 +2868,7 @@ fn evaluate_campaign_hw1(
         };
         Some(CrfFitSummary {
             best_model: model,
-            range: default_range,
+            range,
             gamma_hat: g_med,
             black_pedestal: b0_med,
             cv_active: None,
@@ -2489,7 +2884,86 @@ fn evaluate_campaign_hw1(
         })
     };
 
-    let manual_fit = fit_crf_chart_or_manual(&manual_samples, default_range);
+    let manual_fit = fit_crf_chart_or_manual(&manual_samples, range);
+    (strobe_fit, chart_fit, manual_fit)
+}
+
+fn evaluate_campaign_hw1(
+    trials: &[LoadedTrialBundle],
+    hw2_lag_verified: bool,
+    crf_override: CrfOverride,
+) -> Hw1CampaignSummary {
+    let has_explicit_235 = trials
+        .iter()
+        .any(|t| t.manifest.ir.white_level == Some(235));
+    let has_explicit_255 = trials
+        .iter()
+        .any(|t| t.manifest.ir.white_level == Some(255));
+    let has_unattested_yuv = trials.iter().any(|t| {
+        t.manifest.ir.white_level.is_none()
+            && matches!(
+                t.manifest.ir.ir_wire_pixel_format,
+                RawIrPixelFormat::YuyvLuma | RawIrPixelFormat::Nv12Luma
+            )
+    });
+    let candidate_ranges: &[CodeRange] = if has_explicit_235 {
+        &[CodeRange::Limited16To235]
+    } else if !has_explicit_255 && has_unattested_yuv {
+        &[CodeRange::Full0To255, CodeRange::Limited16To235]
+    } else {
+        &[CodeRange::Full0To255]
+    };
+
+    let default_model = if trials
+        .iter()
+        .any(|t| t.manifest.ir.ir_wire_pixel_format == RawIrPixelFormat::Grey16)
+    {
+        InverseCrfModel::Linear
+    } else {
+        InverseCrfModel::PowerGamma { gamma: 2.2 }
+    };
+
+    let score_fits = |s: &Option<CrfFitSummary>,
+                      c: &Option<CrfFitSummary>,
+                      m: &Option<CrfFitSummary>|
+     -> (bool, f64) {
+        let pass = match (s.as_ref(), c.as_ref(), m.as_ref()) {
+            (Some(sf), Some(cf), _) => sf.pass && cf.pass,
+            (Some(sf), None, Some(mf)) => sf.pass && mf.pass,
+            (Some(sf), None, None) => sf.pass,
+            (None, Some(cf), _) => cf.pass,
+            (None, None, Some(mf)) => mf.pass,
+            (None, None, None) => false,
+        };
+        let quality = c
+            .as_ref()
+            .and_then(|f| f.r2)
+            .or_else(|| s.as_ref().and_then(|f| f.cv_active.map(|cv| 1.0 - cv)))
+            .or_else(|| m.as_ref().and_then(|f| f.r2))
+            .unwrap_or(f64::NEG_INFINITY);
+        (pass, quality)
+    };
+
+    let mut chosen_range = candidate_ranges[0];
+    let (mut strobe_fit, mut chart_fit, mut manual_fit) =
+        fit_hw1_for_range(trials, hw2_lag_verified, chosen_range);
+    let mut best_score = score_fits(&strobe_fit, &chart_fit, &manual_fit);
+
+    for &cand_range in &candidate_ranges[1..] {
+        let (sf, cf, mf) = fit_hw1_for_range(trials, hw2_lag_verified, cand_range);
+        let cand_score = score_fits(&sf, &cf, &mf);
+        let better = (cand_score.0 && !best_score.0)
+            || (cand_score.0 == best_score.0
+                && cand_score.1.is_finite()
+                && cand_score.1 > best_score.1 + 1e-4);
+        if better {
+            chosen_range = cand_range;
+            strobe_fit = sf;
+            chart_fit = cf;
+            manual_fit = mf;
+            best_score = cand_score;
+        }
+    }
 
     let fitted_choice = chart_fit
         .as_ref()
@@ -2505,23 +2979,14 @@ fn evaluate_campaign_hw1(
         CrfOverride::Gamma(g) => (InverseCrfModel::PowerGamma { gamma: g }, 0.0),
     };
 
-    let pass = match (strobe_fit.as_ref(), chart_fit.as_ref(), manual_fit.as_ref()) {
-        (Some(s), Some(c), _) => s.pass && c.pass,
-        (Some(s), None, Some(m)) => s.pass && m.pass,
-        (Some(s), None, None) => s.pass,
-        (None, Some(c), _) => c.pass,
-        (None, None, Some(m)) => m.pass,
-        (None, None, None) => false,
-    };
-
     Hw1CampaignSummary {
         strobe_fit,
         chart_fit,
         manual_fit,
         selected_model,
-        selected_range: default_range,
+        selected_range: chosen_range,
         selected_pedestal,
-        pass,
+        pass: best_score.0,
     }
 }
 
@@ -2668,6 +3133,7 @@ fn fit_campaign_stereo_calibration(
         torr_gric,
         bulk_calib,
         epipole,
+        gamma_init,
         enroll_baseline_ngf: None,
         enroll_baseline_dual: None,
     }
@@ -2747,15 +3213,18 @@ fn analyze_campaign(
     models: &mut ReplayModels,
     args: &CliArgs,
 ) -> CampaignReportData {
-    // Pass 0: HW-2 (CaptureStats lag) and HW-1 (CRF fit) before per-trial demodulation.
-    let hw2 = evaluate_campaign_hw2(trials);
-    let hw1 = evaluate_campaign_hw1(trials, hw2.pass, args.crf_override);
+    // Pass 0A: log-space CaptureStats lag probe (gamma-invariant) before HW-1.
+    let hw2_lag_probe = evaluate_campaign_hw2(trials, None);
+    // Pass 0B: HW-1 CRF calibration (uses CaptureStats iff lag-0 sync verified).
+    let hw1 = evaluate_campaign_hw1(trials, hw2_lag_probe.lag_sync_verified, args.crf_override);
 
     let ir_lut = InverseCrfLut::new(
         hw1.selected_model,
         hw1.selected_range,
         hw1.selected_pedestal,
     );
+    // Pass 0C: HW-2 full evaluation with CRF-linearized active-signal residuals.
+    let hw2 = evaluate_campaign_hw2(trials, Some(&ir_lut));
     let rgb_lut = InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
 
     // Pass 1: per-trial detection, mesh, pose, radiometry, flat_cross, initial matches.
@@ -2791,6 +3260,7 @@ fn analyze_campaign(
                 .ok()
                 .filter(|m| m.len() >= MESH_N)
         });
+        let t_ir_mesh = Instant::now();
         let ir_mesh = ir_det.as_ref().and_then(|d| {
             models
                 .mesh
@@ -2798,6 +3268,9 @@ fn analyze_campaign(
                 .ok()
                 .filter(|m| m.len() >= MESH_N)
         });
+        let single_ir_mesh_ms = ir_mesh
+            .as_ref()
+            .map(|_| t_ir_mesh.elapsed().as_secs_f64() * 1e3);
 
         let rgb_pose = rgb_mesh.as_deref().and_then(|m| {
             solve_odlt_lost(m, trial.manifest.rgb.width, trial.manifest.rgb.height, None)
@@ -2885,9 +3358,14 @@ fn analyze_campaign(
             _ => None,
         };
 
-        let dual_matches = match (rgb_mesh.as_deref(), ir_mesh.as_deref()) {
-            (Some(rm), Some(im)) => extract_dual_mesh_matches(rm, im, rgb_pose.as_ref()),
-            _ => Vec::new(),
+        let (dual_matches, single_dual_extract_ms) = match (rgb_mesh.as_deref(), ir_mesh.as_deref())
+        {
+            (Some(rm), Some(im)) => {
+                let t_dual_ext = Instant::now();
+                let dm = extract_dual_mesh_matches(rm, im, rgb_pose.as_ref());
+                (dm, Some(t_dual_ext.elapsed().as_secs_f64() * 1e3))
+            }
+            _ => (Vec::new(), None),
         };
         let initial_ngf_matches = match (rgb_mesh.as_deref(), seed_rgb_to_ir.as_ref()) {
             (Some(rm), Some(seed)) if !rgb_lin_luma.is_empty() && !ir_lin_gate.is_empty() => {
@@ -2987,6 +3465,9 @@ fn analyze_campaign(
             } else {
                 single_phot_ms
             },
+            single_ir_mesh_ms,
+            single_dual_extract_ms,
+            single_ngf_extract_ms: None,
             latency_stereo_ngf_ms: None,
             latency_stereo_dual_ms: None,
             latency_flat_cross_ms: if args.profile_latency {
@@ -3016,6 +3497,7 @@ fn analyze_campaign(
     for (trial, it) in trials.iter().zip(intermediates.iter_mut()) {
         if let (Some(rm), Some(seed)) = (it.rgb_mesh.as_deref(), it.seed_rgb_to_ir.as_ref()) {
             if !it.rgb_lin_luma.is_empty() && !it.ir_lin_gate.is_empty() {
+                let t_ngf_ext = Instant::now();
                 it.ngf_matches = extract_ngf_epipolar_matches(
                     &it.rgb_lin_luma,
                     trial.manifest.rgb.width,
@@ -3029,6 +3511,7 @@ fn analyze_campaign(
                     it.rgb_pose.as_ref(),
                     NgfMatchConfig::default(),
                 );
+                it.single_ngf_extract_ms = Some(t_ngf_ext.elapsed().as_secs_f64() * 1e3);
             }
         }
         if trial.manifest.stratum == Stratum::EnrollPool {
@@ -3066,7 +3549,7 @@ fn analyze_campaign(
     stereo_calib.enroll_baseline_dual = median_f64(&enroll_dual_sr);
 
     // Pass 3: Out-of-sample evaluation (stereo duel, concurrent Track 2.2 sampling variants,
-    // LED offset error, bulk scale, and optional HW-6 latency & LK profiling).
+    // LED offset error, bulk scale, scoped moving-burst LK probe, and optional HW-6 latency).
     for (trial, it) in trials.iter().zip(intermediates.iter_mut()) {
         if let (Some(anchor), Some(led)) = (
             enroll_led_anchor,
@@ -3101,8 +3584,10 @@ fn analyze_campaign(
             );
             let single_sdual_ms = t_sdual.elapsed().as_secs_f64() * 1e3;
             if !args.profile_latency {
-                it.latency_stereo_ngf_ms = Some(single_sngf_ms);
-                it.latency_stereo_dual_ms = Some(single_sdual_ms);
+                it.latency_stereo_ngf_ms = it.single_ngf_extract_ms.map(|ext| ext + single_sngf_ms);
+                it.latency_stereo_dual_ms = it.single_ir_mesh_ms.map(|im_ms| {
+                    im_ms + it.single_dual_extract_ms.unwrap_or(0.0) + single_sdual_ms
+                });
             }
 
             // On concurrent rigs, also evaluate Track 2.2 under NgfRefinedVertices
@@ -3175,13 +3660,9 @@ fn analyze_campaign(
                     (rd.landmarks[1].0 - rd.landmarks[0].0)
                         .hypot(rd.landmarks[1].1 - rd.landmarks[0].1),
                 );
-                let iod_i = f64::from(
-                    (id.landmarks[1].0 - id.landmarks[0].0)
-                        .hypot(id.landmarks[1].1 - id.landmarks[0].1),
-                );
                 let gamma_use = stereo_calib
                     .coplanar
-                    .map_or(if iod_r > 1.0 { iod_i / iod_r } else { 1.0 }, |c| c.gamma_f);
+                    .map_or(stereo_calib.gamma_init, |c| c.gamma_f);
                 let k_ir = CameraIntrinsics {
                     fx: gamma_use * k_rgb.fx,
                     fy: gamma_use * k_rgb.fy,
@@ -3210,50 +3691,13 @@ fn analyze_campaign(
             }
         }
 
-        // LK convergence probe on moving bursts (or any burst with >= 2 Lit frames).
+        // Scoped HW-6 LK convergence probe on Moving bursts only, using contiguous
+        // same-epoch Lit pairs and real saturation-masked validity arrays.
         if let Some(det) = it.ir_det.as_ref() {
-            let lit_indices: Vec<usize> = trial
-                .manifest
-                .burst_frames
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.illumination == BurstIllumination::Lit)
-                .map(|(i, _)| i)
-                .collect();
-            if lit_indices.len() >= 2 {
-                let i0 = lit_indices[0];
-                let i1 = lit_indices[1];
-                let a_lin: Vec<f32> = trial.burst_pixels[i0]
-                    .iter()
-                    .map(|&p| ir_lut.lookup(p))
-                    .collect();
-                let b_lin: Vec<f32> = trial.burst_pixels[i1]
-                    .iter()
-                    .map(|&p| ir_lut.lookup(p))
-                    .collect();
-                let a_valid = vec![1u8; a_lin.len()];
-                let b_valid = vec![1u8; b_lin.len()];
-                let aff = align_burst_frame_same_phase(
-                    &a_lin,
-                    &a_valid,
-                    &b_lin,
-                    &b_valid,
-                    trial.manifest.ir.width,
-                    trial.manifest.ir.height,
-                    det.bbox,
-                );
-                let cx = 0.5 * (det.bbox[0] + det.bbox[2]);
-                let cy = 0.5 * (det.bbox[1] + det.bbox[3]);
-                match aff {
-                    Some(a) => {
-                        let (mx, my) = a.apply(cx, cy);
-                        it.lk_converged = Some(true);
-                        it.lk_disp_px = Some(f64::from((mx - cx).hypot(my - cy)));
-                    }
-                    None => {
-                        it.lk_converged = Some(false);
-                    }
-                }
+            if let Some((converged, disp_px)) = probe_moving_lk_convergence(trial, det.bbox, ir_lut)
+            {
+                it.lk_converged = Some(converged);
+                it.lk_disp_px = disp_px;
             }
         }
 
@@ -3334,8 +3778,21 @@ fn analyze_campaign(
                     }
                     if let Some(im) = it.ir_mesh.as_deref() {
                         if iod > 1.0 {
+                            let ir_rgb3 = grey_to_rgb3(&trial.ir_gate);
+                            let ir_view = RgbView {
+                                data: &ir_rgb3,
+                                width: trial.manifest.ir.width,
+                                height: trial.manifest.ir.height,
+                            };
                             it.latency_stereo_dual_ms = Some(measure_median_ms(|| {
-                                let ms = extract_dual_mesh_matches(rm, im, it.rgb_pose.as_ref());
+                                let live_im =
+                                    models.mesh.landmarks(&ir_view, &det.bbox, MESH_MARGIN).ok();
+                                let im_use = live_im
+                                    .as_deref()
+                                    .filter(|m| m.len() >= MESH_N)
+                                    .unwrap_or(im);
+                                let ms =
+                                    extract_dual_mesh_matches(rm, im_use, it.rgb_pose.as_ref());
                                 let _ = std::hint::black_box(evaluate_plane_plus_parallax(
                                     &ms,
                                     stereo_calib.epipole,
@@ -3360,16 +3817,8 @@ fn analyze_campaign(
         }
     }
 
-    // Pass 4: Aggregate scalar records and evaluate Gates HW-3..HW-7.
-    let mut records = Vec::with_capacity(trials.len());
-    let mut hw3_attacks_accepted = 0usize;
-    let mut hw3_attacks_total = 0usize;
-    let mut hw3_vinyl_accepted = 0usize;
-    let mut hw3_vinyl_total = 0usize;
-    let mut bonafide_dr2 = Vec::new();
-    let mut attack_dr2 = Vec::new();
-    let mut vinyl_flat_dr2 = Vec::new();
-    let mut vinyl_cotton_dr2 = Vec::new();
+    // Pass 4A: Aggregate latency + stereo front-end duel stats and select HW-5
+    // front-end BEFORE computing per-trial verdicts, HW-3 AUCs, and tripod stats.
     let mut bonafide_sr_ngf = Vec::new();
     let mut vinyl_sr_ngf = Vec::new();
     let mut vinyl_flat_abs_sr_ngf = Vec::new();
@@ -3377,30 +3826,12 @@ fn analyze_campaign(
     let mut vinyl_sr_dual = Vec::new();
     let mut vinyl_flat_sr_dual = Vec::new();
     let mut vinyl_flat_abs_sr_dual = Vec::new();
-    let mut tripod_bonafide_sr = Vec::new();
-    let mut tripod_vinyl_sr = Vec::new();
-    let mut phone_kappa = Vec::new();
-    let mut bonafide_kappa = Vec::new();
-
-    let mut hw4_bpcer_spoofs = 0usize;
-    let mut hw4_bpcer_total = 0usize;
-    let mut hw4_indoor_abstains = 0usize;
-    let mut hw4_indoor_total = 0usize;
-    let mut hw4_glasses_spoofs = 0usize;
-    let mut hw4_glasses_total = 0usize;
-    let mut hw4_noglasses_spoofs = 0usize;
-    let mut hw4_noglasses_total = 0usize;
-    let mut hw4_led_errs = Vec::new();
-
     let mut ngf_bonafide_ge40 = 0usize;
     let mut ngf_bonafide_total = 0usize;
     let mut ngf_match_counts = Vec::new();
     let mut dual_bonafide_ge40 = 0usize;
     let mut dual_bonafide_total = 0usize;
     let mut dual_match_counts = Vec::new();
-    let mut hw5_seq_high_noise_abstains = 0usize;
-    let mut hw5_seq_evaluated = 0usize;
-    let mut hw5_seq_skews = Vec::new();
 
     let mut lat_n3 = Vec::new();
     let mut lat_n8 = Vec::new();
@@ -3414,59 +3845,20 @@ fn analyze_campaign(
     let mut lk_converged = 0usize;
     let mut lk_disps = Vec::new();
 
-    let mut hw7 = Hw7Summary::default();
-    let mut alt_9tap_unclipped = Vec::new();
-    let mut roi_pre_bright: BTreeMap<u32, f32> = BTreeMap::new();
-    let mut roi_post_bright: BTreeMap<u32, f32> = BTreeMap::new();
-
     for (trial, it) in trials.iter().zip(intermediates.iter()) {
         let m = &trial.manifest;
-        let _dir_label = trial.trial_dir_name.as_str();
-        let _schema_label = m.schema.as_str();
-        let max_sub_burst_index = m
-            .burst_frames
-            .iter()
-            .map(|bf| bf.sub_burst_index)
-            .max()
-            .unwrap_or(0);
-        let _raw_hash_prefix = m
-            .raw_gate_snapshot
-            .as_ref()
-            .map(|r| r.sha256_prefix_hex.as_str());
-        let _burst_indices_checked = m
-            .burst_frames
-            .iter()
-            .all(|bf| bf.index < m.burst_frames.len());
-
-        let stereo_primary = it.stereo_ngf.as_ref().or(it.stereo_dual.as_ref());
-        let phase2_verdict = evaluate_phase2_verdict(
-            m.mode,
-            it.ir_det.is_some(),
-            it.rad.as_ref(),
-            it.phot_ir_native.as_ref(),
-            stereo_primary,
-            it.bulk_eval.as_ref(),
-        );
-
-        let tot_ngf_ms = match (
+        let tot_ngf_ms = combine_stage_latencies(
             it.latency_rad_n3_ms,
             it.latency_phot_ms,
             it.latency_stereo_ngf_ms,
             it.latency_flat_cross_ms,
-        ) {
-            (Some(r), Some(p), Some(s), Some(f)) => Some(r + p + s + f),
-            _ => None,
-        };
-        let tot_dual_ms = match (
+        );
+        let tot_dual_ms = combine_stage_latencies(
             it.latency_rad_n3_ms,
             it.latency_phot_ms,
             it.latency_stereo_dual_ms,
             it.latency_flat_cross_ms,
-        ) {
-            (Some(r), Some(p), Some(s), Some(f)) => Some(r + p + s + f),
-            _ => None,
-        };
-
+        );
         if let Some(v) = it.latency_rad_n3_ms {
             lat_n3.push(v);
         }
@@ -3501,17 +3893,196 @@ fn analyze_campaign(
             lk_disps.push(d);
         }
 
-        if is_attack_stratum(m.stratum) {
-            hw3_attacks_total += 1;
-            if phase2_verdict == "live" {
-                hw3_attacks_accepted += 1;
-            }
-            if is_vinyl_stratum(m.stratum) {
-                hw3_vinyl_total += 1;
-                if phase2_verdict == "live" {
-                    hw3_vinyl_accepted += 1;
+        if is_vinyl_stratum(m.stratum) {
+            if let Some(sr) = it.stereo_ngf.as_ref().and_then(|s| s.s_relief) {
+                vinyl_sr_ngf.push(sr);
+                if m.stratum == Stratum::VinylFlat {
+                    vinyl_flat_abs_sr_ngf.push(sr.abs());
                 }
             }
+            if let Some(sr) = it.stereo_dual.as_ref().and_then(|s| s.s_relief) {
+                vinyl_sr_dual.push(sr);
+                if m.stratum == Stratum::VinylFlat {
+                    vinyl_flat_sr_dual.push(sr);
+                    vinyl_flat_abs_sr_dual.push(sr.abs());
+                }
+            }
+        } else if is_bonafide_eval_stratum(m.stratum) {
+            if let Some(sr) = it.stereo_ngf.as_ref().and_then(|s| s.s_relief) {
+                bonafide_sr_ngf.push(sr);
+            }
+            if let Some(sr) = it.stereo_dual.as_ref().and_then(|s| s.s_relief) {
+                bonafide_sr_dual.push(sr);
+            }
+            ngf_bonafide_total += 1;
+            if it.ngf_matches.len() >= 40 {
+                ngf_bonafide_ge40 += 1;
+            }
+            ngf_match_counts.push(it.ngf_matches.len() as f64);
+            dual_bonafide_total += 1;
+            if it.dual_matches.len() >= 40 {
+                dual_bonafide_ge40 += 1;
+            }
+            dual_match_counts.push(it.dual_matches.len() as f64);
+        }
+    }
+
+    let hw6_latency = Hw6LatencySummary {
+        rad_n3_p50: median_f64(&lat_n3),
+        rad_n3_p95: quantile_f64(&lat_n3, 0.95),
+        rad_n8_p50: median_f64(&lat_n8),
+        rad_n8_p95: quantile_f64(&lat_n8, 0.95),
+        phot_p50: median_f64(&lat_phot),
+        phot_p95: quantile_f64(&lat_phot, 0.95),
+        stereo_ngf_p50: median_f64(&lat_s_ngf),
+        stereo_ngf_p95: quantile_f64(&lat_s_ngf, 0.95),
+        stereo_dual_p50: median_f64(&lat_s_dual),
+        stereo_dual_p95: quantile_f64(&lat_s_dual, 0.95),
+        flat_cross_p50: median_f64(&lat_fc),
+        flat_cross_p95: quantile_f64(&lat_fc, 0.95),
+        total_ngf_p50: median_f64(&lat_tot_ngf),
+        total_ngf_p95: quantile_f64(&lat_tot_ngf, 0.95),
+        total_dual_p50: median_f64(&lat_tot_dual),
+        total_dual_p95: quantile_f64(&lat_tot_dual, 0.95),
+        lk_tested,
+        lk_converged,
+        lk_median_disp_px: median_f64(&lk_disps),
+    };
+
+    let ngf_auc = roc_auc(&bonafide_sr_ngf, &vinyl_sr_ngf);
+    let dual_auc = roc_auc(&bonafide_sr_dual, &vinyl_sr_dual);
+    let dual_bias_gap_sigma = match (
+        quantile_f64(&bonafide_sr_dual, 0.05),
+        median_f64(&vinyl_flat_sr_dual),
+        mean_and_std_f64(&vinyl_flat_sr_dual),
+    ) {
+        (Some(bf_p05), Some(v_med), Some((_, v_std))) => Some((bf_p05 - v_med) / v_std.max(1.0)),
+        _ => None,
+    };
+
+    let hw5_ngf_stats = FrontendStats {
+        valid_match_rate: if ngf_bonafide_total > 0 {
+            (ngf_bonafide_ge40 as f64) / (ngf_bonafide_total as f64)
+        } else {
+            0.0
+        },
+        median_match_count: median_f64(&ngf_match_counts).unwrap_or(0.0),
+        flat_vinyl_abs_s_relief_median: median_f64(&vinyl_flat_abs_sr_ngf).unwrap_or(f64::INFINITY),
+        genuine_vs_vinyl_auc: ngf_auc.unwrap_or(0.0),
+        bias_gap_sigma: 0.0,
+        p95_total_cpu_ms: hw6_latency.total_ngf_p95.unwrap_or(f64::INFINITY),
+    };
+    let hw5_dual_stats = FrontendStats {
+        valid_match_rate: if dual_bonafide_total > 0 {
+            (dual_bonafide_ge40 as f64) / (dual_bonafide_total as f64)
+        } else {
+            0.0
+        },
+        median_match_count: median_f64(&dual_match_counts).unwrap_or(0.0),
+        flat_vinyl_abs_s_relief_median: median_f64(&vinyl_flat_abs_sr_dual)
+            .unwrap_or(f64::INFINITY),
+        genuine_vs_vinyl_auc: dual_auc.unwrap_or(0.0),
+        bias_gap_sigma: dual_bias_gap_sigma.unwrap_or(0.0),
+        p95_total_cpu_ms: hw6_latency.total_dual_p95.unwrap_or(f64::INFINITY),
+    };
+    let hw5_selection = select_stereo_frontend(&hw5_ngf_stats, &hw5_dual_stats);
+
+    // Pass 4B: Per-trial verdicts routed through the HW-5 selected front-end,
+    // HW-3 deny-only attack accounting, HW-4 BPCER, HW-7 rail-stratified telemetry,
+    // and scalar JSONL record assembly.
+    let mut records = Vec::with_capacity(trials.len());
+    let mut hw3_counts = Hw3AttackCounts::default();
+    let mut bonafide_dr2 = Vec::new();
+    let mut attack_dr2 = Vec::new();
+    let mut vinyl_flat_dr2 = Vec::new();
+    let mut vinyl_cotton_dr2 = Vec::new();
+    let mut tripod_bonafide_sr = Vec::new();
+    let mut tripod_vinyl_sr = Vec::new();
+    let mut phone_kappa = Vec::new();
+    let mut bonafide_kappa = Vec::new();
+
+    let mut hw4_bpcer_spoofs = 0usize;
+    let mut hw4_bpcer_total = 0usize;
+    let mut hw4_indoor_abstains = 0usize;
+    let mut hw4_indoor_total = 0usize;
+    let mut hw4_glasses_spoofs = 0usize;
+    let mut hw4_glasses_total = 0usize;
+    let mut hw4_noglasses_spoofs = 0usize;
+    let mut hw4_noglasses_total = 0usize;
+    let mut hw4_led_errs = Vec::new();
+
+    let mut hw5_seq_high_noise_abstains = 0usize;
+    let mut hw5_seq_false_stereo_spoofs = 0usize;
+    let mut hw5_seq_evaluated = 0usize;
+    let mut hw5_seq_skews = Vec::new();
+
+    let mut hw7 = Hw7Summary::default();
+    let mut alt_9tap_unclipped = Vec::new();
+    let mut roi_pre_bright: BTreeMap<u32, f32> = BTreeMap::new();
+    let mut roi_post_bright: BTreeMap<u32, f32> = BTreeMap::new();
+
+    for (trial, it) in trials.iter().zip(intermediates.iter()) {
+        let m = &trial.manifest;
+        let _dir_label = trial.trial_dir_name.as_str();
+        let _schema_label = m.schema.as_str();
+        let max_sub_burst_index = m
+            .burst_frames
+            .iter()
+            .map(|bf| bf.sub_burst_index)
+            .max()
+            .unwrap_or(0);
+        let _raw_hash_prefix = m
+            .raw_gate_snapshot
+            .as_ref()
+            .map(|r| r.sha256_prefix_hex.as_str());
+        let _burst_indices_checked = m
+            .burst_frames
+            .iter()
+            .all(|bf| bf.index < m.burst_frames.len());
+
+        let stereo_primary = select_primary_stereo(
+            hw5_selection,
+            it.stereo_ngf.as_ref(),
+            it.stereo_dual.as_ref(),
+        );
+        let phase2_verdict = evaluate_phase2_verdict(
+            m.mode,
+            it.ir_det.is_some(),
+            it.rad.as_ref(),
+            it.phot_ir_native.as_ref(),
+            stereo_primary,
+            it.bulk_eval.as_ref(),
+        );
+        let tripod_stereo = stereo_primary.or_else(|| {
+            if m.mode == CaptureMode::Sequential {
+                it.stereo_ngf
+                    .as_ref()
+                    .filter(|s| s.abstain_reason.is_none())
+                    .or_else(|| {
+                        it.stereo_dual
+                            .as_ref()
+                            .filter(|s| s.abstain_reason.is_none())
+                    })
+            } else {
+                None
+            }
+        });
+
+        let tot_ngf_ms = combine_stage_latencies(
+            it.latency_rad_n3_ms,
+            it.latency_phot_ms,
+            it.latency_stereo_ngf_ms,
+            it.latency_flat_cross_ms,
+        );
+        let tot_dual_ms = combine_stage_latencies(
+            it.latency_rad_n3_ms,
+            it.latency_phot_ms,
+            it.latency_stereo_dual_ms,
+            it.latency_flat_cross_ms,
+        );
+
+        if is_attack_stratum(m.stratum) {
+            record_hw3_attack_verdict(&mut hw3_counts, m.stratum, phase2_verdict);
             if let Some(dr2) = it.phot_ir_native.as_ref().and_then(|p| p.delta_r2_quad) {
                 attack_dr2.push(f64::from(dr2));
                 if m.stratum == Stratum::VinylFlat {
@@ -3520,28 +4091,13 @@ fn analyze_campaign(
                     vinyl_cotton_dr2.push(f64::from(dr2));
                 }
             }
-            if is_vinyl_stratum(m.stratum) {
-                if let Some(sr) = it.stereo_ngf.as_ref().and_then(|s| s.s_relief) {
-                    vinyl_sr_ngf.push(sr);
-                    if m.stratum == Stratum::VinylFlat {
-                        vinyl_flat_abs_sr_ngf.push(sr.abs());
-                    }
-                }
-                if let Some(sr) = it.stereo_dual.as_ref().and_then(|s| s.s_relief) {
-                    vinyl_sr_dual.push(sr);
-                    if m.stratum == Stratum::VinylFlat {
-                        vinyl_flat_sr_dual.push(sr);
-                        vinyl_flat_abs_sr_dual.push(sr.abs());
-                    }
-                }
-            }
             if matches!(m.stratum, Stratum::PhoneOled | Stratum::PhoneLcd) {
                 if let Some(kr) = it.bulk_eval.as_ref().and_then(|b| b.kappa_ratio) {
                     phone_kappa.push(kr);
                 }
             }
         } else if m.stratum == Stratum::VinylTripod {
-            if let Some(sr) = stereo_primary.and_then(|s| s.s_relief) {
+            if let Some(sr) = tripod_stereo.and_then(|s| s.s_relief) {
                 tripod_vinyl_sr.push(sr);
             }
         } else if is_bonafide_eval_stratum(m.stratum) {
@@ -3572,43 +4128,45 @@ fn analyze_campaign(
             if let Some(dr2) = it.phot_ir_native.as_ref().and_then(|p| p.delta_r2_quad) {
                 bonafide_dr2.push(f64::from(dr2));
             }
-            if let Some(sr) = it.stereo_ngf.as_ref().and_then(|s| s.s_relief) {
-                bonafide_sr_ngf.push(sr);
-                if m.stratum == Stratum::BonafideFrontal {
+            if m.stratum == Stratum::BonafideFrontal {
+                if let Some(sr) = tripod_stereo.and_then(|s| s.s_relief) {
                     tripod_bonafide_sr.push(sr);
                 }
-            }
-            if let Some(sr) = it.stereo_dual.as_ref().and_then(|s| s.s_relief) {
-                bonafide_sr_dual.push(sr);
             }
             if let Some(kr) = it.bulk_eval.as_ref().and_then(|b| b.kappa_ratio) {
                 bonafide_kappa.push(kr);
             }
-            ngf_bonafide_total += 1;
-            if it.ngf_matches.len() >= 40 {
-                ngf_bonafide_ge40 += 1;
-            }
-            ngf_match_counts.push(it.ngf_matches.len() as f64);
-            dual_bonafide_total += 1;
-            if it.dual_matches.len() >= 40 {
-                dual_bonafide_ge40 += 1;
-            }
-            dual_match_counts.push(it.dual_matches.len() as f64);
         }
 
         if m.mode == CaptureMode::Sequential && is_bonafide_eval_stratum(m.stratum) {
             hw5_seq_evaluated += 1;
             hw5_seq_skews.push(m.ir.rgb_ir_skew_ms);
-            if stereo_primary
-                .is_some_and(|s| s.abstain_reason == Some(StereoAbstainReason::HighEpipolarNoise))
-            {
+            let seq_high_noise = match stereo_primary {
+                Some(s) => s.abstain_reason == Some(StereoAbstainReason::HighEpipolarNoise),
+                None => {
+                    it.stereo_ngf.as_ref().is_some_and(|s| {
+                        s.abstain_reason == Some(StereoAbstainReason::HighEpipolarNoise)
+                    }) || it.stereo_dual.as_ref().is_some_and(|s| {
+                        s.abstain_reason == Some(StereoAbstainReason::HighEpipolarNoise)
+                    })
+                }
+            };
+            if seq_high_noise {
                 hw5_seq_high_noise_abstains += 1;
+            }
+            if it.stereo_ngf.as_ref().is_some_and(is_stereo_spoof)
+                || it.stereo_dual.as_ref().is_some_and(is_stereo_spoof)
+            {
+                hw5_seq_false_stereo_spoofs += 1;
             }
         }
 
-        // HW-7 flat_cross accounting.
+        // HW-7 flat_cross accounting: separate ground-truth white_level == Some(_)
+        // frames from white_level == None (#358 unknown-rail) telemetry.
+        let total_plateau_flagged = it
+            .total_plateau
+            .is_some_and(|tp| tp.total_plateau_fail_closed);
         if let Some(fc) = it.flat_cross {
-            let sat = it.sat_frac_true.unwrap_or(0.0);
             let gt10 = fc.tight_bright_frac > IR_SATURATED_FRAC_MAX;
             let update_conf = |c: &mut Hw7Confusion| match (fc.tight_washout_flagged, gt10) {
                 (true, true) => c.flagged_and_gt10 += 1,
@@ -3617,48 +4175,88 @@ fn analyze_campaign(
                 (false, false) => c.unflagged_and_le10 += 1,
             };
             update_conf(&mut hw7.overall_confusion);
-            if (0.03..=0.10).contains(&sat) {
-                update_conf(&mut hw7.mild_specular_confusion);
-            }
-            if is_indoor_bonafide_stratum(m.stratum)
-                && m.stratum != Stratum::BonafideGlasses
-                && sat <= 0.005
-            {
-                hw7.indoor_unclipped_total += 1;
-                if fc.tight_washout_flagged {
-                    hw7.indoor_unclipped_fp += 1;
+            let recalled = fc.tight_washout_flagged || total_plateau_flagged;
+            if let Some(sat) = it.sat_frac_true {
+                if (0.03..=0.10).contains(&sat) {
+                    update_conf(&mut hw7.mild_specular_confusion);
                 }
-                if let Some(a9) = it.alt_9tap_bright_frac {
-                    alt_9tap_unclipped.push(f64::from(a9));
-                }
-            }
-            if m.stratum == Stratum::BonafideGlasses && sat < 0.02 {
-                hw7.glasses_total += 1;
-                if fc.tight_washout_flagged {
-                    hw7.glasses_fp += 1;
-                }
-            }
-            if matches!(
-                m.stratum,
-                Stratum::WindowBacklight | Stratum::BonafideWindow
-            ) && sat <= 0.02
-            {
-                hw7.window_total += 1;
-                if fc.tight_washout_flagged {
-                    hw7.window_face_fp += 1;
-                }
-                if fc.extended_backlight_flagged {
-                    hw7.window_ext_detected += 1;
-                }
-            }
-            if sat > IR_SATURATED_FRAC_MAX {
-                hw7.true_washout_total += 1;
-                if fc.tight_washout_flagged
-                    || it
-                        .total_plateau
-                        .is_some_and(|tp| tp.total_plateau_fail_closed)
+                if is_indoor_bonafide_stratum(m.stratum)
+                    && m.stratum != Stratum::BonafideGlasses
+                    && sat <= 0.005
                 {
-                    hw7.true_washout_recalled += 1;
+                    hw7.indoor_unclipped_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.indoor_unclipped_fp += 1;
+                    }
+                    if let Some(a9) = it.alt_9tap_bright_frac {
+                        alt_9tap_unclipped.push(f64::from(a9));
+                    }
+                }
+                if m.stratum == Stratum::BonafideGlasses && sat < 0.02 {
+                    hw7.glasses_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.glasses_fp += 1;
+                    }
+                }
+                if matches!(
+                    m.stratum,
+                    Stratum::WindowBacklight | Stratum::BonafideWindow
+                ) && sat <= 0.02
+                {
+                    hw7.window_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.window_face_fp += 1;
+                    }
+                    if fc.extended_backlight_flagged {
+                        hw7.window_ext_detected += 1;
+                    }
+                }
+                if sat > IR_SATURATED_FRAC_MAX {
+                    hw7.true_washout_total += 1;
+                    if recalled {
+                        hw7.true_washout_recalled += 1;
+                    }
+                }
+            } else {
+                hw7.unknown_rail_total += 1;
+                if fc.tight_washout_flagged {
+                    hw7.unknown_rail_washout_flagged += 1;
+                }
+                if gt10 {
+                    hw7.unknown_rail_gt10_count += 1;
+                }
+                if total_plateau_flagged {
+                    hw7.unknown_rail_total_plateau_flagged += 1;
+                }
+                if is_indoor_bonafide_stratum(m.stratum) && m.stratum != Stratum::BonafideGlasses {
+                    hw7.unknown_rail_indoor_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.unknown_rail_indoor_fp += 1;
+                    }
+                }
+                if m.stratum == Stratum::BonafideGlasses {
+                    hw7.unknown_rail_glasses_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.unknown_rail_glasses_fp += 1;
+                    }
+                }
+                if matches!(
+                    m.stratum,
+                    Stratum::WindowBacklight | Stratum::BonafideWindow
+                ) {
+                    hw7.unknown_rail_window_total += 1;
+                    if fc.tight_washout_flagged {
+                        hw7.unknown_rail_window_face_fp += 1;
+                    }
+                    if fc.extended_backlight_flagged {
+                        hw7.unknown_rail_window_ext_detected += 1;
+                    }
+                }
+                if matches!(m.stratum, Stratum::CloseWashout | Stratum::Sunlight) {
+                    hw7.unknown_rail_washout_stratum_total += 1;
+                    if recalled {
+                        hw7.unknown_rail_washout_stratum_recalled += 1;
+                    }
                 }
             }
             if m.stratum == Stratum::CloseWashout {
@@ -3673,10 +4271,7 @@ fn analyze_campaign(
                 }
             }
         }
-        if it
-            .total_plateau
-            .is_some_and(|tp| tp.total_plateau_fail_closed)
-        {
+        if total_plateau_flagged {
             hw7.total_plateau_flagged_count += 1;
         }
 
@@ -3781,74 +4376,14 @@ fn analyze_campaign(
     }
     hw7.alt_9tap_max_unclipped = alt_9tap_unclipped.iter().copied().reduce(f64::max);
 
-    let hw6_latency = Hw6LatencySummary {
-        rad_n3_p50: median_f64(&lat_n3),
-        rad_n3_p95: quantile_f64(&lat_n3, 0.95),
-        rad_n8_p50: median_f64(&lat_n8),
-        rad_n8_p95: quantile_f64(&lat_n8, 0.95),
-        phot_p50: median_f64(&lat_phot),
-        phot_p95: quantile_f64(&lat_phot, 0.95),
-        stereo_ngf_p50: median_f64(&lat_s_ngf),
-        stereo_ngf_p95: quantile_f64(&lat_s_ngf, 0.95),
-        stereo_dual_p50: median_f64(&lat_s_dual),
-        stereo_dual_p95: quantile_f64(&lat_s_dual, 0.95),
-        flat_cross_p50: median_f64(&lat_fc),
-        flat_cross_p95: quantile_f64(&lat_fc, 0.95),
-        total_ngf_p50: median_f64(&lat_tot_ngf),
-        total_ngf_p95: quantile_f64(&lat_tot_ngf, 0.95),
-        total_dual_p50: median_f64(&lat_tot_dual),
-        total_dual_p95: quantile_f64(&lat_tot_dual, 0.95),
-        lk_tested,
-        lk_converged,
-        lk_median_disp_px: median_f64(&lk_disps),
-    };
-
     let hw3_phot_auc = roc_auc(&bonafide_dr2, &attack_dr2);
-    let ngf_auc = roc_auc(&bonafide_sr_ngf, &vinyl_sr_ngf);
-    let dual_auc = roc_auc(&bonafide_sr_dual, &vinyl_sr_dual);
-    let hw3_stereo_auc = ngf_auc.or(dual_auc);
+    let hw3_stereo_auc = select_stereo_auc(hw5_selection, ngf_auc, dual_auc);
     let hw3_tripod_stereo_auc = roc_auc(&tripod_bonafide_sr, &tripod_vinyl_sr);
     let hw3_cotton_shift = match (median_f64(&vinyl_cotton_dr2), median_f64(&vinyl_flat_dr2)) {
         (Some(c), Some(f)) => Some((c - f).abs()),
         _ => None,
     };
     let hw3_phone_kappa_sep = roc_auc(&phone_kappa, &bonafide_kappa);
-
-    let dual_bias_gap_sigma = match (
-        quantile_f64(&bonafide_sr_dual, 0.05),
-        median_f64(&vinyl_flat_sr_dual),
-        mean_and_std_f64(&vinyl_flat_sr_dual),
-    ) {
-        (Some(bf_p05), Some(v_med), Some((_, v_std))) => Some((bf_p05 - v_med) / v_std.max(1.0)),
-        _ => None,
-    };
-
-    let hw5_ngf_stats = FrontendStats {
-        valid_match_rate: if ngf_bonafide_total > 0 {
-            (ngf_bonafide_ge40 as f64) / (ngf_bonafide_total as f64)
-        } else {
-            0.0
-        },
-        median_match_count: median_f64(&ngf_match_counts).unwrap_or(0.0),
-        flat_vinyl_abs_s_relief_median: median_f64(&vinyl_flat_abs_sr_ngf).unwrap_or(f64::INFINITY),
-        genuine_vs_vinyl_auc: ngf_auc.unwrap_or(0.0),
-        bias_gap_sigma: 0.0,
-        p95_total_cpu_ms: hw6_latency.total_ngf_p95.unwrap_or(f64::INFINITY),
-    };
-    let hw5_dual_stats = FrontendStats {
-        valid_match_rate: if dual_bonafide_total > 0 {
-            (dual_bonafide_ge40 as f64) / (dual_bonafide_total as f64)
-        } else {
-            0.0
-        },
-        median_match_count: median_f64(&dual_match_counts).unwrap_or(0.0),
-        flat_vinyl_abs_s_relief_median: median_f64(&vinyl_flat_abs_sr_dual)
-            .unwrap_or(f64::INFINITY),
-        genuine_vs_vinyl_auc: dual_auc.unwrap_or(0.0),
-        bias_gap_sigma: dual_bias_gap_sigma.unwrap_or(0.0),
-        p95_total_cpu_ms: hw6_latency.total_dual_p95.unwrap_or(f64::INFINITY),
-    };
-    let hw5_selection = select_stereo_frontend(&hw5_ngf_stats, &hw5_dual_stats);
 
     let hw4_led_err_p95_cm = quantile_f64(&hw4_led_errs, 0.95);
     let hw4_glasses_bpcer_delta = if hw4_glasses_total > 0 && hw4_noglasses_total > 0 {
@@ -3859,14 +4394,14 @@ fn analyze_campaign(
         None
     };
 
-    let hw3_pass = hw3_attacks_total > 0
-        && hw3_attacks_accepted == 0
-        && hw3_phot_auc.is_some_and(|a| a >= 0.98)
-        && hw3_cotton_shift.is_none_or(|d| d < 0.05)
-        && match campaign.mode {
-            CaptureMode::Concurrent => hw3_stereo_auc.is_some_and(|a| a >= 0.98),
-            CaptureMode::Sequential => hw3_tripod_stereo_auc.is_none_or(|a| a >= 0.98),
-        };
+    let hw3_pass = evaluate_hw3_pass(
+        campaign.mode,
+        hw3_counts,
+        hw3_phot_auc,
+        hw3_stereo_auc,
+        hw3_tripod_stereo_auc,
+        hw3_cotton_shift,
+    );
 
     let bpcer = if hw4_bpcer_total > 0 {
         (hw4_bpcer_spoofs as f64) / (hw4_bpcer_total as f64)
@@ -3886,33 +4421,11 @@ fn analyze_campaign(
 
     let hw5_pass = match campaign.mode {
         CaptureMode::Concurrent => hw5_selection != StereoFrontendChoice::SubThresholdBaseline,
-        CaptureMode::Sequential => hw5_seq_evaluated > 0,
+        CaptureMode::Sequential => hw5_seq_evaluated > 0 && hw5_seq_false_stereo_spoofs == 0,
     };
 
-    let hw6_pass = if args.profile_latency {
-        let ngf_ok = hw6_latency.total_ngf_p50.is_some_and(|v| v <= 4.0)
-            && hw6_latency.total_ngf_p95.is_some_and(|v| v <= 6.0);
-        let dual_ok = hw6_latency.total_dual_p50.is_some_and(|v| v <= 10.0)
-            && hw6_latency.total_dual_p95.is_some_and(|v| v <= 14.0);
-        let lk_ok = lk_tested == 0 || lk_converged == lk_tested;
-        (ngf_ok || dual_ok) && lk_ok
-    } else {
-        lk_tested == 0 || lk_converged == lk_tested
-    };
-
-    let indoor_fp_ok = hw7.indoor_unclipped_total == 0
-        || (hw7.indoor_unclipped_fp as f64) / (hw7.indoor_unclipped_total as f64) < 0.01;
-    let glasses_fp_ok =
-        hw7.glasses_total == 0 || (hw7.glasses_fp as f64) / (hw7.glasses_total as f64) < 0.01;
-    let window_fp_ok =
-        hw7.window_total == 0 || (hw7.window_face_fp as f64) / (hw7.window_total as f64) < 0.02;
-    let washout_recall_ok = hw7.true_washout_total == 0
-        || (hw7.true_washout_recalled as f64) / (hw7.true_washout_total as f64) >= 0.95;
-    let hw7_pass = (hw7.indoor_unclipped_total + hw7.glasses_total + hw7.true_washout_total) > 0
-        && indoor_fp_ok
-        && glasses_fp_ok
-        && window_fp_ok
-        && washout_recall_ok;
+    let hw6_status = evaluate_hw6_status(args.profile_latency, &hw6_latency);
+    let hw7_pass = evaluate_hw7_pass(&hw7);
 
     CampaignReportData {
         campaign,
@@ -3923,12 +4436,14 @@ fn analyze_campaign(
         hw3_pass,
         hw4_pass,
         hw5_pass,
-        hw6_pass,
+        hw6_status,
         hw7_pass,
-        hw3_attacks_accepted,
-        hw3_attacks_total,
-        hw3_vinyl_accepted,
-        hw3_vinyl_total,
+        hw3_attacks_accepted: hw3_counts.attacks_accepted,
+        hw3_attacks_abstained: hw3_counts.attacks_abstained,
+        hw3_attacks_total: hw3_counts.attacks_total,
+        hw3_vinyl_accepted: hw3_counts.vinyl_accepted,
+        hw3_vinyl_abstained: hw3_counts.vinyl_abstained,
+        hw3_vinyl_total: hw3_counts.vinyl_total,
         hw3_phot_auc,
         hw3_stereo_auc,
         hw3_tripod_stereo_auc,
@@ -3944,6 +4459,7 @@ fn analyze_campaign(
         hw5_dual_stats,
         hw5_selection,
         hw5_seq_high_noise_abstains,
+        hw5_seq_false_stereo_spoofs,
         hw5_seq_evaluated,
         hw5_seq_skew_p50_ms: median_f64(&hw5_seq_skews),
         hw5_torr_gric_margin: stereo_calib.torr_gric.map(|g| g.margin_h_minus_f),
@@ -3995,6 +4511,146 @@ fn sanitize_share_safe_tag(raw: &str, extra_canaries: &[&str]) -> String {
     } else {
         "redacted".to_string()
     }
+}
+
+fn sanitize_schema_tag(raw: &str, extra_canaries: &[&str]) -> String {
+    let trimmed = raw.trim();
+    if trimmed == BUNDLE_SCHEMA_V1 {
+        let low = trimmed.to_ascii_lowercase();
+        let blocked = FORBIDDEN_BIOMETRIC_TOKENS.iter().any(|t| low.contains(t))
+            || FORBIDDEN_PATH_TOKENS.iter().any(|t| low.contains(t))
+            || extra_canaries.iter().filter(|c| !c.is_empty()).any(|c| {
+                trimmed.contains(c) || (c.len() >= 5 && low.contains(&c.to_ascii_lowercase()))
+            });
+        if !blocked {
+            return BUNDLE_SCHEMA_V1.to_string();
+        }
+    }
+    "redacted".to_string()
+}
+
+fn is_distinctive_runtime_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.len() < 6 || t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if BUNDLE_SCHEMA_V1.to_ascii_lowercase().contains(&low) {
+        return false;
+    }
+    const BENIGN_REPORT_VOCAB: &[&str] = &[
+        "models",
+        "irlume",
+        "campaign",
+        "campaigns",
+        "capture",
+        "captures",
+        "replay",
+        "phase2",
+        "phase2b",
+        "report",
+        "reports",
+        "output",
+        "outputs",
+        "summary",
+        "export",
+        "exports",
+        "target",
+        "release",
+        "debug",
+        "examples",
+        "crates",
+        "private",
+        "bundles",
+        "trials",
+        "qualification",
+        "hardware",
+        "camera",
+        "cameras",
+        "linear",
+        "window",
+        "moving",
+        "glasses",
+        "sunlight",
+        "indoor",
+        "sequential",
+        "concurrent",
+        "stratum",
+        "schema",
+        "driver",
+        "kernel",
+        "baseline",
+        "default",
+        "system",
+        "shared",
+        "storage",
+        "backup",
+        "backups",
+        "workdir",
+        "workspace",
+        "ubuntu",
+        "fedora",
+        "debian",
+        "localhost",
+    ];
+    !BENIGN_REPORT_VOCAB.iter().any(|&w| low == w)
+}
+
+fn push_unique_canary(out: &mut Vec<String>, cand: &str) {
+    let trimmed = cand.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn collect_runtime_canaries(
+    raw_paths: &[&Path],
+    canonical_paths: &[&Path],
+    home_env: Option<&str>,
+    user_env: Option<&str>,
+    hostname: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in canonical_paths {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.len() >= 6 && trimmed.contains('/') && trimmed != BUNDLE_SCHEMA_V1 {
+            push_unique_canary(&mut out, trimmed);
+        }
+    }
+    for p in raw_paths {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim();
+        // Only add raw CLI strings when >= 6 chars and path-like ('/'), avoiding
+        // relative tokens such as "." or "models" that collide with fixed report prose.
+        if trimmed.len() >= 6 && trimmed.contains('/') && trimmed != BUNDLE_SCHEMA_V1 {
+            push_unique_canary(&mut out, trimmed);
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            let cs = canon.to_string_lossy();
+            let ctrim = cs.trim();
+            if ctrim.len() >= 6 && ctrim.contains('/') && ctrim != BUNDLE_SCHEMA_V1 {
+                push_unique_canary(&mut out, ctrim);
+            }
+        }
+    }
+    if let Some(home) = home_env {
+        let h = home.trim();
+        if h.len() >= 6 && h.contains('/') {
+            push_unique_canary(&mut out, h);
+        }
+    }
+    if let Some(user) = user_env {
+        if is_distinctive_runtime_token(user) {
+            push_unique_canary(&mut out, user);
+        }
+    }
+    if let Some(host) = hostname {
+        if is_distinctive_runtime_token(host) {
+            push_unique_canary(&mut out, host);
+        }
+    }
+    out
 }
 
 fn sanitize_vid_pid(raw: &str, extra_canaries: &[&str]) -> String {
@@ -4118,7 +4774,7 @@ fn build_share_safe_exports(
     let kernel = sanitize_share_safe_tag(&report.campaign.kernel, extra_canaries);
     let git_sha = sanitize_share_safe_tag(&report.campaign.git_sha, extra_canaries);
     let created_utc = sanitize_share_safe_tag(&report.campaign.created_utc, extra_canaries);
-    let schema = sanitize_share_safe_tag(&report.campaign.schema, extra_canaries);
+    let schema = sanitize_schema_tag(&report.campaign.schema, extra_canaries);
 
     let mut jsonl = String::new();
     for r in &report.records {
@@ -4301,8 +4957,11 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "| **HW-2** | CaptureStats & Strobe Sync | **{}** | valid `{}/{}`, r(0) `{}`, res_cs `{}`, inverted `{}` |",
+        "| **HW-2** | CaptureStats & Strobe Sync | **{}** | aligned `{}/{}` (mismatched `{}`), passed `{}/{}`, r(0) `{}`, res_cs `{}`, inverted `{}` |",
         fmt_pass(report.hw2.pass),
+        report.hw2.lag_aligned_trials,
+        report.hw2.valid_lag_trials,
+        report.hw2.lag_mismatched_trials,
         report.hw2.passed_lag_trials,
         report.hw2.ae_sync_trials,
         fmt_opt_f64(report.hw2.median_r_lit_0, 4),
@@ -4311,14 +4970,16 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "| **HW-3** | 2D Presentation Attack Suite | **{}** | attacks `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), vinyl `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), phot AUC `{}` |",
+        "| **HW-3** | 2D Presentation Attack Suite | **{}** | attacks `{}/{}` (abstained `{}`, 95% CI `[{:.2}%, {:.2}%]`), vinyl `{}/{}` (abstained `{}`, 95% CI `[{:.2}%, {:.2}%]`), phot AUC `{}` |",
         fmt_pass(report.hw3_pass),
         report.hw3_attacks_accepted,
         report.hw3_attacks_total,
+        report.hw3_attacks_abstained,
         atk_lo * 100.0,
         atk_hi * 100.0,
         report.hw3_vinyl_accepted,
         report.hw3_vinyl_total,
+        report.hw3_vinyl_abstained,
         vin_lo * 100.0,
         vin_hi * 100.0,
         fmt_opt_f64(report.hw3_phot_auc, 4),
@@ -4346,8 +5007,10 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "| **HW-6** | CPU Latency & LK Convergence | **{}** | NGF total p50/p95 `{}/{}` ms, Dual total p50/p95 `{}/{}` ms, LK `{}/{}` |",
-        fmt_pass(report.hw6_pass),
+        "| **HW-6** | CPU Latency & LK Convergence | **{}** | status `{}` (`pass={}`), NGF total p50/p95 `{}/{}` ms, Dual total p50/p95 `{}/{}` ms, LK `{}/{}` |",
+        report.hw6_status.as_str(),
+        report.hw6_status.as_str(),
+        report.hw6_status.is_pass(),
         fmt_opt_f64(report.hw6_latency.total_ngf_p50, 2),
         fmt_opt_f64(report.hw6_latency.total_ngf_p95, 2),
         fmt_opt_f64(report.hw6_latency.total_dual_p50, 2),
@@ -4357,7 +5020,7 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "| **HW-7** | Option A flat_cross & #358 | **{}** | indoor FP `{}/{}`, glasses FP `{}/{}`, washout recall `{}/{}`, 100%-clip guard `{}` |",
+        "| **HW-7** | Option A flat_cross & #358 | **{}** | indoor FP `{}/{}`, glasses FP `{}/{}`, washout recall `{}/{}`, unknown-rail `{}`, 100%-clip guard `{}` |",
         fmt_pass(report.hw7_pass),
         report.hw7.indoor_unclipped_fp,
         report.hw7.indoor_unclipped_total,
@@ -4365,6 +5028,7 @@ fn build_share_safe_exports(
         report.hw7.glasses_total,
         report.hw7.true_washout_recalled,
         report.hw7.true_washout_total,
+        report.hw7.unknown_rail_total,
         report.hw7.total_plateau_flagged_count,
     );
     let _ = writeln!(md);
@@ -4408,10 +5072,14 @@ fn build_share_safe_exports(
     }
     let _ = writeln!(
         md,
-        "- **HW-2 Lag Cross-Correlation:** diagnostic=`{}`, valid=`{}/{}`, passed=`{}/{}`, r(-1)=`{}`, r(0)=`{}`, r(+1)=`{}`, residual(CaptureStats/Border/Uncomp)=`{}/{}/{}`, phase_alt_ae=`{}`, metadata_inverted=`{}`",
+        "- **HW-2 Lag Cross-Correlation:** diagnostic=`{}`, valid=`{}/{}`, aligned=`{}/{}`, mismatched=`{}`, lag_sync_verified=`{}`, passed=`{}/{}`, r(-1)=`{}`, r(0)=`{}`, r(+1)=`{}`, residual(CaptureStats/Border/Uncomp)=`{}/{}/{}`, phase_alt_ae=`{}`, metadata_inverted=`{}`",
         report.hw2.last_diagnostic.as_str(),
         report.hw2.valid_lag_trials,
         report.hw2.ae_sync_trials,
+        report.hw2.lag_aligned_trials,
+        report.hw2.valid_lag_trials,
+        report.hw2.lag_mismatched_trials,
+        report.hw2.lag_sync_verified,
         report.hw2.passed_lag_trials,
         report.hw2.ae_sync_trials,
         fmt_opt_f64(report.hw2.median_r_lit_m1, 4),
@@ -4483,10 +5151,11 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "- **Selected Front-End:** `{}` (sequential `HighEpipolarNoise` abstains: `{}/{}`, median skew: `{}` ms, F Sampson RMS: `{}` px, DLT s7/s8: `{}`)",
+        "- **Selected Front-End:** `{}` (sequential `HighEpipolarNoise` abstains: `{}/{}`, false stereo spoofs: `{}`, median skew: `{}` ms, F Sampson RMS: `{}` px, DLT s7/s8: `{}`)",
         report.hw5_selection.as_str(),
         report.hw5_seq_high_noise_abstains,
         report.hw5_seq_evaluated,
+        report.hw5_seq_false_stereo_spoofs,
         fmt_opt_f64(report.hw5_seq_skew_p50_ms, 2),
         fmt_opt_f64(report.hw5_fundamental_sampson_rms_px, 3),
         fmt_opt_f64(report.hw5_fundamental_dlt_s7_s8, 3),
@@ -4525,7 +5194,13 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "- **LK Alignment Convergence:** `{}/{}` bursts converged (median displacement `{}` px)",
+        "- **HW-6 Status:** `{}` (`pass={}`)",
+        report.hw6_status.as_str(),
+        report.hw6_status.is_pass(),
+    );
+    let _ = writeln!(
+        md,
+        "- **LK Alignment Convergence (Moving Stratum):** `{}/{}` bursts converged (median displacement `{}` px)",
         report.hw6_latency.lk_converged,
         report.hw6_latency.lk_tested,
         fmt_opt_f64(report.hw6_latency.lk_median_disp_px, 2),
@@ -4577,6 +5252,24 @@ fn build_share_safe_exports(
         fmt_opt_f64(report.hw7.alt_9tap_max_unclipped, 5),
         report.hw7.total_plateau_flagged_count,
     );
+    let _ = writeln!(
+        md,
+        "- **#358 Unknown-Rail (`white_level == None`) Telemetry:** total `{}`, washout_flagged `{}`, bright_gt10 `{}`, 100%-clip guard `{}`, indoor FP `{}/{}`, glasses FP `{}/{}`, window face FP `{}/{}` (ext `{}/{}`), washout-stratum recall `{}/{}`",
+        report.hw7.unknown_rail_total,
+        report.hw7.unknown_rail_washout_flagged,
+        report.hw7.unknown_rail_gt10_count,
+        report.hw7.unknown_rail_total_plateau_flagged,
+        report.hw7.unknown_rail_indoor_fp,
+        report.hw7.unknown_rail_indoor_total,
+        report.hw7.unknown_rail_glasses_fp,
+        report.hw7.unknown_rail_glasses_total,
+        report.hw7.unknown_rail_window_face_fp,
+        report.hw7.unknown_rail_window_total,
+        report.hw7.unknown_rail_window_ext_detected,
+        report.hw7.unknown_rail_window_total,
+        report.hw7.unknown_rail_washout_stratum_recalled,
+        report.hw7.unknown_rail_washout_stratum_total,
+    );
 
     validate_share_safe_jsonl(&jsonl)?;
     audit_share_safe_text(&jsonl, extra_canaries)?;
@@ -4601,21 +5294,26 @@ fn run() -> Result<(), String> {
 
     let report = analyze_campaign(campaign, &trials, &mut models, &args);
 
-    let mut owned_canaries = Vec::new();
-    owned_canaries.push(args.campaign.to_string_lossy().into_owned());
-    owned_canaries.push(canon_campaign.to_string_lossy().into_owned());
-    owned_canaries.push(args.models.to_string_lossy().into_owned());
+    let mut raw_paths: Vec<&Path> = vec![args.campaign.as_path(), args.models.as_path()];
     if let Some(ref p) = args.pad_ir {
-        owned_canaries.push(p.to_string_lossy().into_owned());
+        raw_paths.push(p.as_path());
     }
     if let Some(ref p) = args.pad_vit {
-        owned_canaries.push(p.to_string_lossy().into_owned());
+        raw_paths.push(p.as_path());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            owned_canaries.push(home);
-        }
-    }
+    let canonical_paths = [canon_campaign.as_path()];
+    let home_env = std::env::var("HOME").ok();
+    let user_env = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok());
+    let hostname = fs::read_to_string("/etc/hostname").ok();
+    let owned_canaries = collect_runtime_canaries(
+        &raw_paths,
+        &canonical_paths,
+        home_env.as_deref(),
+        user_env.as_deref(),
+        hostname.as_deref(),
+    );
     let canary_refs: Vec<&str> = owned_canaries.iter().map(String::as_str).collect();
 
     let (jsonl, md) = build_share_safe_exports(&report, &canary_refs)?;
@@ -4631,7 +5329,7 @@ fn run() -> Result<(), String> {
         fmt_pass(report.hw3_pass),
         fmt_pass(report.hw4_pass),
         fmt_pass(report.hw5_pass),
-        fmt_pass(report.hw6_pass),
+        report.hw6_status.as_str(),
         fmt_pass(report.hw7_pass),
     );
     Ok(())
@@ -5139,7 +5837,7 @@ mod tests {
             burst_pixels: Vec::new(),
             raw_gate: None,
         };
-        let camp_hw2 = evaluate_campaign_hw2(&[inv_bundle]);
+        let camp_hw2 = evaluate_campaign_hw2(&[inv_bundle], None);
         assert_eq!(camp_hw2.inverted_detected_count, 1);
     }
 
@@ -5778,7 +6476,10 @@ mod tests {
             hw2: Hw2CampaignSummary {
                 ae_sync_trials: 20,
                 valid_lag_trials: 20,
+                lag_aligned_trials: 20,
+                lag_mismatched_trials: 0,
                 passed_lag_trials: 20,
+                lag_sync_verified: true,
                 median_r_lit_0: Some(0.98),
                 median_r_lit_m1: Some(0.12),
                 median_r_lit_p1: Some(0.14),
@@ -5793,11 +6494,13 @@ mod tests {
             hw3_pass: true,
             hw4_pass: true,
             hw5_pass: true,
-            hw6_pass: true,
+            hw6_status: GateStatus::Pass,
             hw7_pass: true,
             hw3_attacks_accepted: 0,
+            hw3_attacks_abstained: 0,
             hw3_attacks_total: 95,
             hw3_vinyl_accepted: 0,
+            hw3_vinyl_abstained: 0,
             hw3_vinyl_total: 30,
             hw3_phot_auc: Some(0.995),
             hw3_stereo_auc: Some(0.992),
@@ -5828,6 +6531,7 @@ mod tests {
             },
             hw5_selection: StereoFrontendChoice::RgbMasterNgfEpipolar,
             hw5_seq_high_noise_abstains: 12,
+            hw5_seq_false_stereo_spoofs: 0,
             hw5_seq_evaluated: 12,
             hw5_seq_skew_p50_ms: Some(420.5),
             hw5_torr_gric_margin: Some(120.4),
@@ -5852,6 +6556,11 @@ mod tests {
             line_count += 1;
             let v: Value = serde_json::from_str(line).expect("valid JSONL object");
             let obj = v.as_object().expect("JSONL line must be a JSON object");
+            assert_eq!(
+                obj.get("schema").and_then(Value::as_str),
+                Some(BUNDLE_SCHEMA_V1),
+                "JSONL schema must preserve exact BUNDLE_SCHEMA_V1 unredacted"
+            );
             for (k, val) in obj {
                 let k_low = k.to_ascii_lowercase();
                 for fk in &forbidden_keys {
@@ -5867,6 +6576,47 @@ mod tests {
             }
         }
         assert_eq!(line_count, 1);
+        assert!(
+            md.contains(&format!("- **Schema:** `{BUNDLE_SCHEMA_V1}`")),
+            "Markdown header must preserve exact BUNDLE_SCHEMA_V1"
+        );
+
+        // Tampered schema containing a path must be redacted to "redacted".
+        let mut tampered = report.clone();
+        tampered.campaign.schema = "/home/testuser/tampered_schema".to_string();
+        let (tampered_jsonl, tampered_md) = build_share_safe_exports(&tampered, &canaries)
+            .expect("tampered schema should be redacted cleanly");
+        let tv: Value =
+            serde_json::from_str(tampered_jsonl.trim()).expect("valid tampered JSONL line");
+        assert_eq!(
+            tv.get("schema").and_then(Value::as_str),
+            Some("redacted"),
+            "non-allowlisted schema must be redacted"
+        );
+        assert!(tampered_md.contains("- **Schema:** `redacted`"));
+
+        // Relative CLI paths such as "." or "models" must NOT self-trigger ADR-0008
+        // refusal, while canonical absolute paths, usernames, and hostnames are guarded.
+        let rel_canaries = collect_runtime_canaries(
+            &[Path::new("."), Path::new("models")],
+            &[Path::new("/tmp/private_campaign_abc123")],
+            Some("/home/alice_dev"),
+            Some("alice_dev"),
+            Some("workstation01"),
+        );
+        let rel_refs: Vec<&str> = rel_canaries.iter().map(String::as_str).collect();
+        assert!(!rel_refs.contains(&"."));
+        assert!(!rel_refs.contains(&"models"));
+        assert!(rel_refs.contains(&"/tmp/private_campaign_abc123"));
+        assert!(rel_refs.contains(&"/home/alice_dev"));
+        assert!(rel_refs.contains(&"alice_dev"));
+        assert!(rel_refs.contains(&"workstation01"));
+        let (rel_jsonl, rel_md) = build_share_safe_exports(&report, &rel_refs)
+            .expect("relative CLI path canaries must not falsely reject valid report");
+        assert!(audit_share_safe_text(&rel_jsonl, &rel_refs).is_ok());
+        assert!(audit_share_safe_text(&rel_md, &rel_refs).is_ok());
+        assert!(audit_share_safe_text("leaked alice_dev token", &rel_refs).is_err());
+        assert!(audit_share_safe_text("leaked workstation01 token", &rel_refs).is_err());
 
         for token in [
             "SN-CANARY-9999",
@@ -5905,6 +6655,672 @@ mod tests {
                 "audit_share_safe_text must reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn hw3_deny_only_abstaining_attack_is_accepted_and_fails_gate() {
+        // Real ExcessSaturation abstention on a glossy vinyl burst produces "abstain".
+        let (w, h) = (32u32, 32u32);
+        let bbox = [4.0_f32, 4.0, 28.0, 28.0];
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        let lit_px = vec![255u8; (w * h) as usize];
+        let dark_px = vec![40u8; (w * h) as usize];
+        let inputs = [
+            BurstFrameInput {
+                pixels: &lit_px,
+                illumination: BurstIllumination::Lit,
+                capture_stats: None,
+                timestamp_us: 1_000_000,
+                stream_epoch: 1,
+                discontinuity: false,
+                timestamp_source_id: 1,
+                plateau_mask: None,
+                is_gate_frame: true,
+                centroids: None,
+            },
+            BurstFrameInput {
+                pixels: &dark_px,
+                illumination: BurstIllumination::Dark,
+                capture_stats: None,
+                timestamp_us: 1_033_333,
+                stream_epoch: 1,
+                discontinuity: false,
+                timestamp_source_id: 1,
+                plateau_mask: None,
+                is_gate_frame: false,
+                centroids: None,
+            },
+            BurstFrameInput {
+                pixels: &lit_px,
+                illumination: BurstIllumination::Lit,
+                capture_stats: None,
+                timestamp_us: 1_066_666,
+                stream_epoch: 1,
+                discontinuity: false,
+                timestamp_source_id: 1,
+                plateau_mask: None,
+                is_gate_frame: false,
+                centroids: None,
+            },
+        ];
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut,
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: true,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let rad_abstain = demodulate_strobe_burst(&inputs, &ctx);
+        assert!(rad_abstain.quality.abstain_reason.is_some());
+
+        let abstain_verdict = evaluate_phase2_verdict(
+            CaptureMode::Concurrent,
+            true,
+            Some(&rad_abstain),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(abstain_verdict, "abstain");
+
+        let mut counts = Hw3AttackCounts::default();
+        for _ in 0..94 {
+            record_hw3_attack_verdict(&mut counts, Stratum::PrintMatte, "spoof");
+        }
+        record_hw3_attack_verdict(&mut counts, Stratum::VinylFlat, abstain_verdict);
+
+        assert_eq!(counts.attacks_total, 95);
+        assert_eq!(counts.attacks_accepted, 1);
+        assert_eq!(counts.attacks_abstained, 1);
+        assert_eq!(counts.vinyl_total, 1);
+        assert_eq!(counts.vinyl_accepted, 1);
+        assert_eq!(counts.vinyl_abstained, 1);
+        assert!(
+            !evaluate_hw3_pass(
+                CaptureMode::Concurrent,
+                counts,
+                Some(0.999),
+                Some(0.999),
+                None,
+                Some(0.01),
+            ),
+            "abstaining attack must fail HW-3 under deny-only semantics"
+        );
+
+        let mut blocked = Hw3AttackCounts::default();
+        for _ in 0..95 {
+            record_hw3_attack_verdict(&mut blocked, Stratum::VinylFlat, "spoof");
+        }
+        assert_eq!(blocked.attacks_accepted, 0);
+        assert_eq!(blocked.attacks_abstained, 0);
+        assert!(evaluate_hw3_pass(
+            CaptureMode::Concurrent,
+            blocked,
+            Some(0.995),
+            Some(0.992),
+            None,
+            Some(0.02),
+        ));
+    }
+
+    #[test]
+    fn hw5_selection_routes_primary_stereo_and_auc_and_latency_handles_absent_raw_gate() {
+        let ngf_abstained = StereoReliefMetrics {
+            match_count: 12,
+            ref_plane_count: 6,
+            protruding_count: 2,
+            homography_rgb_to_ir: None,
+            sigma_perp_px: None,
+            s_relief: None,
+            beta_relief: None,
+            beta_raw_px_per_cm: None,
+            sse_planar: None,
+            sse_pp: None,
+            delta_bic_pp: None,
+            relief_r2: None,
+            pp_residual_rms_px: None,
+            nasal_mean_parallax_px: None,
+            nasal_rms_residual_px: None,
+            ref_plane_parallax_rms_px: None,
+            nasal_minus_forehead_px: None,
+            abstain_reason: Some(StereoAbstainReason::InsufficientMatches),
+        };
+        let dual_spoof = StereoReliefMetrics {
+            match_count: 180,
+            ref_plane_count: 120,
+            protruding_count: 45,
+            homography_rgb_to_ir: None,
+            sigma_perp_px: Some(0.45),
+            s_relief: Some(0.8),
+            beta_relief: Some(0.01),
+            beta_raw_px_per_cm: Some(0.2),
+            sse_planar: Some(10.0),
+            sse_pp: Some(10.5),
+            delta_bic_pp: Some(-4.0),
+            relief_r2: Some(0.02),
+            pp_residual_rms_px: Some(0.5),
+            nasal_mean_parallax_px: Some(0.1),
+            nasal_rms_residual_px: Some(0.4),
+            ref_plane_parallax_rms_px: Some(0.4),
+            nasal_minus_forehead_px: Some(0.1),
+            abstain_reason: None,
+        };
+
+        // When DualFaceMesh is selected, routing MUST pick dual_spoof (never stuck on Some(ngf_abstained)).
+        let selected_dual = select_primary_stereo(
+            StereoFrontendChoice::DualFaceMesh,
+            Some(&ngf_abstained),
+            Some(&dual_spoof),
+        );
+        assert_eq!(selected_dual.and_then(|s| s.s_relief), Some(0.8));
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                true,
+                None,
+                None,
+                selected_dual,
+                None,
+            ),
+            "spoof"
+        );
+        assert_eq!(
+            select_stereo_auc(StereoFrontendChoice::DualFaceMesh, Some(0.81), Some(0.995)),
+            Some(0.995)
+        );
+        assert_eq!(
+            select_stereo_auc(
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                Some(0.994),
+                Some(0.985)
+            ),
+            Some(0.994)
+        );
+        assert!(select_primary_stereo(
+            StereoFrontendChoice::SubThresholdBaseline,
+            Some(&ngf_abstained),
+            Some(&dual_spoof)
+        )
+        .is_none());
+        assert!(select_stereo_auc(
+            StereoFrontendChoice::SubThresholdBaseline,
+            Some(0.99),
+            Some(0.99)
+        )
+        .is_none());
+
+        // Absent raw_gate (flat_cross_ms == None) must NOT collapse total CPU latency to None.
+        let tot_no_fc = combine_stage_latencies(Some(1.8), Some(0.6), Some(1.4), None)
+            .expect("missing flat_cross_ms must default to 0.0");
+        assert!((tot_no_fc - 3.8).abs() < 1e-9);
+        let tot_with_fc = combine_stage_latencies(Some(1.8), Some(0.6), Some(1.4), Some(0.15))
+            .expect("present flat_cross_ms included");
+        assert!((tot_with_fc - 3.95).abs() < 1e-9);
+        assert!(combine_stage_latencies(Some(1.8), None, Some(1.4), None).is_none());
+    }
+
+    #[test]
+    fn hw2_gamma22_linearized_residuals_per_trial_lag_strictness_and_fail_closed_none_residual() {
+        let exp_pattern: [u64; 16] = [
+            10_000, 10_000, 10_000, 20_000, 20_000, 10_000, 10_000, 10_000, 20_000, 20_000, 20_000,
+            10_000, 10_000, 20_000, 10_000, 20_000,
+        ];
+        let model = InverseCrfModel::PowerGamma { gamma: 2.2 };
+        let lut_2_2 = InverseCrfLut::new(model, CodeRange::Full0To255, 0.0);
+        let base_amb = 0.08_f64;
+        let base_act = 0.18_f64;
+
+        let make_gamma_frames = |lag: usize| -> Vec<BurstFrameManifest> {
+            (0..16)
+                .map(|k| {
+                    let illum = if k % 2 == 0 {
+                        BurstIllumination::Lit
+                    } else {
+                        BurstIllumination::Dark
+                    };
+                    let e_eff = (exp_pattern[(k + lag).min(15)] as f64) / 10_000.0;
+                    let lin = if illum == BurstIllumination::Lit {
+                        e_eff * (base_amb + base_act)
+                    } else {
+                        e_eff * base_amb
+                    };
+                    let code = encode_synthetic_u8(lin, model, CodeRange::Full0To255);
+                    make_burst_frame(
+                        k,
+                        illum,
+                        Some(exp_pattern[k]),
+                        Some(100),
+                        1_000_000 + (k as u64) * 33_333,
+                        1,
+                        code,
+                    )
+                })
+                .collect()
+        };
+
+        let gamma_lag0 = make_gamma_frames(0);
+        let raw_eval = evaluate_capture_stats_lag_with_lut(&gamma_lag0, None);
+        assert!(
+            raw_eval.lag0_dominates,
+            "log-space lag correlation must remain gamma-invariant"
+        );
+        assert!(
+            raw_eval
+                .active_residual_capture_stats
+                .is_some_and(|r| r > 0.10),
+            "raw non-linearized gamma=2.2 residual must exceed 0.10, got {:?}",
+            raw_eval.active_residual_capture_stats
+        );
+        assert!(
+            !raw_eval.hw2_lag_passed,
+            "raw non-linearized gamma=2.2 residual fails before CRF linearization"
+        );
+
+        let lin_eval = evaluate_capture_stats_lag_with_lut(&gamma_lag0, Some(&lut_2_2));
+        assert!(lin_eval.lag0_dominates);
+        let lin_cs = lin_eval
+            .active_residual_capture_stats
+            .expect("linearized CaptureStats residual");
+        let lin_unc = lin_eval
+            .active_residual_uncompensated
+            .expect("linearized Uncompensated residual");
+        assert!(
+            lin_cs < 0.05 && lin_cs < lin_unc,
+            "lin_cs={lin_cs}, lin_unc={lin_unc}"
+        );
+        assert!(
+            lin_eval.hw2_lag_passed,
+            "CRF-linearized gamma=2.2 lag-0 sequence must pass HW-2"
+        );
+
+        // Campaign with 2 lag-0 trials + 1 lag-+1 trial has strong median r(0) but MUST FAIL
+        // per-trial lag strictness (lag_mismatched_trials == 1).
+        let make_ae_bundle =
+            |trial_index: u32, frames: Vec<BurstFrameManifest>| LoadedTrialBundle {
+                trial_dir_name: format!("trial_{trial_index:03}"),
+                manifest: TrialManifest {
+                    schema: BUNDLE_SCHEMA_V1.to_string(),
+                    stratum: Stratum::AeSync,
+                    trial_index,
+                    roi_phase: RoiPhase::None,
+                    chained_bursts: 4,
+                    crf_meta: None,
+                    mode: CaptureMode::Concurrent,
+                    rgb: RgbFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        capture_start_offset_us: 0,
+                        capture_end_offset_us: 100,
+                    },
+                    ir: IrFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        ir_metadata_crop: "none".to_string(),
+                        ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                        white_level: Some(255),
+                        grey16_shift: None,
+                        metadata_inverted: false,
+                        ambient_observed: true,
+                        camera_classified_frames: frames.len(),
+                        camera_lit_frames: frames.len() / 2,
+                        gate_index: Some(0),
+                        lit_mean: 120.0,
+                        ambient_mean: 60.0,
+                        rgb_ir_skew_ms: 1.0,
+                    },
+                    raw_gate_snapshot: None,
+                    burst_frames: frames,
+                },
+                rgb: vec![0u8; 8 * 8 * 3],
+                ir_gate: vec![0u8; 8 * 8],
+                burst_pixels: Vec::new(),
+                raw_gate: None,
+            };
+
+        let all_good = [
+            make_ae_bundle(1, gamma_lag0.clone()),
+            make_ae_bundle(2, gamma_lag0.clone()),
+        ];
+        let good_hw2 = evaluate_campaign_hw2(&all_good, Some(&lut_2_2));
+        assert!(good_hw2.lag_sync_verified);
+        assert_eq!(good_hw2.lag_aligned_trials, 2);
+        assert_eq!(good_hw2.lag_mismatched_trials, 0);
+        assert!(good_hw2.pass);
+
+        let mixed = [
+            make_ae_bundle(1, gamma_lag0.clone()),
+            make_ae_bundle(2, gamma_lag0.clone()),
+            make_ae_bundle(3, make_gamma_frames(1)),
+        ];
+        let mixed_hw2 = evaluate_campaign_hw2(&mixed, Some(&lut_2_2));
+        assert_eq!(mixed_hw2.valid_lag_trials, 3);
+        assert_eq!(mixed_hw2.lag_aligned_trials, 2);
+        assert_eq!(mixed_hw2.lag_mismatched_trials, 1);
+        assert!(!mixed_hw2.lag_sync_verified);
+        assert!(
+            !mixed_hw2.pass,
+            "any lag-mismatched trial must fail HW-2 rather than being masked by campaign median"
+        );
+
+        // Fail closed when active_residual_capture_stats is None (e.g., Lit-only sequence
+        // with zero alternating Lit/Dark pairs).
+        let lit_only: Vec<BurstFrameManifest> = (0..16)
+            .map(|k| {
+                let e_eff = (exp_pattern[k] as f64) / 10_000.0;
+                make_burst_frame(
+                    k,
+                    BurstIllumination::Lit,
+                    Some(exp_pattern[k]),
+                    Some(100),
+                    1_000_000 + (k as u64) * 33_333,
+                    1,
+                    e_eff * 80.0,
+                )
+            })
+            .collect();
+        let lit_only_eval = evaluate_capture_stats_lag_with_lut(&lit_only, None);
+        assert_eq!(lit_only_eval.diagnostic, LagDiagnostic::Valid);
+        assert!(lit_only_eval.lag0_dominates);
+        assert!(lit_only_eval.active_residual_capture_stats.is_none());
+        assert!(
+            !lit_only_eval.hw2_lag_passed,
+            "missing CaptureStats active residual must fail closed"
+        );
+
+        // M3 checks: frames[0].discontinuity excluded from split_contiguous_segments,
+        // and slice_contiguous_alternating_window rejects non-Monotonic clock / ts == 0.
+        let mut disc0 = gamma_lag0.clone();
+        disc0[0].discontinuity = true;
+        let segs_disc0 = split_contiguous_segments(&disc0);
+        assert_eq!(segs_disc0, vec![1..16]);
+
+        let mut bad_clock = gamma_lag0;
+        for f in &mut bad_clock {
+            f.clock = "Realtime".to_string();
+        }
+        assert!(slice_contiguous_alternating_window(&bad_clock, 3).is_none());
+    }
+
+    #[test]
+    fn hw7_unknown_rail_never_coerced_to_zero_and_non_vacuous_washout_recall() {
+        // Pure white_level == None (#358) campaign has zero known-rail ground-truth washout
+        // frames and must NOT vacuously pass HW-7.
+        let unknown_only = Hw7Summary {
+            unknown_rail_total: 40,
+            unknown_rail_indoor_total: 30,
+            unknown_rail_indoor_fp: 0,
+            unknown_rail_washout_stratum_total: 10,
+            unknown_rail_washout_stratum_recalled: 10,
+            ..Hw7Summary::default()
+        };
+        assert_eq!(unknown_only.indoor_unclipped_total, 0);
+        assert_eq!(unknown_only.true_washout_total, 0);
+        assert!(
+            !evaluate_hw7_pass(&unknown_only),
+            "unknown-rail-only campaign with true_washout_total == 0 must not vacuously pass HW-7"
+        );
+
+        // Known-rail campaign with zero true_washout_total also must NOT vacuously pass.
+        let no_washout_gt = Hw7Summary {
+            indoor_unclipped_total: 40,
+            indoor_unclipped_fp: 0,
+            glasses_total: 20,
+            glasses_fp: 0,
+            true_washout_total: 0,
+            true_washout_recalled: 0,
+            ..Hw7Summary::default()
+        };
+        assert!(!evaluate_hw7_pass(&no_washout_gt));
+
+        // Non-empty true_washout_total >= 95% recall + clean indoor/glasses/window/ROI passes.
+        let full_pass = Hw7Summary {
+            true_washout_total: 20,
+            true_washout_recalled: 19,
+            roi_settle_pairs: 10,
+            roi_settle_monotonic_drops: 10,
+            ..no_washout_gt
+        };
+        assert!(evaluate_hw7_pass(&full_pass));
+
+        // Failing ADR-0048 ROI settle monotonicity fails HW-7.
+        let bad_roi = Hw7Summary {
+            roi_settle_monotonic_drops: 5,
+            ..full_pass
+        };
+        assert!(!evaluate_hw7_pass(&bad_roi));
+    }
+
+    #[test]
+    fn hw6_not_run_without_profile_latency_and_lk_probe_scoped_to_moving_stratum() {
+        let not_run = evaluate_hw6_status(false, &Hw6LatencySummary::default());
+        assert_eq!(not_run, GateStatus::NotRun);
+        assert!(!not_run.is_pass());
+        assert_eq!(not_run.as_str(), "NOT_RUN");
+
+        let fast_lat = Hw6LatencySummary {
+            total_ngf_p50: Some(3.2),
+            total_ngf_p95: Some(4.8),
+            lk_tested: 10,
+            lk_converged: 10,
+            ..Hw6LatencySummary::default()
+        };
+        assert_eq!(evaluate_hw6_status(true, &fast_lat), GateStatus::Pass);
+        let lk_failed = Hw6LatencySummary {
+            lk_converged: 9,
+            ..fast_lat
+        };
+        assert_eq!(evaluate_hw6_status(true, &lk_failed), GateStatus::Fail);
+
+        // Verify Markdown export displays NOT_RUN and pass=false when hw6_status == NotRun.
+        let dummy_report = CampaignReportData {
+            campaign: CampaignManifest {
+                schema: BUNDLE_SCHEMA_V1.to_string(),
+                camera_tag: "nexigo_n930w".to_string(),
+                vid_pid: "3443:c803".to_string(),
+                driver: "uvcvideo".to_string(),
+                kernel: "6.15.0".to_string(),
+                mode: CaptureMode::Concurrent,
+                git_sha: "aa2df42d".to_string(),
+                created_utc: "2026-12-28T06:00:00Z".to_string(),
+            },
+            n_subjects: 1,
+            records: Vec::new(),
+            hw1: Hw1CampaignSummary {
+                strobe_fit: None,
+                chart_fit: None,
+                manual_fit: None,
+                selected_model: InverseCrfModel::Linear,
+                selected_range: CodeRange::Full0To255,
+                selected_pedestal: 0.0,
+                pass: true,
+            },
+            hw2: Hw2CampaignSummary {
+                ae_sync_trials: 0,
+                valid_lag_trials: 0,
+                lag_aligned_trials: 0,
+                lag_mismatched_trials: 0,
+                passed_lag_trials: 0,
+                lag_sync_verified: false,
+                median_r_lit_0: None,
+                median_r_lit_m1: None,
+                median_r_lit_p1: None,
+                median_res_capture_stats: None,
+                median_res_border_only: None,
+                median_res_uncompensated: None,
+                phase_alternating_count: 0,
+                inverted_detected_count: 0,
+                last_diagnostic: LagDiagnostic::InsufficientContiguousFrames,
+                pass: false,
+            },
+            hw3_pass: false,
+            hw4_pass: false,
+            hw5_pass: false,
+            hw6_status: GateStatus::NotRun,
+            hw7_pass: false,
+            hw3_attacks_accepted: 0,
+            hw3_attacks_abstained: 0,
+            hw3_attacks_total: 0,
+            hw3_vinyl_accepted: 0,
+            hw3_vinyl_abstained: 0,
+            hw3_vinyl_total: 0,
+            hw3_phot_auc: None,
+            hw3_stereo_auc: None,
+            hw3_tripod_stereo_auc: None,
+            hw3_cotton_shift: None,
+            hw3_phone_kappa_sep: None,
+            hw4_bpcer_spoofs: 0,
+            hw4_bpcer_total: 0,
+            hw4_indoor_abstains: 0,
+            hw4_indoor_total: 0,
+            hw4_led_err_p95_cm: None,
+            hw4_glasses_bpcer_delta: None,
+            hw5_ngf_stats: FrontendStats {
+                valid_match_rate: 0.0,
+                median_match_count: 0.0,
+                flat_vinyl_abs_s_relief_median: f64::INFINITY,
+                genuine_vs_vinyl_auc: 0.0,
+                bias_gap_sigma: 0.0,
+                p95_total_cpu_ms: f64::INFINITY,
+            },
+            hw5_dual_stats: FrontendStats {
+                valid_match_rate: 0.0,
+                median_match_count: 0.0,
+                flat_vinyl_abs_s_relief_median: f64::INFINITY,
+                genuine_vs_vinyl_auc: 0.0,
+                bias_gap_sigma: 0.0,
+                p95_total_cpu_ms: f64::INFINITY,
+            },
+            hw5_selection: StereoFrontendChoice::SubThresholdBaseline,
+            hw5_seq_high_noise_abstains: 0,
+            hw5_seq_false_stereo_spoofs: 0,
+            hw5_seq_evaluated: 0,
+            hw5_seq_skew_p50_ms: None,
+            hw5_torr_gric_margin: None,
+            hw5_fundamental_sampson_rms_px: None,
+            hw5_fundamental_dlt_s7_s8: None,
+            hw6_latency: Hw6LatencySummary::default(),
+            hw7: Hw7Summary::default(),
+        };
+        let (_j, md) = build_share_safe_exports(&dummy_report, &[]).expect("not_run export");
+        assert!(md.contains("| **HW-6** | CPU Latency & LK Convergence | **NOT_RUN** |"));
+        assert!(md.contains("- **HW-6 Status:** `NOT_RUN` (`pass=false`)"));
+
+        // Verify probe_moving_lk_convergence skips Sunlight/CloseWashout/VinylFlat/AeSync
+        // and converges cleanly on Moving with saturation-masked forehead.
+        let (w, h) = (160u32, 120u32);
+        let bbox = [36.0_f32, 20.0, 124.0, 104.0];
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        let mut burst_frames = Vec::new();
+        let mut burst_pixels = Vec::new();
+        for k in 0..4usize {
+            let illum = if k % 2 == 0 {
+                BurstIllumination::Lit
+            } else {
+                BurstIllumination::Dark
+            };
+            let shift_x = if k >= 2 { 3.0_f64 } else { 0.0_f64 };
+            let mut img = vec![0u8; (w * h) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let clip = (22..36).contains(&y)
+                        && ((52.0 + shift_x)..(108.0 + shift_x)).contains(&(x as f64));
+                    img[y * (w as usize) + x] = if clip && illum == BurstIllumination::Lit {
+                        255
+                    } else {
+                        synth_moving_face_sample(
+                            x as f64 - shift_x,
+                            y as f64,
+                            illum == BurstIllumination::Lit,
+                        )
+                    };
+                }
+            }
+            burst_frames.push(make_burst_frame(
+                k,
+                illum,
+                Some(10_000),
+                Some(100),
+                2_000_000 + (k as u64) * 33_333,
+                1,
+                90.0,
+            ));
+            burst_pixels.push(img);
+        }
+
+        let make_trial = |stratum: Stratum, clipped: bool| LoadedTrialBundle {
+            trial_dir_name: "trial_001".to_string(),
+            manifest: TrialManifest {
+                schema: BUNDLE_SCHEMA_V1.to_string(),
+                stratum,
+                trial_index: 1,
+                roi_phase: RoiPhase::None,
+                chained_bursts: 1,
+                crf_meta: None,
+                mode: CaptureMode::Concurrent,
+                rgb: RgbFrameManifest {
+                    width: w,
+                    height: h,
+                    sensor_rotation: SensorRotation::Deg0,
+                    capture_start_offset_us: 0,
+                    capture_end_offset_us: 100,
+                },
+                ir: IrFrameManifest {
+                    width: w,
+                    height: h,
+                    sensor_rotation: SensorRotation::Deg0,
+                    ir_metadata_crop: "none".to_string(),
+                    ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                    white_level: Some(255),
+                    grey16_shift: None,
+                    metadata_inverted: false,
+                    ambient_observed: true,
+                    camera_classified_frames: 4,
+                    camera_lit_frames: 2,
+                    gate_index: Some(0),
+                    lit_mean: 90.0,
+                    ambient_mean: 30.0,
+                    rgb_ir_skew_ms: 1.0,
+                },
+                raw_gate_snapshot: None,
+                burst_frames: burst_frames.clone(),
+            },
+            rgb: vec![0u8; (w * h * 3) as usize],
+            ir_gate: burst_pixels[0].clone(),
+            burst_pixels: if clipped {
+                vec![vec![255u8; (w * h) as usize]; 4]
+            } else {
+                burst_pixels.clone()
+            },
+            raw_gate: None,
+        };
+
+        for excluded in [
+            Stratum::Sunlight,
+            Stratum::CloseWashout,
+            Stratum::VinylFlat,
+            Stratum::AeSync,
+        ] {
+            assert!(
+                probe_moving_lk_convergence(&make_trial(excluded, true), bbox, lut).is_none(),
+                "LK probe must skip {excluded:?}"
+            );
+        }
+
+        let (conv, disp_opt) =
+            probe_moving_lk_convergence(&make_trial(Stratum::Moving, false), bbox, lut)
+                .expect("Moving stratum must be probed");
+        assert!(conv, "Moving burst with saturation mask must converge");
+        let disp = disp_opt.expect("LK displacement");
+        assert!(
+            (disp - 3.0).abs() <= 0.5,
+            "expected ~3.0 px shift, got {disp}"
+        );
     }
 
     #[test]

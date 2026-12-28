@@ -31,6 +31,7 @@ pub mod photometry;
 pub mod pnp;
 pub mod quality;
 pub mod radiometry;
+pub mod stereo;
 #[cfg(feature = "tflite")]
 pub mod tflite;
 #[cfg(any(feature = "onnx", feature = "tflite"))]

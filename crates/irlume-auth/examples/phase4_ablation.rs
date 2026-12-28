@@ -1566,7 +1566,9 @@ fn run_gate_4_1_forensics(
         }));
     }
 
-    // 3. Paired 8 modes x 8 patch sizes x 2 sigmas (128 checks, shared noise field per (m_raw, sigma)).
+    // 3. Paired 8 modes x 8 patch sizes x 2 sigmas (128 checks, fixed reference noise-field seed
+    //    42 matching forensics.rs:1560) plus a cli.seed-derived paired-excess check across the
+    //    exact same 128-point grid.
     let modes = [
         "clean_smooth",
         "clean_grad",
@@ -1579,6 +1581,7 @@ fn run_gate_4_1_forensics(
     ];
     let patch_sizes = [48usize, 56, 64, 72, 80, 96, 112, 128];
     let sigmas = [1.5_f64, 0.8_f64];
+    let paired_reference_seed = 42u64;
     let mut total_mode_checks = 0usize;
     let mut false_moire_triggers = 0usize;
     let mut max_non_moire_rp = 0.0_f64;
@@ -1589,14 +1592,20 @@ fn run_gate_4_1_forensics(
     let mut moire_scores = Vec::new();
     let mut clean_scores = Vec::new();
 
+    let mut cli_seed_checks = 0usize;
+    let mut cli_seed_clean_ge = 0usize;
+    let mut cli_seed_artifact_ge = 0usize;
+    let mut cli_seed_paired_excesses = Vec::new();
+    let mut cli_seed_max_excess = f64::NEG_INFINITY;
+
     for (pi, &m_raw) in patch_sizes.iter().enumerate() {
         let (w, h, bbox) = bbox_for_target_m_raw(m_raw);
         let expected_side = if (64..96).contains(&m_raw) { 64 } else { m_raw };
-        let base_seed = 42u64;
         for &sigma in &sigmas {
             for &mode in &modes {
                 total_mode_checks += 1;
-                let rgb = make_forensics_mode_frame(w, h, &bbox, mode, sigma, base_seed);
+                let rgb =
+                    make_forensics_mode_frame(w, h, &bbox, mode, sigma, paired_reference_seed);
                 let Some(rep) = analyze_rgb_forensics(&rgb, w, h, &bbox, &cfg) else {
                     false_moire_triggers += 1;
                     continue;
@@ -1619,11 +1628,38 @@ fn run_gate_4_1_forensics(
                     }
                 }
             }
+
+            let cli_pair_seed = cli.seed ^ 0x4100_0000 ^ (pi as u64);
+            let mut cli_clean_rp = None;
+            for &mode in &modes {
+                cli_seed_checks += 1;
+                let rgb = make_forensics_mode_frame(w, h, &bbox, mode, sigma, cli_pair_seed);
+                if let Some(rp) = analyze_rgb_forensics(&rgb, w, h, &bbox, &cfg)
+                    .and_then(|r| r.moire_peak_excess_face)
+                {
+                    if mode == "clean_smooth" {
+                        cli_clean_rp = Some(rp);
+                        if rp >= 7.5 {
+                            cli_seed_clean_ge += 1;
+                        }
+                    } else {
+                        if rp >= 7.5 {
+                            cli_seed_artifact_ge += 1;
+                        }
+                        if let Some(base_rp) = cli_clean_rp {
+                            let excess = rp - base_rp;
+                            cli_seed_paired_excesses.push(excess);
+                            cli_seed_max_excess = cli_seed_max_excess.max(excess);
+                        }
+                    }
+                }
+            }
         }
         if m_raw >= 96 {
             let mut no_mcu_cfg = cfg;
             no_mcu_cfg.mjpeg_mcu16_notch = false;
-            let rgb_mcu = make_forensics_mode_frame(w, h, &bbox, "mcu_16x16_2d", 1.5, base_seed);
+            let rgb_mcu =
+                make_forensics_mode_frame(w, h, &bbox, "mcu_16x16_2d", 1.5, paired_reference_seed);
             let unnotched_rp = analyze_rgb_forensics(&rgb_mcu, w, h, &bbox, &no_mcu_cfg)
                 .and_then(|r| r.moire_peak_excess_face)
                 .unwrap_or(0.0);
@@ -1653,6 +1689,8 @@ fn run_gate_4_1_forensics(
         }
     }
     let synth_moire_auc = roc_auc(&moire_scores, &clean_scores).unwrap_or(0.0);
+    let cli_seed_median_excess = median_f64(&cli_seed_paired_excesses);
+    let cli_seed_paired_excess_ok = cli_seed_median_excess.is_some_and(|v| v.abs() < 0.5);
 
     // 4. Honest independent-seed AWGN quantized Rayleigh tail audit at N=64 vs N=128.
     let mut awgn_tail_rows = Vec::new();
@@ -1769,6 +1807,7 @@ fn run_gate_4_1_forensics(
     let synth_pass = small_abstain_ok
         && open_fracs_ok
         && false_moire_triggers == 0
+        && cli_seed_paired_excess_ok
         && patch_side_ok
         && mcu_neg_control_ok
         && min_moire_rp >= 40.0
@@ -2113,7 +2152,9 @@ fn run_gate_4_1_forensics(
             },
             "casia_fasd": {
                 "n_total": casia.len(),
-                "n_train": casia.iter().filter(|s| s.is_train).count(),
+                "n_train_all_dir": casia.iter().filter(|s| s.is_train).count(),
+                "n_train_clean": casia.iter().filter(|s| s.is_train && !s.is_hr1).count(),
+                "n_train_hr1_excluded": casia.iter().filter(|s| s.is_train && s.is_hr1).count(),
                 "n_test_live": casia_te_live.len(),
                 "n_test_spoof_all_dir": casia_te_spoof_all.len(),
                 "n_test_spoof_excl_hr1": casia_te_spoof_clean.len(),
@@ -2166,9 +2207,19 @@ fn run_gate_4_1_forensics(
             "open_spectral_fractions": open_frac_rows,
             "open_spectral_fractions_ok": open_fracs_ok,
             "total_paired_mode_checks": total_mode_checks,
+            "paired_reference_seed": paired_reference_seed,
             "false_moire_triggers": false_moire_triggers,
             "false_moire_rate": (false_moire_triggers as f64) / (total_mode_checks.max(1) as f64),
             "max_non_moire_rp": max_non_moire_rp,
+            "cli_seed_paired_sweep": {
+                "seed": format!("0x{:016x}", cli.seed),
+                "total_checks": cli_seed_checks,
+                "clean_smooth_ge_7_5_count": cli_seed_clean_ge,
+                "artifact_modes_ge_7_5_count": cli_seed_artifact_ge,
+                "median_paired_excess_rp": json_opt(cli_seed_median_excess),
+                "max_paired_excess_rp": cli_seed_max_excess,
+                "pass": cli_seed_paired_excess_ok,
+            },
             "patch_side_contract_ok": patch_side_ok,
             "mcu16_negative_control_ok": mcu_neg_control_ok,
             "min_diagonal_moire_rp": min_moire_rp,
@@ -2606,12 +2657,11 @@ fn eval_uncropped_pair_dataset(
     struct PrepFace {
         id_idx: usize,
         img: LoadedImage,
+        bbox: [f32; 4],
         lm5: Landmarks5,
         mesh_lm: Vec<(f32, f32)>,
         pose: Pose3D,
         ofiq: Option<OfiqQualityMetrics>,
-        bg_ratio: Option<f64>,
-        flat_sig: Option<f64>,
         clean_emb: [f32; 512],
         clean_status: RelightStatus,
         clean_relit_emb: [f32; 512],
@@ -2682,7 +2732,12 @@ fn eval_uncropped_pair_dataset(
                     if rl.relit_chip_rgb.is_none() && rl.diagnostics.applied_beta == 0.0 {
                         clean_bypass_exact_match += 1;
                     }
-                    clean_emb
+                    // Non-tautological check: if BypassedClean ever returned Some(chip),
+                    // embed it so clean_bypass_max_cos_diff detects any embedding drift.
+                    rl.relit_chip_rgb
+                        .as_deref()
+                        .and_then(|c| models.embed_chip(c))
+                        .unwrap_or(clean_emb)
                 }
                 RelightStatus::AppliedSoftBlend => {
                     total_clean_applied += 1;
@@ -2699,12 +2754,11 @@ fn eval_uncropped_pair_dataset(
             id_faces.push(PrepFace {
                 id_idx,
                 img,
+                bbox,
                 lm5,
                 mesh_lm,
                 pose,
                 ofiq,
-                bg_ratio,
-                flat_sig,
                 clean_emb,
                 clean_status: rl.diagnostics.status,
                 clean_relit_emb,
@@ -2721,6 +2775,8 @@ fn eval_uncropped_pair_dataset(
     // 1. Clean genuine/impostor pairs (bypassed-clean exact parity + all-clean metrics).
     let mut clean_gen_base = Vec::new();
     let mut clean_gen_rl = Vec::new();
+    let mut clean_bypass_gen_base = Vec::new();
+    let mut clean_bypass_gen_rl = Vec::new();
     let mut clean_bypass_max_cos_diff = 0.0_f64;
     let mut clean_bypass_pairs = 0usize;
     let mut clean_imp_base = Vec::new();
@@ -2735,12 +2791,14 @@ fn eval_uncropped_pair_dataset(
         clean_gen_rl.push(c_rl);
         if p.clean_status == RelightStatus::BypassedClean {
             clean_bypass_pairs += 1;
+            clean_bypass_gen_base.push(c_base);
+            clean_bypass_gen_rl.push(c_rl);
             clean_bypass_max_cos_diff = clean_bypass_max_cos_diff.max((c_base - c_rl).abs());
         }
         for (offset, step) in [(1usize, 1usize), (7, 1), (13, 1)] {
             if prepared_by_id.len() > 1 {
                 let j = (i + offset * step) % prepared_by_id.len();
-                if j != i {
+                if j != i && prepared_by_id[j][1].id_idx != g.id_idx {
                     let imp = &prepared_by_id[j][1];
                     clean_imp_base.push(f64::from(cosine(&g.clean_emb, &imp.clean_emb)));
                     clean_imp_rl.push(f64::from(cosine(&g.clean_emb, &imp.clean_relit_emb)));
@@ -2763,7 +2821,13 @@ fn eval_uncropped_pair_dataset(
         let mut imp_after = Vec::new();
         let mut sat_fracs = Vec::new();
         let mut triggered = 0usize;
-        let mut probes_before: Vec<(usize, [f32; 512], [f32; 512])> = Vec::new();
+        struct ShadedPairEmb {
+            id_idx: usize,
+            gallery_emb: [f32; 512],
+            probe_before: [f32; 512],
+            probe_after: [f32; 512],
+        }
+        let mut evaluated_pairs: Vec<ShadedPairEmb> = Vec::new();
 
         for faces in &prepared_by_id {
             let g = &faces[0];
@@ -2781,6 +2845,12 @@ fn eval_uncropped_pair_dataset(
             let Some(emb_before) = models.embed_chip(&shaded_chip) else {
                 continue;
             };
+            let fg_shaded =
+                analyze_rgb_forensics(&shaded.rgb, shaded.width, shaded.height, &p.bbox, &fg_cfg);
+            let bg_ratio_shaded = fg_shaded.as_ref().and_then(|r| r.bg_to_face_luma_ratio);
+            let flat_sig_shaded = fg_shaded
+                .as_ref()
+                .and_then(|r| r.noise.map(|n| n.face_sigma_flat));
             let ofiq_shaded = measure_ofiq_quality(
                 &shaded.rgb,
                 shaded.width,
@@ -2799,8 +2869,8 @@ fn eval_uncropped_pair_dataset(
                 &p.mesh_lm,
                 &p.pose,
                 ofiq_shaded.as_ref().or(p.ofiq.as_ref()),
-                p.bg_ratio,
-                p.flat_sig,
+                bg_ratio_shaded,
+                flat_sig_shaded,
                 &rl_cfg,
             );
             let emb_after = if rl.diagnostics.status == RelightStatus::AppliedSoftBlend {
@@ -2816,18 +2886,23 @@ fn eval_uncropped_pair_dataset(
             };
             gen_before.push(f64::from(cosine(&g.clean_emb, &emb_before)));
             gen_after.push(f64::from(cosine(&g.clean_emb, &emb_after)));
-            probes_before.push((g.id_idx, emb_before, emb_after));
+            evaluated_pairs.push(ShadedPairEmb {
+                id_idx: g.id_idx,
+                gallery_emb: g.clean_emb,
+                probe_before: emb_before,
+                probe_after: emb_after,
+            });
         }
 
-        let n_p = probes_before.len();
-        for (i, group_faces) in prepared_by_id.iter().enumerate().take(n_p) {
-            let g_emb = &group_faces[0].clean_emb;
+        let n_p = evaluated_pairs.len();
+        for (i, entry) in evaluated_pairs.iter().enumerate() {
             for offset in [1usize, 5, 11] {
                 if n_p > 1 {
                     let j = (i + offset) % n_p;
-                    if j != i {
-                        imp_before.push(f64::from(cosine(g_emb, &probes_before[j].1)));
-                        imp_after.push(f64::from(cosine(g_emb, &probes_before[j].2)));
+                    let other = &evaluated_pairs[j];
+                    if other.id_idx != entry.id_idx {
+                        imp_before.push(f64::from(cosine(&entry.gallery_emb, &other.probe_before)));
+                        imp_after.push(f64::from(cosine(&entry.gallery_emb, &other.probe_after)));
                     }
                 }
             }
@@ -2876,8 +2951,19 @@ fn eval_uncropped_pair_dataset(
 
     let clean_fnmr_base = fnmr_at_target_fmr(&clean_gen_base, &clean_imp_base, 0.01).map(|x| x.0);
     let clean_fnmr_rl = fnmr_at_target_fmr(&clean_gen_rl, &clean_imp_rl, 0.01).map(|x| x.0);
-    let bypass_exact_ok =
-        clean_bypass_exact_match == total_clean_bypassed && clean_bypass_max_cos_diff == 0.0;
+    let bypass_fnmr_base =
+        fnmr_at_target_fmr(&clean_bypass_gen_base, &clean_imp_base, 0.01).map(|x| x.0);
+    let bypass_fnmr_rl =
+        fnmr_at_target_fmr(&clean_bypass_gen_rl, &clean_imp_base, 0.01).map(|x| x.0);
+    let bypass_fnmr_regression = match (bypass_fnmr_base, bypass_fnmr_rl) {
+        (Some(b), Some(a)) => Some(a - b),
+        _ => None,
+    };
+    let bypass_exact_ok = total_clean_bypassed > 0
+        && clean_bypass_pairs > 0
+        && clean_bypass_exact_match == total_clean_bypassed
+        && clean_bypass_max_cos_diff == 0.0
+        && bypass_fnmr_regression.is_some_and(|d| d <= 0.0);
 
     json!({
         "dataset": name,
@@ -2889,7 +2975,7 @@ fn eval_uncropped_pair_dataset(
         "clean_abstained_count": total_clean_abstained,
         "clean_bypass_pairs": clean_bypass_pairs,
         "clean_bypass_max_cos_diff": clean_bypass_max_cos_diff,
-        "clean_bypass_fnmr_regression": 0.0,
+        "clean_bypass_fnmr_regression": json_opt(bypass_fnmr_regression),
         "clean_bypass_exact_ok": bypass_exact_ok,
         "clean_all_fnmr_at_1e2_before": json_opt(clean_fnmr_base),
         "clean_all_fnmr_at_1e2_after": json_opt(clean_fnmr_rl),
@@ -2898,6 +2984,25 @@ fn eval_uncropped_pair_dataset(
         "side_45deg": side45,
         "harsh_bottom": bottom,
     })
+}
+
+fn evaluate_lfw_1155_routing_pass(arms: &Map<String, Value>) -> bool {
+    let base_ok = arms.get("base_0").is_some_and(|arm| {
+        arm["n_frames"].as_u64().unwrap_or(0) >= 10
+            && arm["tier_clean_frac"].as_f64().is_some_and(|v| v >= 0.95)
+    });
+    let photon_ok = arms.get("photon_0.02").is_some_and(|arm| {
+        let n_ok = arm["n_frames"].as_u64().unwrap_or(0) >= 10;
+        let abs_ok = arm["tier_abstain_frac"].as_f64().is_some_and(|v| v >= 0.95);
+        let unrouted = arm["unrouted_vit_refusal_rate"].as_f64();
+        let routed = arm["routed_clean_tier_refusal_rate"].as_f64();
+        let collapse_ok = match (unrouted, routed) {
+            (Some(u), Some(r)) => r <= 0.05 && r < u,
+            _ => false,
+        };
+        n_ok && abs_ok && collapse_ok
+    });
+    base_ok && photon_ok
 }
 
 fn run_gate_4_2_relight(
@@ -3238,7 +3343,8 @@ fn run_gate_4_2_relight(
                 wflw_norm.push(p);
             }
         }
-        let wflw_cap = (cli.max_samples / 2).clamp(20, 200);
+        let eff_caps = resolve_effective_caps(cli);
+        let wflw_cap = eff_caps.wflw_per_bucket;
         let pick_norm: Vec<PathBuf> = evenly_spaced_indices(wflw_norm.len(), wflw_cap)
             .into_iter()
             .map(|i| wflw_norm[i].clone())
@@ -3339,7 +3445,7 @@ fn run_gate_4_2_relight(
                 lfw_ids.push((name, imgs));
             }
         }
-        let pair_cap = (cli.max_samples / 4).clamp(20, 100);
+        let pair_cap = eff_caps.pair_dataset_ids;
         let lfw_picked: Vec<(String, Vec<PathBuf>)> =
             evenly_spaced_indices(lfw_ids.len(), pair_cap)
                 .into_iter()
@@ -3388,7 +3494,7 @@ fn run_gate_4_2_relight(
             .filter(|x| x.0)
             .map(|x| (x.1.clone(), x.2.clone()))
             .collect();
-        let agedb_cap = (cli.max_samples / 4).clamp(20, 100);
+        let agedb_cap = eff_caps.agedb_pairs;
         let agedb_idxs = evenly_spaced_indices(agedb_pos.len(), agedb_cap);
         let mut agedb_eval_n = 0usize;
         let mut agedb_bypassed = 0usize;
@@ -3445,7 +3551,13 @@ fn run_gate_4_2_relight(
                     if rl.relit_chip_rgb.is_none() && rl.diagnostics.applied_beta == 0.0 {
                         agedb_bypass_exact += 1;
                     }
-                    let c_rl = f64::from(cosine(&e1, &e2));
+                    // Non-tautological check: embed relit_chip_rgb if unexpectedly returned.
+                    let e2_rl = rl
+                        .relit_chip_rgb
+                        .as_deref()
+                        .and_then(|c| m.embed_chip(c))
+                        .unwrap_or(e2);
+                    let c_rl = f64::from(cosine(&e1, &e2_rl));
                     agedb_bypass_max_diff = agedb_bypass_max_diff.max((c_base - c_rl).abs());
                 }
                 RelightStatus::AppliedSoftBlend => agedb_applied += 1,
@@ -3453,12 +3565,13 @@ fn run_gate_4_2_relight(
             }
         }
         let agedb_ok = agedb_eval_n >= 10
+            && agedb_bypassed > 0
             && agedb_bypass_exact == agedb_bypassed
             && agedb_bypass_max_diff == 0.0;
 
         // 3e. Real LFW #1155 grain & photon perturbation routing check.
         let mut lfw_1155_imgs = Vec::new();
-        for (_id, paths) in lfw_picked.iter().take(40) {
+        for (_id, paths) in lfw_picked.iter().take(eff_caps.lfw_1155_frames) {
             if let Ok(img) = load_image_single(&paths[0]) {
                 if let Some((bbox, _)) = m.detect_top(&img) {
                     lfw_1155_imgs.push((img, bbox));
@@ -3665,9 +3778,11 @@ fn run_gate_4_2_relight(
         let lfw_ok = check_pair_rep(&lfw_rep);
         let cfpw_ok = check_pair_rep(&cfpw_rep);
 
+        let lfw_1155_ok = evaluate_lfw_1155_routing_pass(&lfw_1155_arms);
+
         // Spec Section 10.1 specifies `fairface` balanced-light subgroup trigger parity;
         // both balanced-light and unfiltered all-valid parity are reported transparently.
-        real_pass = wflw_ok && lfw_ok && cfpw_ok && agedb_ok && ff_bal_ok;
+        real_pass = wflw_ok && lfw_ok && cfpw_ok && agedb_ok && lfw_1155_ok && ff_bal_ok;
         real_section = json!({
             "wflw_illumination_audit": {
                 "note": "WFLW has illumination attribute labels only (ZERO identity pairs evaluated)",
@@ -3697,6 +3812,7 @@ fn run_gate_4_2_relight(
                 "pass": agedb_ok,
             },
             "lfw_1155_perturbation_routing": Value::Object(lfw_1155_arms),
+            "lfw_1155_routing_pass": lfw_1155_ok,
             "fairface_trigger_parity_balanced_light": ff_bal_parity,
             "fairface_trigger_parity_all_valid": ff_all_parity,
             "fairface_all_valid_hybrid_pass": ff_all_ok,
@@ -4543,11 +4659,19 @@ fn linear_smith_recursion_max_abs(lambda: f64, d_hat: usize, d_true: usize, step
 fn run_gate_4_4_ae(_cli: &Cli) -> Result<Value, String> {
     let base = default_ae_cfg();
 
-    // 1. Reproduce Schur instability of lambda = 1.0 and 0.70 vs stability of 0.45..0.65.
-    let div_1_0 = linear_smith_recursion_max_abs(1.0, 2, 1, 80);
-    let div_0_70 = linear_smith_recursion_max_abs(0.70, 2, 1, 120);
-    let stable_0_65 = linear_smith_recursion_max_abs(0.65, 2, 3, 120);
-    let schur_boundary_reproduced = div_1_0 > 1e5 && div_0_70 > 10.0 && stable_0_65 < 0.25;
+    // 1. Reproduce Schur instability of lambda = 1.0 and 0.70 vs stability of 0.65 consistently
+    //    on BOTH +-1-frame lag-mismatch plants: (d_hat = 2, d_true = 1) and (d_hat = 2, d_true = 3)
+    //    across the identical 120-step horizon.
+    let schur_horizon = 120usize;
+    let d21_lam_1_0 = linear_smith_recursion_max_abs(1.0, 2, 1, schur_horizon);
+    let d21_lam_0_70 = linear_smith_recursion_max_abs(0.70, 2, 1, schur_horizon);
+    let d21_lam_0_65 = linear_smith_recursion_max_abs(0.65, 2, 1, schur_horizon);
+    let d23_lam_1_0 = linear_smith_recursion_max_abs(1.0, 2, 3, schur_horizon);
+    let d23_lam_0_70 = linear_smith_recursion_max_abs(0.70, 2, 3, schur_horizon);
+    let d23_lam_0_65 = linear_smith_recursion_max_abs(0.65, 2, 3, schur_horizon);
+    let schur_d21_ok = d21_lam_1_0 > 1e5 && d21_lam_0_70 > 10.0 && d21_lam_0_65 < 0.25;
+    let schur_d23_ok = d23_lam_1_0 > 1e5 && d23_lam_0_70 > 10.0 && d23_lam_0_65 < 0.25;
+    let schur_boundary_reproduced = schur_d21_ok && schur_d23_ok;
 
     // 2. Full 432-scenario (>= 378) lag-mismatch + coarse-tick + g_max matrix -> 0 fails.
     let lag_pairs = [
@@ -4999,9 +5123,21 @@ fn run_gate_4_4_ae(_cli: &Cli) -> Result<Value, String> {
         "gate": "4.4_ae",
         "passed": passed,
         "schur_instability_reproduced": schur_boundary_reproduced,
-        "schur_lambda_1_0_tail": div_1_0,
-        "schur_lambda_0_70_tail": div_0_70,
-        "schur_lambda_0_65_tail": stable_0_65,
+        "schur_boundary": {
+            "horizon_steps": schur_horizon,
+            "d_hat_2_d_true_1": {
+                "lambda_1_0_tail": d21_lam_1_0,
+                "lambda_0_70_tail": d21_lam_0_70,
+                "lambda_0_65_tail": d21_lam_0_65,
+                "pass": schur_d21_ok,
+            },
+            "d_hat_2_d_true_3": {
+                "lambda_1_0_tail": d23_lam_1_0,
+                "lambda_0_70_tail": d23_lam_0_70,
+                "lambda_0_65_tail": d23_lam_0_65,
+                "pass": schur_d23_ok,
+            },
+        },
         "lag_mismatch_matrix_total": total_scenarios,
         "lag_mismatch_matrix_failed": failed_scenarios,
         "lag_mismatch_max_settle_frame": max_settle_frame,
@@ -5530,7 +5666,7 @@ fn eval_oulu_casia_ngf_real(
     let mut blank_screen_abstained = 0usize;
     let mut blank_screen_total = 0usize;
 
-    let frames_cap = max_frames_per_seq.clamp(1, 30);
+    let frames_cap = max_frames_per_seq.max(1);
     for (lighting, subj, _expr, vl_dir, ni_dir) in &picked {
         let vl_files = list_sorted_images(vl_dir, &["jpeg", "jpg"])?;
         let ni_files = list_sorted_images(ni_dir, &["jpeg", "jpg"])?;
@@ -5577,7 +5713,7 @@ fn eval_oulu_casia_ngf_real(
                     matched_edges.push(rep.active_edge_count as f64);
                 }
             }
-            // Keep one representative mid-sequence frame per sequence for cross-subject swap & blank-screen tests.
+            // Keep the first detected frame per sequence for cross-subject swap & blank-screen tests.
             if ready_frames
                 .last()
                 .is_none_or(|last| last.subj != *subj || last.lighting != *lighting)
@@ -6545,9 +6681,12 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
     let adr0008_ok = adr0008_violations == 0 && max_line_bytes < 384;
 
     // 7. End-to-end incremental per-frame CPU shadow microbenchmark (< 4.0 ms budget).
-    // Uses a realistic 320x240 webcam scene with a 128x128 native face patch (M_raw = 128,
-    // full N = 128 2D FFT) + 82-vertex SH9 relight + 64x64 squared NGF + emitter-OFF + AE +
-    // 1-Euro + Kalman + 4-ch SwapChangePointGuard + format_phase4_telemetry_log.
+    // Pads bench_scene on the right to 360x240 so bench_bbox = [20, 20, 192, 220] yields
+    // exact M_raw == 128 (full N = 128 2D FFT on both face and disjoint background strip) +
+    // 82-vertex SH9 relight + emitter-OFF + 64x64 squared NGF + AE + 1-Euro + Kalman +
+    // 4-ch SwapChangePointGuard + format_phase4_telemetry_log.
+    // Note: private helper `warp_rgb_linear_to_ir_bbox` in `irlume-auth/src/lib.rs` is not
+    // part of the public API surface timed here.
     let bench_scene = render_synthetic_sh_scene(
         make_frontal_pose(),
         [0.55, 0.42, 0.34],
@@ -6556,6 +6695,15 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         [0.0, 0.0, 1.0],
     )
     .ok_or_else(|| "bench_scene render failed".to_string())?;
+    let bench_fg_w = 360u32;
+    let bench_fg_h = bench_scene.height;
+    let mut bench_fg_rgb = vec![96u8; (bench_fg_w as usize) * (bench_fg_h as usize) * 3];
+    let src_row_bytes = (bench_scene.width as usize) * 3;
+    let dst_row_bytes = (bench_fg_w as usize) * 3;
+    for y in 0..(bench_fg_h as usize) {
+        bench_fg_rgb[y * dst_row_bytes..y * dst_row_bytes + src_row_bytes]
+            .copy_from_slice(&bench_scene.frame_rgb[y * src_row_bytes..(y + 1) * src_row_bytes]);
+    }
     let bench_scene_side = render_synthetic_sh_scene(
         make_frontal_pose(),
         [0.55, 0.42, 0.34],
@@ -6573,11 +6721,10 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         KalmanStrobeTracker::new(kf_cfg).ok_or_else(|| "kf_b init failed".to_string())?;
     let mut sw_b = SwapChangePointGuard::default_calibrated();
 
-    let n_warmup = 10usize;
-    let n_meas = if cfg!(debug_assertions) {
-        25usize
+    let (n_warmup, n_meas) = if cfg!(debug_assertions) {
+        (5usize, 25usize)
     } else {
-        80usize
+        (50usize, 100usize)
     };
     let mut fg_us = Vec::with_capacity(n_meas);
     let mut rl_bypass_us = Vec::with_capacity(n_meas);
@@ -6586,18 +6733,22 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
     let mut core_log_us = Vec::with_capacity(n_meas);
     let mut total_clean_ms = Vec::with_capacity(n_meas);
     let mut total_relit_ms = Vec::with_capacity(n_meas);
+    let mut bench_fft_patch_side = 0usize;
 
     for iter in 0..(n_warmup + n_meas) {
         let t_all = Instant::now();
         let t0 = Instant::now();
         let fg_rep = black_box(analyze_rgb_forensics(
-            black_box(&bench_scene.frame_rgb),
-            bench_scene.width,
-            bench_scene.height,
+            black_box(&bench_fg_rgb),
+            bench_fg_w,
+            bench_fg_h,
             &bench_bbox,
             &fg_cfg,
         ));
         let d_fg = t0.elapsed().as_secs_f64() * 1e6;
+        if let Some(ref r) = fg_rep {
+            bench_fft_patch_side = r.fft_patch_side;
+        }
 
         let t1 = Instant::now();
         let rl_clean = black_box(evaluate_and_relight_chip_sh9(
@@ -6732,11 +6883,12 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         && p95_total_ms < latency_budget_ms
         && med_relit_ms < latency_budget_ms
         && p95_relit_ms < latency_budget_ms;
-    let latency_ok = if cfg!(debug_assertions) {
-        med_total_ms.is_finite() && p95_total_ms.is_finite() && med_total_ms >= 0.0
-    } else {
-        latency_release_ok
-    };
+    let latency_ok = bench_fft_patch_side == FORENSICS_FFT_N
+        && if cfg!(debug_assertions) {
+            med_total_ms.is_finite() && p95_total_ms.is_finite() && med_total_ms >= 0.0
+        } else {
+            latency_release_ok
+        };
 
     // 8. Fail-closed repo invariants check (NEVER fail open if any file is unreadable!).
     let auth_lib_path = cli.repo_root.join("crates/irlume-auth/src/lib.rs");
@@ -6754,7 +6906,7 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         ("crates/irlume-auth/src/lib.rs", Some("\nmod tests {")),
         (
             "crates/irlume-auth/src/managed_pad.rs",
-            Some("\n#[cfg(test)]\nmod tests"),
+            Some("\n#[cfg(test)]\nmod "),
         ),
         ("crates/irlume-auth/src/grouped_auth.rs", None),
         (
@@ -6802,7 +6954,7 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         match fs::read_to_string(cli.repo_root.join(rel)) {
             Ok(src) => {
                 if let Some(ref mut c) = phase4_unsafe_count {
-                    *c += src.matches("unsafe {").count() + src.matches("unsafe fn ").count();
+                    *c += count_unsafe_code_keywords(&src);
                 }
             }
             Err(_) => {
@@ -6823,8 +6975,12 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
     let mut real_ok = true;
     if !cli.synthetic {
         let m = models.ok_or_else(|| "VisionModels required for real Gate 4.6".to_string())?;
-        let oulu_ngf =
-            eval_oulu_casia_ngf_real(&cli.datasets, m, cli.max_sequences, cli.max_frames_per_seq)?;
+        let oulu_ngf = eval_oulu_casia_ngf_real(
+            &cli.datasets,
+            m,
+            cli.max_sequences,
+            resolve_effective_caps(cli).oulu_casia_frames_per_seq,
+        )?;
         real_ok = oulu_ngf["pass"].as_bool().unwrap_or(false);
         real_section = json!({
             "oulu_casia_nir_ngf": oulu_ngf,
@@ -6895,6 +7051,8 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         "incremental_cpu_latency_ms": {
             "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
             "measured_iters": total_clean_ms.len(),
+            "forensics_fft_patch_side": bench_fft_patch_side,
+            "swap_guards_includes_private_warp": false,
             "forensics_128_median_us": json_opt(median_f64(&fg_us)),
             "relight_bypass_median_us": json_opt(median_f64(&rl_bypass_us)),
             "relight_applied_median_us": json_opt(median_f64(&rl_applied_us)),
@@ -6923,6 +7081,110 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
 // ---------------------------------------------------------------------------
 // CLI & Main
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EffectiveCaps {
+    wflw_per_bucket: usize,
+    pair_dataset_ids: usize,
+    agedb_pairs: usize,
+    lfw_1155_frames: usize,
+    oulu_casia_frames_per_seq: usize,
+}
+
+fn resolve_effective_caps(cli: &Cli) -> EffectiveCaps {
+    if cli.full {
+        EffectiveCaps {
+            wflw_per_bucket: usize::MAX,
+            pair_dataset_ids: usize::MAX,
+            agedb_pairs: usize::MAX,
+            lfw_1155_frames: usize::MAX,
+            oulu_casia_frames_per_seq: usize::MAX,
+        }
+    } else {
+        EffectiveCaps {
+            wflw_per_bucket: (cli.max_samples / 2).max(1),
+            pair_dataset_ids: (cli.max_samples / 4).max(1),
+            agedb_pairs: (cli.max_samples / 4).max(1),
+            lfw_1155_frames: (cli.max_samples / 10).max(1),
+            oulu_casia_frames_per_seq: cli.max_frames_per_seq.max(1),
+        }
+    }
+}
+
+/// Counts standalone Rust `unsafe` keyword tokens outside comments (`//`, `/* */`)
+/// and double-quoted string literals so `unsafe {`, `unsafe fn`, `unsafe impl`,
+/// `unsafe trait`, `unsafe extern`, and multiline `unsafe\n{` are all caught.
+fn count_unsafe_code_keywords(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+    let mut count = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < n {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < n && b == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if b == b'\\' && i + 1 < n {
+                i += 2;
+            } else {
+                if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if i + 6 <= n && &bytes[i..i + 6] == b"unsafe" {
+            let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let next_ok = i + 6 == n || !is_ident(bytes[i + 6]);
+            if prev_ok && next_ok {
+                count += 1;
+                i += 6;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GateSelection {
@@ -7422,5 +7684,116 @@ mod tests {
             Some(false),
             "gate 4.6 must fail closed when repo invariants cannot be verified: {rep}"
         );
+    }
+
+    #[test]
+    fn effective_caps_honor_defaults_explicit_overrides_and_full_without_silent_clamps() {
+        let def = parse_args_from(Vec::<&str>::new())
+            .expect("default args")
+            .expect("not help");
+        let dc = resolve_effective_caps(&def);
+        assert_eq!(dc.wflw_per_bucket, 200);
+        assert_eq!(dc.pair_dataset_ids, 100);
+        assert_eq!(dc.agedb_pairs, 100);
+        assert_eq!(dc.lfw_1155_frames, 40);
+        assert_eq!(dc.oulu_casia_frames_per_seq, 30);
+
+        let large = parse_args_from(["--max-samples", "1200", "--max-frames-per-seq", "60"])
+            .expect("large args")
+            .expect("not help");
+        let lc = resolve_effective_caps(&large);
+        assert_eq!(lc.wflw_per_bucket, 600);
+        assert_eq!(lc.pair_dataset_ids, 300);
+        assert_eq!(lc.agedb_pairs, 300);
+        assert_eq!(lc.lfw_1155_frames, 120);
+        assert_eq!(lc.oulu_casia_frames_per_seq, 60);
+
+        let full = parse_args_from(["--full"])
+            .expect("full args")
+            .expect("not help");
+        let fc = resolve_effective_caps(&full);
+        assert_eq!(fc.wflw_per_bucket, usize::MAX);
+        assert_eq!(fc.pair_dataset_ids, usize::MAX);
+        assert_eq!(fc.agedb_pairs, usize::MAX);
+        assert_eq!(fc.lfw_1155_frames, usize::MAX);
+        assert_eq!(fc.oulu_casia_frames_per_seq, usize::MAX);
+    }
+
+    #[test]
+    fn gate_4_4_schur_boundary_verifies_both_plus_minus_one_plants_at_120_steps() {
+        let cli = parse_args_from(["--synthetic", "--gate", "ae"])
+            .expect("ae args")
+            .expect("not help");
+        let rep = run_gate_4_4_ae(&cli).expect("gate 4.4 report");
+        let sb = &rep["schur_boundary"];
+        assert_eq!(sb["horizon_steps"].as_u64(), Some(120));
+        for plant in ["d_hat_2_d_true_1", "d_hat_2_d_true_3"] {
+            let p = &sb[plant];
+            assert_eq!(p["pass"].as_bool(), Some(true), "{plant}: {p}");
+            assert!(p["lambda_1_0_tail"].as_f64().unwrap() > 1e5);
+            assert!(p["lambda_0_70_tail"].as_f64().unwrap() > 10.0);
+            assert!(p["lambda_0_65_tail"].as_f64().unwrap() < 0.25);
+        }
+    }
+
+    #[test]
+    fn gate_4_2_lfw_1155_routing_predicate_fails_closed_on_regressed_arms() {
+        let mut good = Map::new();
+        good.insert(
+            "base_0".to_string(),
+            json!({ "n_frames": 40, "tier_clean_frac": 1.0 }),
+        );
+        good.insert(
+            "photon_0.02".to_string(),
+            json!({
+                "n_frames": 40,
+                "tier_abstain_frac": 1.0,
+                "unrouted_vit_refusal_rate": 0.725,
+                "routed_clean_tier_refusal_rate": 0.0,
+            }),
+        );
+        assert!(evaluate_lfw_1155_routing_pass(&good));
+
+        let mut bad_base = good.clone();
+        bad_base.insert(
+            "base_0".to_string(),
+            json!({ "n_frames": 40, "tier_clean_frac": 0.80 }),
+        );
+        assert!(!evaluate_lfw_1155_routing_pass(&bad_base));
+
+        let mut bad_photon = good.clone();
+        bad_photon.insert(
+            "photon_0.02".to_string(),
+            json!({
+                "n_frames": 40,
+                "tier_abstain_frac": 0.50,
+                "unrouted_vit_refusal_rate": 0.725,
+                "routed_clean_tier_refusal_rate": 0.40,
+            }),
+        );
+        assert!(!evaluate_lfw_1155_routing_pass(&bad_photon));
+
+        assert!(!evaluate_lfw_1155_routing_pass(&Map::new()));
+    }
+
+    #[test]
+    fn unsafe_keyword_scanner_detects_all_forms_and_ignores_comments_and_strings() {
+        let clean = r#"
+            // zero unsafe code here
+            /* unsafe { block comment } */
+            let msg = "unsafe fn in string";
+            fn safe_unsafe_helper() {}
+        "#;
+        assert_eq!(count_unsafe_code_keywords(clean), 0);
+
+        let dirty = r#"
+            unsafe fn a() {}
+            unsafe impl Send for Foo {}
+            unsafe trait Bar {}
+            unsafe extern "C" {}
+            fn b() { unsafe
+                { } }
+        "#;
+        assert_eq!(count_unsafe_code_keywords(dirty), 5);
     }
 }

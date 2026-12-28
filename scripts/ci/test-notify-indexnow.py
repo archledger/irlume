@@ -9,7 +9,10 @@ import email.message
 import http.client
 import importlib.util
 import io
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -448,13 +451,395 @@ class NotifyIndexNowTests(unittest.TestCase):
             live_mock.assert_not_called()
             submit_mock.assert_not_called()
 
+    def test_select_urls_for_changed_files_scopes_pages_and_handles_shared_files(self) -> None:
+        sitemap_urls = [
+            "https://irlume.org/",
+            "https://irlume.org/docs/",
+            "https://irlume.org/compare/",
+            "https://irlume.org/guides/desktops/",
+            "https://irlume.org/research/uvc-ir-emitters/",
+        ]
+
+        # Single-page edit alongside sitemap/llms metadata submits only that page.
+        self.assertEqual(
+            MOD.select_urls_for_changed_files(
+                [
+                    "site/compare/index.html",
+                    "site/sitemap.xml",
+                    "site/llms-full.txt",
+                    "README.md",
+                ],
+                sitemap_urls,
+            ),
+            ["https://irlume.org/compare/"],
+        )
+
+        # Multiple page edits preserve sitemap order and deduplicate homepage assets.
+        self.assertEqual(
+            MOD.select_urls_for_changed_files(
+                [
+                    "site/research/uvc-ir-emitters/index.html",
+                    "docs/assets/irlume-demo.gif",
+                    "site/assets/tui-step-overview.png",
+                    "site/search-index.js",
+                    "./site/guides/desktops/index.html",
+                ],
+                sitemap_urls,
+            ),
+            [
+                "https://irlume.org/",
+                "https://irlume.org/docs/",
+                "https://irlume.org/guides/desktops/",
+                "https://irlume.org/research/uvc-ir-emitters/",
+            ],
+        )
+
+        # Shared CSS/JS/OG/header/unknown assets or None diff fall back to all URLs.
+        for trigger in (
+            None,
+            ["site/style.css"],
+            ["site/app.js"],
+            ["site/_headers"],
+            ["site/assets/og-card.png"],
+            ["site/assets/new-shared-banner.png"],
+        ):
+            self.assertEqual(
+                MOD.select_urls_for_changed_files(trigger, sitemap_urls),
+                sitemap_urls,
+                f"expected full sitemap fallback for {trigger!r}",
+            )
+
+        # Metadata-only edits (or removed/non-sitemap pages) yield an empty list.
+        self.assertEqual(
+            MOD.select_urls_for_changed_files(
+                [
+                    "site/.well-known/security.txt",
+                    "site/llms.txt",
+                    "site/feed.xml",
+                    "site/404.html",
+                    "site/deleted-page/index.html",
+                ],
+                sitemap_urls,
+            ),
+            [],
+        )
+
+    def test_git_changed_files_single_range_and_missing_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "PATH": "/usr/bin:/bin",
+            }
+
+            git_bin = shutil.which("git")
+            assert git_bin is not None
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    [git_bin, *args],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git("init", "-q")
+            (repo / "site/compare").mkdir(parents=True)
+            (repo / "site/index.html").write_text("v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "initial")
+            sha1 = git("rev-parse", "HEAD")
+
+            # Root commit has no parent -> returns None (safe full-sitemap fallback).
+            self.assertIsNone(MOD.git_changed_files(repo, sha1))
+
+            (repo / "site/compare/index.html").write_text("v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "add compare")
+            sha2 = git("rev-parse", "HEAD")
+
+            (repo / "site/index.html").write_text("v2\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "update home")
+            sha3 = git("rev-parse", "HEAD")
+
+            # Tip commit only (no base_sha): sees only site/index.html.
+            self.assertEqual(MOD.git_changed_files(repo, sha3), ["site/index.html"])
+            # All-zero base SHA behaves like single-commit tip lookup.
+            self.assertEqual(
+                MOD.git_changed_files(repo, sha3, MOD.ZERO_COMMIT_SHA),
+                ["site/index.html"],
+            )
+            # Explicit multi-commit range sha1..sha3 sees both changed files.
+            self.assertEqual(
+                sorted(MOD.git_changed_files(repo, sha3, sha1, require_ancestor=True) or []),
+                ["site/compare/index.html", "site/index.html"],
+            )
+            # Non-ancestor base commit fails closed when require_ancestor=True.
+            self.assertIsNone(
+                MOD.git_changed_files(repo, sha1, sha3, require_ancestor=True)
+            )
+            # Missing base commit (shallow clone exceeding fetch-depth) returns None.
+            self.assertIsNone(MOD.git_changed_files(repo, sha3, "f" * 40))
+
+    def test_find_last_successful_workflow_sha_selects_newest_prior_run(self) -> None:
+        current = "c" * 40
+        older = "a" * 40
+        newer = "b" * 40
+
+        def fake_fetch(url: str, token: str | None = None) -> dict[str, object]:
+            self.assertIn("/repos/archledger/irlume/actions/workflows/indexnow.yml/runs?", url)
+            self.assertIn("branch=main", url)
+            self.assertIn("status=success", url)
+            self.assertEqual(token, "tok")
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 30,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": current,
+                    },
+                    {
+                        "id": 25,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": "d" * 40,
+                    },
+                    {
+                        "id": 10,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": older,
+                    },
+                    {
+                        "id": 20,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": newer,
+                    },
+                ]
+            }
+
+        self.assertEqual(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                token="tok",
+                fetcher=fake_fetch,
+            ),
+            newer,
+        )
+
+        # Transient API error or no prior successful run returns None.
+        def failing_fetch(url: str, token: str | None = None) -> dict[str, object]:
+            raise urllib.error.HTTPError(url, 503, "Unavailable", email.message.Message(), io.BytesIO(b""))
+
+        self.assertIsNone(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                fetcher=failing_fetch,
+            )
+        )
+        self.assertIsNone(
+            MOD.find_last_successful_workflow_sha(
+                "archledger/irlume",
+                "indexnow.yml",
+                "main",
+                current,
+                fetcher=lambda _u, token=None: {"workflow_runs": []},
+            )
+        )
+
+    def test_main_changed_files_dry_run_skip_and_fallback(self) -> None:
+        # Changed single page submits only that URL.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = MOD.main(
+                [
+                    "--changed-files",
+                    "site/compare/index.html",
+                    "site/sitemap.xml",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["urlList"], ["https://irlume.org/compare/"])
+
+        # Metadata-only change skips deploy wait and IndexNow cleanly.
+        with (
+            mock.patch.object(MOD, "wait_for_deploy_check") as deploy_mock,
+            mock.patch.object(MOD, "wait_for_live_site") as live_mock,
+            mock.patch.object(MOD, "submit_indexnow") as submit_mock,
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "a" * 40,
+                    "--changed-files",
+                    "site/.well-known/security.txt",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            deploy_mock.assert_not_called()
+            live_mock.assert_not_called()
+            submit_mock.assert_not_called()
+
+        # Unavailable git diff falls back to all sitemap URLs.
+        buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(MOD, "git_changed_files", return_value=None),
+            mock.patch("sys.stdout", buf),
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "a" * 40,
+                    "--changed-only",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("falling back to all", err_buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertGreaterEqual(len(payload["urlList"]), 22)
+
+        # Invalid --base-sha or --base-sha without --changed-only exits 2.
+        with self.assertRaises(SystemExit) as ctx:
+            MOD.main(["--base-sha", "a" * 40, "--dry-run"])
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit) as ctx:
+            MOD.main(["--changed-only", "--base-sha", "not-a-sha", "--dry-run"])
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit) as ctx:
+            MOD.main(["--changed-only", "--commit-sha", "not-a-sha", "--dry-run"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        # --changed-only accepts --commit-sha without --github-repo.
+        buf = io.StringIO()
+        with (
+            mock.patch.object(
+                MOD, "git_changed_files", return_value=["site/guides/desktops/index.html"]
+            ) as git_mock,
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = MOD.main(["--changed-only", "--commit-sha", "e" * 40, "--dry-run"])
+        self.assertEqual(rc, 0)
+        git_mock.assert_called_once_with(MOD.ROOT, "e" * 40, None, require_ancestor=False)
+        self.assertEqual(
+            json.loads(buf.getvalue())["urlList"],
+            ["https://irlume.org/guides/desktops/"],
+        )
+
+        # --changed-files implies changed-only mode even when paired with --commit-sha alone.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = MOD.main(
+                [
+                    "--commit-sha",
+                    "e" * 40,
+                    "--changed-files",
+                    "site/compare/index.html",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(buf.getvalue())["urlList"],
+            ["https://irlume.org/compare/"],
+        )
+
+        # --since-last-success-workflow diffs from the last successful workflow SHA
+        # (recovering superseded/failed pushes) and falls back to all URLs if unknown.
+        with (
+            mock.patch.object(
+                MOD, "find_last_successful_workflow_sha", return_value="1" * 40
+            ) as last_ok_mock,
+            mock.patch.object(
+                MOD,
+                "git_changed_files",
+                return_value=["site/compare/index.html", "site/hardware/index.html"],
+            ) as git_mock,
+            mock.patch.object(MOD, "submit_indexnow", return_value=(200, "")) as submit_mock,
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "3" * 40,
+                    "--base-sha",
+                    "2" * 40,
+                    "--changed-only",
+                    "--since-last-success-workflow",
+                    "indexnow.yml",
+                    "--skip-wait",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            last_ok_mock.assert_called_once()
+            git_mock.assert_called_once_with(
+                MOD.ROOT, "3" * 40, "1" * 40, require_ancestor=True
+            )
+            submitted = submit_mock.call_args[0][0]
+            self.assertEqual(
+                submitted["urlList"],
+                ["https://irlume.org/compare/", "https://irlume.org/hardware/"],
+            )
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(MOD, "find_last_successful_workflow_sha", return_value=None),
+            mock.patch.object(MOD, "submit_indexnow", return_value=(200, "")) as submit_mock,
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = MOD.main(
+                [
+                    "--github-repo",
+                    "archledger/irlume",
+                    "--commit-sha",
+                    "3" * 40,
+                    "--base-sha",
+                    "2" * 40,
+                    "--changed-only",
+                    "--since-last-success-workflow",
+                    "indexnow.yml",
+                    "--skip-wait",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("falling back to all", err_buf.getvalue())
+            self.assertGreaterEqual(len(submit_mock.call_args[0][0]["urlList"]), 22)
+
     def test_workflow_passes_commit_sha_and_least_privilege_permissions(self) -> None:
         workflow = (MOD.ROOT / ".github/workflows/indexnow.yml").read_text(encoding="utf-8")
         self.assertIn("permissions: {}", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("checks: read", workflow)
+        self.assertIn("actions: read", workflow)
+        self.assertIn("fetch-depth: 20", workflow)
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
+        self.assertIn("EVENT_NAME: ${{ github.event_name }}", workflow)
+        self.assertIn("--changed-only --since-last-success-workflow indexnow.yml", workflow)
         self.assertIn('--github-repo "$GITHUB_REPOSITORY"', workflow)
         self.assertIn('--commit-sha "$GITHUB_SHA"', workflow)
 

@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>irlume | Windows Hello-class face authentication for Linux in Rust</title>
+  <title>irlume | Windows Hello-Style Linux Face Unlock in Rust</title>
   <meta name="description" content="Windows Hello-style Linux face unlock in Rust. Howdy alternative with RGB+IR anti-spoofing, TPM 2.0 keyring unlock, built-in IR emitter, password fallback.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
+  <meta property="og:title" content="irlume | Windows Hello-Style Linux Face Unlock in Rust">
   <meta property="og:description" content="Unlock Linux with your face, even in the dark. Native Rust alternative to Howdy with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and password fallback always ready.">
   <meta property="og:url" content="https://irlume.org/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="irlume | Windows Hello-class face authentication for Linux in Rust">
+  <meta name="twitter:title" content="irlume | Windows Hello-Style Linux Face Unlock in Rust">
   <meta name="twitter:description" content="Native Rust face authentication for Linux with default-on RGB + IR anti-spoofing, TPM 2.0 GNOME Keyring and KWallet unlock, and password fallback always ready.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -69,9 +69,17 @@
         "applicationCategory": "SecurityApplication",
         "operatingSystem": "Linux (x86-64, systemd, PAM)",
         "softwareVersion": "0.21.0",
+        "dateModified": "2026-12-28",
+        "releaseNotes": "https://irlume.org/releases/#v0.21.0",
         "license": "https://www.gnu.org/licenses/gpl-3.0.html",
         "isAccessibleForFree": true,
         "url": "https://irlume.org/",
+        "image": "https://irlume.org/assets/og-card.png",
+        "screenshot": [
+          "https://irlume.org/assets/tui-step-overview.png",
+          "https://irlume.org/assets/tui-adv-camera-controls.png",
+          "https://irlume.org/assets/tui-adv-diagnostics.png"
+        ],
         "downloadUrl": "https://github.com/archledger/irlume/releases/tag/v0.21.0",
         "codeRepository": "https://github.com/archledger/irlume",
         "sameAs": [
@@ -333,7 +341,7 @@
               </svg>
             </div>
             <h3 class="pipe-title">Dual RGB + IR capture</h3>
-            <p class="pipe-desc">Opens UVC camera streams directly and pulses the IR emitter via standard USB control (MS-XU), restoring camera state on exit.</p>
+            <p class="pipe-desc">Opens UVC camera streams directly and pulses the IR emitter via <a class="inline-link" href="research/uvc-ir-emitters/">standard USB control (MS-XU)</a>, restoring camera state on exit.</p>
             <div class="pipe-tag">V4L2 + built-in MS-XU</div>
           </article>
 
@@ -345,7 +353,7 @@
               </svg>
             </div>
             <h3 class="pipe-title">Fail-closed anti-spoof gate</h3>
-            <p class="pipe-desc">Runs bundled RGB ViT and FLIR IR presentation-attack (PAD) models offline with a host-local prepacked ONNX cache for fast, low-RAM startup. Glossy prints and phone screens are refused.</p>
+            <p class="pipe-desc">Runs bundled RGB ViT and FLIR IR presentation-attack (PAD) models offline on <a class="inline-link" href="research/telemetry-free-onnxruntime/">telemetry-free ONNX Runtime</a> with a prepacked local cache. Glossy prints and phone screens are refused.</p>
             <div class="pipe-tag">Default-on ONNX + TFLite</div>
           </article>
 
@@ -357,7 +365,7 @@
               </svg>
             </div>
             <h3 class="pipe-title">Sealed embedding match</h3>
-            <p class="pipe-desc">Matches a transient face vector against templates sealed to your TPM 2.0 (root-only <code class="inline-code">0600</code> on hosts without TPM; use disk encryption). Zero photos hit disk.</p>
+            <p class="pipe-desc">Matches a transient face vector against templates <a class="inline-link" href="research/tpm-sealing-and-fde/">sealed to your TPM 2.0</a> (root-only <code class="inline-code">0600</code> on hosts without TPM; use disk encryption). Zero photos hit disk.</p>
             <div class="pipe-tag">TPM 2.0 / 0600 embeddings</div>
           </article>
 
@@ -369,7 +377,7 @@
               </svg>
             </div>
             <h3 class="pipe-title">Login + Keyring unseal</h3>
-            <p class="pipe-desc">Completes Linux PAM login, lock screen, <code class="inline-code">sudo</code>, or desktop app prompts (Polkit) and unseals GNOME Keyring or KWallet in one step.</p>
+            <p class="pipe-desc">Completes Linux PAM login, lock screen, <code class="inline-code">sudo</code>, or desktop app prompts (Polkit) and unseals <a class="inline-link" href="guides/tpm-keyring/">GNOME Keyring or KWallet</a> in one step.</p>
             <div class="pipe-tag">Password always ready</div>
           </article>
         </div>
@@ -405,7 +413,7 @@
                 <button id="copy-cmd" type="button" class="btn-secondary btn-sm js-only">Copy command</button>
               </div>
               <pre class="cmd-pre"><code id="distro-cmd">sudo dnf copr enable archledger/irlume &amp;&amp; sudo dnf install irlume</code></pre>
-              <p id="distro-note" class="install-foot">Native RPM packages via Copr (Fedora 44, 45, Rawhide). Package installation never touches /etc/pam.d.</p>
+              <p id="distro-note" class="install-foot">Native RPM packages via Copr (Fedora 44, 45, Rawhide). Package installation never touches /etc/pam.d. See the <a class="inline-link" href="guides/fedora/">Fedora setup guide</a>.</p>
             </div>
 
             <!-- Static fallback for NoScript / JS-disabled browsers -->
@@ -413,7 +421,7 @@
               <div class="install-box">
                 <div class="install-label noscript-label">Ubuntu 26.04 LTS (PPA)</div>
                 <pre class="cmd-pre"><code>sudo add-apt-repository ppa:archledger/irlume &amp;&amp; sudo apt install irlume</code></pre>
-                <p class="install-foot">Signed native .deb packages for Ubuntu 26.04 LTS.</p>
+                <p class="install-foot">Signed native .deb packages for Ubuntu 26.04 LTS. See the <a class="inline-link" href="guides/ubuntu/">Ubuntu &amp; Debian guide</a>.</p>
               </div>
               <div class="install-box">
                 <div class="install-label noscript-label">Debian 12+ / Ubuntu 22.04, 24.04 / Mint / Pop!_OS (.deb)</div>
@@ -424,13 +432,13 @@ sudo apt install ./irlume_0.21.0_amd64.deb</code></pre>
               <div class="install-box">
                 <div class="install-label noscript-label">Arch Linux &amp; Omarchy (AUR)</div>
                 <pre class="cmd-pre"><code>yay -S irlume</code></pre>
-                <p class="install-foot">Builds the signed release tag from AUR (optional irlume-kcm split package for KDE Plasma 6); verified .pkg.tar.zst packages are also on Releases.</p>
+                <p class="install-foot">Builds the signed release tag from AUR (optional irlume-kcm split package for KDE Plasma 6); verified .pkg.tar.zst packages are also on Releases. See the <a class="inline-link" href="guides/arch/">Arch Linux guide</a>.</p>
               </div>
               <div class="install-box">
                 <div class="install-label noscript-label">NixOS (Flake module)</div>
                 <pre class="cmd-pre"><code># flake.nix: modules = [ irlume.nixosModules.irlume ./configuration.nix ];
 services.irlume = { enable = true; pam.services = { sddm = {}; kde = {}; }; };</code></pre>
-                <p class="install-foot">PAM wiring on NixOS is declarative: edit services.irlume.pam.services and rebuild (irlume login enable/disable refuse on NixOS).</p>
+                <p class="install-foot">PAM wiring on NixOS is declarative: edit services.irlume.pam.services and rebuild (irlume login enable/disable refuse on NixOS). See the <a class="inline-link" href="guides/nixos/">NixOS guide</a>.</p>
               </div>
               <div class="install-box">
                 <div class="install-label noscript-label">Inspect-first installer script</div>
@@ -869,6 +877,24 @@ irlume tui</code></pre>
               <a href="research/">
                 <span class="guide-dir-name">Engineering research (4 studies)</span>
                 <span class="guide-dir-meta">IR spoofing, telemetry-free ORT, safe MS-XU emitters, /dev/tpm0 latency</span>
+              </a>
+            </li>
+            <li>
+              <a href="research/telemetry-free-onnxruntime/">
+                <span class="guide-dir-name">Telemetry-free ONNX Runtime</span>
+                <span class="guide-dir-meta">ADR-0044: removing 1DS telemetry and gating zero socket imports in CI</span>
+              </a>
+            </li>
+            <li>
+              <a href="research/uvc-ir-emitters/">
+                <span class="guide-dir-name">Safe UVC MS-XU IR emitters</span>
+                <span class="guide-dir-meta">Selector 0x06 probing, #159 DFU/SPI-flash denylist, and journaled undo</span>
+              </a>
+            </li>
+            <li>
+              <a href="research/tpm-sealing-and-fde/">
+                <span class="guide-dir-name">TPM 2.0 sealing, /dev/tpm0 &amp; FDE</span>
+                <span class="guide-dir-meta">Cross-machine theft test, PCR 4 boundary, and 1,470 ms to 82 ms unseal</span>
               </a>
             </li>
           </ul>

@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume</title>
+  <title>TPM 2.0 Biometric Sealing, /dev/tpm0 Latency &amp; FDE | irlume</title>
   <meta name="description" content="Cross-machine TPM 2.0 disk-theft test, why TPM sealing still requires full-disk encryption, and how raw /dev/tpm0 cut unseal latency from 1,470 ms to 82 ms.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
@@ -14,7 +14,7 @@
   <link rel="alternate" type="application/atom+xml" title="irlume releases and research" href="../../feed.xml">
   <meta property="og:site_name" content="irlume">
   <meta property="og:type" content="article">
-  <meta property="og:title" content="TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume">
+  <meta property="og:title" content="TPM 2.0 Biometric Sealing, /dev/tpm0 Latency &amp; FDE | irlume">
   <meta property="og:description" content="How irlume encrypts face embeddings under TPM 2.0, what a TPM PCR seal does and does not cover without FDE, and why ADR-0025 + ADR-0026 sped up unsealing by 17.9x.">
   <meta property="og:url" content="https://irlume.org/research/tpm-sealing-and-fde/">
   <meta property="og:image" content="https://irlume.org/assets/og-card.png">
@@ -23,7 +23,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="TPM 2.0 biometric sealing, /dev/tpm0 latency &amp; the FDE boundary | irlume">
+  <meta name="twitter:title" content="TPM 2.0 Biometric Sealing, /dev/tpm0 Latency &amp; FDE | irlume">
   <meta name="twitter:description" content="Real hardware TPM 2.0 disk-theft test, PCR 4 vs full-disk encryption boundaries, and cutting unseal latency from 1,470 ms to 82 ms.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
@@ -41,8 +41,9 @@
         "headline": "TPM 2.0 biometric template sealing, raw /dev/tpm0 latency, and the FDE boundary",
         "description": "Hardware-measured analysis of irlume's four-layer at-rest biometric protection, cross-machine TPM disk-theft testing, why TPM sealing requires passphrase/PIN full-disk encryption, and how ADR-0025 and ADR-0026 reduced TPM unseal latency from 1,470 ms to 82 ms.",
         "url": "https://irlume.org/research/tpm-sealing-and-fde/",
+        "image": "https://irlume.org/assets/og-card.png",
         "datePublished": "2026-12-25",
-        "dateModified": "2026-12-25",
+        "dateModified": "2026-12-28",
         "author": {
           "@type": "Organization",
           "name": "irlume contributors",

@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "docs/assets/irlume-demo.gif"
   workflow_dispatch:
 
 permissions: {}
@@ -24,19 +25,27 @@ jobs:
     permissions:
       contents: read
       checks: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 20
 
       - name: Verify site and notify IndexNow
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           python3 -B scripts/ci/check-site.py --check
+          extra_args=()
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            extra_args+=(--changed-only --since-last-success-workflow indexnow.yml)
+          fi
           python3 -B scripts/ci/notify-indexnow.py \
             --github-repo "$GITHUB_REPOSITORY" \
             --commit-sha "$GITHUB_SHA" \
             --wait-seconds 300 \
-            --poll-seconds 15
+            --poll-seconds 15 \
+            "${extra_args[@]}"

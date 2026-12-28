@@ -374,12 +374,22 @@
       fedora: {
         title: "Fedora (Copr)",
         cmd: "sudo dnf copr enable archledger/irlume && sudo dnf install irlume",
-        note: "Native RPM packages via Copr (Fedora 44, 45, Rawhide). Package installation never touches /etc/pam.d."
+        note: "Native RPM packages via Copr (Fedora 44, 45, Rawhide). Package installation never touches /etc/pam.d. See the ",
+        link: {
+          text: "Fedora setup guide",
+          href: "guides/fedora/"
+        },
+        noteSuffix: "."
       },
       ubuntu26: {
         title: "Ubuntu 26.04 LTS (PPA)",
         cmd: "sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume",
-        note: "Signed native .deb packages for Ubuntu 26.04 LTS."
+        note: "Signed native .deb packages for Ubuntu 26.04 LTS. See the ",
+        link: {
+          text: "Ubuntu & Debian guide",
+          href: "guides/ubuntu/"
+        },
+        noteSuffix: "."
       },
       debian: {
         title: "Debian 12+ / Ubuntu 22.04, 24.04 / Mint / Pop!_OS (.deb)",
@@ -394,12 +404,22 @@
       arch: {
         title: "Arch Linux & Omarchy (AUR)",
         cmd: "yay -S irlume",
-        note: "Builds the signed release tag from AUR (with optional irlume-kcm split package for KDE Plasma 6); verified .pkg.tar.zst packages are also on GitHub Releases."
+        note: "Builds the signed release tag from AUR (with optional irlume-kcm split package for KDE Plasma 6); verified .pkg.tar.zst packages are also on GitHub Releases. See the ",
+        link: {
+          text: "Arch Linux guide",
+          href: "guides/arch/"
+        },
+        noteSuffix: "."
       },
       nixos: {
         title: "NixOS (Flake module)",
         cmd: "# flake.nix: modules = [ irlume.nixosModules.irlume ./configuration.nix ];\n# configuration.nix:\nservices.irlume = {\n  enable = true;\n  pam.services = { sddm = {}; kde = {}; }; # or gdm-password\n};",
-        note: "PAM wiring on NixOS is declarative: edit services.irlume.pam.services and rebuild (irlume login enable/disable refuse on NixOS)."
+        note: "PAM wiring on NixOS is declarative: edit services.irlume.pam.services and rebuild (irlume login enable/disable refuse on NixOS). See the ",
+        link: {
+          text: "NixOS guide",
+          href: "guides/nixos/"
+        },
+        noteSuffix: "."
       },
       script: {
         title: "One-step distro & verified release installer",
@@ -420,8 +440,10 @@
       const a = document.createElement("a");
       a.className = "inline-link";
       a.href = d.link.href;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
+      if (d.link.href.startsWith("https://")) {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
       a.textContent = d.link.text;
       distroNote.replaceChildren(
         document.createTextNode(d.note),

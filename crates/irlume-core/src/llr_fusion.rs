@@ -16,8 +16,14 @@ const ALL_CUES_MASK: u8 = (1u8 << PAD_CUE_COUNT) - 1;
 /// Endpoint probability clamp for [`BetaCalibrator`] (`[1e-6, 1 - 1e-6]`).
 const BETA_PROB_EPS: f64 = 1e-6;
 
-/// Tolerance for symmetry and unit-diagonal checks on correlation matrices.
+/// Tolerance for symmetry and unit-diagonal checks on empirical correlation matrices.
 const CORR_TOL: f64 = 1e-6;
+
+/// Strict tolerance for symmetry and unit-diagonal checks on validated shrunk matrices.
+const SHRUNK_CORR_TOL: f64 = 1e-9;
+
+/// Maximum permitted off-diagonal entry in a validated shrunk correlation matrix.
+const SHRUNK_OFF_DIAG_MAX: f64 = 1.0 - 1e-6;
 
 /// Minimum diagonal Cholesky pivot required for strict positive definiteness.
 const SPD_PIVOT_FLOOR: f64 = 1e-12;
@@ -742,34 +748,31 @@ fn solve_spd_small(
 }
 
 /// Checks whether a `PAD_CUE_COUNT x PAD_CUE_COUNT` matrix is a valid finite,
-/// symmetric, unit-diagonal, nonnegative-off-diagonal, strictly SPD correlation matrix.
+/// symmetric (within `1e-9`), unit-diagonal (within `1e-9`), nonnegative
+/// off-diagonal (`[0.0, 1.0 - 1e-6]`), strictly SPD correlation matrix.
+///
+/// Validates Cholesky SPD directly on the exact un-rewritten symmetrized matrix
+/// solved by [`solve_nnls_pad_weights`].
 fn is_valid_shrunk_correlation(r: &[[f64; PAD_CUE_COUNT]; PAD_CUE_COUNT]) -> bool {
-    let mut sym = [[0.0f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
+    let mut r_sym = [[0.0f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
     for i in 0..PAD_CUE_COUNT {
         for j in 0..PAD_CUE_COUNT {
             let v = r[i][j];
-            if !v.is_finite() {
+            if !v.is_finite() || (v - r[j][i]).abs() > SHRUNK_CORR_TOL {
                 return false;
             }
-            if (v - r[j][i]).abs() > CORR_TOL {
-                return false;
-            }
-            let avg = 0.5 * (v + r[j][i]);
             if i == j {
-                if (avg - 1.0).abs() > CORR_TOL {
+                if (v - 1.0).abs() > SHRUNK_CORR_TOL {
                     return false;
                 }
-                sym[i][j] = 1.0;
-            } else {
-                if !(-CORR_TOL..=1.0 + CORR_TOL).contains(&avg) {
-                    return false;
-                }
-                sym[i][j] = avg.clamp(0.0, 1.0);
+            } else if !(0.0..=SHRUNK_OFF_DIAG_MAX).contains(&v) {
+                return false;
             }
+            r_sym[i][j] = 0.5 * (v + r[j][i]);
         }
     }
     let ones = [1.0f64; PAD_CUE_COUNT];
-    solve_spd_small(&sym, &ones, PAD_CUE_COUNT).is_some()
+    solve_spd_small(&r_sym, &ones, PAD_CUE_COUNT).is_some()
 }
 
 /// Applies Ledoit-Wolf shrinkage `R_hat = (1 - lambda) * R_emp + lambda * I`
@@ -1064,24 +1067,28 @@ pub struct PadFusionOutput {
 
 /// Inner multi-physics PAD fusion using exact active-set NNLS QP weights on
 /// Ledoit-Wolf `R_hat_OO` (`beta_O == 0.0`, `gamma == 1.0`), outlier clipping
-/// `[-B_k, +B_k]`, exact `0.0` abstention neutrality, and orthogonal coverage quorum.
+/// `[-B_k, +B_k]`, exact `0.0` abstention neutrality, hardware-attested
+/// `manifest.available_mask` gating, and orthogonal coverage quorum.
 #[must_use]
 pub fn fuse_pad_llr(
     cues: &[CueObservation; PAD_CUE_COUNT],
     manifest: &PadHardwareManifest,
     params: &PadFusionParams,
 ) -> PadFusionOutput {
+    let available_mask = manifest.available_mask & ALL_CUES_MASK;
     let mut observed_mask = 0u8;
     let mut runtime_anomaly = false;
     let mut clipped = [0.0f64; PAD_CUE_COUNT];
 
     for (i, &obs) in cues.iter().enumerate() {
+        let bit = 1u8 << i;
+        let attested = (available_mask & bit) != 0;
         match obs {
             CueObservation::Observed(val) => {
                 if !val.is_finite() {
                     runtime_anomaly = true;
-                } else {
-                    observed_mask |= 1u8 << i;
+                } else if attested {
+                    observed_mask |= bit;
                     let bound = params.clip_bounds[i];
                     if bound.is_finite() && bound > 0.0 {
                         clipped[i] = val.clamp(-bound, bound);
@@ -1089,7 +1096,9 @@ pub fn fuse_pad_llr(
                 }
             }
             CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly) => {
-                runtime_anomaly = true;
+                if attested {
+                    runtime_anomaly = true;
+                }
             }
             CueObservation::Absent(
                 CueAbsenceReason::StaticHardwareAbsent | CueAbsenceReason::BenignAbstain,
@@ -1119,14 +1128,11 @@ pub fn fuse_pad_llr(
         };
     };
 
-    let eligible_mask = observed_mask & manifest.available_mask & ALL_CUES_MASK;
     let mut llr_pad = 0.0f64;
     let mut capacity_nats = 0.0f64;
     for i in 0..PAD_CUE_COUNT {
         if (observed_mask & (1u8 << i)) != 0 {
             llr_pad += weights[i] * clipped[i];
-        }
-        if (eligible_mask & (1u8 << i)) != 0 {
             capacity_nats += weights[i] * params.clip_bounds[i];
         }
     }
@@ -1142,11 +1148,15 @@ pub fn fuse_pad_llr(
         };
     }
 
-    let eligible_count = eligible_mask.count_ones() as u8;
+    let eligible_count = observed_mask.count_ones() as u8;
     let count_ok = manifest.min_observed_cues >= 1 && eligible_count >= manifest.min_observed_cues;
     let family_ok = if manifest.require_two_families {
-        (eligible_mask & manifest.active_geom_mask) != 0
-            && (eligible_mask & manifest.spectral_neural_mask) != 0
+        let f1 = manifest.active_geom_mask & available_mask;
+        let f2 = manifest.spectral_neural_mask & available_mask;
+        eligible_count >= 2
+            && (manifest.active_geom_mask & manifest.spectral_neural_mask & ALL_CUES_MASK) == 0
+            && (observed_mask & f1) != 0
+            && (observed_mask & f2) != 0
     } else {
         true
     };
@@ -1901,6 +1911,147 @@ mod tests {
         assert!(!out_rgb.runtime_anomaly);
         assert!(out_rgb.coverage_ok);
         assert!((out_rgb.llr_pad - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pad_fusion_ignores_unattested_cues_outside_available_mask() {
+        let params = PadFusionParams::default_shadow();
+        let rgb_only = PadHardwareManifest::convenience_rgb_only();
+
+        // Unattested Radiometry (+8.0) must never enter observed_mask, attenuate
+        // attested RgbVitOrMoire weight, inject LLR, or break capacity == sum w_k * B_k.
+        let spoof_with_unattested = [
+            CueObservation::Observed(8.0),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Observed(-2.0),
+        ];
+        let out = fuse_pad_llr(&spoof_with_unattested, &rgb_only, &params);
+        assert_eq!(out.observed_mask, PadCueKind::RgbVitOrMoire.bit());
+        assert_eq!(out.weights[PadCueKind::Radiometry.index()], 0.0);
+        assert!((out.weights[PadCueKind::RgbVitOrMoire.index()] - 1.0).abs() < 1e-12);
+        assert!((out.llr_pad - (-2.0)).abs() < 1e-12);
+        assert!(
+            (out.capacity_nats - params.clip_bounds[PadCueKind::RgbVitOrMoire.index()]).abs()
+                < 1e-12
+        );
+        assert!(out.coverage_ok);
+        assert!(!out.runtime_anomaly);
+
+        // Outer gate must reject as SpoofRejected rather than letting unattested +8.0 override.
+        let gate = evaluate_three_class_gate(20.0, 5.0, &out, params.tau_pad);
+        assert_eq!(gate.decision, ThreeClassDecision::SpoofRejected);
+
+        // Non-finite Observed still triggers runtime_anomaly; attested RuntimeCaptureAnomaly triggers it too.
+        let unattested_nan = [
+            CueObservation::Observed(f64::NAN),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Observed(6.0),
+        ];
+        assert!(fuse_pad_llr(&unattested_nan, &rgb_only, &params).runtime_anomaly);
+
+        let attested_anom = [
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+        ];
+        assert!(fuse_pad_llr(&attested_anom, &rgb_only, &params).runtime_anomaly);
+    }
+
+    #[test]
+    fn pad_fusion_params_and_custom_manifest_validation_fail_closed() {
+        let base = PadFusionParams::default_shadow();
+        let secure = PadHardwareManifest::secure_rgb_ir();
+
+        // Scalar parameter bounds.
+        assert!(PadFusionParams::new(base.r_hat, base.clip_bounds, 0.0, 1.0).is_none());
+        assert!(PadFusionParams::new(base.r_hat, base.clip_bounds, -1.0, 1.0).is_none());
+        assert!(PadFusionParams::new(base.r_hat, base.clip_bounds, f64::NAN, 1.0).is_none());
+        assert!(PadFusionParams::new(base.r_hat, base.clip_bounds, 4.0, -0.1).is_none());
+        assert!(PadFusionParams::new(base.r_hat, base.clip_bounds, 4.0, f64::NAN).is_none());
+
+        let mut bad_clip = base.clip_bounds;
+        bad_clip[2] = 0.0;
+        assert!(PadFusionParams::new(base.r_hat, bad_clip, 4.0, 1.0).is_none());
+        bad_clip[2] = -2.0;
+        assert!(PadFusionParams::new(base.r_hat, bad_clip, 4.0, 1.0).is_none());
+        bad_clip[2] = f64::INFINITY;
+        assert!(PadFusionParams::new(base.r_hat, bad_clip, 4.0, 1.0).is_none());
+
+        // Matrix invariants: exact symmetry, exact unit diagonal, off-diagonals in [0, 1 - 1e-6], SPD.
+        let mut r_asym = base.r_hat;
+        r_asym[0][1] = 0.28 + 1e-6;
+        assert!(PadFusionParams::new(r_asym, base.clip_bounds, 4.0, 1.0).is_none());
+
+        let mut r_non_unit_diag = base.r_hat;
+        r_non_unit_diag[0][0] = 1.0 - 5e-7;
+        assert!(PadFusionParams::new(r_non_unit_diag, base.clip_bounds, 4.0, 1.0).is_none());
+
+        let mut r_neg_off = base.r_hat;
+        r_neg_off[0][1] = -5e-7;
+        r_neg_off[1][0] = -5e-7;
+        assert!(PadFusionParams::new(r_neg_off, base.clip_bounds, 4.0, 1.0).is_none());
+
+        let mut r_near_one_off = base.r_hat;
+        r_near_one_off[0][1] = 1.0 - 1e-7;
+        r_near_one_off[1][0] = 1.0 - 1e-7;
+        assert!(PadFusionParams::new(r_near_one_off, base.clip_bounds, 4.0, 1.0).is_none());
+
+        let mut r_sym_non_spd = [[0.0f64; PAD_CUE_COUNT]; PAD_CUE_COUNT];
+        for (i, row) in r_sym_non_spd.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        r_sym_non_spd[0][1] = 0.9;
+        r_sym_non_spd[1][0] = 0.9;
+        r_sym_non_spd[0][2] = 0.9;
+        r_sym_non_spd[2][0] = 0.9;
+        assert!(PadFusionParams::new(r_sym_non_spd, base.clip_bounds, 4.0, 1.0).is_none());
+
+        // Manually mutated invalid PadFusionParams must fail closed inside fuse_pad_llr.
+        let two_families = [
+            CueObservation::Observed(6.0),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            CueObservation::Observed(6.0),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        ];
+        let mut mutated_tau = base;
+        mutated_tau.tau_pad = 0.0;
+        let out_bad_tau = fuse_pad_llr(&two_families, &secure, &mutated_tau);
+        assert!(!out_bad_tau.coverage_ok);
+        assert_eq!(out_bad_tau.llr_pad, 0.0);
+        assert_eq!(out_bad_tau.weights, [0.0; PAD_CUE_COUNT]);
+        assert_eq!(out_bad_tau.capacity_nats, 0.0);
+
+        let mut mutated_r = base;
+        mutated_r.r_hat = r_neg_off;
+        let out_bad_r = fuse_pad_llr(&two_families, &secure, &mutated_r);
+        assert!(!out_bad_r.coverage_ok);
+        assert_eq!(out_bad_r.llr_pad, 0.0);
+
+        // Custom manifest with require_two_families == true and overlapping family masks
+        // must fail closed on a single cue (and cannot bypass two-family orthogonality).
+        let overlap_manifest = PadHardwareManifest {
+            require_two_families: true,
+            min_observed_cues: 1,
+            active_geom_mask: PadCueKind::Radiometry.bit(),
+            spectral_neural_mask: PadCueKind::Radiometry.bit(),
+            available_mask: ALL_CUES_MASK,
+        };
+        let single_cue = [
+            CueObservation::Observed(6.0),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        ];
+        assert!(!fuse_pad_llr(&single_cue, &overlap_manifest, &base).coverage_ok);
+        assert!(!fuse_pad_llr(&two_families, &overlap_manifest, &base).coverage_ok);
     }
 
     #[test]

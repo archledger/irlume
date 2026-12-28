@@ -653,8 +653,9 @@ pub struct MeshPhotometryMetrics {
     pub cheek_right_count: usize,
     pub nasal_parallax_uncompensated: bool,
     pub flat_active_field: bool,
-    /// Recovered co-planar bezel LED position `[L_x, L_y]` in cm (`L_z = 0`).
-    /// `L_x > 0` is image-right of lens; `L_y < 0` is above lens.
+    /// Recovered co-planar bezel LED position `[L_x, L_y]` in cm (`L_z = 0`),
+    /// clamped to `[-15.0, +15.0]` cm. `L_x > 0` is image-right of lens;
+    /// `L_y < 0` is above lens. Model predictions use the unclamped Pass 1 solve.
     pub led_pos_cm: Option<[f32; 2]>,
     /// Recovered active radiant flux coefficient `phi > 0`.
     pub flux_phi: Option<f32>,
@@ -671,10 +672,13 @@ pub struct MeshPhotometryMetrics {
     /// `r2_3d - r2_2d_quad`.
     pub delta_r2_quad: Option<f32>,
     /// Shared-scale Huber loss ratio `L_Huber(2D_quad; delta_3d) / L_Huber(3D_nf; delta_3d)`.
+    /// Uses a scale-invariant `1e-4 * med(y)` floor on the denominator to prevent
+    /// `0/0` on exact noise-free synthetic renders.
     pub huber_loss_ratio_quad_over_3d: Option<f32>,
-    /// Shared residual scale `delta_3d`.
+    /// Shared residual scale `delta_3d = max(1.345 * MAD_3d, sigma_delta_l, 1e-4 * med(y))`.
     pub shared_huber_delta: Option<f32>,
-    /// Nasal-ridge RMS residual ratio `RMS_nasal(2D_quad) / RMS_nasal(3D_nf)`.
+    /// Nasal-ridge RMS residual ratio `RMS_nasal(2D_quad) / RMS_nasal(3D_nf)`,
+    /// with a scale-invariant `1e-4 * med(y)` denominator floor.
     /// Strictly `None` when `nasal_parallax_uncompensated` is `true`.
     pub nasal_err_ratio_2d_over_3d: Option<f32>,
     /// Albedo-canceling `I3D` correlation (`Delta L_act / L_amb` vs `y_hat_nf`),
@@ -846,36 +850,44 @@ fn lookup_ngf_vertex(pairs: &[(u16, (f32, f32))], id: u16) -> Option<(f64, f64)>
     (x.is_finite() && y.is_finite()).then_some((f64::from(x), f64::from(y)))
 }
 
+fn is_uncompensated_source(ir_sampling: IrSamplingSource<'_>) -> bool {
+    match ir_sampling {
+        IrSamplingSource::UncompensatedCoplanarOnly(_) => true,
+        IrSamplingSource::HomographyPlusParallax { beta_relief, .. } => beta_relief == 0.0,
+        IrSamplingSource::IrNativeMesh(_) | IrSamplingSource::NgfRefinedVertices(_) => false,
+    }
+}
+
 fn resolve_eye_box(
     ir_sampling: IrSamplingSource<'_>,
     explicit_box: Option<[f32; 4]>,
-) -> Result<Option<[f64; 4]>, MeshPhotometryAbstainReason> {
+) -> Result<[f64; 4], MeshPhotometryAbstainReason> {
     if let Some(b) = explicit_box {
         if !b.iter().all(|v| v.is_finite()) || b[0] >= b[2] || b[1] >= b[3] {
             return Err(MeshPhotometryAbstainReason::InvalidInput);
         }
-        return Ok(Some([
+        return Ok([
             f64::from(b[0]),
             f64::from(b[1]),
             f64::from(b[2]),
             f64::from(b[3]),
-        ]));
+        ]);
     }
     let corner_pair = |lm: &[(f32, f32)], idx: usize| -> Option<(f64, f64)> {
         let &(x, y) = lm.get(idx)?;
         (x.is_finite() && y.is_finite()).then_some((f64::from(x), f64::from(y)))
     };
-    let corners = match ir_sampling {
+    let (p33, p133, p362, p263) = match ir_sampling {
         IrSamplingSource::IrNativeMesh(lm) | IrSamplingSource::UncompensatedCoplanarOnly(lm) => {
             if lm.len() < MESH_MIN_LANDMARKS {
                 return Err(MeshPhotometryAbstainReason::InvalidInput);
             }
-            Some((
+            (
                 corner_pair(lm, LEFT_EYE_OUTER),
                 corner_pair(lm, LEFT_EYE_INNER),
                 corner_pair(lm, RIGHT_EYE_INNER),
                 corner_pair(lm, RIGHT_EYE_OUTER),
-            ))
+            )
         }
         IrSamplingSource::HomographyPlusParallax {
             rgb_mesh,
@@ -885,24 +897,26 @@ fn resolve_eye_box(
             if rgb_mesh.len() < MESH_MIN_LANDMARKS {
                 return Err(MeshPhotometryAbstainReason::InvalidInput);
             }
-            Some((
+            (
                 project_homography(&homography_rgb_to_ir, rgb_mesh[LEFT_EYE_OUTER]),
                 project_homography(&homography_rgb_to_ir, rgb_mesh[LEFT_EYE_INNER]),
                 project_homography(&homography_rgb_to_ir, rgb_mesh[RIGHT_EYE_INNER]),
                 project_homography(&homography_rgb_to_ir, rgb_mesh[RIGHT_EYE_OUTER]),
-            ))
+            )
         }
-        IrSamplingSource::NgfRefinedVertices(pairs) => Some((
+        IrSamplingSource::NgfRefinedVertices(pairs) => (
             lookup_ngf_vertex(pairs, LEFT_EYE_OUTER as u16),
             lookup_ngf_vertex(pairs, LEFT_EYE_INNER as u16),
             lookup_ngf_vertex(pairs, RIGHT_EYE_INNER as u16),
             lookup_ngf_vertex(pairs, RIGHT_EYE_OUTER as u16),
-        )),
+        ),
     };
-    if let Some((Some(p33), Some(p133), Some(p362), Some(p263))) = corners {
-        Ok(eye_union_box_from_corners(p33, p133, p362, p263))
-    } else {
-        Ok(None)
+    match (p33, p133, p362, p263) {
+        (Some(c33), Some(c133), Some(c362), Some(c263)) => {
+            eye_union_box_from_corners(c33, c133, c362, c263)
+                .ok_or(MeshPhotometryAbstainReason::InvalidInput)
+        }
+        _ => Err(MeshPhotometryAbstainReason::InvalidInput),
     }
 }
 
@@ -950,37 +964,45 @@ fn resolve_skin_ir_coords(
                     .all(|v| v.is_finite())
                 || !beta_relief.is_finite()
                 || beta_relief < 0.0
-                || !iod_ir_px.is_finite()
-                || iod_ir_px <= 0.0
-                || !epipole_unit_ir.iter().all(|v| v.is_finite())
             {
                 return Err(MeshPhotometryAbstainReason::InvalidInput);
             }
-            let epi_norm = epipole_unit_ir[0].hypot(epipole_unit_ir[1]);
-            if !epi_norm.is_finite() || epi_norm <= MIN_HOMOGRAPHY_DENOM {
-                return Err(MeshPhotometryAbstainReason::InvalidInput);
-            }
-            let ux = epipole_unit_ir[0] / epi_norm;
-            let uy = epipole_unit_ir[1] / epi_norm;
             let uncompensated = beta_relief == 0.0;
-
-            let mut z_sum = 0.0_f64;
-            let mut z_cnt = 0usize;
-            for v in &PHOTOMETRY_SKIN_MESH {
-                if !is_coplanar_zone(v.zone) {
-                    continue;
+            let (scale, ux, uy, mean_plane_z) = if uncompensated {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                if !iod_ir_px.is_finite()
+                    || iod_ir_px <= 0.0
+                    || !epipole_unit_ir.iter().all(|v| v.is_finite())
+                {
+                    return Err(MeshPhotometryAbstainReason::InvalidInput);
                 }
-                let xc = pose
-                    .transform_point_cm(v.pos_w)
-                    .ok_or(MeshPhotometryAbstainReason::InvalidPose)?;
-                z_sum += xc[2];
-                z_cnt += 1;
-            }
-            if z_cnt == 0 {
-                return Err(MeshPhotometryAbstainReason::InvalidPose);
-            }
-            let mean_plane_z = z_sum / z_cnt as f64;
-            let scale = beta_relief * iod_ir_px * iod_ir_px;
+                let epi_norm = epipole_unit_ir[0].hypot(epipole_unit_ir[1]);
+                if !epi_norm.is_finite() || epi_norm <= MIN_HOMOGRAPHY_DENOM {
+                    return Err(MeshPhotometryAbstainReason::InvalidInput);
+                }
+                let mut z_sum = 0.0_f64;
+                let mut z_cnt = 0usize;
+                for v in &PHOTOMETRY_SKIN_MESH {
+                    if !is_coplanar_zone(v.zone) {
+                        continue;
+                    }
+                    let xc = pose
+                        .transform_point_cm(v.pos_w)
+                        .ok_or(MeshPhotometryAbstainReason::InvalidPose)?;
+                    z_sum += xc[2];
+                    z_cnt += 1;
+                }
+                if z_cnt == 0 {
+                    return Err(MeshPhotometryAbstainReason::InvalidPose);
+                }
+                (
+                    beta_relief * iod_ir_px * iod_ir_px,
+                    epipole_unit_ir[0] / epi_norm,
+                    epipole_unit_ir[1] / epi_norm,
+                    z_sum / z_cnt as f64,
+                )
+            };
 
             for (dst, v) in coords.iter_mut().zip(PHOTOMETRY_SKIN_MESH.iter()) {
                 if uncompensated && !is_coplanar_zone(v.zone) {
@@ -1225,6 +1247,7 @@ fn fit_equilibrated_ls<const N: usize>(
 #[derive(Clone, Copy)]
 struct SampledVertex {
     zone: SkinZone,
+    is_left: bool,
     xc: [f64; 3],
     nc: [f64; 3],
     u: f64,
@@ -1365,41 +1388,55 @@ pub fn evaluate_mesh_photometry(
     ir_sampling: IrSamplingSource<'_>,
     config: &MeshPhotometryConfig,
 ) -> MeshPhotometryMetrics {
+    let uncomp_hint = is_uncompensated_source(ir_sampling);
     if let Some(reason) = radiometry.quality.abstain_reason {
         return MeshPhotometryMetrics::abstained(
             MeshPhotometryAbstainReason::RadiometryAbstained(reason),
-            false,
+            uncomp_hint,
         );
     }
     let Some((w, h)) = validate_radiometry_buffers(radiometry) else {
-        return MeshPhotometryMetrics::abstained(MeshPhotometryAbstainReason::InvalidInput, false);
+        return MeshPhotometryMetrics::abstained(
+            MeshPhotometryAbstainReason::InvalidInput,
+            uncomp_hint,
+        );
     };
     if !radiometry.quality.noise_sigma_delta_l.is_finite()
         || radiometry.quality.noise_sigma_delta_l < 0.0
         || !config.i3d_min_ambient.is_finite()
+        || config.i3d_min_ambient < 0.0
+        || config.min_total_vertices == 0
+        || config.min_zone_vertices == 0
     {
-        return MeshPhotometryMetrics::abstained(MeshPhotometryAbstainReason::InvalidInput, false);
+        return MeshPhotometryMetrics::abstained(
+            MeshPhotometryAbstainReason::InvalidInput,
+            uncomp_hint,
+        );
     }
     if pose.rotation_matrix().is_none() {
-        return MeshPhotometryMetrics::abstained(MeshPhotometryAbstainReason::InvalidPose, false);
+        return MeshPhotometryMetrics::abstained(
+            MeshPhotometryAbstainReason::InvalidPose,
+            uncomp_hint,
+        );
     }
     let eye_box = match resolve_eye_box(ir_sampling, config.eye_union_box_ir) {
         Ok(b) => b,
-        Err(reason) => return MeshPhotometryMetrics::abstained(reason, false),
+        Err(reason) => return MeshPhotometryMetrics::abstained(reason, uncomp_hint),
     };
     let (ir_coords, nasal_uncompensated) = match resolve_skin_ir_coords(ir_sampling, pose) {
         Ok(res) => res,
-        Err(reason) => return MeshPhotometryMetrics::abstained(reason, false),
+        Err(reason) => return MeshPhotometryMetrics::abstained(reason, uncomp_hint),
     };
 
     let in_eye_box = |u: f64, v: f64| -> bool {
-        eye_box.is_some_and(|b| u >= b[0] && u <= b[2] && v >= b[1] && v <= b[3])
+        u >= eye_box[0] && u <= eye_box[2] && v >= eye_box[1] && v <= eye_box[3]
     };
 
     // Pass 1: collect candidate front-facing, in-bounds, eye-masked vertices
     // and compute the skin median lit intensity for specular glare rejection.
     struct Candidate {
         zone: SkinZone,
+        is_left: bool,
         xc: [f64; 3],
         nc: [f64; 3],
         u: f64,
@@ -1445,6 +1482,7 @@ pub fn evaluate_mesh_photometry(
         };
         candidates.push(Candidate {
             zone: v.zone,
+            is_left: v.pos_w[0] < 0.0,
             xc,
             nc,
             u,
@@ -1477,19 +1515,18 @@ pub fn evaluate_mesh_photometry(
         else {
             continue;
         };
-        let is_left = is_left_of_head(pose, &c.xc);
         match c.zone {
             SkinZone::Forehead => fh += 1,
             SkinZone::NoseBridgeAndTip => nb += 1,
             SkinZone::NasalSidewalls => {
-                if is_left {
+                if c.is_left {
                     ns_l += 1;
                 } else {
                     ns_r += 1;
                 }
             }
             SkinZone::UpperMalarCheeks => {
-                if is_left {
+                if c.is_left {
                     ch_l += 1;
                 } else {
                     ch_r += 1;
@@ -1498,6 +1535,7 @@ pub fn evaluate_mesh_photometry(
         }
         samples.push(SampledVertex {
             zone: c.zone,
+            is_left: c.is_left,
             xc: c.xc,
             nc: c.nc,
             u: c.u,
@@ -1555,14 +1593,14 @@ pub fn evaluate_mesh_photometry(
             SkinZone::Forehead => 0.25 / fh as f64,
             SkinZone::NoseBridgeAndTip => 0.25 / nb as f64,
             SkinZone::NasalSidewalls => {
-                if is_left_of_head(pose, &s.xc) {
+                if s.is_left {
                     0.125 / ns_l as f64
                 } else {
                     0.125 / ns_r as f64
                 }
             }
             SkinZone::UpperMalarCheeks => {
-                if is_left_of_head(pose, &s.xc) {
+                if s.is_left {
                     0.125 / ch_l as f64
                 } else {
                     0.125 / ch_r as f64
@@ -1768,17 +1806,6 @@ pub fn evaluate_mesh_photometry(
     metrics
 }
 
-fn is_left_of_head(pose: &Pose3D, xc: &[f64; 3]) -> bool {
-    let Some(r) = pose.rotation_matrix() else {
-        return xc[0] < f64::from(pose.translation_cm[0]);
-    };
-    let dx = xc[0] - f64::from(pose.translation_cm[0]);
-    let dy = xc[1] - f64::from(pose.translation_cm[1]);
-    let dz = xc[2] - f64::from(pose.translation_cm[2]);
-    // Local head X axis = column 0 of R.
-    r[0][0] * dx + r[1][0] * dy + r[2][0] * dz < 0.0
-}
-
 fn sample_rgb_red_mean_3x3(
     rgb: &[u8],
     w: usize,
@@ -1847,49 +1874,83 @@ fn resolve_single_vertex_ir(ir_sampling: IrSamplingSource<'_>, vid: u16) -> Opti
 /// Evaluate supporting cross-spectral material consistency (`rho_rel`) comparing
 /// linearized active NIR (`Delta L_act`) against linearized visible red (`R_lin`)
 /// across upper/mid skin and eyebrow landmarks.
+///
+/// Shares `resolve_skin_ir_coords`, `resolve_eye_box`, and IR specular
+/// hotspot rejection with [`evaluate_mesh_photometry`] so `HomographyPlusParallax`
+/// compensation, `beta_relief == 0.0` nasal skipping, and eye-union-box masking
+/// stay consistent.
 #[must_use]
 pub fn evaluate_cross_spectral_material(
     radiometry: &LinearLockInResult,
-    rgb_data: &[u8],
-    rgb_width: u32,
-    rgb_height: u32,
+    pose: &Pose3D,
+    rgb: &crate::align::RgbView<'_>,
     rgb_lut: &InverseCrfLut,
     rgb_mesh: &[(f32, f32)],
     ir_sampling: IrSamplingSource<'_>,
+    eye_union_box_ir: Option<[f32; 4]>,
 ) -> Option<CrossSpectralMaterialMetrics> {
-    if radiometry.quality.abstain_reason.is_some() || rgb_mesh.len() < MESH_MIN_LANDMARKS {
+    if radiometry.quality.abstain_reason.is_some()
+        || rgb_mesh.len() < MESH_MIN_LANDMARKS
+        || pose.rotation_matrix().is_none()
+    {
         return None;
     }
     let (ir_w, ir_h) = validate_radiometry_buffers(radiometry)?;
-    if rgb_width < 5 || rgb_height < 5 {
+    if rgb.width < 5 || rgb.height < 5 {
         return None;
     }
-    let rw = usize::try_from(rgb_width).ok()?;
-    let rh = usize::try_from(rgb_height).ok()?;
+    let rw = usize::try_from(rgb.width).ok()?;
+    let rh = usize::try_from(rgb.height).ok()?;
     let rgb_len = rw.checked_mul(rh)?.checked_mul(3)?;
-    if rgb_data.len() != rgb_len {
+    if rgb.data.len() != rgb_len {
         return None;
     }
 
-    let skip_nasal = matches!(ir_sampling, IrSamplingSource::UncompensatedCoplanarOnly(_));
-    let mut skin_nir = Vec::with_capacity(PHOTOMETRY_SKIN_VERTEX_COUNT);
-    let mut skin_r = Vec::with_capacity(PHOTOMETRY_SKIN_VERTEX_COUNT);
-    for v in &PHOTOMETRY_SKIN_MESH {
+    let eye_box = resolve_eye_box(ir_sampling, eye_union_box_ir).ok()?;
+    let (skin_ir_coords, skip_nasal) = resolve_skin_ir_coords(ir_sampling, pose).ok()?;
+    let in_eye_box = |u: f64, v: f64| -> bool {
+        u >= eye_box[0] && u <= eye_box[2] && v >= eye_box[1] && v <= eye_box[3]
+    };
+
+    // Pass 1: collect eye-masked, strictly interior skin candidates and IR
+    // median lit intensity for specular glare rejection.
+    let mut skin_candidates = Vec::with_capacity(PHOTOMETRY_SKIN_VERTEX_COUNT);
+    let mut lit_meds = Vec::with_capacity(PHOTOMETRY_SKIN_VERTEX_COUNT);
+    for (v, opt_ir) in PHOTOMETRY_SKIN_MESH.iter().zip(skin_ir_coords.iter()) {
         if skip_nasal && !is_coplanar_zone(v.zone) {
             continue;
         }
-        let (rx, ry) = rgb_mesh[usize::from(v.id)];
-        let Some((ix, iy)) = resolve_single_vertex_ir(ir_sampling, v.id) else {
+        let Some((ix, iy)) = *opt_ir else {
             continue;
         };
+        if in_eye_box(ix, iy) {
+            continue;
+        }
+        let (rx, ry) = rgb_mesh[usize::from(v.id)];
         let Some(r_val) =
-            sample_rgb_red_mean_3x3(rgb_data, rw, rh, rgb_lut, f64::from(rx), f64::from(ry))
+            sample_rgb_red_mean_3x3(rgb.data, rw, rh, rgb_lut, f64::from(rx), f64::from(ry))
         else {
             continue;
         };
-        let Some(n_val) = sample_active_mean_3x3(radiometry, ir_w, ir_h, ix, iy) else {
+        let Some(lit_med) = sample_lit_median_3x3(radiometry, ir_w, ir_h, ix, iy) else {
             continue;
         };
+        skin_candidates.push((ix, iy, r_val));
+        lit_meds.push(lit_med);
+    }
+    let med_skin_lit = median_f64(&mut lit_meds).filter(|&m| m > 0.0)?;
+    let spec_thresh = SPECULAR_MED_MULT * med_skin_lit;
+
+    let mut skin_nir = Vec::with_capacity(skin_candidates.len());
+    let mut skin_r = Vec::with_capacity(skin_candidates.len());
+    for (ix, iy, r_val) in skin_candidates {
+        let Some((n_val, _)) = sample_patch_means_3x3(radiometry, ir_w, ir_h, ix, iy, spec_thresh)
+        else {
+            continue;
+        };
+        if n_val <= MIN_CROSS_SPEC_VAL {
+            continue;
+        }
         skin_nir.push(n_val);
         skin_r.push(r_val);
     }
@@ -1922,7 +1983,7 @@ pub fn evaluate_cross_spectral_material(
             continue;
         };
         let Some(r_val) =
-            sample_rgb_red_mean_3x3(rgb_data, rw, rh, rgb_lut, f64::from(rx), f64::from(ry))
+            sample_rgb_red_mean_3x3(rgb.data, rw, rh, rgb_lut, f64::from(rx), f64::from(ry))
         else {
             continue;
         };
@@ -1962,9 +2023,6 @@ mod tests {
     ];
     const OFIQ_INNER_LIP: [u16; 20] = [
         78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191,
-    ];
-    const BROW_IDS: [u16; 20] = [
-        46, 52, 53, 55, 63, 65, 66, 70, 105, 107, 276, 282, 283, 285, 293, 295, 296, 300, 334, 336,
     ];
 
     const W: u32 = 640;
@@ -2228,8 +2286,16 @@ mod tests {
             make_pose(15.0, 12.0, -4.0, [0.0, 0.0, 50.0]),
             make_pose(0.0, -15.0, 0.0, [0.0, 0.0, 50.0]),
         ];
-        // Place each vertex's 3x3 patch on an isolated tile so edge-on nasal
-        // neighbors do not overwrite one another on the sparse synthetic buffer.
+        // Place unmasked vertices on isolated 3x3 tiles outside the real
+        // canonical eye-union box while keeping eye-masked vertices inside
+        // that box so the default `eye_union_box_ir: None` runtime path runs.
+        let intr = test_intrinsics();
+        let eye_pts: [(usize, [f64; 3]); 4] = [
+            (33, [-4.445859, -2.663991, -3.173422]),
+            (133, [-1.856432, -2.585245, -3.757904]),
+            (362, [1.856432, -2.585245, -3.757904]),
+            (263, [4.445859, -2.663991, -3.173422]),
+        ];
         let build_isolated = |pose: &Pose3D,
                               pixel_fn: &dyn Fn([f64; 3], [f64; 3]) -> f64|
          -> (Vec<(f32, f32)>, LinearLockInResult) {
@@ -2239,12 +2305,43 @@ mod tests {
             let ambient = vec![0.1_f32; len];
             let mut valid = vec![0u8; len];
             let mut mesh = vec![(10.0_f32, 10.0_f32); 468];
-            for (k, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
+            let c33 = project_cm(&intr, pose.transform_point_cm(eye_pts[0].1).expect("e33"));
+            let c133 = project_cm(&intr, pose.transform_point_cm(eye_pts[1].1).expect("e133"));
+            let c362 = project_cm(&intr, pose.transform_point_cm(eye_pts[2].1).expect("e362"));
+            let c263 = project_cm(&intr, pose.transform_point_cm(eye_pts[3].1).expect("e263"));
+            mesh[33] = c33;
+            mesh[133] = c133;
+            mesh[362] = c362;
+            mesh[263] = c263;
+            let eye_box = eye_union_box_from_corners(
+                (f64::from(c33.0), f64::from(c33.1)),
+                (f64::from(c133.0), f64::from(c133.1)),
+                (f64::from(c362.0), f64::from(c362.1)),
+                (f64::from(c263.0), f64::from(c263.1)),
+            )
+            .expect("eye_box");
+            let mut tile_idx = 0usize;
+            for v in &PHOTOMETRY_SKIN_MESH {
                 let xc = pose.transform_point_cm(v.pos_w).expect("valid point");
                 let nc = pose.rotate_normal(v.n_w).expect("valid normal");
+                let (pu, pv) = project_cm(&intr, xc);
+                let in_box = f64::from(pu) >= eye_box[0]
+                    && f64::from(pu) <= eye_box[2]
+                    && f64::from(pv) >= eye_box[1]
+                    && f64::from(pv) <= eye_box[3];
+                if in_box {
+                    mesh[usize::from(v.id)] = (pu, pv);
+                    continue;
+                }
                 let y = pixel_fn(xc, nc);
-                let cx = 20 + (k % 12) * 8;
-                let cy = 20 + (k / 12) * 8;
+                let cx = 20 + (tile_idx % 20) * 16;
+                let row_group = tile_idx / 20;
+                let cy = if row_group < 2 {
+                    20 + row_group * 16
+                } else {
+                    400 + (row_group - 2) * 16
+                };
+                tile_idx += 1;
                 mesh[usize::from(v.id)] = (cx as f32, cy as f32);
                 for dy in -1..=1i32 {
                     for dx in -1..=1i32 {
@@ -2286,10 +2383,7 @@ mod tests {
             };
             (mesh, rad)
         };
-        let cfg = MeshPhotometryConfig {
-            eye_union_box_ir: Some([500.0, 400.0, 520.0, 410.0]),
-            ..MeshPhotometryConfig::default()
-        };
+        let cfg = MeshPhotometryConfig::default();
 
         for (i, pose) in poses.iter().enumerate() {
             let (mesh, rad) = build_isolated(pose, &|xc, nc| luces_radiance(phi, led_xy, xc, nc));
@@ -2320,21 +2414,27 @@ mod tests {
         let err = f64::from(led[0]).hypot(f64::from(led[1]));
         assert!(err < 0.2, "dual-led centroid led={led:?} err={err}");
 
-        // Compound yaw=-15, pitch=-15 self-occludes the far nasal sidewall
-        // below min_zone_vertices=4 and fails closed cleanly.
-        let extreme = make_pose(-15.0, -15.0, 0.0, [0.0, 0.0, 50.0]);
-        let (mesh_ex, rad_ex) =
-            build_isolated(&extreme, &|xc, nc| luces_radiance(phi, led_xy, xc, nc));
-        let out_ex = evaluate_mesh_photometry(
-            &rad_ex,
-            &extreme,
-            IrSamplingSource::IrNativeMesh(&mesh_ex),
-            &cfg,
-        );
-        assert_eq!(
-            out_ex.abstain_reason,
-            Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
-        );
+        // Off-axis close-range (35 cm) and compound yaw=-15/pitch=-15 poses
+        // self-occlude a nasal sidewall below min_zone_vertices=4 and fail closed.
+        for extreme in [
+            make_pose(-15.0, -15.0, 0.0, [0.0, 0.0, 50.0]),
+            make_pose(0.0, 0.0, 0.0, [-12.0, -6.0, 35.0]),
+            make_pose(0.0, 0.0, 0.0, [12.0, 6.0, 35.0]),
+        ] {
+            let (mesh_ex, rad_ex) =
+                build_isolated(&extreme, &|xc, nc| luces_radiance(phi, led_xy, xc, nc));
+            let out_ex = evaluate_mesh_photometry(
+                &rad_ex,
+                &extreme,
+                IrSamplingSource::IrNativeMesh(&mesh_ex),
+                &cfg,
+            );
+            assert_eq!(
+                out_ex.abstain_reason,
+                Some(MeshPhotometryAbstainReason::InsufficientValidSupport),
+                "expected fail-closed for {extreme:?}: {out_ex:?}"
+            );
+        }
     }
 
     #[test]
@@ -2465,23 +2565,17 @@ mod tests {
             }
         }
 
-        // Realistic shot+read noise across peak=50..200 counts, sigma_read=1.5 counts.
+        // Realistic shot+read noise across peak=50..200 counts, sigma_read=1.5 counts,
+        // comparing live 3D head against tilted flat and curved glossy prints.
         let intr = test_intrinsics();
         let peaks = [50.0_f64, 100.0, 150.0, 200.0];
         let sigma_read = 1.5_f64;
-        for (p_idx, &peak_counts) in peaks.iter().enumerate() {
-            let max_raw = PHOTOMETRY_SKIN_MESH
-                .iter()
-                .map(|v| {
-                    let xc = pose.transform_point_cm(v.pos_w).expect("xc");
-                    let nc = pose.rotate_normal(v.n_w).expect("nc");
-                    luces_radiance(1.0, [3.0, -2.0], xc, nc)
-                })
-                .fold(0.0_f64, f64::max);
-            let phi_scaled = (peak_counts / 255.0) / max_raw;
-            let mut rng = 0x9E37_79B9_7F4A_7C15_u64 ^ (p_idx as u64 + 1);
+        let render_noisy = |peak_counts: f64,
+                            seed: u64,
+                            mu_fn: &dyn Fn([f64; 3], [f64; 3], (f32, f32)) -> f64|
+         -> (Vec<(f32, f32)>, LinearLockInResult) {
+            let mut rng = seed;
             let noise_sigma = (peak_counts + sigma_read * sigma_read).sqrt() / 255.0;
-
             let len = (W as usize) * (H as usize);
             let mut lit = vec![0.0_f32; len];
             let mut active = vec![0.0_f32; len];
@@ -2501,7 +2595,7 @@ mod tests {
                 let nc = pose.rotate_normal(v.n_w).expect("nc");
                 let (u, py) = project_cm(&intr, xc);
                 mesh[usize::from(v.id)] = (u, py);
-                let mu_counts = luces_radiance(phi_scaled, [3.0, -2.0], xc, nc) * 255.0;
+                let mu_counts = mu_fn(xc, nc, (u, py));
                 let ui = u.round() as i32;
                 let vi = py.round() as i32;
                 for dy in -1..=1 {
@@ -2535,8 +2629,9 @@ mod tests {
                     active_median: (peak_counts * 0.6 / 255.0) as f32,
                     ambient_median: 0.05,
                     active_to_ambient_eta: 2.0,
-                    noise_sigma_delta_l: (std::f64::consts::SQRT_2 * noise_sigma) as f32,
-                    noise_sigma_frame: noise_sigma as f32,
+                    // Matches the exact per-pixel injected shot+read sigma.
+                    noise_sigma_delta_l: noise_sigma as f32,
+                    noise_sigma_frame: (noise_sigma / std::f64::consts::SQRT_2) as f32,
                     emva_snr_est: 20.0,
                     strobe_cov_slope: 0.9,
                     negative_active_frac: 0.0,
@@ -2544,18 +2639,90 @@ mod tests {
                     abstain_reason: None,
                 },
             };
-            let out =
-                evaluate_mesh_photometry(&rad, &pose, IrSamplingSource::IrNativeMesh(&mesh), &cfg);
-            assert_eq!(out.abstain_reason, None, "peak={peak_counts}: {out:?}");
+            (mesh, rad)
+        };
+
+        let max_raw = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .map(|v| {
+                let xc = pose.transform_point_cm(v.pos_w).expect("xc");
+                let nc = pose.rotate_normal(v.n_w).expect("nc");
+                luces_radiance(1.0, [3.0, -2.0], xc, nc)
+            })
+            .fold(0.0_f64, f64::max);
+        for (p_idx, &peak_counts) in peaks.iter().enumerate() {
+            let phi_scaled = (peak_counts / 255.0) / max_raw;
+            let scale_f = peak_counts / 200.0;
+            let base_seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (p_idx as u64 + 1);
+
+            let (mesh_live, rad_live) = render_noisy(peak_counts, base_seed, &|xc, nc, _| {
+                luces_radiance(phi_scaled, [3.0, -2.0], xc, nc) * 255.0
+            });
+            let live = evaluate_mesh_photometry(
+                &rad_live,
+                &pose,
+                IrSamplingSource::IrNativeMesh(&mesh_live),
+                &cfg,
+            );
+            assert_eq!(live.abstain_reason, None, "peak={peak_counts}: {live:?}");
             assert!(
-                out.delta_r2_quad.expect("delta") > 0.15,
+                live.delta_r2_quad.expect("delta") > 0.15,
                 "peak={peak_counts} delta={:?}",
-                out.delta_r2_quad
+                live.delta_r2_quad
             );
             assert!(
-                out.huber_loss_ratio_quad_over_3d.expect("huber") > 1.8,
+                live.huber_loss_ratio_quad_over_3d.expect("huber") > 1.8,
                 "peak={peak_counts} huber={:?}",
-                out.huber_loss_ratio_quad_over_3d
+                live.huber_loss_ratio_quad_over_3d
+            );
+
+            let (mesh_flat, rad_flat) =
+                render_noisy(peak_counts, base_seed ^ 0xA5A5, &|_, _, (u, v)| {
+                    let un = (f64::from(u) - 320.0) / 100.0;
+                    let vn = (f64::from(v) - 240.0) / 100.0;
+                    (scale_f * (0.45 + 0.18 * un - 0.12 * vn) * 255.0).max(5.0)
+                });
+            let flat = evaluate_mesh_photometry(
+                &rad_flat,
+                &pose,
+                IrSamplingSource::IrNativeMesh(&mesh_flat),
+                &cfg,
+            );
+            assert_eq!(flat.abstain_reason, None, "flat peak={peak_counts}");
+            assert!(
+                flat.delta_r2_quad.expect("flat delta") <= 0.02,
+                "flat peak={peak_counts} delta={:?}",
+                flat.delta_r2_quad
+            );
+            assert!(
+                flat.huber_loss_ratio_quad_over_3d.expect("flat huber") < 1.0,
+                "flat peak={peak_counts} huber={:?}",
+                flat.huber_loss_ratio_quad_over_3d
+            );
+
+            let (mesh_cyl, rad_cyl) =
+                render_noisy(peak_counts, base_seed ^ 0x5A5A, &|_, _, (u, v)| {
+                    let un = (f64::from(u) - 320.0) / 100.0;
+                    let vn = (f64::from(v) - 240.0) / 100.0;
+                    (scale_f * (0.55 - 0.22 * un * un + 0.08 * un - 0.05 * vn * vn) * 255.0)
+                        .max(5.0)
+                });
+            let cyl = evaluate_mesh_photometry(
+                &rad_cyl,
+                &pose,
+                IrSamplingSource::IrNativeMesh(&mesh_cyl),
+                &cfg,
+            );
+            assert_eq!(cyl.abstain_reason, None, "cyl peak={peak_counts}");
+            assert!(
+                cyl.delta_r2_quad.expect("cyl delta") <= 0.02,
+                "cyl peak={peak_counts} delta={:?}",
+                cyl.delta_r2_quad
+            );
+            assert!(
+                cyl.huber_loss_ratio_quad_over_3d.expect("cyl huber") < 1.0,
+                "cyl peak={peak_counts} huber={:?}",
+                cyl.huber_loss_ratio_quad_over_3d
             );
         }
     }
@@ -2682,6 +2849,151 @@ mod tests {
         assert!(!hp.nasal_parallax_uncompensated);
         assert!(hp.r2_3d.expect("hp r2") >= 0.999);
 
+        // HomographyPlusParallax with beta_relief == 0.0 acts as uncompensated
+        // even without a calibrated epipole or IOD, skipping nasal zones.
+        let hp_zero = evaluate_mesh_photometry(
+            &rad,
+            &pose,
+            IrSamplingSource::HomographyPlusParallax {
+                rgb_mesh: &mesh,
+                homography_rgb_to_ir: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                beta_relief: 0.0,
+                iod_ir_px: 0.0,
+                epipole_unit_ir: [0.0, 0.0],
+            },
+            &cfg,
+        );
+        assert!(hp_zero.nasal_parallax_uncompensated);
+        assert_eq!(hp_zero.nasal_err_ratio_2d_over_3d, None);
+        assert_eq!(hp_zero.nose_bridge_count, 0);
+        assert_eq!(hp_zero.nasal_left_count, 0);
+        assert_eq!(hp_zero.nasal_right_count, 0);
+        assert_eq!(
+            hp_zero.abstain_reason,
+            Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
+        );
+
+        // NgfRefinedVertices succeeds with an explicit eye-union box and fails
+        // closed when eye corners and eye_union_box_ir are both absent.
+        let ngf_skin_only: Vec<(u16, (f32, f32))> = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .map(|v| (v.id, mesh[usize::from(v.id)]))
+            .collect();
+        assert_eq!(
+            evaluate_mesh_photometry(
+                &rad,
+                &pose,
+                IrSamplingSource::NgfRefinedVertices(&ngf_skin_only),
+                &cfg,
+            )
+            .abstain_reason,
+            Some(MeshPhotometryAbstainReason::InvalidInput)
+        );
+        let eye_box = eye_union_box_from_corners(
+            (f64::from(mesh[33].0), f64::from(mesh[33].1)),
+            (f64::from(mesh[133].0), f64::from(mesh[133].1)),
+            (f64::from(mesh[362].0), f64::from(mesh[362].1)),
+            (f64::from(mesh[263].0), f64::from(mesh[263].1)),
+        )
+        .expect("eye_box");
+        let cfg_box = MeshPhotometryConfig {
+            eye_union_box_ir: Some([
+                eye_box[0] as f32,
+                eye_box[1] as f32,
+                eye_box[2] as f32,
+                eye_box[3] as f32,
+            ]),
+            ..cfg
+        };
+        let ngf_ok = evaluate_mesh_photometry(
+            &rad,
+            &pose,
+            IrSamplingSource::NgfRefinedVertices(&ngf_skin_only),
+            &cfg_box,
+        );
+        assert_eq!(ngf_ok.abstain_reason, None);
+        assert!(ngf_ok.r2_3d.expect("ngf r2") >= 0.999);
+
+        // Non-finite eye corner with eye_union_box_ir: None fails closed instead
+        // of silently disabling eye masking.
+        let mut nan_eye_mesh = mesh.clone();
+        nan_eye_mesh[33] = (f32::NAN, 200.0);
+        assert_eq!(
+            evaluate_mesh_photometry(
+                &rad,
+                &pose,
+                IrSamplingSource::IrNativeMesh(&nan_eye_mesh),
+                &cfg,
+            )
+            .abstain_reason,
+            Some(MeshPhotometryAbstainReason::InvalidInput)
+        );
+
+        // Invalid config values fail closed while preserving uncompensated hint.
+        let bad_cfg = MeshPhotometryConfig {
+            min_zone_vertices: 0,
+            ..cfg
+        };
+        let bad_out = evaluate_mesh_photometry(
+            &rad,
+            &pose,
+            IrSamplingSource::UncompensatedCoplanarOnly(&mesh),
+            &bad_cfg,
+        );
+        assert!(bad_out.nasal_parallax_uncompensated);
+        assert_eq!(
+            bad_out.abstain_reason,
+            Some(MeshPhotometryAbstainReason::InvalidInput)
+        );
+
+        // Baked-in-flash print under ambient NIR: active shading mimics 3D,
+        // while ambient cancels the printed albedo so I3D drops sharply below live.
+        let len = (W as usize) * (H as usize);
+        let mut b_lit = vec![0.0_f32; len];
+        let mut b_act = vec![0.0_f32; len];
+        let mut b_amb = vec![0.0_f32; len];
+        let mut b_val = vec![0u8; len];
+        let mut b_mesh = vec![(320.0_f32, 240.0_f32); 468];
+        let intr = test_intrinsics();
+        for id in [33usize, 133, 362, 263] {
+            b_mesh[id] = mesh[id];
+        }
+        for v in &PHOTOMETRY_SKIN_MESH {
+            let xc = pose.transform_point_cm(v.pos_w).expect("xc");
+            let nc = pose.rotate_normal(v.n_w).expect("nc");
+            let (u, py) = project_cm(&intr, xc);
+            b_mesh[usize::from(v.id)] = (u, py);
+            let baked_albedo = luces_radiance(1200.0, [3.0, -2.0], xc, nc);
+            let flat_active_gain = 1.0 + 0.05 * ((f64::from(u) - 320.0) / 100.0);
+            let act_v = (baked_albedo * flat_active_gain) as f32;
+            let amb_v = (baked_albedo * 0.5) as f32;
+            let ui = u.round() as i32;
+            let vi = py.round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let idx = ((vi + dy) as usize) * (W as usize) + ((ui + dx) as usize);
+                    b_act[idx] = act_v;
+                    b_amb[idx] = amb_v;
+                    b_lit[idx] = act_v + amb_v;
+                    b_val[idx] = 1;
+                }
+            }
+        }
+        let mut b_rad = rad.clone();
+        b_rad.active_delta_l = b_act;
+        b_rad.ambient_l = b_amb;
+        b_rad.lit_ref_linear = b_lit;
+        b_rad.valid_mask = b_val;
+        b_rad.quality.ambient_median = 0.15;
+        let baked =
+            evaluate_mesh_photometry(&b_rad, &pose, IrSamplingSource::IrNativeMesh(&b_mesh), &cfg);
+        assert_eq!(baked.abstain_reason, None);
+        assert!(
+            baked.i3d_corr.expect("baked i3d").abs() < 0.35,
+            "baked i3d_corr={:?}",
+            baked.i3d_corr
+        );
+
         // NaN pose and upstream radiometry abstention fail closed.
         let nan_pose = make_pose(f32::NAN, 0.0, 0.0, [0.0, 0.0, 50.0]);
         assert_eq!(
@@ -2719,6 +3031,14 @@ mod tests {
             let mut valid = vec![0u8; len];
             let mut rgb = vec![0u8; len * 3];
             let mut mesh = vec![(320.0_f32, 240.0_f32); 468];
+            for (id, pw) in [
+                (33usize, [-4.445859, -2.663991, -3.173422]),
+                (133, [-1.856432, -2.585245, -3.757904]),
+                (362, [1.856432, -2.585245, -3.757904]),
+                (263, [4.445859, -2.663991, -3.173422]),
+            ] {
+                mesh[id] = project_cm(&intr, pose.transform_point_cm(pw).expect("eye"));
+            }
 
             let paint = |active: &mut [f32],
                          lit: &mut [f32],
@@ -2814,24 +3134,34 @@ mod tests {
         // Uniform albedo scaling keeps rho_rel skin IQR and brow contrast invariant.
         let (r_light, rgb_light, m_light) = build_scene(0.80, 0.80, 0.30, 0.30);
         let (r_dark, rgb_dark, m_dark) = build_scene(0.20, 0.40, 0.30, 0.30);
+        let view_light = crate::align::RgbView {
+            data: &rgb_light,
+            width: W,
+            height: H,
+        };
+        let view_dark = crate::align::RgbView {
+            data: &rgb_dark,
+            width: W,
+            height: H,
+        };
         let light = evaluate_cross_spectral_material(
             &r_light,
-            &rgb_light,
-            W,
-            H,
+            &pose,
+            &view_light,
             &rgb_lut,
             &m_light,
             IrSamplingSource::IrNativeMesh(&m_light),
+            None,
         )
         .expect("light");
         let dark = evaluate_cross_spectral_material(
             &r_dark,
-            &rgb_dark,
-            W,
-            H,
+            &pose,
+            &view_dark,
             &rgb_lut,
             &m_dark,
             IrSamplingSource::IrNativeMesh(&m_dark),
+            None,
         )
         .expect("dark");
         assert!(light.rho_rel_skin_iqr.expect("iqr") < 1e-4);
@@ -2842,16 +3172,127 @@ mod tests {
         );
         assert!(light.rho_rel_brow_contrast.expect("real brow") < 0.25);
 
+        // HomographyPlusParallax applies epipolar offset and honors beta_relief == 0.0.
+        let eye_mid_l = 0.5 * (m_light[33].0 + m_light[133].0);
+        let eye_mid_r = 0.5 * (m_light[362].0 + m_light[263].0);
+        let iod = f64::from(eye_mid_r - eye_mid_l);
+        let beta = 0.0005_f64;
+        let mean_plane_z = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .filter(|v| is_coplanar_zone(v.zone))
+            .map(|v| pose.transform_point_cm(v.pos_w).expect("xc")[2])
+            .sum::<f64>()
+            / 34.0;
+        let mut shifted_rgb = m_light.clone();
+        for v in &PHOTOMETRY_SKIN_MESH {
+            let dz = -(pose.transform_point_cm(v.pos_w).expect("xc")[2] - mean_plane_z);
+            shifted_rgb[usize::from(v.id)].0 -= (beta * iod * iod * dz) as f32;
+        }
+        // Build an RGB buffer aligned with shifted_rgb while IR stays at m_light.
+        let mut shifted_rgb_buf = vec![0u8; (W as usize) * (H as usize) * 3];
+        let skin_u8 = (0.80_f32 * 255.0).round() as u8;
+        for v in &PHOTOMETRY_SKIN_MESH {
+            let (u, py) = shifted_rgb[usize::from(v.id)];
+            let ui = u.round() as i32;
+            let vi = py.round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let idx = (((vi + dy) as usize) * (W as usize) + ((ui + dx) as usize)) * 3;
+                    shifted_rgb_buf[idx] = skin_u8;
+                    shifted_rgb_buf[idx + 1] = skin_u8;
+                    shifted_rgb_buf[idx + 2] = skin_u8;
+                }
+            }
+        }
+        for &bid in &BROW_IDS {
+            let (u, py) = shifted_rgb[usize::from(bid)];
+            let ui = u.round() as i32;
+            let vi = py.round() as i32;
+            let brow_u8 = (0.80_f32 * 0.30 * 255.0).round() as u8;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let idx = (((vi + dy) as usize) * (W as usize) + ((ui + dx) as usize)) * 3;
+                    shifted_rgb_buf[idx] = brow_u8;
+                    shifted_rgb_buf[idx + 1] = brow_u8;
+                    shifted_rgb_buf[idx + 2] = brow_u8;
+                }
+            }
+        }
+        let shifted_view = crate::align::RgbView {
+            data: &shifted_rgb_buf,
+            width: W,
+            height: H,
+        };
+        let hp_cs = evaluate_cross_spectral_material(
+            &r_light,
+            &pose,
+            &shifted_view,
+            &rgb_lut,
+            &shifted_rgb,
+            IrSamplingSource::HomographyPlusParallax {
+                rgb_mesh: &shifted_rgb,
+                homography_rgb_to_ir: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                beta_relief: beta,
+                iod_ir_px: iod,
+                epipole_unit_ir: [1.0, 0.0],
+            },
+            None,
+        )
+        .expect("hp cross-spectral");
+        assert_eq!(hp_cs.valid_skin_samples, light.valid_skin_samples);
+        assert!(hp_cs.rho_rel_skin_iqr.expect("iqr") < 1e-4);
+
+        let hp_zero_cs = evaluate_cross_spectral_material(
+            &r_light,
+            &pose,
+            &view_light,
+            &rgb_lut,
+            &m_light,
+            IrSamplingSource::HomographyPlusParallax {
+                rgb_mesh: &m_light,
+                homography_rgb_to_ir: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                beta_relief: 0.0,
+                iod_ir_px: 0.0,
+                epipole_unit_ir: [0.0, 0.0],
+            },
+            None,
+        )
+        .expect("hp zero cross-spectral");
+        assert_eq!(hp_zero_cs.valid_skin_samples, 34);
+
+        // Missing eye corners without explicit eye_union_box_ir fails closed.
+        let ngf_skin: Vec<(u16, (f32, f32))> = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .map(|v| (v.id, m_light[usize::from(v.id)]))
+            .collect();
+        assert_eq!(
+            evaluate_cross_spectral_material(
+                &r_light,
+                &pose,
+                &view_light,
+                &rgb_lut,
+                &m_light,
+                IrSamplingSource::NgfRefinedVertices(&ngf_skin),
+                None,
+            ),
+            None
+        );
+
         // NIR-transparent inkjet-printed brows: dark in visible R, bright in 850 nm NIR.
         let (r_ink, rgb_ink, m_ink) = build_scene(0.50, 0.70, 0.95, 0.20);
+        let view_ink = crate::align::RgbView {
+            data: &rgb_ink,
+            width: W,
+            height: H,
+        };
         let inkjet = evaluate_cross_spectral_material(
             &r_ink,
-            &rgb_ink,
-            W,
-            H,
+            &pose,
+            &view_ink,
             &rgb_lut,
             &m_ink,
             IrSamplingSource::IrNativeMesh(&m_ink),
+            None,
         )
         .expect("inkjet");
         assert!(

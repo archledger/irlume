@@ -232,7 +232,8 @@ pub struct BurstFrameInput<'a> {
     pub plateau_mask: Option<&'a [u8]>,
     /// Whether this frame is the preferred anchor `Lit` gate frame.
     pub is_gate_frame: bool,
-    /// Optional pre-supplied facial centroids for future caller-guided alignment.
+    /// Optional pre-supplied facial centroids (currently unused; reserved for
+    /// future caller-guided alignment).
     pub centroids: Option<FaceCentroids3>,
 }
 
@@ -534,6 +535,7 @@ fn lk_mse(
     dy: f64,
 ) -> Option<(f64, usize)> {
     let (x1, y1, x2, y2) = roi;
+    let mut sum_diff = 0.0_f64;
     let mut sum_sq = 0.0_f64;
     let mut count = 0usize;
     for y in y1..y2 {
@@ -557,11 +559,19 @@ fn lk_mse(
                 continue;
             };
             let diff = a - m;
+            sum_diff += diff;
             sum_sq += diff * diff;
             count += 1;
         }
     }
-    (count >= MIN_VALID_FACE_PIXELS).then_some((sum_sq / count as f64, count))
+    if count < MIN_VALID_FACE_PIXELS {
+        return None;
+    }
+    // Center residual so uniform additive ambient ramps between same-phase Lit
+    // frames do not induce spurious motion estimates.
+    let n = count as f64;
+    let mean_diff = sum_diff / n;
+    Some(((sum_sq / n - mean_diff * mean_diff).max(0.0), count))
 }
 
 #[derive(Clone, Copy)]
@@ -641,8 +651,11 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
     let (mut best_mse, _) = lk_mse(&level, (rx1, ry1, rx2, ry2), dx, dy)?;
 
     for _ in 0..level.max_iters {
-        let mut bx = 0.0_f64;
-        let mut by = 0.0_f64;
+        let mut bx_raw = 0.0_f64;
+        let mut by_raw = 0.0_f64;
+        let mut sum_gx = 0.0_f64;
+        let mut sum_gy = 0.0_f64;
+        let mut sum_r = 0.0_f64;
         let mut valid_n = 0usize;
         for y in ry1..ry2 {
             for x in rx1..rx2 {
@@ -675,14 +688,20 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
                 if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
                     continue;
                 }
-                bx += gx * r;
-                by += gy * r;
+                bx_raw += gx * r;
+                by_raw += gy * r;
+                sum_gx += gx;
+                sum_gy += gy;
+                sum_r += r;
                 valid_n += 1;
             }
         }
         if valid_n < MIN_VALID_FACE_PIXELS {
             break;
         }
+        let mean_r = sum_r / valid_n as f64;
+        let bx = bx_raw - mean_r * sum_gx;
+        let by = by_raw - mean_r * sum_gy;
         let scale = valid_n as f64 / grad_count as f64;
         let sxx = hxx * scale;
         let sxy = hxy * scale;
@@ -837,22 +856,23 @@ fn normalized_gradients(
     valid: &[u8],
     w: usize,
     h: usize,
-    roi: (usize, usize, usize, usize),
+    eval_roi: (usize, usize, usize, usize),
+    stat_roi: (usize, usize, usize, usize),
 ) -> Option<(Vec<[f64; 2]>, Vec<u8>, f64)> {
-    let (x1, y1, x2, y2) = roi;
-    let rx1 = x1.max(1);
-    let ry1 = y1.max(1);
-    let rx2 = x2.min(w.saturating_sub(1));
-    let ry2 = y2.min(h.saturating_sub(1));
+    let rx1 = eval_roi.0.max(1);
+    let ry1 = eval_roi.1.max(1);
+    let rx2 = eval_roi.2.min(w.saturating_sub(1));
+    let ry2 = eval_roi.3.min(h.saturating_sub(1));
     if rx2 <= rx1 || ry2 <= ry1 {
         return None;
     }
 
     let mut raw = vec![[0.0_f64; 2]; w * h];
     let mut grad_valid = vec![0u8; w * h];
-    let mut mags = Vec::with_capacity((rx2 - rx1) * (ry2 - ry1));
+    let mut mags = Vec::with_capacity((stat_roi.2 - stat_roi.0) * (stat_roi.3 - stat_roi.1));
     let mut sum_sq = 0.0_f64;
     for y in ry1..ry2 {
+        let in_stat_y = y >= stat_roi.1 && y < stat_roi.3;
         for x in rx1..rx2 {
             let mut ok = true;
             for dy in 0..3usize {
@@ -876,8 +896,10 @@ fn normalized_gradients(
             let mag = gx.hypot(gy);
             raw[y * w + x] = [gx, gy];
             grad_valid[y * w + x] = 1;
-            mags.push(mag);
-            sum_sq += mag * mag;
+            if in_stat_y && x >= stat_roi.0 && x < stat_roi.2 {
+                mags.push(mag);
+                sum_sq += mag * mag;
+            }
         }
     }
     if mags.len() < MIN_VALID_FACE_PIXELS {
@@ -930,14 +952,23 @@ fn align_dark_frame_ngf(
         return None;
     }
 
-    let (g_lit, gv_lit, _) = normalized_gradients(anchor_lit, anchor_valid, wu, hu, roi)?;
-    let (g_dark, gv_dark, dark_grad_rms) = normalized_gradients(dark, dark_valid, wu, hu, roi)?;
+    let max_shift = MAX_LK_SHIFT_PX.min(MAX_SHIFT_FRAC * f64::from(width.max(height)));
+    let max_i = max_shift.floor() as i32;
+    let pad = max_i.max(0) as usize;
+    // Evaluate dark gradients over the padded search region so candidate shifts
+    // do not shrink the overlap window and bias peaks toward ROI edges.
+    let padded_roi = (
+        roi.0.saturating_sub(pad),
+        roi.1.saturating_sub(pad),
+        (roi.2 + pad).min(wu),
+        (roi.3 + pad).min(hu),
+    );
+    let (g_lit, gv_lit, _) = normalized_gradients(anchor_lit, anchor_valid, wu, hu, roi, roi)?;
+    let (g_dark, gv_dark, dark_grad_rms) =
+        normalized_gradients(dark, dark_valid, wu, hu, padded_roi, roi)?;
     if dark_grad_rms < DARK_NGF_MIN_GRAD_RMS {
         return None;
     }
-
-    let max_shift = MAX_LK_SHIFT_PX.min(MAX_SHIFT_FRAC * f64::from(width.max(height)));
-    let max_i = max_shift.floor() as i32;
     let score_at = |dx: i32, dy: i32| -> Option<f64> {
         let mut s = 0.0_f64;
         let mut n = 0usize;
@@ -1385,20 +1416,30 @@ fn select_lock_in_kernel(
     best_pair.map(|(lit_idx, dark_idx, _)| SelectedKernel::SinglePair { lit_idx, dark_idx })
 }
 
-fn estimate_temporal_sigma_frame(
-    frames: &[BurstFrameInput<'_>],
-    aligned: &[Vec<f32>],
-    valid: &[u8],
-    transient: &[bool],
+struct TemporalNoiseInput<'a> {
+    frames: &'a [BurstFrameInput<'a>],
+    aligned: &'a [Vec<f32>],
+    aligned_valid: &'a [Vec<u8>],
+    valid: &'a [u8],
+    transient: &'a [bool],
     w: usize,
     roi: (usize, usize, usize, usize),
     anchor_idx: usize,
-) -> Option<f64> {
+}
+
+/// Estimate single-frame noise from centered same-phase differences
+/// `d = aligned[b] - aligned[a]`, subtracting `median(d)` so spatially uniform
+/// temporal ambient ramps cancel cleanly.
+///
+/// Note: under sub-pixel motion, bilinear resampling attenuates variance on the
+/// warped frame and can slightly underestimate `noise_sigma_frame`.
+fn estimate_temporal_sigma_frame(input: &TemporalNoiseInput<'_>) -> Option<f64> {
     let pick_pair = |phase: BurstIllumination, pref: Option<usize>| -> Option<(usize, usize)> {
-        let idxs: Vec<usize> = frames
+        let idxs: Vec<usize> = input
+            .frames
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| (!transient[i] && f.illumination == phase).then_some(i))
+            .filter_map(|(i, f)| (!input.transient[i] && f.illumination == phase).then_some(i))
             .collect();
         if idxs.len() < 2 {
             return None;
@@ -1411,17 +1452,20 @@ fn estimate_temporal_sigma_frame(
         Some((a, b))
     };
 
-    let (a, b) = pick_pair(BurstIllumination::Lit, Some(anchor_idx))
+    let (a, b) = pick_pair(BurstIllumination::Lit, Some(input.anchor_idx))
         .or_else(|| pick_pair(BurstIllumination::Dark, None))?;
     let mut diffs = Vec::new();
-    for y in roi.1..roi.3 {
-        let row = y * w;
-        for x in roi.0..roi.2 {
+    for y in input.roi.1..input.roi.3 {
+        let row = y * input.w;
+        for x in input.roi.0..input.roi.2 {
             let idx = row + x;
-            if valid[idx] == 0 {
+            if input.valid[idx] == 0
+                || input.aligned_valid[a][idx] == 0
+                || input.aligned_valid[b][idx] == 0
+            {
                 continue;
             }
-            let d = (f64::from(aligned[a][idx]) - f64::from(aligned[b][idx])).abs();
+            let d = f64::from(input.aligned[b][idx]) - f64::from(input.aligned[a][idx]);
             if d.is_finite() {
                 diffs.push(d);
             }
@@ -1430,8 +1474,12 @@ fn estimate_temporal_sigma_frame(
     if diffs.len() < MIN_VALID_FACE_PIXELS {
         return None;
     }
-    let med = median_f64(&mut diffs)?;
-    Some((MAD_TO_SIGMA / std::f64::consts::SQRT_2) * med)
+    let med_d = median_f64(&mut diffs)?;
+    for v in &mut diffs {
+        *v = (*v - med_d).abs();
+    }
+    let mad = median_f64(&mut diffs)?;
+    Some((MAD_TO_SIGMA / std::f64::consts::SQRT_2) * mad)
 }
 
 fn estimate_immerkaer_sigma_delta_l(
@@ -1481,22 +1529,29 @@ fn estimate_immerkaer_sigma_delta_l(
     Some((MAD_TO_SIGMA / IMMERKAER_NORM) * med)
 }
 
-fn compute_strobe_cov_slope(
-    active_delta_l: &[f32],
-    lit_ref: &[f32],
-    valid: &[u8],
+struct CovSlopeInput<'a> {
+    active_delta_l: &'a [f32],
+    lit_ref: &'a [f32],
+    lit_ref_valid: &'a [u8],
+    valid: &'a [u8],
     w: usize,
     roi: (usize, usize, usize, usize),
     w_ref: f64,
     sigma_frame: f64,
-) -> (f64, f64) {
+}
+
+fn compute_strobe_cov_slope(input: &CovSlopeInput<'_>) -> (f64, f64) {
     let mut lit_vals = Vec::new();
-    for y in roi.1..roi.3 {
-        let row = y * w;
-        for x in roi.0..roi.2 {
+    for y in input.roi.1..input.roi.3 {
+        let row = y * input.w;
+        for x in input.roi.0..input.roi.2 {
             let idx = row + x;
-            if valid[idx] != 0 && lit_ref[idx].is_finite() && active_delta_l[idx].is_finite() {
-                lit_vals.push(f64::from(lit_ref[idx]));
+            if input.valid[idx] != 0
+                && input.lit_ref_valid[idx] != 0
+                && input.lit_ref[idx].is_finite()
+                && input.active_delta_l[idx].is_finite()
+            {
+                lit_vals.push(f64::from(input.lit_ref[idx]));
             }
         }
     }
@@ -1512,15 +1567,15 @@ fn compute_strobe_cov_slope(
     let mut sum_x = 0.0_f64;
     let mut sum_y = 0.0_f64;
     let mut count = 0usize;
-    for y in roi.1..roi.3 {
-        let row = y * w;
-        for x in roi.0..roi.2 {
+    for y in input.roi.1..input.roi.3 {
+        let row = y * input.w;
+        for x in input.roi.0..input.roi.2 {
             let idx = row + x;
-            if valid[idx] == 0 {
+            if input.valid[idx] == 0 || input.lit_ref_valid[idx] == 0 {
                 continue;
             }
-            let x_val = f64::from(lit_ref[idx]);
-            let y_val = f64::from(active_delta_l[idx]);
+            let x_val = f64::from(input.lit_ref[idx]);
+            let y_val = f64::from(input.active_delta_l[idx]);
             if !x_val.is_finite() || !y_val.is_finite() || x_val > spec_thresh {
                 continue;
             }
@@ -1536,15 +1591,15 @@ fn compute_strobe_cov_slope(
     let mean_y = sum_y / count as f64;
     let mut var_x = 0.0_f64;
     let mut cov_xy = 0.0_f64;
-    for y in roi.1..roi.3 {
-        let row = y * w;
-        for x in roi.0..roi.2 {
+    for y in input.roi.1..input.roi.3 {
+        let row = y * input.w;
+        for x in input.roi.0..input.roi.2 {
             let idx = row + x;
-            if valid[idx] == 0 {
+            if input.valid[idx] == 0 || input.lit_ref_valid[idx] == 0 {
                 continue;
             }
-            let x_val = f64::from(lit_ref[idx]);
-            let y_val = f64::from(active_delta_l[idx]);
+            let x_val = f64::from(input.lit_ref[idx]);
+            let y_val = f64::from(input.active_delta_l[idx]);
             if !x_val.is_finite() || !y_val.is_finite() || x_val > spec_thresh {
                 continue;
             }
@@ -1556,7 +1611,7 @@ fn compute_strobe_cov_slope(
     }
     var_x /= count as f64;
     cov_xy /= count as f64;
-    let slope = (cov_xy - w_ref * sigma_frame * sigma_frame) / (var_x + VAR_REG);
+    let slope = (cov_xy - input.w_ref * input.sigma_frame * input.sigma_frame) / (var_x + VAR_REG);
     (slope, var_x.max(0.0).sqrt())
 }
 
@@ -1915,15 +1970,17 @@ pub fn demodulate_strobe_burst(
 
     // Consistent difference-frame noise floor (temporal for >=2 same-phase frames, else Immerkaer).
     let g_w = weights.iter().map(|&wk| wk * wk).sum::<f64>().sqrt();
-    let (noise_sigma_delta_l, noise_sigma_frame) = if let Some(sf) = estimate_temporal_sigma_frame(
-        frames,
-        &aligned,
-        &valid_mask,
-        &transient,
-        wu,
-        roi,
-        anchor_idx,
-    ) {
+    let (noise_sigma_delta_l, noise_sigma_frame) = if let Some(sf) =
+        estimate_temporal_sigma_frame(&TemporalNoiseInput {
+            frames,
+            aligned: &aligned,
+            aligned_valid: &aligned_valid,
+            valid: &valid_mask,
+            transient: &transient,
+            w: wu,
+            roi,
+            anchor_idx,
+        }) {
         ((g_w * sf) as f32, sf as f32)
     } else if let Some(sd) =
         estimate_immerkaer_sigma_delta_l(&active_delta_l, &valid_mask, wu, hu, roi)
@@ -1946,28 +2003,22 @@ pub fn demodulate_strobe_burst(
         })
         .unwrap_or(anchor_idx);
     let cov_w_ref = weights[cov_ref_idx];
-    let (strobe_cov_slope_f64, lit_std) = compute_strobe_cov_slope(
-        &active_delta_l,
-        &aligned[cov_ref_idx],
-        &valid_mask,
-        wu,
+    let (strobe_cov_slope_f64, lit_std) = compute_strobe_cov_slope(&CovSlopeInput {
+        active_delta_l: &active_delta_l,
+        lit_ref: &aligned[cov_ref_idx],
+        lit_ref_valid: &aligned_valid[cov_ref_idx],
+        valid: &valid_mask,
+        w: wu,
         roi,
-        cov_w_ref,
-        f64::from(noise_sigma_frame),
-    );
+        w_ref: cov_w_ref,
+        sigma_frame: f64::from(noise_sigma_frame),
+    });
     let strobe_cov_slope = strobe_cov_slope_f64 as f32;
 
     let (ambient_border_med, _) = roi_border_and_face_medians(&ambient_l, &valid_mask, wu, roi, hu);
     let border_is_dark_or_contrasty = ambient_border_med
         .is_some_and(|b| f64::from(ambient_median) / b.max(0.01) > 1.5 || b < 0.15);
     let well_textured = lit_std > 1.5 * f64::from(noise_sigma_frame).max(1e-4);
-
-    let emissive_display_anomaly = !grey16_zero_shift_clamp
-        && skin_saturated_frac < MAX_SAT_FRAC_EMISSIVE
-        && well_textured
-        && border_is_dark_or_contrasty
-        && strobe_cov_slope < EMISSIVE_SLOPE_MAX
-        && active_to_ambient_eta < EMISSIVE_ETA_MAX;
 
     let abstain_reason = if grey16_zero_shift_clamp {
         Some(PhotometryAbstainReason::Grey16ZeroShiftClamp)
@@ -1983,6 +2034,13 @@ pub fn demodulate_strobe_burst(
     } else {
         None
     };
+
+    let emissive_display_anomaly = abstain_reason.is_none()
+        && skin_saturated_frac < MAX_SAT_FRAC_EMISSIVE
+        && well_textured
+        && border_is_dark_or_contrasty
+        && strobe_cov_slope < EMISSIVE_SLOPE_MAX
+        && active_to_ambient_eta < EMISSIVE_ETA_MAX;
 
     LinearLockInResult {
         width: w,
@@ -2420,6 +2478,28 @@ mod tests {
         assert!(
             (f64::from(res_ldl.quality.ambient_median) - (a_base + 0.35 * b_step)).abs() < 1e-5
         );
+        // I1 regression: spatially uniform linear ramp must not inflate temporal noise or slope.
+        assert!(
+            res_ldl.quality.noise_sigma_frame < 1e-5,
+            "LDL ramp inflated noise_sigma_frame to {}",
+            res_ldl.quality.noise_sigma_frame
+        );
+        assert!(
+            res_ldl.quality.noise_sigma_delta_l < 1e-5,
+            "LDL ramp inflated noise_sigma_delta_l to {}",
+            res_ldl.quality.noise_sigma_delta_l
+        );
+        assert!(
+            res_ldl.quality.emva_snr_est > 100.0,
+            "LDL ramp collapsed emva_snr_est to {}",
+            res_ldl.quality.emva_snr_est
+        );
+        assert!(
+            res_ldl.quality.strobe_cov_slope.is_finite()
+                && res_ldl.quality.strobe_cov_slope.abs() < 1e-5,
+            "LDL ramp corrupted flat strobe_cov_slope to {}",
+            res_ldl.quality.strobe_cov_slope
+        );
 
         // Also test (D, L, D) with asymmetric alpha = 0.35.
         let d0 = vec![quantize_u8(a_base); (w * h) as usize];
@@ -2436,6 +2516,45 @@ mod tests {
         assert!(err_dld < 1e-5, "DLD drift residual {err_dld} >= 1e-5");
         assert!(
             (f64::from(res_dld.quality.ambient_median) - (a_base + 0.35 * b_step)).abs() < 1e-5
+        );
+        assert!(res_dld.quality.noise_sigma_frame < 1e-5);
+        assert!(res_dld.quality.noise_sigma_delta_l < 1e-5);
+        assert!(res_dld.quality.emva_snr_est > 100.0);
+        assert!(res_dld.quality.strobe_cov_slope.abs() < 1e-5);
+
+        // I1 regression: textured active-lit face under linear ambient ramp + noise.
+        let mut ramp_rng = DetRng(0x2468_ace0_1357_9bdf);
+        let ramp_sigma = 0.012_f64;
+        let ramp_tex = |x: usize, y: usize| -> f64 {
+            0.12 * ((x as f64 * 0.35).sin() * 0.5 + (y as f64 * 0.25).cos() * 0.5)
+        };
+        let l0_tn = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.10 + 0.35 + ramp_tex(x, y) + ramp_sigma * ramp_rng.next_normal())
+        });
+        let d1_tn = make_face_frame(w, h, |_x, _y| {
+            quantize_u8(0.10 + 0.35 * 0.25 + ramp_sigma * ramp_rng.next_normal())
+        });
+        let l2_tn = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.10 + 0.25 + 0.35 + ramp_tex(x, y) + ramp_sigma * ramp_rng.next_normal())
+        });
+        let res_tn = demodulate_strobe_burst(
+            &[
+                frame_input(&l0_tn, BurstIllumination::Lit, t0 as u64, None, true),
+                frame_input(&d1_tn, BurstIllumination::Dark, t1 as u64, None, false),
+                frame_input(&l2_tn, BurstIllumination::Lit, t2 as u64, None, false),
+            ],
+            &ctx,
+        );
+        let tn_rel = (f64::from(res_tn.quality.noise_sigma_frame) - ramp_sigma).abs() / ramp_sigma;
+        assert!(
+            tn_rel < 0.25,
+            "textured ramp noise_sigma_frame {} vs true {ramp_sigma}",
+            res_tn.quality.noise_sigma_frame
+        );
+        assert!(
+            res_tn.quality.strobe_cov_slope > 0.65,
+            "textured ramp live strobe_cov_slope {}",
+            res_tn.quality.strobe_cov_slope
         );
 
         // DetrendedMultiCycle (N = 8) SNR boost >= +4.5 dB over SinglePair + noise estimator match.
@@ -2528,7 +2647,7 @@ mod tests {
     #[test]
     fn unbracketed_dark_frame_never_runs_brightness_constancy_lk() {
         let (w, h) = (64u32, 64u32);
-        let bbox = [10.0, 10.0, 54.0, 54.0];
+        let bbox = [18.0, 18.0, 46.0, 46.0];
         let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
         let ctx = StrobeDemodContext {
             width: w,
@@ -2678,6 +2797,16 @@ mod tests {
         );
         assert!(res_rb.quality.emissive_display_anomaly);
         assert_eq!(res_rb.quality.abstain_reason, None);
+
+        // SinglePair Red-Bleed debiasing (w_ref = 1.0 using Immerkaer noise estimate).
+        let res_rb_pair = demodulate_strobe_burst(&rb_frames[..2], &ctx);
+        assert_eq!(res_rb_pair.quality.kernel, Some(LockInKernel::SinglePair));
+        assert!(
+            res_rb_pair.quality.strobe_cov_slope < 0.08,
+            "SinglePair Red-Bleed slope {}",
+            res_rb_pair.quality.strobe_cov_slope
+        );
+        assert!(res_rb_pair.quality.emissive_display_anomaly);
 
         // 2. Glossy-glass specular Red-Bleed (localized bright LED glint on glass in Lit only).
         let glint_bufs: Vec<Vec<u8>> = (0..4)
@@ -2836,6 +2965,38 @@ mod tests {
             Some(PhotometryAbstainReason::InvalidInput)
         );
         assert_eq!(
+            demodulate_strobe_burst(&valid_pair, &StrobeDemodContext { height: 0, ..ctx })
+                .quality
+                .abstain_reason,
+            Some(PhotometryAbstainReason::InvalidInput)
+        );
+        let mut short_pmask = frame_input(&buf, BurstIllumination::Lit, 1_000, None, true);
+        short_pmask.plateau_mask = Some(&[0u8; 4]);
+        assert_eq!(
+            demodulate_strobe_burst(
+                &[
+                    short_pmask,
+                    frame_input(&buf, BurstIllumination::Dark, 17_000, None, false)
+                ],
+                &ctx
+            )
+            .quality
+            .abstain_reason,
+            Some(PhotometryAbstainReason::InvalidInput)
+        );
+        assert_eq!(
+            demodulate_strobe_burst(
+                &valid_pair,
+                &StrobeDemodContext {
+                    max_bracket_span_us: 0,
+                    ..ctx
+                }
+            )
+            .quality
+            .abstain_reason,
+            Some(PhotometryAbstainReason::InvalidTimestamps)
+        );
+        assert_eq!(
             demodulate_strobe_burst(
                 &valid_pair,
                 &StrobeDemodContext {
@@ -2985,5 +3146,241 @@ mod tests {
         let (_, id_v) =
             warp_linear_affine_with_support(&src, &[1u8; 16], 4, 4, &id).expect("identity");
         assert!(id_v.iter().all(|&v| v == 1));
+    }
+
+    #[test]
+    fn disjoint_lit_frame_masks_invalid_and_oob_pixels_in_noise_and_cov() {
+        // I2 regression: [L0, D1, L2, L3] selects DetrendedTriplet (L0, D1, L2),
+        // leaving L3 non-participating (weights[3] == 0.0). With anchor_idx = 2,
+        // both estimate_temporal_sigma_frame (pair 2,3) and compute_strobe_cov_slope
+        // (cov_ref_idx = 3) read L3. Saturated/plateau pixels in L3 must be excluded.
+        let (w, h) = (48u32, 48u32);
+        let bbox = [8.0, 8.0, 40.0, 40.0];
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut,
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let mut rng = DetRng(0x3141_5926_5358_9793);
+        let sigma = 0.01_f64;
+        let tex = |x: usize, y: usize| -> f64 {
+            0.14 * ((x as f64 * 0.3).sin() * 0.5 + (y as f64 * 0.25).cos() * 0.5)
+        };
+        let l0 = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.45 + tex(x, y) + sigma * rng.next_normal())
+        });
+        let d1 = make_face_frame(w, h, |_x, _y| quantize_u8(0.08 + sigma * rng.next_normal()));
+        let l2 = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.45 + tex(x, y) + sigma * rng.next_normal())
+        });
+        let mut l3 = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.45 + tex(x, y) + sigma * rng.next_normal())
+        });
+        let mut l3_plateau = vec![0u8; (w * h) as usize];
+        for y in 8..22usize {
+            for x in 8..40usize {
+                let i = y * w as usize + x;
+                // Mix saturated (255) and plateau-masked low/high spikes in L3.
+                l3[i] = if x % 2 == 0 { 255 } else { 0 };
+                l3_plateau[i] = 1;
+            }
+        }
+        let mut f3 = frame_input(&l3, BurstIllumination::Lit, 49_000, None, false);
+        f3.plateau_mask = Some(&l3_plateau);
+
+        let res = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, false),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, true),
+                f3,
+            ],
+            &ctx,
+        );
+        assert_eq!(res.quality.kernel, Some(LockInKernel::DetrendedTriplet));
+        let rel_sigma = (f64::from(res.quality.noise_sigma_frame) - sigma).abs() / sigma;
+        assert!(
+            rel_sigma < 0.25,
+            "masked spikes in disjoint L3 leaked into noise_sigma_frame: {} vs {sigma}",
+            res.quality.noise_sigma_frame
+        );
+        assert!(
+            res.quality.strobe_cov_slope > 0.75,
+            "masked spikes in disjoint L3 corrupted strobe_cov_slope: {}",
+            res.quality.strobe_cov_slope
+        );
+
+        // Also check warped-OOB zero-filled strip in disjoint L3 (shifted by +6 px in x).
+        let mut l3_oob = make_face_frame(w, h, |x, y| {
+            let sx = x.saturating_add(6).min(w as usize - 1);
+            quantize_u8(0.45 + tex(sx, y) + sigma * rng.next_normal())
+        });
+        // Mark the far-right region invalid in plateau mask too to ensure both raw_valid
+        // and warp OOB paths stay excluded.
+        let mut l3_oob_mask = vec![0u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in (w as usize - 6)..w as usize {
+                l3_oob[y * w as usize + x] = 250;
+                l3_oob_mask[y * w as usize + x] = 1;
+            }
+        }
+        let mut f3_oob = frame_input(&l3_oob, BurstIllumination::Lit, 49_000, None, false);
+        f3_oob.plateau_mask = Some(&l3_oob_mask);
+        let res_oob = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, false),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, true),
+                f3_oob,
+            ],
+            &ctx,
+        );
+        assert!(
+            res_oob.quality.strobe_cov_slope > 0.75,
+            "OOB strip in disjoint L3 corrupted strobe_cov_slope: {}",
+            res_oob.quality.strobe_cov_slope
+        );
+        let rel_oob = (f64::from(res_oob.quality.noise_sigma_frame) - sigma).abs() / sigma;
+        assert!(
+            rel_oob < 0.30,
+            "OOB strip in disjoint L3 leaked into noise_sigma_frame: {} vs {sigma}",
+            res_oob.quality.noise_sigma_frame
+        );
+    }
+
+    #[test]
+    fn abstain_reason_suppresses_emissive_display_anomaly() {
+        // I3 regression: flat_cross_tight_washout and InsufficientValidSupport must
+        // both abstain cleanly with emissive_display_anomaly == false.
+        let (w, h) = (64u32, 64u32);
+        let bbox = [12.0, 12.0, 52.0, 52.0];
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        let in_face = |x: usize, y: usize| (12..52).contains(&x) && (12..52).contains(&y);
+        let tex = |x: usize, y: usize| -> f64 {
+            ((x as f64 * 0.35).sin() * 0.5 + (y as f64 * 0.25).cos() * 0.5).clamp(-1.0, 1.0)
+        };
+        let mut rng = DetRng(0x55aa_55aa_1122_3344);
+        let rb_bufs: Vec<Vec<u8>> = (0..4)
+            .map(|_| {
+                make_face_frame(w, h, |x, y| {
+                    let base = if in_face(x, y) {
+                        0.16 + 0.05 * tex(x, y)
+                    } else {
+                        0.02
+                    };
+                    quantize_u8(base + 0.01 * rng.next_normal())
+                })
+            })
+            .collect();
+        let rb_frames: Vec<BurstFrameInput<'_>> = rb_bufs
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let illum = if k % 2 == 0 {
+                    BurstIllumination::Lit
+                } else {
+                    BurstIllumination::Dark
+                };
+                frame_input(b, illum, (k as u64 + 1) * 16_000, None, k == 0)
+            })
+            .collect();
+        let ctx_washout = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut,
+            white_level: None,
+            grey16_shift: None,
+            flat_cross_tight_washout: true,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res_washout = demodulate_strobe_burst(&rb_frames, &ctx_washout);
+        assert_eq!(
+            res_washout.quality.abstain_reason,
+            Some(PhotometryAbstainReason::ExcessSaturation)
+        );
+        assert!(!res_washout.quality.emissive_display_anomaly);
+
+        // InsufficientValidSupport (valid_face_frac < 0.25 while face_valid_count >= 16
+        // and skin_saturated_frac == 0.0) via an 8 px edge shift on a small edge ROI.
+        let (sw, sh) = (80u32, 80u32);
+        let edge_bbox = [65.0, 65.0, 80.0, 80.0]; // 15x15 = 225 px; +8 shift leaves 7x7 = 49 px (21.8%)
+        let pat = |x: f64, y: f64| -> f64 {
+            let g1 = (-((x - 67.0).powi(2) + (y - 67.0).powi(2)) / 10.0).exp();
+            let g2 = 0.7 * (-((x - 70.0).powi(2) + (y - 69.0).powi(2)) / 6.0).exp();
+            0.16 + 0.22 * (g1 + g2).min(1.0)
+        };
+        let l0 = make_face_frame(sw, sh, |x, y| quantize_u8(pat(x as f64, y as f64)));
+        let d1 = make_face_frame(sw, sh, |x, y| {
+            quantize_u8(pat(x as f64 - 4.0, y as f64 - 4.0))
+        });
+        let l2 = make_face_frame(sw, sh, |x, y| {
+            quantize_u8(pat(x as f64 - 8.0, y as f64 - 8.0))
+        });
+        let ctx_low_sup = StrobeDemodContext {
+            width: sw,
+            height: sh,
+            face_bbox: edge_bbox,
+            lut,
+            white_level: None,
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res_low_sup = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, true),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+            ],
+            &ctx_low_sup,
+        );
+        assert_eq!(res_low_sup.quality.skin_saturated_frac, 0.0);
+        assert!(res_low_sup.quality.valid_face_frac < 0.25);
+        assert_eq!(
+            res_low_sup.quality.abstain_reason,
+            Some(PhotometryAbstainReason::InsufficientValidSupport)
+        );
+        assert!(!res_low_sup.quality.emissive_display_anomaly);
+    }
+
+    #[test]
+    fn align_dark_frame_ngf_recovers_bright_ambient_contrast_inverted_shift() {
+        let (w, h) = (64u32, 64u32);
+        let bbox = [18.0, 18.0, 46.0, 46.0];
+        let pat = |x: f64, y: f64| -> f64 {
+            let body = (-((x - 32.0).powi(2) + (y - 32.0).powi(2)) / 36.0).exp();
+            let ridge = 0.5 * (-((x - 28.0).powi(2) / 9.0 + (y - 30.0).powi(2) / 9.0)).exp();
+            0.6 * body + 0.4 * ridge
+        };
+        let anchor_lit: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| (0.20 + 0.60 * pat((i % w as usize) as f64, (i / w as usize) as f64)) as f32)
+            .collect();
+        // Contrast-inverted bright ambient Dark frame shifted +3 px in x, -1 px in y.
+        let dark_inv: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| {
+                let x = (i % w as usize) as f64 - 3.0;
+                let y = (i / w as usize) as f64 + 1.0;
+                (0.65 - 0.45 * pat(x, y)) as f32
+            })
+            .collect();
+        let valid = vec![1u8; (w * h) as usize];
+        let t = align_dark_frame_ngf(&anchor_lit, &valid, &dark_inv, &valid, w, h, bbox)
+            .expect("bright contrast-inverted NGF alignment");
+        assert!(
+            (t.m[2] - 3.0).abs() <= 0.5 && (t.m[5] - (-1.0)).abs() <= 0.5,
+            "unexpected NGF shift: ({}, {})",
+            t.m[2],
+            t.m[5]
+        );
     }
 }

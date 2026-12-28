@@ -21,6 +21,7 @@
 
 use irlume_vision::align::{
     cosine, cosine_q15, ct_ge_i64, ct_select_best_q30, dot_q30, quantize_q15, threshold_q30,
+    Q15_MAX_DIM,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,7 +36,14 @@ const RMS_DELTA_LIMIT: f64 = 3.5e-4;
 const THRESHOLDS: [f32; 3] = [0.55, 0.60, 0.635];
 const SPLITMIX_SEED: u64 = 0x51A7_E215_90B4_C3D1;
 
-type EmbeddingPair = (Vec<f32>, Vec<f32>);
+#[derive(Clone, Debug)]
+struct AuditPair {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    /// Optional corpus pair label (`Some(true)` = impostor, `Some(false)` = genuine,
+    /// `None` = unlabeled synthetic/raw pair).
+    is_impostor: Option<bool>,
+}
 
 struct SplitMix64 {
     state: u64,
@@ -89,7 +97,7 @@ fn random_unit_vec(rng: &mut SplitMix64, dim: usize) -> Vec<f32> {
     })
 }
 
-fn generate_synthetic_pairs(count: usize, seed: u64) -> Vec<EmbeddingPair> {
+fn generate_synthetic_pairs(count: usize, seed: u64) -> Vec<AuditPair> {
     let mut rng = SplitMix64::new(seed);
     let mut pairs = Vec::with_capacity(count);
     for idx in 0..count {
@@ -119,14 +127,18 @@ fn generate_synthetic_pairs(count: usize, seed: u64) -> Vec<EmbeddingPair> {
                 random_unit_vec(&mut rng, DIM)
             }
         };
-        pairs.push((a, b));
+        pairs.push(AuditPair {
+            a,
+            b,
+            is_impostor: None,
+        });
     }
     pairs
 }
 
 fn parse_f32_vec(val: &Value) -> Option<Vec<f32>> {
     let arr = val.as_array()?;
-    if arr.is_empty() {
+    if arr.is_empty() || arr.len() > Q15_MAX_DIM {
         return None;
     }
     let mut raw = Vec::with_capacity(arr.len());
@@ -140,11 +152,21 @@ fn parse_f32_vec(val: &Value) -> Option<Vec<f32>> {
     normalize_unit_f32(&raw)
 }
 
-fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<EmbeddingPair>, String> {
+fn parse_impostor_label(v: &Value) -> Option<bool> {
+    if let Some(flag) = v.get("impostor").and_then(Value::as_bool) {
+        return Some(flag);
+    }
+    if let Some(same) = v.get("same_identity").and_then(Value::as_bool) {
+        return Some(!same);
+    }
+    None
+}
+
+fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<AuditPair>, String> {
     let file = File::open(path).map_err(|e| format!("failed to open {path}: {e}"))?;
     let reader = BufReader::new(file);
     let mut pairs = Vec::new();
-    let mut singles = Vec::new();
+    let mut singles: Vec<(Option<String>, Vec<f32>)> = Vec::new();
 
     for (line_idx, line_res) in reader.lines().enumerate() {
         if pairs.len() >= max_pairs {
@@ -157,6 +179,7 @@ fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<EmbeddingPair>, 
         }
         let v: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("{path}:{}: invalid JSON: {e}", line_idx + 1))?;
+        let is_impostor = parse_impostor_label(&v);
         if let (Some(a_val), Some(b_val)) = (v.get("a"), v.get("b")) {
             let a = parse_f32_vec(a_val)
                 .ok_or_else(|| format!("{path}:{}: invalid vector 'a'", line_idx + 1))?;
@@ -170,7 +193,7 @@ fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<EmbeddingPair>, 
                     b.len()
                 ));
             }
-            pairs.push((a, b));
+            pairs.push(AuditPair { a, b, is_impostor });
         } else if let (Some(rgb_val), Some(ir_val)) = (v.get("rgb_emb"), v.get("ir_emb")) {
             let a = parse_f32_vec(rgb_val)
                 .ok_or_else(|| format!("{path}:{}: invalid 'rgb_emb'", line_idx + 1))?;
@@ -184,11 +207,16 @@ fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<EmbeddingPair>, 
                     b.len()
                 ));
             }
-            pairs.push((a, b));
+            pairs.push(AuditPair { a, b, is_impostor });
         } else if let Some(emb_val) = v.get("emb").or_else(|| v.get("embedding")) {
             let emb = parse_f32_vec(emb_val)
                 .ok_or_else(|| format!("{path}:{}: invalid embedding vector", line_idx + 1))?;
-            singles.push(emb);
+            let identity = v
+                .get("identity")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            singles.push((identity, emb));
         } else {
             return Err(format!(
                 "{path}:{}: expected keys ('a','b'), ('rgb_emb','ir_emb'), or 'emb'",
@@ -200,8 +228,16 @@ fn load_jsonl_pairs(path: &str, max_pairs: usize) -> Result<Vec<EmbeddingPair>, 
     if pairs.is_empty() && singles.len() >= 2 {
         'outer: for i in 0..singles.len() {
             for j in (i + 1)..singles.len() {
-                if singles[i].len() == singles[j].len() {
-                    pairs.push((singles[i].clone(), singles[j].clone()));
+                if singles[i].1.len() == singles[j].1.len() {
+                    let is_impostor = match (&singles[i].0, &singles[j].0) {
+                        (Some(id_a), Some(id_b)) => Some(id_a != id_b),
+                        _ => None,
+                    };
+                    pairs.push(AuditPair {
+                        a: singles[i].1.clone(),
+                        b: singles[j].1.clone(),
+                        is_impostor,
+                    });
                     if pairs.len() >= max_pairs {
                         break 'outer;
                     }
@@ -221,21 +257,25 @@ struct ThresholdDiff {
     total_flips: usize,
     q15_accept_f32_reject: usize,
     q15_reject_f32_accept: usize,
+    q15_added_impostor_false_accepts: usize,
 }
 
 #[derive(Debug)]
 struct AuditSummary {
     pairs: usize,
+    labeled_impostor_pairs: usize,
     max_abs_delta: f64,
     rms_delta: f64,
     mean_signed_delta: f64,
     q30_sha256: String,
     ct_select_matches: usize,
     thresholds: [(f32, i64, ThresholdDiff); 3],
+    numerical_parity_passed: bool,
+    impostor_false_accept_passed: Option<bool>,
     passed: bool,
 }
 
-fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
+fn run_audit(pairs: &[AuditPair]) -> Result<AuditSummary, String> {
     if pairs.is_empty() {
         return Err("cannot audit zero pairs".into());
     }
@@ -244,6 +284,7 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
     let mut sum_sq_delta = 0.0f64;
     let mut sum_signed_delta = 0.0f64;
     let mut ct_select_matches = 0usize;
+    let mut labeled_impostor_pairs = 0usize;
 
     let q_thresholds = [
         threshold_q30(THRESHOLDS[0]),
@@ -252,13 +293,24 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
     ];
     let mut diffs = [ThresholdDiff::default(); 3];
 
-    for (idx, (a, b)) in pairs.iter().enumerate() {
+    for (idx, pair) in pairs.iter().enumerate() {
+        let a = &pair.a;
+        let b = &pair.b;
+        if a.is_empty() || a.len() > Q15_MAX_DIM {
+            return Err(format!(
+                "pair {idx}: dimension {} out of supported Q15 range 1..={Q15_MAX_DIM}",
+                a.len()
+            ));
+        }
         if a.len() != b.len() {
             return Err(format!(
                 "pair {idx}: dimension mismatch {} vs {}",
                 a.len(),
                 b.len()
             ));
+        }
+        if pair.is_impostor == Some(true) {
+            labeled_impostor_pairs += 1;
         }
         let qa = quantize_q15(a).ok_or_else(|| format!("pair {idx}: failed to quantize a"))?;
         let qb = quantize_q15(b).ok_or_else(|| format!("pair {idx}: failed to quantize b"))?;
@@ -290,6 +342,9 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
                 diffs[t_idx].total_flips += 1;
                 if accept_q30 && !accept_f32 {
                     diffs[t_idx].q15_accept_f32_reject += 1;
+                    if pair.is_impostor == Some(true) {
+                        diffs[t_idx].q15_added_impostor_false_accepts += 1;
+                    }
                 } else {
                     diffs[t_idx].q15_reject_f32_accept += 1;
                 }
@@ -302,14 +357,21 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
     let mean_signed_delta = sum_signed_delta / n;
     let digest = hasher.finalize();
     let q30_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let passed = max_abs_delta.is_finite()
+    let numerical_parity_passed = max_abs_delta.is_finite()
         && rms_delta.is_finite()
         && max_abs_delta < MAX_ABS_DELTA_LIMIT
         && rms_delta < RMS_DELTA_LIMIT
         && ct_select_matches == pairs.len();
+    let impostor_false_accept_passed = (labeled_impostor_pairs > 0).then(|| {
+        diffs
+            .iter()
+            .all(|d| d.q15_added_impostor_false_accepts == 0)
+    });
+    let passed = numerical_parity_passed && impostor_false_accept_passed.unwrap_or(true);
 
     Ok(AuditSummary {
         pairs: pairs.len(),
+        labeled_impostor_pairs,
         max_abs_delta,
         rms_delta,
         mean_signed_delta,
@@ -320,6 +382,8 @@ fn run_audit(pairs: &[EmbeddingPair]) -> Result<AuditSummary, String> {
             (THRESHOLDS[1], q_thresholds[1], diffs[1]),
             (THRESHOLDS[2], q_thresholds[2], diffs[2]),
         ],
+        numerical_parity_passed,
+        impostor_false_accept_passed,
         passed,
     })
 }
@@ -413,11 +477,14 @@ fn main() -> ExitCode {
         }
     };
 
-    println!("threshold,threshold_q30,total_flips,q15_accept_f32_reject,q15_reject_f32_accept");
+    println!("threshold,threshold_q30,total_flips,q15_accept_f32_reject,q15_reject_f32_accept,q15_added_impostor_false_accepts");
     for (tau, tau_q30, diff) in &summary.thresholds {
         println!(
-            "{tau:.3},{tau_q30},{},{},{}",
-            diff.total_flips, diff.q15_accept_f32_reject, diff.q15_reject_f32_accept
+            "{tau:.3},{tau_q30},{},{},{},{}",
+            diff.total_flips,
+            diff.q15_accept_f32_reject,
+            diff.q15_reject_f32_accept,
+            diff.q15_added_impostor_false_accepts
         );
     }
 
@@ -431,14 +498,30 @@ fn main() -> ExitCode {
                 "total_flips": diff.total_flips,
                 "q15_accept_f32_reject": diff.q15_accept_f32_reject,
                 "q15_reject_f32_accept": diff.q15_reject_f32_accept,
+                "q15_added_impostor_false_accepts": diff.q15_added_impostor_false_accepts,
             })
         })
         .collect();
+
+    let impostor_gate_label = match summary.impostor_false_accept_passed {
+        Some(true) => "PASS",
+        Some(false) => "FAIL",
+        None => "NOT_EVALUATED_UNLABELED",
+    };
+    let status_label = match (
+        summary.numerical_parity_passed,
+        summary.impostor_false_accept_passed,
+    ) {
+        (true, Some(true)) => "PASS",
+        (true, None) => "NUMERICAL_PARITY_PASS",
+        _ => "FAIL",
+    };
 
     let report = serde_json::json!({
         "gate": "q15_parity_audit",
         "source": source_label,
         "pairs": summary.pairs,
+        "labeled_impostor_pairs": summary.labeled_impostor_pairs,
         "max_abs_delta": summary.max_abs_delta,
         "max_abs_delta_limit": MAX_ABS_DELTA_LIMIT,
         "rms_delta": summary.rms_delta,
@@ -449,7 +532,14 @@ fn main() -> ExitCode {
         "ct_select_tie_check": "2 equal-score candidates [(idx, qb), (idx+1, qb)] -> strict first-winner idx",
         "disassembly_audit_commands": DISASSEMBLY_AUDIT_CMDS,
         "thresholds": threshold_json,
-        "status": if summary.passed { "PASS" } else { "FAIL" },
+        "numerical_parity_status": if summary.numerical_parity_passed { "PASS" } else { "FAIL" },
+        "impostor_false_accept_gate": impostor_gate_label,
+        "gate2_requires_additional_checks": [
+            "corpus-labeled impostor FMR=1e-4..1e-5 zero-added-false-accept verification",
+            "cross-ISA bit-exact q30_sha256 match (x86_64 AVX2, x86_64 baseline, aarch64)",
+            "release disassembly audit of dot_q30 and ct_select_best_q30"
+        ],
+        "status": status_label,
     });
     match serde_json::to_string_pretty(&report) {
         Ok(s) => println!("{s}"),
@@ -466,10 +556,17 @@ fn main() -> ExitCode {
     if summary.passed {
         ExitCode::SUCCESS
     } else {
-        eprintln!(
-            "FAIL: max_abs_delta={:.6e} (limit {MAX_ABS_DELTA_LIMIT:.6e}), rms_delta={:.6e} (limit {RMS_DELTA_LIMIT:.6e})",
-            summary.max_abs_delta, summary.rms_delta
-        );
+        if !summary.numerical_parity_passed {
+            eprintln!(
+                "FAIL: max_abs_delta={:.6e} (limit {MAX_ABS_DELTA_LIMIT:.6e}), rms_delta={:.6e} (limit {RMS_DELTA_LIMIT:.6e})",
+                summary.max_abs_delta, summary.rms_delta
+            );
+        }
+        if summary.impostor_false_accept_passed == Some(false) {
+            eprintln!(
+                "FAIL: labeled impostor pairs recorded added Q15 false accepts (ADR-0049 Gate 2 requires 0)"
+            );
+        }
         ExitCode::FAILURE
     }
 }
@@ -485,11 +582,75 @@ mod tests {
         let s_a = run_audit(&pairs_a).expect("audit a");
         let s_b = run_audit(&pairs_b).expect("audit b");
         assert!(s_a.passed);
+        assert!(s_a.numerical_parity_passed);
+        assert_eq!(s_a.impostor_false_accept_passed, None);
         assert_eq!(s_a.q30_sha256, s_b.q30_sha256);
         assert!((s_a.max_abs_delta - s_b.max_abs_delta).abs() < 1e-12);
         assert!(s_a.max_abs_delta < MAX_ABS_DELTA_LIMIT);
         assert!(s_a.rms_delta < RMS_DELTA_LIMIT);
         assert_eq!(s_a.ct_select_matches, 512);
+    }
+
+    #[test]
+    fn dimension_upper_bound_accepts_4096_and_rejects_4097() {
+        let mut a_ok = vec![0.0f32; Q15_MAX_DIM];
+        let mut b_ok = vec![0.0f32; Q15_MAX_DIM];
+        a_ok[0] = 1.0;
+        b_ok[0] = -1.0;
+        let ok = run_audit(&[AuditPair {
+            a: a_ok,
+            b: b_ok,
+            is_impostor: None,
+        }])
+        .expect("4096 coordinates must remain valid");
+        assert!(ok.numerical_parity_passed);
+
+        let mut a_bad = vec![0.0f32; Q15_MAX_DIM + 1];
+        let mut b_bad = vec![0.0f32; Q15_MAX_DIM + 1];
+        a_bad[0] = 1.0;
+        b_bad[0] = -1.0;
+        let err = run_audit(&[AuditPair {
+            a: a_bad.clone(),
+            b: b_bad,
+            is_impostor: None,
+        }])
+        .expect_err("4097 coordinates must be rejected before auditing");
+        assert!(err.contains("4097"), "{err}");
+        assert!(parse_f32_vec(&serde_json::json!(a_bad)).is_none());
+    }
+
+    #[test]
+    fn labeled_impostor_added_false_accept_fails_audit() {
+        // Construct a unit pair whose f32 cosine sits strictly below 0.60 while
+        // Q15 quantization rounds upward across threshold_q30(0.60).
+        // Using a = [1/sqrt(2), 1/sqrt(2)] makes qa round slightly above unit
+        // norm (23170/32767), exposing boundary-crossing rounding on b.
+        let tau = 0.60_f32;
+        let tau_q30 = threshold_q30(tau);
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let a = vec![inv_s2 as f32, inv_s2 as f32];
+        let qa = quantize_q15(&a).expect("qa");
+        let mut found = None;
+        for step in 0..400_u32 {
+            let cos_target = 0.599_90_f64 + f64::from(step) * 2.5e-7_f64;
+            let angle = std::f64::consts::FRAC_PI_4 + cos_target.acos();
+            let b = vec![angle.cos() as f32, angle.sin() as f32];
+            let qb = quantize_q15(&b).expect("qb");
+            if cosine(&a, &b) < tau && bool::from(ct_ge_i64(dot_q30(&qa.0, &qb.0), tau_q30)) {
+                found = Some((a.clone(), b));
+                break;
+            }
+        }
+        let (a, b) = found.expect("must find boundary-crossing pair");
+        let summary = run_audit(&[AuditPair {
+            a,
+            b,
+            is_impostor: Some(true),
+        }])
+        .expect("labeled audit");
+        assert!(summary.numerical_parity_passed);
+        assert_eq!(summary.impostor_false_accept_passed, Some(false));
+        assert!(!summary.passed);
     }
 
     #[test]

@@ -24,11 +24,12 @@ use irlume_vision::align::{cosine, RgbView};
 use irlume_vision::pnp::solve_odlt_lost;
 use irlume_vision::quality::measure_ofiq_quality;
 use irlume_vision::{align, detection_is_finite, Detector, Embedder, Embedding, FaceMesh};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const MESH_MARGIN: f32 = 0.25;
+const DEFAULT_MAX_PAIRS_PER_CLASS: usize = 500_000;
+const RESERVOIR_SEED: u64 = 0x4E4F_524D_5155_414C;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Spectrum {
@@ -70,7 +71,7 @@ struct FrameRecord {
     embedding: Embedding,
 }
 
-fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, usize)> {
+fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, u32, usize)> {
     let mut pos = 0usize;
     let mut tokens: [Option<String>; 4] = [None, None, None, None];
     for slot in &mut tokens {
@@ -109,7 +110,26 @@ fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, usize
     if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
         return None;
     }
-    Some((w, h, pos))
+    Some((w, h, maxval, pos))
+}
+
+fn normalize_pnm_samples(samples: &[u8], maxval: u32) -> Result<Vec<u8>, String> {
+    if maxval == 255 {
+        return Ok(samples.to_vec());
+    }
+    if maxval == 0 || maxval > 255 {
+        return Err(format!("unsupported PNM maxval {maxval}"));
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for &b in samples {
+        let v = u32::from(b);
+        if v > maxval {
+            return Err(format!("PNM sample {v} exceeds declared maxval {maxval}"));
+        }
+        let scaled = (v * 255 + maxval / 2) / maxval;
+        out.push(scaled as u8);
+    }
+    Ok(out)
 }
 
 fn load_pnm_frame(path: &Path) -> Result<(Vec<u8>, u32, u32, usize), String> {
@@ -128,7 +148,7 @@ fn load_pnm_frame(path: &Path) -> Result<(Vec<u8>, u32, u32, usize), String> {
             ))
         }
     };
-    let (w, h, off) = read_pnm_header(&bytes, magic)
+    let (w, h, maxval, off) = read_pnm_header(&bytes, magic)
         .ok_or_else(|| format!("{}: invalid {magic} header", path.display()))?;
     let need = (w as usize)
         .checked_mul(h as usize)
@@ -137,7 +157,9 @@ fn load_pnm_frame(path: &Path) -> Result<(Vec<u8>, u32, u32, usize), String> {
     if bytes.len().saturating_sub(off) < need {
         return Err(format!("{}: truncated PNM pixel payload", path.display()));
     }
-    Ok((bytes[off..off + need].to_vec(), w, h, ch))
+    let normalized = normalize_pnm_samples(&bytes[off..off + need], maxval)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((normalized, w, h, ch))
 }
 
 fn grey_to_rgb(grey: &[u8]) -> Vec<u8> {
@@ -296,17 +318,35 @@ fn fmt_opt_f64(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.6}")).unwrap_or_default()
 }
 
+fn csv_escape_field(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut escaped = String::with_capacity(field.len() + 2);
+        escaped.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                escaped.push('"');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    } else {
+        field.to_string()
+    }
+}
+
 fn print_usage() {
     println!(
-        "Usage: norm_quality_audit --det YUNET.onnx --embed AURAFACE.onnx --frames DIR [--mesh MESH] [--max-per-id N]\n\
+        "Usage: norm_quality_audit --det YUNET.onnx --embed AURAFACE.onnx --frames DIR [--mesh MESH] [--max-per-id N] [--max-pairs-per-class N]\n\
          \n\
          Options:\n\
-           --det PATH           YuNet detector ONNX path (required)\n\
-           --embed PATH         AuraFace embedder ONNX path (required)\n\
-           --frames DIR         Corpus root (<dir>/<id>/[rgb|ir|nir/]*.ppm|*.pgm) (required)\n\
-           --mesh PATH          Optional FaceMesh (.onnx or .tflite) for OFIQ polygon masks & PnP pose\n\
-           --max-per-id N       Optional cap on frames processed per identity\n\
-           -h, --help           Show this help text"
+           --det PATH                 YuNet detector ONNX path (required)\n\
+           --embed PATH               AuraFace embedder ONNX path (required)\n\
+           --frames DIR               Corpus root (<dir>/<id>/[rgb|ir|nir/]*.ppm|*.pgm) (required)\n\
+           --mesh PATH                Optional FaceMesh (.onnx or .tflite) for OFIQ polygon masks & PnP pose\n\
+           --max-per-id N             Optional cap on frames processed per identity\n\
+           --max-pairs-per-class N    Reservoir cap per pair class (default: {DEFAULT_MAX_PAIRS_PER_CLASS})\n\
+           -h, --help                 Show this help text"
     );
 }
 
@@ -316,6 +356,7 @@ struct CliArgs {
     frames_dir: PathBuf,
     mesh_path: Option<String>,
     max_per_id: Option<usize>,
+    max_pairs_per_class: usize,
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
@@ -325,6 +366,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut frames_dir: Option<PathBuf> = None;
     let mut mesh_path: Option<String> = None;
     let mut max_per_id: Option<usize> = None;
+    let mut max_pairs_per_class = DEFAULT_MAX_PAIRS_PER_CLASS;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -356,6 +398,18 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 }
                 max_per_id = Some(parsed);
             }
+            "--max-pairs-per-class" => {
+                let raw = args
+                    .next()
+                    .ok_or("--max-pairs-per-class requires an integer")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-pairs-per-class '{raw}': {e}"))?;
+                if parsed == 0 {
+                    return Err("--max-pairs-per-class must be > 0".to_string());
+                }
+                max_pairs_per_class = parsed;
+            }
             other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
     }
@@ -370,6 +424,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         frames_dir,
         mesh_path,
         max_per_id,
+        max_pairs_per_class,
     }))
 }
 
@@ -396,49 +451,110 @@ struct CorrelationRow {
     spearman_rho: Option<f64>,
 }
 
-fn compute_correlation_rows(records: &[FrameRecord]) -> (usize, usize, Vec<CorrelationRow>) {
-    let mut gen_total = 0usize;
-    let mut imp_total = 0usize;
-    let mut gen_pairs: BTreeMap<&'static str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
-    let mut imp_pairs: BTreeMap<&'static str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+struct SplitMix64(u64);
 
-    let extract_min_pair_feats =
-        |a: &FrameRecord, b: &FrameRecord| -> [(&'static str, Option<f64>); 11] {
-            let abs_max = |va: Option<f32>, vb: Option<f32>| -> Option<f64> {
-                Some(f64::from(va?.abs()).max(f64::from(vb?.abs())))
-            };
-            [
-                ("pre_norm", Some(f64::from(a.pre_norm.min(b.pre_norm)))),
-                (
-                    "ofiq_lum_mean_q",
-                    Some(f64::from(a.ofiq_lum_mean_q.min(b.ofiq_lum_mean_q))),
-                ),
-                (
-                    "ofiq_under_q",
-                    Some(f64::from(a.ofiq_under_q.min(b.ofiq_under_q))),
-                ),
-                (
-                    "ofiq_over_q",
-                    Some(f64::from(a.ofiq_over_q.min(b.ofiq_over_q))),
-                ),
-                (
-                    "ofiq_dyn_q",
-                    Some(f64::from(a.ofiq_dyn_q.min(b.ofiq_dyn_q))),
-                ),
-                (
-                    "ofiq_unif_q",
-                    Some(f64::from(a.ofiq_unif_q.min(b.ofiq_unif_q))),
-                ),
-                ("lap_k1", Some(f64::from(a.lap_k1.min(b.lap_k1)))),
-                (
-                    "sobel_mean",
-                    Some(f64::from(a.sobel_mean.min(b.sobel_mean))),
-                ),
-                ("abs_yaw_deg_max", abs_max(a.yaw_deg, b.yaw_deg)),
-                ("abs_pitch_deg_max", abs_max(a.pitch_deg, b.pitch_deg)),
-                ("abs_roll_deg_max", abs_max(a.roll_deg, b.roll_deg)),
-            ]
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Bounded-memory per-class pair reservoir storing one shared cosine vector
+/// and one compact column per covariate (`f64::NAN` marks missing pose data).
+struct BoundedPairReservoir {
+    cap: usize,
+    seen: usize,
+    cos: Vec<f64>,
+    feats: [Vec<f64>; 11],
+    rng: SplitMix64,
+}
+
+impl BoundedPairReservoir {
+    fn new(cap: usize, seed: u64) -> Self {
+        Self {
+            cap: cap.max(1),
+            seen: 0,
+            cos: Vec::new(),
+            feats: std::array::from_fn(|_| Vec::new()),
+            rng: SplitMix64(seed),
+        }
+    }
+
+    fn push(&mut self, cos: f64, vals: [f64; 11]) {
+        self.seen += 1;
+        if self.cos.len() < self.cap {
+            self.cos.push(cos);
+            for (col, val) in self.feats.iter_mut().zip(vals) {
+                col.push(val);
+            }
+        } else {
+            let slot = (self.rng.next_u64() as usize) % self.seen;
+            if slot < self.cap {
+                self.cos[slot] = cos;
+                for (col, val) in self.feats.iter_mut().zip(vals) {
+                    col[slot] = val;
+                }
+            }
+        }
+    }
+
+    fn correlation_for(&self, feat_idx: usize) -> Option<(usize, Option<f64>, Option<f64>)> {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (&x, &y) in self.feats[feat_idx].iter().zip(self.cos.iter()) {
+            if x.is_finite() && y.is_finite() {
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        if xs.is_empty() {
+            None
+        } else {
+            Some((xs.len(), pearson_r(&xs, &ys), spearman_rho(&xs, &ys)))
+        }
+    }
+}
+
+struct CorrelationSummary {
+    gen_total: usize,
+    imp_total: usize,
+    gen_sampled: usize,
+    imp_sampled: usize,
+    rows: Vec<CorrelationRow>,
+}
+
+fn compute_correlation_rows_bounded(
+    records: &[FrameRecord],
+    max_pairs_per_class: usize,
+) -> CorrelationSummary {
+    let mut gen = BoundedPairReservoir::new(max_pairs_per_class, RESERVOIR_SEED);
+    let mut imp = BoundedPairReservoir::new(max_pairs_per_class, RESERVOIR_SEED ^ 0xA5A5_5A5A);
+
+    let extract_min_pair_feats = |a: &FrameRecord, b: &FrameRecord| -> [f64; 11] {
+        let abs_max = |va: Option<f32>, vb: Option<f32>| -> f64 {
+            match (va, vb) {
+                (Some(x), Some(y)) => f64::from(x.abs()).max(f64::from(y.abs())),
+                _ => f64::NAN,
+            }
         };
+        [
+            f64::from(a.pre_norm.min(b.pre_norm)),
+            f64::from(a.ofiq_lum_mean_q.min(b.ofiq_lum_mean_q)),
+            f64::from(a.ofiq_under_q.min(b.ofiq_under_q)),
+            f64::from(a.ofiq_over_q.min(b.ofiq_over_q)),
+            f64::from(a.ofiq_dyn_q.min(b.ofiq_dyn_q)),
+            f64::from(a.ofiq_unif_q.min(b.ofiq_unif_q)),
+            f64::from(a.lap_k1.min(b.lap_k1)),
+            f64::from(a.sobel_mean.min(b.sobel_mean)),
+            abs_max(a.yaw_deg, b.yaw_deg),
+            abs_max(a.pitch_deg, b.pitch_deg),
+            abs_max(a.roll_deg, b.roll_deg),
+        ]
+    };
 
     for i in 0..records.len() {
         for j in (i + 1)..records.len() {
@@ -448,56 +564,53 @@ fn compute_correlation_rows(records: &[FrameRecord]) -> (usize, usize, Vec<Corre
                 continue;
             }
             let cos = f64::from(cosine(&a.embedding, &b.embedding));
-            let is_gen = a.id == b.id;
-            if is_gen {
-                gen_total += 1;
+            let feats = extract_min_pair_feats(a, b);
+            if a.id == b.id {
+                gen.push(cos, feats);
             } else {
-                imp_total += 1;
-            }
-            for (name, val_opt) in extract_min_pair_feats(a, b) {
-                if let Some(v) = val_opt {
-                    let target = if is_gen {
-                        &mut gen_pairs
-                    } else {
-                        &mut imp_pairs
-                    };
-                    let entry = target.entry(name).or_default();
-                    entry.0.push(v);
-                    entry.1.push(cos);
-                }
+                imp.push(cos, feats);
             }
         }
     }
 
     let mut rows = Vec::new();
-    for name in COVARIATE_NAMES {
-        if let Some((xs, ys)) = gen_pairs.get(name) {
+    for (idx, &name) in COVARIATE_NAMES.iter().enumerate() {
+        if let Some((n, pr, sr)) = gen.correlation_for(idx) {
             rows.push(CorrelationRow {
                 covariate: name,
                 pair_class: "genuine",
-                n: xs.len(),
-                pearson_r: pearson_r(xs, ys),
-                spearman_rho: spearman_rho(xs, ys),
+                n,
+                pearson_r: pr,
+                spearman_rho: sr,
             });
         }
-        if let Some((xs, ys)) = imp_pairs.get(name) {
+        if let Some((n, pr, sr)) = imp.correlation_for(idx) {
             rows.push(CorrelationRow {
                 covariate: name,
                 pair_class: "impostor",
-                n: xs.len(),
-                pearson_r: pearson_r(xs, ys),
-                spearman_rho: spearman_rho(xs, ys),
+                n,
+                pearson_r: pr,
+                spearman_rho: sr,
             });
         }
     }
-    (gen_total, imp_total, rows)
+    CorrelationSummary {
+        gen_total: gen.seen,
+        imp_total: imp.seen,
+        gen_sampled: gen.cos.len(),
+        imp_sampled: imp.cos.len(),
+        rows,
+    }
 }
 
-fn summarize_correlations(records: &[FrameRecord]) {
-    let (gen_total, imp_total, rows) = compute_correlation_rows(records);
-    println!("# summary_pairs: genuine={gen_total} impostor={imp_total}");
+fn summarize_correlations(records: &[FrameRecord], max_pairs_per_class: usize) {
+    let summary = compute_correlation_rows_bounded(records, max_pairs_per_class);
+    println!(
+        "# summary_pairs: genuine={} (sampled={}) impostor={} (sampled={}) cap={max_pairs_per_class}",
+        summary.gen_total, summary.gen_sampled, summary.imp_total, summary.imp_sampled
+    );
     println!("# covariate,pair_class,n,pearson_r,spearman_rho");
-    for row in &rows {
+    for row in &summary.rows {
         println!(
             "# {},{},{},{},{}",
             row.covariate,
@@ -616,7 +729,7 @@ fn main() -> ExitCode {
 
         println!(
             "{},{},{:.4},{},{},{},{},{},{:.4},{:.4},{},{},{}",
-            entry.id,
+            csv_escape_field(&entry.id),
             entry.spectrum.as_str(),
             pre_norm,
             ofiq.luminance_mean_q,
@@ -654,7 +767,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    summarize_correlations(&records);
+    summarize_correlations(&records, cli.max_pairs_per_class);
     ExitCode::SUCCESS
 }
 
@@ -677,16 +790,52 @@ mod tests {
     }
 
     #[test]
-    fn pnm_header_parses_with_comments_and_binary_tail() {
+    fn pnm_header_and_maxval_scaling_normalize_sub255_images() {
         let mut raw = b"P5\n# test comment\n4 2 255\n".to_vec();
         raw.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
-        let (w, h, off) = read_pnm_header(&raw, "P5").expect("header");
-        assert_eq!((w, h), (4, 2));
+        let (w, h, maxval, off) = read_pnm_header(&raw, "P5").expect("header");
+        assert_eq!((w, h, maxval), (4, 2, 255));
         assert_eq!(&raw[off..], &[10, 20, 30, 40, 50, 60, 70, 80]);
+
+        let dir = std::env::temp_dir().join(format!("irlume_norm_pnm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p255 = dir.join("full.pgm");
+        let p31 = dir.join("fivebit.pgm");
+        let p100 = dir.join("pct.ppm");
+        let pbad = dir.join("bad.pgm");
+
+        std::fs::write(&p255, b"P5\n2 1 255\n\x00\xff").expect("write p255");
+        std::fs::write(&p31, b"P5\n2 1 31\n\x00\x1f").expect("write p31");
+        std::fs::write(&p100, b"P6\n1 1 100\n\x00\x32\x64").expect("write p100");
+        std::fs::write(&pbad, b"P5\n1 1 31\n\x20").expect("write pbad");
+
+        let (b255, _, _, _) = load_pnm_frame(&p255).expect("load p255");
+        let (b31, _, _, _) = load_pnm_frame(&p31).expect("load p31");
+        assert_eq!(b255, vec![0, 255]);
+        assert_eq!(b31, b255, "maxval=31 white pixel must rescale to 255");
+
+        let (b100, _, _, ch) = load_pnm_frame(&p100).expect("load p100");
+        assert_eq!(ch, 3);
+        assert_eq!(b100, vec![0, 128, 255]);
+        assert!(
+            load_pnm_frame(&pbad).is_err(),
+            "sample exceeding declared maxval must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn partial_pose_failures_keep_posed_pair_correlations() {
+    fn csv_escape_field_handles_commas_quotes_and_newlines() {
+        assert_eq!(csv_escape_field("alice_01"), "alice_01");
+        assert_eq!(csv_escape_field("Smith, John"), "\"Smith, John\"");
+        assert_eq!(csv_escape_field("O\"Brien"), "\"O\"\"Brien\"");
+        assert_eq!(csv_escape_field("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(csv_escape_field("a,\r\n\"b\""), "\"a,\r\n\"\"b\"\"\"");
+    }
+
+    #[test]
+    fn partial_pose_failures_keep_posed_pair_correlations_and_respect_pair_cap() {
         let make_emb = |angle_deg: f32| -> Embedding {
             let mut e = [0.0f32; 512];
             let rad = angle_deg.to_radians();
@@ -711,9 +860,6 @@ mod tests {
             embedding: make_emb(emb_deg),
         };
 
-        // Alice has 4 frames: 3 with poses (yielding 3 posed genuine pairs) and
-        // 1 with pose == None (adding 3 unposed genuine pairs). Bob has 2 frames
-        // (1 posed, 1 unposed) yielding impostor pairs with both posed and unposed subsets.
         let records = vec![
             make_rec("alice", 0.0, 20.0, Some(2.0)),
             make_rec("alice", 5.0, 18.0, Some(5.0)),
@@ -723,18 +869,22 @@ mod tests {
             make_rec("bob", 85.0, 12.0, None),
         ];
 
-        let (gen_total, imp_total, rows) = compute_correlation_rows(&records);
-        assert_eq!(gen_total, 7);
-        assert_eq!(imp_total, 8);
+        let full = compute_correlation_rows_bounded(&records, DEFAULT_MAX_PAIRS_PER_CLASS);
+        assert_eq!(full.gen_total, 7);
+        assert_eq!(full.imp_total, 8);
+        assert_eq!(full.gen_sampled, 7);
+        assert_eq!(full.imp_sampled, 8);
 
-        let pre_norm_gen = rows
+        let pre_norm_gen = full
+            .rows
             .iter()
             .find(|r| r.covariate == "pre_norm" && r.pair_class == "genuine")
             .expect("pre_norm genuine");
         assert_eq!(pre_norm_gen.n, 7);
 
         for pose_cov in ["abs_yaw_deg_max", "abs_pitch_deg_max", "abs_roll_deg_max"] {
-            let gen_row = rows
+            let gen_row = full
+                .rows
                 .iter()
                 .find(|r| r.covariate == pose_cov && r.pair_class == "genuine")
                 .expect("posed genuine row must not be suppressed");
@@ -744,7 +894,8 @@ mod tests {
             assert!(r < -0.5, "{pose_cov} genuine r={r}");
             assert!(rho < -0.5, "{pose_cov} genuine rho={rho}");
 
-            let imp_row = rows
+            let imp_row = full
+                .rows
                 .iter()
                 .find(|r| r.covariate == pose_cov && r.pair_class == "impostor")
                 .expect("posed impostor row must not be suppressed");
@@ -752,5 +903,14 @@ mod tests {
             assert!(imp_row.pearson_r.is_some());
             assert!(imp_row.spearman_rho.is_some());
         }
+
+        // Bounded pair budget caps retained rows per class deterministically.
+        let capped_a = compute_correlation_rows_bounded(&records, 4);
+        let capped_b = compute_correlation_rows_bounded(&records, 4);
+        assert_eq!(capped_a.gen_total, 7);
+        assert_eq!(capped_a.imp_total, 8);
+        assert_eq!(capped_a.gen_sampled, 4);
+        assert_eq!(capped_a.imp_sampled, 4);
+        assert_eq!(capped_a.rows, capped_b.rows);
     }
 }

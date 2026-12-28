@@ -194,8 +194,9 @@ alongside `calib_v2_for` and `set_calib_v2_for`:
 
 - Legacy `IrCalibration`, `FaceProfile.ir_calib`, `FaceProfile.ir_calibs`, and
   `SecondaryProfileScans` (`#[serde(deny_unknown_fields)]`) stay untouched so
-  downgrading to `<= v0.21.0` deserializes existing and newly saved profiles
-  without error and falls back cleanly to raw IR matching.
+  downgrading to `<= v0.21.0` ignores `ir_calibs_v2` without deserialization
+  errors and retains legacy calibration matching behavior (falling back to raw
+  IR matching only when no usable legacy calibration exists).
 - `calib_v2_for` enforces the exact 2026-09-06 zero-untagged-IR provenance
   guard as `calib_for`: any scan with `ir.is_some()` and `ir_space.is_none()`
   in the target recognizer space withholds v2 calibration without mutating

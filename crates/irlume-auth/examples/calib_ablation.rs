@@ -235,7 +235,7 @@ fn dot_f32_widened(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
-/// Exact Gram orthogonality error `||G - I||_F` for an [`IsometricCalibration`].
+/// Exact Gram orthogonality error `||R^T R - I||_F` for an [`IsometricCalibration`].
 fn gram_orthogonality_error(cal: &IsometricCalibration) -> f64 {
     match cal {
         IsometricCalibration::GeodesicTransportV1 {
@@ -245,17 +245,47 @@ fn gram_orthogonality_error(cal: &IsometricCalibration) -> f64 {
             sin_theta,
             ..
         } => {
-            let e1 = dot_f32_widened(u1, u1) - 1.0;
-            let e2 = if *sin_theta != 0.0 {
-                dot_f32_widened(u2, u2) - 1.0
-            } else {
-                0.0
+            // R = I + U A U^T with U = [u1, u2], A = [[c - 1, -s], [s, c - 1]],
+            // B = U^T U, M = A^T + A + A^T B A, and ||U M U^T||_F = sqrt(tr(B M^T B M)).
+            let b00 = dot_f32_widened(u1, u1);
+            let b01 = dot_f32_widened(u1, u2);
+            let b11 = dot_f32_widened(u2, u2);
+            let a00 = f64::from(*cos_theta) - 1.0;
+            let a01 = -f64::from(*sin_theta);
+            let a10 = f64::from(*sin_theta);
+            let a11 = a00;
+
+            let mul2 = |x: [[f64; 2]; 2], y: [[f64; 2]; 2]| -> [[f64; 2]; 2] {
+                [
+                    [
+                        x[0][0] * y[0][0] + x[0][1] * y[1][0],
+                        x[0][0] * y[0][1] + x[0][1] * y[1][1],
+                    ],
+                    [
+                        x[1][0] * y[0][0] + x[1][1] * y[1][0],
+                        x[1][0] * y[0][1] + x[1][1] * y[1][1],
+                    ],
+                ]
             };
-            let e12 = dot_f32_widened(u1, u2);
-            let c = f64::from(*cos_theta);
-            let s = f64::from(*sin_theta);
-            let e_rot = c * c + s * s - 1.0;
-            (e1 * e1 + e2 * e2 + 2.0 * e12 * e12 + e_rot * e_rot).sqrt()
+            let b = [[b00, b01], [b01, b11]];
+            let a = [[a00, a01], [a10, a11]];
+            let a_t = [[a00, a10], [a01, a11]];
+            let at_b_a = mul2(mul2(a_t, b), a);
+            let m = [
+                [
+                    a_t[0][0] + a[0][0] + at_b_a[0][0],
+                    a_t[0][1] + a[0][1] + at_b_a[0][1],
+                ],
+                [
+                    a_t[1][0] + a[1][0] + at_b_a[1][0],
+                    a_t[1][1] + a[1][1] + at_b_a[1][1],
+                ],
+            ];
+            let m_t = [[m[0][0], m[1][0]], [m[0][1], m[1][1]]];
+            let bm_t = mul2(b, m_t);
+            let bm = mul2(b, m);
+            let prod = mul2(bm_t, bm);
+            (prod[0][0] + prod[1][1]).max(0.0).sqrt()
         }
         IsometricCalibration::ProcrustesSubspaceV1 {
             dim,
@@ -478,6 +508,29 @@ fn evaluate_baselines(splits: &[IdentitySplit<'_>]) -> BaselineSplitCache {
     }
 }
 
+struct SweepPointResult {
+    arms: Vec<(&'static str, ScoreBucket)>,
+    geodesic_fits: usize,
+    procrustes_fits: usize,
+    procrustes_fallbacks: usize,
+}
+
+impl SweepPointResult {
+    fn regime_label(&self) -> String {
+        match (self.procrustes_fits, self.geodesic_fits) {
+            (p, 0) if p > 0 => "ProcrustesSubspaceV1".to_string(),
+            (0, g) if g > 0 && self.procrustes_fallbacks > 0 => {
+                "GeodesicTransportV1(fallback)".to_string()
+            }
+            (0, g) if g > 0 => "GeodesicTransportV1".to_string(),
+            (p, g) if p > 0 && g > 0 => {
+                format!("Mixed(Procrustes={p},GeodesicFallback={g})")
+            }
+            _ => "None".to_string(),
+        }
+    }
+}
+
 fn evaluate_iso_sweep_point(
     splits: &[IdentitySplit<'_>],
     baselines: &BaselineSplitCache,
@@ -485,11 +538,14 @@ fn evaluate_iso_sweep_point(
     theta_sec_deg: Option<f64>,
     max_gram_orth_err: &mut f64,
     max_norm_err: &mut f64,
-) -> Result<Vec<(&'static str, ScoreBucket)>, String> {
+) -> Result<SweepPointResult, String> {
     let mut iso_best = ScoreBucket::default();
     let mut iso_cent = ScoreBucket::default();
     let mut comb_best = ScoreBucket::default();
     let mut comb_cent = ScoreBucket::default();
+    let mut geodesic_fits = 0usize;
+    let mut procrustes_fits = 0usize;
+    let mut procrustes_fallbacks = 0usize;
 
     let theta_sec_rad = theta_sec_deg
         .unwrap_or(45.0)
@@ -509,6 +565,17 @@ fn evaluate_iso_sweep_point(
                 gal.id
             )
         })?;
+        match &iso {
+            IsometricCalibration::GeodesicTransportV1 { .. } => {
+                geodesic_fits += 1;
+                if n_enroll >= PROCRUSTES_MIN_PAIRS {
+                    procrustes_fallbacks += 1;
+                }
+            }
+            IsometricCalibration::ProcrustesSubspaceV1 { .. } => {
+                procrustes_fits += 1;
+            }
+        }
 
         let gram_err = gram_orthogonality_error(&iso);
         if !gram_err.is_finite() {
@@ -557,12 +624,17 @@ fn evaluate_iso_sweep_point(
         }
     }
 
-    Ok(vec![
-        ("iso_ir_to_rgb_best_of_n", iso_best),
-        ("iso_ir_to_rgb_centroid", iso_cent),
-        ("combined_rescue_best_of_n", comb_best),
-        ("combined_rescue_centroid", comb_cent),
-    ])
+    Ok(SweepPointResult {
+        arms: vec![
+            ("iso_ir_to_rgb_best_of_n", iso_best),
+            ("iso_ir_to_rgb_centroid", iso_cent),
+            ("combined_rescue_best_of_n", comb_best),
+            ("combined_rescue_centroid", comb_cent),
+        ],
+        geodesic_fits,
+        procrustes_fits,
+        procrustes_fallbacks,
+    })
 }
 
 fn print_usage() {
@@ -645,6 +717,10 @@ fn parse_args() -> Result<(Mode, Vec<usize>), String> {
     }
 }
 
+fn gate1_passed(max_gram_orth_err: f64, tufts_far_0635_pass: bool) -> bool {
+    max_gram_orth_err.is_finite() && max_gram_orth_err < MAX_GRAM_ORTH_ERR && tufts_far_0635_pass
+}
+
 fn update_tufts_far_0635_gate(
     arm_name: &str,
     tau: f32,
@@ -718,6 +794,7 @@ fn main() -> ExitCode {
     let mut max_norm_err = 0.0f64;
     let mut tufts_far_0635_pass = true;
     let mut evaluated_configs = 0usize;
+    let mut variant_reports = Vec::new();
 
     println!("n_enroll,regime,theta_sec_deg,arm,n_gen,n_imp,mean_gen,mean_imp,threshold,frr,far,tufts_far_le_4p86e5");
 
@@ -744,11 +821,6 @@ fn main() -> ExitCode {
             );
         }
 
-        let regime = if n_enroll < PROCRUSTES_MIN_PAIRS {
-            "GeodesicTransportV1"
-        } else {
-            "ProcrustesSubspaceV1"
-        };
         let sec_sweep: &[Option<f64>] = if n_enroll < PROCRUSTES_MIN_PAIRS {
             &[None]
         } else {
@@ -756,7 +828,7 @@ fn main() -> ExitCode {
         };
 
         for &theta_sec in sec_sweep {
-            let arms = match evaluate_iso_sweep_point(
+            let sweep = match evaluate_iso_sweep_point(
                 &splits,
                 &baselines,
                 n_enroll,
@@ -775,10 +847,19 @@ fn main() -> ExitCode {
                 Some(deg) => format!("{deg:.0}"),
                 None => "na".to_string(),
             };
-            for (arm_name, bucket) in &arms {
+            let regime = sweep.regime_label();
+            variant_reports.push(serde_json::json!({
+                "n_enroll": n_enroll,
+                "theta_sec_deg": theta_label,
+                "regime": regime,
+                "geodesic_fits": sweep.geodesic_fits,
+                "procrustes_fits": sweep.procrustes_fits,
+                "procrustes_fallbacks": sweep.procrustes_fallbacks,
+            }));
+            for (arm_name, bucket) in &sweep.arms {
                 print_arm_rows(
                     n_enroll,
-                    regime,
+                    &regime,
                     &theta_label,
                     arm_name,
                     bucket,
@@ -794,6 +875,7 @@ fn main() -> ExitCode {
     }
 
     let gram_ok = max_gram_orth_err.is_finite() && max_gram_orth_err < MAX_GRAM_ORTH_ERR;
+    let passed = gate1_passed(max_gram_orth_err, tufts_far_0635_pass);
     let summary = serde_json::json!({
         "gate": "calib_ablation",
         "source": source_label,
@@ -801,12 +883,13 @@ fn main() -> ExitCode {
         "identities": grouped.len(),
         "conditions": cond_counts,
         "evaluated_configs": evaluated_configs,
+        "variant_counts": variant_reports,
         "max_gram_orth_err": max_gram_orth_err,
         "max_gram_orth_err_limit": MAX_GRAM_ORTH_ERR,
         "max_unit_norm_err": max_norm_err,
         "tufts_far_limit": TUFTS_FAR_LIMIT,
         "tufts_far_0635_pass": tufts_far_0635_pass,
-        "status": if gram_ok { "PASS" } else { "FAIL" },
+        "status": if passed { "PASS" } else { "FAIL" },
     });
     match serde_json::to_string_pretty(&summary) {
         Ok(s) => println!("{s}"),
@@ -816,12 +899,19 @@ fn main() -> ExitCode {
         }
     }
 
-    if gram_ok {
+    if passed {
         ExitCode::SUCCESS
     } else {
-        eprintln!(
-            "FAIL: max_gram_orth_err={max_gram_orth_err:.6e} >= limit {MAX_GRAM_ORTH_ERR:.6e}"
-        );
+        if !gram_ok {
+            eprintln!(
+                "FAIL: max_gram_orth_err={max_gram_orth_err:.6e} >= limit {MAX_GRAM_ORTH_ERR:.6e}"
+            );
+        }
+        if !tufts_far_0635_pass {
+            eprintln!(
+                "FAIL: tufts_far_0635_pass=false (isometric/rescue FAR at 0.635 exceeded limit {TUFTS_FAR_LIMIT:.6e})"
+            );
+        }
         ExitCode::FAILURE
     }
 }
@@ -845,7 +935,7 @@ mod tests {
             let baselines = evaluate_baselines(&splits);
             assert!(!baselines.raw_best.genuine.is_empty());
             assert!(!baselines.ridge_best.genuine.is_empty());
-            let arms = evaluate_iso_sweep_point(
+            let sweep = evaluate_iso_sweep_point(
                 &splits,
                 &baselines,
                 n,
@@ -854,14 +944,121 @@ mod tests {
                 &mut max_norm,
             )
             .expect("evaluate");
-            assert_eq!(arms.len(), 4);
-            for (_, b) in &arms {
+            assert_eq!(sweep.arms.len(), 4);
+            for (_, b) in &sweep.arms {
                 assert!(!b.genuine.is_empty());
                 assert!(!b.impostor.is_empty());
             }
         }
         assert!(max_gram < MAX_GRAM_ORTH_ERR, "gram err {max_gram}");
         assert!(max_norm < 1e-4, "norm err {max_norm}");
+    }
+
+    #[test]
+    fn geodesic_gram_error_matches_exact_rt_r_minus_i_frobenius_norm() {
+        let delta = 1.0e-3_f64;
+        let scale = (1.0 + delta).sqrt() as f32;
+        let cal = IsometricCalibration::GeodesicTransportV1 {
+            u1: vec![1.0, 0.0, 0.0, 0.0],
+            u2: vec![0.0, 1.0, 0.0, 0.0],
+            cos_theta: scale,
+            sin_theta: 0.0,
+            theta_rad: 0.0,
+            fitted_pairs: 4,
+        };
+        let actual_delta = f64::from(scale) * f64::from(scale) - 1.0;
+        let expected = 2.0_f64.sqrt() * actual_delta.abs();
+        let got = gram_orthogonality_error(&cal);
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "expected sqrt(2)*|delta|={expected:.12e}, got {got:.12e}"
+        );
+
+        // Also cross-check against dense ||R^T R - I||_F for a general non-orthogonal basis.
+        let u1 = vec![1.02_f32, 0.05, -0.01, 0.0];
+        let u2 = vec![0.03_f32, 0.98, 0.04, 0.0];
+        let c = 0.8_f32;
+        let s = 0.62_f32;
+        let gen = IsometricCalibration::GeodesicTransportV1 {
+            u1: u1.clone(),
+            u2: u2.clone(),
+            cos_theta: c,
+            sin_theta: s,
+            theta_rad: 0.64,
+            fitted_pairs: 4,
+        };
+        let mut r = [[0.0_f64; 4]; 4];
+        for j in 0..4 {
+            let mut e = [0.0_f64; 4];
+            e[j] = 1.0;
+            let a1: f64 = (0..4).map(|k| e[k] * f64::from(u1[k])).sum();
+            let a2: f64 = (0..4).map(|k| e[k] * f64::from(u2[k])).sum();
+            let k1 = (f64::from(c) - 1.0) * a1 - f64::from(s) * a2;
+            let k2 = f64::from(s) * a1 + (f64::from(c) - 1.0) * a2;
+            for i in 0..4 {
+                r[i][j] = e[i] + k1 * f64::from(u1[i]) + k2 * f64::from(u2[i]);
+            }
+        }
+        let mut dense_sq = 0.0_f64;
+        for i in 0..4 {
+            for j in 0..4 {
+                let mut dot = 0.0_f64;
+                for k in 0..4 {
+                    dot += r[k][i] * r[k][j];
+                }
+                let diff = dot - if i == j { 1.0 } else { 0.0 };
+                dense_sq += diff * diff;
+            }
+        }
+        assert!((gram_orthogonality_error(&gen) - dense_sq.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rank_deficient_n8_reports_geodesic_fallback_and_failed_far_fails_gate1() {
+        let v = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let mut recs = Vec::new();
+        for id in ["alice", "bob"] {
+            for _ in 0..9 {
+                recs.push(PairedRecord {
+                    identity: id.to_string(),
+                    condition: "same".to_string(),
+                    rgb_emb: v.clone(),
+                    ir_emb: v.clone(),
+                });
+            }
+        }
+        let mut grouped: BTreeMap<String, Vec<&PairedRecord>> = BTreeMap::new();
+        for rec in &recs {
+            grouped.entry(rec.identity.clone()).or_default().push(rec);
+        }
+        let splits = build_splits(&grouped, 8);
+        let baselines = evaluate_baselines(&splits);
+        let mut max_gram = 0.0_f64;
+        let mut max_norm = 0.0_f64;
+        let sweep = evaluate_iso_sweep_point(
+            &splits,
+            &baselines,
+            8,
+            Some(45.0),
+            &mut max_gram,
+            &mut max_norm,
+        )
+        .expect("rank-1 n=8 should fall back cleanly");
+        assert_eq!(sweep.procrustes_fits, 0);
+        assert_eq!(sweep.geodesic_fits, 2);
+        assert_eq!(sweep.procrustes_fallbacks, 2);
+        assert_eq!(sweep.regime_label(), "GeodesicTransportV1(fallback)");
+
+        // Identical embeddings across both identities produce impostor FAR = 1.0,
+        // which must fail the shared Gate 1 status/exit predicate even at Gram err 0.
+        let mut far_pass = true;
+        for (arm_name, bucket) in &sweep.arms {
+            let far = bucket.far_at(0.635);
+            update_tufts_far_0635_gate(arm_name, 0.635, far <= TUFTS_FAR_LIMIT, &mut far_pass);
+        }
+        assert!(!far_pass);
+        assert!(!gate1_passed(max_gram, far_pass));
+        assert!(gate1_passed(0.0, true));
     }
 
     #[test]

@@ -141,10 +141,16 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
 ### 4. Single-call telemetry cadence and PR 1A isolation (`crates/irlume-auth/src/lib.rs`)
 
 - `Assessment.ofiq_quality` and privacy-bounded `IRLUME_LOG=debug` summaries
-  (`ofiq(rgb): ...`) execute at most once per materialized Live RGB frame after
-  settled RGB PAD (`verdict == Verdict::Live`, finite `rgb_pad`, and
+  (`ofiq(rgb): ...`) execute at most once per materialized or
+  speculative-accepted Live RGB frame after settled RGB PAD
+  (`verdict == Verdict::Live`, finite `rgb_pad`, and
   `vit_scores.len() >= VIT_PAD_VOTE_N`, reusing `RescueMeshCache` when BlazeFace
-  rescue already ran `FaceMesh`) and once per saved enrollment scan.
+  rescue already ran `FaceMesh`) and once per saved enrollment scan. Under an
+  active authentication or identification request deadline, fresh synchronous
+  `FaceMesh` inference is skipped (reusing `RescueMeshCache` when already
+  computed, otherwise using the sub-millisecond pure-CPU 5-point OFIQ fallback)
+  so optional telemetry can never push a valid settled frame past
+  `DeadlineExpired`.
 - Never runs on PAD-pending samples `0..3`, spoof/refusal verdicts, or
   `position_report` framing ticks.
 - Enrollment gating (`frontal_signals(pitch_neutral)` and

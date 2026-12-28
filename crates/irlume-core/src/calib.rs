@@ -292,13 +292,14 @@ const GEODESIC_IDENTITY_RAD: f64 = 1e-7;
 const GEODESIC_ANTIPODAL_MARGIN_RAD: f64 = 1e-4;
 const PROCRUSTES_ORTH_TOL: f64 = 1e-10;
 const PROCRUSTES_MIN_DET: f64 = 0.999_999;
-const VALID_GEO_TOL: f64 = 1e-4;
-const VALID_PROC_ORTH_TOL: f64 = 1e-3;
-const VALID_PROC_MIN_DET: f64 = 0.99;
+const VALID_GEO_TOL: f64 = 1e-5;
+const VALID_PROC_ORTH_TOL: f64 = 1e-6;
+const VALID_PROC_MIN_DET: f64 = 0.999_99;
 
 /// Isometric `SO(d)` per-profile IR-to-RGB calibration (ADR-0004 amendment).
 /// Stored in `FaceProfile.ir_calibs_v2` so `<= v0.21.0` downgrades ignore it
-/// cleanly and fall back to raw IR matching without deserialization errors.
+/// without deserialization errors and retain legacy calibration matching (or
+/// fall back to raw IR matching when no usable legacy calibration exists).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IsometricCalibration {
@@ -2256,6 +2257,53 @@ mod tests {
             assert!(
                 ang <= 45.5,
                 "axis-interleaved secondary angle[{idx}]={ang} exceeded 45.5 deg: {angles_tie:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn procrustes_validation_rejects_scaling_perturbation_and_accepts_max_rank_f32_fits() {
+        // Tampered payload scaling vectors by 1.0001 exceeds the 1e-6 Gram bound
+        // and must be rejected by both is_valid and apply.
+        let tampered = IsometricCalibration::ProcrustesSubspaceV1 {
+            dim: 2,
+            rank: 2,
+            q_t: vec![1.0, 0.0, 0.0, 1.0],
+            delta: vec![0.0001, 0.0, 0.0, 0.0001],
+            lambda: 0.5,
+            max_angle_rad: 0.5,
+            fitted_pairs: 8,
+        };
+        assert!(!tampered.is_valid(2));
+        assert!(tampered.apply(&[1.0, 0.0]).is_none());
+
+        // Legitimate f32-stored fits up to MAX_FIT_PAIRS (rank 60 in d=512) must
+        // pass the tightened is_valid bound.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+        let d = 512usize;
+        for n in [8usize, 15, 24, MAX_FIT_PAIRS] {
+            let mut ir = Vec::with_capacity(n);
+            let mut rgb = Vec::with_capacity(n);
+            for _ in 0..n {
+                ir.push(unit((0..d).map(|_| next_f32()).collect()));
+                rgb.push(unit((0..d).map(|_| next_f32()).collect()));
+            }
+            let cal = fit_isometric(&ir, &rgb).expect("fit_isometric should succeed");
+            assert!(
+                matches!(cal, IsometricCalibration::ProcrustesSubspaceV1 { .. }),
+                "expected ProcrustesSubspaceV1 at n={n}"
+            );
+            assert!(
+                cal.is_valid(d),
+                "legitimate f32 fit must pass is_valid at n={n}"
             );
         }
     }

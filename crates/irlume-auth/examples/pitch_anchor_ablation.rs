@@ -35,23 +35,23 @@ enum Spectrum {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PitchBin {
+enum PoseBin {
     Lt10,
     From10To20,
     From20To30,
     Gt30,
 }
 
-impl PitchBin {
+impl PoseBin {
     const ALL: [Self; 4] = [Self::Lt10, Self::From10To20, Self::From20To30, Self::Gt30];
 
-    fn from_pitch_deg(pitch_deg: f32) -> Self {
-        let ap = pitch_deg.abs();
-        if ap < 10.0 {
+    fn from_deg(angle_deg: f32) -> Self {
+        let a = angle_deg.abs();
+        if a < 10.0 {
             Self::Lt10
-        } else if ap < 20.0 {
+        } else if a < 20.0 {
             Self::From10To20
-        } else if ap < 30.0 {
+        } else if a < 30.0 {
             Self::From20To30
         } else {
             Self::Gt30
@@ -77,13 +77,14 @@ struct FrameEntry {
 struct EmbeddedVariants {
     id: String,
     spectrum: Spectrum,
+    yaw_deg: f32,
     pitch_deg: f32,
     stock5: Embedding,
     coplanar4: Embedding,
     pnp5: Embedding,
 }
 
-fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, usize)> {
+fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, u32, usize)> {
     let mut pos = 0usize;
     let mut tokens: [Option<String>; 4] = [None, None, None, None];
     for slot in &mut tokens {
@@ -121,7 +122,25 @@ fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, usize
     if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
         return None;
     }
-    Some((w, h, pos))
+    Some((w, h, maxval, pos))
+}
+
+fn normalize_pnm_samples(samples: &[u8], maxval: u32) -> Result<Vec<u8>, String> {
+    if maxval == 255 {
+        return Ok(samples.to_vec());
+    }
+    if maxval == 0 || maxval > 255 {
+        return Err(format!("unsupported PNM maxval {maxval}"));
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for &b in samples {
+        let v = u32::from(b);
+        if v > maxval {
+            return Err(format!("PNM sample {v} exceeds declared maxval {maxval}"));
+        }
+        out.push(((v * 255 + maxval / 2) / maxval) as u8);
+    }
+    Ok(out)
 }
 
 fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String> {
@@ -132,7 +151,7 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("pgm") => {
-            let (w, h, off) = read_pnm_header(&bytes, "P5")
+            let (w, h, maxval, off) = read_pnm_header(&bytes, "P5")
                 .ok_or_else(|| format!("{}: invalid P5 header", path.display()))?;
             let need = (w as usize)
                 .checked_mul(h as usize)
@@ -140,14 +159,17 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
             if bytes.len().saturating_sub(off) < need {
                 return Err(format!("{}: truncated P5 payload", path.display()));
             }
+            let grey = normalize_pnm_samples(&bytes[off..off + need], maxval)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut rgb = Vec::with_capacity(need * 3);
-            for &g in &bytes[off..off + need] {
+            for g in grey {
                 rgb.extend_from_slice(&[g, g, g]);
             }
-            Ok((rgb, w, h, Spectrum::Nir))
+            let spectrum = infer_spectrum(path).unwrap_or(Spectrum::Nir);
+            Ok((rgb, w, h, spectrum))
         }
         Some("ppm") => {
-            let (w, h, off) = read_pnm_header(&bytes, "P6")
+            let (w, h, maxval, off) = read_pnm_header(&bytes, "P6")
                 .ok_or_else(|| format!("{}: invalid P6 header", path.display()))?;
             let need = (w as usize)
                 .checked_mul(h as usize)
@@ -156,8 +178,10 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
             if bytes.len().saturating_sub(off) < need {
                 return Err(format!("{}: truncated P6 payload", path.display()));
             }
+            let rgb = normalize_pnm_samples(&bytes[off..off + need], maxval)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let spectrum = infer_spectrum(path).unwrap_or(Spectrum::Rgb);
-            Ok((bytes[off..off + need].to_vec(), w, h, spectrum))
+            Ok((rgb, w, h, spectrum))
         }
         _ => Err(format!(
             "{}: unsupported extension (expected .pgm or .ppm)",
@@ -379,21 +403,130 @@ fn pnp_reprojected_ref(pose: &Pose3D, w: u32, h: u32) -> Option<Landmarks5> {
     Some(dst)
 }
 
-fn mean(vals: &[f32]) -> f64 {
-    if vals.is_empty() {
-        return f64::NAN;
+#[derive(Default, Clone, Copy)]
+struct BinAccum {
+    gen_count: usize,
+    gen_stock5_sum: f64,
+    gen_coplanar4_sum: f64,
+    gen_pnp5_sum: f64,
+    imp_count: usize,
+    imp_stock5_sum: f64,
+    imp_coplanar4_sum: f64,
+    imp_pnp5_sum: f64,
+}
+
+impl BinAccum {
+    fn record_pair(&mut self, is_genuine: bool, s_stock: f32, s_cop4: f32, s_pnp5: f32) {
+        if is_genuine {
+            self.gen_count += 1;
+            self.gen_stock5_sum += f64::from(s_stock);
+            self.gen_coplanar4_sum += f64::from(s_cop4);
+            self.gen_pnp5_sum += f64::from(s_pnp5);
+        } else {
+            self.imp_count += 1;
+            self.imp_stock5_sum += f64::from(s_stock);
+            self.imp_coplanar4_sum += f64::from(s_cop4);
+            self.imp_pnp5_sum += f64::from(s_pnp5);
+        }
     }
-    vals.iter().map(|&x| f64::from(x)).sum::<f64>() / (vals.len() as f64)
+
+    fn mean(sum: f64, count: usize) -> f64 {
+        if count == 0 {
+            f64::NAN
+        } else {
+            sum / (count as f64)
+        }
+    }
+
+    fn gen_means(&self) -> (f64, f64, f64) {
+        (
+            Self::mean(self.gen_stock5_sum, self.gen_count),
+            Self::mean(self.gen_coplanar4_sum, self.gen_count),
+            Self::mean(self.gen_pnp5_sum, self.gen_count),
+        )
+    }
+
+    fn imp_means(&self) -> (f64, f64, f64) {
+        (
+            Self::mean(self.imp_stock5_sum, self.imp_count),
+            Self::mean(self.imp_coplanar4_sum, self.imp_count),
+            Self::mean(self.imp_pnp5_sum, self.imp_count),
+        )
+    }
 }
 
 #[derive(Default)]
-struct BinAccum {
-    gen_stock5: Vec<f32>,
-    gen_coplanar4: Vec<f32>,
-    gen_pnp5: Vec<f32>,
-    imp_stock5: Vec<f32>,
-    imp_coplanar4: Vec<f32>,
-    imp_pnp5: Vec<f32>,
+struct PoseBinReport {
+    pitch_frames: [usize; 4],
+    yaw_frames: [usize; 4],
+    grid_frames: [[usize; 4]; 4],
+    pitch_bins: [BinAccum; 4],
+    yaw_bins: [BinAccum; 4],
+    grid_bins: [[BinAccum; 4]; 4],
+}
+
+fn accumulate_pose_bins(frames: &[EmbeddedVariants]) -> PoseBinReport {
+    let mut report = PoseBinReport::default();
+    for f in frames {
+        let pb = PoseBin::from_deg(f.pitch_deg) as usize;
+        let yb = PoseBin::from_deg(f.yaw_deg) as usize;
+        report.pitch_frames[pb] += 1;
+        report.yaw_frames[yb] += 1;
+        report.grid_frames[pb][yb] += 1;
+    }
+    for i in 0..frames.len() {
+        for j in (i + 1)..frames.len() {
+            let a = &frames[i];
+            let b = &frames[j];
+            if a.spectrum != b.spectrum {
+                continue;
+            }
+            let pb = PoseBin::from_deg(a.pitch_deg.abs().max(b.pitch_deg.abs())) as usize;
+            let yb = PoseBin::from_deg(a.yaw_deg.abs().max(b.yaw_deg.abs())) as usize;
+
+            let s_stock = cosine(&a.stock5, &b.stock5);
+            let s_cop4 = cosine(&a.coplanar4, &b.coplanar4);
+            let s_pnp5 = cosine(&a.pnp5, &b.pnp5);
+            let is_genuine = a.id == b.id;
+
+            report.pitch_bins[pb].record_pair(is_genuine, s_stock, s_cop4, s_pnp5);
+            report.yaw_bins[yb].record_pair(is_genuine, s_stock, s_cop4, s_pnp5);
+            report.grid_bins[pb][yb].record_pair(is_genuine, s_stock, s_cop4, s_pnp5);
+        }
+    }
+    report
+}
+
+fn emit_bin_row(axis: &str, label: &str, n_frames: usize, acc: &BinAccum) -> serde_json::Value {
+    let (sg, cg, pg) = acc.gen_means();
+    let dcg = cg - sg;
+    let dpg = pg - sg;
+    let (si, ci, pi) = acc.imp_means();
+    let dci = ci - si;
+    let dpi = pi - si;
+
+    println!(
+        "{axis},{label},{n_frames},{},{},{sg:.6},{cg:.6},{pg:.6},{dcg:+.6},{dpg:+.6},{si:.6},{ci:.6},{pi:.6},{dci:+.6},{dpi:+.6}",
+        acc.gen_count, acc.imp_count
+    );
+
+    serde_json::json!({
+        "axis": axis,
+        "bin": label,
+        "frames": n_frames,
+        "gen_pairs": acc.gen_count,
+        "imp_pairs": acc.imp_count,
+        "stock5_gen_mean": sg,
+        "coplanar4_gen_mean": cg,
+        "pnp5_gen_mean": pg,
+        "delta_coplanar4_gen": dcg,
+        "delta_pnp5_gen": dpg,
+        "stock5_imp_mean": si,
+        "coplanar4_imp_mean": ci,
+        "pnp5_imp_mean": pi,
+        "delta_coplanar4_imp": dci,
+        "delta_pnp5_imp": dpi,
+    })
 }
 
 fn print_usage() {
@@ -504,10 +637,9 @@ fn main() -> ExitCode {
     };
 
     let mut frames = Vec::new();
-    let mut bin_frame_counts = [0usize; 4];
 
     for entry in &entries {
-        let (rgb, w, h, spectrum) = match load_pnm_as_rgb(&entry.path) {
+        let (rgb, w, h, _loaded_spectrum) = match load_pnm_as_rgb(&entry.path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("warn: {e}");
@@ -571,12 +703,10 @@ fn main() -> ExitCode {
             continue;
         };
 
-        let bin = PitchBin::from_pitch_deg(pose.pitch_deg);
-        bin_frame_counts[bin as usize] += 1;
-
         frames.push(EmbeddedVariants {
             id: entry.id.clone(),
-            spectrum,
+            spectrum: entry.spectrum,
+            yaw_deg: pose.yaw_deg,
             pitch_deg: pose.pitch_deg,
             stock5: e_stock5,
             coplanar4: e_coplanar4,
@@ -589,84 +719,59 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut bins: [BinAccum; 4] = Default::default();
-    for i in 0..frames.len() {
-        for j in (i + 1)..frames.len() {
-            let a = &frames[i];
-            let b = &frames[j];
-            if a.spectrum != b.spectrum {
-                continue;
-            }
-            let max_abs_pitch = a.pitch_deg.abs().max(b.pitch_deg.abs());
-            let bin = PitchBin::from_pitch_deg(max_abs_pitch);
-            let acc = &mut bins[bin as usize];
-
-            let s_stock = cosine(&a.stock5, &b.stock5);
-            let s_cop4 = cosine(&a.coplanar4, &b.coplanar4);
-            let s_pnp5 = cosine(&a.pnp5, &b.pnp5);
-
-            if a.id == b.id {
-                acc.gen_stock5.push(s_stock);
-                acc.gen_coplanar4.push(s_cop4);
-                acc.gen_pnp5.push(s_pnp5);
-            } else {
-                acc.imp_stock5.push(s_stock);
-                acc.imp_coplanar4.push(s_cop4);
-                acc.imp_pnp5.push(s_pnp5);
-            }
-        }
-    }
+    let report = accumulate_pose_bins(&frames);
 
     println!(
-        "bin,n_frames,n_gen_pairs,n_imp_pairs,stock5_gen_mean,coplanar4_gen_mean,pnp5_gen_mean,delta_coplanar4_gen,delta_pnp5_gen,stock5_imp_mean,coplanar4_imp_mean,pnp5_imp_mean,delta_coplanar4_imp,delta_pnp5_imp"
+        "axis,bin,n_frames,n_gen_pairs,n_imp_pairs,stock5_gen_mean,coplanar4_gen_mean,pnp5_gen_mean,delta_coplanar4_gen,delta_pnp5_gen,stock5_imp_mean,coplanar4_imp_mean,pnp5_imp_mean,delta_coplanar4_imp,delta_pnp5_imp"
     );
 
-    let mut bin_json = Vec::new();
-    for bin in PitchBin::ALL {
+    let mut pitch_json = Vec::new();
+    for bin in PoseBin::ALL {
         let idx = bin as usize;
-        let acc = &bins[idx];
-        let sg = mean(&acc.gen_stock5);
-        let cg = mean(&acc.gen_coplanar4);
-        let pg = mean(&acc.gen_pnp5);
-        let dcg = cg - sg;
-        let dpg = pg - sg;
-
-        let si = mean(&acc.imp_stock5);
-        let ci = mean(&acc.imp_coplanar4);
-        let pi = mean(&acc.imp_pnp5);
-        let dci = ci - si;
-        let dpi = pi - si;
-
-        println!(
-            "{},{},{},{},{sg:.6},{cg:.6},{pg:.6},{dcg:+.6},{dpg:+.6},{si:.6},{ci:.6},{pi:.6},{dci:+.6},{dpi:+.6}",
+        pitch_json.push(emit_bin_row(
+            "pitch",
             bin.label(),
-            bin_frame_counts[idx],
-            acc.gen_stock5.len(),
-            acc.imp_stock5.len()
-        );
+            report.pitch_frames[idx],
+            &report.pitch_bins[idx],
+        ));
+    }
 
-        bin_json.push(serde_json::json!({
-            "bin": bin.label(),
-            "frames": bin_frame_counts[idx],
-            "gen_pairs": acc.gen_stock5.len(),
-            "imp_pairs": acc.imp_stock5.len(),
-            "stock5_gen_mean": sg,
-            "coplanar4_gen_mean": cg,
-            "pnp5_gen_mean": pg,
-            "delta_coplanar4_gen": dcg,
-            "delta_pnp5_gen": dpg,
-            "stock5_imp_mean": si,
-            "coplanar4_imp_mean": ci,
-            "pnp5_imp_mean": pi,
-            "delta_coplanar4_imp": dci,
-            "delta_pnp5_imp": dpi,
-        }));
+    let mut yaw_json = Vec::new();
+    for bin in PoseBin::ALL {
+        let idx = bin as usize;
+        yaw_json.push(emit_bin_row(
+            "yaw",
+            bin.label(),
+            report.yaw_frames[idx],
+            &report.yaw_bins[idx],
+        ));
+    }
+
+    let mut grid_json = Vec::new();
+    for pbin in PoseBin::ALL {
+        for ybin in PoseBin::ALL {
+            let pidx = pbin as usize;
+            let yidx = ybin as usize;
+            let acc = &report.grid_bins[pidx][yidx];
+            if report.grid_frames[pidx][yidx] == 0 && acc.gen_count == 0 && acc.imp_count == 0 {
+                continue;
+            }
+            let label = format!("pitch_{}__yaw_{}", pbin.label(), ybin.label());
+            grid_json.push(emit_bin_row(
+                "pitch_x_yaw",
+                &label,
+                report.grid_frames[pidx][yidx],
+                acc,
+            ));
+        }
     }
 
     let summary = serde_json::json!({
         "gate": "pitch_anchor_ablation",
         "total_frames": frames.len(),
-        "bins": bin_json,
+        "pitch_bins": pitch_json,
+        "yaw_bins": yaw_json,
+        "yaw_pitch_grid": grid_json,
     });
     if let Ok(s) = serde_json::to_string_pretty(&summary) {
         println!("{s}");
@@ -729,10 +834,77 @@ mod tests {
     }
 
     #[test]
-    fn pitch_bin_boundaries() {
-        assert_eq!(PitchBin::from_pitch_deg(-9.9), PitchBin::Lt10);
-        assert_eq!(PitchBin::from_pitch_deg(10.0), PitchBin::From10To20);
-        assert_eq!(PitchBin::from_pitch_deg(-25.0), PitchBin::From20To30);
-        assert_eq!(PitchBin::from_pitch_deg(30.0), PitchBin::Gt30);
+    fn pose_bin_boundaries_and_yaw_pitch_accumulation() {
+        assert_eq!(PoseBin::from_deg(-9.9), PoseBin::Lt10);
+        assert_eq!(PoseBin::from_deg(10.0), PoseBin::From10To20);
+        assert_eq!(PoseBin::from_deg(-25.0), PoseBin::From20To30);
+        assert_eq!(PoseBin::from_deg(30.0), PoseBin::Gt30);
+
+        let mut e0 = [0.0f32; 512];
+        e0[0] = 1.0;
+        let mut e1 = [0.0f32; 512];
+        e1[0] = 0.8;
+        e1[1] = 0.6;
+        let frames = vec![
+            EmbeddedVariants {
+                id: "alice".into(),
+                spectrum: Spectrum::Rgb,
+                yaw_deg: 2.0,
+                pitch_deg: 3.0,
+                stock5: e0,
+                coplanar4: e0,
+                pnp5: e0,
+            },
+            EmbeddedVariants {
+                id: "alice".into(),
+                spectrum: Spectrum::Rgb,
+                yaw_deg: 24.0,
+                pitch_deg: 4.0,
+                stock5: e1,
+                coplanar4: e0,
+                pnp5: e0,
+            },
+        ];
+        let report = accumulate_pose_bins(&frames);
+        // Same pitch bin (<10 deg), distinct yaw bin (20..30 deg).
+        assert_eq!(report.pitch_bins[PoseBin::Lt10 as usize].gen_count, 1);
+        assert_eq!(report.yaw_bins[PoseBin::Lt10 as usize].gen_count, 0);
+        assert_eq!(report.yaw_bins[PoseBin::From20To30 as usize].gen_count, 1);
+        assert_eq!(
+            report.grid_bins[PoseBin::Lt10 as usize][PoseBin::From20To30 as usize].gen_count,
+            1
+        );
+        let (sg, cg, pg) = report.yaw_bins[PoseBin::From20To30 as usize].gen_means();
+        assert!((sg - 0.8).abs() < 1e-6);
+        assert!((cg - 1.0).abs() < 1e-6);
+        assert!((pg - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pgm_in_rgb_dir_preserves_rgb_spectrum_and_rescales_sub255_maxval() {
+        let dir = std::env::temp_dir().join(format!("irlume_pitch_pnm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rgb_dir = dir.join("alice").join("rgb");
+        let nir_dir = dir.join("alice").join("nir");
+        std::fs::create_dir_all(&rgb_dir).expect("mkdir rgb");
+        std::fs::create_dir_all(&nir_dir).expect("mkdir nir");
+
+        let rgb_pgm = rgb_dir.join("frame.pgm");
+        let nir_pgm = nir_dir.join("frame.pgm");
+        let bad_pgm = nir_dir.join("bad.pgm");
+        std::fs::write(&rgb_pgm, b"P5\n2 1 31\n\x00\x1f").expect("write rgb pgm");
+        std::fs::write(&nir_pgm, b"P5\n2 1 255\n\x00\xff").expect("write nir pgm");
+        std::fs::write(&bad_pgm, b"P5\n1 1 31\n\x20").expect("write bad pgm");
+
+        let (rgb_px, w, h, rgb_spec) = load_pnm_as_rgb(&rgb_pgm).expect("load rgb pgm");
+        let (nir_px, _, _, nir_spec) = load_pnm_as_rgb(&nir_pgm).expect("load nir pgm");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb_spec, Spectrum::Rgb);
+        assert_eq!(nir_spec, Spectrum::Nir);
+        assert_eq!(rgb_px, vec![0, 0, 0, 255, 255, 255]);
+        assert_eq!(rgb_px, nir_px);
+        assert!(load_pnm_as_rgb(&bad_pgm).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

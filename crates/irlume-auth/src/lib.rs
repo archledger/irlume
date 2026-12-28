@@ -169,6 +169,15 @@ pub struct Engine {
     /// (evaluated at most once per completed authentication session; never
     /// auto-mutates templates or loosens thresholds per ADR-0017).
     phase3_drift_guardrail: Option<irlume_core::conformal::ParallelDriftGuardrail>,
+    /// Synchronized request-local Phase 4 tracking, AE shadow, and intra-session
+    /// swap change-point state, always cleared alongside `vit_scores` via
+    /// [`Engine::clear_pad_vote_state`].
+    phase4_shadow_state: Phase4ShadowState,
+    /// Strictly in-memory Phase 4 shadow telemetry from the most recent
+    /// Vote-4 speculative or Vote-5 materialized evaluation when
+    /// `IRLUME_PHASE4_SHADOW_TELEMETRY` is enabled. Never serialized or exposed
+    /// over IPC.
+    last_phase4_telemetry: Option<Phase4ShadowTelemetry>,
     /// Shipped IR PAD cue (`flir.onnx`, ADR-0013, default-on with the
     /// daemon's password-only switch): the FLIR classifier at its measured 0.9
     /// threshold, lit-phase IR frames, DENY-ONLY. This is the same weights
@@ -436,6 +445,13 @@ pub struct Assessment {
     /// enabled. Never serialized, never persisted, and never gates live
     /// authentication or enrollment decisions in PR 3A.
     pub phase3_telemetry: Option<Phase3ShadowTelemetry>,
+    /// Strictly in-memory Phase 4 passive RGB forensics, dim-room noise
+    /// routing, 9D SH relight diagnostics, tightened swap guards, tracking, AE
+    /// shadow, and intra-session change-point telemetry populated when
+    /// `IRLUME_PHASE4_SHADOW_TELEMETRY` is enabled. Never serialized, never
+    /// persisted, and never gates live authentication or enrollment decisions
+    /// in PR 4A.
+    pub phase4_telemetry: Option<Phase4ShadowTelemetry>,
 }
 
 /// Scalar-only, non-serialized Phase 2 near-field 3D-mesh photometry summary
@@ -751,6 +767,666 @@ pub fn phase3_shadow_telemetry_enabled() -> bool {
         })
 }
 
+/// Strictly in-memory, scalar-only Phase 4 shadow telemetry attached to
+/// [`Assessment::phase4_telemetry`] and [`Engine::last_phase4_telemetry`].
+///
+/// Never serialized, never persisted, never sent over IPC, and never contains
+/// raw vectors, landmarks, usernames, profile names, or forbidden biometric
+/// terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Phase4ShadowTelemetry {
+    /// True when a disjoint background reference region was available outside the face box.
+    pub bg_available: bool,
+    /// Azimuthal robust narrowband moire peak excess on face (`None` if abstained or Stage A only).
+    pub moire_peak_excess_face: Option<f64>,
+    /// Face-minus-background differential moire peak excess when `bg_available`.
+    pub delta_moire_peak_excess: Option<f64>,
+    /// Face-minus-background differential radial spectral slope when `bg_available`.
+    pub delta_spectral_slope: Option<f64>,
+    /// Coarse stride-2 chroma-to-luma gradient variance ratio on face.
+    pub chroma_to_luma_ratio: Option<f64>,
+    /// Luminance-weighted skin chroma covariance effective rank in `[1.0, 2.0]`.
+    pub skin_chroma_eff_rank: Option<f64>,
+    /// Specular-masked short-wave blue shadow-to-lit chromaticity ratio.
+    pub blue_shadow_ratio: Option<f64>,
+    /// Specular near-white pixel fraction inside face interior.
+    pub specular_frac_face: Option<f64>,
+    /// Flat-skin median Immerkaer noise sigma (sRGB luma units).
+    pub face_sigma_flat: Option<f64>,
+    /// Effective sensor noise driver after backlit-safe anti-noise-spray check.
+    pub effective_sensor_sigma: Option<f64>,
+    /// Three-tier `#1155` dim-room `PadVit` reliability tier.
+    pub pad_vit_tier: Option<irlume_vision::forensics::PadVitNoiseTier>,
+    /// Smooth `PadVit` reliability weight in `[0.0, 1.0]`.
+    pub pad_vit_reliability_w: Option<f64>,
+    /// Quality-gated 9D SH relighting outcome status (strictly shadow in PR 4A).
+    pub relight_status: Option<irlume_vision::relight::RelightStatus>,
+    /// Albedo-invariant lateral SH ratio `sqrt(c1^2 + c3^2) / max(c0, 1e-4)`.
+    pub sh_lateral_ratio: Option<f64>,
+    /// Applied soft-blend strength `beta` (`0.0` on bypass or abstain).
+    pub relight_beta: Option<f64>,
+    /// Strict-priority 5-step emitter-OFF IR guard verdict (paired route).
+    pub emitter_off_verdict: Option<irlume_vision::swap_guards::EmitterOffVerdict>,
+    /// Polarity-invariant cross-spectral RGB-NIR weighted squared NGF in `[0.0, 1.0]`.
+    pub cross_spectral_ngf: Option<f64>,
+    /// Supporting Bayer purple NIR-bleed diagnostic `((R + B) - 2G) / max(Y, 0.05)`.
+    pub bayer_purple_excess: Option<f64>,
+    /// Kalman strobe tracker innovation gating status for the latest vote.
+    pub tracker_gate: Option<irlume_core::tracking::KalmanGateStatus>,
+    /// Kalman strobe tracker pre-update Mahalanobis squared distance `d_M^2`.
+    pub tracker_mahalanobis_sq: Option<f64>,
+    /// Kalman strobe tracker translational face speed in pixels/sec.
+    pub tracker_speed_px_s: Option<f64>,
+    /// Log-exposure Smith-predictor AE shadow status for the latest vote.
+    pub ae_shadow_status: Option<irlume_core::ae_control::AeStatus>,
+    /// Intra-session multi-channel swap change-point alert level.
+    pub swap_alert: irlume_core::changepoint::SwapAlert,
+    /// Maximum Huber-CUSUM statistic across active channels.
+    pub swap_max_cusum: f64,
+    /// Maximum lag-1 `DsmBocd1D` changepoint probability across active channels.
+    pub swap_max_bocd_lag1: f64,
+}
+
+const PHASE4_AE_INIT_T_SEC: f64 = 0.010;
+const PHASE4_AE_INIT_G_LINEAR: f64 = 1.0;
+const PHASE4_KALMAN_AHEAD_SEC: f64 = 0.025;
+const PHASE4_POSE_COMP_BETA_PER_DEG: f64 = 0.0113;
+
+fn default_phase4_ae_config() -> irlume_core::ae_control::AeControllerConfig {
+    irlume_core::ae_control::AeControllerConfig {
+        target_linear_luma: 0.22,
+        lambda: 0.55,
+        modeled_lag_frames: 2,
+        deadband_np: 0.08,
+        max_step_np: 1.4,
+        surprise_boost: 1.3,
+        max_blur_px: 1.5,
+        limits: irlume_core::ae_control::SensorExposureLimits {
+            t_min_sec: 0.0001,
+            t_max_sec: 0.0333,
+            t_step_sec: 0.0001,
+            t_frame_sec: 1.0 / 30.0,
+            g_min_linear: 1.0,
+            g_max_linear: 16.0,
+            g_step_linear: 0.05,
+            anti_banding: irlume_core::ae_control::AntiBanding::Off,
+        },
+    }
+}
+
+fn phase4_srgb_lut() -> &'static irlume_vision::radiometry::InverseCrfLut {
+    static LUT: std::sync::OnceLock<irlume_vision::radiometry::InverseCrfLut> =
+        std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        irlume_vision::radiometry::InverseCrfLut::new(
+            irlume_vision::radiometry::InverseCrfModel::SrgbPiecewise,
+            irlume_vision::radiometry::CodeRange::Full0To255,
+            0.0,
+        )
+    })
+}
+
+/// Fast stride-2 histogram estimator of linearized face-ROI median radiance,
+/// ceiling-saturated pixel fraction, and black-crushed pixel fraction for
+/// Stage A shadow AE observation (`< 0.02 ms`).
+fn phase4_rgb_roi_ae_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> Option<(f64, f64, f64)> {
+    if w == 0 || h == 0 || !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let wu = usize::try_from(w).ok()?;
+    let hu = usize::try_from(h).ok()?;
+    let total_bytes = wu.checked_mul(hu)?.checked_mul(3)?;
+    if rgb.len() < total_bytes {
+        return None;
+    }
+    let x0 = (bbox[0].max(0.0).floor() as usize).min(wu);
+    let y0 = (bbox[1].max(0.0).floor() as usize).min(hu);
+    let x1 = (bbox[2].max(0.0).ceil() as usize).min(wu);
+    let y1 = (bbox[3].max(0.0).ceil() as usize).min(hu);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut hist = [0u32; 256];
+    let mut total = 0u64;
+    let mut sat = 0u64;
+    let mut dark = 0u64;
+    let stride = if (x1 - x0) >= 16 && (y1 - y0) >= 16 {
+        2usize
+    } else {
+        1usize
+    };
+    let mut y = y0;
+    while y < y1 {
+        let row = y * wu;
+        let mut x = x0;
+        while x < x1 {
+            let off = (row + x) * 3;
+            let r = rgb[off];
+            let g = rgb[off + 1];
+            let b = rgb[off + 2];
+            let luma = ((u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000)
+                .min(255) as usize;
+            hist[luma] = hist[luma].saturating_add(1);
+            if r.max(g).max(b) >= 250 {
+                sat += 1;
+            }
+            if luma <= 4 {
+                dark += 1;
+            }
+            total += 1;
+            x += stride;
+        }
+        y += stride;
+    }
+    if total == 0 {
+        return None;
+    }
+    let target = total / 2;
+    let mut acc = 0u64;
+    let mut med_code = 0u8;
+    for (bin, &count) in hist.iter().enumerate() {
+        acc += u64::from(count);
+        if acc > target {
+            med_code = bin as u8;
+            break;
+        }
+    }
+    let roi_linear_median = f64::from(phase4_srgb_lut().lookup(med_code));
+    let sat_frac = (sat as f64 / total as f64).clamp(0.0, 1.0);
+    let dark_frac = (dark as f64 / total as f64).clamp(0.0, 1.0);
+    if roi_linear_median.is_finite() {
+        Some((roi_linear_median, sat_frac, dark_frac))
+    } else {
+        None
+    }
+}
+
+/// Bilinearly warps linearized RGB luma onto the IR `ir_bbox` region so
+/// [`irlume_vision::swap_guards::evaluate_tightened_emitter_off_guard`] can
+/// evaluate hybrid glass-reflection NGF deltas on co-registered pairs.
+fn warp_rgb_linear_to_ir_bbox(
+    rgb_lin_luma: &[f32],
+    rgb_dims: (u32, u32),
+    rgb_landmarks: &[(f32, f32); 5],
+    ir_dims: (u32, u32),
+    ir_bbox: &[f32; 4],
+    ir_landmarks: &[(f32, f32); 5],
+) -> Option<Vec<f32>> {
+    let (rgb_w, rgb_h) = rgb_dims;
+    let (ir_w, ir_h) = ir_dims;
+    if rgb_w < 2 || rgb_h < 2 || ir_w == 0 || ir_h == 0 || !ir_bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rw = usize::try_from(rgb_w).ok()?;
+    let rh = usize::try_from(rgb_h).ok()?;
+    let iw = usize::try_from(ir_w).ok()?;
+    let ih = usize::try_from(ir_h).ok()?;
+    let rgb_len = rw.checked_mul(rh)?;
+    let ir_len = iw.checked_mul(ih)?;
+    if rgb_lin_luma.len() != rgb_len {
+        return None;
+    }
+    let ir_to_rgb = align::estimate_similarity(ir_landmarks, rgb_landmarks)?;
+    if !ir_to_rgb.m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = (ir_bbox[0].max(0.0).floor() as usize).min(iw);
+    let y0 = (ir_bbox[1].max(0.0).floor() as usize).min(ih);
+    let x1 = (ir_bbox[2].max(0.0).ceil() as usize).min(iw);
+    let y1 = (ir_bbox[3].max(0.0).ceil() as usize).min(ih);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut out = vec![f32::NAN; ir_len];
+    let max_rx = (rw - 1) as f32;
+    let max_ry = (rh - 1) as f32;
+    for y in y0..y1 {
+        let row = y * iw;
+        for x in x0..x1 {
+            let (sx, sy) = ir_to_rgb.apply(x as f32, y as f32);
+            if !sx.is_finite()
+                || !sy.is_finite()
+                || sx < 0.0
+                || sy < 0.0
+                || sx >= max_rx
+                || sy >= max_ry
+            {
+                continue;
+            }
+            let ix = sx.floor() as usize;
+            let iy = sy.floor() as usize;
+            let fx = sx - ix as f32;
+            let fy = sy - iy as f32;
+            let i00 = iy * rw + ix;
+            let v00 = rgb_lin_luma[i00];
+            let v10 = rgb_lin_luma[i00 + 1];
+            let v01 = rgb_lin_luma[i00 + rw];
+            let v11 = rgb_lin_luma[i00 + rw + 1];
+            if v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite() {
+                let top = v00 + fx * (v10 - v00);
+                let bot = v01 + fx * (v11 - v01);
+                out[row + x] = top + fy * (bot - top);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn empty_swap_guard_output() -> irlume_core::changepoint::SwapGuardOutput {
+    irlume_core::changepoint::SwapGuardOutput {
+        alert: irlume_core::changepoint::SwapAlert::Stationary,
+        max_cusum_stat: 0.0,
+        cusum_alarm_mask: 0,
+        max_bocd_lag1_prob: 0.0,
+        bocd_alarm_mask: 0,
+    }
+}
+
+fn combine_same_vote_swap_outputs(
+    stage_a: irlume_core::changepoint::SwapGuardOutput,
+    stage_b: irlume_core::changepoint::SwapGuardOutput,
+    tracker_swap_reset: bool,
+) -> irlume_core::changepoint::SwapGuardOutput {
+    use irlume_core::changepoint::{SwapAlert, SwapGuardOutput};
+    let cm = (stage_a.cusum_alarm_mask | stage_b.cusum_alarm_mask) & 0x0F;
+    let bm = (stage_a.bocd_alarm_mask | stage_b.bocd_alarm_mask) & 0x0F;
+    let alert = if stage_a.alert == SwapAlert::ChannelAnomaly
+        || stage_b.alert == SwapAlert::ChannelAnomaly
+    {
+        SwapAlert::ChannelAnomaly
+    } else if tracker_swap_reset || (cm | bm).count_ones() >= 2 || (cm & bm) != 0 {
+        SwapAlert::ConfirmedSwapResetRequired
+    } else if cm != 0 || bm != 0 {
+        SwapAlert::SuspectedSingleChannel
+    } else {
+        SwapAlert::Stationary
+    };
+    SwapGuardOutput {
+        alert,
+        max_cusum_stat: stage_a.max_cusum_stat.max(stage_b.max_cusum_stat),
+        cusum_alarm_mask: cm,
+        max_bocd_lag1_prob: stage_a.max_bocd_lag1_prob.max(stage_b.max_bocd_lag1_prob),
+        bocd_alarm_mask: bm,
+    }
+}
+
+/// Request-local Phase 4 tracking, AE shadow, and intra-session swap
+/// change-point state synchronized with `Engine::vit_scores` through
+/// [`Engine::clear_pad_vote_state`].
+#[derive(Clone, Debug)]
+struct Phase4ShadowState {
+    session_origin: Option<std::time::Instant>,
+    stream_epoch: u64,
+    one_euro: Option<irlume_core::tracking::OneEuroLandmarkSet>,
+    kalman: Option<irlume_core::tracking::KalmanStrobeTracker>,
+    ae_shadow: Option<irlume_core::ae_control::LogExposureSmithAe>,
+    swap_guard: irlume_core::changepoint::SwapChangePointGuard,
+    last_per_vote: Option<Phase4ShadowTelemetry>,
+    votes_seen: u32,
+    anchor_embedding_pose: Option<([f32; EMBED_DIM], [f64; 3])>,
+    last_tracker_gate: Option<irlume_core::tracking::KalmanGateStatus>,
+    last_tracker_mahalanobis_sq: Option<f64>,
+    last_tracker_speed_px_s: Option<f64>,
+    last_ae_status: Option<irlume_core::ae_control::AeStatus>,
+    last_swap_output: irlume_core::changepoint::SwapGuardOutput,
+}
+
+impl Default for Phase4ShadowState {
+    fn default() -> Self {
+        Self {
+            session_origin: None,
+            stream_epoch: 0,
+            one_euro: irlume_core::tracking::OneEuroLandmarkSet::new(
+                irlume_core::tracking::OneEuroConfig::default(),
+            ),
+            kalman: irlume_core::tracking::KalmanStrobeTracker::new(
+                irlume_core::tracking::KalmanTrackerConfig::default(),
+            ),
+            ae_shadow: irlume_core::ae_control::LogExposureSmithAe::new(
+                default_phase4_ae_config(),
+                PHASE4_AE_INIT_T_SEC,
+                PHASE4_AE_INIT_G_LINEAR,
+            ),
+            swap_guard: irlume_core::changepoint::SwapChangePointGuard::default_calibrated(),
+            last_per_vote: None,
+            votes_seen: 0,
+            anchor_embedding_pose: None,
+            last_tracker_gate: None,
+            last_tracker_mahalanobis_sq: None,
+            last_tracker_speed_px_s: None,
+            last_ae_status: None,
+            last_swap_output: empty_swap_guard_output(),
+        }
+    }
+}
+
+struct Phase4MaterializedRgb<'a> {
+    view: &'a align::RgbView<'a>,
+    det: &'a Detection,
+    chip: &'a [u8],
+    mesh_lm: Option<&'a [(f32, f32)]>,
+    ofiq: Option<&'a irlume_vision::quality::OfiqQualityMetrics>,
+    embedding: Option<&'a [f32; EMBED_DIM]>,
+}
+
+struct Phase4PairedArtifacts<'a> {
+    inputs: &'a Phase2DeferredInputs,
+    rad_result: Option<&'a irlume_vision::radiometry::LinearLockInResult>,
+    owned_ir_lin: Option<&'a [f32]>,
+    rgb_lin_luma: Option<&'a [f32]>,
+}
+
+struct Phase4MaterializedInputs<'a> {
+    forensics: Option<&'a irlume_vision::forensics::RgbForensicsReport>,
+    relight: Option<&'a irlume_vision::relight::ShRelightDiagnostics>,
+    emitter_off: Option<&'a irlume_vision::swap_guards::TightenedEmitterOffReport>,
+    cross_spectral_ngf: Option<f64>,
+    bayer_purple_excess: Option<f64>,
+    strobe_cov_slope: Option<f64>,
+    embedding: Option<&'a [f32; EMBED_DIM]>,
+    pose_3d: Option<irlume_vision::pnp::Pose3D>,
+}
+
+impl Phase4ShadowState {
+    fn reset(&mut self) {
+        self.session_origin = None;
+        self.stream_epoch = self.stream_epoch.wrapping_add(1);
+        if let Some(ref mut oe) = self.one_euro {
+            oe.reset();
+        }
+        if let Some(ref mut kf) = self.kalman {
+            kf.reset();
+        }
+        if let Some(ref mut ae) = self.ae_shadow {
+            let _ = ae.reset(PHASE4_AE_INIT_T_SEC, PHASE4_AE_INIT_G_LINEAR);
+        }
+        self.swap_guard.reset();
+        self.last_per_vote = None;
+        self.votes_seen = 0;
+        self.anchor_embedding_pose = None;
+        self.last_tracker_gate = None;
+        self.last_tracker_mahalanobis_sq = None;
+        self.last_tracker_speed_px_s = None;
+        self.last_ae_status = None;
+        self.last_swap_output = empty_swap_guard_output();
+    }
+
+    #[cfg(test)]
+    fn votes_seen(&self) -> u32 {
+        self.votes_seen
+    }
+
+    fn snapshot(&self) -> Option<Phase4ShadowTelemetry> {
+        if self.votes_seen == 0 {
+            None
+        } else {
+            self.last_per_vote
+        }
+    }
+
+    /// Stage A lightweight per-vote shadow update (`< 0.08 ms/vote`, zero
+    /// `FaceMesh`, zero full-frame demodulation).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stage A per-vote hook binds capture timestamp, RGB frame slice, detection, luma fallback, and optional strobe slope explicitly"
+    )]
+    fn observe_per_vote(
+        &mut self,
+        captured: irlume_camera::CaptureWindow,
+        rgb_data: &[u8],
+        rgb_width: u32,
+        rgb_height: u32,
+        rgb_top: Option<&Detection>,
+        raw_rgb_face_brightness: Option<f32>,
+        strobe_cov_slope: Option<f64>,
+    ) {
+        use irlume_core::ae_control::AeMeasurement;
+        use irlume_core::changepoint::SwapObservation;
+        use irlume_core::tracking::KalmanGateStatus;
+
+        let origin = *self.session_origin.get_or_insert(captured.end);
+        let ts_sec = captured.end.saturating_duration_since(origin).as_secs_f64();
+        self.votes_seen = self.votes_seen.saturating_add(1);
+
+        let mut tracker_d2: Option<f64> = None;
+        let mut tracker_swap_reset = false;
+        let mut face_speed: Option<f64> = None;
+
+        if let Some(det) = rgb_top {
+            if let Some(ref mut oe) = self.one_euro {
+                let _ = oe.update(det.landmarks, ts_sec, self.stream_epoch, false);
+            }
+            let bw = f64::from(det.bbox[2]) - f64::from(det.bbox[0]);
+            let bh = f64::from(det.bbox[3]) - f64::from(det.bbox[1]);
+            if bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0 {
+                let cx = 0.5 * (f64::from(det.bbox[0]) + f64::from(det.bbox[2]));
+                let cy = 0.5 * (f64::from(det.bbox[1]) + f64::from(det.bbox[3]));
+                let scale_px = (bw * bh).sqrt();
+                if let Some(ref mut kf) = self.kalman {
+                    if let Some(pred) = kf.update_and_predict(
+                        cx,
+                        cy,
+                        scale_px,
+                        ts_sec,
+                        self.stream_epoch,
+                        false,
+                        PHASE4_KALMAN_AHEAD_SEC,
+                    ) {
+                        self.last_tracker_gate = Some(pred.gate_status);
+                        self.last_tracker_mahalanobis_sq = Some(pred.mahalanobis_sq);
+                        self.last_tracker_speed_px_s = Some(pred.speed_px_per_sec);
+                        face_speed = Some(pred.speed_px_per_sec);
+                        tracker_swap_reset = pred.gate_status == KalmanGateStatus::TrackSwapReset;
+                        if matches!(
+                            pred.gate_status,
+                            KalmanGateStatus::Nominal
+                                | KalmanGateStatus::SoftInflated
+                                | KalmanGateStatus::TrackerInnovationSpike
+                                | KalmanGateStatus::TrackSwapReset
+                        ) {
+                            tracker_d2 = Some(pred.mahalanobis_sq);
+                        }
+                    }
+                }
+            }
+
+            let ae_stats = phase4_rgb_roi_ae_stats(rgb_data, rgb_width, rgb_height, &det.bbox)
+                .or_else(|| {
+                    let b = raw_rgb_face_brightness?;
+                    if !b.is_finite() {
+                        return None;
+                    }
+                    let code = b.clamp(0.0, 255.0).round() as u8;
+                    let lin = f64::from(phase4_srgb_lut().lookup(code));
+                    lin.is_finite().then_some((lin, 0.0, 0.0))
+                });
+            if let Some((roi_linear_median, saturated_frac, dark_crushed_frac)) = ae_stats {
+                if let Some(ref mut ae) = self.ae_shadow {
+                    let cmd = ae.step(AeMeasurement {
+                        roi_linear_median,
+                        saturated_frac,
+                        dark_crushed_frac,
+                        face_speed_px_per_sec: face_speed,
+                    });
+                    self.last_ae_status = Some(cmd.status);
+                }
+            }
+        }
+
+        if tracker_d2.is_some() || tracker_swap_reset || strobe_cov_slope.is_some() {
+            self.last_swap_output = self.swap_guard.observe(SwapObservation {
+                pose_comp_anchor_id_dev: None,
+                cross_spectral_ngf: None,
+                tracker_mahalanobis_sq: tracker_d2,
+                tracker_swap_reset,
+                strobe_cov_slope,
+            });
+        }
+
+        self.last_per_vote = Some(Phase4ShadowTelemetry {
+            bg_available: false,
+            moire_peak_excess_face: None,
+            delta_moire_peak_excess: None,
+            delta_spectral_slope: None,
+            chroma_to_luma_ratio: None,
+            skin_chroma_eff_rank: None,
+            blue_shadow_ratio: None,
+            specular_frac_face: None,
+            face_sigma_flat: None,
+            effective_sensor_sigma: None,
+            pad_vit_tier: None,
+            pad_vit_reliability_w: None,
+            relight_status: None,
+            sh_lateral_ratio: None,
+            relight_beta: None,
+            emitter_off_verdict: None,
+            cross_spectral_ngf: None,
+            bayer_purple_excess: None,
+            tracker_gate: self.last_tracker_gate,
+            tracker_mahalanobis_sq: self.last_tracker_mahalanobis_sq,
+            tracker_speed_px_s: self.last_tracker_speed_px_s,
+            ae_shadow_status: self.last_ae_status,
+            swap_alert: self.last_swap_output.alert,
+            swap_max_cusum: self.last_swap_output.max_cusum_stat,
+            swap_max_bocd_lag1: self.last_swap_output.max_bocd_lag1_prob,
+        });
+    }
+
+    fn observe_embedding_anchor(
+        &mut self,
+        embedding: &[f32; EMBED_DIM],
+        pose_3d: Option<irlume_vision::pnp::Pose3D>,
+    ) -> Option<f64> {
+        let mut norm_sq = 0.0_f64;
+        for &v in embedding {
+            if !v.is_finite() {
+                return None;
+            }
+            let vf = f64::from(v);
+            norm_sq += vf * vf;
+        }
+        if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+            return None;
+        }
+        let pose_deg = match pose_3d {
+            Some(p)
+                if p.yaw_deg.is_finite() && p.pitch_deg.is_finite() && p.roll_deg.is_finite() =>
+            {
+                [
+                    f64::from(p.yaw_deg),
+                    f64::from(p.pitch_deg),
+                    f64::from(p.roll_deg),
+                ]
+            }
+            _ => [0.0, 0.0, 0.0],
+        };
+        match self.anchor_embedding_pose {
+            None => {
+                self.anchor_embedding_pose = Some((*embedding, pose_deg));
+                None
+            }
+            Some((anchor_emb, anchor_pose)) => {
+                let mut dot = 0.0_f64;
+                let mut anchor_norm_sq = 0.0_f64;
+                for (&a, &b) in embedding.iter().zip(anchor_emb.iter()) {
+                    let af = f64::from(a);
+                    let bf = f64::from(b);
+                    dot += af * bf;
+                    anchor_norm_sq += bf * bf;
+                }
+                let denom = (norm_sq * anchor_norm_sq).sqrt();
+                if !denom.is_finite() || denom <= 1e-12 {
+                    return None;
+                }
+                let cos = (dot / denom).clamp(-1.0, 1.0);
+                irlume_core::changepoint::pose_compensated_anchor_id_dev(
+                    cos,
+                    pose_deg[0] - anchor_pose[0],
+                    pose_deg[1] - anchor_pose[1],
+                    pose_deg[2] - anchor_pose[2],
+                    PHASE4_POSE_COMP_BETA_PER_DEG,
+                )
+            }
+        }
+    }
+
+    fn merge_materialized(
+        &mut self,
+        inputs: Phase4MaterializedInputs<'_>,
+    ) -> Phase4ShadowTelemetry {
+        use irlume_core::changepoint::SwapObservation;
+        use irlume_core::tracking::KalmanGateStatus;
+
+        let ch0 = inputs
+            .embedding
+            .and_then(|emb| self.observe_embedding_anchor(emb, inputs.pose_3d));
+        let tracker_swap_reset = self.last_tracker_gate == Some(KalmanGateStatus::TrackSwapReset);
+        if ch0.is_some() || inputs.cross_spectral_ngf.is_some() || inputs.strobe_cov_slope.is_some()
+        {
+            let stage_b_out = self.swap_guard.observe(SwapObservation {
+                pose_comp_anchor_id_dev: ch0,
+                cross_spectral_ngf: inputs.cross_spectral_ngf,
+                tracker_mahalanobis_sq: None,
+                tracker_swap_reset,
+                strobe_cov_slope: inputs.strobe_cov_slope,
+            });
+            self.last_swap_output = combine_same_vote_swap_outputs(
+                self.last_swap_output,
+                stage_b_out,
+                tracker_swap_reset,
+            );
+        }
+
+        let noise = inputs.forensics.and_then(|f| f.noise);
+        let tel = Phase4ShadowTelemetry {
+            bg_available: inputs.forensics.is_some_and(|f| f.bg_available),
+            moire_peak_excess_face: inputs.forensics.and_then(|f| f.moire_peak_excess_face),
+            delta_moire_peak_excess: inputs.forensics.and_then(|f| f.delta_moire_peak_excess),
+            delta_spectral_slope: inputs.forensics.and_then(|f| f.delta_spectral_slope),
+            chroma_to_luma_ratio: inputs.forensics.and_then(|f| f.chroma_to_luma_ratio),
+            skin_chroma_eff_rank: inputs.forensics.and_then(|f| f.skin_chroma_eff_rank),
+            blue_shadow_ratio: inputs.forensics.and_then(|f| f.blue_shadow_ratio),
+            specular_frac_face: inputs.forensics.map(|f| f.specular_frac_face),
+            face_sigma_flat: noise.map(|n| n.face_sigma_flat),
+            effective_sensor_sigma: noise.map(|n| n.effective_sensor_sigma),
+            pad_vit_tier: noise.map(|n| n.pad_vit_tier),
+            pad_vit_reliability_w: noise.map(|n| n.pad_vit_reliability_w),
+            relight_status: inputs.relight.map(|r| r.status),
+            sh_lateral_ratio: inputs.relight.map(|r| r.sh_lateral_ratio),
+            relight_beta: inputs.relight.map(|r| r.applied_beta),
+            emitter_off_verdict: inputs.emitter_off.map(|e| e.verdict),
+            cross_spectral_ngf: inputs.cross_spectral_ngf,
+            bayer_purple_excess: inputs.bayer_purple_excess,
+            tracker_gate: self.last_tracker_gate,
+            tracker_mahalanobis_sq: self.last_tracker_mahalanobis_sq,
+            tracker_speed_px_s: self.last_tracker_speed_px_s,
+            ae_shadow_status: self.last_ae_status,
+            swap_alert: self.last_swap_output.alert,
+            swap_max_cusum: self.last_swap_output.max_cusum_stat,
+            swap_max_bocd_lag1: self.last_swap_output.max_bocd_lag1_prob,
+        };
+        if self.votes_seen > 0 {
+            self.last_per_vote = Some(tel);
+        }
+        tel
+    }
+}
+
+/// Returns `true` when Phase 4 in-memory shadow telemetry is enabled via
+/// `IRLUME_PHASE4_SHADOW_TELEMETRY` (`1`, `true`, `yes`, or `on`,
+/// case-insensitive; disabled by default).
+#[must_use]
+pub fn phase4_shadow_telemetry_enabled() -> bool {
+    std::env::var("IRLUME_PHASE4_SHADOW_TELEMETRY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 #[cfg_attr(test, derive(Clone))]
 struct Phase2DeferredInputs {
     ir_width: u32,
@@ -964,6 +1640,68 @@ pub fn format_phase3_telemetry_log(telemetry: &Phase3ShadowTelemetry) -> String 
         deny_v,
         fmt_phase3_opt_f64(telemetry.ctm_merged_log_e),
         u8::from(telemetry.ctm_alert),
+    )
+}
+
+fn fmt_phase4_f64(val: f64) -> String {
+    if !val.is_finite() {
+        if val.is_infinite() {
+            return if val.is_sign_negative() {
+                "-inf".into()
+            } else {
+                "+inf".into()
+            };
+        }
+        return "nan".into();
+    }
+    if val.abs() >= 1e5 {
+        format!("{val:.1e}")
+    } else {
+        format!("{val:.2}")
+    }
+}
+
+fn fmt_phase4_opt_f64(val: Option<f64>) -> String {
+    val.map_or_else(|| "n/a".into(), fmt_phase4_f64)
+}
+
+/// Formats a compact, `ADR-0008`-compliant debug log line for
+/// [`Phase4ShadowTelemetry`].
+///
+/// Always starts with `"phase4(shadow): "`, stays under 384 bytes, routes
+/// every enum strictly through `.log_tag()`, and never emits raw vectors,
+/// landmarks, usernames, profile names, or forbidden biometric measurement
+/// words (`embedding`, `similarity`, `cosine`, `match`, `score`).
+#[must_use]
+pub fn format_phase4_telemetry_log(telemetry: &Phase4ShadowTelemetry) -> String {
+    let tier = telemetry.pad_vit_tier.map_or("n/a", |t| t.log_tag());
+    let rl = telemetry.relight_status.map_or("n/a", |s| s.log_tag());
+    let eoff = telemetry.emitter_off_verdict.map_or("n/a", |v| v.log_tag());
+    let trk = telemetry.tracker_gate.map_or("n/a", |g| g.log_tag());
+    let ae = telemetry.ae_shadow_status.map_or("n/a", |s| s.log_tag());
+    format!(
+        "phase4(shadow): bg={} mr={} dmr={} cr={} rk={} sig={} tier={} w={} rl={} sh={} rb={} eoff={} ngf={} bp={} trk={} d2={} spd={} ae={} sw={} cu={} cp={}",
+        u8::from(telemetry.bg_available),
+        fmt_phase4_opt_f64(telemetry.moire_peak_excess_face),
+        fmt_phase4_opt_f64(telemetry.delta_moire_peak_excess),
+        fmt_phase4_opt_f64(telemetry.chroma_to_luma_ratio),
+        fmt_phase4_opt_f64(telemetry.skin_chroma_eff_rank),
+        fmt_phase4_opt_f64(telemetry.effective_sensor_sigma),
+        tier,
+        fmt_phase4_opt_f64(telemetry.pad_vit_reliability_w),
+        rl,
+        fmt_phase4_opt_f64(telemetry.sh_lateral_ratio),
+        fmt_phase4_opt_f64(telemetry.relight_beta),
+        eoff,
+        fmt_phase4_opt_f64(telemetry.cross_spectral_ngf),
+        fmt_phase4_opt_f64(telemetry.bayer_purple_excess),
+        trk,
+        fmt_phase4_opt_f64(telemetry.tracker_mahalanobis_sq),
+        fmt_phase4_opt_f64(telemetry.tracker_speed_px_s),
+        ae,
+        telemetry.swap_alert.log_tag(),
+        fmt_phase4_f64(telemetry.swap_max_cusum),
+        fmt_phase4_f64(telemetry.swap_max_bocd_lag1),
     )
 }
 
@@ -1305,6 +2043,14 @@ fn linearize_rgb_luma(
     Some(out)
 }
 
+type Phase2ShadowWithArtifacts = (
+    Phase2ShadowTelemetry,
+    Option<irlume_vision::radiometry::LinearLockInResult>,
+    Option<Vec<f32>>,
+    Option<Vec<f32>>,
+);
+
+#[cfg(test)]
 fn compute_phase2_shadow_telemetry(
     rgb_view: &align::RgbView<'_>,
     rgb_det: &Detection,
@@ -1312,6 +2058,20 @@ fn compute_phase2_shadow_telemetry(
     pose_3d: Option<irlume_vision::pnp::Pose3D>,
     inputs: &Phase2DeferredInputs,
 ) -> Phase2ShadowTelemetry {
+    compute_phase2_shadow_telemetry_with_artifacts(
+        rgb_view, rgb_det, mesh_lm, pose_3d, inputs, false,
+    )
+    .0
+}
+
+fn compute_phase2_shadow_telemetry_with_artifacts(
+    rgb_view: &align::RgbView<'_>,
+    rgb_det: &Detection,
+    mesh_lm: Option<&[(f32, f32)]>,
+    pose_3d: Option<irlume_vision::pnp::Pose3D>,
+    inputs: &Phase2DeferredInputs,
+    retain_phase4_artifacts: bool,
+) -> Phase2ShadowWithArtifacts {
     use irlume_camera::frame_provenance::TimestampClock;
     use irlume_camera::RawIrPixelFormat;
     use irlume_vision::photometry::{
@@ -1459,6 +2219,33 @@ fn compute_phase2_shadow_telemetry(
 
     // Track 2.3 (dense Plane+Parallax) & Track 2.2 (near-field photometry + rho_rel).
     // Strictly reuse Phase 1's single RGB FaceMesh output; degrade cleanly to None when absent.
+    let ir_len = usize::try_from(inputs.ir_width)
+        .ok()
+        .and_then(|iw| usize::try_from(inputs.ir_height).ok()?.checked_mul(iw));
+    let mut owned_ir_lin: Option<Vec<f32>> = None;
+    let mut rgb_lin_luma: Option<Vec<f32>> = None;
+    let ensure_lin_buffers = |owned_ir: &mut Option<Vec<f32>>, rgb_l: &mut Option<Vec<f32>>| {
+        let has_rad_lit = rad_result
+            .as_ref()
+            .is_some_and(|r| ir_len.is_some_and(|n| r.lit_ref_linear.len() == n));
+        if !has_rad_lit && owned_ir.is_none() {
+            let raw_gate = inputs
+                .strobe_burst
+                .as_ref()
+                .and_then(|b| b.frames.get(b.gate_index))
+                .map(|f| f.pixels.as_slice())
+                .or(inputs.ir_gate_luma.as_deref());
+            *owned_ir = raw_gate.and_then(|px| {
+                ir_len
+                    .filter(|&n| px.len() == n)
+                    .map(|_| px.iter().map(|&v| ir_lut.lookup(v)).collect::<Vec<f32>>())
+            });
+        }
+        if rgb_l.is_none() {
+            *rgb_l = linearize_rgb_luma(rgb_view, &rgb_lut);
+        }
+    };
+
     let mut photometry = None;
     let mut cross_spectral = None;
     let mut stereo_relief = None;
@@ -1467,29 +2254,11 @@ fn compute_phase2_shadow_telemetry(
             align::estimate_similarity(&rgb_det.landmarks, &inputs.ir_landmarks)
         {
             let epipole = EpipoleDirection::UnitDir([1.0, 0.0]);
-            let ir_len = usize::try_from(inputs.ir_width)
-                .ok()
-                .and_then(|iw| usize::try_from(inputs.ir_height).ok()?.checked_mul(iw));
+            ensure_lin_buffers(&mut owned_ir_lin, &mut rgb_lin_luma);
             let rad_lit = rad_result
                 .as_ref()
                 .filter(|r| ir_len.is_some_and(|n| r.lit_ref_linear.len() == n))
                 .map(|r| r.lit_ref_linear.as_slice());
-            let owned_ir_lin = if rad_lit.is_none() {
-                let raw_gate = inputs
-                    .strobe_burst
-                    .as_ref()
-                    .and_then(|b| b.frames.get(b.gate_index))
-                    .map(|f| f.pixels.as_slice())
-                    .or(inputs.ir_gate_luma.as_deref());
-                raw_gate.and_then(|px| {
-                    ir_len
-                        .filter(|&n| px.len() == n)
-                        .map(|_| px.iter().map(|&v| ir_lut.lookup(v)).collect::<Vec<f32>>())
-                })
-            } else {
-                None
-            };
-            let rgb_lin_luma = linearize_rgb_luma(rgb_view, &rgb_lut);
             let ir_lin = rad_lit.or(owned_ir_lin.as_deref());
             let ngf_matches = match (rgb_lin_luma.as_deref(), ir_lin) {
                 (Some(rgb_l), Some(ir_l)) => extract_ngf_epipolar_matches(
@@ -1594,13 +2363,22 @@ fn compute_phase2_shadow_telemetry(
         }
     }
 
-    Phase2ShadowTelemetry {
-        radiometry: rad_result.map(|r| r.quality),
+    if retain_phase4_artifacts {
+        ensure_lin_buffers(&mut owned_ir_lin, &mut rgb_lin_luma);
+    }
+
+    let telemetry = Phase2ShadowTelemetry {
+        radiometry: rad_result.as_ref().map(|r| r.quality.clone()),
         photometry: photometry.as_ref().map(Phase2PhotometrySummary::from),
         cross_spectral,
         stereo_bulk_disparity_px,
         stereo_relief: stereo_relief.as_ref().map(Phase2StereoReliefSummary::from),
         flat_cross: inputs.flat_cross,
+    };
+    if retain_phase4_artifacts {
+        (telemetry, rad_result, owned_ir_lin, rgb_lin_luma)
+    } else {
+        (telemetry, None, None, None)
     }
 }
 
@@ -7438,6 +8216,8 @@ impl Engine {
             phase3_shadow_state: SequentialShadowState::default(),
             last_phase3_telemetry: None,
             phase3_drift_guardrail: None,
+            phase4_shadow_state: Phase4ShadowState::default(),
+            last_phase4_telemetry: None,
             pad_ir: None,
             gate: LivenessGate::new(),
             rgb_dev: irlume_camera::DEFAULT_RGB_DEVICE.into(),
@@ -8329,11 +9109,12 @@ impl Engine {
         }
     }
 
-    /// Reset the request-local ViT PAD vote ring and synchronized Phase 3
-    /// sequential shadow state together.
+    /// Reset the request-local ViT PAD vote ring and synchronized Phase 3 /
+    /// Phase 4 shadow state together.
     pub(crate) fn clear_pad_vote_state(&mut self) {
         self.vit_scores.clear();
         self.phase3_shadow_state.reset();
+        self.phase4_shadow_state.reset();
     }
 
     /// True when optional Phase 3 shadow telemetry is opted in and no live
@@ -8372,6 +9153,183 @@ impl Engine {
     #[must_use]
     pub fn last_phase3_telemetry(&self) -> Option<&Phase3ShadowTelemetry> {
         self.last_phase3_telemetry.as_ref()
+    }
+
+    /// Read-only accessor for the strictly in-memory Phase 4 shadow telemetry
+    /// computed on the most recent Vote-4 speculative or Vote-5 materialized
+    /// evaluation.
+    #[must_use]
+    pub fn last_phase4_telemetry(&self) -> Option<&Phase4ShadowTelemetry> {
+        self.last_phase4_telemetry.as_ref()
+    }
+
+    /// Evaluates Stage B materialized Phase 4 shadow telemetry (passive RGB
+    /// forensics, `#1155` dim-room noise routing, skin-only 9D SH relight
+    /// diagnostics with discarded relit chip, tightened emitter-OFF IR guard,
+    /// cross-spectral squared NGF consistency, and multi-channel swap guard
+    /// merge).
+    ///
+    /// Strictly in memory and read-only on live embeddings, verdicts, and
+    /// `PadVit` inputs.
+    fn evaluate_phase4_materialized_shadow(
+        &mut self,
+        rgb: &Phase4MaterializedRgb<'_>,
+        paired: Option<&Phase4PairedArtifacts<'_>>,
+    ) -> Phase4ShadowTelemetry {
+        let forensics = irlume_vision::forensics::analyze_rgb_forensics(
+            rgb.view.data,
+            rgb.view.width,
+            rgb.view.height,
+            &rgb.det.bbox,
+            &irlume_vision::forensics::RgbForensicsConfig::default(),
+        );
+        let pose_3d = rgb.ofiq.and_then(|q| q.pose_3d);
+        let relight_diag = match (rgb.mesh_lm, pose_3d.as_ref()) {
+            (Some(lm), Some(pose)) => {
+                let out = irlume_vision::relight::evaluate_and_relight_chip_sh9(
+                    rgb.view.data,
+                    rgb.view.width,
+                    rgb.view.height,
+                    rgb.chip,
+                    &rgb.det.landmarks,
+                    lm,
+                    pose,
+                    rgb.ofiq,
+                    forensics.as_ref().and_then(|r| r.bg_to_face_luma_ratio),
+                    forensics
+                        .as_ref()
+                        .and_then(|r| r.noise.map(|n| n.face_sigma_flat)),
+                    &irlume_vision::relight::ShRelightConfig::default(),
+                );
+                // Hard Relighting Firewall: strictly discard relit chip in
+                // PR 4A shadow path; never route to PadVit, forensics, or
+                // live embedding.
+                drop(out.relit_chip_rgb);
+                Some(out.diagnostics)
+            }
+            _ => None,
+        };
+
+        let mut emitter_off = None;
+        let mut cross_spectral_ngf = None;
+        let mut strobe_cov_slope = None;
+        let mut bayer_purple_excess = None;
+
+        if let Some(p) = paired {
+            let ir_len = usize::try_from(p.inputs.ir_width)
+                .ok()
+                .and_then(|iw| usize::try_from(p.inputs.ir_height).ok()?.checked_mul(iw));
+            if let Some(rad) = p.rad_result {
+                let rgb_on_ir = p.rgb_lin_luma.and_then(|rgb_l| {
+                    warp_rgb_linear_to_ir_bbox(
+                        rgb_l,
+                        (rgb.view.width, rgb.view.height),
+                        &rgb.det.landmarks,
+                        (p.inputs.ir_width, p.inputs.ir_height),
+                        &p.inputs.ir_bbox,
+                        &p.inputs.ir_landmarks,
+                    )
+                });
+                let report = irlume_vision::swap_guards::evaluate_tightened_emitter_off_guard(
+                    rad,
+                    &p.inputs.ir_bbox,
+                    Some((
+                        rgb.view.data,
+                        rgb.view.width,
+                        rgb.view.height,
+                        &rgb.det.bbox,
+                    )),
+                    rgb_on_ir.as_deref(),
+                );
+                bayer_purple_excess = report.bayer_purple_excess;
+                emitter_off = Some(report);
+                if rad.quality.abstain_reason.is_none() {
+                    let slope = f64::from(rad.quality.strobe_cov_slope);
+                    if slope.is_finite() {
+                        strobe_cov_slope = Some(slope);
+                    }
+                }
+            }
+
+            if let Some(rgb_l) = p.rgb_lin_luma {
+                let rad_pair = p
+                    .rad_result
+                    .filter(|r| {
+                        ir_len
+                            .is_some_and(|n| r.lit_ref_linear.len() == n && r.valid_mask.len() == n)
+                    })
+                    .map(|r| (r.lit_ref_linear.as_slice(), r.valid_mask.as_slice()));
+                let fallback_valid: Option<Vec<u8>> = if rad_pair.is_some() {
+                    None
+                } else if let (Some(ir_l), Some(n)) = (p.owned_ir_lin, ir_len) {
+                    if ir_l.len() == n {
+                        let raw_gate = p
+                            .inputs
+                            .strobe_burst
+                            .as_ref()
+                            .and_then(|b| b.frames.get(b.gate_index))
+                            .map(|f| f.pixels.as_slice())
+                            .or(p.inputs.ir_gate_luma.as_deref());
+                        let mask: Vec<u8> = match (raw_gate, p.inputs.ir_white_level) {
+                            (Some(raw), Some(wl)) if raw.len() == n => raw
+                                .iter()
+                                .zip(ir_l.iter())
+                                .map(|(&px, &lv)| u8::from(px < wl && lv.is_finite()))
+                                .collect(),
+                            _ => ir_l
+                                .iter()
+                                .map(|&lv| u8::from(lv.is_finite() && lv < 0.999))
+                                .collect(),
+                        };
+                        Some(mask)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let ir_slices: Option<(&[f32], &[u8])> = rad_pair.or_else(|| {
+                    let ir_l = p.owned_ir_lin?;
+                    let mask = fallback_valid.as_deref()?;
+                    Some((ir_l, mask))
+                });
+                if let Some((ir_l, ir_v)) = ir_slices {
+                    let ngf = irlume_vision::swap_guards::evaluate_cross_spectral_ngf_consistency(
+                        rgb_l,
+                        rgb.view.width,
+                        rgb.view.height,
+                        &rgb.det.landmarks,
+                        ir_l,
+                        ir_v,
+                        p.inputs.ir_width,
+                        p.inputs.ir_height,
+                        &p.inputs.ir_landmarks,
+                    );
+                    cross_spectral_ngf = ngf.squared_ngf;
+                }
+            }
+        }
+
+        if bayer_purple_excess.is_none() {
+            bayer_purple_excess = irlume_vision::swap_guards::compute_bayer_purple_excess(
+                rgb.view.data,
+                rgb.view.width,
+                rgb.view.height,
+                &rgb.det.bbox,
+            );
+        }
+
+        self.phase4_shadow_state
+            .merge_materialized(Phase4MaterializedInputs {
+                forensics: forensics.as_ref(),
+                relight: relight_diag.as_ref(),
+                emitter_off: emitter_off.as_ref(),
+                cross_spectral_ngf,
+                bayer_purple_excess,
+                strobe_cov_slope,
+                embedding: rgb.embedding,
+                pose_3d,
+            })
     }
 
     /// Attach or clear an optional in-memory cross-session 4-channel
@@ -8779,6 +9737,7 @@ impl Engine {
     /// already ran `FaceMesh`, or invokes `self.mesh` at most once when the
     /// box is valid, falling back to the canonical 5-point masks when
     /// unavailable or rejected.
+    #[cfg(test)]
     fn compute_rgb_ofiq_telemetry(
         &mut self,
         view: &align::RgbView<'_>,
@@ -9363,16 +10322,36 @@ impl Engine {
                     width: image.width,
                     height: image.height,
                 };
-                let (emb, norm) = self
-                    .emb
-                    .embed_tta_with_norm(&align::align_to_arcface(&view, &image.face.landmarks)?)?;
+                let rgb_chip = align::align_to_arcface(&view, &image.face.landmarks)?;
+                let (emb, norm) = self.emb.embed_tta_with_norm(&rgb_chip)?;
                 self.check_request_active()?;
                 if self.rgb_ofiq_eligible(&assessment) {
-                    assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
+                    let (ofiq, owned_mesh) = self.compute_rgb_ofiq_telemetry_with_mesh(
                         &view,
                         &image.face,
                         image.rescue_mesh.as_deref(),
                     );
+                    let mesh_lm = image.rescue_mesh.as_deref().or(owned_mesh.as_deref());
+                    assessment.ofiq_quality = ofiq;
+                    if phase4_shadow_telemetry_enabled() {
+                        let tel = self.evaluate_phase4_materialized_shadow(
+                            &Phase4MaterializedRgb {
+                                view: &view,
+                                det: &image.face,
+                                chip: &rgb_chip,
+                                mesh_lm,
+                                ofiq: assessment.ofiq_quality.as_ref(),
+                                embedding: Some(&emb),
+                            },
+                            None,
+                        );
+                        assessment.phase4_telemetry = Some(tel);
+                        self.last_phase4_telemetry = Some(tel);
+                        if irlume_common::dbglog::on() {
+                            let line = format_phase4_telemetry_log(&tel);
+                            irlume_common::dlog!("{line}");
+                        }
+                    }
                 }
                 (Some(emb), Some(norm))
             }
@@ -9545,6 +10524,17 @@ impl Engine {
             rgb_brightness,
         );
         let high_backlighting = guidance::is_rgb_backlit(rgb_backlight_contrast);
+        if phase4_shadow_telemetry_enabled() {
+            self.phase4_shadow_state.observe_per_vote(
+                captured,
+                &rgb_data,
+                rgb_width,
+                rgb_height,
+                rgb_top.as_ref(),
+                raw_rgb_face_brightness,
+                None,
+            );
+        }
         let assessment = Assessment {
             verdict,
             reason,
@@ -9573,6 +10563,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase4_telemetry: None,
         };
         Ok(DeferredAssessment {
             assessment,
@@ -10952,6 +11943,7 @@ impl Engine {
                     rgb_pre_norm: None,
                     ir_pre_norm: None,
                     phase3_telemetry: None,
+                    phase4_telemetry: None,
                 }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None, phase2_inputs: None });
             }
         };
@@ -10998,6 +11990,17 @@ impl Engine {
             .as_ref()
             .and_then(|f| rgb_luma_stats_opt(&rgb.data, rgb.width, rgb.height, &f.bbox))
             .map(|(mean, _)| mean);
+        if phase4_shadow_telemetry_enabled() {
+            self.phase4_shadow_state.observe_per_vote(
+                rgb.captured,
+                &rgb.data,
+                rgb.width,
+                rgb.height,
+                rgb_top.as_ref(),
+                raw_rgb_face_brightness,
+                None,
+            );
+        }
         let rgb_brightness = raw_rgb_face_brightness.unwrap_or(0.0);
         let rgb_sharpness = rgb_top.as_ref().map(|f| {
             irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
@@ -11434,6 +12437,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase4_telemetry: None,
         };
         if split_pair {
             operation.lease().validate().map_err(lease_unavailable)?;
@@ -11557,7 +12561,7 @@ impl Engine {
                     "[assessment-stage] embeddings: pair={}ms",
                     started.elapsed().as_millis()
                 );
-                Some(rgb_image)
+                Some((rgb_image, rgb_chip))
             }
             (rgb, ir) => {
                 let started = std::time::Instant::now();
@@ -11570,7 +12574,7 @@ impl Engine {
                         };
                         let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
                         let (emb, norm) = self.emb.embed_tta_with_norm(&chip)?;
-                        (Some(emb), Some(norm), Some(image))
+                        (Some(emb), Some(norm), Some((image, chip)))
                     }
                     None => (None, None, None),
                 };
@@ -11607,7 +12611,7 @@ impl Engine {
             }
         };
         if self.rgb_ofiq_eligible(&assessment) {
-            if let Some(rgb_image) = rgb_for_ofiq {
+            if let Some((rgb_image, rgb_chip)) = rgb_for_ofiq {
                 self.check_request_active()?;
                 let rgb_view = align::RgbView {
                     data: &rgb_image.data,
@@ -11622,20 +12626,55 @@ impl Engine {
                 let pose_3d = ofiq.as_ref().and_then(|q| q.pose_3d);
                 let mesh_lm = rgb_image.rescue_mesh.as_deref().or(owned_mesh.as_deref());
                 assessment.ofiq_quality = ofiq;
+                let phase4_on = phase4_shadow_telemetry_enabled();
+                let mut phase4_paired = None;
                 if let Some(inputs) = phase2_inputs {
-                    let telemetry = compute_phase2_shadow_telemetry(
-                        &rgb_view,
-                        &rgb_image.face,
-                        mesh_lm,
-                        pose_3d,
-                        &inputs,
-                    );
+                    let (telemetry, rad_result, owned_ir_lin, rgb_lin_luma) =
+                        compute_phase2_shadow_telemetry_with_artifacts(
+                            &rgb_view,
+                            &rgb_image.face,
+                            mesh_lm,
+                            pose_3d,
+                            &inputs,
+                            phase4_on,
+                        );
                     if irlume_common::dbglog::on() {
                         let line = format_phase2_telemetry_log(&telemetry);
                         irlume_common::dlog!("{line}");
                     }
                     assessment.phase2_telemetry = Some(telemetry);
-                    drop(inputs);
+                    if phase4_on {
+                        phase4_paired = Some((inputs, rad_result, owned_ir_lin, rgb_lin_luma));
+                    } else {
+                        drop(inputs);
+                    }
+                }
+                if phase4_on {
+                    let paired_ref = phase4_paired.as_ref().map(
+                        |(inputs, rad_result, owned_ir_lin, rgb_lin_luma)| Phase4PairedArtifacts {
+                            inputs,
+                            rad_result: rad_result.as_ref(),
+                            owned_ir_lin: owned_ir_lin.as_deref(),
+                            rgb_lin_luma: rgb_lin_luma.as_deref(),
+                        },
+                    );
+                    let tel = self.evaluate_phase4_materialized_shadow(
+                        &Phase4MaterializedRgb {
+                            view: &rgb_view,
+                            det: &rgb_image.face,
+                            chip: &rgb_chip,
+                            mesh_lm,
+                            ofiq: assessment.ofiq_quality.as_ref(),
+                            embedding: assessment.embedding.as_ref(),
+                        },
+                        paired_ref.as_ref(),
+                    );
+                    assessment.phase4_telemetry = Some(tel);
+                    self.last_phase4_telemetry = Some(tel);
+                    if irlume_common::dbglog::on() {
+                        let line = format_phase4_telemetry_log(&tel);
+                        irlume_common::dlog!("{line}");
+                    }
                 }
             }
         }
@@ -13838,6 +14877,16 @@ impl Engine {
                                         }
                                     }
                                 }
+                                if phase4_shadow_telemetry_enabled() {
+                                    if let Some(tel) = self.phase4_shadow_state.snapshot() {
+                                        assessment.phase4_telemetry = Some(tel);
+                                        self.last_phase4_telemetry = Some(tel);
+                                        if irlume_common::dbglog::on() {
+                                            let line = format_phase4_telemetry_log(&tel);
+                                            irlume_common::dlog!("{line}");
+                                        }
+                                    }
+                                }
                                 return Ok(PreparedPairAuthentication::Ready(Box::new(assessment)));
                             }
                             Err(err) => {
@@ -14029,6 +15078,11 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<Outcome> {
         self.last_phase3_telemetry = None;
+        self.last_phase4_telemetry = if phase4_shadow_telemetry_enabled() {
+            a.phase4_telemetry
+        } else {
+            None
+        };
         if let Some(refusal) = self.attempt_boundary_refusal(enr, &a) {
             return Ok(refusal);
         }
@@ -22336,6 +23390,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase4_telemetry: None,
         };
         (enr, a)
     }
@@ -26214,6 +27269,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase4_telemetry: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
         assert_eq!(facts.rgb_face, Some((0.25, 0.75)));
@@ -26285,6 +27341,7 @@ mod engine_tests {
                 rgb_pre_norm: None,
                 ir_pre_norm: None,
                 phase3_telemetry: None,
+                phase4_telemetry: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
         };
@@ -28836,6 +29893,969 @@ mod engine_tests {
                 tel.psda_ir_llr.is_some_and(f64::is_finite),
                 "zero-norm IR scan must be skipped without dropping profile gallery"
             );
+        }
+    }
+
+    #[test]
+    fn phase4_telemetry_log_obeys_adr_0008_across_all_enum_variants() {
+        use irlume_core::ae_control::AeStatus;
+        use irlume_core::changepoint::SwapAlert;
+        use irlume_core::tracking::KalmanGateStatus;
+        use irlume_vision::forensics::PadVitNoiseTier;
+        use irlume_vision::relight::RelightStatus;
+        use irlume_vision::swap_guards::EmitterOffVerdict;
+
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+
+        // Verify env-var opt-in parsing (default off, trimmed ASCII case-insensitive).
+        {
+            let _g = env_guard();
+            let _restore = RestoreEnv {
+                prev: std::env::var_os("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+            };
+            std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+            assert!(!phase4_shadow_telemetry_enabled());
+            for off_val in ["", "0", "false", "no", "off", "2"] {
+                std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", off_val);
+                assert!(
+                    !phase4_shadow_telemetry_enabled(),
+                    "expected false for {off_val:?}"
+                );
+            }
+            for on_val in ["1", "true", "TRUE", " yes ", "On"] {
+                std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", on_val);
+                assert!(
+                    phase4_shadow_telemetry_enabled(),
+                    "expected true for {on_val:?}"
+                );
+            }
+        }
+
+        let forbidden = ["embedding", "similarity", "cosine", "match", "score"];
+
+        let tiers = [
+            None,
+            Some(PadVitNoiseTier::Clean),
+            Some(PadVitNoiseTier::ElevatedAttenuate),
+            Some(PadVitNoiseTier::NoiseDominatedAbstain),
+        ];
+        let relights = [
+            None,
+            Some(RelightStatus::BypassedClean),
+            Some(RelightStatus::AppliedSoftBlend),
+            Some(RelightStatus::AbstainInsufficientSkinSupport),
+            Some(RelightStatus::AbstainDegenerateFit),
+            Some(RelightStatus::AbstainInvalidInput),
+        ];
+        let eoffs = [
+            None,
+            Some(EmitterOffVerdict::LiveConsistent),
+            Some(EmitterOffVerdict::DetectedEmissiveDisplay),
+            Some(EmitterOffVerdict::DetectedGlassReflectionSpoof),
+            Some(EmitterOffVerdict::AbstainSunlightWashoutLowSnr),
+            Some(EmitterOffVerdict::AbstainInsufficientSupport),
+        ];
+        let gates = [
+            None,
+            Some(KalmanGateStatus::Initialized),
+            Some(KalmanGateStatus::DropoutReset),
+            Some(KalmanGateStatus::Nominal),
+            Some(KalmanGateStatus::SoftInflated),
+            Some(KalmanGateStatus::TrackerInnovationSpike),
+            Some(KalmanGateStatus::TrackSwapReset),
+        ];
+        let aes = [
+            None,
+            Some(AeStatus::SettledDeadband),
+            Some(AeStatus::ConvergedQuantized),
+            Some(AeStatus::Tracking),
+            Some(AeStatus::CensoredSaturationBackoff),
+            Some(AeStatus::CensoredDarkBoost),
+            Some(AeStatus::ManualExposureIgnored),
+            Some(AeStatus::InvalidMeasurement),
+        ];
+        let swaps = [
+            SwapAlert::Stationary,
+            SwapAlert::SuspectedSingleChannel,
+            SwapAlert::ConfirmedSwapResetRequired,
+            SwapAlert::ChannelAnomaly,
+        ];
+
+        // Cover every variant across all 6 enums (plus None optional fields)
+        // and worst-case float values (huge/negative/NaN/Inf).
+        let float_modes: &[(bool, Option<f64>, f64)] = &[
+            (false, None, 0.0),
+            (true, Some(3.42), 0.45),
+            (true, Some(-99999.99), f64::MAX),
+            (true, Some(f64::MIN), f64::NEG_INFINITY),
+            (true, Some(f64::NAN), f64::INFINITY),
+        ];
+
+        let max_len = tiers
+            .len()
+            .max(relights.len())
+            .max(eoffs.len())
+            .max(gates.len())
+            .max(aes.len())
+            .max(swaps.len());
+
+        let mut checked = 0usize;
+        for &(bg, opt_v, req_v) in float_modes {
+            for idx in 0..max_len {
+                for &sw in &swaps {
+                    let tel = Phase4ShadowTelemetry {
+                        bg_available: bg,
+                        moire_peak_excess_face: opt_v,
+                        delta_moire_peak_excess: opt_v,
+                        delta_spectral_slope: opt_v,
+                        chroma_to_luma_ratio: opt_v,
+                        skin_chroma_eff_rank: opt_v,
+                        blue_shadow_ratio: opt_v,
+                        specular_frac_face: opt_v,
+                        face_sigma_flat: opt_v,
+                        effective_sensor_sigma: opt_v,
+                        pad_vit_tier: tiers[idx % tiers.len()],
+                        pad_vit_reliability_w: opt_v,
+                        relight_status: relights[idx % relights.len()],
+                        sh_lateral_ratio: opt_v,
+                        relight_beta: opt_v,
+                        emitter_off_verdict: eoffs[idx % eoffs.len()],
+                        cross_spectral_ngf: opt_v,
+                        bayer_purple_excess: opt_v,
+                        tracker_gate: gates[idx % gates.len()],
+                        tracker_mahalanobis_sq: opt_v,
+                        tracker_speed_px_s: opt_v,
+                        ae_shadow_status: aes[idx % aes.len()],
+                        swap_alert: sw,
+                        swap_max_cusum: req_v,
+                        swap_max_bocd_lag1: req_v,
+                    };
+                    let line = format_phase4_telemetry_log(&tel);
+                    assert!(
+                        line.starts_with("phase4(shadow): "),
+                        "missing prefix: {line}"
+                    );
+                    assert!(
+                        line.len() < 384,
+                        "log line exceeded 384 bytes ({}): {line}",
+                        line.len()
+                    );
+                    assert!(line.is_ascii(), "non-ASCII log line: {line}");
+                    let lower = line.to_ascii_lowercase();
+                    for word in forbidden {
+                        assert!(
+                            !lower.contains(word),
+                            "ADR-0008 forbidden substring '{word}' in: {line}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 160);
+    }
+
+    #[test]
+    fn clear_pad_vote_state_resets_phase4_shadow_state_and_preserves_single_vit_clear() {
+        use irlume_core::tracking::KalmanGateStatus;
+
+        struct RestoreEngineState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            p3_state: SequentialShadowState,
+            p4_state: Phase4ShadowState,
+        }
+        impl Drop for RestoreEngineState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.p3_state);
+                self.engine.phase4_shadow_state = std::mem::take(&mut self.p4_state);
+            }
+        }
+
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_p3 = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let saved_p4 = std::mem::take(&mut s.engine.phase4_shadow_state);
+        let guard = RestoreEngineState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            p3_state: saved_p3,
+            p4_state: saved_p4,
+        };
+
+        let (w, h) = (160u32, 160u32);
+        let rgb = vec![128u8; (w * h * 3) as usize];
+        let det = Detection {
+            bbox: [40.0, 30.0, 120.0, 130.0],
+            score: 0.95,
+            landmarks: [
+                (64.0, 62.0),
+                (96.0, 62.0),
+                (80.0, 82.0),
+                (68.0, 102.0),
+                (92.0, 102.0),
+            ],
+        };
+        let t0 = std::time::Instant::now();
+        for i in 0..3u64 {
+            let ts = t0 + std::time::Duration::from_millis(i * 33);
+            let win = irlume_camera::CaptureWindow { start: ts, end: ts };
+            guard.engine.vit_scores.push(0.15);
+            guard.engine.phase3_shadow_state.observe_pad_vote(0.85);
+            guard.engine.phase4_shadow_state.observe_per_vote(
+                win,
+                &rgb,
+                w,
+                h,
+                Some(&det),
+                Some(128.0),
+                None,
+            );
+        }
+
+        assert_eq!(guard.engine.vit_scores.len(), 3);
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 3);
+        assert_eq!(guard.engine.phase4_shadow_state.votes_seen(), 3);
+        let before_reset = guard
+            .engine
+            .phase4_shadow_state
+            .snapshot()
+            .expect("per-vote snapshot populated after 3 votes");
+        assert_eq!(before_reset.tracker_gate, Some(KalmanGateStatus::Nominal));
+        assert!(before_reset.ae_shadow_status.is_some());
+
+        guard.engine.clear_pad_vote_state();
+
+        assert!(guard.engine.vit_scores.is_empty());
+        assert_eq!(guard.engine.phase3_shadow_state.frames_seen(), 0);
+        assert_eq!(guard.engine.phase4_shadow_state.votes_seen(), 0);
+        assert!(guard.engine.phase4_shadow_state.snapshot().is_none());
+
+        // Next observation after reset must re-initialize the Kalman tracker cleanly.
+        let ts_after = t0 + std::time::Duration::from_millis(120);
+        guard.engine.phase4_shadow_state.observe_per_vote(
+            irlume_camera::CaptureWindow {
+                start: ts_after,
+                end: ts_after,
+            },
+            &rgb,
+            w,
+            h,
+            Some(&det),
+            Some(128.0),
+            None,
+        );
+        assert_eq!(guard.engine.phase4_shadow_state.votes_seen(), 1);
+        let after_reset = guard
+            .engine
+            .phase4_shadow_state
+            .snapshot()
+            .expect("fresh snapshot after reset");
+        assert_eq!(
+            after_reset.tracker_gate,
+            Some(KalmanGateStatus::Initialized)
+        );
+
+        // Source-shape invariants: single raw vit_scores.clear(), exact
+        // rgb_ofiq_eligible count == 2, and zero compute_rgb_ofiq_telemetry in
+        // assess_rgb_only_view_deferred_with_half.
+        let lib_src = include_str!("lib.rs");
+        let lib_prod = lib_src
+            .split("\nmod tests {")
+            .next()
+            .expect("lib.rs production section");
+        let managed_prod = include_str!("managed_pad.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("managed_pad.rs production section");
+        let grouped_prod = include_str!("grouped_auth.rs");
+        let split_prod = include_str!("split_runtime.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("split_runtime.rs production section");
+        let req_prod = include_str!("request_preparation.rs");
+
+        let raw_counts = [
+            ("lib.rs", lib_prod.matches("vit_scores.clear()").count()),
+            (
+                "managed_pad.rs",
+                managed_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "grouped_auth.rs",
+                grouped_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "split_runtime.rs",
+                split_prod.matches("vit_scores.clear()").count(),
+            ),
+            (
+                "request_preparation.rs",
+                req_prod.matches("vit_scores.clear()").count(),
+            ),
+        ];
+        assert_eq!(
+            raw_counts.iter().map(|(_, c)| *c).sum::<usize>(),
+            1,
+            "single raw vit_scores.clear() violated: {raw_counts:?}"
+        );
+        assert_eq!(
+            lib_prod
+                .matches("self.rgb_ofiq_eligible(&assessment)")
+                .count(),
+            2
+        );
+        let def_start = lib_prod
+            .find("\n    fn assess_rgb_only_view_deferred_with_half(")
+            .expect("assess_rgb_only_view_deferred_with_half");
+        let def_end = lib_prod[def_start..]
+            .find("\n    /// Assess one pair")
+            .map(|o| def_start + o)
+            .expect("end of assess_rgb_only_view_deferred_with_half");
+        let def_body = &lib_prod[def_start..def_end];
+        assert!(!def_body.contains("compute_rgb_ofiq_telemetry"));
+        assert!(def_body.contains("phase4_shadow_state.observe_per_vote("));
+
+        let pair_start = lib_prod
+            .find("\n    fn assess_pair_with_guidance(")
+            .expect("assess_pair_with_guidance");
+        let pair_end = lib_prod[pair_start..]
+            .find("\n    fn materialize_pair_identity(")
+            .map(|o| pair_start + o)
+            .expect("materialize_pair_identity follows assess_pair_with_guidance");
+        let pair_body = &lib_prod[pair_start..pair_end];
+        assert!(!pair_body.contains("compute_rgb_ofiq_telemetry"));
+        assert!(pair_body.contains("phase4_shadow_state.observe_per_vote("));
+    }
+
+    #[test]
+    fn phase4_two_stage_shadow_updates_across_votes_speculative_ready_and_materialized_without_altering_verdicts(
+    ) {
+        use irlume_core::changepoint::SwapAlert;
+        use irlume_core::tracking::KalmanGateStatus;
+
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        struct RestoreEngineState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            p3_state: SequentialShadowState,
+            p4_state: Phase4ShadowState,
+            last_p4: Option<Phase4ShadowTelemetry>,
+            ir_available: bool,
+        }
+        impl Drop for RestoreEngineState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.p3_state);
+                self.engine.phase4_shadow_state = std::mem::take(&mut self.p4_state);
+                self.engine.last_phase4_telemetry = self.last_p4;
+                self.engine.ir_available = self.ir_available;
+            }
+        }
+        #[derive(Default)]
+        struct TraceRecorder(std::sync::Mutex<Vec<irlume_common::diagnostics::TraceEventKind>>);
+        impl irlume_common::diagnostics::DiagnosticSink for TraceRecorder {
+            fn emit_trace(&self, kind: irlume_common::diagnostics::TraceEventKind) {
+                self.0.lock().expect("trace lock").push(kind);
+            }
+        }
+
+        let _g = env_guard();
+        let _env_restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+        };
+        std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_p3 = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let saved_p4 = std::mem::take(&mut s.engine.phase4_shadow_state);
+        let saved_last_p4 = s.engine.last_phase4_telemetry.take();
+        let saved_ir = s.engine.ir_available;
+        let guard = RestoreEngineState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            p3_state: saved_p3,
+            p4_state: saved_p4,
+            last_p4: saved_last_p4,
+            ir_available: saved_ir,
+        };
+        guard.engine.ir_available = true;
+
+        // Build a 240x240 paired scene (face interior >= 64x80, left/right flanks
+        // >= 54px wide so native FFT moire, delta moire, dim-room noise, 9D SH
+        // relight, emitter-OFF guard, and 5-pt squared NGF all have full support).
+        let base_scene = synthetic_phase2_paired_scene();
+        let (w, h) = (240u32, 240u32);
+        let pad_x = (w - base_scene.width) / 2;
+        let pad_y = (h - base_scene.height) / 2;
+        let shift_x = pad_x as f32;
+        let shift_y = pad_y as f32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut lit_pixels = vec![0u8; (w * h) as usize];
+        let mut dark_pixels = vec![0u8; (w * h) as usize];
+        let base_lit = &base_scene
+            .inputs
+            .strobe_burst
+            .as_ref()
+            .expect("burst")
+            .frames[0]
+            .pixels;
+        let base_dark = &base_scene
+            .inputs
+            .strobe_burst
+            .as_ref()
+            .expect("burst")
+            .frames[1]
+            .pixels;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let sx = x
+                    .saturating_sub(pad_x as usize)
+                    .min(base_scene.width as usize - 1);
+                let sy = y
+                    .saturating_sub(pad_y as usize)
+                    .min(base_scene.height as usize - 1);
+                let sidx = sy * base_scene.width as usize + sx;
+                let didx = y * w as usize + x;
+                rgb[didx * 3] = base_scene.rgb[sidx * 3];
+                rgb[didx * 3 + 1] = base_scene.rgb[sidx * 3 + 1];
+                rgb[didx * 3 + 2] = base_scene.rgb[sidx * 3 + 2];
+                lit_pixels[didx] = base_lit[sidx];
+                dark_pixels[didx] = base_dark[sidx];
+            }
+        }
+        let shifted_bbox = [
+            base_scene.det.bbox[0] + shift_x,
+            base_scene.det.bbox[1] + shift_y,
+            base_scene.det.bbox[2] + shift_x,
+            base_scene.det.bbox[3] + shift_y,
+        ];
+        let shifted_lm5 = base_scene
+            .det
+            .landmarks
+            .map(|(lx, ly)| (lx + shift_x, ly + shift_y));
+        let det = Detection {
+            bbox: shifted_bbox,
+            score: base_scene.det.score,
+            landmarks: shifted_lm5,
+        };
+        let mesh_lm: Vec<(f32, f32)> = base_scene
+            .mesh_lm
+            .iter()
+            .map(|&(lx, ly)| (lx + shift_x, ly + shift_y))
+            .collect();
+        let mut inputs = base_scene.inputs.clone();
+        inputs.ir_width = w;
+        inputs.ir_height = h;
+        inputs.ir_bbox = shifted_bbox;
+        inputs.ir_landmarks = shifted_lm5;
+        inputs.ir_raw_frame_snapshot = Some(irlume_camera::RawIrFrameSnapshot {
+            payload: lit_pixels.clone(),
+            pixel: irlume_camera::RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        });
+        if let Some(ref mut burst) = inputs.strobe_burst {
+            burst.frames[0].pixels = lit_pixels.clone();
+            burst.frames[1].pixels = dark_pixels;
+            burst.frames[2].pixels = lit_pixels.clone();
+        }
+        let mut gate_luma_only_inputs = inputs.clone();
+        gate_luma_only_inputs.strobe_burst = None;
+        gate_luma_only_inputs.ir_gate_luma = Some(lit_pixels);
+
+        // 1. Stage A: 5 per-vote calls to assess_rgb_only_view_deferred_with_half
+        // with shadow OFF vs ON must update tracker/AE/swap across Votes 1..5
+        // while keeping Verdict, Signals, and TraceEventKind stream bit-exact.
+        let t0 = std::time::Instant::now();
+        let run_stage_a = |engine: &mut Engine, enabled: bool| {
+            if enabled {
+                std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+            } else {
+                std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+            }
+            engine.clear_pad_vote_state();
+            let sink = TraceRecorder::default();
+            let mut last_verdict = None;
+            let mut last_signals = None;
+            for v in 0..5u64 {
+                let ts = t0 + std::time::Duration::from_millis(v * 33);
+                let cap = irlume_camera::CaptureWindow { start: ts, end: ts };
+                let half = Some(grouped_auth::RgbHalf {
+                    captured: cap,
+                    faces: Ok(vec![det.clone()]),
+                    vit: None,
+                });
+                let deferred = engine
+                    .assess_rgb_only_view_deferred_with_half(rgb.clone(), w, h, cap, half, &sink)
+                    .expect("deferred rgb vote");
+                assert!(
+                    deferred.assessment.ofiq_quality.is_none(),
+                    "Stage A must never invoke OFIQ/FaceMesh"
+                );
+                last_verdict = Some(deferred.assessment.verdict);
+                last_signals = Some(deferred.assessment.signals);
+            }
+            let traces = sink.0.lock().expect("traces").clone();
+            (
+                last_verdict.expect("verdict"),
+                last_signals.expect("signals"),
+                traces,
+                engine.phase4_shadow_state.votes_seen(),
+                engine.phase4_shadow_state.snapshot(),
+            )
+        };
+        let (off_v, off_sig, off_tr, off_votes, off_snap) = run_stage_a(guard.engine, false);
+        assert_eq!(off_votes, 0);
+        assert!(off_snap.is_none());
+
+        let (on_v, on_sig, on_tr, on_votes, on_snap) = run_stage_a(guard.engine, true);
+        assert_eq!(on_v, off_v);
+        assert_eq!(
+            on_sig
+                .rgb_face
+                .map(|b| (b.cx.to_bits(), b.cy.to_bits(), b.score.to_bits())),
+            off_sig
+                .rgb_face
+                .map(|b| (b.cx.to_bits(), b.cy.to_bits(), b.score.to_bits()))
+        );
+        assert_eq!(
+            on_sig.rgb_face_brightness.to_bits(),
+            off_sig.rgb_face_brightness.to_bits()
+        );
+        assert_eq!(
+            on_sig.rgb_moire_score.to_bits(),
+            off_sig.rgb_moire_score.to_bits()
+        );
+        assert_eq!(on_tr.len(), off_tr.len());
+        assert_eq!(on_votes, 5);
+        let stage_a_tel = on_snap.expect("Stage A snapshot populated after 5 votes");
+        assert_eq!(stage_a_tel.tracker_gate, Some(KalmanGateStatus::Nominal));
+        assert!(stage_a_tel
+            .tracker_mahalanobis_sq
+            .is_some_and(f64::is_finite));
+        assert!(stage_a_tel.tracker_speed_px_s.is_some_and(f64::is_finite));
+        assert!(stage_a_tel.ae_shadow_status.is_some());
+        assert_eq!(stage_a_tel.swap_alert, SwapAlert::Stationary);
+
+        // 2. Vote-4 speculative Ready consumption in
+        // prepare_pair_authentication_with_speculative with shadow ON vs OFF.
+        let make_base_v5 = || {
+            let (_, mut a) = pad_matching_fixture(0.15, false);
+            a.embedding = None;
+            a.ir_embedding = None;
+            a.ir_pad = PadEvidence::Score(0.10);
+            a.shipped_ir_fake = Some(0.10);
+            a.ir_center_edge_ratio = 1.30;
+            a.sequential_pair = false;
+            a.split_pair = false;
+            a
+        };
+        let (mut enr, _) = pad_matching_fixture(0.15, false);
+        let mut rgb_emb = [0.0f32; EMBED_DIM];
+        rgb_emb[0] = 1.0;
+        let mut ir_emb = vec![0.0f32; EMBED_DIM];
+        ir_emb[0] = 1.0;
+        enr.profiles[0].scans[0].embed_space = Some(guard.engine.embed_space.clone());
+        enr.profiles[0].scans[0].ir = Some(ir_emb.clone());
+        enr.profiles[0].scans[0].ir_space = Some(guard.engine.ir_space.clone());
+
+        let make_id_img = |with_mesh: bool| IdentityImage {
+            data: rgb.clone(),
+            width: w,
+            height: h,
+            face: det.clone(),
+            rescue_mesh: with_mesh.then(|| mesh_lm.clone()),
+        };
+        let v5_norm_box =
+            managed_pad::normalized_identity_bbox(&make_id_img(false)).expect("valid v5 bbox");
+
+        let make_spec_result = || managed_pad::SpeculativeIdentityResult {
+            rgb_norm_bbox: v5_norm_box,
+            ir_norm_bbox: v5_norm_box,
+            outcome: Ok((rgb_emb, ir_emb.clone())),
+            rgb_pre_norm: Some(19.5),
+            ir_pre_norm: Some(14.2),
+            elapsed_us: 4200,
+        };
+
+        // Speculative ON (reusing the 5 Stage A votes still in phase4_shadow_state):
+        std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+        guard.engine.vit_scores = vec![0.15; VIT_PAD_VOTE_N];
+        let mut stashed = None;
+        let spec_on_sink = TraceRecorder::default();
+        let PreparedPairAuthentication::Ready(spec_on) = guard
+            .engine
+            .prepare_pair_authentication_with_speculative(
+                DeferredAssessment {
+                    assessment: make_base_v5(),
+                    identity: (Some(make_id_img(false)), Some(make_id_img(false))),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                },
+                Some(1.10),
+                true,
+                &mut stashed,
+                Some(make_spec_result()),
+                &spec_on_sink,
+                |_, _| panic!("speculative Vote-4 path must not invoke Vote-5 materializer"),
+            )
+            .expect("speculative prepare ON")
+        else {
+            panic!("expected Ready on Vote-4 speculative ON");
+        };
+        assert!(spec_on.ofiq_quality.is_none());
+        assert!(spec_on.phase2_telemetry.is_none());
+        let spec_tel = spec_on
+            .phase4_telemetry
+            .expect("Vote-4 speculative Ready must attach Phase 4 Stage A telemetry");
+        assert_eq!(
+            guard.engine.last_phase4_telemetry().copied(),
+            Some(spec_tel)
+        );
+        assert_eq!(spec_tel.tracker_gate, Some(KalmanGateStatus::Nominal));
+        assert!(spec_tel.ae_shadow_status.is_some());
+
+        // Speculative OFF:
+        std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+        guard.engine.last_phase4_telemetry = None;
+        guard.engine.vit_scores = vec![0.15; VIT_PAD_VOTE_N];
+        let mut stashed_off = None;
+        let spec_off_sink = TraceRecorder::default();
+        let PreparedPairAuthentication::Ready(spec_off) = guard
+            .engine
+            .prepare_pair_authentication_with_speculative(
+                DeferredAssessment {
+                    assessment: make_base_v5(),
+                    identity: (Some(make_id_img(false)), Some(make_id_img(false))),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                },
+                Some(1.10),
+                true,
+                &mut stashed_off,
+                Some(make_spec_result()),
+                &spec_off_sink,
+                |_, _| panic!("speculative Vote-4 path must not invoke Vote-5 materializer"),
+            )
+            .expect("speculative prepare OFF")
+        else {
+            panic!("expected Ready on Vote-4 speculative OFF");
+        };
+        assert!(spec_off.phase4_telemetry.is_none());
+        assert!(guard.engine.last_phase4_telemetry().is_none());
+        assert_eq!(spec_on.verdict, spec_off.verdict);
+        assert_eq!(spec_on.embedding, spec_off.embedding);
+        assert_eq!(spec_on.ir_embedding, spec_off.ir_embedding);
+        assert_eq!(
+            *spec_on_sink.0.lock().expect("spec on traces"),
+            *spec_off_sink.0.lock().expect("spec off traces")
+        );
+
+        // 3. Stage B materialized Vote-5 evaluation (both RGB-only and paired
+        // RGB+IR with Phase2DeferredInputs) comparing shadow OFF vs ON:
+        struct MatSnapshot {
+            verdict: Verdict,
+            rgb_emb_bits: Option<[u32; EMBED_DIM]>,
+            ir_emb_bits: Option<Vec<u32>>,
+            phase2_telemetry: Option<Phase2ShadowTelemetry>,
+            phase4_telemetry: Option<Phase4ShadowTelemetry>,
+            outcome: Outcome,
+            mat_trace_count: usize,
+            auth_traces: Vec<irlume_common::diagnostics::TraceEventKind>,
+            last_phase4: Option<Phase4ShadowTelemetry>,
+        }
+        struct RestoreMesh<'a> {
+            engine: &'a mut Engine,
+            saved: Option<irlume_vision::FaceMesh>,
+        }
+        impl Drop for RestoreMesh<'_> {
+            fn drop(&mut self) {
+                if self.saved.is_some() {
+                    self.engine.mesh = self.saved.take();
+                }
+            }
+        }
+        for (label, with_ir, with_mesh) in [
+            ("rgb_only", false, true),
+            ("paired_with_mesh", true, true),
+            ("paired_5pt_no_mesh", true, false),
+        ] {
+            let run_mat = |engine: &mut Engine, enabled: bool| -> MatSnapshot {
+                let mesh_guard = RestoreMesh {
+                    saved: if with_mesh { None } else { engine.mesh.take() },
+                    engine,
+                };
+                if enabled {
+                    std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+                } else {
+                    std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+                }
+                mesh_guard.engine.clear_pad_vote_state();
+                mesh_guard.engine.last_phase4_telemetry = None;
+                mesh_guard.engine.vit_scores = vec![0.15; VIT_PAD_VOTE_N];
+                if enabled {
+                    // Seed Stage A state before Vote-5 materialization.
+                    for v in 0..3u64 {
+                        let ts = t0 + std::time::Duration::from_millis(v * 33);
+                        mesh_guard.engine.phase4_shadow_state.observe_per_vote(
+                            irlume_camera::CaptureWindow { start: ts, end: ts },
+                            &rgb,
+                            w,
+                            h,
+                            Some(&det),
+                            Some(128.0),
+                            None,
+                        );
+                    }
+                }
+                let mat_sink = TraceRecorder::default();
+                let ev = DeferredAssessment {
+                    assessment: make_base_v5(),
+                    identity: (
+                        Some(make_id_img(with_mesh)),
+                        with_ir.then(|| make_id_img(false)),
+                    ),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: with_ir.then(|| inputs.clone()),
+                };
+                let mat_a = mesh_guard
+                    .engine
+                    .materialize_pair_identity(ev, &mat_sink)
+                    .expect("materialize succeeds");
+                let verdict = mat_a.verdict;
+                let rgb_emb_bits = mat_a.embedding.map(|e| e.map(f32::to_bits));
+                let ir_emb_bits = mat_a
+                    .ir_embedding
+                    .as_ref()
+                    .map(|e| e.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                let phase2_telemetry = mat_a.phase2_telemetry.clone();
+                let phase4_telemetry = mat_a.phase4_telemetry;
+                let auth_sink = TraceRecorder::default();
+                let outcome = mesh_guard
+                    .engine
+                    .authenticate_qualified_assessment_inner(
+                        &enr,
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        mat_a,
+                        &auth_sink,
+                    )
+                    .expect("auth succeeds");
+                let last_phase4 = mesh_guard.engine.last_phase4_telemetry().copied();
+                let mat_trace_count = mat_sink.0.lock().expect("mat traces").len();
+                let auth_traces = auth_sink.0.lock().expect("auth traces").clone();
+                MatSnapshot {
+                    verdict,
+                    rgb_emb_bits,
+                    ir_emb_bits,
+                    phase2_telemetry,
+                    phase4_telemetry,
+                    outcome,
+                    mat_trace_count,
+                    auth_traces,
+                    last_phase4,
+                }
+            };
+
+            let off = run_mat(guard.engine, false);
+            assert!(off.phase4_telemetry.is_none(), "{label}: off must be None");
+            assert!(
+                off.last_phase4.is_none(),
+                "{label}: off last_phase4 must be None"
+            );
+
+            let on = run_mat(guard.engine, true);
+
+            // Bit-exact live assessment, embeddings, signals, outcome, and traces.
+            assert_eq!(on.verdict, off.verdict, "{label}: verdict parity");
+            assert_eq!(
+                on.rgb_emb_bits, off.rgb_emb_bits,
+                "{label}: rgb embedding bit-exact parity"
+            );
+            assert_eq!(
+                on.ir_emb_bits, off.ir_emb_bits,
+                "{label}: ir embedding bit-exact parity"
+            );
+            assert_eq!(
+                on.phase2_telemetry, off.phase2_telemetry,
+                "{label}: phase2_telemetry parity"
+            );
+            assert_eq!(
+                on.outcome.granted, off.outcome.granted,
+                "{label}: granted parity"
+            );
+            assert_eq!(on.outcome.live, off.outcome.live, "{label}: live parity");
+            assert_eq!(on.outcome.kind, off.outcome.kind, "{label}: kind parity");
+            assert_eq!(on.outcome.cause, off.outcome.cause, "{label}: cause parity");
+            assert_eq!(
+                on.outcome.score.to_bits(),
+                off.outcome.score.to_bits(),
+                "{label}: score bit-exact parity"
+            );
+            assert_eq!(
+                on.outcome.reason, off.outcome.reason,
+                "{label}: reason parity"
+            );
+            assert_eq!(
+                on.mat_trace_count, off.mat_trace_count,
+                "{label}: materialize trace count parity"
+            );
+            assert_eq!(
+                on.auth_traces, off.auth_traces,
+                "{label}: auth trace stream parity"
+            );
+
+            let tel = on
+                .phase4_telemetry
+                .expect("Stage B materialized telemetry populated");
+            assert_eq!(
+                on.last_phase4,
+                Some(tel),
+                "{label}: last_phase4_telemetry synced"
+            );
+            assert!(tel.bg_available, "{label}: 240x240 scene has bg flanks");
+            assert!(
+                tel.moire_peak_excess_face.is_some_and(f64::is_finite),
+                "{label}: moire_peak_excess_face populated"
+            );
+            assert!(
+                tel.delta_moire_peak_excess.is_some_and(f64::is_finite),
+                "{label}: delta_moire_peak_excess populated"
+            );
+            assert!(
+                tel.pad_vit_tier.is_some(),
+                "{label}: pad_vit_tier populated"
+            );
+            assert!(
+                tel.pad_vit_reliability_w.is_some_and(f64::is_finite),
+                "{label}: pad_vit_reliability_w populated"
+            );
+            if with_mesh {
+                assert!(
+                    tel.relight_status.is_some(),
+                    "{label}: relight_status populated when mesh present"
+                );
+            } else {
+                assert!(
+                    tel.relight_status.is_none(),
+                    "{label}: relight_status cleanly None without FaceMesh"
+                );
+            }
+            if with_ir {
+                assert!(
+                    tel.emitter_off_verdict.is_some(),
+                    "{label}: emitter_off_verdict populated on paired route"
+                );
+                assert!(
+                    tel.cross_spectral_ngf.is_some_and(f64::is_finite),
+                    "{label}: cross_spectral_ngf populated even without mesh"
+                );
+                assert!(
+                    tel.bayer_purple_excess.is_some_and(f64::is_finite),
+                    "{label}: bayer_purple_excess populated on paired route"
+                );
+            } else {
+                assert!(tel.emitter_off_verdict.is_none());
+                assert!(tel.cross_spectral_ngf.is_none());
+            }
+            assert_eq!(tel.tracker_gate, Some(KalmanGateStatus::Nominal));
+            assert!(tel.ae_shadow_status.is_some());
+            let log_line = format_phase4_telemetry_log(&tel);
+            assert!(log_line.starts_with("phase4(shadow): "));
+            assert!(log_line.len() < 384);
+        }
+
+        // 4. Fallback paired path without strobe_burst (ir_gate_luma only, no
+        // FaceMesh): 5-pt squared NGF must still evaluate via owned_ir_lin +
+        // non-saturated finite validity mask.
+        {
+            let mesh_guard = RestoreMesh {
+                saved: guard.engine.mesh.take(),
+                engine: guard.engine,
+            };
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+            mesh_guard.engine.clear_pad_vote_state();
+            mesh_guard.engine.vit_scores = vec![0.15; VIT_PAD_VOTE_N];
+            let mat_a = mesh_guard
+                .engine
+                .materialize_pair_identity(
+                    DeferredAssessment {
+                        assessment: make_base_v5(),
+                        identity: (Some(make_id_img(false)), Some(make_id_img(false))),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                        phase2_inputs: Some(gate_luma_only_inputs),
+                    },
+                    &(),
+                )
+                .expect("materialize gate-luma-only succeeds");
+            let tel = mat_a
+                .phase4_telemetry
+                .expect("gate-luma-only Phase 4 telemetry populated");
+            assert!(tel.emitter_off_verdict.is_none());
+            assert!(
+                tel.cross_spectral_ngf.is_some_and(f64::is_finite),
+                "5-pt squared NGF must evaluate on ir_gate_luma fallback without strobe_burst"
+            );
+            assert!(tel.bayer_purple_excess.is_some_and(f64::is_finite));
+        }
+
+        // 5. Multi-frame Channel 0 (session-anchored identity deviation):
+        // frame 1 anchors e_0; same identity stays Stationary; sustained
+        // orthogonal impostor triggers ConfirmedSwapResetRequired.
+        {
+            let mut st = Phase4ShadowState::default();
+            let mut emb_genuine = [0.0_f32; EMBED_DIM];
+            emb_genuine[0] = 1.0;
+            let mut emb_impostor = [0.0_f32; EMBED_DIM];
+            emb_impostor[1] = 1.0;
+            let make_mat = |st: &mut Phase4ShadowState, emb: &[f32; EMBED_DIM]| {
+                st.merge_materialized(Phase4MaterializedInputs {
+                    forensics: None,
+                    relight: None,
+                    emitter_off: None,
+                    cross_spectral_ngf: None,
+                    bayer_purple_excess: None,
+                    strobe_cov_slope: None,
+                    embedding: Some(emb),
+                    pose_3d: Some(base_scene.pose),
+                })
+            };
+            let t1 = make_mat(&mut st, &emb_genuine);
+            assert_eq!(t1.swap_alert, SwapAlert::Stationary);
+            let t2 = make_mat(&mut st, &emb_genuine);
+            assert_eq!(t2.swap_alert, SwapAlert::Stationary);
+            let _t3 = make_mat(&mut st, &emb_impostor);
+            let t4 = make_mat(&mut st, &emb_impostor);
+            assert_eq!(t4.swap_alert, SwapAlert::ConfirmedSwapResetRequired);
+            assert!(t4.swap_max_cusum > 0.0);
         }
     }
 

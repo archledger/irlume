@@ -70,12 +70,15 @@ pub struct FlatCrossSaturation {
     pub tight_bright_frac: f32,
     /// Fraction of evaluated eye-masked tight-face pixels forming a dark
     /// radius-2 flat-cross plateau (`p <= 0.25 * avg_face_luma`, `0.0..=1.0`).
+    /// Exposed as an independent diagnostic metric; does not gate
+    /// `tight_washout_flagged`.
     pub tight_dark_frac: f32,
     /// Fraction of evaluated eye-masked extended-ring pixels (inside
     /// `extended_rect` outside `tight_face`) forming a bright radius-2
     /// flat-cross plateau (`0.0..=1.0`).
     pub extended_bright_frac: f32,
-    /// Whether the dynamic area-ratio face washout threshold tripped.
+    /// Whether the dynamic area-ratio bright face washout threshold tripped
+    /// (`tight_bright_flat > extended_area * tight_ratio / 100.0`).
     pub tight_washout_flagged: bool,
     /// Whether the dynamic area-ratio extended-area backlight threshold tripped.
     pub extended_backlight_flagged: bool,
@@ -388,13 +391,11 @@ pub fn evaluate_oriented_flat_cross_saturation(
     } else {
         1.0
     };
-    let effective_tight = tight_bright_flat
-        + if tight_bright_flat > 0 {
-            tight_dark_flat
-        } else {
-            0
-        };
-    let tight_washout_flagged = (effective_tight as f64) > (extended_area * tight_ratio / 100.0);
+    // Count bright rail plateaus only: 850 nm hair, beards, and upper-bbox
+    // shadows naturally form 3%-22% dark flat-crosses on indoor NIR portraits
+    // and must never be unlocked into washout by trace smooth-skin bright
+    // flat-crosses (`tight_dark_frac` remains an independent diagnostic field).
+    let tight_washout_flagged = (tight_bright_flat as f64) > (extended_area * tight_ratio / 100.0);
     let extended_backlight_flagged =
         (extended_bright_flat as f64) > (extended_area * (2.0 - tight_ratio) / 100.0);
 
@@ -827,8 +828,9 @@ mod tests {
         assert!(got_near.tight_bright_frac > 0.70);
         assert!(got_near.tight_washout_flagged);
 
-        // Dark flat patches alone NEVER trip washout; paired with a small bright patch they
-        // contribute to effective_tight (matching core!0x180015960).
+        // Dark flat patches (hair, beards, upper-bbox shadows) must NEVER trip
+        // washout either alone or when paired with trace smooth-skin bright
+        // flat-crosses; `tight_dark_frac` stays visible as a diagnostic metric.
         let mut dark_only = textured_luma_u8(w, h);
         for y in 70..92 {
             for x in 36..84 {
@@ -845,21 +847,59 @@ mod tests {
         assert!(got_dark_only.tight_dark_frac > 0.10);
         assert!(!got_dark_only.tight_washout_flagged);
 
-        let mut dark_plus_bright = dark_only;
+        let mut dark_plus_trace_bright = dark_only.clone();
         for y in 20..26 {
             for x in 54..66 {
-                dark_plus_bright[y * w as usize + x] = 240;
+                dark_plus_trace_bright[y * w as usize + x] = 240;
             }
         }
-        let got_combo = evaluate_flat_cross_saturation(
-            &pack_snapshot(&dark_plus_bright, w, h, RawIrPixelFormat::Grey8, 0, 1),
+        let got_trace = evaluate_flat_cross_saturation(
+            &pack_snapshot(&dark_plus_trace_bright, w, h, RawIrPixelFormat::Grey8, 0, 1),
             &bbox,
             &lm,
         )
         .unwrap();
-        assert!(got_combo.tight_bright_frac > 0.0);
-        assert!(got_combo.tight_dark_frac > 0.10);
-        assert!(got_combo.tight_washout_flagged);
+        assert!(got_trace.tight_bright_frac > 0.0);
+        assert!(got_trace.tight_bright_frac < 0.01);
+        assert!(got_trace.tight_dark_frac > 0.10);
+        assert!(
+            !got_trace.tight_washout_flagged,
+            "trace bright flat-cross must not unlock dark hair/shadow plateaus into washout"
+        );
+
+        // Genuine bright rail washout (>= 5% bright plateau) paired with dark
+        // shadow still flags across 8-bit 255, limited-range YUYV 235, and 10-bit Grey16.
+        for &(fmt, rail_u8, scale) in &[
+            (RawIrPixelFormat::Grey8, 255u8, 1u16),
+            (RawIrPixelFormat::YuyvLuma, 235u8, 1u16),
+            (RawIrPixelFormat::Grey16, 255u8, 4u16),
+        ] {
+            let mut sun_washout: Vec<u8> = dark_only
+                .iter()
+                .map(|&p| p.min(rail_u8.saturating_sub(15)))
+                .collect();
+            for y in 16..34 {
+                for x in 34..86 {
+                    sun_washout[y * w as usize + x] = rail_u8;
+                }
+            }
+            let got_sun = evaluate_flat_cross_saturation(
+                &pack_snapshot(&sun_washout, w, h, fmt, 0, scale),
+                &bbox,
+                &lm,
+            )
+            .unwrap();
+            assert!(
+                got_sun.tight_bright_frac > 0.05,
+                "expected bright plateau > 5% for {fmt:?}, got {}",
+                got_sun.tight_bright_frac
+            );
+            assert!(got_sun.tight_dark_frac > 0.10);
+            assert!(
+                got_sun.tight_washout_flagged,
+                "genuine bright washout must flag for {fmt:?} (rail_u8={rail_u8}, scale={scale})"
+            );
+        }
 
         // Tiny frame (< 5x5), short buffer, bad stride, IOD < 8, Inf, huge coords,
         // inverted bbox, out-of-frame bbox, and border-only bbox all return None cleanly.

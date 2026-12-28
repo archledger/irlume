@@ -418,6 +418,106 @@ pub fn evaluate_oriented_flat_cross_saturation(
     })
 }
 
+/// Compute an upright binary mask (`1` = bright radius-2 flat-cross plateau,
+/// `0` = non-plateau or 2-pixel border) over a raw pre-decode IR snapshot.
+///
+/// Maps upright `(x, y)` coordinates back into raw sensor axes via `rotation`
+/// using the snapshot's native wire format and padded `stride_bytes`, averages
+/// luma over the unmasked `face_bbox` clamped to `[2..oriented_w-2, 2..oriented_h-2]`,
+/// and marks every interior pixel whose raw sample strictly exceeds
+/// `avg_face_luma` and matches all four radius-2 cardinal neighbors.
+///
+/// Returns `None` when `snapshot.pixel == RawIrPixelFormat::MjpgLuma`,
+/// `(oriented_w, oriented_h)` is smaller than `5x5` or disagrees with
+/// `rotation.oriented_dims(snapshot.width, snapshot.height)`, `snapshot.payload`
+/// or `snapshot.stride_bytes` is invalid, or `face_bbox` is non-finite,
+/// inverted, or contains zero interior pixels.
+#[must_use]
+pub fn compute_oriented_bright_plateau_mask(
+    snapshot: &RawIrFrameSnapshot,
+    rotation: SensorRotation,
+    oriented_w: u32,
+    oriented_h: u32,
+    face_bbox: &[f32; 4],
+) -> Option<Vec<u8>> {
+    if snapshot.pixel == RawIrPixelFormat::MjpgLuma || oriented_w < 5 || oriented_h < 5 {
+        return None;
+    }
+    if rotation.oriented_dims(snapshot.width, snapshot.height) != (oriented_w, oriented_h) {
+        return None;
+    }
+    if !face_bbox.iter().all(|v| v.is_finite())
+        || face_bbox[0] >= face_bbox[2]
+        || face_bbox[1] >= face_bbox[3]
+    {
+        return None;
+    }
+    let min_bytes = min_plane_bytes(
+        snapshot.pixel,
+        snapshot.width,
+        snapshot.height,
+        snapshot.stride_bytes,
+    )?;
+    if snapshot.payload.len() < min_bytes {
+        return None;
+    }
+    let w = usize::try_from(oriented_w).ok()?;
+    let h = usize::try_from(oriented_h).ok()?;
+    let len = w.checked_mul(h)?;
+    let max_x = isize::try_from(w - 2).ok()?;
+    let max_y = isize::try_from(h - 2).ok()?;
+    let fx0 = (face_bbox[0].floor() as isize).clamp(2, max_x) as usize;
+    let fy0 = (face_bbox[1].floor() as isize).clamp(2, max_y) as usize;
+    let fx1 = (face_bbox[2].ceil() as isize).clamp(2, max_x) as usize;
+    let fy1 = (face_bbox[3].ceil() as isize).clamp(2, max_y) as usize;
+    if fx1 <= fx0 || fy1 <= fy0 {
+        return None;
+    }
+    let sample = |x: usize, y: usize| -> u16 {
+        let (sx, sy) = match rotation {
+            SensorRotation::Deg0 => (x, y),
+            SensorRotation::Deg90 => (h - 1 - y, x),
+            SensorRotation::Deg180 => (w - 1 - x, h - 1 - y),
+            SensorRotation::Deg270 => (y, w - 1 - x),
+        };
+        sample_at(
+            &snapshot.payload,
+            snapshot.pixel,
+            snapshot.stride_bytes,
+            sx,
+            sy,
+        )
+    };
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in fy0..fy1 {
+        for x in fx0..fx1 {
+            sum += u64::from(sample(x, y));
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let avg_face_luma = sum as f64 / count as f64;
+    let mut mask = vec![0u8; len];
+    for y in 2..(h - 2) {
+        let row = y * w;
+        for x in 2..(w - 2) {
+            let p = sample(x, y);
+            if f64::from(p) > avg_face_luma
+                && p == sample(x - 2, y)
+                && p == sample(x + 2, y)
+                && p == sample(x, y - 2)
+                && p == sample(x, y + 2)
+            {
+                mask[row + x] = 1;
+            }
+        }
+    }
+    Some(mask)
+}
+
 /// Extract a validated [`RawIrFrameSnapshot`] for the single winning `best_i`
 /// burst frame, discarding all other buffered frames. Returns `None` when
 /// shadow capture is disabled, the format is compressed (`MjpgLuma`), or the
@@ -1071,5 +1171,170 @@ mod tests {
         assert!(after.evaluated > before.evaluated);
         assert!(after.tight_washout_flagged > before.tight_washout_flagged);
         assert!(after.extended_backlight_flagged > before.extended_backlight_flagged);
+    }
+
+    #[test]
+    fn oriented_bright_plateau_mask_matches_all_rotations_formats_and_padded_strides() {
+        use crate::sensor_mount::SensorRotation::{Deg0, Deg180, Deg270, Deg90};
+
+        let (w, h) = (220u32, 160u32);
+        let (bbox, _landmarks) = standard_face();
+        let mut upright = textured_luma_u8(w, h);
+        // Clipped limited-range forehead plateau inside face_bbox.
+        for y in 44..60 {
+            for x in 72..128 {
+                upright[y * w as usize + x] = 235;
+            }
+        }
+        // Isolated bright single-pixel spike inside face_bbox must not trip radius-2 plateau.
+        upright[100 * w as usize + 100] = 255;
+        // Flat bright strips along all four 2-pixel borders must stay 0 in the output mask.
+        for x in 0..w as usize {
+            for y in [0usize, 1, (h as usize) - 2, (h as usize) - 1] {
+                upright[y * w as usize + x] = 250;
+            }
+        }
+        for y in 0..h as usize {
+            for x in [0usize, 1, (w as usize) - 2, (w as usize) - 1] {
+                upright[y * w as usize + x] = 250;
+            }
+        }
+
+        let ref_snap = pack_snapshot(&upright, w, h, RawIrPixelFormat::Grey8, 0, 1);
+        let ref_mask = compute_oriented_bright_plateau_mask(&ref_snap, Deg0, w, h, &bbox)
+            .expect("Deg0 Grey8 reference plateau mask");
+        assert_eq!(ref_mask.len(), (w * h) as usize);
+
+        // Interior of forehead plateau (inset by radius-2 from [72..128, 44..60]) must be 1.
+        for y in 46..58 {
+            for x in 74..126 {
+                assert_eq!(
+                    ref_mask[y * w as usize + x],
+                    1,
+                    "expected plateau mask=1 at ({x}, {y})"
+                );
+            }
+        }
+        // Isolated bright spike must be 0.
+        assert_eq!(
+            ref_mask[100 * w as usize + 100],
+            0,
+            "isolated 8-bit spike at (100, 100) must not be flagged"
+        );
+        // Entire 2-pixel border band must be 0 even with flat bright border strips.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if x < 2 || x >= (w as usize) - 2 || y < 2 || y >= (h as usize) - 2 {
+                    assert_eq!(
+                        ref_mask[y * w as usize + x],
+                        0,
+                        "border pixel ({x}, {y}) must be 0"
+                    );
+                }
+            }
+        }
+
+        // Bit-identical masks across all uncompressed formats, padded strides, and 4 rotations.
+        for (rotation, inverse) in [
+            (Deg0, Deg0),
+            (Deg90, Deg270),
+            (Deg180, Deg180),
+            (Deg270, Deg90),
+        ] {
+            let (rw, rh, rotated_pixels) = inverse
+                .rotate_pixels(upright.clone(), w, h, 1)
+                .expect("inverse rotation");
+            for (pixel, pad, scale) in [
+                (RawIrPixelFormat::Grey8, 16usize, 1u16),
+                (RawIrPixelFormat::Nv12Luma, 24, 1),
+                (RawIrPixelFormat::YuyvLuma, 32, 1),
+                (RawIrPixelFormat::Grey16, 12, 4),
+            ] {
+                let snap = pack_snapshot(&rotated_pixels, rw, rh, pixel, pad, scale);
+                let got = compute_oriented_bright_plateau_mask(&snap, rotation, w, h, &bbox)
+                    .unwrap_or_else(|| {
+                        panic!("expected mask for {pixel:?} pad={pad} {rotation:?}")
+                    });
+                assert_eq!(
+                    got, ref_mask,
+                    "mask mismatch for {pixel:?} pad={pad} {rotation:?}"
+                );
+            }
+        }
+
+        // Explicit 16-bit 65000 isolated spike at upright (100, 100) stays 0 across rotations.
+        let mut spike16 = pack_snapshot(&upright, w, h, RawIrPixelFormat::Grey16, 12, 4);
+        let spike_off = 100 * spike16.stride_bytes + 2 * 100;
+        spike16.payload[spike_off..spike_off + 2].copy_from_slice(&65000u16.to_le_bytes());
+        let mask16 = compute_oriented_bright_plateau_mask(&spike16, Deg0, w, h, &bbox)
+            .expect("Grey16 65000 spike mask");
+        assert_eq!(mask16[100 * w as usize + 100], 0);
+        assert_eq!(mask16[52 * w as usize + 100], 1);
+
+        // Uniform constant frames (including all-255) return all-zero masks under strict pf > avg.
+        for constant in [0u8, 128, 255] {
+            let uniform = pack_snapshot(
+                &vec![constant; (w * h) as usize],
+                w,
+                h,
+                RawIrPixelFormat::Grey8,
+                0,
+                1,
+            );
+            assert_eq!(
+                compute_oriented_bright_plateau_mask(&uniform, Deg0, w, h, &bbox),
+                Some(vec![0u8; (w * h) as usize]),
+                "uniform frame {constant} must yield all-zero mask"
+            );
+        }
+
+        // Invalid inputs return None cleanly without panic.
+        let mjpg = pack_snapshot(&upright, w, h, RawIrPixelFormat::MjpgLuma, 0, 1);
+        assert!(compute_oriented_bright_plateau_mask(&mjpg, Deg0, w, h, &bbox).is_none());
+
+        // Mismatched oriented dimensions (wrong size or non-square rotation mismatch).
+        assert!(compute_oriented_bright_plateau_mask(&ref_snap, Deg0, w + 1, h, &bbox).is_none());
+        assert!(compute_oriented_bright_plateau_mask(&ref_snap, Deg0, w, h - 1, &bbox).is_none());
+        assert!(compute_oriented_bright_plateau_mask(&ref_snap, Deg90, w, h, &bbox).is_none());
+
+        // Smaller than 5x5.
+        let tiny = RawIrFrameSnapshot {
+            payload: vec![200u8; 16],
+            pixel: RawIrPixelFormat::Grey8,
+            width: 4,
+            height: 4,
+            stride_bytes: 4,
+        };
+        assert!(
+            compute_oriented_bright_plateau_mask(&tiny, Deg0, 4, 4, &[0.0, 0.0, 4.0, 4.0])
+                .is_none()
+        );
+
+        // Truncated payload and bad stride.
+        let mut short = ref_snap.clone();
+        short.payload.pop();
+        assert!(compute_oriented_bright_plateau_mask(&short, Deg0, w, h, &bbox).is_none());
+
+        let mut bad_stride = ref_snap.clone();
+        bad_stride.stride_bytes = (w as usize) - 1;
+        assert!(compute_oriented_bright_plateau_mask(&bad_stride, Deg0, w, h, &bbox).is_none());
+
+        // Non-finite, inverted, out-of-frame, and border-only face_bbox values.
+        for bad_bbox in [
+            [f32::NAN, 40.0, 140.0, 140.0],
+            [60.0, f32::INFINITY, 140.0, 140.0],
+            [60.0, 40.0, f32::NEG_INFINITY, 140.0],
+            [140.0, 40.0, 60.0, 140.0],
+            [60.0, 140.0, 140.0, 40.0],
+            [60.0, 40.0, 60.0, 140.0],
+            [0.0, 0.0, 2.0, 2.0],
+            [(w - 2) as f32, 0.0, w as f32, h as f32],
+            [300.0, 300.0, 360.0, 360.0],
+        ] {
+            assert!(
+                compute_oriented_bright_plateau_mask(&ref_snap, Deg0, w, h, &bad_bbox).is_none(),
+                "expected None for bad_bbox={bad_bbox:?}"
+            );
+        }
     }
 }

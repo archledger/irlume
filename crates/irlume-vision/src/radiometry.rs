@@ -9,8 +9,8 @@
 //! attested saturation ceilings and `Grey16` session-shift clamping without
 //! imposing a hard-coded `253` ceiling when `white_level` is absent, compensates
 //! exposure/ISO ratios (or same-phase-only multiplicative border drift),
-//! aligns same-phase `Lit -> Lit` frames via a bounded 2-level pyramid LK
-//! tracker, interpolates motion onto bracketed `Dark` frames, and demodulates
+//! aligns same-phase `Lit -> Lit` frames via a bounded 3-level ROI pyramid LK
+//! tracker (with 2-level fallback on tiny ROIs), interpolates motion onto bracketed `Dark` frames, and demodulates
 //! active radiance with `SinglePair`, `DetrendedTriplet`, or
 //! `DetrendedMultiCycle` kernels.
 
@@ -85,6 +85,7 @@ pub enum CodeRange {
 pub struct InverseCrfLut {
     lut: [f32; 256],
     black_pedestal: f32,
+    monotone_non_decreasing: bool,
 }
 
 impl InverseCrfLut {
@@ -126,9 +127,11 @@ impl InverseCrfLut {
             };
             *entry = linear as f32;
         }
+        let monotone_non_decreasing = lut.windows(2).all(|w| w[0] <= w[1]);
         Self {
             lut,
             black_pedestal,
+            monotone_non_decreasing,
         }
     }
 
@@ -375,16 +378,126 @@ pub fn warp_linear_affine_with_support(
         return None;
     }
 
+    let m = dst_to_src.m;
+    if m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        let mut out = vec![0.0_f32; len];
+        let mut out_valid = vec![0u8; len];
+        for (((o, ov), &s), &sv) in out
+            .iter_mut()
+            .zip(out_valid.iter_mut())
+            .zip(src.iter())
+            .zip(src_valid.iter())
+        {
+            if sv != 0 && s.is_finite() {
+                *o = s;
+                *ov = 1;
+            }
+        }
+        return Some((out, out_valid));
+    }
+
+    let mut out = vec![0.0_f32; len];
+    let mut out_valid = vec![0u8; len];
+    if m[0] == 1.0 && m[1] == 0.0 && m[3] == 0.0 && m[4] == 1.0 {
+        let dx = f64::from(m[2]);
+        let dy = f64::from(m[5]);
+        let Some(plan) = translation_plan(wu, hu, (0, 0, wu, hu), dx, dy) else {
+            return Some((out, out_valid));
+        };
+        let span = plan.xe - plan.xs;
+        let m_xs = (plan.xs as i64 + plan.ix) as usize;
+        let (w00, w10, w01, w11) = (plan.w00, plan.w10, plan.w01, plan.w11);
+        for y in plan.ys..plan.ye {
+            let my = (y as i64 + plan.iy) as usize;
+            let dst_row = y * wu + plan.xs;
+            let out_s = &mut out[dst_row..dst_row + span];
+            let ov_s = &mut out_valid[dst_row..dst_row + span];
+            let r0 = my * wu + m_xs;
+            if plan.fx == 0.0 && plan.fy == 0.0 {
+                let s0 = &src[r0..r0 + span];
+                let v0 = &src_valid[r0..r0 + span];
+                for col in 0..span {
+                    if v0[col] != 0 {
+                        let val = s0[col];
+                        if val.is_finite() {
+                            out_s[col] = val;
+                            ov_s[col] = 1;
+                        }
+                    }
+                }
+            } else if plan.fy == 0.0 {
+                let s0 = &src[r0..r0 + span + 1];
+                let v0 = &src_valid[r0..r0 + span + 1];
+                let omx = 1.0 - plan.fx;
+                let fx = plan.fx;
+                for col in 0..span {
+                    if v0[col] != 0 && v0[col + 1] != 0 {
+                        let p00 = f64::from(s0[col]);
+                        let p10 = f64::from(s0[col + 1]);
+                        if p00.is_finite() && p10.is_finite() {
+                            let val = (p00 * omx + p10 * fx) as f32;
+                            if val.is_finite() {
+                                out_s[col] = val;
+                                ov_s[col] = 1;
+                            }
+                        }
+                    }
+                }
+            } else if plan.fx == 0.0 {
+                let r1 = (my + 1) * wu + m_xs;
+                let s0 = &src[r0..r0 + span];
+                let s1 = &src[r1..r1 + span];
+                let v0 = &src_valid[r0..r0 + span];
+                let v1 = &src_valid[r1..r1 + span];
+                let omy = 1.0 - plan.fy;
+                let fy = plan.fy;
+                for col in 0..span {
+                    if v0[col] != 0 && v1[col] != 0 {
+                        let p00 = f64::from(s0[col]);
+                        let p01 = f64::from(s1[col]);
+                        if p00.is_finite() && p01.is_finite() {
+                            let val = (p00 * omy + p01 * fy) as f32;
+                            if val.is_finite() {
+                                out_s[col] = val;
+                                ov_s[col] = 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let r1 = (my + 1) * wu + m_xs;
+                let s0 = &src[r0..r0 + span + 1];
+                let s1 = &src[r1..r1 + span + 1];
+                let v0 = &src_valid[r0..r0 + span + 1];
+                let v1 = &src_valid[r1..r1 + span + 1];
+                for col in 0..span {
+                    if v0[col] != 0 && v0[col + 1] != 0 && v1[col] != 0 && v1[col + 1] != 0 {
+                        let p00 = f64::from(s0[col]);
+                        let p10 = f64::from(s0[col + 1]);
+                        let p01 = f64::from(s1[col]);
+                        let p11 = f64::from(s1[col + 1]);
+                        if p00.is_finite() && p10.is_finite() && p01.is_finite() && p11.is_finite()
+                        {
+                            let val = (w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11) as f32;
+                            if val.is_finite() {
+                                out_s[col] = val;
+                                ov_s[col] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some((out, out_valid));
+    }
+
     let max_x = f64::from(w - 1);
     let max_y = f64::from(h - 1);
     let wi = i64::from(w);
     let hi = i64::from(h);
-    let m = dst_to_src.m;
     let (m0, m1, m2) = (f64::from(m[0]), f64::from(m[1]), f64::from(m[2]));
     let (m3, m4, m5) = (f64::from(m[3]), f64::from(m[4]), f64::from(m[5]));
 
-    let mut out = vec![0.0_f32; len];
-    let mut out_valid = vec![0u8; len];
     for y in 0..hu {
         let yf = y as f64;
         let row = y * wu;
@@ -453,46 +566,101 @@ fn clamp_bbox_bounds(bbox: [f32; 4], w: u32, h: u32) -> Option<(usize, usize, us
     (x2 > x1 && y2 > y1).then_some((x1, y1, x2, y2))
 }
 
-fn sample_linear_if_valid(
-    img: &[f32],
-    valid: &[u8],
+#[derive(Clone, Copy)]
+struct TranslationPlan {
+    ix: i64,
+    iy: i64,
+    fx: f64,
+    fy: f64,
+    w00: f64,
+    w10: f64,
+    w01: f64,
+    w11: f64,
+    xs: usize,
+    xe: usize,
+    ys: usize,
+    ye: usize,
+}
+
+fn translation_plan(
     w: usize,
     h: usize,
-    sx: f64,
-    sy: f64,
-) -> Option<f64> {
-    if !sx.is_finite() || !sy.is_finite() || sx < 0.0 || sy < 0.0 {
+    roi: (usize, usize, usize, usize),
+    dx: f64,
+    dy: f64,
+) -> Option<TranslationPlan> {
+    if !dx.is_finite() || !dy.is_finite() || w == 0 || h == 0 {
         return None;
     }
-    let max_x = (w - 1) as f64;
-    let max_y = (h - 1) as f64;
-    if sx > max_x || sy > max_y {
+    if dx.abs() >= w as f64 || dy.abs() >= h as f64 {
         return None;
     }
-    let x0 = sx.floor() as usize;
-    let y0 = sy.floor() as usize;
-    let x1 = if x0 == w - 1 { x0 } else { x0 + 1 };
-    let y1 = if y0 == h - 1 { y0 } else { y0 + 1 };
-    let i00 = y0 * w + x0;
-    let i10 = y0 * w + x1;
-    let i01 = y1 * w + x0;
-    let i11 = y1 * w + x1;
-    if valid[i00] == 0 || valid[i10] == 0 || valid[i01] == 0 || valid[i11] == 0 {
+    let wi = w as i64;
+    let hi = h as i64;
+    let ix = dx.floor() as i64;
+    let iy = dy.floor() as i64;
+    let fx = dx - ix as f64;
+    let fy = dy - iy as f64;
+    let x_max_src = if fx == 0.0 { wi - 1 } else { wi - 2 };
+    let y_max_src = if fy == 0.0 { hi - 1 } else { hi - 2 };
+    let xs = (roi.0 as i64).max(-ix);
+    let xe = (roi.2 as i64).min(x_max_src + 1 - ix);
+    let ys = (roi.1 as i64).max(-iy);
+    let ye = (roi.3 as i64).min(y_max_src + 1 - iy);
+    if xe <= xs || ye <= ys || xs < 0 || ys < 0 {
         return None;
     }
-    let p00 = f64::from(img[i00]);
-    let p10 = f64::from(img[i10]);
-    let p01 = f64::from(img[i01]);
-    let p11 = f64::from(img[i11]);
-    if !(p00.is_finite() && p10.is_finite() && p01.is_finite() && p11.is_finite()) {
-        return None;
+    let omx = 1.0 - fx;
+    let omy = 1.0 - fy;
+    Some(TranslationPlan {
+        ix,
+        iy,
+        fx,
+        fy,
+        w00: omx * omy,
+        w10: fx * omy,
+        w01: omx * fy,
+        w11: fx * fy,
+        xs: xs as usize,
+        xe: xe as usize,
+        ys: ys as usize,
+        ye: ye as usize,
+    })
+}
+
+fn downsample_2x_rect(
+    img: &[f32],
+    valid: &[u8],
+    src_w: usize,
+    x0: usize,
+    y0: usize,
+    cw: usize,
+    ch: usize,
+) -> (Vec<f32>, Vec<u8>, usize, usize) {
+    let dw = cw / 2;
+    let dh = ch / 2;
+    let mut out = vec![0.0_f32; dw * dh];
+    let mut out_v = vec![0u8; dw * dh];
+    for y in 0..dh {
+        let sy = y0 + y * 2;
+        let r0 = &img[sy * src_w + x0..sy * src_w + x0 + dw * 2];
+        let r1 = &img[(sy + 1) * src_w + x0..(sy + 1) * src_w + x0 + dw * 2];
+        let v0 = &valid[sy * src_w + x0..sy * src_w + x0 + dw * 2];
+        let v1 = &valid[(sy + 1) * src_w + x0..(sy + 1) * src_w + x0 + dw * 2];
+        let dst = &mut out[y * dw..y * dw + dw];
+        let dst_v = &mut out_v[y * dw..y * dw + dw];
+        for x in 0..dw {
+            let sx = x * 2;
+            if (v0[sx] & v0[sx + 1] & v1[sx] & v1[sx + 1]) != 0 {
+                let sum = r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1];
+                if sum.is_finite() {
+                    dst[x] = 0.25 * sum;
+                    dst_v[x] = 1;
+                }
+            }
+        }
     }
-    let fx = sx - x0 as f64;
-    let fy = sy - y0 as f64;
-    let top = p00 * (1.0 - fx) + p10 * fx;
-    let bot = p01 * (1.0 - fx) + p11 * fx;
-    let val = top * (1.0 - fy) + bot * fy;
-    val.is_finite().then_some(val)
+    (out, out_v, dw, dh)
 }
 
 fn downsample_2x(
@@ -501,31 +669,57 @@ fn downsample_2x(
     w: usize,
     h: usize,
 ) -> (Vec<f32>, Vec<u8>, usize, usize) {
-    let dw = w / 2;
-    let dh = h / 2;
-    let mut out = vec![0.0_f32; dw * dh];
-    let mut out_v = vec![0u8; dw * dh];
-    for y in 0..dh {
-        let sy = y * 2;
-        for x in 0..dw {
-            let sx = x * 2;
-            let i00 = sy * w + sx;
-            let i10 = i00 + 1;
-            let i01 = i00 + w;
-            let i11 = i01 + 1;
-            if valid[i00] != 0 && valid[i10] != 0 && valid[i01] != 0 && valid[i11] != 0 {
-                let p00 = f64::from(img[i00]);
-                let p10 = f64::from(img[i10]);
-                let p01 = f64::from(img[i01]);
-                let p11 = f64::from(img[i11]);
-                if p00.is_finite() && p10.is_finite() && p01.is_finite() && p11.is_finite() {
-                    out[y * dw + x] = (0.25 * (p00 + p10 + p01 + p11)) as f32;
-                    out_v[y * dw + x] = 1;
-                }
+    downsample_2x_rect(img, valid, w, 0, 0, w, h)
+}
+
+fn lk_mse_integer(
+    level: &LkLevel<'_>,
+    roi: (usize, usize, usize, usize),
+    ix: i32,
+    iy: i32,
+) -> Option<(f64, usize)> {
+    let ixi = i64::from(ix);
+    let iyi = i64::from(iy);
+    let xs = (roi.0 as i64).max(-ixi);
+    let xe = (roi.2 as i64).min(level.w as i64 - ixi);
+    let ys = (roi.1 as i64).max(-iyi);
+    let ye = (roi.3 as i64).min(level.h as i64 - iyi);
+    if xe <= xs || ye <= ys || xs < 0 || ys < 0 {
+        return None;
+    }
+    let span = (xe - xs) as usize;
+    let a_xs = xs as usize;
+    let m_xs = (xs + ixi) as usize;
+    let mut sum_diff = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    for y in (ys as usize)..(ye as usize) {
+        let my = (y as i64 + iyi) as usize;
+        let a_row = &level.anchor[y * level.w + a_xs..y * level.w + a_xs + span];
+        let av_row = &level.anchor_valid[y * level.w + a_xs..y * level.w + a_xs + span];
+        let m_row = &level.moving[my * level.w + m_xs..my * level.w + m_xs + span];
+        let mv_row = &level.moving_valid[my * level.w + m_xs..my * level.w + m_xs + span];
+        for col in 0..span {
+            if av_row[col] == 0 || mv_row[col] == 0 {
+                continue;
             }
+            let a = f64::from(a_row[col]);
+            let m = f64::from(m_row[col]);
+            if !(a.is_finite() && m.is_finite()) {
+                continue;
+            }
+            let diff = a - m;
+            sum_diff += diff;
+            sum_sq += diff * diff;
+            count += 1;
         }
     }
-    (out, out_v, dw, dh)
+    if count < MIN_VALID_FACE_PIXELS {
+        return None;
+    }
+    let n = count as f64;
+    let mean_diff = sum_diff / n;
+    Some(((sum_sq / n - mean_diff * mean_diff).max(0.0), count))
 }
 
 fn lk_mse(
@@ -534,35 +728,100 @@ fn lk_mse(
     dx: f64,
     dy: f64,
 ) -> Option<(f64, usize)> {
-    let (x1, y1, x2, y2) = roi;
+    let plan = translation_plan(level.w, level.h, roi, dx, dy)?;
+    let span = plan.xe - plan.xs;
+    let a_xs = plan.xs;
+    let m_xs = (plan.xs as i64 + plan.ix) as usize;
+    let (w00, w10, w01, w11) = (
+        plan.w00 as f32,
+        plan.w10 as f32,
+        plan.w01 as f32,
+        plan.w11 as f32,
+    );
     let mut sum_diff = 0.0_f64;
     let mut sum_sq = 0.0_f64;
     let mut count = 0usize;
-    for y in y1..y2 {
-        for x in x1..x2 {
-            let i = y * level.w + x;
-            if level.anchor_valid[i] == 0 {
-                continue;
+    for y in plan.ys..plan.ye {
+        let my = (y as i64 + plan.iy) as usize;
+        let a_row = &level.anchor[y * level.w + a_xs..y * level.w + a_xs + span];
+        let av_row = &level.anchor_valid[y * level.w + a_xs..y * level.w + a_xs + span];
+        let r0 = my * level.w + m_xs;
+        let mut row_diff = 0.0_f32;
+        let mut row_sq = 0.0_f32;
+        let mut row_cnt = 0usize;
+        if plan.fx == 0.0 && plan.fy == 0.0 {
+            let m0 = &level.moving[r0..r0 + span];
+            let mv0 = &level.moving_valid[r0..r0 + span];
+            for col in 0..span {
+                if (av_row[col] & mv0[col]) == 0 {
+                    continue;
+                }
+                let diff = a_row[col] - m0[col];
+                if diff.is_finite() {
+                    row_diff += diff;
+                    row_sq += diff * diff;
+                    row_cnt += 1;
+                }
             }
-            let a = f64::from(level.anchor[i]);
-            if !a.is_finite() {
-                continue;
+        } else if plan.fy == 0.0 {
+            let m0 = &level.moving[r0..r0 + span + 1];
+            let mv0 = &level.moving_valid[r0..r0 + span + 1];
+            let omx = (1.0 - plan.fx) as f32;
+            let fx = plan.fx as f32;
+            for col in 0..span {
+                if (av_row[col] & mv0[col] & mv0[col + 1]) == 0 {
+                    continue;
+                }
+                let m = m0[col] * omx + m0[col + 1] * fx;
+                let diff = a_row[col] - m;
+                if diff.is_finite() {
+                    row_diff += diff;
+                    row_sq += diff * diff;
+                    row_cnt += 1;
+                }
             }
-            let Some(m) = sample_linear_if_valid(
-                level.moving,
-                level.moving_valid,
-                level.w,
-                level.h,
-                x as f64 + dx,
-                y as f64 + dy,
-            ) else {
-                continue;
-            };
-            let diff = a - m;
-            sum_diff += diff;
-            sum_sq += diff * diff;
-            count += 1;
+        } else if plan.fx == 0.0 {
+            let r1 = (my + 1) * level.w + m_xs;
+            let m0 = &level.moving[r0..r0 + span];
+            let m1 = &level.moving[r1..r1 + span];
+            let mv0 = &level.moving_valid[r0..r0 + span];
+            let mv1 = &level.moving_valid[r1..r1 + span];
+            let omy = (1.0 - plan.fy) as f32;
+            let fy = plan.fy as f32;
+            for col in 0..span {
+                if (av_row[col] & mv0[col] & mv1[col]) == 0 {
+                    continue;
+                }
+                let m = m0[col] * omy + m1[col] * fy;
+                let diff = a_row[col] - m;
+                if diff.is_finite() {
+                    row_diff += diff;
+                    row_sq += diff * diff;
+                    row_cnt += 1;
+                }
+            }
+        } else {
+            let r1 = (my + 1) * level.w + m_xs;
+            let m0 = &level.moving[r0..r0 + span + 1];
+            let m1 = &level.moving[r1..r1 + span + 1];
+            let mv0 = &level.moving_valid[r0..r0 + span + 1];
+            let mv1 = &level.moving_valid[r1..r1 + span + 1];
+            for col in 0..span {
+                if (av_row[col] & mv0[col] & mv0[col + 1] & mv1[col] & mv1[col + 1]) == 0 {
+                    continue;
+                }
+                let m = w00 * m0[col] + w10 * m0[col + 1] + w01 * m1[col] + w11 * m1[col + 1];
+                let diff = a_row[col] - m;
+                if diff.is_finite() {
+                    row_diff += diff;
+                    row_sq += diff * diff;
+                    row_cnt += 1;
+                }
+            }
         }
+        sum_diff += f64::from(row_diff);
+        sum_sq += f64::from(row_sq);
+        count += row_cnt;
     }
     if count < MIN_VALID_FACE_PIXELS {
         return None;
@@ -601,36 +860,42 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
         return None;
     }
 
-    // Build constant anchor structure tensor once (inverse-compositional LK).
+    // Build constant anchor structure tensor (inverse-compositional LK) cleanly
+    // with zero inner-loop branches so LLVM can auto-vectorize.
+    let (mut dx, mut dy) = level.init;
     let mut hxx = 0.0_f64;
     let mut hxy = 0.0_f64;
     let mut hyy = 0.0_f64;
     let mut grad_count = 0usize;
     for y in ry1..ry2 {
+        let a_row = &level.anchor[y * level.w..y * level.w + level.w];
+        let a_up = &level.anchor[(y - 1) * level.w..(y - 1) * level.w + level.w];
+        let a_dn = &level.anchor[(y + 1) * level.w..(y + 1) * level.w + level.w];
+        let av_row = &level.anchor_valid[y * level.w..y * level.w + level.w];
+        let av_up = &level.anchor_valid[(y - 1) * level.w..(y - 1) * level.w + level.w];
+        let av_dn = &level.anchor_valid[(y + 1) * level.w..(y + 1) * level.w + level.w];
+        let mut rhxx = 0.0_f32;
+        let mut rhxy = 0.0_f32;
+        let mut rhyy = 0.0_f32;
+        let mut rc = 0usize;
         for x in rx1..rx2 {
-            let i = y * level.w + x;
-            let il = i - 1;
-            let ir = i + 1;
-            let iu = i - level.w;
-            let id = i + level.w;
-            if level.anchor_valid[i] == 0
-                || level.anchor_valid[il] == 0
-                || level.anchor_valid[ir] == 0
-                || level.anchor_valid[iu] == 0
-                || level.anchor_valid[id] == 0
-            {
+            if (av_row[x] & av_row[x - 1] & av_row[x + 1] & av_up[x] & av_dn[x]) == 0 {
                 continue;
             }
-            let gx = 0.5 * (f64::from(level.anchor[ir]) - f64::from(level.anchor[il]));
-            let gy = 0.5 * (f64::from(level.anchor[id]) - f64::from(level.anchor[iu]));
+            let gx = 0.5 * (a_row[x + 1] - a_row[x - 1]);
+            let gy = 0.5 * (a_dn[x] - a_up[x]);
             if !(gx.is_finite() && gy.is_finite()) {
                 continue;
             }
-            hxx += gx * gx;
-            hxy += gx * gy;
-            hyy += gy * gy;
-            grad_count += 1;
+            rhxx += gx * gx;
+            rhxy += gx * gy;
+            rhyy += gy * gy;
+            rc += 1;
         }
+        hxx += f64::from(rhxx);
+        hxy += f64::from(rhxy);
+        hyy += f64::from(rhyy);
+        grad_count += rc;
     }
     if grad_count < MIN_VALID_FACE_PIXELS {
         return None;
@@ -647,55 +912,187 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
         return None;
     }
 
-    let (mut dx, mut dy) = level.init;
     let (mut best_mse, _) = lk_mse(&level, (rx1, ry1, rx2, ry2), dx, dy)?;
 
-    for _ in 0..level.max_iters {
-        let mut bx_raw = 0.0_f64;
-        let mut by_raw = 0.0_f64;
-        let mut sum_gx = 0.0_f64;
-        let mut sum_gy = 0.0_f64;
-        let mut sum_r = 0.0_f64;
-        let mut valid_n = 0usize;
-        for y in ry1..ry2 {
-            for x in rx1..rx2 {
-                let i = y * level.w + x;
-                let il = i - 1;
-                let ir = i + 1;
-                let iu = i - level.w;
-                let id = i + level.w;
-                if level.anchor_valid[i] == 0
-                    || level.anchor_valid[il] == 0
-                    || level.anchor_valid[ir] == 0
-                    || level.anchor_valid[iu] == 0
-                    || level.anchor_valid[id] == 0
-                {
-                    continue;
+    for _iter in 0..level.max_iters {
+        let (bx_raw, by_raw, sum_gx, sum_gy, sum_r, valid_n) = {
+            let Some(plan) = translation_plan(level.w, level.h, (rx1, ry1, rx2, ry2), dx, dy)
+            else {
+                break;
+            };
+            let span = plan.xe - plan.xs;
+            let a_xs = plan.xs;
+            let m_xs = (plan.xs as i64 + plan.ix) as usize;
+            let (w00, w10, w01, w11) = (
+                plan.w00 as f32,
+                plan.w10 as f32,
+                plan.w01 as f32,
+                plan.w11 as f32,
+            );
+            let mut bx_raw = 0.0_f64;
+            let mut by_raw = 0.0_f64;
+            let mut sum_gx = 0.0_f64;
+            let mut sum_gy = 0.0_f64;
+            let mut sum_r = 0.0_f64;
+            let mut valid_n = 0usize;
+            for y in plan.ys..plan.ye {
+                let a_row = &level.anchor[y * level.w..y * level.w + level.w];
+                let a_up = &level.anchor[(y - 1) * level.w + a_xs..(y - 1) * level.w + a_xs + span];
+                let a_dn = &level.anchor[(y + 1) * level.w + a_xs..(y + 1) * level.w + a_xs + span];
+                let av_row = &level.anchor_valid[y * level.w..y * level.w + level.w];
+                let av_up =
+                    &level.anchor_valid[(y - 1) * level.w + a_xs..(y - 1) * level.w + a_xs + span];
+                let av_dn =
+                    &level.anchor_valid[(y + 1) * level.w + a_xs..(y + 1) * level.w + a_xs + span];
+                let my = (y as i64 + plan.iy) as usize;
+                let r0 = my * level.w + m_xs;
+                let mut rbx = 0.0_f32;
+                let mut rby = 0.0_f32;
+                let mut rgx = 0.0_f32;
+                let mut rgy = 0.0_f32;
+                let mut rr = 0.0_f32;
+                let mut rn = 0usize;
+                if plan.fx == 0.0 && plan.fy == 0.0 {
+                    let m0 = &level.moving[r0..r0 + span];
+                    let mv0 = &level.moving_valid[r0..r0 + span];
+                    for col in 0..span {
+                        let x = a_xs + col;
+                        if (av_row[x]
+                            & av_row[x - 1]
+                            & av_row[x + 1]
+                            & av_up[col]
+                            & av_dn[col]
+                            & mv0[col])
+                            == 0
+                        {
+                            continue;
+                        }
+                        let gx = 0.5 * (a_row[x + 1] - a_row[x - 1]);
+                        let gy = 0.5 * (a_dn[col] - a_up[col]);
+                        let r = a_row[x] - m0[col];
+                        if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
+                            continue;
+                        }
+                        rbx += gx * r;
+                        rby += gy * r;
+                        rgx += gx;
+                        rgy += gy;
+                        rr += r;
+                        rn += 1;
+                    }
+                } else if plan.fy == 0.0 {
+                    let m0 = &level.moving[r0..r0 + span + 1];
+                    let mv0 = &level.moving_valid[r0..r0 + span + 1];
+                    let omx = (1.0 - plan.fx) as f32;
+                    let fx = plan.fx as f32;
+                    for col in 0..span {
+                        let x = a_xs + col;
+                        if (av_row[x]
+                            & av_row[x - 1]
+                            & av_row[x + 1]
+                            & av_up[col]
+                            & av_dn[col]
+                            & mv0[col]
+                            & mv0[col + 1])
+                            == 0
+                        {
+                            continue;
+                        }
+                        let m = m0[col] * omx + m0[col + 1] * fx;
+                        let gx = 0.5 * (a_row[x + 1] - a_row[x - 1]);
+                        let gy = 0.5 * (a_dn[col] - a_up[col]);
+                        let r = a_row[x] - m;
+                        if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
+                            continue;
+                        }
+                        rbx += gx * r;
+                        rby += gy * r;
+                        rgx += gx;
+                        rgy += gy;
+                        rr += r;
+                        rn += 1;
+                    }
+                } else if plan.fx == 0.0 {
+                    let r1 = (my + 1) * level.w + m_xs;
+                    let m0 = &level.moving[r0..r0 + span];
+                    let m1 = &level.moving[r1..r1 + span];
+                    let mv0 = &level.moving_valid[r0..r0 + span];
+                    let mv1 = &level.moving_valid[r1..r1 + span];
+                    let omy = (1.0 - plan.fy) as f32;
+                    let fy = plan.fy as f32;
+                    for col in 0..span {
+                        let x = a_xs + col;
+                        if (av_row[x]
+                            & av_row[x - 1]
+                            & av_row[x + 1]
+                            & av_up[col]
+                            & av_dn[col]
+                            & mv0[col]
+                            & mv1[col])
+                            == 0
+                        {
+                            continue;
+                        }
+                        let m = m0[col] * omy + m1[col] * fy;
+                        let gx = 0.5 * (a_row[x + 1] - a_row[x - 1]);
+                        let gy = 0.5 * (a_dn[col] - a_up[col]);
+                        let r = a_row[x] - m;
+                        if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
+                            continue;
+                        }
+                        rbx += gx * r;
+                        rby += gy * r;
+                        rgx += gx;
+                        rgy += gy;
+                        rr += r;
+                        rn += 1;
+                    }
+                } else {
+                    let r1 = (my + 1) * level.w + m_xs;
+                    let m0 = &level.moving[r0..r0 + span + 1];
+                    let m1 = &level.moving[r1..r1 + span + 1];
+                    let mv0 = &level.moving_valid[r0..r0 + span + 1];
+                    let mv1 = &level.moving_valid[r1..r1 + span + 1];
+                    for col in 0..span {
+                        let x = a_xs + col;
+                        if (av_row[x]
+                            & av_row[x - 1]
+                            & av_row[x + 1]
+                            & av_up[col]
+                            & av_dn[col]
+                            & mv0[col]
+                            & mv0[col + 1]
+                            & mv1[col]
+                            & mv1[col + 1])
+                            == 0
+                        {
+                            continue;
+                        }
+                        let m =
+                            w00 * m0[col] + w10 * m0[col + 1] + w01 * m1[col] + w11 * m1[col + 1];
+                        let gx = 0.5 * (a_row[x + 1] - a_row[x - 1]);
+                        let gy = 0.5 * (a_dn[col] - a_up[col]);
+                        let r = a_row[x] - m;
+                        if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
+                            continue;
+                        }
+                        rbx += gx * r;
+                        rby += gy * r;
+                        rgx += gx;
+                        rgy += gy;
+                        rr += r;
+                        rn += 1;
+                    }
                 }
-                let Some(m) = sample_linear_if_valid(
-                    level.moving,
-                    level.moving_valid,
-                    level.w,
-                    level.h,
-                    x as f64 + dx,
-                    y as f64 + dy,
-                ) else {
-                    continue;
-                };
-                let gx = 0.5 * (f64::from(level.anchor[ir]) - f64::from(level.anchor[il]));
-                let gy = 0.5 * (f64::from(level.anchor[id]) - f64::from(level.anchor[iu]));
-                let r = f64::from(level.anchor[i]) - m;
-                if !(gx.is_finite() && gy.is_finite() && r.is_finite()) {
-                    continue;
-                }
-                bx_raw += gx * r;
-                by_raw += gy * r;
-                sum_gx += gx;
-                sum_gy += gy;
-                sum_r += r;
-                valid_n += 1;
+                bx_raw += f64::from(rbx);
+                by_raw += f64::from(rby);
+                sum_gx += f64::from(rgx);
+                sum_gy += f64::from(rgy);
+                sum_r += f64::from(rr);
+                valid_n += rn;
             }
-        }
+            (bx_raw, by_raw, sum_gx, sum_gy, sum_r, valid_n)
+        };
         if valid_n < MIN_VALID_FACE_PIXELS {
             break;
         }
@@ -717,11 +1114,14 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
         }
         let cand_dx = (dx + step_x).clamp(-level.max_shift, level.max_shift);
         let cand_dy = (dy + step_y).clamp(-level.max_shift, level.max_shift);
+        let moved = (cand_dx - dx).hypot(cand_dy - dy);
+        if moved == 0.0 {
+            break;
+        }
         let Some((cand_mse, _)) = lk_mse(&level, (rx1, ry1, rx2, ry2), cand_dx, cand_dy) else {
             break;
         };
         if cand_mse <= best_mse {
-            let moved = (cand_dx - dx).hypot(cand_dy - dy);
             dx = cand_dx;
             dy = cand_dy;
             best_mse = cand_mse;
@@ -737,8 +1137,10 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
 }
 
 /// Align a same-phase linearized frame (`moving`) onto `anchor` inside
-/// `face_bbox` using a bounded 2-level pyramid translational Gauss-Newton
-/// Lucas-Kanade tracker (zero ONNX calls).
+/// `face_bbox` using a bounded 3-level cropped-ROI pyramid translational
+/// Gauss-Newton Lucas-Kanade tracker (coarse integer search at `4x`, then
+/// Gauss-Newton refinement at `2x` and `1x`; falls back to `2x` coarse search
+/// on tiny ROIs; zero ONNX calls).
 ///
 /// Returns `dst_to_src` mapping anchor pixel coordinates `(x, y)` to moving
 /// pixel coordinates `(x + dx, y + dy)`, bounded to `+-8 px` per axis and
@@ -774,15 +1176,100 @@ pub fn align_burst_frame_same_phase(
         return None;
     }
 
+    // Build 2x and 4x pyramid levels directly from the padded ROI (aligned to
+    // 4 px boundaries so phase grids match full-frame downsampling) without
+    // allocating or copying a full-resolution ROI clone.
+    let pad = (max_shift.ceil() as usize).saturating_add(4);
+    let cx0 = roi.0.saturating_sub(pad) & !3;
+    let cy0 = roi.1.saturating_sub(pad) & !3;
+    let cx1 = (roi.2 + pad).min(wu);
+    let cy1 = (roi.3 + pad).min(hu);
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+    let roi0 = (roi.0 - cx0, roi.1 - cy0, roi.2 - cx0, roi.3 - cy0);
+
+    let search_coarse_int = |lvl: &LkLevel<'_>, max_c: i32| -> (f64, f64, bool) {
+        let zero_mse = lk_mse_integer(lvl, lvl.roi, 0, 0).map(|(e, _)| e);
+        let mut best = zero_mse.map(|e| (0i32, 0i32, e));
+        for cy in -max_c..=max_c {
+            for cx in -max_c..=max_c {
+                if cx == 0 && cy == 0 {
+                    continue;
+                }
+                if let Some((mse, _)) = lk_mse_integer(lvl, lvl.roi, cx, cy) {
+                    match best {
+                        None => best = Some((cx, cy, mse)),
+                        Some((_, _, be)) if mse < be => best = Some((cx, cy, mse)),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        match best {
+            Some((cx, cy, best_mse)) => {
+                let accept = match zero_mse {
+                    Some(ze) => (cx == 0 && cy == 0) || best_mse < LK_COARSE_IMPROVE_RATIO * ze,
+                    None => true,
+                };
+                if accept {
+                    (f64::from(cx), f64::from(cy), true)
+                } else {
+                    (0.0, 0.0, false)
+                }
+            }
+            None => (0.0, 0.0, false),
+        }
+    };
+
     let mut init_dx = 0.0_f64;
     let mut init_dy = 0.0_f64;
-    if wu >= 16 && hu >= 16 {
-        let (a1, av1, w1, h1) = downsample_2x(anchor, anchor_valid, wu, hu);
-        let (m1, mv1, _, _) = downsample_2x(moving, moving_valid, wu, hu);
-        let roi1 = (roi.0 / 2, roi.1 / 2, roi.2 / 2, roi.3 / 2);
-        let max_c = (max_shift * 0.5).floor() as i32;
-        if roi1.2 > roi1.0 + 2 && roi1.3 > roi1.1 + 2 && max_c >= 1 {
-            let coarse = LkLevel {
+    if cw >= 16 && ch >= 16 {
+        let (a1, av1, w1, h1) = downsample_2x_rect(anchor, anchor_valid, wu, cx0, cy0, cw, ch);
+        let (m1, mv1, _, _) = downsample_2x_rect(moving, moving_valid, wu, cx0, cy0, cw, ch);
+        let roi1 = (roi0.0 / 2, roi0.1 / 2, roi0.2 / 2, roi0.3 / 2);
+        let max_c2 = (max_shift * 0.5).floor() as i32;
+        if roi1.2 > roi1.0 + 2 && roi1.3 > roi1.1 + 2 && max_c2 >= 1 {
+            let mut seed1 = (0.0_f64, 0.0_f64);
+            let mut have_coarse_seed = false;
+            let mut ran_coarse_4x = false;
+
+            if w1 >= 8 && h1 >= 8 {
+                let (a2, av2, w2, h2) = downsample_2x(&a1, &av1, w1, h1);
+                let (m2, mv2, _, _) = downsample_2x(&m1, &mv1, w1, h1);
+                let roi2 = (roi1.0 / 2, roi1.1 / 2, roi1.2 / 2, roi1.3 / 2);
+                let max_c4 = (max_shift * 0.25).floor() as i32;
+                let rw2 = roi2.2.saturating_sub(roi2.0);
+                let rh2 = roi2.3.saturating_sub(roi2.1);
+                let max_c4_u = max_c4.max(0) as usize;
+                let min_overlap2 = rw2.saturating_sub(max_c4_u) * rh2.saturating_sub(max_c4_u);
+                if roi2.2 > roi2.0 + 2
+                    && roi2.3 > roi2.1 + 2
+                    && min_overlap2 >= MIN_VALID_FACE_PIXELS
+                    && max_c4 >= 1
+                {
+                    let lvl4 = LkLevel {
+                        anchor: &a2,
+                        anchor_valid: &av2,
+                        moving: &m2,
+                        moving_valid: &mv2,
+                        w: w2,
+                        h: h2,
+                        roi: roi2,
+                        init: (0.0, 0.0),
+                        max_shift: max_shift * 0.25,
+                        max_iters: LK_MAX_ITERS_COARSE,
+                    };
+                    let (cx4, cy4, accepted4) = search_coarse_int(&lvl4, max_c4);
+                    seed1 = (
+                        (cx4 * 2.0).clamp(-max_shift * 0.5, max_shift * 0.5),
+                        (cy4 * 2.0).clamp(-max_shift * 0.5, max_shift * 0.5),
+                    );
+                    have_coarse_seed = accepted4;
+                    ran_coarse_4x = true;
+                }
+            }
+
+            let lvl2 = LkLevel {
                 anchor: &a1,
                 anchor_valid: &av1,
                 moving: &m1,
@@ -790,43 +1277,24 @@ pub fn align_burst_frame_same_phase(
                 w: w1,
                 h: h1,
                 roi: roi1,
-                init: (0.0, 0.0),
+                init: seed1,
                 max_shift: max_shift * 0.5,
                 max_iters: LK_MAX_ITERS_COARSE,
             };
-            let zero_mse = lk_mse(&coarse, roi1, 0.0, 0.0).map(|(e, _)| e);
-            let mut best = zero_mse.map(|e| (0.0_f64, 0.0_f64, e));
-            for cy in -max_c..=max_c {
-                for cx in -max_c..=max_c {
-                    if cx == 0 && cy == 0 {
-                        continue;
-                    }
-                    let (fx, fy) = (f64::from(cx), f64::from(cy));
-                    if let Some((mse, _)) = lk_mse(&coarse, roi1, fx, fy) {
-                        match best {
-                            None => best = Some((fx, fy, mse)),
-                            Some((_, _, be)) if mse < be => best = Some((fx, fy, mse)),
-                            Some(_) => {}
-                        }
-                    }
-                }
+            if !ran_coarse_4x {
+                let (cx2, cy2, accepted2) = search_coarse_int(&lvl2, max_c2);
+                seed1 = (cx2, cy2);
+                have_coarse_seed = accepted2;
             }
-            if let Some((cx, cy, best_mse)) = best {
-                let accept_coarse = match zero_mse {
-                    Some(ze) => (cx == 0.0 && cy == 0.0) || best_mse < LK_COARSE_IMPROVE_RATIO * ze,
-                    None => true,
-                };
-                let seed = if accept_coarse { (cx, cy) } else { (0.0, 0.0) };
-                if let Some((dx1, dy1)) = run_lk_level(LkLevel {
-                    init: seed,
-                    ..coarse
-                }) {
-                    init_dx = (dx1 * 2.0).clamp(-max_shift, max_shift);
-                    init_dy = (dy1 * 2.0).clamp(-max_shift, max_shift);
-                } else if accept_coarse {
-                    init_dx = (cx * 2.0).clamp(-max_shift, max_shift);
-                    init_dy = (cy * 2.0).clamp(-max_shift, max_shift);
-                }
+            if let Some((dx1, dy1)) = run_lk_level(LkLevel {
+                init: seed1,
+                ..lvl2
+            }) {
+                init_dx = (dx1 * 2.0).clamp(-max_shift, max_shift);
+                init_dy = (dy1 * 2.0).clamp(-max_shift, max_shift);
+            } else if have_coarse_seed {
+                init_dx = (seed1.0 * 2.0).clamp(-max_shift, max_shift);
+                init_dy = (seed1.1 * 2.0).clamp(-max_shift, max_shift);
             }
         }
     }
@@ -1050,66 +1518,435 @@ fn median_f64(vals: &mut [f64]) -> Option<f64> {
     }
 }
 
+#[inline]
+fn f32_ord_key(v: f32) -> u32 {
+    let bits = v.to_bits();
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+#[inline]
+fn f32_from_ord_key(k: u32) -> f32 {
+    let mask = ((k >> 31).wrapping_sub(1)) | 0x8000_0000;
+    f32::from_bits(k ^ mask)
+}
+
+fn median_ord_keys_fast(keys: &mut [u32]) -> Option<f64> {
+    let len = keys.len();
+    if len == 0 {
+        return None;
+    }
+    if len <= 256 {
+        let mid = len / 2;
+        let (_, upper_mid, _) = keys.select_nth_unstable(mid);
+        return if len % 2 == 1 {
+            Some(f64::from(f32_from_ord_key(*upper_mid)))
+        } else {
+            let hi = f64::from(f32_from_ord_key(*upper_mid));
+            let lo = f64::from(f32_from_ord_key(*keys[..mid].iter().max()?));
+            Some(0.5 * (lo + hi))
+        };
+    }
+    // 10-bit L1-resident bucket histogram over [k_min, k_max] in order-preserving
+    // u32 space, then select_nth_unstable only on the winning bucket(s).
+    let mut k_min = u32::MAX;
+    let mut k_max = 0u32;
+    for &k in keys.iter() {
+        if k < k_min {
+            k_min = k;
+        }
+        if k > k_max {
+            k_max = k;
+        }
+    }
+    if k_min == k_max {
+        return Some(f64::from(f32_from_ord_key(k_min)));
+    }
+    let span = k_max - k_min;
+    let shift = (32 - span.leading_zeros()).saturating_sub(10);
+    let mut hist = [0u32; 1024];
+    for &k in keys.iter() {
+        hist[((k - k_min) >> shift) as usize] += 1;
+    }
+    let mid = len / 2;
+    let need_lo = len % 2 == 0;
+    let target_lo = if need_lo { mid - 1 } else { mid };
+    let mut cum = 0usize;
+    let mut bin_lo = 1023usize;
+    let mut bin_hi = 1023usize;
+    let mut before_hi = 0usize;
+    let mut found_lo = false;
+    for (b, &c) in hist.iter().enumerate() {
+        let cu = c as usize;
+        if !found_lo && cum + cu > target_lo {
+            bin_lo = b;
+            found_lo = true;
+        }
+        if cum + cu > mid {
+            bin_hi = b;
+            before_hi = cum;
+            break;
+        }
+        cum += cu;
+    }
+    if bin_lo == bin_hi {
+        let mut bucket = Vec::with_capacity(hist[bin_hi] as usize);
+        for &k in keys.iter() {
+            if ((k - k_min) >> shift) as usize == bin_hi {
+                bucket.push(k);
+            }
+        }
+        let local_mid = mid - before_hi;
+        let (_, upper_mid, _) = bucket.select_nth_unstable(local_mid);
+        let hi = f64::from(f32_from_ord_key(*upper_mid));
+        if need_lo {
+            let lo = f64::from(f32_from_ord_key(*bucket[..local_mid].iter().max()?));
+            Some(0.5 * (lo + hi))
+        } else {
+            Some(hi)
+        }
+    } else {
+        let mut lo_max = 0u32;
+        let mut hi_min = u32::MAX;
+        for &k in keys.iter() {
+            let b = ((k - k_min) >> shift) as usize;
+            if b == bin_lo && k > lo_max {
+                lo_max = k;
+            }
+            if b == bin_hi && k < hi_min {
+                hi_min = k;
+            }
+        }
+        Some(0.5 * (f64::from(f32_from_ord_key(lo_max)) + f64::from(f32_from_ord_key(hi_min))))
+    }
+}
+
+fn median_f32_slice_fast(vals: &mut [f32]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<u32> = Vec::with_capacity(vals.len());
+    for &v in vals.iter() {
+        if !v.is_finite() {
+            return None;
+        }
+        keys.push(f32_ord_key(v));
+    }
+    median_ord_keys_fast(&mut keys)
+}
+
+fn hist_add_4way(
+    h0: &mut [u32; 256],
+    h1: &mut [u32; 256],
+    h2: &mut [u32; 256],
+    h3: &mut [u32; 256],
+    px_r: &[u8],
+    val_r: &[u8],
+) -> usize {
+    let mut cnt = 0usize;
+    let len = px_r.len();
+    let mut x = 0usize;
+    while x + 4 <= len {
+        let v0 = val_r[x];
+        let v1 = val_r[x + 1];
+        let v2 = val_r[x + 2];
+        let v3 = val_r[x + 3];
+        if (v0 & v1 & v2 & v3) != 0 {
+            h0[usize::from(px_r[x])] += 1;
+            h1[usize::from(px_r[x + 1])] += 1;
+            h2[usize::from(px_r[x + 2])] += 1;
+            h3[usize::from(px_r[x + 3])] += 1;
+            cnt += 4;
+        } else {
+            if v0 != 0 {
+                h0[usize::from(px_r[x])] += 1;
+                cnt += 1;
+            }
+            if v1 != 0 {
+                h1[usize::from(px_r[x + 1])] += 1;
+                cnt += 1;
+            }
+            if v2 != 0 {
+                h2[usize::from(px_r[x + 2])] += 1;
+                cnt += 1;
+            }
+            if v3 != 0 {
+                h3[usize::from(px_r[x + 3])] += 1;
+                cnt += 1;
+            }
+        }
+        x += 4;
+    }
+    while x < len {
+        if val_r[x] != 0 {
+            h0[usize::from(px_r[x])] += 1;
+            cnt += 1;
+        }
+        x += 1;
+    }
+    cnt
+}
+
+fn roi_u8_median_masked(
+    pixels: &[u8],
+    valid: &[u8],
+    w: usize,
+    roi: (usize, usize, usize, usize),
+    lut: &InverseCrfLut,
+) -> Option<f64> {
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    let mut cnt = 0usize;
+    for y in roi.1..roi.3 {
+        let row = y * w;
+        cnt += hist_add_4way(
+            &mut h0,
+            &mut h1,
+            &mut h2,
+            &mut h3,
+            &pixels[row + roi.0..row + roi.2],
+            &valid[row + roi.0..row + roi.2],
+        );
+    }
+    for i in 0..256 {
+        h0[i] += h1[i] + h2[i] + h3[i];
+    }
+    hist_u8_median_linear(&h0, cnt, lut)
+}
+
+fn hist_u8_median_linear(hist: &[u32; 256], count: usize, lut: &InverseCrfLut) -> Option<f64> {
+    if count == 0 {
+        return None;
+    }
+    let mid = count / 2;
+    let target_lo = if count % 2 == 0 { mid - 1 } else { mid };
+    let mut cum = 0usize;
+    let mut lo_u8 = 255u8;
+    let mut hi_u8 = 255u8;
+    let mut found_lo = false;
+    for (val, &c) in hist.iter().enumerate() {
+        let cu = c as usize;
+        if !found_lo && cum + cu > target_lo {
+            lo_u8 = val as u8;
+            found_lo = true;
+        }
+        if cum + cu > mid {
+            hi_u8 = val as u8;
+            break;
+        }
+        cum += cu;
+    }
+    let ped = lut.black_pedestal();
+    let map = |px: u8| -> f64 {
+        let lv = lut.lookup(px);
+        f64::from(if ped == 0.0 { lv } else { (lv - ped).max(0.0) })
+    };
+    if lo_u8 == hi_u8 {
+        Some(map(hi_u8))
+    } else {
+        Some(0.5 * (map(lo_u8) + map(hi_u8)))
+    }
+}
+
+fn roi_border_and_face_medians_u8(
+    pixels: &[u8],
+    valid: &[u8],
+    w: usize,
+    roi: (usize, usize, usize, usize),
+    h: usize,
+    lut: &InverseCrfLut,
+    need_face: bool,
+) -> (Option<f64>, Option<f64>) {
+    let (x1, y1, x2, y2) = roi;
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
+    let mut f0 = [0u32; 256];
+    let mut f1 = [0u32; 256];
+    let mut f2 = [0u32; 256];
+    let mut f3 = [0u32; 256];
+    let mut b_cnt = 0usize;
+    let mut f_cnt = 0usize;
+    for y in 0..h {
+        let row = y * w;
+        let px_r = &pixels[row..row + w];
+        let val_r = &valid[row..row + w];
+        if y >= y1 && y < y2 {
+            b_cnt += hist_add_4way(
+                &mut b0,
+                &mut b1,
+                &mut b2,
+                &mut b3,
+                &px_r[..x1],
+                &val_r[..x1],
+            );
+            if need_face {
+                f_cnt += hist_add_4way(
+                    &mut f0,
+                    &mut f1,
+                    &mut f2,
+                    &mut f3,
+                    &px_r[x1..x2],
+                    &val_r[x1..x2],
+                );
+            }
+            b_cnt += hist_add_4way(
+                &mut b0,
+                &mut b1,
+                &mut b2,
+                &mut b3,
+                &px_r[x2..],
+                &val_r[x2..],
+            );
+        } else {
+            b_cnt += hist_add_4way(&mut b0, &mut b1, &mut b2, &mut b3, px_r, val_r);
+        }
+    }
+    for i in 0..256 {
+        b0[i] += b1[i] + b2[i] + b3[i];
+    }
+    let b_med = (b_cnt >= MIN_BORDER_PIXELS)
+        .then(|| hist_u8_median_linear(&b0, b_cnt, lut))
+        .flatten();
+    let f_med = if need_face && f_cnt >= MIN_VALID_FACE_PIXELS {
+        for i in 0..256 {
+            f0[i] += f1[i] + f2[i] + f3[i];
+        }
+        hist_u8_median_linear(&f0, f_cnt, lut)
+    } else {
+        None
+    };
+    (b_med, f_med)
+}
+
 fn roi_border_and_face_medians(
     img: &[f32],
     valid: &[u8],
     w: usize,
     roi: (usize, usize, usize, usize),
     h: usize,
+    need_face: bool,
 ) -> (Option<f64>, Option<f64>) {
     let (x1, y1, x2, y2) = roi;
-    let mut border = Vec::new();
-    let mut face = Vec::new();
+    let face_cap = if need_face { (x2 - x1) * (y2 - y1) } else { 0 };
+    let border_cap = (w * h).saturating_sub((x2 - x1) * (y2 - y1));
+    let mut border = Vec::with_capacity(border_cap);
+    let mut face = Vec::with_capacity(face_cap);
     for y in 0..h {
-        let in_y = y >= y1 && y < y2;
         let row = y * w;
-        for x in 0..w {
-            let idx = row + x;
-            if valid[idx] == 0 {
-                continue;
+        let img_r = &img[row..row + w];
+        let val_r = &valid[row..row + w];
+        if y >= y1 && y < y2 {
+            for x in 0..x1 {
+                let v = img_r[x];
+                if val_r[x] != 0 && v.is_finite() {
+                    border.push(v);
+                }
             }
-            let v = f64::from(img[idx]);
-            if !v.is_finite() {
-                continue;
+            if need_face {
+                for x in x1..x2 {
+                    let v = img_r[x];
+                    if val_r[x] != 0 && v.is_finite() {
+                        face.push(v);
+                    }
+                }
             }
-            if in_y && x >= x1 && x < x2 {
-                face.push(v);
-            } else {
-                border.push(v);
+            for x in x2..w {
+                let v = img_r[x];
+                if val_r[x] != 0 && v.is_finite() {
+                    border.push(v);
+                }
+            }
+        } else {
+            for x in 0..w {
+                let v = img_r[x];
+                if val_r[x] != 0 && v.is_finite() {
+                    border.push(v);
+                }
             }
         }
     }
     let b_med = (border.len() >= MIN_BORDER_PIXELS)
-        .then(|| median_f64(&mut border))
+        .then(|| median_f32_slice_fast(&mut border))
         .flatten();
-    let f_med = (face.len() >= MIN_VALID_FACE_PIXELS)
-        .then(|| median_f64(&mut face))
-        .flatten();
+    let f_med = if need_face && face.len() >= MIN_VALID_FACE_PIXELS {
+        median_f32_slice_fast(&mut face)
+    } else {
+        None
+    };
     (b_med, f_med)
 }
 
-fn build_sat_mask(
+fn build_sat_mask_and_linearize(
     frame: &BurstFrameInput<'_>,
     len: usize,
+    lut: &InverseCrfLut,
     white_level: Option<u8>,
     grey16_shift: Option<u32>,
-) -> (Vec<u8>, bool) {
+) -> (Vec<f32>, Vec<u8>, bool, bool) {
     let sat_thresh = white_level.map(|wl| wl.saturating_sub(2));
     let check_g16 = grey16_shift == Some(0) && frame.illumination == BurstIllumination::Lit;
-    let mut valid = vec![1u8; len];
+    let pedestal = lut.black_pedestal();
     let mut g16_clamped = false;
-    for (p, &px) in frame.pixels.iter().enumerate() {
-        let by_wl = sat_thresh.is_some_and(|t| px >= t);
-        let by_plateau = frame.plateau_mask.is_some_and(|m| m[p] != 0);
-        let by_g16 = check_g16 && px == 255;
-        if by_g16 {
-            g16_clamped = true;
+    match (frame.plateau_mask, sat_thresh, check_g16) {
+        (None, Some(t), false) => {
+            let lin: Vec<f32> = if pedestal == 0.0 {
+                frame.pixels.iter().map(|&px| lut.lookup(px)).collect()
+            } else {
+                frame
+                    .pixels
+                    .iter()
+                    .map(|&px| (lut.lookup(px) - pedestal).max(0.0))
+                    .collect()
+            };
+            let any_sat = frame.pixels.iter().any(|&px| px >= t);
+            let valid = if any_sat {
+                frame.pixels.iter().map(|&px| u8::from(px < t)).collect()
+            } else {
+                vec![1u8; len]
+            };
+            (lin, valid, false, any_sat)
         }
-        if by_wl || by_plateau || by_g16 {
-            valid[p] = 0;
+        (None, None, false) => {
+            let lin: Vec<f32> = if pedestal == 0.0 {
+                frame.pixels.iter().map(|&px| lut.lookup(px)).collect()
+            } else {
+                frame
+                    .pixels
+                    .iter()
+                    .map(|&px| (lut.lookup(px) - pedestal).max(0.0))
+                    .collect()
+            };
+            (lin, vec![1u8; len], false, false)
+        }
+        _ => {
+            let mut lin = Vec::with_capacity(len);
+            let mut valid = vec![1u8; len];
+            let mut any_sat = false;
+            for (p, &px) in frame.pixels.iter().enumerate() {
+                let by_wl = sat_thresh.is_some_and(|t| px >= t);
+                let by_plateau = frame.plateau_mask.is_some_and(|m| m[p] != 0);
+                let by_g16 = check_g16 && px == 255;
+                if by_g16 {
+                    g16_clamped = true;
+                }
+                if by_wl || by_plateau || by_g16 {
+                    valid[p] = 0;
+                    any_sat = true;
+                }
+                let lv = lut.lookup(px);
+                lin.push(if pedestal == 0.0 {
+                    lv
+                } else {
+                    (lv - pedestal).max(0.0)
+                });
+            }
+            (lin, valid, g16_clamped, any_sat)
         }
     }
-    (valid, g16_clamped)
 }
 
 fn validate_burst_timestamps(frames: &[BurstFrameInput<'_>], max_span_us: u64) -> bool {
@@ -1158,11 +1995,12 @@ fn compute_exposure_scales(
     frames: &[BurstFrameInput<'_>],
     raw_linear: &[Vec<f32>],
     raw_valid: &[Vec<u8>],
-    w: usize,
-    h: usize,
+    lut: &InverseCrfLut,
+    dims: (usize, usize),
     roi: (usize, usize, usize, usize),
     anchor_idx: usize,
 ) -> (Vec<f64>, Vec<bool>, ExposureNormSource) {
+    let (w, h) = dims;
     let n = frames.len();
     let mut scales = vec![1.0_f64; n];
     let mut transient = vec![false; n];
@@ -1257,34 +2095,45 @@ fn compute_exposure_scales(
     let n_dark = n - n_lit;
     let mut used_border = false;
 
-    for (phase, phase_ref) in [
-        (BurstIllumination::Lit, Some(anchor_idx)),
-        (BurstIllumination::Dark, dark_ref_idx),
+    for (phase, phase_ref, phase_count) in [
+        (BurstIllumination::Lit, Some(anchor_idx), n_lit),
+        (BurstIllumination::Dark, dark_ref_idx, n_dark),
     ] {
         let Some(ref_idx) = phase_ref else {
             continue;
         };
-        let (Some(b_ref), f_ref_opt) =
-            roi_border_and_face_medians(&raw_linear[ref_idx], &raw_valid[ref_idx], w, roi, h)
-        else {
+        if phase_count < 2 {
+            continue;
+        }
+        let (Some(b_ref), f_ref_opt) = (if lut.monotone_non_decreasing {
+            roi_border_and_face_medians_u8(
+                frames[ref_idx].pixels,
+                &raw_valid[ref_idx],
+                w,
+                roi,
+                h,
+                lut,
+                true,
+            )
+        } else {
+            roi_border_and_face_medians(&raw_linear[ref_idx], &raw_valid[ref_idx], w, roi, h, true)
+        }) else {
             continue;
         };
         if b_ref <= MIN_BORDER_REF {
             continue;
         }
-        if (phase == BurstIllumination::Lit && n_lit >= 2)
-            || (phase == BurstIllumination::Dark && n_dark >= 2)
-        {
-            used_border = true;
-        }
+        used_border = true;
         let c_ref = f_ref_opt.map(|f_med| f_med - b_ref);
         for (i, f) in frames.iter().enumerate() {
             if i == ref_idx || f.illumination != phase {
                 continue;
             }
-            let (Some(b_k), f_k_opt) =
-                roi_border_and_face_medians(&raw_linear[i], &raw_valid[i], w, roi, h)
-            else {
+            let (Some(b_k), f_k_opt) = (if lut.monotone_non_decreasing {
+                roi_border_and_face_medians_u8(f.pixels, &raw_valid[i], w, roi, h, lut, true)
+            } else {
+                roi_border_and_face_medians(&raw_linear[i], &raw_valid[i], w, roi, h, true)
+            }) else {
                 continue;
             };
             let ratio = b_k / b_ref;
@@ -1454,19 +2303,31 @@ fn estimate_temporal_sigma_frame(input: &TemporalNoiseInput<'_>) -> Option<f64> 
 
     let (a, b) = pick_pair(BurstIllumination::Lit, Some(input.anchor_idx))
         .or_else(|| pick_pair(BurstIllumination::Dark, None))?;
-    let mut diffs = Vec::new();
+    let a_img = &input.aligned[a];
+    let b_img = &input.aligned[b];
+    let av = &input.aligned_valid[a];
+    let bv = &input.aligned_valid[b];
+    let mut diffs = Vec::with_capacity((input.roi.3 - input.roi.1) * (input.roi.2 - input.roi.0));
+    let mut first_d: Option<f32> = None;
+    let mut all_equal = true;
     for y in input.roi.1..input.roi.3 {
         let row = y * input.w;
-        for x in input.roi.0..input.roi.2 {
-            let idx = row + x;
-            if input.valid[idx] == 0
-                || input.aligned_valid[a][idx] == 0
-                || input.aligned_valid[b][idx] == 0
-            {
+        let ar = &a_img[row + input.roi.0..row + input.roi.2];
+        let br = &b_img[row + input.roi.0..row + input.roi.2];
+        let vr = &input.valid[row + input.roi.0..row + input.roi.2];
+        let avr = &av[row + input.roi.0..row + input.roi.2];
+        let bvr = &bv[row + input.roi.0..row + input.roi.2];
+        for col in 0..ar.len() {
+            if (vr[col] & avr[col] & bvr[col]) == 0 {
                 continue;
             }
-            let d = f64::from(input.aligned[b][idx]) - f64::from(input.aligned[a][idx]);
+            let d = br[col] - ar[col];
             if d.is_finite() {
+                match first_d {
+                    None => first_d = Some(d),
+                    Some(fd) if d != fd => all_equal = false,
+                    Some(_) => {}
+                }
                 diffs.push(d);
             }
         }
@@ -1474,11 +2335,14 @@ fn estimate_temporal_sigma_frame(input: &TemporalNoiseInput<'_>) -> Option<f64> 
     if diffs.len() < MIN_VALID_FACE_PIXELS {
         return None;
     }
-    let med_d = median_f64(&mut diffs)?;
+    if all_equal {
+        return Some(0.0);
+    }
+    let med_d = median_f32_slice_fast(&mut diffs)? as f32;
     for v in &mut diffs {
         *v = (*v - med_d).abs();
     }
-    let mad = median_f64(&mut diffs)?;
+    let mad = median_f32_slice_fast(&mut diffs)?;
     Some((MAD_TO_SIGMA / std::f64::consts::SQRT_2) * mad)
 }
 
@@ -1540,23 +2404,33 @@ struct CovSlopeInput<'a> {
     sigma_frame: f64,
 }
 
-fn compute_strobe_cov_slope(input: &CovSlopeInput<'_>) -> (f64, f64) {
-    let mut lit_vals = Vec::new();
-    for y in input.roi.1..input.roi.3 {
-        let row = y * input.w;
-        for x in input.roi.0..input.roi.2 {
-            let idx = row + x;
-            if input.valid[idx] != 0
-                && input.lit_ref_valid[idx] != 0
-                && input.lit_ref[idx].is_finite()
-                && input.active_delta_l[idx].is_finite()
-            {
-                lit_vals.push(f64::from(input.lit_ref[idx]));
+fn compute_strobe_cov_slope(
+    input: &CovSlopeInput<'_>,
+    lit_med_override: Option<f64>,
+) -> (f64, f64) {
+    let lit_med = match lit_med_override {
+        Some(m) => m,
+        None => {
+            let mut lit_vals =
+                Vec::with_capacity((input.roi.3 - input.roi.1) * (input.roi.2 - input.roi.0));
+            for y in input.roi.1..input.roi.3 {
+                let row = y * input.w;
+                for x in input.roi.0..input.roi.2 {
+                    let idx = row + x;
+                    if (input.valid[idx] & input.lit_ref_valid[idx]) != 0 {
+                        let lv = input.lit_ref[idx];
+                        let av = input.active_delta_l[idx];
+                        if lv.is_finite() && av.is_finite() {
+                            lit_vals.push(lv);
+                        }
+                    }
+                }
             }
+            let Some(m) = median_f32_slice_fast(&mut lit_vals) else {
+                return (0.0, 0.0);
+            };
+            m
         }
-    }
-    let Some(lit_med) = median_f64(&mut lit_vals) else {
-        return (0.0, 0.0);
     };
     let spec_thresh = if lit_med > 1e-4 {
         SPECULAR_MED_MULT * lit_med
@@ -1564,55 +2438,46 @@ fn compute_strobe_cov_slope(input: &CovSlopeInput<'_>) -> (f64, f64) {
         f64::INFINITY
     };
 
-    let mut sum_x = 0.0_f64;
-    let mut sum_y = 0.0_f64;
+    // Single-pass shifted covariance/variance around lit_med (numerically
+    // centered while halving memory traffic over the face ROI).
+    let mut sum_dx = 0.0_f64;
+    let mut sum_dy = 0.0_f64;
+    let mut sum_xx = 0.0_f64;
+    let mut sum_xy = 0.0_f64;
     let mut count = 0usize;
     for y in input.roi.1..input.roi.3 {
         let row = y * input.w;
-        for x in input.roi.0..input.roi.2 {
-            let idx = row + x;
-            if input.valid[idx] == 0 || input.lit_ref_valid[idx] == 0 {
+        let vr = &input.valid[row + input.roi.0..row + input.roi.2];
+        let lvr = &input.lit_ref_valid[row + input.roi.0..row + input.roi.2];
+        let lr = &input.lit_ref[row + input.roi.0..row + input.roi.2];
+        let ar = &input.active_delta_l[row + input.roi.0..row + input.roi.2];
+        for col in 0..vr.len() {
+            if (vr[col] & lvr[col]) == 0 {
                 continue;
             }
-            let x_val = f64::from(input.lit_ref[idx]);
-            let y_val = f64::from(input.active_delta_l[idx]);
+            let x_val = f64::from(lr[col]);
+            let y_val = f64::from(ar[col]);
             if !x_val.is_finite() || !y_val.is_finite() || x_val > spec_thresh {
                 continue;
             }
-            sum_x += x_val;
-            sum_y += y_val;
+            let dx = x_val - lit_med;
+            sum_dx += dx;
+            sum_dy += y_val;
+            sum_xx += dx * dx;
+            sum_xy += dx * y_val;
             count += 1;
         }
     }
     if count < MIN_VALID_FACE_PIXELS {
         return (0.0, 0.0);
     }
-    let mean_x = sum_x / count as f64;
-    let mean_y = sum_y / count as f64;
-    let mut var_x = 0.0_f64;
-    let mut cov_xy = 0.0_f64;
-    for y in input.roi.1..input.roi.3 {
-        let row = y * input.w;
-        for x in input.roi.0..input.roi.2 {
-            let idx = row + x;
-            if input.valid[idx] == 0 || input.lit_ref_valid[idx] == 0 {
-                continue;
-            }
-            let x_val = f64::from(input.lit_ref[idx]);
-            let y_val = f64::from(input.active_delta_l[idx]);
-            if !x_val.is_finite() || !y_val.is_finite() || x_val > spec_thresh {
-                continue;
-            }
-            let dx = x_val - mean_x;
-            let dy = y_val - mean_y;
-            var_x += dx * dx;
-            cov_xy += dx * dy;
-        }
-    }
-    var_x /= count as f64;
-    cov_xy /= count as f64;
+    let inv_n = 1.0 / count as f64;
+    let mean_dx = sum_dx * inv_n;
+    let mean_dy = sum_dy * inv_n;
+    let var_x = (sum_xx * inv_n - mean_dx * mean_dx).max(0.0);
+    let cov_xy = sum_xy * inv_n - mean_dx * mean_dy;
     let slope = (cov_xy - input.w_ref * input.sigma_frame * input.sigma_frame) / (var_x + VAR_REG);
-    (slope, var_x.max(0.0).sqrt())
+    (slope, var_x.sqrt())
 }
 
 /// Demodulate an alternating NIR strobe burst in linear radiance space.
@@ -1724,32 +2589,40 @@ pub fn demodulate_strobe_burst(
         );
     };
 
-    // Build saturation masks and raw linearized radiance buffers.
-    let pedestal = ctx.lut.black_pedestal();
+    // Build saturation masks and raw linearized radiance buffers in one pass.
     let mut raw_linear = Vec::with_capacity(frames.len());
     let mut raw_valid = Vec::with_capacity(frames.len());
+    let mut frame_has_sat = Vec::with_capacity(frames.len());
     let mut grey16_zero_shift_clamp = false;
     for f in frames {
-        let (mask, g16) = build_sat_mask(f, len, ctx.white_level, ctx.grey16_shift);
+        let (lin, mask, g16, any_sat) =
+            build_sat_mask_and_linearize(f, len, &ctx.lut, ctx.white_level, ctx.grey16_shift);
         if g16 {
             grey16_zero_shift_clamp = true;
         }
-        let lin: Vec<f32> = f
-            .pixels
-            .iter()
-            .map(|&px| (ctx.lut.lookup(px) - pedestal).max(0.0))
-            .collect();
         raw_linear.push(lin);
         raw_valid.push(mask);
+        frame_has_sat.push(any_sat);
     }
 
-    // Exposure/ISO normalization (or safe SamePhaseBorderOnly fallback).
-    let (scales, transient, exposure_norm_source) =
-        compute_exposure_scales(frames, &raw_linear, &raw_valid, wu, hu, roi, anchor_idx);
-    let mut norm_linear = Vec::with_capacity(frames.len());
-    for (lin, &scale) in raw_linear.iter().zip(scales.iter()) {
+    // Exposure/ISO normalization (or safe SamePhaseBorderOnly fallback), in place.
+    let (scales, transient, exposure_norm_source) = compute_exposure_scales(
+        frames,
+        &raw_linear,
+        &raw_valid,
+        &ctx.lut,
+        (wu, hu),
+        roi,
+        anchor_idx,
+    );
+    let mut norm_linear = raw_linear;
+    for (lin, &scale) in norm_linear.iter_mut().zip(scales.iter()) {
         let inv_s = (1.0 / scale) as f32;
-        norm_linear.push(lin.iter().map(|&v| v * inv_s).collect::<Vec<f32>>());
+        if inv_s != 1.0 {
+            for v in lin.iter_mut() {
+                *v *= inv_s;
+            }
+        }
     }
 
     let Some(selection) = select_lock_in_kernel(frames, &transient, anchor_idx) else {
@@ -1823,38 +2696,125 @@ pub fn demodulate_strobe_burst(
         }
     }
 
+    // Count saturated face pixels on raw_valid before moving masks into aligned_valid.
+    let mut participating = vec![false; frames.len()];
+    match &selection {
+        SelectedKernel::Triplets { triplets, .. } => {
+            for tr in triplets {
+                participating[tr.i0] = true;
+                participating[tr.i1] = true;
+                participating[tr.i2] = true;
+            }
+        }
+        SelectedKernel::SinglePair { lit_idx, dark_idx } => {
+            participating[*lit_idx] = true;
+            participating[*dark_idx] = true;
+        }
+    }
+    let part_indices: Vec<usize> = participating
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.then_some(i))
+        .collect();
+    let face_total = (roi.2 - roi.0) * (roi.3 - roi.1);
+    let any_part_sat = part_indices.iter().any(|&pi| frame_has_sat[pi]);
+    let mut face_sat_count = 0usize;
+    if any_part_sat {
+        match part_indices.as_slice() {
+            [i0, i1] => {
+                let rv0 = &raw_valid[*i0];
+                let rv1 = &raw_valid[*i1];
+                for y in roi.1..roi.3 {
+                    let row = y * wu;
+                    for x in roi.0..roi.2 {
+                        let p = row + x;
+                        if (rv0[p] & rv1[p]) == 0 {
+                            face_sat_count += 1;
+                        }
+                    }
+                }
+            }
+            [i0, i1, i2] => {
+                let rv0 = &raw_valid[*i0];
+                let rv1 = &raw_valid[*i1];
+                let rv2 = &raw_valid[*i2];
+                for y in roi.1..roi.3 {
+                    let row = y * wu;
+                    for x in roi.0..roi.2 {
+                        let p = row + x;
+                        if (rv0[p] & rv1[p] & rv2[p]) == 0 {
+                            face_sat_count += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                for y in roi.1..roi.3 {
+                    let row = y * wu;
+                    for x in roi.0..roi.2 {
+                        let p = row + x;
+                        let mut any_sat = false;
+                        for &pi in &part_indices {
+                            if raw_valid[pi][p] == 0 {
+                                any_sat = true;
+                                break;
+                            }
+                        }
+                        if any_sat {
+                            face_sat_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let id_m = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let all_part_unwarped_unsat = !any_part_sat
+        && part_indices
+            .iter()
+            .all(|&pi| pi == anchor_idx || transforms[pi].m == id_m);
+
     // Warp participating frames in linear space with strict 4-tap validity propagation.
     let mut aligned = Vec::with_capacity(frames.len());
     let mut aligned_valid = Vec::with_capacity(frames.len());
-    for i in 0..frames.len() {
-        if i == anchor_idx || transient[i] {
-            aligned.push(norm_linear[i].clone());
-            aligned_valid.push(raw_valid[i].clone());
+    for (i, (lin, rv)) in norm_linear
+        .into_iter()
+        .zip(raw_valid.into_iter())
+        .enumerate()
+    {
+        let is_identity = transforms[i].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        if i == anchor_idx || transient[i] || is_identity {
+            aligned.push(lin);
+            aligned_valid.push(rv);
         } else if let Some((wf, wv)) =
-            warp_linear_affine_with_support(&norm_linear[i], &raw_valid[i], w, h, &transforms[i])
+            warp_linear_affine_with_support(&lin, &rv, w, h, &transforms[i])
         {
             aligned.push(wf);
             aligned_valid.push(wv);
         } else {
-            aligned.push(norm_linear[i].clone());
-            aligned_valid.push(raw_valid[i].clone());
+            aligned.push(lin);
+            aligned_valid.push(rv);
         }
     }
 
     // Compute exact per-frame kernel weights, active_delta_l, ambient_l, and combined valid_mask.
     let mut weights = vec![0.0_f64; frames.len()];
-    let mut active_delta_l = vec![0.0_f32; len];
-    let mut ambient_l = vec![0.0_f32; len];
-    let mut valid_mask = vec![1u8; len];
-    let mut participating = vec![false; frames.len()];
+    let mut active_delta_l: Vec<f32>;
+    let mut ambient_l: Vec<f32>;
+    let mut valid_mask: Vec<u8>;
+    let mut unwarped_ambient_u8_idx: Option<usize> = None;
+
+    let non_transient_lit = frames
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| !transient[*i] && f.illumination == BurstIllumination::Lit)
+        .count();
 
     let kernel = match selection {
         SelectedKernel::Triplets { kind, triplets } => {
             let inv_m = 1.0 / triplets.len() as f64;
             for tr in &triplets {
-                participating[tr.i0] = true;
-                participating[tr.i1] = true;
-                participating[tr.i2] = true;
                 let oma = 1.0 - tr.alpha;
                 if tr.first_is_lit {
                     weights[tr.i0] += oma * inv_m;
@@ -1866,85 +2826,200 @@ pub fn demodulate_strobe_burst(
                     weights[tr.i2] -= tr.alpha * inv_m;
                 }
             }
-            for (i, &is_p) in participating.iter().enumerate() {
-                if !is_p {
-                    continue;
+            if triplets.len() == 1 {
+                let tr = triplets[0];
+                let mut any_invalid = 0u8;
+                if all_part_unwarped_unsat {
+                    valid_mask = vec![1u8; len];
+                } else {
+                    let v0 = &aligned_valid[tr.i0];
+                    let v1 = &aligned_valid[tr.i1];
+                    let v2 = &aligned_valid[tr.i2];
+                    valid_mask = v0
+                        .iter()
+                        .zip(v1.iter())
+                        .zip(v2.iter())
+                        .map(|((&a, &b), &c)| {
+                            let ok = a & b & c;
+                            any_invalid |= ok ^ 1;
+                            ok
+                        })
+                        .collect();
                 }
-                for (dst, &sv) in valid_mask.iter_mut().zip(aligned_valid[i].iter()) {
-                    *dst &= sv;
-                }
-            }
-            for p in 0..len {
-                if valid_mask[p] == 0 {
-                    continue;
-                }
-                let mut act = 0.0_f64;
-                let mut amb = 0.0_f64;
-                for tr in &triplets {
-                    let v0 = f64::from(aligned[tr.i0][p]);
-                    let v1 = f64::from(aligned[tr.i1][p]);
-                    let v2 = f64::from(aligned[tr.i2][p]);
-                    let oma = 1.0 - tr.alpha;
-                    if tr.first_is_lit {
-                        act += oma * v0 - v1 + tr.alpha * v2;
-                        amb += v1;
-                    } else {
-                        let interp_dark = oma * v0 + tr.alpha * v2;
-                        act += v1 - interp_dark;
-                        amb += interp_dark;
+                let oma = (1.0 - tr.alpha) as f32;
+                let alpha = tr.alpha as f32;
+                if tr.first_is_lit {
+                    if transforms[tr.i1].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+                        && scales[tr.i1] == 1.0
+                        && ctx.lut.monotone_non_decreasing
+                    {
+                        unwarped_ambient_u8_idx = Some(tr.i1);
+                    }
+                    // Branchless vectorized active combination; tr.i1 is Dark and
+                    // non_transient_lit >= 2 so aligned[tr.i1] is never read again.
+                    {
+                        let a0 = &aligned[tr.i0];
+                        let a1 = &aligned[tr.i1];
+                        let a2 = &aligned[tr.i2];
+                        active_delta_l = a0
+                            .iter()
+                            .zip(a1.iter())
+                            .zip(a2.iter())
+                            .map(|((&x0, &x1), &x2)| oma * x0 - x1 + alpha * x2)
+                            .collect();
+                    }
+                    ambient_l = std::mem::take(&mut aligned[tr.i1]);
+                    if any_invalid != 0 {
+                        for p in 0..len {
+                            if valid_mask[p] == 0 {
+                                active_delta_l[p] = 0.0;
+                                ambient_l[p] = 0.0;
+                            }
+                        }
+                    }
+                } else {
+                    active_delta_l = vec![0.0_f32; len];
+                    ambient_l = vec![0.0_f32; len];
+                    let a0 = &aligned[tr.i0];
+                    let a1 = &aligned[tr.i1];
+                    let a2 = &aligned[tr.i2];
+                    for p in 0..len {
+                        let interp_dark = oma * a0[p] + alpha * a2[p];
+                        active_delta_l[p] = a1[p] - interp_dark;
+                        ambient_l[p] = interp_dark;
+                    }
+                    if any_invalid != 0 {
+                        for p in 0..len {
+                            if valid_mask[p] == 0 {
+                                active_delta_l[p] = 0.0;
+                                ambient_l[p] = 0.0;
+                            }
+                        }
                     }
                 }
-                active_delta_l[p] = (act * inv_m) as f32;
-                ambient_l[p] = (amb * inv_m) as f32;
+            } else {
+                active_delta_l = vec![0.0_f32; len];
+                ambient_l = vec![0.0_f32; len];
+                valid_mask = vec![1u8; len];
+                for (i, &is_p) in participating.iter().enumerate() {
+                    if !is_p {
+                        continue;
+                    }
+                    for (dst, &sv) in valid_mask.iter_mut().zip(aligned_valid[i].iter()) {
+                        *dst &= sv;
+                    }
+                }
+                for p in 0..len {
+                    if valid_mask[p] == 0 {
+                        continue;
+                    }
+                    let mut act = 0.0_f64;
+                    let mut amb = 0.0_f64;
+                    for tr in &triplets {
+                        let v0 = f64::from(aligned[tr.i0][p]);
+                        let v1 = f64::from(aligned[tr.i1][p]);
+                        let v2 = f64::from(aligned[tr.i2][p]);
+                        let oma = 1.0 - tr.alpha;
+                        if tr.first_is_lit {
+                            act += oma * v0 - v1 + tr.alpha * v2;
+                            amb += v1;
+                        } else {
+                            let interp_dark = oma * v0 + tr.alpha * v2;
+                            act += v1 - interp_dark;
+                            amb += interp_dark;
+                        }
+                    }
+                    active_delta_l[p] = (act * inv_m) as f32;
+                    ambient_l[p] = (amb * inv_m) as f32;
+                }
             }
             kind
         }
         SelectedKernel::SinglePair { lit_idx, dark_idx } => {
-            participating[lit_idx] = true;
-            participating[dark_idx] = true;
             weights[lit_idx] = 1.0;
             weights[dark_idx] = -1.0;
-            for p in 0..len {
-                let ok = aligned_valid[lit_idx][p] & aligned_valid[dark_idx][p];
-                valid_mask[p] = ok;
-                if ok != 0 {
-                    let l_val = f64::from(aligned[lit_idx][p]);
-                    let d_val = f64::from(aligned[dark_idx][p]);
-                    active_delta_l[p] = (l_val - d_val) as f32;
-                    ambient_l[p] = d_val as f32;
+            if transforms[dark_idx].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+                && scales[dark_idx] == 1.0
+                && ctx.lut.monotone_non_decreasing
+            {
+                unwarped_ambient_u8_idx = Some(dark_idx);
+            }
+            let mut any_invalid = 0u8;
+            valid_mask = aligned_valid[lit_idx]
+                .iter()
+                .zip(aligned_valid[dark_idx].iter())
+                .map(|(&a, &b)| {
+                    let ok = a & b;
+                    any_invalid |= ok ^ 1;
+                    ok
+                })
+                .collect();
+            active_delta_l = aligned[lit_idx]
+                .iter()
+                .zip(aligned[dark_idx].iter())
+                .map(|(&l, &d)| l - d)
+                .collect();
+            if non_transient_lit >= 2 {
+                ambient_l = std::mem::take(&mut aligned[dark_idx]);
+            } else {
+                ambient_l = aligned[dark_idx].clone();
+            }
+            if any_invalid != 0 {
+                for p in 0..len {
+                    if valid_mask[p] == 0 {
+                        active_delta_l[p] = 0.0;
+                        ambient_l[p] = 0.0;
+                    }
                 }
             }
             LockInKernel::SinglePair
         }
     };
 
-    // Measure face coverage, saturation fraction, active/ambient medians, and negative fraction.
-    let face_total = (roi.2 - roi.0) * (roi.3 - roi.1);
-    let mut face_sat_count = 0usize;
+    // Measure face coverage, active/ambient medians, and negative fraction.
     let mut face_valid_count = 0usize;
     let mut neg_count = 0usize;
-    let mut active_vals = Vec::with_capacity(face_total);
-    let mut ambient_vals = Vec::with_capacity(face_total);
+    let mut active_keys = Vec::with_capacity(face_total);
+    let mut ambient_keys = if unwarped_ambient_u8_idx.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(face_total)
+    };
+    let use_amb_hist = unwarped_ambient_u8_idx.is_some();
     for y in roi.1..roi.3 {
         let row = y * wu;
-        for x in roi.0..roi.2 {
-            let p = row + x;
-            let any_sat = participating
-                .iter()
-                .enumerate()
-                .any(|(i, &is_p)| is_p && raw_valid[i][p] == 0);
-            if any_sat {
-                face_sat_count += 1;
-            }
-            if valid_mask[p] != 0 {
-                face_valid_count += 1;
-                let a = f64::from(active_delta_l[p]);
-                let m = f64::from(ambient_l[p]);
-                if a < 0.0 {
-                    neg_count += 1;
+        let vr = &valid_mask[row + roi.0..row + roi.2];
+        let ar = &active_delta_l[row + roi.0..row + roi.2];
+        if use_amb_hist {
+            for col in 0..vr.len() {
+                if vr[col] != 0 {
+                    face_valid_count += 1;
+                    let a = ar[col];
+                    if a < 0.0 {
+                        neg_count += 1;
+                    }
+                    if a.is_finite() {
+                        active_keys.push(f32_ord_key(a));
+                    }
                 }
-                active_vals.push(a);
-                ambient_vals.push(m);
+            }
+        } else {
+            let mr = &ambient_l[row + roi.0..row + roi.2];
+            for col in 0..vr.len() {
+                if vr[col] != 0 {
+                    face_valid_count += 1;
+                    let a = ar[col];
+                    if a < 0.0 {
+                        neg_count += 1;
+                    }
+                    if a.is_finite() {
+                        active_keys.push(f32_ord_key(a));
+                    }
+                    let m = mr[col];
+                    if m.is_finite() {
+                        ambient_keys.push(f32_ord_key(m));
+                    }
+                }
             }
         }
     }
@@ -1964,8 +3039,13 @@ pub fn demodulate_strobe_burst(
     } else {
         0.0
     };
-    let active_median = median_f64(&mut active_vals).unwrap_or(0.0) as f32;
-    let ambient_median = median_f64(&mut ambient_vals).unwrap_or(0.0) as f32;
+    let active_median = median_ord_keys_fast(&mut active_keys).unwrap_or(0.0) as f32;
+    let ambient_median = (if let Some(amb_idx) = unwarped_ambient_u8_idx {
+        roi_u8_median_masked(frames[amb_idx].pixels, &valid_mask, wu, roi, &ctx.lut)
+    } else {
+        median_ord_keys_fast(&mut ambient_keys)
+    })
+    .unwrap_or(0.0) as f32;
     let active_to_ambient_eta = active_median.max(0.0) / ambient_median.max(ETA_DENOM_FLOOR);
 
     // Consistent difference-frame noise floor (temporal for >=2 same-phase frames, else Immerkaer).
@@ -2003,19 +3083,43 @@ pub fn demodulate_strobe_burst(
         })
         .unwrap_or(anchor_idx);
     let cov_w_ref = weights[cov_ref_idx];
-    let (strobe_cov_slope_f64, lit_std) = compute_strobe_cov_slope(&CovSlopeInput {
-        active_delta_l: &active_delta_l,
-        lit_ref: &aligned[cov_ref_idx],
-        lit_ref_valid: &aligned_valid[cov_ref_idx],
-        valid: &valid_mask,
-        w: wu,
-        roi,
-        w_ref: cov_w_ref,
-        sigma_frame: f64::from(noise_sigma_frame),
-    });
+    let lit_med_override = if (cov_ref_idx == anchor_idx
+        || transforms[cov_ref_idx].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        && scales[cov_ref_idx] == 1.0
+        && ctx.lut.monotone_non_decreasing
+    {
+        roi_u8_median_masked(frames[cov_ref_idx].pixels, &valid_mask, wu, roi, &ctx.lut)
+    } else {
+        None
+    };
+    let (strobe_cov_slope_f64, lit_std) = compute_strobe_cov_slope(
+        &CovSlopeInput {
+            active_delta_l: &active_delta_l,
+            lit_ref: &aligned[cov_ref_idx],
+            lit_ref_valid: &aligned_valid[cov_ref_idx],
+            valid: &valid_mask,
+            w: wu,
+            roi,
+            w_ref: cov_w_ref,
+            sigma_frame: f64::from(noise_sigma_frame),
+        },
+        lit_med_override,
+    );
     let strobe_cov_slope = strobe_cov_slope_f64 as f32;
 
-    let (ambient_border_med, _) = roi_border_and_face_medians(&ambient_l, &valid_mask, wu, roi, hu);
+    let (ambient_border_med, _) = if let Some(amb_idx) = unwarped_ambient_u8_idx {
+        roi_border_and_face_medians_u8(
+            frames[amb_idx].pixels,
+            &valid_mask,
+            wu,
+            roi,
+            hu,
+            &ctx.lut,
+            false,
+        )
+    } else {
+        roi_border_and_face_medians(&ambient_l, &valid_mask, wu, roi, hu, false)
+    };
     let border_is_dark_or_contrasty = ambient_border_med
         .is_some_and(|b| f64::from(ambient_median) / b.max(0.01) > 1.5 || b < 0.15);
     let well_textured = lit_std > 1.5 * f64::from(noise_sigma_frame).max(1e-4);
@@ -2042,10 +3146,11 @@ pub fn demodulate_strobe_burst(
         && strobe_cov_slope < EMISSIVE_SLOPE_MAX
         && active_to_ambient_eta < EMISSIVE_ETA_MAX;
 
+    let lit_ref_linear = std::mem::take(&mut aligned[anchor_idx]);
     LinearLockInResult {
         width: w,
         height: h,
-        lit_ref_linear: aligned[anchor_idx].clone(),
+        lit_ref_linear,
         active_delta_l,
         ambient_l,
         valid_mask,

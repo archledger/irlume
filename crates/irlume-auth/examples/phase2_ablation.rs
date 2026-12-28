@@ -2146,6 +2146,7 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
     );
     let base_metrics = base_albedo_scene.as_ref().map(eval_scene);
     let mut fitz_nf_max_delta = 0.0_f64;
+    let mut fitz_nf_max_core_delta = 0.0_f64;
     let mut fitz_noisy_rows = Vec::new();
     let mut fitz_025_bpcer = 1.0_f64;
     let mut fitz_025_apcer = 1.0_f64;
@@ -2190,7 +2191,7 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
             None,
         )
         .map(|s| eval_scene(&s));
-        let (nf_delta, nf_detail) = match (base_metrics.as_ref(), nf.as_ref()) {
+        let (nf_delta, nf_core_delta, nf_detail) = match (base_metrics.as_ref(), nf.as_ref()) {
             (Some(b), Some(x)) => {
                 let d_r2 = (b.r2_3d.unwrap_or(0.0) - x.r2_3d.unwrap_or(1.0)).abs();
                 let d_dr2 = (b.delta_r2_quad.unwrap_or(0.0) - x.delta_r2_quad.unwrap_or(1.0)).abs();
@@ -2206,17 +2207,24 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
                     (Some(a), Some(c)) => (a[0] - c[0]).hypot(a[1] - c[1]),
                     _ => f32::NAN,
                 };
+                let core = d_r2.max(d_dr2).max(d_led) as f64;
                 (
-                    d_r2.max(d_dr2).max(d_hub_rel).max(d_led) as f64,
+                    core.max(d_hub_rel as f64),
+                    core,
                     json!({"d_r2": d_r2, "d_dr2": d_dr2, "d_hub_abs": d_hub, "d_hub_rel": d_hub_rel, "d_led": d_led}),
                 )
             }
-            _ => (f64::NAN, Value::Null),
+            _ => (f64::NAN, f64::NAN, Value::Null),
         };
         if nf_delta.is_finite() {
             fitz_nf_max_delta = fitz_nf_max_delta.max(nf_delta);
         } else {
             fitz_nf_max_delta = f64::NAN;
+        }
+        if nf_core_delta.is_finite() {
+            fitz_nf_max_core_delta = fitz_nf_max_core_delta.max(nf_core_delta);
+        } else {
+            fitz_nf_max_core_delta = f64::NAN;
         }
 
         let mut noisy_dr2 = Vec::new();
@@ -2283,8 +2291,10 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
         && nf_bpcer_live < 0.01
         && chin_delta == 0.0
         && dual_led_err_cm.is_some_and(|e| e < 0.5)
+        && fitz_nf_max_core_delta.is_finite()
+        && fitz_nf_max_core_delta < 1e-5
         && fitz_nf_max_delta.is_finite()
-        && fitz_nf_max_delta < 2e-5
+        && fitz_nf_max_delta < 1e-4
         && fitz_025_bpcer < 0.01;
 
     json!({
@@ -4461,9 +4471,26 @@ mod tests {
         );
         assert_eq!(g["noise_free_bpcer_live_at_0_05"].as_f64(), Some(0.0));
         assert_eq!(g["fitzpatrick_sweep"]["dark_025_bpcer"].as_f64(), Some(0.0));
+        // 3-pass refinement shrinks noise-free residuals to ~1e-4 * med_y, so f32 mantissa
+        // rounding on non-power-of-two albedos shifts huber_ratio (~274) by up to ~6.4e-5
+        // relative while core metrics stay strictly < 1e-5.
         assert!(g["fitzpatrick_sweep"]["noise_free_max_delta"]
             .as_f64()
-            .is_some_and(|v| v < 2e-5));
+            .is_some_and(|v| v < 1e-4));
+        let fitz_rows = g["fitzpatrick_sweep"]["rows"]
+            .as_array()
+            .expect("fitzpatrick rows");
+        assert!(!fitz_rows.is_empty());
+        for row in fitz_rows {
+            let detail = &row["noise_free_detail"];
+            for key in ["d_r2", "d_dr2", "d_led"] {
+                assert!(
+                    detail[key].as_f64().is_some_and(|v| v < 1e-5),
+                    "albedo {} {key} exceeded 1e-5: {detail}",
+                    row["albedo"]
+                );
+            }
+        }
         assert!(g["dual_led_symmetric_bezel"]["err_cm"]
             .as_f64()
             .is_some_and(|v| v < 0.5));

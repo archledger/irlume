@@ -655,7 +655,9 @@ pub struct MeshPhotometryMetrics {
     pub flat_active_field: bool,
     /// Recovered co-planar bezel LED position `[L_x, L_y]` in cm (`L_z = 0`),
     /// clamped to `[-15.0, +15.0]` cm. `L_x > 0` is image-right of lens;
-    /// `L_y < 0` is above lens. Model predictions use the unclamped Pass 1 solve.
+    /// `L_y < 0` is above lens. Model predictions use the unclamped final valid
+    /// pass (Pass 2, falling back to Pass 1 if Pass 2 is ill-conditioned or
+    /// violates `phi > 0`).
     pub led_pos_cm: Option<[f32; 2]>,
     /// Recovered active radiant flux coefficient `phi > 0`.
     pub flux_phi: Option<f32>,
@@ -1633,7 +1635,10 @@ pub fn evaluate_mesh_photometry(
         return metrics;
     }
 
-    // 2-pass exact co-planar bezel near-field 3-parameter solver.
+    // 3-pass exact co-planar bezel near-field 3-parameter solver (Pass 0 at
+    // lens origin, then Pass 1 and Pass 2 updating d_k = ||P_LED - X_c|| with
+    // clamped [Lx, Ly]). If Pass 2 is ill-conditioned or violates phi > 0,
+    // abort Pass 2 cleanly and keep Pass 1.
     let Some(rows_p0) = build_nf_rows(&samples, [0.0, 0.0]) else {
         metrics.abstain_reason = Some(MeshPhotometryAbstainReason::SolverFailed);
         return metrics;
@@ -1663,10 +1668,24 @@ pub fn evaluate_mesh_photometry(
     }
     let lx1 = (theta_p1[1] / theta_p1[0]).clamp(-LED_CLAMP_CM, LED_CLAMP_CM);
     let ly1 = (theta_p1[2] / theta_p1[0]).clamp(-LED_CLAMP_CM, LED_CLAMP_CM);
-    let yhat_3d = eval_model_preds(&rows_p1, &theta_p1);
+
+    let (rows_final, theta_final, lx_final, ly_final) = match build_nf_rows(&samples, [lx1, ly1])
+        .and_then(|rows_p2| {
+            let theta_p2 = fit_equilibrated_ls(&rows_p2, &ys, &weights, TIKHONOV_REL)?;
+            if theta_p2[0] <= 0.0 || !theta_p2[0].is_finite() {
+                return None;
+            }
+            let lx2 = (theta_p2[1] / theta_p2[0]).clamp(-LED_CLAMP_CM, LED_CLAMP_CM);
+            let ly2 = (theta_p2[2] / theta_p2[0]).clamp(-LED_CLAMP_CM, LED_CLAMP_CM);
+            (lx2.is_finite() && ly2.is_finite()).then_some((rows_p2, theta_p2, lx2, ly2))
+        }) {
+        Some(p2) => p2,
+        None => (rows_p1, theta_p1, lx1, ly1),
+    };
+    let yhat_3d = eval_model_preds(&rows_final, &theta_final);
 
     // Optional 4-parameter ambient-leak pedestal diagnostic.
-    let rows_ped: Vec<[f64; 4]> = rows_p1.iter().map(|r| [r[0], r[1], r[2], 1.0]).collect();
+    let rows_ped: Vec<[f64; 4]> = rows_final.iter().map(|r| [r[0], r[1], r[2], 1.0]).collect();
     let pedestal_frac = fit_equilibrated_ls(&rows_ped, &ys, &weights, TIKHONOV_REL)
         .map(|t| (t[3].abs() / med_y) as f32)
         .filter(|v| v.is_finite());
@@ -1791,8 +1810,8 @@ pub fn evaluate_mesh_photometry(
         config.min_total_vertices,
     );
 
-    metrics.led_pos_cm = Some([lx1 as f32, ly1 as f32]);
-    metrics.flux_phi = Some(theta_p1[0] as f32);
+    metrics.led_pos_cm = Some([lx_final as f32, ly_final as f32]);
+    metrics.flux_phi = Some(theta_final[0] as f32);
     metrics.pedestal_frac = pedestal_frac;
     metrics.r2_3d = Some(r2_3d as f32);
     metrics.r2_2d_lin = Some(r2_lin as f32);
@@ -2435,6 +2454,54 @@ mod tests {
                 "expected fail-closed for {extreme:?}: {out_ex:?}"
             );
         }
+
+        // 3-pass refinement keeps worst-case LED localization error < 0.50 cm
+        // across the full Gate 2.2 off-axis envelope (led=[4, -3] cm).
+        let env_led = [4.0_f64, -3.0_f64];
+        let env_phi = 1100.0_f64;
+        let mut env_valid = 0usize;
+        let mut env_max_err = 0.0_f64;
+        for &tx in &[-12.0_f32, 0.0, 12.0] {
+            for &ty in &[-6.0_f32, 0.0, 6.0] {
+                for &tz in &[35.0_f32, 50.0, 65.0] {
+                    for &yaw in &[-15.0_f32, 0.0, 15.0] {
+                        for &pitch in &[-15.0_f32, 15.0] {
+                            let p = make_pose(yaw, pitch, 0.0, [tx, ty, tz]);
+                            let (mesh_e, rad_e) = build_isolated(&p, &|xc, nc| {
+                                luces_radiance(env_phi, env_led, xc, nc)
+                            });
+                            let out_e = evaluate_mesh_photometry(
+                                &rad_e,
+                                &p,
+                                IrSamplingSource::IrNativeMesh(&mesh_e),
+                                &cfg,
+                            );
+                            if out_e.abstain_reason.is_none() {
+                                env_valid += 1;
+                                let led_e = out_e.led_pos_cm.expect("env led_pos_cm");
+                                let err_e = (f64::from(led_e[0]) - env_led[0])
+                                    .hypot(f64::from(led_e[1]) - env_led[1]);
+                                env_max_err = env_max_err.max(err_e);
+                                assert!(
+                                    err_e < 0.50,
+                                    "t=({tx},{ty},{tz}) ypr=({yaw},{pitch},0) led={led_e:?} err={err_e:.4}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    out_e.abstain_reason,
+                                    Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(env_valid > 0, "expected valid poses in Gate 2.2 envelope");
+        assert!(
+            env_max_err < 0.50,
+            "3-pass envelope max LED err {env_max_err:.4} cm >= 0.50 cm"
+        );
     }
 
     #[test]
@@ -2550,8 +2617,11 @@ mod tests {
                 assert!((l0[0] - bl0[0]).abs() < 1e-5 && (l0[1] - bl0[1]).abs() < 1e-5);
                 let h = out.huber_loss_ratio_quad_over_3d.expect("h");
                 let bh = b.huber_loss_ratio_quad_over_3d.expect("bh");
+                // 3-pass refinement drives the 3D residual down to ~1e-4 * med_y,
+                // so f32 mantissa rounding on non-power-of-two albedos (0.75)
+                // shifts huber_ratio (~425) by ~2.8e-5 relative (< 1e-4).
                 assert!(
-                    (h - bh).abs() / bh.abs().max(1.0) < 1e-5,
+                    (h - bh).abs() / bh.abs().max(1.0) < 1e-4,
                     "albedo={a} huber={h} baseline={bh}"
                 );
                 let n = out.nasal_err_ratio_2d_over_3d.expect("n");

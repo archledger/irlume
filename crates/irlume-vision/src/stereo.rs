@@ -2332,14 +2332,61 @@ fn sample_bilinear_f32(img: &[f32], w: usize, h: usize, x: f64, y: f64) -> Optio
     val.is_finite().then_some(val)
 }
 
-fn sample_bilinear_vec2(
-    field: &[[f64; 2]],
+#[derive(Clone, Copy)]
+struct PatchBilinear {
+    x0: usize,
+    y0: usize,
+    w00: f32,
+    w10: f32,
+    w01: f32,
+    w11: f32,
+}
+
+#[inline]
+fn patch_bilinear_interior(
+    cx: f64,
+    cy: f64,
+    r: usize,
+    side: usize,
+    w: usize,
+    h: usize,
+) -> Option<PatchBilinear> {
+    if !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    let rf = r as f64;
+    let base_x = cx - rf;
+    let base_y = cy - rf;
+    if base_x < 0.0 || base_y < 0.0 {
+        return None;
+    }
+    let x0 = base_x.floor() as usize;
+    let y0 = base_y.floor() as usize;
+    if x0.checked_add(side).is_none_or(|e| e >= w) || y0.checked_add(side).is_none_or(|e| e >= h) {
+        return None;
+    }
+    let fx = (base_x - (x0 as f64)) as f32;
+    let fy = (base_y - (y0 as f64)) as f32;
+    let omx = 1.0 - fx;
+    let omy = 1.0 - fy;
+    Some(PatchBilinear {
+        x0,
+        y0,
+        w00: omx * omy,
+        w10: fx * omy,
+        w01: omx * fy,
+        w11: fx * fy,
+    })
+}
+
+fn sample_bilinear_vec2_f32(
+    field: &[[f32; 2]],
     valid: &[bool],
     w: usize,
     h: usize,
     x: f64,
     y: f64,
-) -> Option<[f64; 2]> {
+) -> Option<[f32; 2]> {
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         return None;
     }
@@ -2359,8 +2406,8 @@ fn sample_bilinear_vec2(
     if !(*valid.get(i00)? && *valid.get(i10)? && *valid.get(i01)? && *valid.get(i11)?) {
         return None;
     }
-    let dx = x - (x0 as f64);
-    let dy = y - (y0 as f64);
+    let dx = (x - (x0 as f64)) as f32;
+    let dy = (y - (y0 as f64)) as f32;
     let f00 = field[i00];
     let f10 = field[i10];
     let f01 = field[i01];
@@ -2372,64 +2419,112 @@ fn sample_bilinear_vec2(
     (gx.is_finite() && gy.is_finite()).then_some([gx, gy])
 }
 
-fn compute_sobel_roi(
-    img: &[f64],
+fn compute_sobel_roi_f32(
+    img: &[f32],
     in_valid: &[bool],
     w: usize,
     h: usize,
-) -> (Vec<[f64; 2]>, Vec<bool>, Vec<f64>) {
+) -> (Vec<[f32; 2]>, Vec<bool>, Vec<f32>) {
     let len = w * h;
-    let mut grad = vec![[0.0; 2]; len];
+    let mut grad = vec![[0.0_f32; 2]; len];
     let mut out_valid = vec![false; len];
-    let mut mags = Vec::with_capacity(len);
+    let mut mags_sq = Vec::with_capacity(len);
     for y in 1..(h.saturating_sub(1)) {
+        let r0 = (y - 1) * w;
+        let r1 = y * w;
+        let r2 = (y + 1) * w;
+        let v0 = &in_valid[r0..r0 + w];
+        let v1 = &in_valid[r1..r1 + w];
+        let v2 = &in_valid[r2..r2 + w];
+        let s0 = &img[r0..r0 + w];
+        let s1 = &img[r1..r1 + w];
+        let s2 = &img[r2..r2 + w];
+        let g_row = &mut grad[r1..r1 + w];
+        let ov_row = &mut out_valid[r1..r1 + w];
         for x in 1..(w.saturating_sub(1)) {
-            let mut ok = true;
-            for dy in 0..3 {
-                let row = (y + dy - 1) * w;
-                if !(in_valid[row + x - 1] && in_valid[row + x] && in_valid[row + x + 1]) {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
+            if !(v0[x - 1]
+                && v0[x]
+                && v0[x + 1]
+                && v1[x - 1]
+                && v1[x]
+                && v1[x + 1]
+                && v2[x - 1]
+                && v2[x]
+                && v2[x + 1])
+            {
                 continue;
             }
-            let r0 = (y - 1) * w;
-            let r1 = y * w;
-            let r2 = (y + 1) * w;
-            let p00 = img[r0 + x - 1];
-            let p01 = img[r0 + x];
-            let p02 = img[r0 + x + 1];
-            let p10 = img[r1 + x - 1];
-            let p12 = img[r1 + x + 1];
-            let p20 = img[r2 + x - 1];
-            let p21 = img[r2 + x];
-            let p22 = img[r2 + x + 1];
+            let p00 = s0[x - 1];
+            let p01 = s0[x];
+            let p02 = s0[x + 1];
+            let p10 = s1[x - 1];
+            let p12 = s1[x + 1];
+            let p20 = s2[x - 1];
+            let p21 = s2[x];
+            let p22 = s2[x + 1];
             let gx = (-p00 + p02 - 2.0 * p10 + 2.0 * p12 - p20 + p22) * 0.125;
             let gy = (-p00 - 2.0 * p01 - p02 + p20 + 2.0 * p21 + p22) * 0.125;
             if gx.is_finite() && gy.is_finite() {
-                let idx = r1 + x;
-                grad[idx] = [gx, gy];
-                out_valid[idx] = true;
-                mags.push(gx.hypot(gy));
+                g_row[x] = [gx, gy];
+                ov_row[x] = true;
+                mags_sq.push(gx * gx + gy * gy);
             }
         }
     }
-    (grad, out_valid, mags)
+    (grad, out_valid, mags_sq)
 }
 
-fn p90_value(mags: &mut [f64]) -> f64 {
-    if mags.is_empty() {
+fn compute_sobel_strided_f32(
+    img: &[f32],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> (Vec<[f32; 2]>, Vec<bool>, Vec<f32>) {
+    let len = w * h;
+    let mut grad = vec![[0.0_f32; 2]; len];
+    let mut out_valid = vec![false; len];
+    let mut mags_sq = Vec::with_capacity(len);
+    for y in 1..(h.saturating_sub(1)) {
+        let s0 = &img[(y0 + y - 1) * stride + x0..(y0 + y - 1) * stride + x0 + w];
+        let s1 = &img[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + w];
+        let s2 = &img[(y0 + y + 1) * stride + x0..(y0 + y + 1) * stride + x0 + w];
+        let g_row = &mut grad[y * w..(y + 1) * w];
+        let ov_row = &mut out_valid[y * w..(y + 1) * w];
+        for x in 1..(w.saturating_sub(1)) {
+            let p00 = s0[x - 1];
+            let p01 = s0[x];
+            let p02 = s0[x + 1];
+            let p10 = s1[x - 1];
+            let p12 = s1[x + 1];
+            let p20 = s2[x - 1];
+            let p21 = s2[x];
+            let p22 = s2[x + 1];
+            let gx = (-p00 + p02 - 2.0 * p10 + 2.0 * p12 - p20 + p22) * 0.125;
+            let gy = (-p00 - 2.0 * p01 - p02 + p20 + 2.0 * p21 + p22) * 0.125;
+            let p11 = s1[x];
+            if gx.is_finite() && gy.is_finite() && p11.is_finite() {
+                g_row[x] = [gx, gy];
+                ov_row[x] = true;
+                mags_sq.push(gx * gx + gy * gy);
+            }
+        }
+    }
+    (grad, out_valid, mags_sq)
+}
+
+fn p90_value_from_sq_f32(mags_sq: &mut [f32]) -> f64 {
+    if mags_sq.is_empty() {
         return 0.0;
     }
-    mags.sort_by(f64::total_cmp);
-    let idx = (((mags.len() - 1) as f64) * 0.90).round() as usize;
-    mags[idx.min(mags.len() - 1)]
+    let idx = ((((mags_sq.len() - 1) as f64) * 0.90).round() as usize).min(mags_sq.len() - 1);
+    let (_, val, _) = mags_sq.select_nth_unstable_by(idx, f32::total_cmp);
+    f64::from((*val).max(0.0)).sqrt()
 }
 
-fn normalize_ngf(grad: &[[f64; 2]], valid: &[bool], eta: f64) -> Vec<[f64; 2]> {
-    let eta_sq = eta * eta;
+fn normalize_ngf_f32(grad: &[[f32; 2]], valid: &[bool], eta: f64) -> Vec<[f32; 2]> {
+    let eta_sq = (eta * eta) as f32;
     grad.iter()
         .zip(valid)
         .map(|(&[gx, gy], &ok)| {
@@ -2844,70 +2939,258 @@ pub fn extract_ngf_epipolar_matches(
     } else {
         1
     };
-    let mut warped_rgb = vec![0.0_f64; roi_len];
+    let mut warped_rgb = vec![0.0_f32; roi_len];
     let mut rgb_valid = vec![false; roi_len];
-    let mut ir_roi = vec![0.0_f64; roi_len];
-    let mut ir_valid = vec![false; roi_len];
 
-    for ry_local in 0..roi_h {
-        let iy = roi_y0 + ry_local;
-        for rx_local in 0..roi_w {
-            let ix = roi_x0 + rx_local;
-            let idx = ry_local * roi_w + rx_local;
-            let ir_v = f64::from(ir_linear_luma[iy * iw + ix]);
-            if ir_v.is_finite() {
-                ir_roi[idx] = ir_v;
-                ir_valid[idx] = true;
+    let (m0, m1, m2) = (
+        f64::from(inv_seed.m[0]),
+        f64::from(inv_seed.m[1]),
+        f64::from(inv_seed.m[2]),
+    );
+    let (m3, m4, m5) = (
+        f64::from(inv_seed.m[3]),
+        f64::from(inv_seed.m[4]),
+        f64::from(inv_seed.m[5]),
+    );
+    let kf = supersample as f64;
+    let inv_ss_area = (1.0 / (kf * kf)) as f32;
+    let mut ss_offsets = Vec::with_capacity(supersample * supersample);
+    let (o_min, o_max) = if supersample == 1 {
+        ss_offsets.push((0.0_f64, 0.0_f64));
+        (0.0_f64, 0.0_f64)
+    } else {
+        for sy_i in 0..supersample {
+            let oy = (sy_i as f64 + 0.5) / kf - 0.5;
+            for sx_i in 0..supersample {
+                let ox = (sx_i as f64 + 0.5) / kf - 0.5;
+                ss_offsets.push((m0 * ox + m1 * oy, m3 * ox + m4 * oy));
             }
-            if supersample == 1 {
-                let (sx, sy) = inv_seed.apply(ix as f32, iy as f32);
-                if let Some(val) =
-                    sample_bilinear_f32(rgb_linear_luma, rw, rh, f64::from(sx), f64::from(sy))
-                {
-                    warped_rgb[idx] = val;
-                    rgb_valid[idx] = true;
-                }
-            } else {
-                let kf = supersample as f64;
-                let mut sum = 0.0_f64;
-                let mut ok = true;
-                'ss: for sy_i in 0..supersample {
-                    let oy = (sy_i as f64 + 0.5) / kf - 0.5;
-                    let sample_iy = (iy as f64) + oy;
-                    for sx_i in 0..supersample {
-                        let ox = (sx_i as f64 + 0.5) / kf - 0.5;
-                        let sample_ix = (ix as f64) + ox;
-                        let m = &inv_seed.m;
-                        let sx = f64::from(m[0]) * sample_ix
-                            + f64::from(m[1]) * sample_iy
-                            + f64::from(m[2]);
-                        let sy = f64::from(m[3]) * sample_ix
-                            + f64::from(m[4]) * sample_iy
-                            + f64::from(m[5]);
-                        if let Some(val) = sample_bilinear_f32(rgb_linear_luma, rw, rh, sx, sy) {
-                            sum += val;
-                        } else {
-                            ok = false;
-                            break 'ss;
-                        }
-                    }
-                }
-                if ok {
-                    warped_rgb[idx] = sum / (kf * kf);
-                    rgb_valid[idx] = true;
-                }
+        }
+        let lo = 0.5 / kf - 0.5;
+        (lo, -lo)
+    };
+    let eps = 1e-6_f64;
+    let max_rx = (rw - 1) as f64 - eps;
+    let max_ry = (rh - 1) as f64 - eps;
+    let mut all_in_bounds = true;
+    for &corner_ix in &[roi_x0 as f64 + o_min, roi_x1 as f64 + o_max] {
+        for &corner_iy in &[roi_y0 as f64 + o_min, roi_y1 as f64 + o_max] {
+            let csx = m0 * corner_ix + m1 * corner_iy + m2;
+            let csy = m3 * corner_ix + m4 * corner_iy + m5;
+            if !csx.is_finite()
+                || !csy.is_finite()
+                || csx < eps
+                || csy < eps
+                || csx > max_rx
+                || csy > max_ry
+            {
+                all_in_bounds = false;
             }
         }
     }
 
-    let (grad_rgb, g_rgb_valid, mut mags_rgb) =
-        compute_sobel_roi(&warped_rgb, &rgb_valid, roi_w, roi_h);
-    let (grad_ir, g_ir_valid, mut mags_ir) = compute_sobel_roi(&ir_roi, &ir_valid, roi_w, roi_h);
-    if mags_rgb.is_empty() || mags_ir.is_empty() {
+    let mut base_sx = m0 * (roi_x0 as f64) + m1 * (roi_y0 as f64) + m2;
+    let mut base_sy = m3 * (roi_x0 as f64) + m4 * (roi_y0 as f64) + m5;
+    if all_in_bounds && m1 == 0.0 && m3 == 0.0 {
+        // Axis-aligned affine fast-path: precompute X and Y tap indices and
+        // bilinear weights once per axis instead of floor() per ROI pixel.
+        let mut x_taps: Vec<(usize, f32, f32)> = Vec::with_capacity(roi_w * supersample);
+        let mut y_taps: Vec<(usize, f32, f32)> = Vec::with_capacity(roi_h * supersample);
+        let oxs: Vec<f64> = if supersample == 1 {
+            vec![0.0]
+        } else {
+            (0..supersample)
+                .map(|i| m0 * ((i as f64 + 0.5) / kf - 0.5))
+                .collect()
+        };
+        let oys: Vec<f64> = if supersample == 1 {
+            vec![0.0]
+        } else {
+            (0..supersample)
+                .map(|i| m4 * ((i as f64 + 0.5) / kf - 0.5))
+                .collect()
+        };
+        for rx_local in 0..roi_w {
+            let sx_cur = base_sx + (rx_local as f64) * m0;
+            for &dxo in &oxs {
+                let sx = sx_cur + dxo;
+                let x0 = sx as usize;
+                let dx = (sx - (x0 as f64)) as f32;
+                x_taps.push((x0, 1.0 - dx, dx));
+            }
+        }
+        for ry_local in 0..roi_h {
+            let sy_cur = base_sy + (ry_local as f64) * m4;
+            for &dyo in &oys {
+                let sy = sy_cur + dyo;
+                let y0 = sy as usize;
+                let dy = (sy - (y0 as f64)) as f32;
+                y_taps.push((y0 * rw, 1.0 - dy, dy));
+            }
+        }
+        for ry_local in 0..roi_h {
+            let row_dst = ry_local * roi_w;
+            let rgb_dst = &mut warped_rgb[row_dst..row_dst + roi_w];
+            let rgb_vdst = &mut rgb_valid[row_dst..row_dst + roi_w];
+            let yt = &y_taps[ry_local * supersample..(ry_local + 1) * supersample];
+            if supersample == 1 {
+                let (yr0, omy, dy) = yt[0];
+                let s0 = &rgb_linear_luma[yr0..yr0 + rw];
+                let s1 = &rgb_linear_luma[yr0 + rw..yr0 + 2 * rw];
+                for rx_local in 0..roi_w {
+                    let (x0, omx, dx) = x_taps[rx_local];
+                    let val = (s0[x0] * omx + s0[x0 + 1] * dx) * omy
+                        + (s1[x0] * omx + s1[x0 + 1] * dx) * dy;
+                    if val.is_finite() {
+                        rgb_dst[rx_local] = val;
+                        rgb_vdst[rx_local] = true;
+                    }
+                }
+            } else if supersample == 2 {
+                let (yr0a, omya, dya) = yt[0];
+                let (yr0b, omyb, dyb) = yt[1];
+                let a0 = &rgb_linear_luma[yr0a..yr0a + rw];
+                let a1 = &rgb_linear_luma[yr0a + rw..yr0a + 2 * rw];
+                let b0 = &rgb_linear_luma[yr0b..yr0b + rw];
+                let b1 = &rgb_linear_luma[yr0b + rw..yr0b + 2 * rw];
+                for rx_local in 0..roi_w {
+                    let (xa, omxa, dxa) = x_taps[rx_local * 2];
+                    let (xb, omxb, dxb) = x_taps[rx_local * 2 + 1];
+                    let s00 = (a0[xa] * omxa + a0[xa + 1] * dxa) * omya
+                        + (a1[xa] * omxa + a1[xa + 1] * dxa) * dya;
+                    let s01 = (a0[xb] * omxb + a0[xb + 1] * dxb) * omya
+                        + (a1[xb] * omxb + a1[xb + 1] * dxb) * dya;
+                    let s10 = (b0[xa] * omxa + b0[xa + 1] * dxa) * omyb
+                        + (b1[xa] * omxa + b1[xa + 1] * dxa) * dyb;
+                    let s11 = (b0[xb] * omxb + b0[xb + 1] * dxb) * omyb
+                        + (b1[xb] * omxb + b1[xb + 1] * dxb) * dyb;
+                    let val = (s00 + s01 + s10 + s11) * inv_ss_area;
+                    if val.is_finite() {
+                        rgb_dst[rx_local] = val;
+                        rgb_vdst[rx_local] = true;
+                    }
+                }
+            } else {
+                for rx_local in 0..roi_w {
+                    let xt = &x_taps[rx_local * supersample..(rx_local + 1) * supersample];
+                    let mut sum = 0.0_f32;
+                    for &(yr0, omy, dy) in yt {
+                        let s0 = &rgb_linear_luma[yr0..yr0 + rw];
+                        let s1 = &rgb_linear_luma[yr0 + rw..yr0 + 2 * rw];
+                        for &(x0, omx, dx) in xt {
+                            sum += (s0[x0] * omx + s0[x0 + 1] * dx) * omy
+                                + (s1[x0] * omx + s1[x0 + 1] * dx) * dy;
+                        }
+                    }
+                    let val = sum * inv_ss_area;
+                    if val.is_finite() {
+                        rgb_dst[rx_local] = val;
+                        rgb_vdst[rx_local] = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for ry_local in 0..roi_h {
+            let row_dst = ry_local * roi_w;
+            let rgb_dst = &mut warped_rgb[row_dst..row_dst + roi_w];
+            let rgb_vdst = &mut rgb_valid[row_dst..row_dst + roi_w];
+            let mut sx_cur = base_sx;
+            let mut sy_cur = base_sy;
+            if all_in_bounds && supersample == 1 {
+                for rx_local in 0..roi_w {
+                    let x0 = sx_cur as usize;
+                    let y0 = sy_cur as usize;
+                    let dx = (sx_cur - (x0 as f64)) as f32;
+                    let dy = (sy_cur - (y0 as f64)) as f32;
+                    let r0 = y0 * rw + x0;
+                    let r1 = r0 + rw;
+                    let p00 = rgb_linear_luma[r0];
+                    let p10 = rgb_linear_luma[r0 + 1];
+                    let p01 = rgb_linear_luma[r1];
+                    let p11 = rgb_linear_luma[r1 + 1];
+                    let val = (p00 * (1.0 - dx) + p10 * dx) * (1.0 - dy)
+                        + (p01 * (1.0 - dx) + p11 * dx) * dy;
+                    if val.is_finite() {
+                        rgb_dst[rx_local] = val;
+                        rgb_vdst[rx_local] = true;
+                    }
+                    sx_cur += m0;
+                    sy_cur += m3;
+                }
+            } else if all_in_bounds {
+                for rx_local in 0..roi_w {
+                    let mut sum = 0.0_f32;
+                    for &(dsx, dsy) in &ss_offsets {
+                        let sx = sx_cur + dsx;
+                        let sy = sy_cur + dsy;
+                        let x0 = sx as usize;
+                        let y0 = sy as usize;
+                        let dx = (sx - (x0 as f64)) as f32;
+                        let dy = (sy - (y0 as f64)) as f32;
+                        let r0 = y0 * rw + x0;
+                        let r1 = r0 + rw;
+                        let p00 = rgb_linear_luma[r0];
+                        let p10 = rgb_linear_luma[r0 + 1];
+                        let p01 = rgb_linear_luma[r1];
+                        let p11 = rgb_linear_luma[r1 + 1];
+                        sum += (p00 * (1.0 - dx) + p10 * dx) * (1.0 - dy)
+                            + (p01 * (1.0 - dx) + p11 * dx) * dy;
+                    }
+                    let val = sum * inv_ss_area;
+                    if val.is_finite() {
+                        rgb_dst[rx_local] = val;
+                        rgb_vdst[rx_local] = true;
+                    }
+                    sx_cur += m0;
+                    sy_cur += m3;
+                }
+            } else if supersample == 1 {
+                for rx_local in 0..roi_w {
+                    if let Some(val) = sample_bilinear_f32(rgb_linear_luma, rw, rh, sx_cur, sy_cur)
+                    {
+                        rgb_dst[rx_local] = val as f32;
+                        rgb_vdst[rx_local] = true;
+                    }
+                    sx_cur += m0;
+                    sy_cur += m3;
+                }
+            } else {
+                for rx_local in 0..roi_w {
+                    let mut sum = 0.0_f64;
+                    let mut ok = true;
+                    for &(dsx, dsy) in &ss_offsets {
+                        if let Some(val) =
+                            sample_bilinear_f32(rgb_linear_luma, rw, rh, sx_cur + dsx, sy_cur + dsy)
+                        {
+                            sum += val;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        rgb_dst[rx_local] = (sum * f64::from(inv_ss_area)) as f32;
+                        rgb_vdst[rx_local] = true;
+                    }
+                    sx_cur += m0;
+                    sy_cur += m3;
+                }
+            }
+            base_sx += m1;
+            base_sy += m4;
+        }
+    }
+
+    let (grad_rgb, g_rgb_valid, mut mags_rgb_sq) =
+        compute_sobel_roi_f32(&warped_rgb, &rgb_valid, roi_w, roi_h);
+    let (grad_ir, g_ir_valid, mut mags_ir_sq) =
+        compute_sobel_strided_f32(ir_linear_luma, iw, roi_x0, roi_y0, roi_w, roi_h);
+    if mags_rgb_sq.is_empty() || mags_ir_sq.is_empty() {
         return Vec::new();
     }
-    let p90_rgb = p90_value(&mut mags_rgb);
-    let p90_ir = p90_value(&mut mags_ir);
+    let p90_rgb = p90_value_from_sq_f32(&mut mags_rgb_sq);
+    let p90_ir = p90_value_from_sq_f32(&mut mags_ir_sq);
     let eta_rgb = (config.eta_p90_frac * p90_rgb).max(config.eta_floor.max(1e-6));
     let eta_ir = (config.eta_p90_frac * p90_ir).max(config.eta_floor.max(1e-6));
     let tau_abs = if config.min_epi_grad_energy > 0.0 {
@@ -2916,8 +3199,8 @@ pub fn extract_ngf_epipolar_matches(
         (0.10 * p90_rgb).powi(2).max(1e-6)
     };
 
-    let ngf_rgb = normalize_ngf(&grad_rgb, &g_rgb_valid, eta_rgb);
-    let ngf_ir = normalize_ngf(&grad_ir, &g_ir_valid, eta_ir);
+    let ngf_rgb = normalize_ngf_f32(&grad_rgb, &g_rgb_valid, eta_rgb);
+    let ngf_ir = normalize_ngf_f32(&grad_ir, &g_ir_valid, eta_ir);
 
     let (pose_opt, ref_z) = match pose_mean_ref_z(pose) {
         Some(rz) => (pose, rz),
@@ -2937,6 +3220,7 @@ pub fn extract_ngf_epipolar_matches(
     let patch_area = patch_cells as f64;
     let search_len = (2 * search_half + 1) as usize;
     let mut scores = vec![0.0_f64; search_len];
+    let mut patch_rgb: Vec<[f32; 2]> = Vec::with_capacity(patch_cells);
     let mut out = Vec::with_capacity(RIGID_STEREO_VERTEX_COUNT);
 
     for v in &RIGID_STEREO_VERTICES {
@@ -2947,25 +3231,82 @@ pub fn extract_ngf_epipolar_matches(
         let Some(u_epi) = epipole.unit_dir_at([sx, sy]) else {
             continue;
         };
+        let ux_f = u_epi[0] as f32;
+        let uy_f = u_epi[1] as f32;
         let lx = sx - (roi_x0 as f64);
         let ly = sy - (roi_y0 as f64);
 
-        // Epipolar-directional aperture gate on warped RGB patch.
+        // Fused epipolar-directional aperture gate and RGB NGF patch pre-sample.
         let mut dir_energy_sum = 0.0_f64;
         let mut grad_energy_sum = 0.0_f64;
         let mut patch_ok = true;
-        'ap: for dy in -r..=r {
-            for dx in -r..=r {
-                let px = lx + (dx as f64);
-                let py = ly + (dy as f64);
-                let Some(g) = sample_bilinear_vec2(&grad_rgb, &g_rgb_valid, roi_w, roi_h, px, py)
-                else {
-                    patch_ok = false;
-                    break 'ap;
-                };
-                let dir_g = g[0] * u_epi[0] + g[1] * u_epi[1];
-                dir_energy_sum += dir_g * dir_g;
-                grad_energy_sum += g[0] * g[0] + g[1] * g[1];
+        patch_rgb.clear();
+        if let Some(p) =
+            patch_bilinear_interior(lx, ly, config.patch_radius, patch_side, roi_w, roi_h)
+        {
+            let (w00, w10, w01, w11) = (p.w00, p.w10, p.w01, p.w11);
+            'ap_fast: for dy in 0..patch_side {
+                let ry0 = (p.y0 + dy) * roi_w + p.x0;
+                let ry1 = ry0 + roi_w;
+                let v0 = &g_rgb_valid[ry0..ry0 + patch_side + 1];
+                let v1 = &g_rgb_valid[ry1..ry1 + patch_side + 1];
+                let g0 = &grad_rgb[ry0..ry0 + patch_side + 1];
+                let g1 = &grad_rgb[ry1..ry1 + patch_side + 1];
+                let n0 = &ngf_rgb[ry0..ry0 + patch_side + 1];
+                let n1 = &ngf_rgb[ry1..ry1 + patch_side + 1];
+                for dx in 0..patch_side {
+                    if !(v0[dx] && v0[dx + 1] && v1[dx] && v1[dx + 1]) {
+                        patch_ok = false;
+                        break 'ap_fast;
+                    }
+                    let gx = w00 * g0[dx][0]
+                        + w10 * g0[dx + 1][0]
+                        + w01 * g1[dx][0]
+                        + w11 * g1[dx + 1][0];
+                    let gy = w00 * g0[dx][1]
+                        + w10 * g0[dx + 1][1]
+                        + w01 * g1[dx][1]
+                        + w11 * g1[dx + 1][1];
+                    let ng0 = w00 * n0[dx][0]
+                        + w10 * n0[dx + 1][0]
+                        + w01 * n1[dx][0]
+                        + w11 * n1[dx + 1][0];
+                    let ng1 = w00 * n0[dx][1]
+                        + w10 * n0[dx + 1][1]
+                        + w01 * n1[dx][1]
+                        + w11 * n1[dx + 1][1];
+                    if !(gx.is_finite() && gy.is_finite() && ng0.is_finite() && ng1.is_finite()) {
+                        patch_ok = false;
+                        break 'ap_fast;
+                    }
+                    let dir_g = f64::from(gx * ux_f + gy * uy_f);
+                    dir_energy_sum += dir_g * dir_g;
+                    grad_energy_sum += f64::from(gx * gx + gy * gy);
+                    patch_rgb.push([ng0, ng1]);
+                }
+            }
+        } else {
+            'ap_slow: for dy in -r..=r {
+                for dx in -r..=r {
+                    let px = lx + (dx as f64);
+                    let py = ly + (dy as f64);
+                    let Some(g) =
+                        sample_bilinear_vec2_f32(&grad_rgb, &g_rgb_valid, roi_w, roi_h, px, py)
+                    else {
+                        patch_ok = false;
+                        break 'ap_slow;
+                    };
+                    let Some(ng) =
+                        sample_bilinear_vec2_f32(&ngf_rgb, &g_rgb_valid, roi_w, roi_h, px, py)
+                    else {
+                        patch_ok = false;
+                        break 'ap_slow;
+                    };
+                    let dir_g = f64::from(g[0] * ux_f + g[1] * uy_f);
+                    dir_energy_sum += dir_g * dir_g;
+                    grad_energy_sum += f64::from(g[0] * g[0] + g[1] * g[1]);
+                    patch_rgb.push(ng);
+                }
             }
         }
         if !patch_ok {
@@ -2977,63 +3318,77 @@ pub fn extract_ngf_epipolar_matches(
             continue;
         }
 
-        // Pre-sample RGB NGF patch once per vertex.
-        let mut patch_rgb = Vec::with_capacity(patch_area as usize);
-        let mut rgb_patch_ok = true;
-        'pr: for dy in -r..=r {
-            for dx in -r..=r {
-                let Some(g) = sample_bilinear_vec2(
-                    &ngf_rgb,
-                    &g_rgb_valid,
-                    roi_w,
-                    roi_h,
-                    lx + (dx as f64),
-                    ly + (dy as f64),
-                ) else {
-                    rgb_patch_ok = false;
-                    break 'pr;
-                };
-                patch_rgb.push(g);
-            }
-        }
-        if !rgb_patch_ok {
-            continue;
-        }
-
         // 1D epipolar search maximizing contrast-inversion-invariant squared NGF.
         let mut all_valid = true;
         for (k, score_slot) in scores.iter_mut().enumerate() {
             let delta = (-search_half + k as isize) as f64;
             let shift_x = delta * u_epi[0];
             let shift_y = delta * u_epi[1];
-            let mut sum_sq = 0.0_f64;
-            let mut pi = 0usize;
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let Some(gi) = sample_bilinear_vec2(
-                        &ngf_ir,
-                        &g_ir_valid,
-                        roi_w,
-                        roi_h,
-                        lx + (dx as f64) + shift_x,
-                        ly + (dy as f64) + shift_y,
-                    ) else {
-                        all_valid = false;
-                        break;
-                    };
-                    let gr = patch_rgb[pi];
-                    let dot = gr[0] * gi[0] + gr[1] * gi[1];
-                    sum_sq += dot * dot;
-                    pi += 1;
+            let mut sum_sq = 0.0_f32;
+            if let Some(p) = patch_bilinear_interior(
+                lx + shift_x,
+                ly + shift_y,
+                config.patch_radius,
+                patch_side,
+                roi_w,
+                roi_h,
+            ) {
+                let (w00, w10, w01, w11) = (p.w00, p.w10, p.w01, p.w11);
+                'ir_fast: for dy in 0..patch_side {
+                    let ry0 = (p.y0 + dy) * roi_w + p.x0;
+                    let ry1 = ry0 + roi_w;
+                    let v0 = &g_ir_valid[ry0..ry0 + patch_side + 1];
+                    let v1 = &g_ir_valid[ry1..ry1 + patch_side + 1];
+                    let f0 = &ngf_ir[ry0..ry0 + patch_side + 1];
+                    let f1 = &ngf_ir[ry1..ry1 + patch_side + 1];
+                    let pr = &patch_rgb[dy * patch_side..(dy + 1) * patch_side];
+                    for dx in 0..patch_side {
+                        if !(v0[dx] && v0[dx + 1] && v1[dx] && v1[dx + 1]) {
+                            all_valid = false;
+                            break 'ir_fast;
+                        }
+                        let gi0 = w00 * f0[dx][0]
+                            + w10 * f0[dx + 1][0]
+                            + w01 * f1[dx][0]
+                            + w11 * f1[dx + 1][0];
+                        let gi1 = w00 * f0[dx][1]
+                            + w10 * f0[dx + 1][1]
+                            + w01 * f1[dx][1]
+                            + w11 * f1[dx + 1][1];
+                        let gr = pr[dx];
+                        let dot = gr[0] * gi0 + gr[1] * gi1;
+                        sum_sq += dot * dot;
+                    }
                 }
-                if !all_valid {
-                    break;
+            } else {
+                let mut pi = 0usize;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let Some(gi) = sample_bilinear_vec2_f32(
+                            &ngf_ir,
+                            &g_ir_valid,
+                            roi_w,
+                            roi_h,
+                            lx + (dx as f64) + shift_x,
+                            ly + (dy as f64) + shift_y,
+                        ) else {
+                            all_valid = false;
+                            break;
+                        };
+                        let gr = patch_rgb[pi];
+                        let dot = gr[0] * gi[0] + gr[1] * gi[1];
+                        sum_sq += dot * dot;
+                        pi += 1;
+                    }
+                    if !all_valid {
+                        break;
+                    }
                 }
             }
             if !all_valid {
                 break;
             }
-            *score_slot = sum_sq / patch_area;
+            *score_slot = f64::from(sum_sq) / patch_area;
         }
         if !all_valid {
             continue;

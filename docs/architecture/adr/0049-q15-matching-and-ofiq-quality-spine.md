@@ -146,10 +146,10 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
   (`verdict == Verdict::Live`, finite `rgb_pad`, and
   `vit_scores.len() >= VIT_PAD_VOTE_N`, reusing `RescueMeshCache` when BlazeFace
   rescue already ran `FaceMesh`) and once per saved enrollment scan. Under an
-  active authentication or identification request deadline, fresh synchronous
-  `FaceMesh` inference is skipped (reusing `RescueMeshCache` when already
-  computed, otherwise using the sub-millisecond pure-CPU 5-point OFIQ fallback)
-  so optional telemetry can never push a valid settled frame past
+  active authentication or identification request deadline
+  (`authentication_deadline.is_some()` or `identification_control.is_some()`),
+  optional RGB OFIQ/PnP/`FaceMesh` telemetry is skipped completely so optional
+  telemetry can never consume request budget or push a valid settled frame past
   `DeadlineExpired`.
 - Never runs on PAD-pending samples `0..3`, spoof/refusal verdicts, or
   `position_report` framing ticks.

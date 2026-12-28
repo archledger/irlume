@@ -524,7 +524,7 @@ impl SweepPointResult {
             }
             (0, g) if g > 0 => "GeodesicTransportV1".to_string(),
             (p, g) if p > 0 && g > 0 => {
-                format!("Mixed(Procrustes={p},GeodesicFallback={g})")
+                format!("Mixed(Procrustes={p}+GeodesicFallback={g})")
             }
             _ => "None".to_string(),
         }
@@ -717,8 +717,15 @@ fn parse_args() -> Result<(Mode, Vec<usize>), String> {
     }
 }
 
-fn gate1_passed(max_gram_orth_err: f64, tufts_far_0635_pass: bool) -> bool {
-    max_gram_orth_err.is_finite() && max_gram_orth_err < MAX_GRAM_ORTH_ERR && tufts_far_0635_pass
+fn gate1_passed(
+    max_gram_orth_err: f64,
+    tufts_far_0635_pass: bool,
+    frr_le_raw_0635_pass: bool,
+) -> bool {
+    max_gram_orth_err.is_finite()
+        && max_gram_orth_err < MAX_GRAM_ORTH_ERR
+        && tufts_far_0635_pass
+        && frr_le_raw_0635_pass
 }
 
 fn update_tufts_far_0635_gate(
@@ -735,13 +742,48 @@ fn update_tufts_far_0635_gate(
     }
 }
 
+fn update_frr_0635_gate(
+    arm_name: &str,
+    tau: f32,
+    frr: f64,
+    baseline_frr: Option<f64>,
+    frr_le_raw_0635_pass: &mut bool,
+) {
+    if (tau - 0.635).abs() < 1e-4
+        && (arm_name.starts_with("iso_") || arm_name.starts_with("combined_rescue_"))
+    {
+        let frr_ok = match baseline_frr {
+            Some(base) => frr.is_finite() && base.is_finite() && frr <= base + 1e-12,
+            None => false,
+        };
+        if !frr_ok {
+            *frr_le_raw_0635_pass = false;
+        }
+    }
+}
+
+struct Gate1Checks {
+    tufts_far_0635_pass: bool,
+    frr_le_raw_0635_pass: bool,
+}
+
+impl Default for Gate1Checks {
+    fn default() -> Self {
+        Self {
+            tufts_far_0635_pass: true,
+            frr_le_raw_0635_pass: true,
+        }
+    }
+}
+
 fn print_arm_rows(
     n_enroll: usize,
     regime: &str,
     theta_label: &str,
     arm_name: &str,
     bucket: &ScoreBucket,
-    tufts_far_0635_pass: &mut bool,
+    baseline_frr_0635: Option<f64>,
+    gates: &mut Gate1Checks,
 ) {
     let mg = bucket.mean_genuine();
     let mi = bucket.mean_impostor();
@@ -749,7 +791,14 @@ fn print_arm_rows(
         let frr = bucket.frr_at(tau);
         let far = bucket.far_at(tau);
         let tufts_ok = far.is_finite() && far <= TUFTS_FAR_LIMIT;
-        update_tufts_far_0635_gate(arm_name, tau, tufts_ok, tufts_far_0635_pass);
+        update_tufts_far_0635_gate(arm_name, tau, tufts_ok, &mut gates.tufts_far_0635_pass);
+        update_frr_0635_gate(
+            arm_name,
+            tau,
+            frr,
+            baseline_frr_0635,
+            &mut gates.frr_le_raw_0635_pass,
+        );
         println!(
             "{n_enroll},{regime},{theta_label},{arm_name},{},{},{mg:.6},{mi:.6},{tau:.3},{frr:.6},{far:.8},{tufts_ok}",
             bucket.genuine.len(),
@@ -792,7 +841,7 @@ fn main() -> ExitCode {
 
     let mut max_gram_orth_err = 0.0f64;
     let mut max_norm_err = 0.0f64;
-    let mut tufts_far_0635_pass = true;
+    let mut gates = Gate1Checks::default();
     let mut evaluated_configs = 0usize;
     let mut variant_reports = Vec::new();
 
@@ -804,6 +853,8 @@ fn main() -> ExitCode {
             continue;
         }
         let baselines = evaluate_baselines(&splits);
+        let raw_best_frr_0635 = baselines.raw_best.frr_at(0.635);
+        let raw_cent_frr_0635 = baselines.raw_cent.frr_at(0.635);
         let baseline_arms = [
             ("raw_ir_best_of_n", &baselines.raw_best),
             ("raw_ir_centroid", &baselines.raw_cent),
@@ -812,12 +863,7 @@ fn main() -> ExitCode {
         ];
         for (arm_name, bucket) in baseline_arms {
             print_arm_rows(
-                n_enroll,
-                "Baseline",
-                "na",
-                arm_name,
-                bucket,
-                &mut tufts_far_0635_pass,
+                n_enroll, "Baseline", "na", arm_name, bucket, None, &mut gates,
             );
         }
 
@@ -857,13 +903,19 @@ fn main() -> ExitCode {
                 "procrustes_fallbacks": sweep.procrustes_fallbacks,
             }));
             for (arm_name, bucket) in &sweep.arms {
+                let baseline_frr = if arm_name.ends_with("_centroid") {
+                    Some(raw_cent_frr_0635)
+                } else {
+                    Some(raw_best_frr_0635)
+                };
                 print_arm_rows(
                     n_enroll,
                     &regime,
                     &theta_label,
                     arm_name,
                     bucket,
-                    &mut tufts_far_0635_pass,
+                    baseline_frr,
+                    &mut gates,
                 );
             }
         }
@@ -875,7 +927,11 @@ fn main() -> ExitCode {
     }
 
     let gram_ok = max_gram_orth_err.is_finite() && max_gram_orth_err < MAX_GRAM_ORTH_ERR;
-    let passed = gate1_passed(max_gram_orth_err, tufts_far_0635_pass);
+    let passed = gate1_passed(
+        max_gram_orth_err,
+        gates.tufts_far_0635_pass,
+        gates.frr_le_raw_0635_pass,
+    );
     let summary = serde_json::json!({
         "gate": "calib_ablation",
         "source": source_label,
@@ -888,7 +944,8 @@ fn main() -> ExitCode {
         "max_gram_orth_err_limit": MAX_GRAM_ORTH_ERR,
         "max_unit_norm_err": max_norm_err,
         "tufts_far_limit": TUFTS_FAR_LIMIT,
-        "tufts_far_0635_pass": tufts_far_0635_pass,
+        "tufts_far_0635_pass": gates.tufts_far_0635_pass,
+        "frr_le_raw_0635_pass": gates.frr_le_raw_0635_pass,
         "status": if passed { "PASS" } else { "FAIL" },
     });
     match serde_json::to_string_pretty(&summary) {
@@ -907,9 +964,14 @@ fn main() -> ExitCode {
                 "FAIL: max_gram_orth_err={max_gram_orth_err:.6e} >= limit {MAX_GRAM_ORTH_ERR:.6e}"
             );
         }
-        if !tufts_far_0635_pass {
+        if !gates.tufts_far_0635_pass {
             eprintln!(
                 "FAIL: tufts_far_0635_pass=false (isometric/rescue FAR at 0.635 exceeded limit {TUFTS_FAR_LIMIT:.6e})"
+            );
+        }
+        if !gates.frr_le_raw_0635_pass {
+            eprintln!(
+                "FAIL: frr_le_raw_0635_pass=false (isometric/rescue FRR at 0.635 exceeded uncalibrated raw IR baseline)"
             );
         }
         ExitCode::FAILURE
@@ -1057,8 +1119,34 @@ mod tests {
             update_tufts_far_0635_gate(arm_name, 0.635, far <= TUFTS_FAR_LIMIT, &mut far_pass);
         }
         assert!(!far_pass);
-        assert!(!gate1_passed(max_gram, far_pass));
-        assert!(gate1_passed(0.0, true));
+        assert!(!gate1_passed(max_gram, far_pass, true));
+        assert!(gate1_passed(0.0, true, true));
+
+        // Low FAR (0.0) with worse FRR than raw IR baseline must fail Gate 1.
+        let mut frr_pass = true;
+        update_frr_0635_gate(
+            "iso_ir_to_rgb_best_of_n",
+            0.635,
+            0.25,
+            Some(0.10),
+            &mut frr_pass,
+        );
+        assert!(!frr_pass);
+        assert!(!gate1_passed(0.0, true, frr_pass));
+
+        // Mixed regime CSV label must never contain a comma.
+        let mixed = SweepPointResult {
+            arms: Vec::new(),
+            geodesic_fits: 1,
+            procrustes_fits: 2,
+            procrustes_fallbacks: 1,
+        };
+        let label = mixed.regime_label();
+        assert!(
+            !label.contains(','),
+            "CSV regime label must not contain comma: {label}"
+        );
+        assert_eq!(label, "Mixed(Procrustes=2+GeodesicFallback=1)");
     }
 
     #[test]

@@ -7224,50 +7224,53 @@ impl Engine {
     }
 
     /// Whether `assessment` is eligible for single-call RGB OFIQ/`Pose3D`
-    /// telemetry: strictly `Verdict::Live` with a finite settled RGB PAD score
+    /// telemetry: no active authentication or identification request deadline,
+    /// strictly `Verdict::Live` with a finite settled RGB PAD score
     /// (`self.vit_scores.len() >= VIT_PAD_VOTE_N`). Matches
     /// [`Self::qualify_rgb_pad_evidence`] so PAD-pending samples (`0..3`),
-    /// `Unavailable`, `InferenceFailed`, `Pending`, `NotApplicable`, and
-    /// non-finite scores never invoke `FaceMesh` telemetry.
+    /// `Unavailable`, `InferenceFailed`, `Pending`, `NotApplicable`,
+    /// non-finite scores, and deadline-bound authentication/identification
+    /// requests never invoke optional OFIQ/`FaceMesh` telemetry.
     fn rgb_ofiq_eligible(&self, assessment: &Assessment) -> bool {
-        assessment.verdict == Verdict::Live
+        self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
+            && assessment.verdict == Verdict::Live
             && matches!(assessment.rgb_pad, PadEvidence::Score(p) if p.is_finite())
             && self.vit_scores.len() >= VIT_PAD_VOTE_N
     }
 
     /// Compute strictly in-memory MIT BSI OFIQ quality covariates and optional
-    /// `oDLT+LOST` 3D head pose on a materialized RGB frame. Reuses
-    /// `rescue_mesh` when BlazeFace rescue already ran `FaceMesh`, otherwise
-    /// invokes `self.mesh` at most once when no request/identification deadline
-    /// is active and the box is valid, falling back to the canonical 5-point
-    /// masks when deadline-bound, unavailable, or rejected.
+    /// `oDLT+LOST` 3D head pose on a materialized RGB frame. Returns `None`
+    /// immediately when an authentication or identification deadline is active
+    /// so optional telemetry can never consume request budget or trigger
+    /// `DeadlineExpired`. Otherwise reuses `rescue_mesh` when BlazeFace rescue
+    /// already ran `FaceMesh`, or invokes `self.mesh` at most once when the
+    /// box is valid, falling back to the canonical 5-point masks when
+    /// unavailable or rejected.
     fn compute_rgb_ofiq_telemetry(
         &mut self,
         view: &align::RgbView<'_>,
         det: &Detection,
         rescue_mesh: Option<&[(f32, f32)]>,
     ) -> Option<irlume_vision::quality::OfiqQualityMetrics> {
+        if self.authentication_deadline.is_some() || self.identification_control.is_some() {
+            return None;
+        }
         let mut owned_mesh = None;
-        let deadline_bound =
-            self.authentication_deadline.is_some() || self.identification_control.is_some();
         let mesh_src = if let Some(lm) = rescue_mesh {
             if lm.len() >= irlume_vision::MESH_N {
                 "rescue"
             } else {
                 "5pt"
             }
-        } else if !deadline_bound {
-            if let Some(mesh) = self.mesh.as_mut() {
-                if irlume_vision::mesh_box_valid(&det.bbox, view.width, view.height).is_ok() {
-                    owned_mesh = mesh.landmarks(view, &det.bbox, 0.25).ok();
-                    if owned_mesh
-                        .as_deref()
-                        .is_some_and(|lm| lm.len() >= irlume_vision::MESH_N)
-                    {
-                        "mesh"
-                    } else {
-                        "5pt"
-                    }
+        } else if let Some(mesh) = self.mesh.as_mut() {
+            if irlume_vision::mesh_box_valid(&det.bbox, view.width, view.height).is_ok() {
+                owned_mesh = mesh.landmarks(view, &det.bbox, 0.25).ok();
+                if owned_mesh
+                    .as_deref()
+                    .is_some_and(|lm| lm.len() >= irlume_vision::MESH_N)
+                {
+                    "mesh"
                 } else {
                     "5pt"
                 }
@@ -25112,116 +25115,156 @@ mod engine_tests {
             landmarks: align::ARCFACE_REF_112,
         };
 
-        // 1. Active authentication_deadline skips fresh self.mesh inference (5-pt
-        // fallback yields pose_3d == None) while still reusing rescue_mesh.
+        // 1. Active authentication_deadline skips ALL optional OFIQ/PnP/FaceMesh
+        // telemetry (including rescue_mesh reuse) so telemetry can never consume
+        // remaining request budget before downstream deadline checks.
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
         guard.engine.authentication_deadline =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-        let q_5pt = guard
-            .engine
-            .compute_rgb_ofiq_telemetry(&view, &det, None)
-            .expect("deadline-bound 5-pt OFIQ must succeed");
+        let (_, mut deadline_a) = pad_matching_fixture(0.2, false);
+        deadline_a.embedding = None;
         assert!(
-            q_5pt.pose_3d.is_none(),
-            "deadline-bound telemetry must not invoke fresh FaceMesh inference"
+            !guard.engine.rgb_ofiq_eligible(&deadline_a),
+            "deadline-bound assessment must not be eligible for optional telemetry"
+        );
+        assert!(
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, None)
+                .is_none(),
+            "deadline-bound telemetry must return None without running OFIQ or FaceMesh"
         );
         let rescue_lm = synthetic_frontal_mesh(w, h);
-        let q_rescue = guard
-            .engine
-            .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
-            .expect("deadline-bound rescue_mesh reuse must succeed");
         assert!(
-            q_rescue.pose_3d.is_some(),
-            "deadline-bound telemetry must still reuse already-computed rescue_mesh"
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
+                .is_none(),
+            "deadline-bound telemetry must skip rescue_mesh PnP/OFIQ work too"
+        );
+        let deadline_mat = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: deadline_a,
+                    identity: (
+                        Some(IdentityImage {
+                            data: rgb.clone(),
+                            width: w,
+                            height: h,
+                            face: det.clone(),
+                            rescue_mesh: Some(rescue_lm.clone()),
+                        }),
+                        None,
+                    ),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                },
+                &(),
+            )
+            .expect("deadline-bound materialization must succeed");
+        assert!(
+            deadline_mat.ofiq_quality.is_none(),
+            "materialize_pair_identity must skip optional telemetry when authentication_deadline is set"
         );
 
-        // 2. Active identification_control likewise skips fresh self.mesh inference.
+        // 2. Active identification_control likewise skips optional telemetry.
         guard.engine.authentication_deadline = None;
         guard.engine.identification_control = Some(irlume_camera::CaptureControl::with_progress(
             irlume_camera::no_progress(),
         ));
-        let q_ident = guard
-            .engine
-            .compute_rgb_ofiq_telemetry(&view, &det, None)
-            .expect("identification-bound 5-pt OFIQ must succeed");
         assert!(
-            q_ident.pose_3d.is_none(),
-            "identification-bound telemetry must not invoke fresh FaceMesh inference"
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
+                .is_none(),
+            "identification-bound telemetry must skip optional OFIQ/PnP/FaceMesh work"
         );
         guard.engine.identification_control = None;
 
         // 3. Vote-4 speculative acceptance populates assessment.ofiq_quality on
-        // settled Live RGB evidence without invoking the materializer closure.
-        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
-        guard.engine.authentication_deadline =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-        let (_, mut assessment) = pad_matching_fixture(0.2, false);
-        assessment.embedding = None;
-        assessment.ir_embedding = None;
-        assessment.ir_pad = PadEvidence::Score(0.1);
-        assessment.sequential_pair = false;
-        assessment.split_pair = false;
-        assert!(!assessment.sequential_posture());
-        let make_identity = || IdentityImage {
+        // settled Live RGB evidence when not deadline-bound without invoking the
+        // materializer closure, and skips telemetry when deadline-bound.
+        let make_identity = |rescue: Option<Vec<(f32, f32)>>| IdentityImage {
             data: rgb.clone(),
             width: w,
             height: h,
             face: det.clone(),
-            rescue_mesh: None,
+            rescue_mesh: rescue,
         };
-        let rgb_id = make_identity();
-        let ir_id = make_identity();
-        let rgb_norm_bbox = managed_pad::normalized_identity_bbox(&rgb_id).expect("rgb bbox");
-        let ir_norm_bbox = managed_pad::normalized_identity_bbox(&ir_id).expect("ir bbox");
         let mut expected_rgb_emb = [0.0f32; irlume_vision::EMBED_DIM];
         expected_rgb_emb[0] = 1.0;
         let expected_ir_emb = expected_rgb_emb.to_vec();
-        let spec_result = managed_pad::SpeculativeIdentityResult {
-            rgb_norm_bbox,
-            ir_norm_bbox,
-            outcome: Ok((expected_rgb_emb, expected_ir_emb.clone())),
-            elapsed_us: 1234,
-        };
-        let mut stashed = None;
-        let mut materialized = false;
-        let prepared = guard
-            .engine
-            .prepare_pair_authentication_with_speculative(
-                DeferredAssessment {
-                    assessment,
-                    identity: (Some(rgb_id), Some(ir_id)),
-                    ir_washout_roi: None,
-                    ir_proactive_roi: None,
-                },
-                None,
-                true,
-                &mut stashed,
-                Some(spec_result),
-                &(),
-                |_engine, _evidence| {
-                    materialized = true;
-                    unreachable!("speculative acceptance must not re-run materializer");
-                },
-            )
-            .expect("speculative preparation must succeed");
-        assert!(!materialized);
-        match prepared {
-            PreparedPairAuthentication::Ready(ready) => {
-                assert_eq!(ready.embedding, Some(expected_rgb_emb));
-                assert_eq!(ready.ir_embedding, Some(expected_ir_emb));
-                let q = ready
-                    .ofiq_quality
-                    .expect("speculative acceptance must populate ofiq_quality");
-                assert!(q.luminance_mean_q <= 100);
-                assert!(
-                    q.pose_3d.is_none(),
-                    "deadline-bound speculative telemetry must stay on 5-pt fallback"
-                );
-            }
-            PreparedPairAuthentication::Refused(_) => {
-                panic!("expected Ready from speculative acceptance, got Refused")
-            }
-            PreparedPairAuthentication::PresenceRefused { .. } => {
-                panic!("expected Ready from speculative acceptance, got PresenceRefused")
+
+        for deadline_active in [false, true] {
+            guard.engine.authentication_deadline = deadline_active
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let (_, mut assessment) = pad_matching_fixture(0.2, false);
+            assessment.embedding = None;
+            assessment.ir_embedding = None;
+            assessment.ir_pad = PadEvidence::Score(0.1);
+            assessment.sequential_pair = false;
+            assessment.split_pair = false;
+            assert!(!assessment.sequential_posture());
+            let rgb_id = make_identity(Some(rescue_lm.clone()));
+            let ir_id = make_identity(None);
+            let rgb_norm_bbox = managed_pad::normalized_identity_bbox(&rgb_id).expect("rgb bbox");
+            let ir_norm_bbox = managed_pad::normalized_identity_bbox(&ir_id).expect("ir bbox");
+            let spec_result = managed_pad::SpeculativeIdentityResult {
+                rgb_norm_bbox,
+                ir_norm_bbox,
+                outcome: Ok((expected_rgb_emb, expected_ir_emb.clone())),
+                elapsed_us: 1234,
+            };
+            let mut stashed = None;
+            let mut materialized = false;
+            let prepared = guard
+                .engine
+                .prepare_pair_authentication_with_speculative(
+                    DeferredAssessment {
+                        assessment,
+                        identity: (Some(rgb_id), Some(ir_id)),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    None,
+                    true,
+                    &mut stashed,
+                    Some(spec_result),
+                    &(),
+                    |_engine, _evidence| {
+                        materialized = true;
+                        unreachable!("speculative acceptance must not re-run materializer");
+                    },
+                )
+                .expect("speculative preparation must succeed");
+            assert!(!materialized);
+            match prepared {
+                PreparedPairAuthentication::Ready(ready) => {
+                    assert_eq!(ready.embedding, Some(expected_rgb_emb));
+                    assert_eq!(ready.ir_embedding, Some(expected_ir_emb.clone()));
+                    if deadline_active {
+                        assert!(
+                            ready.ofiq_quality.is_none(),
+                            "deadline-bound speculative path must skip optional telemetry"
+                        );
+                    } else {
+                        let q = ready.ofiq_quality.expect(
+                            "non-deadline speculative acceptance must populate ofiq_quality",
+                        );
+                        assert!(q.luminance_mean_q <= 100);
+                        assert!(
+                            q.pose_3d.is_some(),
+                            "non-deadline speculative telemetry must reuse rescue_mesh pose_3d"
+                        );
+                    }
+                }
+                PreparedPairAuthentication::Refused(_) => {
+                    panic!("expected Ready from speculative acceptance, got Refused")
+                }
+                PreparedPairAuthentication::PresenceRefused { .. } => {
+                    panic!("expected Ready from speculative acceptance, got PresenceRefused")
+                }
             }
         }
     }

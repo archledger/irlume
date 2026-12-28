@@ -29,6 +29,7 @@ pub mod envelope;
 pub mod fusion;
 pub mod keyring;
 pub mod kwallet;
+pub mod llr_fusion;
 pub mod multi_camera;
 pub mod pad;
 pub mod pcrsig;

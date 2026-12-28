@@ -969,6 +969,35 @@ fn quantize_probe_q15_512(probe: &[f32; irlume_core::psda::PSDA_EMBED_DIM]) -> O
     <[i16; 512]>::try_from(q.0.as_slice()).ok()
 }
 
+fn is_valid_psda_scan_vec(v: &[f32; irlume_core::psda::PSDA_EMBED_DIM]) -> bool {
+    let mut norm_sq = 0.0f64;
+    for &x in v {
+        if !x.is_finite() {
+            return false;
+        }
+        let xf = f64::from(x);
+        norm_sq += xf * xf;
+    }
+    norm_sq.is_finite() && norm_sq.sqrt() > 1e-6
+}
+
+fn psda_probe_mu0_dot(
+    params: &irlume_core::psda::PsdaModelParams,
+    probe_unit: &[f32; irlume_core::psda::PSDA_EMBED_DIM],
+) -> Option<f64> {
+    if params.prior_b > 0.0 {
+        let mu0 = params.prior_mu0.as_ref()?;
+        let dot: f64 = mu0
+            .iter()
+            .zip(probe_unit.iter())
+            .map(|(&m, &t)| f64::from(m) * f64::from(t))
+            .sum();
+        dot.is_finite().then_some(dot.clamp(-1.0, 1.0))
+    } else {
+        Some(0.0)
+    }
+}
+
 fn score_psda_galleries_q15(
     params: &irlume_core::psda::PsdaModelParams,
     galleries: &[irlume_core::psda::PsdaProfileGallery],
@@ -979,16 +1008,7 @@ fn score_psda_galleries_q15(
         return None;
     }
     let probe_q15 = quantize_probe_q15_512(probe_unit)?;
-    let probe_mu0_dot_t = if params.prior_b > 0.0 {
-        let mu0 = params.prior_mu0.as_ref()?;
-        mu0.iter()
-            .zip(probe_unit.iter())
-            .map(|(&m, &t)| f64::from(m) * f64::from(t))
-            .sum::<f64>()
-            .clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
+    let probe_mu0_dot_t = psda_probe_mu0_dot(params, probe_unit)?;
 
     let mut profile_llrs: Vec<f64> = Vec::with_capacity(galleries.len());
     for chunk in galleries.chunks(irlume_core::storage::MAX_PROFILES) {
@@ -1058,6 +1078,24 @@ fn map_pad_evidence_to_cue(
     }
 }
 
+fn radiometry_abstain_to_cue_reason(
+    reason: irlume_vision::radiometry::PhotometryAbstainReason,
+) -> irlume_core::llr_fusion::CueAbsenceReason {
+    use irlume_core::llr_fusion::CueAbsenceReason;
+    use irlume_vision::radiometry::PhotometryAbstainReason;
+
+    match reason {
+        PhotometryAbstainReason::ExcessSaturation
+        | PhotometryAbstainReason::SunlightWashoutLowSnr
+        | PhotometryAbstainReason::Grey16ZeroShiftClamp
+        | PhotometryAbstainReason::MissingOrInvertedStrobe
+        | PhotometryAbstainReason::InvalidTimestamps
+        | PhotometryAbstainReason::InvalidInput => CueAbsenceReason::RuntimeCaptureAnomaly,
+        PhotometryAbstainReason::ExposureTransient
+        | PhotometryAbstainReason::InsufficientValidSupport => CueAbsenceReason::BenignAbstain,
+    }
+}
+
 fn phase3_pad_cues_from_assessment(
     a: &Assessment,
     ir_available: bool,
@@ -1067,7 +1105,6 @@ fn phase3_pad_cues_from_assessment(
         PAD_CUE_COUNT,
     };
     use irlume_vision::photometry::MeshPhotometryAbstainReason;
-    use irlume_vision::radiometry::PhotometryAbstainReason;
     use irlume_vision::stereo::StereoAbstainReason;
 
     let mut cues = [CueObservation::Absent(CueAbsenceReason::BenignAbstain); PAD_CUE_COUNT];
@@ -1081,10 +1118,14 @@ fn phase3_pad_cues_from_assessment(
         .as_ref()
         .and_then(|t| t.flat_cross)
         .is_some_and(|fc| fc.tight_washout_flagged);
+    let ir_sat_anomaly = a
+        .signals
+        .ir_saturated_frac
+        .is_some_and(|f| !f.is_finite() || f > irlume_liveness::IR_SATURATED_FRAC_MAX);
 
     cues[PadCueKind::Radiometry.index()] = if !ir_available {
         CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent)
-    } else if flat_cross_washout {
+    } else if flat_cross_washout || ir_sat_anomaly {
         CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
     } else if let Some(rad) = a
         .phase2_telemetry
@@ -1099,18 +1140,7 @@ fn phase3_pad_cues_from_assessment(
                     Some(llr) => CueObservation::Observed(llr),
                     None => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
                 },
-                Some(
-                    PhotometryAbstainReason::ExcessSaturation
-                    | PhotometryAbstainReason::SunlightWashoutLowSnr
-                    | PhotometryAbstainReason::Grey16ZeroShiftClamp
-                    | PhotometryAbstainReason::MissingOrInvertedStrobe
-                    | PhotometryAbstainReason::InvalidTimestamps
-                    | PhotometryAbstainReason::InvalidInput,
-                ) => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
-                Some(
-                    PhotometryAbstainReason::ExposureTransient
-                    | PhotometryAbstainReason::InsufficientValidSupport,
-                ) => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+                Some(reason) => CueObservation::Absent(radiometry_abstain_to_cue_reason(reason)),
             }
         }
     } else {
@@ -1132,15 +1162,12 @@ fn phase3_pad_cues_from_assessment(
                 },
                 None => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
             },
-            Some(
-                MeshPhotometryAbstainReason::InvalidInput
-                | MeshPhotometryAbstainReason::RadiometryAbstained(
-                    PhotometryAbstainReason::ExcessSaturation
-                    | PhotometryAbstainReason::SunlightWashoutLowSnr
-                    | PhotometryAbstainReason::Grey16ZeroShiftClamp
-                    | PhotometryAbstainReason::InvalidInput,
-                ),
-            ) => CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+            Some(MeshPhotometryAbstainReason::InvalidInput) => {
+                CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+            }
+            Some(MeshPhotometryAbstainReason::RadiometryAbstained(reason)) => {
+                CueObservation::Absent(radiometry_abstain_to_cue_reason(reason))
+            }
             Some(_) => CueObservation::Absent(CueAbsenceReason::BenignAbstain),
         }
     } else {
@@ -1181,36 +1208,39 @@ fn phase3_pad_cues_from_assessment(
 fn phase3_ctm_channels_from_assessment(
     a: &Assessment,
     fused_pad_llr: f64,
+    observed_pad_mask: u8,
 ) -> [Option<f64>; irlume_core::conformal::CTM_CHANNEL_COUNT] {
-    let ch0_snr_or_sat = a
+    // Channel 0: linearized NIR EMVA SNR (strictly single-metric, gated on non-abstained radiometry).
+    let ch0_emva_snr = a
         .phase2_telemetry
         .as_ref()
         .and_then(|t| t.radiometry.as_ref())
+        .filter(|r| r.abstain_reason.is_none())
         .map(|r| f64::from(r.emva_snr_est))
-        .filter(|v| v.is_finite())
-        .or_else(|| {
-            a.signals
-                .ir_saturated_frac
-                .map(f64::from)
-                .filter(|v| v.is_finite())
-        });
-    let ch1_relief = a
+        .filter(|v| v.is_finite());
+    // Channel 1: near-field 3D photometry delta_r2_quad (strictly single-metric, gated on non-abstained photometry).
+    let ch1_photometry_dr2 = a
         .phase2_telemetry
         .as_ref()
-        .and_then(|t| {
-            t.photometry
-                .as_ref()
-                .and_then(|p| p.delta_r2_quad.map(f64::from))
-                .or_else(|| t.stereo_relief.as_ref().and_then(|s| s.s_relief))
-        })
-        .filter(|v| v.is_finite());
-    let ch2_pad = fused_pad_llr.is_finite().then_some(fused_pad_llr);
-    let ch3_norm = a
-        .rgb_pre_norm
-        .or(a.ir_pre_norm)
+        .and_then(|t| t.photometry.as_ref())
+        .filter(|p| p.abstain_reason.is_none())
+        .and_then(|p| p.delta_r2_quad)
         .map(f64::from)
         .filter(|v| v.is_finite());
-    [ch0_snr_or_sat, ch1_relief, ch2_pad, ch3_norm]
+    // Channel 2: fused PAD LLR in nats (only when at least one attested PAD cue was observed).
+    let ch2_pad_llr =
+        (observed_pad_mask != 0 && fused_pad_llr.is_finite()).then_some(fused_pad_llr);
+    // Channel 3: RGB embedding pre_norm (strictly single-modality; never mixes IR norm scale).
+    let ch3_rgb_pre_norm = a
+        .rgb_pre_norm
+        .map(f64::from)
+        .filter(|v| v.is_finite() && *v > 1e-6);
+    [
+        ch0_emva_snr,
+        ch1_photometry_dr2,
+        ch2_pad_llr,
+        ch3_rgb_pre_norm,
+    ]
 }
 
 fn ir_timestamp_source_id(source: irlume_camera::frame_provenance::TimestampSource) -> u8 {
@@ -8363,7 +8393,9 @@ impl Engine {
                     continue;
                 }
                 if let Ok(rgb_arr) = <[f32; PSDA_EMBED_DIM]>::try_from(scan.rgb.as_slice()) {
-                    rgb_scans.push((rgb_arr, PHASE3_SHADOW_ENROLL_W));
+                    if is_valid_psda_scan_vec(&rgb_arr) {
+                        rgb_scans.push((rgb_arr, PHASE3_SHADOW_ENROLL_W));
+                    }
                 }
                 if scan.ir_space.as_deref() == Some(self.ir_space.as_str()) {
                     if let Some(ir_vec) = scan.ir.as_ref() {
@@ -8377,7 +8409,9 @@ impl Engine {
                                 if let Ok(ir_arr) =
                                     <[f32; PSDA_EMBED_DIM]>::try_from(vec_norm.as_slice())
                                 {
-                                    ir_scans.push((ir_arr, PHASE3_SHADOW_ENROLL_W));
+                                    if is_valid_psda_scan_vec(&ir_arr) {
+                                        ir_scans.push((ir_arr, PHASE3_SHADOW_ENROLL_W));
+                                    }
                                 }
                             }
                         }
@@ -8521,12 +8555,15 @@ impl Engine {
                     for (m_idx, cos_slot) in mode_cosines.iter_mut().enumerate() {
                         *cos_slot = (dots_q30[m_idx] as f64) * inv_q30;
                     }
+                    let Some(rot_mu0_dot_t) = psda_probe_mu0_dot(&psda_params, &rot_arr) else {
+                        continue;
+                    };
                     if let Some(llr) = psda_profile_calibrated_llr_from_cosines(
                         &psda_params,
                         rgb_gallery,
                         &mode_cosines,
                         ir_w,
-                        0.0,
+                        rot_mu0_dot_t,
                     ) {
                         cross_llrs.push(llr);
                     }
@@ -8570,7 +8607,8 @@ impl Engine {
 
         let (ctm_merged_log_e, ctm_alert) = match self.phase3_drift_guardrail.as_mut() {
             Some(guardrail) => {
-                let obs = phase3_ctm_channels_from_assessment(a, gate.llr_pad);
+                let obs =
+                    phase3_ctm_channels_from_assessment(a, gate.llr_pad, gate.observed_pad_mask);
                 let (merged, alert) = guardrail.observe_session(obs);
                 (Some(merged), alert)
             }
@@ -14258,9 +14296,6 @@ impl Engine {
                 ));
             }
             let m = self.ir_match(enr, probe);
-            if phase3_shadow_telemetry_enabled() {
-                self.evaluate_phase3_shadow(enr, &mut a);
-            }
             if m.n_templates == 0 {
                 let reason = if enr.ir_scans().is_empty() {
                     "dark, but no IR scans enrolled; re-enroll to enable dark unlock"
@@ -14312,6 +14347,9 @@ impl Engine {
             // explicit IR evidence; gates and scene routing remain independent.
             let verdict =
                 identity_arms::dark_verdict(&m, enr.profiles.len(), self.ir_adapter.is_some());
+            if phase3_shadow_telemetry_enabled() {
+                self.evaluate_phase3_shadow(enr, &mut a);
+            }
             let ir_thr = verdict.thresholds.best;
             let score = m.best;
             irlume_common::dlog!(
@@ -28303,7 +28341,10 @@ mod engine_tests {
             psda_ir
         );
 
-        // 3. Dark IR-only path populates IR PSDA and optional CTM drift guardrail.
+        // 3. Dark IR-only path: retryable Uncertain (ExposureUnmeasurable) must
+        // NOT advance ParallelDriftGuardrail or populate shadow telemetry; a
+        // settled live dark IR attempt populates IR PSDA and advances only the
+        // single-scale CTM channels present on dark frames.
         let pool: Vec<f64> = (0..500).map(|i| (i as f64) / 500.0).collect();
         let guardrail = irlume_core::conformal::ParallelDriftGuardrail::new(
             [pool.clone(), pool.clone(), pool.clone(), pool],
@@ -28313,6 +28354,79 @@ mod engine_tests {
         .expect("valid CTM guardrail");
         guard.engine.set_phase3_drift_guardrail(Some(guardrail));
         guard.engine.clear_pad_vote_state();
+
+        // 3a. Dark ExposureUnmeasurable (ir_ceiling_known = false) and dark
+        // retryable Uncertain (no IR face in signals) must NOT populate shadow
+        // telemetry or advance ParallelDriftGuardrail.
+        for (expected_kind, sigs) in [
+            (
+                OutcomeKind::RuntimeUnavailable,
+                Signals {
+                    ir_face: Some(irlume_liveness::FaceBox {
+                        cx: 0.5,
+                        cy: 0.5,
+                        score: 0.95,
+                    }),
+                    ir_face_brightness: 90.0,
+                    ir_center_edge_ratio: 1.30,
+                    ir_ceiling_known: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                OutcomeKind::Uncertain,
+                Signals {
+                    ir_face: None,
+                    ir_ceiling_known: true,
+                    ir_saturated_frac: Some(0.0),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (_, mut dark_retry) = pad_matching_fixture(0.15, false);
+            dark_retry.embedding = None;
+            dark_retry.ir_embedding = Some({
+                let mut v = vec![0.0f32; EMBED_DIM];
+                v[0] = 1.0;
+                v
+            });
+            dark_retry.ir_pre_norm = Some(16.0);
+            dark_retry.rgb_frame_mean = 5.0;
+            dark_retry.ir_pad = PadEvidence::Score(0.10);
+            dark_retry.shipped_ir_fake = Some(0.10);
+            dark_retry.ir_center_edge_ratio = 1.30;
+            dark_retry.signals = sigs;
+            let dark_retry_out = guard
+                .engine
+                .authenticate_qualified_assessment_inner(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    dark_retry,
+                    &(),
+                )
+                .expect("dark retry auth");
+            assert_eq!(dark_retry_out.kind, expected_kind);
+            assert!(
+                guard.engine.last_phase3_telemetry().is_none(),
+                "unsettled dark {expected_kind:?} frame must not populate shadow telemetry"
+            );
+            for (idx, ch) in guard
+                .engine
+                .phase3_drift_guardrail
+                .as_ref()
+                .expect("guardrail attached")
+                .channels
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    ch.sessions_seen(),
+                    0,
+                    "unsettled dark {expected_kind:?} frame must not advance CTM channel {idx}"
+                );
+            }
+        }
 
         let (_, mut dark_a) = pad_matching_fixture(0.15, false);
         dark_a.embedding = None;
@@ -28326,7 +28440,20 @@ mod engine_tests {
         dark_a.ir_pad = PadEvidence::Score(0.10);
         dark_a.shipped_ir_fake = Some(0.10);
         dark_a.ir_center_edge_ratio = 1.30;
-        let _ = guard
+        dark_a.signals = Signals {
+            ir_face: Some(irlume_liveness::FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.95,
+            }),
+            ir_face_brightness: 90.0,
+            ir_center_edge_ratio: 1.30,
+            ir_eye_glint: Some(220.0),
+            ir_saturated_frac: Some(0.0),
+            ir_ceiling_known: true,
+            ..Default::default()
+        };
+        let dark_out = guard
             .engine
             .authenticate_qualified_assessment_inner(
                 &enr,
@@ -28336,6 +28463,7 @@ mod engine_tests {
                 &(),
             )
             .expect("dark auth");
+        assert!(dark_out.granted, "live dark IR match should grant");
         let dark_tel = guard
             .engine
             .last_phase3_telemetry()
@@ -28343,6 +28471,274 @@ mod engine_tests {
         assert!(dark_tel.psda_rgb_llr.is_none());
         assert!(dark_tel.psda_ir_llr.is_some_and(f64::is_finite));
         assert!(dark_tel.ctm_merged_log_e.is_some_and(f64::is_finite));
+        let dark_channels = &guard
+            .engine
+            .phase3_drift_guardrail
+            .as_ref()
+            .expect("guardrail attached")
+            .channels;
+        assert_eq!(dark_channels[0].sessions_seen(), 0);
+        assert_eq!(dark_channels[1].sessions_seen(), 0);
+        assert_eq!(dark_channels[2].sessions_seen(), 1);
+        assert_eq!(dark_channels[3].sessions_seen(), 0);
+    }
+
+    #[test]
+    fn phase3_round1_review_regressions_ctm_saturation_corrupt_scan_and_abstain_symmetry() {
+        use irlume_core::llr_fusion::{
+            CueAbsenceReason, CueObservation, PadCueKind, ThreeClassDecision,
+        };
+        use irlume_vision::photometry::{MeshPhotometryAbstainReason, MeshPhotometryMetrics};
+        use irlume_vision::radiometry::{
+            ExposureNormSource, PhotometryAbstainReason, RadiometricQuality,
+        };
+        use irlume_vision::stereo::StereoReliefMetrics;
+
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        struct RestoreEngineState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            shadow_state: SequentialShadowState,
+            last_tel: Option<Phase3ShadowTelemetry>,
+            ir_available: bool,
+        }
+        impl Drop for RestoreEngineState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.phase3_shadow_state = std::mem::take(&mut self.shadow_state);
+                self.engine.last_phase3_telemetry = self.last_tel;
+                self.engine.ir_available = self.ir_available;
+            }
+        }
+
+        // I-1: Abstained Phase 2 radiometry/photometry must emit None on CTM
+        // channels 0 and 1 (never synthetic 0.0 or fallback scales), and ch3
+        // must never fall back to ir_pre_norm.
+        let (_, mut abstained_a) = pad_matching_fixture(0.15, false);
+        abstained_a.rgb_pre_norm = None;
+        abstained_a.ir_pre_norm = Some(14.5);
+        abstained_a.signals.ir_saturated_frac = Some(0.02);
+        abstained_a.phase2_telemetry = Some(Phase2ShadowTelemetry {
+            radiometry: Some(RadiometricQuality {
+                kernel: None,
+                exposure_norm_source: ExposureNormSource::Uncompensated,
+                n_lit: 1,
+                n_dark: 1,
+                valid_face_frac: 0.0,
+                skin_saturated_frac: 0.0,
+                grey16_zero_shift_clamp: false,
+                active_median: 0.0,
+                ambient_median: 0.0,
+                active_to_ambient_eta: 0.0,
+                noise_sigma_delta_l: 0.0,
+                noise_sigma_frame: 0.0,
+                emva_snr_est: 0.0,
+                strobe_cov_slope: 0.0,
+                negative_active_frac: 0.0,
+                emissive_display_anomaly: false,
+                abstain_reason: Some(PhotometryAbstainReason::ExposureTransient),
+            }),
+            photometry: Some(MeshPhotometryMetrics {
+                valid_vertices: 0,
+                forehead_count: 0,
+                nose_bridge_count: 0,
+                nasal_left_count: 0,
+                nasal_right_count: 0,
+                cheek_left_count: 0,
+                cheek_right_count: 0,
+                nasal_parallax_uncompensated: false,
+                flat_active_field: false,
+                led_pos_cm: None,
+                flux_phi: None,
+                pedestal_frac: None,
+                r2_3d: None,
+                r2_2d_lin: None,
+                r2_2d_quad: None,
+                delta_r2_lin: None,
+                delta_r2_quad: Some(0.0),
+                huber_loss_ratio_quad_over_3d: None,
+                shared_huber_delta: None,
+                nasal_err_ratio_2d_over_3d: None,
+                i3d_corr: None,
+                abstain_reason: Some(MeshPhotometryAbstainReason::InsufficientValidSupport),
+            }),
+            cross_spectral: None,
+            stereo_bulk_disparity_px: Some(2.0),
+            stereo_relief: Some(StereoReliefMetrics {
+                match_count: 80,
+                ref_plane_count: 50,
+                protruding_count: 30,
+                homography_rgb_to_ir: None,
+                sigma_perp_px: Some(0.4),
+                s_relief: Some(6.2),
+                beta_relief: Some(0.5),
+                beta_raw_px_per_cm: Some(0.5),
+                sse_planar: Some(10.0),
+                sse_pp: Some(2.0),
+                delta_bic_pp: Some(15.0),
+                relief_r2: Some(0.8),
+                pp_residual_rms_px: Some(0.3),
+                nasal_mean_parallax_px: Some(1.5),
+                nasal_rms_residual_px: Some(0.3),
+                ref_plane_parallax_rms_px: Some(0.2),
+                nasal_minus_forehead_px: Some(1.1),
+                abstain_reason: None,
+            }),
+            flat_cross: None,
+        });
+        let obs = phase3_ctm_channels_from_assessment(
+            &abstained_a,
+            3.25,
+            PadCueKind::RgbVitOrMoire.bit(),
+        );
+        assert_eq!(obs, [None, None, Some(3.25), None]);
+        let obs_no_pad = phase3_ctm_channels_from_assessment(&abstained_a, 0.0, 0);
+        assert_eq!(obs_no_pad, [None, None, None, None]);
+
+        let pool: Vec<f64> = (0..500).map(|i| (i as f64) / 500.0).collect();
+        let mut guardrail = irlume_core::conformal::ParallelDriftGuardrail::new(
+            [pool.clone(), pool.clone(), pool.clone(), pool],
+            0.01,
+            0.05,
+        )
+        .expect("valid CTM guardrail");
+        let _ = guardrail.observe_session(obs);
+        assert_eq!(guardrail.channels[0].sessions_seen(), 0);
+        assert_eq!(guardrail.channels[1].sessions_seen(), 0);
+        assert_eq!(guardrail.channels[2].sessions_seen(), 1);
+        assert_eq!(guardrail.channels[3].sessions_seen(), 0);
+
+        // M-3: Photometry RadiometryAbstained(MissingOrInvertedStrobe | InvalidTimestamps)
+        // must map symmetrically to RuntimeCaptureAnomaly.
+        for reason in [
+            PhotometryAbstainReason::MissingOrInvertedStrobe,
+            PhotometryAbstainReason::InvalidTimestamps,
+        ] {
+            let mut sym_a = abstained_a;
+            if let Some(ref mut t) = sym_a.phase2_telemetry {
+                if let Some(ref mut r) = t.radiometry {
+                    r.abstain_reason = Some(reason);
+                }
+                if let Some(ref mut p) = t.photometry {
+                    p.abstain_reason =
+                        Some(MeshPhotometryAbstainReason::RadiometryAbstained(reason));
+                }
+            }
+            let cues = phase3_pad_cues_from_assessment(&sym_a, true);
+            assert_eq!(
+                cues[PadCueKind::Radiometry.index()],
+                CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+            );
+            assert_eq!(
+                cues[PadCueKind::Photometry.index()],
+                CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+            );
+            abstained_a = sym_a;
+        }
+
+        // M-1: Non-isotropic prior_mu0 dot helper computes exact clamped dot.
+        let mut mu0 = [0.0f32; 512];
+        mu0[0] = 1.0;
+        let mut probe_u = [0.0f32; 512];
+        probe_u[0] = 0.6;
+        probe_u[1] = 0.8;
+        let mut non_iso = irlume_core::psda::PsdaModelParams::default_s511_shadow();
+        non_iso.prior_b = 10.0;
+        non_iso.prior_mu0 = Some(mu0);
+        let dot = psda_probe_mu0_dot(&non_iso, &probe_u).expect("non-iso mu0 dot");
+        assert!((dot - 0.6).abs() < 1e-6, "expected ~0.6, got {dot}");
+
+        // I-2(a) & M-2: phase2_telemetry == None with ir_saturated_frac > 0.10 (and NaN)
+        // triggers RuntimeCaptureAnomaly, and a corrupt enrollment scan is skipped
+        // without dropping the profile's PSDA gallery.
+        let _g = env_guard();
+        let _env_restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+        };
+        std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", "1");
+
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let saved_shadow = std::mem::take(&mut s.engine.phase3_shadow_state);
+        let saved_tel = s.engine.last_phase3_telemetry.take();
+        let saved_ir = s.engine.ir_available;
+        let guard = RestoreEngineState {
+            engine: &mut s.engine,
+            vit_scores: saved_vit,
+            shadow_state: saved_shadow,
+            last_tel: saved_tel,
+            ir_available: saved_ir,
+        };
+        guard.engine.ir_available = true;
+
+        let (mut enr, _) = pad_matching_fixture(0.15, false);
+        let mut ir_enrolled = vec![0.0f32; EMBED_DIM];
+        ir_enrolled[0] = 1.0;
+        enr.profiles[0].scans[0].embed_space = Some(guard.engine.embed_space.clone());
+        enr.profiles[0].scans[0].ir = Some(ir_enrolled.clone());
+        enr.profiles[0].scans[0].ir_space = Some(guard.engine.ir_space.clone());
+        // Add a corrupt historical scan (NaN RGB, zero-norm IR) alongside the valid scan.
+        let mut corrupt_scan = enr.profiles[0].scans[0].clone();
+        corrupt_scan.name = "corrupt".into();
+        corrupt_scan.rgb = vec![f32::NAN; EMBED_DIM];
+        corrupt_scan.ir = Some(vec![0.0f32; EMBED_DIM]);
+        enr.profiles[0].scans.push(corrupt_scan);
+
+        for bad_sat in [irlume_liveness::IR_SATURATED_FRAC_MAX + 0.05, f32::NAN] {
+            let (_, mut sat_a) = pad_matching_fixture(0.15, false);
+            sat_a.phase2_telemetry = None;
+            sat_a.rgb_pre_norm = Some(19.5);
+            sat_a.ir_pre_norm = Some(14.2);
+            sat_a.ir_embedding = Some(ir_enrolled.clone());
+            sat_a.ir_pad = PadEvidence::Score(0.10);
+            sat_a.shipped_ir_fake = Some(0.10);
+            sat_a.ir_center_edge_ratio = 1.30;
+            sat_a.signals.ir_saturated_frac = Some(bad_sat);
+
+            let cues = phase3_pad_cues_from_assessment(&sat_a, true);
+            assert_eq!(
+                cues[PadCueKind::Radiometry.index()],
+                CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly)
+            );
+
+            let _ = guard
+                .engine
+                .authenticate_qualified_assessment_inner(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    sat_a,
+                    &(),
+                )
+                .expect("sat auth");
+            let tel = guard
+                .engine
+                .last_phase3_telemetry()
+                .expect("sat telemetry populated");
+            assert!(
+                tel.pad_runtime_anomaly,
+                "ir_saturated_frac={bad_sat} must flag pad_runtime_anomaly even when phase2_telemetry is None"
+            );
+            assert_eq!(tel.gate_decision, ThreeClassDecision::RuntimeCaptureAnomaly);
+            assert!(
+                tel.psda_rgb_llr.is_some_and(f64::is_finite),
+                "corrupt RGB scan must be skipped without dropping profile gallery"
+            );
+            assert!(
+                tel.psda_ir_llr.is_some_and(f64::is_finite),
+                "zero-norm IR scan must be skipped without dropping profile gallery"
+            );
+        }
     }
 
     #[test]

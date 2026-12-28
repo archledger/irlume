@@ -21,6 +21,7 @@ pub mod align;
 #[cfg(feature = "tflite")]
 pub mod blaze_full;
 pub mod detect;
+pub mod forensics;
 pub mod light;
 #[cfg(feature = "litert-backend")]
 pub mod litert;
@@ -31,6 +32,7 @@ pub mod photometry;
 pub mod pnp;
 pub mod quality;
 pub mod radiometry;
+pub mod relight;
 pub mod stereo;
 #[cfg(feature = "tflite")]
 pub mod tflite;

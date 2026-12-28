@@ -27062,6 +27062,10 @@ mod engine_tests {
                     capture_stats: None,
                     illumination_metadata_inverted: false,
                     raw_frame_snapshot: None,
+                    ir_wire_pixel_format: irlume_camera::RawIrPixelFormat::Grey8,
+                    grey16_shift: None,
+                    ambient_capture_stats: None,
+                    strobe_burst: None,
                 }
             };
 
@@ -27950,6 +27954,10 @@ mod engine_tests {
             capture_stats: None,
             illumination_metadata_inverted: false,
             raw_frame_snapshot: None,
+            ir_wire_pixel_format: irlume_camera::RawIrPixelFormat::Grey8,
+            grey16_shift: None,
+            ambient_capture_stats: None,
+            strobe_burst: None,
         };
         let applied = maybe_apply_motion_compensated_ambient_subtract(
             true,
@@ -28060,6 +28068,10 @@ mod engine_tests {
                 capture_stats: None,
                 illumination_metadata_inverted: false,
                 raw_frame_snapshot: None,
+                ir_wire_pixel_format: irlume_camera::RawIrPixelFormat::Grey8,
+                grey16_shift: None,
+                ambient_capture_stats: None,
+                strobe_burst: None,
             };
 
         // 1. Valid single-face high-IoU bracket succeeds without calling detect_ambient

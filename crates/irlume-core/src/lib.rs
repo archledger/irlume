@@ -33,6 +33,7 @@ pub mod multi_camera;
 pub mod pad;
 pub mod pcrsig;
 pub mod policy;
+pub mod psda;
 #[cfg(any(test, feature = "ir-only-evaluation"))]
 pub mod read_only;
 pub mod recovery;

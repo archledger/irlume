@@ -20,7 +20,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p irlume-auth --example phase2_ablation -- \
-//!     --gate all --datasets /mnt/archhost-hdd/datasets \
+//!     --gate all --datasets /path/to/datasets \
 //!     --models /usr/share/irlume/models --json /tmp/phase2a-ablation.json
 
 use irlume_camera::flat_cross::{
@@ -4200,7 +4200,9 @@ fn print_usage() {
 fn parse_args() -> Result<Option<Cli>, String> {
     let mut args = std::env::args().skip(1);
     let mut gate = GateSelection::All;
-    let mut datasets = PathBuf::from("/mnt/archhost-hdd/datasets");
+    let mut datasets = std::env::var_os("IRLUME_DATASETS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("datasets"));
     let mut models = PathBuf::from("/usr/share/irlume/models");
     let mut repo_root = PathBuf::from(".");
     let mut json_out = None;

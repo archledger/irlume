@@ -12855,8 +12855,8 @@ impl Engine {
                                             width: rgb_image.width,
                                             height: rgb_image.height,
                                         };
-                                        let (ofiq, owned_mesh) =
-                                            self.compute_rgb_ofiq_telemetry_with_mesh(
+                                        let (ofiq, owned_mesh) = self
+                                            .compute_rgb_ofiq_telemetry_with_mesh(
                                                 &rgb_view,
                                                 &rgb_image.face,
                                                 rgb_image.rescue_mesh.as_deref(),
@@ -26665,6 +26665,7 @@ mod engine_tests {
                 .is_none(),
             "deadline-bound telemetry must skip rescue_mesh PnP/OFIQ work too"
         );
+        let phase2_scene = synthetic_phase2_paired_scene();
         let deadline_mat = guard
             .engine
             .materialize_pair_identity(
@@ -26672,17 +26673,17 @@ mod engine_tests {
                     assessment: deadline_a,
                     identity: (
                         Some(IdentityImage {
-                            data: rgb.clone(),
-                            width: w,
-                            height: h,
-                            face: det.clone(),
-                            rescue_mesh: Some(rescue_lm.clone()),
+                            data: phase2_scene.rgb.clone(),
+                            width: phase2_scene.width,
+                            height: phase2_scene.height,
+                            face: phase2_scene.det.clone(),
+                            rescue_mesh: Some(phase2_scene.mesh_lm.clone()),
                         }),
                         None,
                     ),
                     ir_washout_roi: None,
                     ir_proactive_roi: None,
-                    phase2_inputs: None,
+                    phase2_inputs: Some(phase2_scene.inputs.clone()),
                 },
                 &(),
             )
@@ -26690,6 +26691,10 @@ mod engine_tests {
         assert!(
             deadline_mat.ofiq_quality.is_none(),
             "materialize_pair_identity must skip optional telemetry when authentication_deadline is set"
+        );
+        assert!(
+            deadline_mat.phase2_telemetry.is_none(),
+            "materialize_pair_identity must skip optional Phase 2 shadow telemetry when authentication_deadline is set"
         );
 
         // 2. Active identification_control likewise skips optional telemetry.
@@ -26710,10 +26715,10 @@ mod engine_tests {
         // settled Live RGB evidence when not deadline-bound without invoking the
         // materializer closure, and skips telemetry when deadline-bound.
         let make_identity = |rescue: Option<Vec<(f32, f32)>>| IdentityImage {
-            data: rgb.clone(),
-            width: w,
-            height: h,
-            face: det.clone(),
+            data: phase2_scene.rgb.clone(),
+            width: phase2_scene.width,
+            height: phase2_scene.height,
+            face: phase2_scene.det.clone(),
             rescue_mesh: rescue,
         };
         let mut expected_rgb_emb = [0.0f32; irlume_vision::EMBED_DIM];
@@ -26730,7 +26735,7 @@ mod engine_tests {
             assessment.sequential_pair = false;
             assessment.split_pair = false;
             assert!(!assessment.sequential_posture());
-            let rgb_id = make_identity(Some(rescue_lm.clone()));
+            let rgb_id = make_identity(Some(phase2_scene.mesh_lm.clone()));
             let ir_id = make_identity(None);
             let rgb_norm_bbox = managed_pad::normalized_identity_bbox(&rgb_id).expect("rgb bbox");
             let ir_norm_bbox = managed_pad::normalized_identity_bbox(&ir_id).expect("ir bbox");
@@ -26750,7 +26755,7 @@ mod engine_tests {
                         identity: (Some(rgb_id), Some(ir_id)),
                         ir_washout_roi: None,
                         ir_proactive_roi: None,
-                        phase2_inputs: None,
+                        phase2_inputs: Some(phase2_scene.inputs.clone()),
                     },
                     None,
                     true,
@@ -26773,6 +26778,10 @@ mod engine_tests {
                             ready.ofiq_quality.is_none(),
                             "deadline-bound speculative path must skip optional telemetry"
                         );
+                        assert!(
+                            ready.phase2_telemetry.is_none(),
+                            "deadline-bound speculative path must skip Phase 2 shadow telemetry"
+                        );
                     } else {
                         let q = ready.ofiq_quality.expect(
                             "non-deadline speculative acceptance must populate ofiq_quality",
@@ -26781,6 +26790,10 @@ mod engine_tests {
                         assert!(
                             q.pose_3d.is_some(),
                             "non-deadline speculative telemetry must reuse rescue_mesh pose_3d"
+                        );
+                        assert!(
+                            ready.phase2_telemetry.is_some(),
+                            "non-deadline speculative acceptance must populate phase2_telemetry when inputs are present"
                         );
                     }
                 }

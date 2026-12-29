@@ -2,9 +2,11 @@
 
 ## Status
 
-Accepted 2026-11-28 for [#1379](https://github.com/archledger/irlume/issues/1379), for the class selection (G0) only. This answers [proposed ADR-0041](0041-admission-first-embedded-ir.md#1-decide-the-admitted-pair-class-before-defining-backend-interfaces), not approval of that whole proposal. Depends on existing [capture qualification](0007-context-bound-capture-qualification.md), [schedule-aware posture](0014-schedule-aware-pairing-budget.md), [PAD](0019-fail-closed-pad-availability.md), [camera-scoped enrollment](0024-multi-camera-enrollment.md), and [one unseal per request](0025-one-unseal-per-request.md). No existing ADR or admission policy is amended by this decision.
+Closed / parked 2026-12-29 after [#1379](https://github.com/archledger/irlume/issues/1379) closed on 2026-12-14 with no physical hardware qualification or upstream emitter path. The Book 2 offline lab harness, CI workflow, and planning docs were removed from `main` and remain preserved in Git history at `v0.21.0` (`b3320aee`). This ADR is kept as the historical class-selection record; no backend implementation or admission was ever activated.
 
-Acceptance chooses a class and its evidence and enrollment contract. It does not authorize backend implementation, device access, enrollment, authentication, credential release, or publication. The separate [supervised lab design](../../superpowers/specs/2026-11-28-embedded-book2-lab-boundary-design.md) is approved for offline planning only.
+Originally accepted 2026-11-28 for [#1379](https://github.com/archledger/irlume/issues/1379), for the class selection (G0) only. This answers [proposed ADR-0041](0041-admission-first-embedded-ir.md#1-decide-the-admitted-pair-class-before-defining-backend-interfaces), not approval of that whole proposal. Depends on existing [capture qualification](0007-context-bound-capture-qualification.md), [schedule-aware posture](0014-schedule-aware-pairing-budget.md), [PAD](0019-fail-closed-pad-availability.md), [camera-scoped enrollment](0024-multi-camera-enrollment.md), and [one unseal per request](0025-one-unseal-per-request.md). No existing ADR or admission policy is amended by this decision.
+
+Acceptance chooses a class and its evidence and enrollment contract. It does not authorize backend implementation, device access, enrollment, authentication, credential release, or publication. The separate supervised lab design (`2026-11-28-embedded-book2-lab-boundary-design.md`, archived at `v0.21.0`) was approved for offline planning only.
 
 ## Context
 

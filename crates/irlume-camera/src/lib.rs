@@ -631,6 +631,25 @@ pub struct AmbientBracketPartner {
     pub span_us: u64,
 }
 
+/// One classified (`Lit` or `Dark`) decoded frame from an IR strobe burst,
+/// retained strictly in memory for Phase 2 shadow telemetry.
+#[derive(Clone, Debug)]
+pub struct StrobeBurstFrame {
+    pub pixels: Vec<u8>,
+    pub illumination: ir_metadata::Illumination,
+    pub capture_stats: Option<ir_metadata::FrameCaptureStats>,
+    pub timestamp: frame_provenance::TimestampObservation,
+    pub is_gate_frame: bool,
+}
+
+/// Bounded alternating strobe burst telemetry (at most `IR_BURST` classified
+/// frames) oriented to match the returned IR frame.
+#[derive(Clone, Debug)]
+pub struct StrobeBurstTelemetry {
+    pub frames: Vec<StrobeBurstFrame>,
+    pub gate_index: usize,
+}
+
 /// Burst statistics from an IR capture. `lit_mean` is the mean of the frame
 /// capture chose to gate on: with camera illumination metadata and a known
 /// sensor ceiling that is the brightest lit frame clipping at most 5% (#221),
@@ -768,6 +787,24 @@ pub struct IrCaptureStats {
     /// gate frame (`#238`), retained for rail-independent flat-cross shadow
     /// telemetry (`None` for compressed `MJPG` or synthetic fixtures).
     pub raw_frame_snapshot: Option<RawIrFrameSnapshot>,
+    /// Wire pixel format of the IR decoder before any optical center-crop
+    /// (for example `RawIrPixelFormat::YuyvLuma` on SunplusIT 400x400->340x340
+    /// even when `raw_frame_snapshot.pixel` is `RawIrPixelFormat::Grey8`).
+    pub ir_wire_pixel_format: RawIrPixelFormat,
+    /// Session-fixed right-shift latched from frame 0 for `Grey16` decoding,
+    /// or `None` for non-`Grey16` formats or before frame 0 is decoded.
+    pub grey16_shift: Option<u32>,
+    /// Per-frame sensor capture statistics (`MetadataId_CaptureStats`, `id = 3`)
+    /// bound strictly to the exact `ambient_i` index returned by
+    /// `adjacent_dark_partner_index`. `None` whenever `ambient_partner_frame`
+    /// is `None` or `illumination_metadata_inverted` is `true`.
+    pub ambient_capture_stats: Option<ir_metadata::FrameCaptureStats>,
+    /// Bounded classified (`Lit`/`Dark`) strobe burst telemetry oriented to
+    /// match the returned IR frame. `None` when `dbglog`,
+    /// `IRLUME_IR_AMBIENT_SUBTRACT`, and `IRLUME_PHASE2_SHADOW_TELEMETRY` are
+    /// all off, when illumination metadata is inverted, when the gate frame is
+    /// unclassified, or when both `Lit` and `Dark` frames are not present.
+    pub strobe_burst: Option<StrobeBurstTelemetry>,
 }
 
 impl IrCaptureStats {
@@ -797,6 +834,18 @@ impl IrCaptureStats {
                     .2;
             }
         }
+        if let Some(burst) = self.strobe_burst.as_mut() {
+            for frame in &mut burst.frames {
+                frame.pixels = rotation
+                    .rotate_pixels(std::mem::take(&mut frame.pixels), w, h, 1)
+                    .ok_or_else(|| {
+                        Error::Hardware(format!(
+                            "{device}: IR strobe burst frame length disagrees with {w}x{h}"
+                        ))
+                    })?
+                    .2;
+            }
+        }
         Ok(self)
     }
 }
@@ -812,12 +861,26 @@ fn should_retain_ambient_partner(dbglog_on: bool, subtract_enabled: bool) -> boo
     dbglog_on || subtract_enabled
 }
 
-fn adjacent_dark_partner(
+fn should_retain_phase2_burst(
+    dbglog_on: bool,
+    subtract_enabled: bool,
+    phase2_shadow_enabled: bool,
+) -> bool {
+    dbglog_on || subtract_enabled || phase2_shadow_enabled
+}
+
+fn phase2_shadow_telemetry_enabled() -> bool {
+    std::env::var("IRLUME_PHASE2_SHADOW_TELEMETRY")
+        .map(|v| irlume_common::config::truthy(&v))
+        .unwrap_or(false)
+}
+
+fn adjacent_dark_partner_index(
     frames: &[Vec<u8>],
     means: &[f64],
     flags: &[Option<ir_metadata::Illumination>],
     lit_i: usize,
-) -> Option<Vec<u8>> {
+) -> Option<usize> {
     if !matches!(flags.get(lit_i), Some(Some(ir_metadata::Illumination::Lit))) {
         return None;
     }
@@ -829,10 +892,90 @@ fn adjacent_dark_partner(
     ) {
         return None;
     }
-    let ambient = frames
+    frames
         .get(ambient_i)
         .filter(|frame| frame.len() == lit.len())?;
-    Some(ambient.clone())
+    Some(ambient_i)
+}
+
+#[cfg(test)]
+fn adjacent_dark_partner(
+    frames: &[Vec<u8>],
+    means: &[f64],
+    flags: &[Option<ir_metadata::Illumination>],
+    lit_i: usize,
+) -> Option<Vec<u8>> {
+    let ambient_i = adjacent_dark_partner_index(frames, means, flags, lit_i)?;
+    frames.get(ambient_i).cloned()
+}
+
+fn select_ambient_capture_stats(
+    metadata_inverted: bool,
+    ambient_partner_present: bool,
+    ambient_i: Option<usize>,
+    stamps: &[i64],
+    lookup_stats: impl FnOnce(i64) -> Option<ir_metadata::FrameCaptureStats>,
+) -> Option<ir_metadata::FrameCaptureStats> {
+    if metadata_inverted || !ambient_partner_present {
+        return None;
+    }
+    let ai = ambient_i?;
+    let &ts = stamps.get(ai)?;
+    lookup_stats(ts)
+}
+
+fn build_strobe_burst_telemetry(
+    retain: bool,
+    metadata_inverted: bool,
+    frames: &[Vec<u8>],
+    flags: &[Option<ir_metadata::Illumination>],
+    capture_stats: &[Option<ir_metadata::FrameCaptureStats>],
+    timestamps: &[frame_provenance::TimestampObservation],
+    best_i: usize,
+) -> Option<StrobeBurstTelemetry> {
+    if !retain || metadata_inverted || best_i >= IR_BURST {
+        return None;
+    }
+    let _gate_flag = flags.get(best_i).copied().flatten()?;
+    let gate_len = frames.get(best_i).filter(|f| !f.is_empty())?.len();
+    let mut out = Vec::with_capacity(frames.len().min(IR_BURST));
+    let mut gate_index = None;
+    let mut has_lit = false;
+    let mut has_dark = false;
+    for (idx, frame) in frames.iter().take(IR_BURST).enumerate() {
+        if frame.len() != gate_len {
+            continue;
+        }
+        let Some(illumination) = flags.get(idx).copied().flatten() else {
+            continue;
+        };
+        let Some(timestamp) = timestamps.get(idx).copied() else {
+            continue;
+        };
+        match illumination {
+            ir_metadata::Illumination::Lit => has_lit = true,
+            ir_metadata::Illumination::Dark => has_dark = true,
+        }
+        let is_gate_frame = idx == best_i;
+        if is_gate_frame {
+            gate_index = Some(out.len());
+        }
+        out.push(StrobeBurstFrame {
+            pixels: frame.clone(),
+            illumination,
+            capture_stats: capture_stats.get(idx).copied().flatten(),
+            timestamp,
+            is_gate_frame,
+        });
+    }
+    if !has_lit || !has_dark {
+        return None;
+    }
+    let gate_index = gate_index?;
+    Some(StrobeBurstTelemetry {
+        frames: out,
+        gate_index,
+    })
 }
 
 fn adjacent_bracket_lit_partner(
@@ -15128,6 +15271,10 @@ impl IrDecoder {
         clipping_white_level(self.pix, self.quantization)
     }
 
+    pub(crate) fn shift(&self) -> Option<u32> {
+        self.shift
+    }
+
     pub(crate) fn decode(
         &mut self,
         buf: &[u8],
@@ -16890,7 +17037,11 @@ impl IrSession<'_> {
         // Every frame is decoded to 8-bit GREY at dequeue, so the means, the
         // subtraction, and everything downstream see one uniform layout.
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(IR_BURST);
-        let retain_raw_snapshot = irlume_common::dbglog::on();
+        let dbglog_on = irlume_common::dbglog::on();
+        let subtract = irlume_common::settings::ir_ambient_subtract_enabled();
+        let phase2_shadow = phase2_shadow_telemetry_enabled();
+        let retain_phase2_burst = should_retain_phase2_burst(dbglog_on, subtract, phase2_shadow);
+        let retain_raw_snapshot = dbglog_on || retain_phase2_burst;
         let (raw_pixel, raw_stride, needs_raw_burst, raw_plane_cap) = raw_burst_snapshot_layout(
             retain_raw_snapshot,
             dec.pix,
@@ -17215,13 +17366,22 @@ impl IrSession<'_> {
                 .unwrap_or(0);
         let paired_saturation =
             paired_saturation_evidence(&frames, &means, &effective_flags, best_i, white_level);
-        let subtract = irlume_common::settings::ir_ambient_subtract_enabled();
-        let ambient_partner_frame =
-            if should_retain_ambient_partner(irlume_common::dbglog::on(), subtract) {
-                adjacent_dark_partner(&frames, &means, &effective_flags, best_i)
+        let (ambient_partner_idx, ambient_partner_frame) =
+            if should_retain_ambient_partner(dbglog_on, subtract) {
+                match adjacent_dark_partner_index(&frames, &means, &effective_flags, best_i) {
+                    Some(ai) => (Some(ai), frames.get(ai).cloned()),
+                    None => (None, None),
+                }
             } else {
-                None
+                (None, None)
             };
+        let ambient_capture_stats = select_ambient_capture_stats(
+            metadata_inverted,
+            ambient_partner_frame.is_some(),
+            ambient_partner_idx,
+            &stamps,
+            |ts| meta.as_deref().and_then(|log| log.capture_stats_at(ts)),
+        );
         let ambient_bracket_partner = if subtract
             && ambient_partner_frame.is_some()
             && ir_metadata::ambient_partner(best_i, &means, &effective_flags).is_some_and(|ai| {
@@ -17241,9 +17401,33 @@ impl IrSession<'_> {
         } else {
             None
         };
+        let strobe_burst = if retain_phase2_burst {
+            let burst_capture_stats: Vec<Option<ir_metadata::FrameCaptureStats>> =
+                match meta.as_deref() {
+                    Some(log) => stamps.iter().map(|&t| log.capture_stats_at(t)).collect(),
+                    None => vec![None; stamps.len()],
+                };
+            let burst_timestamps: Vec<frame_provenance::TimestampObservation> = dequeue_evidence
+                .iter()
+                .map(|(_, _, timestamp, _, _)| *timestamp)
+                .collect();
+            build_strobe_burst_telemetry(
+                retain_phase2_burst,
+                metadata_inverted,
+                &frames,
+                &effective_flags,
+                &burst_capture_stats,
+                &burst_timestamps,
+                best_i,
+            )
+        } else {
+            None
+        };
         let capture_stats = meta
             .as_deref()
             .and_then(|log| stamps.get(best_i).and_then(|&t| log.capture_stats_at(t)));
+        let ir_wire_pixel_format = RawIrPixelFormat::from(dec.pix);
+        let grey16_shift = dec.shift();
         let raw_frame_snapshot = flat_cross::select_raw_burst_snapshot(
             retain_raw_snapshot,
             raw_pixel,
@@ -17500,6 +17684,10 @@ impl IrSession<'_> {
                 capture_stats,
                 illumination_metadata_inverted: metadata_inverted,
                 raw_frame_snapshot,
+                ir_wire_pixel_format,
+                grey16_shift,
+                ambient_capture_stats,
+                strobe_burst,
             }
             .orient_decoded_frames(rotation, active_w, active_h, device)?,
         ))
@@ -23956,6 +24144,10 @@ mod tests {
             capture_stats: None,
             illumination_metadata_inverted: false,
             raw_frame_snapshot: None,
+            ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+            grey16_shift: None,
+            ambient_capture_stats: None,
+            strobe_burst: None,
         };
         let state = illumination_state(Present, Some(&stats));
         assert_eq!(state.node, irlume_common::CameraIlluminationNode::Present);
@@ -24331,6 +24523,393 @@ mod tests {
         assert!(should_retain_ambient_partner(true, false));
         assert!(should_retain_ambient_partner(false, true));
         assert!(should_retain_ambient_partner(true, true));
+    }
+
+    #[test]
+    fn ambient_capture_stats_binds_strictly_to_adjacent_dark_partner_index() {
+        use ir_metadata::{
+            FrameCaptureStats,
+            Illumination::{Dark, Lit},
+        };
+
+        let dark_far = vec![1u8; 16];
+        let lit_early = vec![100u8; 16];
+        let dark_adj = vec![15u8; 16];
+        let lit_gate = vec![120u8; 16];
+        let frames = [dark_far, lit_early, dark_adj, lit_gate];
+        let means = [1.0, 100.0, 15.0, 120.0];
+        let flags = [Some(Dark), Some(Lit), Some(Dark), Some(Lit)];
+        let stamps = [1_000i64, 2_000, 3_000, 4_000];
+        let stats_for_ts = |ts: i64| match ts {
+            1_000 => Some(FrameCaptureStats {
+                exposure_time_100ns: Some(11_111),
+                iso_speed: Some(100),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            2_000 => Some(FrameCaptureStats {
+                exposure_time_100ns: Some(22_222),
+                iso_speed: Some(200),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            3_000 => Some(FrameCaptureStats {
+                exposure_time_100ns: Some(33_333),
+                iso_speed: Some(300),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            4_000 => Some(FrameCaptureStats {
+                exposure_time_100ns: Some(44_444),
+                iso_speed: Some(400),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            _ => None,
+        };
+
+        // dark_min is index 0 (mean 1.0), but the adjacent dark partner of
+        // best_i=3 is index 2 (mean 15.0).
+        let ambient_i = adjacent_dark_partner_index(&frames, &means, &flags, 3);
+        assert_eq!(ambient_i, Some(2));
+        assert_eq!(
+            select_ambient_capture_stats(false, true, ambient_i, &stamps, stats_for_ts),
+            stats_for_ts(3_000),
+            "ambient_capture_stats must bind to ambient_i (idx 2), never dark_min (idx 0)"
+        );
+        assert_eq!(
+            select_ambient_capture_stats(false, false, ambient_i, &stamps, stats_for_ts),
+            None,
+            "ambient_capture_stats must be None when ambient_partner_frame is None"
+        );
+        assert_eq!(
+            select_ambient_capture_stats(true, true, ambient_i, &stamps, stats_for_ts),
+            None,
+            "ambient_capture_stats must be None when illumination metadata is inverted"
+        );
+
+        let no_adj_dark_flags = [Some(Dark), Some(Lit), Some(Lit), Some(Lit)];
+        let missing_adj = adjacent_dark_partner_index(&frames, &means, &no_adj_dark_flags, 3);
+        assert_eq!(missing_adj, None);
+        assert_eq!(
+            select_ambient_capture_stats(false, true, missing_adj, &stamps, stats_for_ts),
+            None,
+            "non-adjacent dark_min must never supply ambient_capture_stats"
+        );
+    }
+
+    #[test]
+    fn strobe_burst_telemetry_orients_all_frames_for_all_sensor_rotations() {
+        use frame_provenance::{TimestampClock, TimestampSource, TimestampTracker};
+        use ir_metadata::{
+            FrameCaptureStats,
+            Illumination::{Dark, Lit},
+        };
+
+        let mut tracker = TimestampTracker::default();
+        let ts: Vec<_> = [1_000_000i64, 1_033_000, 1_066_000, 1_099_000]
+            .into_iter()
+            .map(|m| {
+                tracker
+                    .observe(m, TimestampClock::Monotonic, TimestampSource::EndOfFrame)
+                    .expect("monotonic timestamp")
+            })
+            .collect();
+        let make_cs = |exp: u64| FrameCaptureStats {
+            exposure_time_100ns: Some(exp),
+            iso_speed: Some(200),
+            sensor_framerate_num: Some(30),
+            sensor_framerate_den: Some(1),
+        };
+        let f0 = vec![10, 11, 12, 13, 14, 15];
+        let f1 = vec![20, 21, 22, 23, 24, 25];
+        let f2 = vec![30, 31, 32, 33, 34, 35];
+        let f3 = vec![40, 41, 42, 43, 44, 45];
+        let frames = vec![f0.clone(), f1, f2.clone(), f3.clone()];
+        // Index 1 is unclassified so gate_index shifts from best_i=3 to 2.
+        let flags = vec![Some(Lit), None, Some(Dark), Some(Lit)];
+        let cs = vec![
+            Some(make_cs(10_000)),
+            Some(make_cs(20_000)),
+            Some(make_cs(30_000)),
+            Some(make_cs(40_000)),
+        ];
+
+        assert!(build_strobe_burst_telemetry(false, false, &frames, &flags, &cs, &ts, 3).is_none());
+        assert!(build_strobe_burst_telemetry(true, true, &frames, &flags, &cs, &ts, 3).is_none());
+        assert!(
+            build_strobe_burst_telemetry(true, false, &frames, &flags, &cs, &ts, 1).is_none(),
+            "unclassified gate frame must yield strobe_burst = None"
+        );
+        assert!(
+            build_strobe_burst_telemetry(
+                true,
+                false,
+                &frames,
+                &[Some(Lit), None, Some(Lit), Some(Lit)],
+                &cs,
+                &ts,
+                3,
+            )
+            .is_none(),
+            "burst without Dark frame must yield strobe_burst = None"
+        );
+        assert!(
+            build_strobe_burst_telemetry(
+                true,
+                false,
+                &frames,
+                &[Some(Dark), None, Some(Dark), Some(Dark)],
+                &cs,
+                &ts,
+                3,
+            )
+            .is_none(),
+            "burst without Lit frame must yield strobe_burst = None"
+        );
+
+        let mut over_cap_tracker = TimestampTracker::default();
+        let over_cap_frames: Vec<Vec<u8>> = (0..IR_BURST + 2).map(|i| vec![i as u8; 6]).collect();
+        let over_cap_flags: Vec<Option<ir_metadata::Illumination>> = (0..IR_BURST + 2)
+            .map(|i| Some(if i % 2 == 0 { Lit } else { Dark }))
+            .collect();
+        let over_cap_cs = vec![None; IR_BURST + 2];
+        let over_cap_ts: Vec<_> = (0..IR_BURST + 2)
+            .map(|i| {
+                over_cap_tracker
+                    .observe(
+                        1_000_000 + (i as i64) * 33_000,
+                        TimestampClock::Monotonic,
+                        TimestampSource::EndOfFrame,
+                    )
+                    .expect("monotonic timestamp")
+            })
+            .collect();
+        let capped = build_strobe_burst_telemetry(
+            true,
+            false,
+            &over_cap_frames,
+            &over_cap_flags,
+            &over_cap_cs,
+            &over_cap_ts,
+            2,
+        )
+        .expect("bounded burst");
+        assert_eq!(capped.frames.len(), IR_BURST);
+        assert_eq!(capped.gate_index, 2);
+        assert!(capped.frames[2].is_gate_frame);
+        assert!(build_strobe_burst_telemetry(
+            true,
+            false,
+            &over_cap_frames,
+            &over_cap_flags,
+            &over_cap_cs,
+            &over_cap_ts,
+            IR_BURST,
+        )
+        .is_none());
+
+        let base_burst = build_strobe_burst_telemetry(true, false, &frames, &flags, &cs, &ts, 3)
+            .expect("classified alternating burst");
+        assert_eq!(base_burst.frames.len(), 3);
+        assert_eq!(base_burst.gate_index, 2);
+        assert!(base_burst.frames[2].is_gate_frame);
+        assert!(!base_burst.frames[0].is_gate_frame);
+        assert!(!base_burst.frames[1].is_gate_frame);
+
+        for rot in [
+            sensor_mount::SensorRotation::Deg0,
+            sensor_mount::SensorRotation::Deg90,
+            sensor_mount::SensorRotation::Deg180,
+            sensor_mount::SensorRotation::Deg270,
+        ] {
+            let stats = IrCaptureStats {
+                lit_mean: 42.5,
+                ambient_mean: 32.5,
+                ambient_observed: true,
+                burst_frames: 4,
+                camera_classified_frames: 3,
+                camera_lit_frames: 2,
+                white_level: Some(255),
+                lit_saturated_frac: Some(0.0),
+                ambient_saturated_frac: Some(0.0),
+                persistent_saturated_frac: Some(0.0),
+                saturation_frame: Some(f3.clone()),
+                ambient_partner_frame: Some(f2.clone()),
+                ambient_bracket_partner: None,
+                capture_stats: cs[3],
+                illumination_metadata_inverted: false,
+                raw_frame_snapshot: None,
+                ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                grey16_shift: None,
+                ambient_capture_stats: cs[2],
+                strobe_burst: Some(base_burst.clone()),
+            };
+            let oriented = stats
+                .orient_decoded_frames(rot, 3, 2, "synthetic")
+                .expect("orient_decoded_frames rotates burst frames");
+            let burst = oriented.strobe_burst.expect("strobe_burst retained");
+            assert_eq!(burst.gate_index, 2);
+            assert_eq!(burst.frames.len(), 3);
+            let exp_f0 = rot.rotate_pixels(f0.clone(), 3, 2, 1).expect("rot f0").2;
+            let exp_f2 = oriented.ambient_partner_frame.expect("ambient partner");
+            let exp_f3 = oriented.saturation_frame.expect("saturation frame");
+            assert_eq!(burst.frames[0].pixels, exp_f0);
+            assert_eq!(burst.frames[0].illumination, Lit);
+            assert_eq!(burst.frames[0].capture_stats, cs[0]);
+            assert_eq!(burst.frames[0].timestamp, ts[0]);
+            assert!(!burst.frames[0].is_gate_frame);
+            assert_eq!(burst.frames[1].pixels, exp_f2);
+            assert_eq!(burst.frames[1].illumination, Dark);
+            assert_eq!(burst.frames[1].capture_stats, cs[2]);
+            assert_eq!(burst.frames[1].timestamp, ts[2]);
+            assert!(!burst.frames[1].is_gate_frame);
+            assert_eq!(burst.frames[2].pixels, exp_f3);
+            assert_eq!(burst.frames[2].illumination, Lit);
+            assert_eq!(burst.frames[2].capture_stats, cs[3]);
+            assert_eq!(burst.frames[2].timestamp, ts[3]);
+            assert!(burst.frames[2].is_gate_frame);
+        }
+
+        let mut bad_burst = base_burst;
+        bad_burst.frames[1].pixels.pop();
+        let bad_stats = IrCaptureStats {
+            lit_mean: 42.5,
+            ambient_mean: 32.5,
+            ambient_observed: true,
+            burst_frames: 4,
+            camera_classified_frames: 3,
+            camera_lit_frames: 2,
+            white_level: Some(255),
+            lit_saturated_frac: None,
+            ambient_saturated_frac: None,
+            persistent_saturated_frac: None,
+            saturation_frame: None,
+            ambient_partner_frame: None,
+            ambient_bracket_partner: None,
+            capture_stats: None,
+            illumination_metadata_inverted: false,
+            raw_frame_snapshot: None,
+            ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+            grey16_shift: None,
+            ambient_capture_stats: None,
+            strobe_burst: Some(bad_burst),
+        };
+        assert!(bad_stats
+            .orient_decoded_frames(sensor_mount::SensorRotation::Deg90, 3, 2, "synthetic")
+            .is_err());
+    }
+
+    #[test]
+    fn phase2_burst_retention_coordinates_raw_snapshot_and_preserves_wire_format() {
+        for dbglog_on in [false, true] {
+            for subtract in [false, true] {
+                for phase2_shadow in [false, true] {
+                    let retain_phase2 =
+                        should_retain_phase2_burst(dbglog_on, subtract, phase2_shadow);
+                    assert_eq!(retain_phase2, dbglog_on || subtract || phase2_shadow);
+                    let retain_raw_snapshot = dbglog_on || retain_phase2;
+                    assert_eq!(retain_raw_snapshot, dbglog_on || subtract || phase2_shadow);
+                }
+            }
+        }
+
+        {
+            let _lock = testenv::env_lock();
+            {
+                let _g = testenv::EnvGuard::unset("IRLUME_PHASE2_SHADOW_TELEMETRY");
+                assert!(!phase2_shadow_telemetry_enabled());
+            }
+            for val in ["", "0", "false", "no", "off", "random"] {
+                let _g = testenv::EnvGuard::set("IRLUME_PHASE2_SHADOW_TELEMETRY", val);
+                assert!(
+                    !phase2_shadow_telemetry_enabled(),
+                    "{val:?} must stay disabled"
+                );
+            }
+            for val in ["1", "true", "TRUE", "yes", " on "] {
+                let _g = testenv::EnvGuard::set("IRLUME_PHASE2_SHADOW_TELEMETRY", val);
+                assert!(
+                    phase2_shadow_telemetry_enabled(),
+                    "{val:?} must enable shadow telemetry"
+                );
+            }
+        }
+
+        let id =
+            sunplus_ir_crop::SunplusCropId::new(0x04F2, 0xB5AC).expect("allowlisted Sunplus ID");
+        let crop = realtek_ir_crop::IrMetadataCrop::SunplusCenter400x400To340x340(id);
+        let mut dec_sunplus = IrDecoder::new(IrPixel::YuyvLuma, Quantization::FullRange);
+        let (raw_pixel, raw_stride, needs_raw_burst, _) =
+            raw_burst_snapshot_layout(true, dec_sunplus.pix, 800, 340, 340, crop);
+        let cropped = vec![0x42u8; 340 * 340];
+        let snap = flat_cross::select_raw_burst_snapshot(
+            true,
+            raw_pixel,
+            340,
+            340,
+            raw_stride,
+            needs_raw_burst,
+            Vec::new(),
+            std::slice::from_ref(&cropped),
+            0,
+        )
+        .expect("Sunplus cropped raw snapshot");
+        assert_eq!(snap.pixel, RawIrPixelFormat::Grey8);
+        assert_eq!(
+            RawIrPixelFormat::from(dec_sunplus.pix),
+            RawIrPixelFormat::YuyvLuma
+        );
+        assert_eq!(dec_sunplus.shift(), None);
+        assert_eq!(dec_sunplus.white_level(), None);
+        let _ = dec_sunplus
+            .decode(&vec![0x80u8; sunplus_ir_crop::RAW_YUYV_BYTES], 400, 400)
+            .expect("Sunplus YUYV decode");
+        assert_eq!(dec_sunplus.shift(), None);
+
+        let mut dec16 = IrDecoder::new(IrPixel::Grey16, Quantization::Default);
+        assert_eq!(dec16.shift(), None);
+        assert_eq!(dec16.white_level(), None);
+        let mut frame16 = vec![0u8; 4 * 2];
+        frame16[0..2].copy_from_slice(&0x0FFFu16.to_le_bytes());
+        let _ = dec16.decode(&frame16, 2, 2).expect("Grey16 decode frame 0");
+        assert_eq!(dec16.shift(), Some(4));
+        let mut dim16 = vec![0u8; 4 * 2];
+        dim16[0..2].copy_from_slice(&0x0080u16.to_le_bytes());
+        let _ = dec16.decode(&dim16, 2, 2).expect("Grey16 decode frame 1");
+        assert_eq!(dec16.shift(), Some(4));
+
+        let mut dec16_zero = IrDecoder::new(IrPixel::Grey16, Quantization::Default);
+        let _ = dec16_zero.decode(&dim16, 2, 2).expect("dim Grey16 frame 0");
+        assert_eq!(dec16_zero.shift(), Some(0));
+
+        for (pix, quant, expected_white) in [
+            (IrPixel::Grey8, Quantization::FullRange, Some(255)),
+            (IrPixel::Grey8, Quantization::Default, Some(255)),
+            (IrPixel::Grey8, Quantization::LimitedRange, Some(235)),
+            (IrPixel::Grey16, Quantization::FullRange, None),
+            (IrPixel::YuyvLuma, Quantization::LimitedRange, None),
+            (IrPixel::Nv12Luma, Quantization::LimitedRange, None),
+            (IrPixel::MjpgLuma, Quantization::FullRange, None),
+        ] {
+            let dec = IrDecoder::new(pix, quant);
+            assert_eq!(dec.white_level(), expected_white);
+            assert_eq!(dec.shift(), None);
+        }
+
+        // burst_plateau_guard early exit remains unchanged on a decided plateau.
+        let plateau_means = [100.0, 100.0, 100.0];
+        let plateau_flags = [
+            Some(ir_metadata::Illumination::Lit),
+            Some(ir_metadata::Illumination::Lit),
+            Some(ir_metadata::Illumination::Lit),
+        ];
+        let plateau_clipped = [0.0, 0.0, 0.0];
+        assert!(burst_plateau_guard(
+            &plateau_means,
+            &plateau_flags,
+            Some(&plateau_clipped)
+        ));
     }
 
     #[test]
@@ -30151,6 +30730,10 @@ mod tests {
             capture_stats: None,
             illumination_metadata_inverted: false,
             raw_frame_snapshot: None,
+            ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+            grey16_shift: None,
+            ambient_capture_stats: None,
+            strobe_burst: None,
         }
     }
 
@@ -47759,6 +48342,10 @@ mod tests {
                     capture_stats: None,
                     illumination_metadata_inverted: false,
                     raw_frame_snapshot: Some(snapshot),
+                    ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                    grey16_shift: None,
+                    ambient_capture_stats: None,
+                    strobe_burst: None,
                 }
                 .orient_decoded_frames(rot, 340, 340, "/dev/video2")
                 .expect("orient_decoded_frames rotates all 340x340 buffers cleanly");
@@ -48281,6 +48868,10 @@ mod tests {
                 capture_stats: None,
                 illumination_metadata_inverted: false,
                 raw_frame_snapshot: Some(snapshot),
+                ir_wire_pixel_format: RawIrPixelFormat::from(IrPixel::YuyvLuma),
+                grey16_shift: dec.shift(),
+                ambient_capture_stats: None,
+                strobe_burst: None,
             }
             .orient_decoded_frames(rot, 340, 340, "/dev/video2")
             .expect("orient_decoded_frames rotates all 340x340 buffers cleanly");

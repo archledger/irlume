@@ -25,6 +25,7 @@ fn sample(
         identity,
         ir_washout_roi: None,
         ir_proactive_roi: None,
+        phase2_inputs: None,
     }
 }
 
@@ -1253,6 +1254,7 @@ fn rgb_only_sample(e: &mut Engine, score: f32) -> DeferredAssessment<PairIdentit
         identity: (identity_image, None),
         ir_washout_roi: None,
         ir_proactive_roi: None,
+        phase2_inputs: None,
     }
 }
 
@@ -1266,6 +1268,7 @@ fn rgb_only_no_face_sample() -> DeferredAssessment<PairIdentity> {
         identity: (None, None),
         ir_washout_roi: None,
         ir_proactive_roi: None,
+        phase2_inputs: None,
     }
 }
 
@@ -1435,6 +1438,7 @@ fn dark_rgb_only_attempts(e: &mut Engine, window: Duration, grouped: bool) -> Ve
                                 identity: (None, None),
                                 ir_washout_roi: None,
                                 ir_proactive_roi: None,
+                                phase2_inputs: None,
                             })
                         },
                         |_, _| panic!("a dark group reached identity"),

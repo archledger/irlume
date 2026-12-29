@@ -612,6 +612,10 @@ pub fn uniform_ir_stats() -> crate::IrCaptureStats {
         capture_stats: None,
         illumination_metadata_inverted: false,
         raw_frame_snapshot: None,
+        ir_wire_pixel_format: crate::RawIrPixelFormat::Grey8,
+        grey16_shift: None,
+        ambient_capture_stats: None,
+        strobe_burst: None,
     }
 }
 

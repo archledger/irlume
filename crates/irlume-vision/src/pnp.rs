@@ -166,6 +166,70 @@ pub struct Pose3D {
     pub arcface_pose_utility: f32,
 }
 
+impl Pose3D {
+    fn fields_are_finite(&self) -> bool {
+        self.yaw_deg.is_finite()
+            && self.pitch_deg.is_finite()
+            && self.roll_deg.is_finite()
+            && self.translation_cm.iter().all(|v| v.is_finite())
+            && self.reproj_rms_px.is_finite()
+            && self.arcface_pose_utility.is_finite()
+    }
+
+    /// Return the `3 x 3` proper rotation matrix `R = R_z(roll) * R_y(yaw) * R_x(pitch)`
+    /// matching `rotation_to_euler_zyx_deg`, or `None` if any `Pose3D` field or
+    /// resulting entry is non-finite.
+    #[must_use]
+    pub fn rotation_matrix(&self) -> Option<[[f64; 3]; 3]> {
+        if !self.fields_are_finite() {
+            return None;
+        }
+        let (sy, cy) = f64::from(self.yaw_deg).to_radians().sin_cos();
+        let (sp, cp) = f64::from(self.pitch_deg).to_radians().sin_cos();
+        let (sr, cr) = f64::from(self.roll_deg).to_radians().sin_cos();
+        let r = [
+            [cy * cr, sp * sy * cr - cp * sr, cp * sy * cr + sp * sr],
+            [cy * sr, sp * sy * sr + cp * cr, cp * sy * sr - sp * cr],
+            [-sy, sp * cy, cp * cy],
+        ];
+        r.iter()
+            .flat_map(|row| row.iter())
+            .all(|v| v.is_finite())
+            .then_some(r)
+    }
+
+    /// Transform a 3D canonical head point `p_w` (cm) into the OpenCV camera frame
+    /// (`X_c = R * p_w + t`), or return `None` if any field, input coordinate, or
+    /// output coordinate is non-finite.
+    #[must_use]
+    pub fn transform_point_cm(&self, p_w: [f64; 3]) -> Option<[f64; 3]> {
+        if !p_w.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let r = self.rotation_matrix()?;
+        let rp = mul_3x3_vec3(&r, p_w);
+        let out = [
+            rp[0] + f64::from(self.translation_cm[0]),
+            rp[1] + f64::from(self.translation_cm[1]),
+            rp[2] + f64::from(self.translation_cm[2]),
+        ];
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+
+    /// Rotate a 3D surface normal `n_w` into the OpenCV camera frame (`n_c = R * n_w`),
+    /// preserving vector norm. Returns `None` if any field, input coordinate, or
+    /// output coordinate is non-finite.
+    #[must_use]
+    pub fn rotate_normal(&self, n_w: [f64; 3]) -> Option<[f64; 3]> {
+        if !n_w.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let r = self.rotation_matrix()?;
+        let out = mul_3x3_vec3(&r, n_w);
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+}
+
 /// BSI OFIQ head-pose transfer score: `round(100 * max(0, cos(angle_deg))^2)`.
 ///
 /// Returns `0` for non-finite inputs or angles at or beyond `+-90` degrees.
@@ -1401,5 +1465,81 @@ mod tests {
         assert!(p_yaw.arcface_pose_utility > p_pitch.arcface_pose_utility);
         assert!(p_pitch.arcface_pose_utility > 0.0);
         assert_eq!(p_beyond.arcface_pose_utility, 0.0);
+    }
+
+    #[test]
+    fn pose3d_rotation_matrix_round_trips_and_rejects_non_finite() {
+        let k = CameraIntrinsics::default_for_frame(640, 480).expect("valid frame");
+        let cases = [
+            (0.0_f64, 0.0_f64, 0.0_f64, [0.0, 0.0, 50.0]),
+            (22.0, -14.0, 9.0, [3.5, -2.0, 46.0]),
+            (-28.0, 19.0, -11.0, [-4.0, 1.8, 58.0]),
+        ];
+
+        for (yaw, pitch, roll, t) in cases {
+            let lm = synth_landmarks(MESH_MIN_LANDMARKS, yaw, pitch, roll, t, k);
+            let pose = solve_odlt_lost(&lm, 640, 480, Some(k)).expect("valid pose");
+            let r = pose.rotation_matrix().expect("finite rotation matrix");
+
+            // Check R^T R == I within 1e-5.
+            for i in 0..3 {
+                for j in 0..3 {
+                    let dot = r[0][i] * r[0][j] + r[1][i] * r[1][j] + r[2][i] * r[2][j];
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - expected).abs() < 1e-5,
+                        "R^T R [{i}][{j}] = {dot}, expected {expected}"
+                    );
+                }
+            }
+
+            // Check det(R) == +1 within 1e-5.
+            let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+                - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+                + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+            assert!((det - 1.0).abs() < 1e-5, "det(R) = {det}");
+
+            // Reprojection of RIGID_SKULL_BASIS points matches synthetic landmarks < 0.5 px.
+            for &(id, p_w, _) in &RIGID_SKULL_BASIS {
+                let p_c = pose.transform_point_cm(p_w).expect("transformed point");
+                assert!(p_c[2] > 0.0);
+                let u_hat = k.fx * (p_c[0] / p_c[2]) + k.cx;
+                let v_hat = k.fy * (p_c[1] / p_c[2]) + k.cy;
+                let (u, v) = lm[usize::from(id)];
+                let err = (u_hat - f64::from(u)).hypot(v_hat - f64::from(v));
+                assert!(err < 0.5, "id {id} reprojection err {err} >= 0.5 px");
+            }
+
+            // rotate_normal preserves unit norm.
+            let n_w = [0.6_f64, -0.48, -0.64];
+            let n_norm_in = (n_w[0] * n_w[0] + n_w[1] * n_w[1] + n_w[2] * n_w[2]).sqrt();
+            let n_c = pose.rotate_normal(n_w).expect("rotated normal");
+            let n_norm_out = (n_c[0] * n_c[0] + n_c[1] * n_c[1] + n_c[2] * n_c[2]).sqrt();
+            assert!((n_norm_out - n_norm_in).abs() < 1e-6);
+
+            // Non-finite input vectors return None.
+            assert_eq!(pose.transform_point_cm([f64::NAN, 0.0, 0.0]), None);
+            assert_eq!(pose.rotate_normal([0.0, f64::INFINITY, 0.0]), None);
+        }
+
+        // Non-finite value in any Pose3D float field returns None.
+        let base_lm = synth_landmarks(MESH_MIN_LANDMARKS, 5.0, -5.0, 3.0, [0.0, 0.0, 50.0], k);
+        let base = solve_odlt_lost(&base_lm, 640, 480, Some(k)).expect("base pose");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cases_bad = [base; 8];
+            cases_bad[0].yaw_deg = bad;
+            cases_bad[1].pitch_deg = bad;
+            cases_bad[2].roll_deg = bad;
+            cases_bad[3].translation_cm[0] = bad;
+            cases_bad[4].translation_cm[1] = bad;
+            cases_bad[5].translation_cm[2] = bad;
+            cases_bad[6].reproj_rms_px = bad;
+            cases_bad[7].arcface_pose_utility = bad;
+            for p in cases_bad {
+                assert_eq!(p.rotation_matrix(), None);
+                assert_eq!(p.transform_point_cm([0.0, 0.0, 0.0]), None);
+                assert_eq!(p.rotate_normal([0.0, 0.0, -1.0]), None);
+            }
+        }
     }
 }

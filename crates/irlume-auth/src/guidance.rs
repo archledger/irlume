@@ -1541,6 +1541,7 @@ mod tests {
                 split_pair: false,
                 paired_landmarks: None,
                 ofiq_quality: None,
+                phase2_telemetry: None,
             }
         };
 

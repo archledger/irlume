@@ -343,6 +343,7 @@ fn identity_timing_covers_eager_materialization_and_alignment_failure() {
                 ),
                 ir_washout_roi: None,
                 ir_proactive_roi: None,
+                phase2_inputs: None,
             },
             &sink,
         );
@@ -386,6 +387,7 @@ fn identity_timing_preserves_empty_input_and_deadline_refusal() {
                 identity: (None, None),
                 ir_washout_roi: None,
                 ir_proactive_roi: None,
+                phase2_inputs: None,
             },
             &sink,
         );
@@ -435,6 +437,7 @@ fn materialize_pair_identity_matches_single_spectrum_embeddings_bit_for_bit() {
                 identity: (Some(make_rgb()), None),
                 ir_washout_roi: None,
                 ir_proactive_roi: None,
+                phase2_inputs: None,
             },
             &sink,
         )
@@ -447,6 +450,7 @@ fn materialize_pair_identity_matches_single_spectrum_embeddings_bit_for_bit() {
                 identity: (None, Some(make_ir())),
                 ir_washout_roi: None,
                 ir_proactive_roi: None,
+                phase2_inputs: None,
             },
             &sink,
         )
@@ -459,6 +463,7 @@ fn materialize_pair_identity_matches_single_spectrum_embeddings_bit_for_bit() {
                 identity: (Some(make_rgb()), Some(make_ir())),
                 ir_washout_roi: None,
                 ir_proactive_roi: None,
+                phase2_inputs: None,
             },
             &sink,
         )
@@ -510,6 +515,7 @@ pub(super) fn visible_pair_sample(
         identity: (Some(image()), Some(image())),
         ir_washout_roi: None,
         ir_proactive_roi: None,
+        phase2_inputs: None,
     }
 }
 

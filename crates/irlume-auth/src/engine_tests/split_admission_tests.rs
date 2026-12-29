@@ -214,6 +214,7 @@ fn grouped_split_materialization_keeps_provenance_and_classifies_final_ir_identi
                                     identity: (index, rgb, ir),
                                     ir_washout_roi: None,
                                     ir_proactive_roi: None,
+                                    phase2_inputs: None,
                                 })
                             },
                             |engine, mut evidence| {

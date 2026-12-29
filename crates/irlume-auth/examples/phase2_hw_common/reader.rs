@@ -418,6 +418,13 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
     let stratum = Stratum::from_str(get_str(obj, "stratum")?)?;
     let trial_index = get_u32(obj, "trial_index")?;
     let roi_phase = parse_roi_phase(get_str(obj, "roi_phase")?)?;
+    let roi_apply_outcome = match obj.get("roi_apply_outcome") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err("invalid optional string field 'roi_apply_outcome'".to_string());
+        }
+    };
     let chained_bursts = get_u32(obj, "chained_bursts")?;
     let crf_meta = match obj.get("crf_meta") {
         None => None,
@@ -601,6 +608,7 @@ pub fn read_trial_bundle(trial_dir: &Path) -> Result<LoadedTrialBundle, String> 
         stratum,
         trial_index,
         roi_phase,
+        roi_apply_outcome,
         chained_bursts,
         crf_meta,
         mode,

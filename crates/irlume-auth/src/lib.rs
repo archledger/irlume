@@ -427,11 +427,20 @@ pub struct Assessment {
     /// gates any authentication or enrollment decision.
     pub ofiq_quality: Option<irlume_vision::quality::OfiqQualityMetrics>,
     /// Strictly in-memory Phase 2 radiometry, near-field photometry, stereo,
-    /// and rail-independent saturation shadow telemetry computed on
-    /// materialized Live RGB frames when Phase 2 deferred inputs are present.
-    /// Never serialized, never logged with biometric data, and never gates any
-    /// authentication or enrollment decision.
+    /// and rail-independent saturation telemetry. When
+    /// [`irlume_common::config::phase2_photometry_enabled`] is active, Track
+    /// 2.2 near-field 3D-mesh NIR photometry (`IrNativeMesh`) gates deny-only
+    /// liveness (ADR-0050); Track 2.3 stereo and cross-spectral metrics remain
+    /// shadow-only. Never serialized and never logged with biometric data.
     pub phase2_telemetry: Option<Phase2ShadowTelemetry>,
+    /// Whether active Phase 2 Track 2.2 near-field 3D-mesh NIR photometry
+    /// denied this frame as a flat-surface spoof (ADR-0050). Strictly
+    /// in-memory; never serialized to IPC or templates. On paired RGB+IR
+    /// frames, `verdict` is also downgraded to [`Verdict::Spoof`]; on
+    /// SecureDark IR-only frames, `verdict` stays [`Verdict::Uncertain`] so
+    /// dark admission runs and enforces this flag in both
+    /// `settle_dark_liveness_and_trace` and `grouped_evidence_refusal`.
+    pub phase2_photometry_denied: bool,
     /// Raw pre-normalization AuraFace RGB embedding L2 norm (mean of original
     /// and horizontal-flip TTA norms), populated strictly in memory when RGB
     /// identity inference runs. Never serialized and never gates PR 3A verdicts.
@@ -469,6 +478,7 @@ pub struct Phase2PhotometrySummary {
     pub cheek_right_count: usize,
     pub nasal_parallax_uncompensated: bool,
     pub flat_active_field: bool,
+    pub forehead_occluded_dropped: bool,
     pub flux_phi: Option<f32>,
     pub pedestal_frac: Option<f32>,
     pub r2_3d: Option<f32>,
@@ -495,6 +505,7 @@ impl From<&irlume_vision::photometry::MeshPhotometryMetrics> for Phase2Photometr
             cheek_right_count: m.cheek_right_count,
             nasal_parallax_uncompensated: m.nasal_parallax_uncompensated,
             flat_active_field: m.flat_active_field,
+            forehead_occluded_dropped: m.forehead_occluded_dropped,
             flux_phi: m.flux_phi,
             pedestal_frac: m.pedestal_frac,
             r2_3d: m.r2_3d,
@@ -751,6 +762,15 @@ impl SequentialShadowState {
     fn spoof_early_deny_vote(&self) -> Option<u32> {
         self.spoof_early_deny_vote
     }
+}
+
+/// Returns `true` when Phase 2 in-memory shadow telemetry is enabled via
+/// `IRLUME_PHASE2_SHADOW_TELEMETRY` (`1`, `true`, `yes`, or `on`,
+/// case-insensitive; disabled by default).
+fn phase2_shadow_telemetry_enabled() -> bool {
+    std::env::var("IRLUME_PHASE2_SHADOW_TELEMETRY")
+        .ok()
+        .is_some_and(|v| irlume_common::config::truthy(&v))
 }
 
 /// Returns `true` when Phase 3 in-memory shadow telemetry is enabled via
@@ -2115,6 +2135,192 @@ fn compute_phase2_shadow_telemetry(
     .0
 }
 
+struct IrStrobeDemodInputs<'a> {
+    burst: &'a irlume_camera::StrobeBurstTelemetry,
+    ir_width: u32,
+    ir_height: u32,
+    ir_bbox: [f32; 4],
+    ir_white_level: Option<u8>,
+    ir_wire_pixel_format: irlume_camera::RawIrPixelFormat,
+    ir_grey16_shift: Option<u32>,
+    ir_metadata_inverted: bool,
+    ir_rotation: irlume_camera::sensor_mount::SensorRotation,
+    ir_raw_frame_snapshot: Option<&'a irlume_camera::RawIrFrameSnapshot>,
+    flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+}
+
+/// Shared Track 2.1 linearized strobe lock-in demodulator used by both active
+/// Track 2.2 near-field photometry and Phase 2 shadow telemetry.
+fn demodulate_ir_strobe_burst(
+    inputs: &IrStrobeDemodInputs<'_>,
+) -> Option<irlume_vision::radiometry::LinearLockInResult> {
+    use irlume_camera::frame_provenance::TimestampClock;
+    use irlume_camera::RawIrPixelFormat;
+    use irlume_vision::radiometry::{
+        default_ir_inverse_crf_lut, demodulate_strobe_burst,
+        should_apply_flat_cross_washout_abstain, BurstCaptureStats, BurstFrameInput,
+        BurstIllumination, StrobeDemodContext, DEFAULT_MAX_BRACKET_SPAN_US,
+    };
+
+    let gate_frame = inputs.burst.frames.get(inputs.burst.gate_index)?;
+    let gate_ts = gate_frame.timestamp;
+    let gate_epoch = gate_ts.stream_epoch();
+    let gate_source = gate_ts.source();
+    let gate_ok = gate_ts.clock() == TimestampClock::Monotonic
+        && !gate_ts.discontinuity()
+        && gate_ts.micros() > 0;
+    let gate_plateau_mask = if inputs.ir_white_level.is_none() {
+        inputs.ir_raw_frame_snapshot.and_then(|snap| {
+            compute_gate_plateau_mask(
+                snap,
+                inputs.ir_rotation,
+                inputs.ir_width,
+                inputs.ir_height,
+                &inputs.ir_bbox,
+            )
+        })
+    } else {
+        None
+    };
+    let frame_inputs: Vec<BurstFrameInput<'_>> = inputs
+        .burst
+        .frames
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let ts = f.timestamp;
+            let ts_ok = gate_ok
+                && ts.clock() == TimestampClock::Monotonic
+                && !ts.discontinuity()
+                && ts.stream_epoch() == gate_epoch
+                && ts.source() == gate_source
+                && ts.micros() > 0;
+            let timestamp_us = if ts_ok {
+                u64::try_from(ts.micros()).unwrap_or(0)
+            } else {
+                0
+            };
+            BurstFrameInput {
+                pixels: f.pixels.as_slice(),
+                illumination: match f.illumination {
+                    irlume_camera::ir_metadata::Illumination::Lit => BurstIllumination::Lit,
+                    irlume_camera::ir_metadata::Illumination::Dark => BurstIllumination::Dark,
+                },
+                capture_stats: f.capture_stats.map(|cs| BurstCaptureStats {
+                    exposure_time_100ns: cs.exposure_time_100ns,
+                    iso_speed: cs.iso_speed,
+                }),
+                timestamp_us,
+                stream_epoch: ts.stream_epoch(),
+                discontinuity: !ts_ok,
+                timestamp_source_id: ir_timestamp_source_id(ts.source()),
+                plateau_mask: (idx == inputs.burst.gate_index)
+                    .then_some(gate_plateau_mask.as_deref())
+                    .flatten(),
+                is_gate_frame: f.is_gate_frame,
+                centroids: None,
+            }
+        })
+        .collect();
+    let ir_lut = default_ir_inverse_crf_lut(
+        inputs.ir_wire_pixel_format == RawIrPixelFormat::Grey16,
+        inputs.ir_white_level,
+        None,
+    );
+    let flat_cross_tight_washout = should_apply_flat_cross_washout_abstain(
+        inputs.ir_white_level,
+        inputs.flat_cross.map_or(0.0, |fc| fc.tight_bright_frac),
+    );
+    let ctx = StrobeDemodContext {
+        width: inputs.ir_width,
+        height: inputs.ir_height,
+        face_bbox: inputs.ir_bbox,
+        lut: ir_lut,
+        white_level: inputs.ir_white_level,
+        grey16_shift: inputs.ir_grey16_shift,
+        flat_cross_tight_washout,
+        metadata_inverted: inputs.ir_metadata_inverted,
+        max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+    };
+    Some(demodulate_strobe_burst(&frame_inputs, &ctx))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Track22PhotometryRoute {
+    Skip,
+    PairedLiveSettled,
+    DarkIrOnlyCandidate,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Track22RouteInputs {
+    verdict: Verdict,
+    stale_pair: bool,
+    in_multi_vote_auth: bool,
+    has_vit_pad: bool,
+    rgb_pad_scored: bool,
+    vit_scores_len: usize,
+    rgb_top_present: bool,
+    ir_top_present: bool,
+    rgb_frame_mean: f32,
+    ir_only_verdict: Verdict,
+    shipped_ir_fake: Option<f32>,
+}
+
+fn track22_photometry_route(inputs: Track22RouteInputs) -> Track22PhotometryRoute {
+    let paired_live_settled = inputs.verdict == Verdict::Live
+        && !inputs.stale_pair
+        && (!inputs.in_multi_vote_auth
+            || !inputs.has_vit_pad
+            || !inputs.rgb_pad_scored
+            || inputs.vit_scores_len >= VIT_PAD_VOTE_N);
+    if paired_live_settled {
+        return Track22PhotometryRoute::PairedLiveSettled;
+    }
+    let dark_ir_live_candidate = !inputs.rgb_top_present
+        && inputs.ir_top_present
+        && !scene_conclusively_lit(inputs.rgb_frame_mean)
+        && inputs.ir_only_verdict == Verdict::Live
+        && !pad_downgrades(Verdict::Live, inputs.shipped_ir_fake, IR_PAD_THRESHOLD);
+    if dark_ir_live_candidate {
+        return Track22PhotometryRoute::DarkIrOnlyCandidate;
+    }
+    Track22PhotometryRoute::Skip
+}
+
+struct Track22PhotometryOutcome {
+    radiometry: irlume_vision::radiometry::RadiometricQuality,
+    photometry: Option<irlume_vision::photometry::MeshPhotometryMetrics>,
+    is_spoof: bool,
+    flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+}
+
+/// Preserve an active Track 2.2 (`IrNativeMesh`) photometry summary when Phase
+/// 2 shadow telemetry later runs with NGF/coplanar sampling and either omits
+/// photometry or abstains.
+fn merge_phase2_telemetry(
+    existing: Option<Phase2ShadowTelemetry>,
+    mut shadow: Phase2ShadowTelemetry,
+) -> Phase2ShadowTelemetry {
+    if let Some(prev) = existing {
+        let keep_prev_phot = match (shadow.photometry.as_ref(), prev.photometry.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(sh), Some(pr)) => sh.abstain_reason.is_some() && pr.abstain_reason.is_none(),
+            _ => false,
+        };
+        if keep_prev_phot {
+            shadow.photometry = prev.photometry;
+        }
+        if shadow.radiometry.is_none() {
+            shadow.radiometry = prev.radiometry;
+        }
+        if shadow.flat_cross.is_none() {
+            shadow.flat_cross = prev.flat_cross;
+        }
+    }
+    shadow
+}
+
 fn compute_phase2_shadow_telemetry_with_artifacts(
     rgb_view: &align::RgbView<'_>,
     rgb_det: &Detection,
@@ -2123,7 +2329,6 @@ fn compute_phase2_shadow_telemetry_with_artifacts(
     inputs: &Phase2DeferredInputs,
     retain_phase4_artifacts: bool,
 ) -> Phase2ShadowWithArtifacts {
-    use irlume_camera::frame_provenance::TimestampClock;
     use irlume_camera::RawIrPixelFormat;
     use irlume_vision::photometry::{
         evaluate_cross_spectral_material, evaluate_mesh_photometry, IrSamplingSource,
@@ -2131,100 +2336,35 @@ fn compute_phase2_shadow_telemetry_with_artifacts(
     };
     use irlume_vision::pnp::CameraIntrinsics;
     use irlume_vision::radiometry::{
-        demodulate_strobe_burst, BurstCaptureStats, BurstFrameInput, BurstIllumination, CodeRange,
-        InverseCrfLut, InverseCrfModel, StrobeDemodContext, DEFAULT_MAX_BRACKET_SPAN_US,
+        default_ir_inverse_crf_lut, CodeRange, InverseCrfLut, InverseCrfModel,
     };
     use irlume_vision::stereo::{
         compute_bulk_disparity_px, evaluate_plane_plus_parallax, extract_ngf_epipolar_matches,
         EpipoleDirection, NgfMatchConfig,
     };
 
-    let ir_model = if inputs.ir_wire_pixel_format == RawIrPixelFormat::Grey16 {
-        InverseCrfModel::Linear
-    } else {
-        InverseCrfModel::PowerGamma { gamma: 2.2 }
-    };
-    let ir_range = if inputs.ir_white_level == Some(235) {
-        CodeRange::Limited16To235
-    } else {
-        CodeRange::Full0To255
-    };
-    let ir_lut = InverseCrfLut::new(ir_model, ir_range, 0.0);
+    let ir_lut = default_ir_inverse_crf_lut(
+        inputs.ir_wire_pixel_format == RawIrPixelFormat::Grey16,
+        inputs.ir_white_level,
+        None,
+    );
     let rgb_lut = InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
 
     // Track 2.1: linearized strobe lock-in radiometry with strict TimestampObservation checks.
     let rad_result = inputs.strobe_burst.as_ref().and_then(|burst| {
-        let gate_frame = burst.frames.get(burst.gate_index)?;
-        let gate_ts = gate_frame.timestamp;
-        let gate_epoch = gate_ts.stream_epoch();
-        let gate_source = gate_ts.source();
-        let gate_ok = gate_ts.clock() == TimestampClock::Monotonic
-            && !gate_ts.discontinuity()
-            && gate_ts.micros() > 0;
-        let gate_plateau_mask = if inputs.ir_white_level.is_none() {
-            inputs.ir_raw_frame_snapshot.as_ref().and_then(|snap| {
-                compute_gate_plateau_mask(
-                    snap,
-                    inputs.ir_rotation,
-                    inputs.ir_width,
-                    inputs.ir_height,
-                    &inputs.ir_bbox,
-                )
-            })
-        } else {
-            None
-        };
-        let frame_inputs: Vec<BurstFrameInput<'_>> = burst
-            .frames
-            .iter()
-            .enumerate()
-            .map(|(idx, f)| {
-                let ts = f.timestamp;
-                let ts_ok = gate_ok
-                    && ts.clock() == TimestampClock::Monotonic
-                    && !ts.discontinuity()
-                    && ts.stream_epoch() == gate_epoch
-                    && ts.source() == gate_source
-                    && ts.micros() > 0;
-                let timestamp_us = if ts_ok {
-                    u64::try_from(ts.micros()).unwrap_or(0)
-                } else {
-                    0
-                };
-                BurstFrameInput {
-                    pixels: f.pixels.as_slice(),
-                    illumination: match f.illumination {
-                        irlume_camera::ir_metadata::Illumination::Lit => BurstIllumination::Lit,
-                        irlume_camera::ir_metadata::Illumination::Dark => BurstIllumination::Dark,
-                    },
-                    capture_stats: f.capture_stats.map(|cs| BurstCaptureStats {
-                        exposure_time_100ns: cs.exposure_time_100ns,
-                        iso_speed: cs.iso_speed,
-                    }),
-                    timestamp_us,
-                    stream_epoch: ts.stream_epoch(),
-                    discontinuity: !ts_ok,
-                    timestamp_source_id: ir_timestamp_source_id(ts.source()),
-                    plateau_mask: (idx == burst.gate_index)
-                        .then_some(gate_plateau_mask.as_deref())
-                        .flatten(),
-                    is_gate_frame: f.is_gate_frame,
-                    centroids: None,
-                }
-            })
-            .collect();
-        let ctx = StrobeDemodContext {
-            width: inputs.ir_width,
-            height: inputs.ir_height,
-            face_bbox: inputs.ir_bbox,
-            lut: ir_lut,
-            white_level: inputs.ir_white_level,
-            grey16_shift: inputs.ir_grey16_shift,
-            flat_cross_tight_washout: inputs.flat_cross.is_some_and(|fc| fc.tight_washout_flagged),
-            metadata_inverted: inputs.ir_metadata_inverted,
-            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
-        };
-        Some(demodulate_strobe_burst(&frame_inputs, &ctx))
+        demodulate_ir_strobe_burst(&IrStrobeDemodInputs {
+            burst,
+            ir_width: inputs.ir_width,
+            ir_height: inputs.ir_height,
+            ir_bbox: inputs.ir_bbox,
+            ir_white_level: inputs.ir_white_level,
+            ir_wire_pixel_format: inputs.ir_wire_pixel_format,
+            ir_grey16_shift: inputs.ir_grey16_shift,
+            ir_metadata_inverted: inputs.ir_metadata_inverted,
+            ir_rotation: inputs.ir_rotation,
+            ir_raw_frame_snapshot: inputs.ir_raw_frame_snapshot.as_ref(),
+            flat_cross: inputs.flat_cross,
+        })
     });
 
     // Track 2.3 (5-point bulk disparity): runs even when FaceMesh is absent.
@@ -5215,6 +5355,7 @@ struct DarkLivenessInputs<'a> {
     ratio_floor: Option<f32>,
     ir_center_edge_ratio: f32,
     shipped_ir_fake: Option<f32>,
+    phase2_photometry_denied: bool,
     ir_ambient_share: Option<f32>,
     signals: &'a Signals,
 }
@@ -5300,6 +5441,20 @@ fn settle_dark_liveness_and_trace(
         return Some(Outcome::deny(
             OutcomeKind::Spoof,
             "dark liveness: IR PAD cue flags a spoof; use your password",
+        ));
+    }
+    // Active Phase 2 Track 2.2 near-field 3D-mesh NIR photometry (ADR-0050):
+    // deny-only flat-surface spoof veto evaluated on dark IR-only candidates.
+    if input.phase2_photometry_denied {
+        irlume_common::dlog!("phase2-phot: dark path flat-surface spoof; denying");
+        diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
+            Verdict::Spoof,
+            input.signals,
+            route,
+        ));
+        return Some(Outcome::deny(
+            OutcomeKind::Spoof,
+            "dark liveness: IR near-field 3D photometry indicates flat surface; use your password",
         ));
     }
     diagnostics.emit_trace(irlume_liveness::diagnostic_trace_decision(
@@ -7274,6 +7429,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.10),
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: Some(IR_PAD_THRESHOLD),
+                phase2_photometry_denied: false,
                 ir_ambient_share: Some(0.22),
                 signals: &signals,
             },
@@ -7319,6 +7475,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.25),
                 ir_center_edge_ratio: 1.15,
                 shipped_ir_fake: Some(0.05),
+                phase2_photometry_denied: false,
                 ir_ambient_share: None,
                 signals: &signals,
             },
@@ -7359,6 +7516,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: None,
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: None,
+                phase2_photometry_denied: false,
                 ir_ambient_share: None,
                 signals: &signals,
             },
@@ -7382,6 +7540,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: None,
                 ir_center_edge_ratio: 0.0,
                 shipped_ir_fake: None,
+                phase2_photometry_denied: false,
                 ir_ambient_share: None,
                 signals: &signals,
             },
@@ -7394,7 +7553,28 @@ mod capture_mode_switch_tests {
             vec![TraceVerdict::Uncertain]
         );
 
-        // 5. Only when every dark liveness/PAD gate passes does Decision emit Live.
+        // 5. Phase 2 Track 2.2 flat-surface photometry veto downgrades Live -> Spoof.
+        let sink_phot = TraceRecordingSink::default();
+        let denial = settle_dark_liveness_and_trace(
+            DarkLivenessInputs {
+                verdict: Verdict::Live,
+                deny_cause: irlume_liveness::DenyCause::Other,
+                reason: "ok".into(),
+                pad_refusal: None,
+                ratio_floor: Some(1.10),
+                ir_center_edge_ratio: 1.35,
+                shipped_ir_fake: Some(0.05),
+                phase2_photometry_denied: true,
+                ir_ambient_share: Some(0.0),
+                signals: &signals,
+            },
+            &sink_phot,
+        )
+        .expect("Phase 2 Track 2.2 flat-surface veto must deny on dark path");
+        assert_eq!(denial.kind, OutcomeKind::Spoof);
+        assert_eq!(decision_verdicts(&sink_phot), vec![TraceVerdict::Spoof]);
+
+        // 6. Only when every dark liveness/PAD gate passes does Decision emit Live.
         let sink_live = TraceRecordingSink::default();
         let denial = settle_dark_liveness_and_trace(
             DarkLivenessInputs {
@@ -7405,6 +7585,7 @@ mod capture_mode_switch_tests {
                 ratio_floor: Some(1.10),
                 ir_center_edge_ratio: 1.35,
                 shipped_ir_fake: Some(0.05),
+                phase2_photometry_denied: false,
                 ir_ambient_share: Some(0.0),
                 signals: &signals,
             },
@@ -9168,6 +9349,21 @@ impl Engine {
         self.phase4_shadow_state.reset();
     }
 
+    /// True when optional Phase 2 shadow telemetry (Track 2.3 stereo,
+    /// cross-spectral material, and debug radiometry logging) is opted in and
+    /// no live authentication, identification, or grouped deadline is active.
+    /// Keeps default-on Track 2.2 strobe burst retention from silently turning
+    /// on Phase 2 shadow work during enrollment or 1-shot assessments.
+    fn phase2_shadow_eligible(&self) -> bool {
+        (irlume_common::dbglog::on()
+            || phase2_shadow_telemetry_enabled()
+            || phase3_shadow_telemetry_enabled()
+            || phase4_shadow_telemetry_enabled())
+            && self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
+            && !self.grouped_deadline_active
+    }
+
     /// True when optional Phase 3 shadow telemetry is opted in and no live
     /// authentication, identification, or grouped deadline is active, so shadow
     /// work can never push a live grant past its deadline.
@@ -9987,6 +10183,7 @@ impl Engine {
                                 if assessment.embedding.is_none()
                                     && assessment.ir_embedding.is_some()
                                     && assessment.verdict != Verdict::Spoof
+                                    && !assessment.phase2_photometry_denied
                                 {
                                     irlume_common::dlog!(
                                         "assess: fresh pair saw an IR face without RGB; \
@@ -10618,6 +10815,7 @@ impl Engine {
             high_backlighting,
             ofiq_quality: None,
             phase2_telemetry: None,
+            phase2_photometry_denied: false,
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
@@ -11641,6 +11839,132 @@ impl Engine {
         Ok((rgb_faces, rgb_top))
     }
 
+    /// Active Phase 2 Track 2.2 near-field 3D-mesh NIR photometry (`IrNativeMesh`,
+    /// ADR-0050). Runs Track 2.1 strobe lock-in radiometry first and short-circuits
+    /// before `FaceMesh` on radiometric abstention. Computes `flat_cross` on demand
+    /// only when `white_level` is unknown so unknown-rail washout abstention holds
+    /// with `dbglog` disabled while known-rail cameras pay zero extra cost.
+    fn evaluate_track22_ir_native_photometry(
+        &mut self,
+        ir_view: &align::RgbView<'_>,
+        ir_face: &Detection,
+        ir_stats: &irlume_camera::IrCaptureStats,
+        ir_rotation: irlume_camera::sensor_mount::SensorRotation,
+        flat_cross: Option<irlume_camera::FlatCrossSaturation>,
+        ir_rescue_mesh: Option<&[(f32, f32)]>,
+    ) -> Option<Track22PhotometryOutcome> {
+        use irlume_vision::photometry::{
+            evaluate_mesh_photometry, is_photometry_flat_spoof, IrSamplingSource,
+            MeshPhotometryConfig,
+        };
+
+        let burst = ir_stats.strobe_burst.as_ref()?;
+        let effective_fc = if ir_stats.white_level.is_none() {
+            flat_cross.or_else(|| {
+                oriented_flat_cross_of(
+                    ir_stats.raw_frame_snapshot.as_ref(),
+                    Some(ir_face),
+                    ir_rotation,
+                )
+            })
+        } else {
+            flat_cross
+        };
+        let rad = demodulate_ir_strobe_burst(&IrStrobeDemodInputs {
+            burst,
+            ir_width: ir_view.width,
+            ir_height: ir_view.height,
+            ir_bbox: ir_face.bbox,
+            ir_white_level: ir_stats.white_level,
+            ir_wire_pixel_format: ir_stats.ir_wire_pixel_format,
+            ir_grey16_shift: ir_stats.grey16_shift,
+            ir_metadata_inverted: ir_stats.illumination_metadata_inverted,
+            ir_rotation,
+            ir_raw_frame_snapshot: ir_stats.raw_frame_snapshot.as_ref(),
+            flat_cross: effective_fc,
+        })?;
+        if let Some(reason) = rad.quality.abstain_reason {
+            irlume_common::dlog!(
+                "phase2-phot: rad-abstain={reason:?} sat={:.3} eta={:.3} snr={:.2}",
+                rad.quality.skin_saturated_frac,
+                rad.quality.active_to_ambient_eta,
+                rad.quality.emva_snr_est
+            );
+            return Some(Track22PhotometryOutcome {
+                radiometry: rad.quality,
+                photometry: None,
+                is_spoof: false,
+                flat_cross: effective_fc,
+            });
+        }
+
+        let mut owned_mesh: Option<Vec<(f32, f32)>> = None;
+        let ir_lm: Option<&[(f32, f32)]> =
+            match ir_rescue_mesh.filter(|lm| lm.len() >= irlume_vision::MESH_N) {
+                Some(lm) => Some(lm),
+                None => {
+                    if irlume_vision::mesh_box_valid(&ir_face.bbox, ir_view.width, ir_view.height)
+                        .is_ok()
+                    {
+                        if let Some(mesh) = self.mesh.as_mut() {
+                            owned_mesh = mesh.landmarks(ir_view, &ir_face.bbox, 0.25).ok();
+                        }
+                    }
+                    owned_mesh
+                        .as_deref()
+                        .filter(|lm| lm.len() >= irlume_vision::MESH_N)
+                }
+            };
+        let Some(ir_lm) = ir_lm else {
+            irlume_common::dlog!("phase2-phot: skipped (no IR FaceMesh landmarks)");
+            return Some(Track22PhotometryOutcome {
+                radiometry: rad.quality,
+                photometry: None,
+                is_spoof: false,
+                flat_cross: effective_fc,
+            });
+        };
+        let Some(pose) =
+            irlume_vision::pnp::solve_odlt_lost(ir_lm, ir_view.width, ir_view.height, None)
+        else {
+            irlume_common::dlog!("phase2-phot: skipped (IR PnP solve abstained)");
+            return Some(Track22PhotometryOutcome {
+                radiometry: rad.quality,
+                photometry: None,
+                is_spoof: false,
+                flat_cross: effective_fc,
+            });
+        };
+        let config = MeshPhotometryConfig {
+            eye_union_box_ir: eye_union_box_from_5pt(&ir_face.landmarks),
+            ..MeshPhotometryConfig::default()
+        };
+        let phot =
+            evaluate_mesh_photometry(&rad, &pose, IrSamplingSource::IrNativeMesh(ir_lm), &config);
+        let is_spoof = is_photometry_flat_spoof(&phot);
+        if irlume_common::dbglog::on() {
+            irlume_common::dlog!(
+                "phase2-phot: v={} fh_drop={} r2_3d={} dr2_q={} huber={} abs={:?} spoof={}",
+                phot.valid_vertices,
+                phot.forehead_occluded_dropped,
+                phot.r2_3d
+                    .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                phot.delta_r2_quad
+                    .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                phot.huber_loss_ratio_quad_over_3d
+                    .map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                phot.abstain_reason,
+                is_spoof
+            );
+        }
+        Some(Track22PhotometryOutcome {
+            radiometry: rad.quality,
+            photometry: Some(phot),
+            is_spoof,
+            flat_cross: effective_fc,
+        })
+    }
+
     fn assess_captured_pair(
         &mut self,
         capture: PairCapture,
@@ -11768,6 +12092,7 @@ impl Engine {
         );
         let mut ir_rescue_ambiguous = false;
         let mut ir_rescued = false;
+        let mut ir_rescue_mesh: Option<Vec<(f32, f32)>> = None;
         if ir_top.is_none() {
             // rescue_detect needs the mesh path over RGB-shaped data; reuse
             // the expanded buffer already prepared for IR PAD / alignment.
@@ -11779,6 +12104,7 @@ impl Engine {
             if let Some(rescued) = self.rescue_detect_with_ambiguity(&iv, "ir") {
                 ir_top = Some(rescued.det);
                 ir_rescue_ambiguous = rescued.ambiguous;
+                ir_rescue_mesh = Some(rescued.mesh_landmarks);
                 ir_rescued = true;
             }
         }
@@ -11998,6 +12324,7 @@ impl Engine {
                     high_backlighting: false,
                     ofiq_quality: None,
                     phase2_telemetry: None,
+                    phase2_photometry_denied: false,
                     rgb_pre_norm: None,
                     ir_pre_norm: None,
                     phase3_telemetry: None,
@@ -12256,9 +12583,73 @@ impl Engine {
             rgb_recaptured,
         );
         self.check_request_active()?;
-        let (verdict, reason, deny_cause) =
+        let (mut verdict, mut reason, mut deny_cause) =
             self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
+        // Active Phase 2 Track 2.2 near-field 3D-mesh NIR photometry (ADR-0050):
+        // deny-only flat-surface spoof veto evaluated once on the settled Vote-5
+        // paired frame in multi-vote authentication, immediately on 1-shot paired
+        // paths (`identify`, `assess`, `liveness_selftest`, enrollment, grace=0),
+        // and immediately on SecureDark IR-only candidates. All abstentions are
+        // strictly fail-neutral.
+        let ir_only_verdict = if rgb_top.is_none() && ir_top.is_some() {
+            self.gate.evaluate_ir_only(&signals).0
+        } else {
+            Verdict::Uncertain
+        };
+        let track22_route = track22_photometry_route(Track22RouteInputs {
+            verdict,
+            stale_pair,
+            in_multi_vote_auth: self.authentication_deadline.is_some(),
+            has_vit_pad: self.has_vit_pad(),
+            rgb_pad_scored: matches!(rgb_pad, PadEvidence::Score(_)),
+            vit_scores_len: self.vit_scores.len(),
+            rgb_top_present: rgb_top.is_some(),
+            ir_top_present: ir_top.is_some(),
+            rgb_frame_mean,
+            ir_only_verdict,
+            shipped_ir_fake,
+        });
+        let mut active_phase2_telemetry: Option<Phase2ShadowTelemetry> = None;
+        let mut phase2_photometry_denied = false;
+        if track22_route != Track22PhotometryRoute::Skip
+            && irlume_common::config::phase2_photometry_enabled()
+            && ir_stats.strobe_burst.is_some()
+        {
+            if let Some(ir_face) = ir_top.as_ref() {
+                self.check_request_active()?;
+                if let Some(track22) = self.evaluate_track22_ir_native_photometry(
+                    &ir_pad_view,
+                    ir_face,
+                    &ir_stats,
+                    ir.sensor_rotation(),
+                    flat_cross,
+                    ir_rescue_mesh.as_deref(),
+                ) {
+                    self.check_request_active()?;
+                    if track22.is_spoof {
+                        phase2_photometry_denied = true;
+                        if track22_route == Track22PhotometryRoute::PairedLiveSettled {
+                            verdict = Verdict::Spoof;
+                            reason =
+                                "IR near-field 3D photometry indicates flat surface".to_string();
+                            deny_cause = irlume_liveness::DenyCause::Other;
+                        }
+                    }
+                    active_phase2_telemetry = Some(Phase2ShadowTelemetry {
+                        radiometry: Some(track22.radiometry),
+                        photometry: track22
+                            .photometry
+                            .as_ref()
+                            .map(Phase2PhotometrySummary::from),
+                        cross_spectral: None,
+                        stereo_bulk_disparity_px: None,
+                        stereo_relief: None,
+                        flat_cross: track22.flat_cross,
+                    });
+                }
+            }
+        }
         let rgb_backlight_contrast = rgb_backlight_contrast_for_guidance(
             &rgb.data,
             rgb.width,
@@ -12491,7 +12882,8 @@ impl Engine {
             ),
             high_backlighting,
             ofiq_quality: None,
-            phase2_telemetry: None,
+            phase2_telemetry: active_phase2_telemetry,
+            phase2_photometry_denied,
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
@@ -12502,9 +12894,7 @@ impl Engine {
         }
         let ir_rotation = ir.sensor_rotation();
         let phase2_inputs = if !stale_pair
-            && self.authentication_deadline.is_none()
-            && self.identification_control.is_none()
-            && !self.grouped_deadline_active
+            && self.phase2_shadow_eligible()
             && (ir_stats.strobe_burst.is_some() || ir_stats.raw_frame_snapshot.is_some())
         {
             ir_top.as_ref().map(|ir_face| {
@@ -12697,11 +13087,13 @@ impl Engine {
                             &inputs,
                             phase4_on,
                         );
+                    let merged =
+                        merge_phase2_telemetry(assessment.phase2_telemetry.take(), telemetry);
                     if irlume_common::dbglog::on() {
-                        let line = format_phase2_telemetry_log(&telemetry);
+                        let line = format_phase2_telemetry_log(&merged);
                         irlume_common::dlog!("{line}");
                     }
-                    assessment.phase2_telemetry = Some(telemetry);
+                    assessment.phase2_telemetry = Some(merged);
                     if phase4_on {
                         phase4_paired = Some((inputs, rad_result, owned_ir_lin, rgb_lin_luma));
                     } else {
@@ -14927,11 +15319,15 @@ impl Engine {
                                                 pose_3d,
                                                 &inputs,
                                             );
+                                            let merged = merge_phase2_telemetry(
+                                                assessment.phase2_telemetry.take(),
+                                                telemetry,
+                                            );
                                             if irlume_common::dbglog::on() {
-                                                let line = format_phase2_telemetry_log(&telemetry);
+                                                let line = format_phase2_telemetry_log(&merged);
                                                 irlume_common::dlog!("{line}");
                                             }
-                                            assessment.phase2_telemetry = Some(telemetry);
+                                            assessment.phase2_telemetry = Some(merged);
                                             drop(inputs);
                                         }
                                     }
@@ -15484,6 +15880,7 @@ impl Engine {
                     ratio_floor,
                     ir_center_edge_ratio: a.ir_center_edge_ratio,
                     shipped_ir_fake: a.shipped_ir_fake,
+                    phase2_photometry_denied: a.phase2_photometry_denied,
                     ir_ambient_share: a.ir_ambient_share,
                     signals: &a.signals,
                 },
@@ -23446,6 +23843,7 @@ mod engine_tests {
             high_backlighting: false,
             ofiq_quality: None,
             phase2_telemetry: None,
+            phase2_photometry_denied: false,
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
@@ -27325,6 +27723,7 @@ mod engine_tests {
             high_backlighting: true,
             ofiq_quality: None,
             phase2_telemetry: None,
+            phase2_photometry_denied: false,
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
@@ -27397,6 +27796,7 @@ mod engine_tests {
                 high_backlighting: false,
                 ofiq_quality: None,
                 phase2_telemetry: None,
+                phase2_photometry_denied: false,
                 rgb_pre_norm: None,
                 ir_pre_norm: None,
                 phase3_telemetry: None,
@@ -28685,6 +29085,524 @@ mod engine_tests {
     }
 
     #[test]
+    fn track22_photometry_route_covers_multivote_oneshot_identify_and_securedark() {
+        let base = Track22RouteInputs {
+            verdict: Verdict::Live,
+            stale_pair: false,
+            in_multi_vote_auth: true,
+            has_vit_pad: true,
+            rgb_pad_scored: true,
+            vit_scores_len: 1,
+            rgb_top_present: true,
+            ir_top_present: true,
+            rgb_frame_mean: 110.0,
+            ir_only_verdict: Verdict::Uncertain,
+            shipped_ir_fake: Some(0.05),
+        };
+
+        // Multi-vote authenticate skips Votes 1..4 and runs once on Vote 5.
+        for votes in 1..VIT_PAD_VOTE_N {
+            assert_eq!(
+                track22_photometry_route(Track22RouteInputs {
+                    vit_scores_len: votes,
+                    ..base
+                }),
+                Track22PhotometryRoute::Skip,
+                "multi-vote auth must skip Track 2.2 on Vote {votes}"
+            );
+        }
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                vit_scores_len: VIT_PAD_VOTE_N,
+                ..base
+            }),
+            Track22PhotometryRoute::PairedLiveSettled
+        );
+
+        // 1-shot identify (`authentication_deadline == None`, even with vit_scores.len() == 1)
+        // and grace=0 / assess / enrollment must execute immediately.
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                in_multi_vote_auth: false,
+                vit_scores_len: 1,
+                ..base
+            }),
+            Track22PhotometryRoute::PairedLiveSettled
+        );
+
+        // Multi-vote without ViT PAD still executes immediately on Live frames.
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                has_vit_pad: false,
+                vit_scores_len: 0,
+                ..base
+            }),
+            Track22PhotometryRoute::PairedLiveSettled
+        );
+
+        // SecureDark IR-only runs immediately on BOTH fresh and stale dark pairs,
+        // skips lit rooms, and skips frames already denied by shipped IR PAD.
+        let dark_base = Track22RouteInputs {
+            verdict: Verdict::Uncertain,
+            stale_pair: false,
+            in_multi_vote_auth: true,
+            has_vit_pad: true,
+            rgb_pad_scored: false,
+            vit_scores_len: 0,
+            rgb_top_present: false,
+            ir_top_present: true,
+            rgb_frame_mean: 6.0,
+            ir_only_verdict: Verdict::Live,
+            shipped_ir_fake: Some(0.05),
+        };
+        assert_eq!(
+            track22_photometry_route(dark_base),
+            Track22PhotometryRoute::DarkIrOnlyCandidate
+        );
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                stale_pair: true,
+                ..dark_base
+            }),
+            Track22PhotometryRoute::DarkIrOnlyCandidate
+        );
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                rgb_frame_mean: 120.0,
+                ..dark_base
+            }),
+            Track22PhotometryRoute::Skip
+        );
+        assert_eq!(
+            track22_photometry_route(Track22RouteInputs {
+                shipped_ir_fake: Some(IR_PAD_THRESHOLD),
+                ..dark_base
+            }),
+            Track22PhotometryRoute::Skip
+        );
+    }
+
+    #[test]
+    fn track22_active_photometry_denies_flat_spoof_passes_3d_live_and_fails_neutral_on_unknown_rail_washout(
+    ) {
+        let _g = env_guard();
+        let mut s = shared();
+        let scene = synthetic_phase2_paired_scene();
+        let (w, h) = (scene.width, scene.height);
+        let k = irlume_vision::pnp::CameraIntrinsics::default_for_frame(w, h)
+            .expect("non-zero frame dims");
+        let tz = 45.0_f64;
+
+        let make_stats = |lit: Vec<u8>, dark: Vec<u8>, white_level: Option<u8>| {
+            let mut tracker = irlume_camera::frame_provenance::TimestampTracker::new();
+            let ts0 = tracker
+                .observe(
+                    100_000,
+                    irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                    irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .expect("ts0");
+            let ts1 = tracker
+                .observe(
+                    133_000,
+                    irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                    irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .expect("ts1");
+            let ts2 = tracker
+                .observe(
+                    166_000,
+                    irlume_camera::frame_provenance::TimestampClock::Monotonic,
+                    irlume_camera::frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .expect("ts2");
+            let cs = Some(irlume_camera::ir_metadata::FrameCaptureStats {
+                exposure_time_100ns: Some(100_000),
+                iso_speed: Some(400),
+                sensor_framerate_num: None,
+                sensor_framerate_den: None,
+            });
+            let raw_snap = irlume_camera::RawIrFrameSnapshot {
+                payload: lit.clone(),
+                pixel: irlume_camera::RawIrPixelFormat::Grey8,
+                width: w,
+                height: h,
+                stride_bytes: w as usize,
+            };
+            irlume_camera::IrCaptureStats {
+                lit_mean: 110.0,
+                ambient_mean: 20.0,
+                ambient_observed: true,
+                burst_frames: 3,
+                camera_classified_frames: 3,
+                camera_lit_frames: 2,
+                white_level,
+                lit_saturated_frac: Some(0.0),
+                ambient_saturated_frac: Some(0.0),
+                persistent_saturated_frac: Some(0.0),
+                saturation_frame: None,
+                ambient_partner_frame: None,
+                ambient_bracket_partner: None,
+                capture_stats: cs,
+                illumination_metadata_inverted: false,
+                raw_frame_snapshot: Some(raw_snap),
+                ir_wire_pixel_format: irlume_camera::RawIrPixelFormat::Grey8,
+                grey16_shift: None,
+                ambient_capture_stats: cs,
+                strobe_burst: Some(irlume_camera::StrobeBurstTelemetry {
+                    frames: vec![
+                        irlume_camera::StrobeBurstFrame {
+                            pixels: lit.clone(),
+                            illumination: irlume_camera::ir_metadata::Illumination::Lit,
+                            capture_stats: cs,
+                            timestamp: ts0,
+                            is_gate_frame: true,
+                        },
+                        irlume_camera::StrobeBurstFrame {
+                            pixels: dark,
+                            illumination: irlume_camera::ir_metadata::Illumination::Dark,
+                            capture_stats: cs,
+                            timestamp: ts1,
+                            is_gate_frame: false,
+                        },
+                        irlume_camera::StrobeBurstFrame {
+                            pixels: lit,
+                            illumination: irlume_camera::ir_metadata::Illumination::Lit,
+                            capture_stats: cs,
+                            timestamp: ts2,
+                            is_gate_frame: false,
+                        },
+                    ],
+                    gate_index: 0,
+                }),
+            }
+        };
+
+        // 1. Genuine 3D near-field Lambertian face passes (is_spoof == false).
+        let solved_pose =
+            irlume_vision::pnp::solve_odlt_lost(&scene.mesh_lm, w, h, None).expect("solved pose");
+        let mut live_lit = vec![96u8; (w * h) as usize];
+        let mut written = vec![false; (w * h) as usize];
+        let mut live_dark = vec![54u8; (w * h) as usize];
+        let led = [2.5_f64, -2.0, 0.0];
+        let amb_lin = 0.06_f64;
+        let dark_u8 = (amb_lin.powf(1.0 / 2.2) * 255.0).round() as u8;
+        live_dark.fill(dark_u8);
+        let vertex_lit_u8 = |v: &irlume_vision::photometry::CanonicalSkinVertex| -> u8 {
+            let xc = solved_pose
+                .transform_point_cm(v.pos_w)
+                .expect("valid point");
+            let nc = solved_pose.rotate_normal(v.n_w).expect("valid normal");
+            let lx = led[0] - xc[0];
+            let ly = led[1] - xc[1];
+            let lz = led[2] - xc[2];
+            let d2 = lx * lx + ly * ly + lz * lz;
+            let d = d2.sqrt();
+            let cos_t = ((nc[0] * lx + nc[1] * ly + nc[2] * lz) / d).max(0.0);
+            let active_lin = (0.55 * cos_t * (tz * tz / d2)).clamp(0.01, 0.65);
+            ((amb_lin + active_lin).clamp(0.0, 0.92).powf(1.0 / 2.2) * 255.0).round() as u8
+        };
+        // Pass 1: exact vertex centers first so neighbors never overwrite them.
+        for v in &irlume_vision::photometry::PHOTOMETRY_SKIN_MESH {
+            let (ux, uy) = scene.mesh_lm[usize::from(v.id)];
+            let cx = ux.round() as i32;
+            let cy = uy.round() as i32;
+            if cx >= 0 && cy >= 0 && (cx as u32) < w && (cy as u32) < h {
+                let idx = cy as usize * w as usize + cx as usize;
+                live_lit[idx] = vertex_lit_u8(v);
+                written[idx] = true;
+            }
+        }
+        // Pass 2: fill unset 3x3 ring pixels with each vertex's radiance.
+        for v in &irlume_vision::photometry::PHOTOMETRY_SKIN_MESH {
+            let lit_u8 = vertex_lit_u8(v);
+            let (ux, uy) = scene.mesh_lm[usize::from(v.id)];
+            let cx = ux.round() as i32;
+            let cy = uy.round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let xx = cx + dx;
+                    let yy = cy + dy;
+                    if xx >= 0 && yy >= 0 && (xx as u32) < w && (yy as u32) < h {
+                        let idx = yy as usize * w as usize + xx as usize;
+                        if !written[idx] {
+                            live_lit[idx] = lit_u8;
+                            written[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let live_rgb = irlume_camera::grey_to_rgb(&live_lit);
+        let live_view = align::RgbView {
+            data: &live_rgb,
+            width: w,
+            height: h,
+        };
+        let live_stats = make_stats(live_lit, live_dark.clone(), Some(255));
+        let live_out = s
+            .engine
+            .evaluate_track22_ir_native_photometry(
+                &live_view,
+                &scene.det,
+                &live_stats,
+                irlume_camera::sensor_mount::SensorRotation::Deg0,
+                None,
+                Some(&scene.mesh_lm),
+            )
+            .expect("live Track 2.2 photometry evaluates");
+        assert!(
+            !live_out.is_spoof,
+            "genuine 3D face must never be flagged as flat spoof: {:?}",
+            live_out.photometry
+        );
+        let live_phot = live_out
+            .photometry
+            .as_ref()
+            .expect("live photometry metrics");
+        assert_eq!(live_phot.abstain_reason, None);
+        assert!(
+            live_phot.delta_r2_quad.is_some_and(|d| d > 0.05),
+            "expected positive delta_r2_quad on 3D live face, got {:?}",
+            live_phot.delta_r2_quad
+        );
+
+        // 2. Smooth 2D quadratic surface (flat print/vinyl) is denied (is_spoof == true).
+        let mut flat_lit = vec![0u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let u = (x as f64 - k.cx) / 40.0;
+                let v = (y as f64 - k.cy) / 40.0;
+                let active_lin = (0.32 + 0.16 * u - 0.14 * v + 0.07 * u * u - 0.06 * v * v
+                    + 0.05 * u * v)
+                    .clamp(0.05, 0.72);
+                let lit_u8 =
+                    ((amb_lin + active_lin).clamp(0.0, 0.92).powf(1.0 / 2.2) * 255.0).round() as u8;
+                flat_lit[y * w as usize + x] = lit_u8;
+            }
+        }
+        let flat_rgb = irlume_camera::grey_to_rgb(&flat_lit);
+        let flat_view = align::RgbView {
+            data: &flat_rgb,
+            width: w,
+            height: h,
+        };
+        let flat_stats = make_stats(flat_lit, live_dark.clone(), Some(255));
+        let flat_out = s
+            .engine
+            .evaluate_track22_ir_native_photometry(
+                &flat_view,
+                &scene.det,
+                &flat_stats,
+                irlume_camera::sensor_mount::SensorRotation::Deg0,
+                None,
+                Some(&scene.mesh_lm),
+            )
+            .expect("flat spoof Track 2.2 photometry evaluates");
+        assert!(
+            flat_out.is_spoof,
+            "smooth 2D quadratic surface must be denied by Track 2.2: {:?}",
+            flat_out.photometry
+        );
+
+        // 3. Unknown-rail (white_level == None) washed-out plateau with dbglog OFF and
+        // flat_cross == None must compute oriented_flat_cross_of on demand, abstain
+        // ExcessSaturation before FaceMesh, and fail neutral (is_spoof == false).
+        let mut wash_lit = vec![120u8; (w * h) as usize];
+        for y in 0..(h as usize / 2 + 12) {
+            for x in 0..w as usize {
+                wash_lit[y * w as usize + x] = 255;
+            }
+        }
+        let wash_rgb = irlume_camera::grey_to_rgb(&wash_lit);
+        let wash_view = align::RgbView {
+            data: &wash_rgb,
+            width: w,
+            height: h,
+        };
+        let wash_stats = make_stats(wash_lit, live_dark, None);
+        let wash_out = s
+            .engine
+            .evaluate_track22_ir_native_photometry(
+                &wash_view,
+                &scene.det,
+                &wash_stats,
+                irlume_camera::sensor_mount::SensorRotation::Deg0,
+                None,
+                Some(&scene.mesh_lm),
+            )
+            .expect("unknown-rail washout evaluates radiometry");
+        assert!(
+            !wash_out.is_spoof,
+            "washout abstention must be fail-neutral"
+        );
+        assert_eq!(
+            wash_out.radiometry.abstain_reason,
+            Some(irlume_vision::radiometry::PhotometryAbstainReason::ExcessSaturation)
+        );
+        assert!(
+            wash_out.photometry.is_none(),
+            "radiometric abstention must short-circuit before FaceMesh/photometry"
+        );
+        assert!(
+            wash_out
+                .flat_cross
+                .is_some_and(|fc| fc.tight_bright_frac > 0.15),
+            "unknown-rail path must compute flat_cross on demand even when caller passed None"
+        );
+    }
+
+    #[test]
+    fn track22_dark_grouped_refusal_assess_prepared_non_retry_and_telemetry_merge() {
+        let _g = env_guard();
+        let s = shared();
+
+        // 1. grouped_evidence_refusal enforces phase2_photometry_denied on SecureDark
+        // IR-only assessments (and allows when false).
+        let (_, mut dark_a) = pad_matching_fixture(0.05, false);
+        dark_a.verdict = Verdict::Uncertain;
+        dark_a.embedding = None;
+        dark_a.rgb_pad = PadEvidence::NotApplicable;
+        dark_a.ir_pad = PadEvidence::Score(0.05);
+        dark_a.shipped_ir_fake = Some(0.05);
+        dark_a.rgb_frame_mean = 5.0;
+        dark_a.signals.rgb_face = None;
+        dark_a.signals.ir_face = Some(irlume_liveness::FaceBox {
+            cx: 0.5,
+            cy: 0.5,
+            score: 0.95,
+        });
+        dark_a.signals.ir_face_brightness = 110.0;
+        dark_a.signals.ir_center_edge_ratio = 1.35;
+        dark_a.signals.ir_eye_glint = Some(210.0);
+        dark_a.signals.face_frac = 0.28;
+        dark_a.signals.ir_saturated_frac = Some(0.0);
+        dark_a.signals.ir_ceiling_known = true;
+        dark_a.ir_center_edge_ratio = 1.35;
+        dark_a.ir_brightness = 110.0;
+        dark_a.ir_embedding = Some(vec![0.1; 128]);
+        assert!(
+            s.engine.grouped_evidence_refusal(&dark_a).is_none(),
+            "clean SecureDark assessment must pass grouped_evidence_refusal"
+        );
+        dark_a.phase2_photometry_denied = true;
+        let refusal = s
+            .engine
+            .grouped_evidence_refusal(&dark_a)
+            .expect("Track 2.2 dark spoof must be refused by grouped_evidence_refusal");
+        assert_eq!(refusal.kind, OutcomeKind::Spoof);
+        // Verify assess_prepared checks !assessment.phase2_photometry_denied alongside
+        // assessment.verdict != Verdict::Spoof so dark Track 2.2 spoofs never trigger a
+        // wasted sequential retry.
+        let lib_src = include_str!("lib.rs");
+        let ap_start = lib_src
+            .find("    fn assess_prepared(")
+            .expect("assess_prepared");
+        let ap_end = lib_src[ap_start..]
+            .find("\n    /// Assess a selected split capture")
+            .map(|o| ap_start + o)
+            .expect("end of assess_prepared");
+        let ap_body = &lib_src[ap_start..ap_end];
+        assert!(ap_body.contains("assessment.verdict != Verdict::Spoof"));
+        assert!(ap_body.contains("!assessment.phase2_photometry_denied"));
+
+        // 2. merge_phase2_telemetry preserves an active non-abstaining IrNativeMesh
+        // photometry summary when later shadow telemetry abstains or omits photometry.
+        let active_phot = Phase2PhotometrySummary {
+            valid_vertices: 160,
+            forehead_count: 30,
+            nose_bridge_count: 20,
+            nasal_left_count: 20,
+            nasal_right_count: 20,
+            cheek_left_count: 35,
+            cheek_right_count: 35,
+            nasal_parallax_uncompensated: false,
+            flat_active_field: false,
+            forehead_occluded_dropped: false,
+            flux_phi: Some(100.0),
+            pedestal_frac: Some(0.01),
+            r2_3d: Some(0.92),
+            r2_2d_lin: Some(0.40),
+            r2_2d_quad: Some(0.65),
+            delta_r2_lin: Some(0.52),
+            delta_r2_quad: Some(0.27),
+            huber_loss_ratio_quad_over_3d: Some(2.4),
+            shared_huber_delta: Some(0.01),
+            nasal_err_ratio_2d_over_3d: Some(2.1),
+            i3d_corr: Some(0.91),
+            abstain_reason: None,
+        };
+        let abstained_phot = Phase2PhotometrySummary {
+            valid_vertices: 0,
+            abstain_reason: Some(
+                irlume_vision::photometry::MeshPhotometryAbstainReason::InsufficientValidSupport,
+            ),
+            ..active_phot
+        };
+        let existing = Phase2ShadowTelemetry {
+            radiometry: None,
+            photometry: Some(active_phot),
+            cross_spectral: None,
+            stereo_bulk_disparity_px: None,
+            stereo_relief: None,
+            flat_cross: None,
+        };
+        let shadow_abstained = Phase2ShadowTelemetry {
+            radiometry: None,
+            photometry: Some(abstained_phot),
+            cross_spectral: None,
+            stereo_bulk_disparity_px: Some(1.5),
+            stereo_relief: None,
+            flat_cross: None,
+        };
+        let merged = merge_phase2_telemetry(Some(existing), shadow_abstained);
+        assert_eq!(merged.photometry, Some(active_phot));
+        assert_eq!(merged.stereo_bulk_disparity_px, Some(1.5));
+
+        // 3. Default-on Track 2.2 must NOT turn on Phase 2 shadow telemetry
+        //    during enrollment or 1-shot assessments when debug/shadow env vars
+        //    are unset; explicit opt-in enables it only outside active deadlines.
+        struct RestoreShadowEnvs {
+            p2: Option<std::ffi::OsString>,
+            p3: Option<std::ffi::OsString>,
+            p4: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreShadowEnvs {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("IRLUME_PHASE2_SHADOW_TELEMETRY", &self.p2),
+                    ("IRLUME_PHASE3_SHADOW_TELEMETRY", &self.p3),
+                    ("IRLUME_PHASE4_SHADOW_TELEMETRY", &self.p4),
+                ] {
+                    match v.as_ref() {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore_envs = RestoreShadowEnvs {
+            p2: std::env::var_os("IRLUME_PHASE2_SHADOW_TELEMETRY"),
+            p3: std::env::var_os("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+            p4: std::env::var_os("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+        };
+        std::env::remove_var("IRLUME_PHASE2_SHADOW_TELEMETRY");
+        std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY");
+        std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+        if !irlume_common::dbglog::on() {
+            assert!(
+                !s.engine.phase2_shadow_eligible(),
+                "Phase 2 shadow telemetry must stay off by default when debug/shadow env vars are unset"
+            );
+        }
+        std::env::set_var("IRLUME_PHASE2_SHADOW_TELEMETRY", "1");
+        assert!(
+            s.engine.phase2_shadow_eligible(),
+            "IRLUME_PHASE2_SHADOW_TELEMETRY=1 must enable Phase 2 shadow telemetry outside deadlines"
+        );
+    }
+
+    #[test]
     fn deadline_bound_ofiq_telemetry_skips_fresh_mesh_and_speculative_path_populates_ofiq() {
         struct RestoreState<'a> {
             engine: &'a mut Engine,
@@ -29774,6 +30692,7 @@ mod engine_tests {
                 cheek_right_count: 0,
                 nasal_parallax_uncompensated: false,
                 flat_active_field: false,
+                forehead_occluded_dropped: false,
                 flux_phi: None,
                 pedestal_frac: None,
                 r2_3d: None,

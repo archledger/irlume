@@ -1542,6 +1542,7 @@ mod tests {
                 paired_landmarks: None,
                 ofiq_quality: None,
                 phase2_telemetry: None,
+                phase2_photometry_denied: false,
                 rgb_pre_norm: None,
                 ir_pre_norm: None,
                 phase3_telemetry: None,

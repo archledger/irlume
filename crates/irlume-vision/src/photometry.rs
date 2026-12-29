@@ -641,9 +641,31 @@ pub enum MeshPhotometryAbstainReason {
     FlatActiveField,
 }
 
+/// Minimum `forehead_median / midface_median` active radiance ratio to retain
+/// the Forehead zone in 4-zone regression; below this ratio, an in-frame
+/// forehead is treated as hair/bangs/headwear-occluded and dropped in favor of
+/// 3-zone mid-face weighting (ADR-0050).
+pub const FOREHEAD_OCCLUSION_MIN_RATIO: f64 = 0.70;
+
+/// Minimum total valid mid-face skin vertices when the in-frame Forehead
+/// occlusion guard falls back from 4-zone to 3-zone mid-face regression
+/// (ADR-0050).
+pub const MIN_MIDFACE_TOTAL_VERTICES: usize = 24;
+
+/// Deny-only `delta_r2_quad` upper threshold (must also satisfy
+/// [`TRACK22_DENY_MAX_HUBER_RATIO`]; ADR-0050).
+pub const TRACK22_DENY_MAX_DELTA_R2_QUAD: f32 = -0.45;
+
+/// Deny-only shared-scale `huber_loss_ratio_quad_over_3d` upper threshold
+/// (must also satisfy [`TRACK22_DENY_MAX_DELTA_R2_QUAD`]; ADR-0050).
+pub const TRACK22_DENY_MAX_HUBER_RATIO: f32 = 0.42;
+
 /// Output metrics from near-field 3D-mesh NIR photometric stereo.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshPhotometryMetrics {
+    /// Retained skin vertices used in the weighted regression (equals the sum
+    /// of active non-pruned zone vertices; raw in-frame counts remain in the
+    /// per-zone fields below).
     pub valid_vertices: usize,
     pub forehead_count: usize,
     pub nose_bridge_count: usize,
@@ -653,6 +675,10 @@ pub struct MeshPhotometryMetrics {
     pub cheek_right_count: usize,
     pub nasal_parallax_uncompensated: bool,
     pub flat_active_field: bool,
+    /// `true` when an in-frame forehead (`forehead_count >= min_zone_vertices`)
+    /// had median active radiance below `FOREHEAD_OCCLUSION_MIN_RATIO * midface`
+    /// and was dropped to 3-zone mid-face weighting (bangs/hair/headwear guard).
+    pub forehead_occluded_dropped: bool,
     /// Recovered co-planar bezel LED position `[L_x, L_y]` in cm (`L_z = 0`),
     /// clamped to `[-15.0, +15.0]` cm. `L_x > 0` is image-right of lens;
     /// `L_y < 0` is above lens. Model predictions use the unclamped final valid
@@ -690,7 +716,12 @@ pub struct MeshPhotometryMetrics {
 }
 
 impl MeshPhotometryMetrics {
-    fn abstained(reason: MeshPhotometryAbstainReason, nasal_parallax_uncompensated: bool) -> Self {
+    /// Builds an abstained [`MeshPhotometryMetrics`] summary with `reason`.
+    #[must_use]
+    pub fn abstained(
+        reason: MeshPhotometryAbstainReason,
+        nasal_parallax_uncompensated: bool,
+    ) -> Self {
         Self {
             valid_vertices: 0,
             forehead_count: 0,
@@ -701,6 +732,7 @@ impl MeshPhotometryMetrics {
             cheek_right_count: 0,
             nasal_parallax_uncompensated,
             flat_active_field: reason == MeshPhotometryAbstainReason::FlatActiveField,
+            forehead_occluded_dropped: false,
             led_pos_cm: None,
             flux_phi: None,
             pedestal_frac: None,
@@ -716,6 +748,28 @@ impl MeshPhotometryMetrics {
             abstain_reason: Some(reason),
         }
     }
+}
+
+/// Strictly deny-only Track 2.2 verdict helper (ADR-0050).
+///
+/// Returns `true` only when photometry did not abstain AND both L2
+/// (`delta_r2_quad < -0.45`) and robust Huber
+/// (`huber_loss_ratio_quad_over_3d < 0.42`) independently agree that a 2D
+/// smooth quadratic surface outperforms the 3D near-field facial model.
+/// Any abstention or non-finite value fails safe (`false`).
+#[must_use]
+pub fn is_photometry_flat_spoof(metrics: &MeshPhotometryMetrics) -> bool {
+    if metrics.abstain_reason.is_some() {
+        return false;
+    }
+    matches!(
+        (metrics.delta_r2_quad, metrics.huber_loss_ratio_quad_over_3d),
+        (Some(dq), Some(hr))
+            if dq.is_finite()
+                && hr.is_finite()
+                && dq < TRACK22_DENY_MAX_DELTA_R2_QUAD
+                && hr < TRACK22_DENY_MAX_HUBER_RATIO
+    )
 }
 
 /// Supporting diagnostic cross-spectral material consistency metrics (`rho_rel`).
@@ -1567,6 +1621,7 @@ pub fn evaluate_mesh_photometry(
         cheek_right_count: ch_r,
         nasal_parallax_uncompensated: nasal_uncompensated,
         flat_active_field: false,
+        forehead_occluded_dropped: false,
         led_pos_cm: None,
         flux_phi: None,
         pedestal_frac: None,
@@ -1582,39 +1637,111 @@ pub fn evaluate_mesh_photometry(
         abstain_reason: None,
     };
 
+    // Step 1: require in-frame forehead, nose bridge, and at least one visible
+    // side on each bilateral zone (preserves border-cut-off forehead abstention
+    // while recovering natural yaw and side-lit faces; ADR-0050).
     let min_z = config.min_zone_vertices;
-    if valid_vertices < config.min_total_vertices
-        || fh < min_z
-        || nb < min_z
-        || ns_l < min_z
-        || ns_r < min_z
-        || ch_l < min_z
-        || ch_r < min_z
-    {
+    let ns_l_ok = ns_l >= min_z;
+    let ns_r_ok = ns_r >= min_z;
+    let ch_l_ok = ch_l >= min_z;
+    let ch_r_ok = ch_r >= min_z;
+    if fh < min_z || nb < min_z || !(ns_l_ok || ns_r_ok) || !(ch_l_ok || ch_r_ok) {
         metrics.abstain_reason = Some(MeshPhotometryAbstainReason::InsufficientValidSupport);
         return metrics;
     }
 
-    // Zone-balanced weights summing strictly to 1.0 across all 4 zones (with
-    // equal left/right share on bilateral zones so yawed poses stay balanced).
+    // Step 2: in-frame forehead hair/bangs/headwear occlusion guard. Only drop
+    // Forehead when mid-face radiance is positive and forehead median falls
+    // below FOREHEAD_OCCLUSION_MIN_RATIO * midface_median.
+    let mut fh_vals: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.zone == SkinZone::Forehead)
+        .map(|s| s.y)
+        .collect();
+    let mut mf_vals: Vec<f64> = samples
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.zone,
+                SkinZone::NoseBridgeAndTip | SkinZone::UpperMalarCheeks
+            )
+        })
+        .map(|s| s.y)
+        .collect();
+    let fh_med = median_f64(&mut fh_vals);
+    let mf_med = median_f64(&mut mf_vals);
+    let forehead_occluded = matches!(
+        (fh_med, mf_med),
+        (Some(f), Some(m)) if m > MIN_MED_RADIANCE && f < FOREHEAD_OCCLUSION_MIN_RATIO * m
+    );
+    let use_forehead = !forehead_occluded;
+    metrics.forehead_occluded_dropped = forehead_occluded;
+
+    // Step 3: drop grazing vertices from any occluded bilateral half (< min_z)
+    // and drop dark-occluded forehead vertices before checking total support.
+    samples.retain(|s| match s.zone {
+        SkinZone::Forehead => use_forehead,
+        SkinZone::NoseBridgeAndTip => true,
+        SkinZone::NasalSidewalls => {
+            if s.is_left {
+                ns_l_ok
+            } else {
+                ns_r_ok
+            }
+        }
+        SkinZone::UpperMalarCheeks => {
+            if s.is_left {
+                ch_l_ok
+            } else {
+                ch_r_ok
+            }
+        }
+    });
+    let valid_vertices = samples.len();
+    metrics.valid_vertices = valid_vertices;
+    let effective_min_total = if use_forehead {
+        config.min_total_vertices
+    } else {
+        MIN_MIDFACE_TOTAL_VERTICES.min(config.min_total_vertices)
+    };
+    if valid_vertices < effective_min_total {
+        metrics.abstain_reason = Some(MeshPhotometryAbstainReason::InsufficientValidSupport);
+        return metrics;
+    }
+
+    // Zone-balanced weights summing strictly to 1.0 across active zones (4 zones
+    // normally, or 3 mid-face zones when an in-frame forehead is dark-occluded;
+    // bilateral zones split evenly when both sides are visible, or assign the
+    // full zone share to the visible side under yaw).
+    let zone_w = if use_forehead { 0.25 } else { 1.0 / 3.0 };
+    let ns_share = if ns_l_ok && ns_r_ok {
+        zone_w * 0.5
+    } else {
+        zone_w
+    };
+    let ch_share = if ch_l_ok && ch_r_ok {
+        zone_w * 0.5
+    } else {
+        zone_w
+    };
     let mut weights = Vec::with_capacity(valid_vertices);
     let mut ys = Vec::with_capacity(valid_vertices);
     for s in &samples {
         let wk = match s.zone {
-            SkinZone::Forehead => 0.25 / fh as f64,
-            SkinZone::NoseBridgeAndTip => 0.25 / nb as f64,
+            SkinZone::Forehead => zone_w / fh as f64,
+            SkinZone::NoseBridgeAndTip => zone_w / nb as f64,
             SkinZone::NasalSidewalls => {
                 if s.is_left {
-                    0.125 / ns_l as f64
+                    ns_share / ns_l as f64
                 } else {
-                    0.125 / ns_r as f64
+                    ns_share / ns_r as f64
                 }
             }
             SkinZone::UpperMalarCheeks => {
                 if s.is_left {
-                    0.125 / ch_l as f64
+                    ch_share / ch_l as f64
                 } else {
-                    0.125 / ch_r as f64
+                    ch_share / ch_r as f64
                 }
             }
         };
@@ -1816,7 +1943,7 @@ pub fn evaluate_mesh_photometry(
         &weights,
         radiometry.quality.ambient_median,
         config.i3d_min_ambient,
-        config.min_total_vertices,
+        effective_min_total,
     );
 
     metrics.led_pos_cm = Some([lx_final as f32, ly_final as f32]);
@@ -2443,24 +2570,35 @@ mod tests {
         assert!(err < 0.2, "dual-led centroid led={led:?} err={err}");
 
         // Off-axis close-range (35 cm) and compound yaw=-15/pitch=-15 poses
-        // self-occlude a nasal sidewall below min_zone_vertices=4 and fail closed.
-        for extreme in [
+        // self-occlude one nasal sidewall below min_zone_vertices=4 while
+        // keeping the opposite nasal sidewall visible; one-sided bilateral yaw
+        // support (ADR-0050) solves all three accurately (< 0.50 cm LED error).
+        for unilateral in [
             make_pose(-15.0, -15.0, 0.0, [0.0, 0.0, 50.0]),
             make_pose(0.0, 0.0, 0.0, [-12.0, -6.0, 35.0]),
             make_pose(0.0, 0.0, 0.0, [12.0, 6.0, 35.0]),
         ] {
             let (mesh_ex, rad_ex) =
-                build_isolated(&extreme, &|xc, nc| luces_radiance(phi, led_xy, xc, nc));
+                build_isolated(&unilateral, &|xc, nc| luces_radiance(phi, led_xy, xc, nc));
             let out_ex = evaluate_mesh_photometry(
                 &rad_ex,
-                &extreme,
+                &unilateral,
                 IrSamplingSource::IrNativeMesh(&mesh_ex),
                 &cfg,
             );
             assert_eq!(
-                out_ex.abstain_reason,
-                Some(MeshPhotometryAbstainReason::InsufficientValidSupport),
-                "expected fail-closed for {extreme:?}: {out_ex:?}"
+                out_ex.abstain_reason, None,
+                "unilateral yaw pose should solve cleanly for {unilateral:?}: {out_ex:?}"
+            );
+            let led_u = out_ex.led_pos_cm.expect("unilateral led_pos_cm");
+            let err_u = (f64::from(led_u[0]) - led_xy[0]).hypot(f64::from(led_u[1]) - led_xy[1]);
+            assert!(
+                err_u < 0.50,
+                "unilateral pose LED error {err_u:.4} >= 0.50 cm for {unilateral:?}"
+            );
+            assert!(
+                out_ex.delta_r2_quad.unwrap_or(-1.0) > 0.25,
+                "unilateral pose delta_r2_quad too low: {out_ex:?}"
             );
         }
 
@@ -3451,5 +3589,230 @@ mod tests {
             .expect("nasal vertex")]
         .expect("nasal coord");
         assert!((u0 - 200.0).abs() > 0.1);
+    }
+
+    #[test]
+    fn bilateral_both_sides_occluded_still_fails_closed() {
+        let pose = make_pose(0.0, 0.0, 0.0, [0.0, 0.0, 50.0]);
+        let cfg = MeshPhotometryConfig::default();
+        let (mesh, rad) = build_mesh_and_radiometry(&pose, 0.1, 0.0, |_, xc, nc, _| {
+            luces_radiance(1200.0, [3.0, -2.0], xc, nc)
+        });
+        // Zero out BOTH nasal sidewalls via valid_mask = 0 -> must fail closed.
+        let mut no_nasal_rad = rad.clone();
+        for v in &PHOTOMETRY_SKIN_MESH {
+            if v.zone == SkinZone::NasalSidewalls {
+                let (u, py) = mesh[usize::from(v.id)];
+                let cx = u.round() as usize;
+                let cy = py.round() as usize;
+                for dy in 0..3usize {
+                    for dx in 0..3usize {
+                        let idx = (cy + dy - 1) * (rad.width as usize) + (cx + dx - 1);
+                        no_nasal_rad.valid_mask[idx] = 0;
+                    }
+                }
+            }
+        }
+        let out_n = evaluate_mesh_photometry(
+            &no_nasal_rad,
+            &pose,
+            IrSamplingSource::IrNativeMesh(&mesh),
+            &cfg,
+        );
+        assert_eq!(
+            out_n.abstain_reason,
+            Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
+        );
+
+        // Zero out BOTH cheek halves -> must fail closed.
+        let mut no_cheek_rad = rad;
+        for v in &PHOTOMETRY_SKIN_MESH {
+            if v.zone == SkinZone::UpperMalarCheeks {
+                let (u, py) = mesh[usize::from(v.id)];
+                let cx = u.round() as usize;
+                let cy = py.round() as usize;
+                for dy in 0..3usize {
+                    for dx in 0..3usize {
+                        let idx = (cy + dy - 1) * (no_cheek_rad.width as usize) + (cx + dx - 1);
+                        no_cheek_rad.valid_mask[idx] = 0;
+                    }
+                }
+            }
+        }
+        let out_c = evaluate_mesh_photometry(
+            &no_cheek_rad,
+            &pose,
+            IrSamplingSource::IrNativeMesh(&mesh),
+            &cfg,
+        );
+        assert_eq!(
+            out_c.abstain_reason,
+            Some(MeshPhotometryAbstainReason::InsufficientValidSupport)
+        );
+    }
+
+    #[test]
+    fn forehead_bangs_guard_recovers_live_keeps_flat_spoof_denied_and_runs_i3d_corr() {
+        let pose = make_pose(0.0, 0.0, 0.0, [0.0, 0.0, 50.0]);
+        let cfg = MeshPhotometryConfig::default();
+
+        // 1. Live 3D face with dark hair bangs covering in-frame forehead (0.35x albedo)
+        //    and non-zero ambient so compute_i3d_corr is exercised on the 3-zone solve.
+        let (mesh_live, rad_live) = build_mesh_and_radiometry(&pose, 0.25, 0.0, |v, xc, nc, _| {
+            let base = luces_radiance(1200.0, [3.0, -2.0], xc, nc);
+            if v.zone == SkinZone::Forehead {
+                0.35 * base
+            } else {
+                base
+            }
+        });
+        let out_live = evaluate_mesh_photometry(
+            &rad_live,
+            &pose,
+            IrSamplingSource::IrNativeMesh(&mesh_live),
+            &cfg,
+        );
+        assert_eq!(out_live.abstain_reason, None);
+        assert!(out_live.forehead_occluded_dropped);
+        assert_eq!(out_live.forehead_count, 14);
+        assert!(out_live.valid_vertices >= MIN_MIDFACE_TOTAL_VERTICES);
+        assert!(out_live.r2_3d.unwrap_or(0.0) > 0.99);
+        assert!(!is_photometry_flat_spoof(&out_live));
+        assert!(
+            out_live.i3d_corr.is_some(),
+            "compute_i3d_corr must evaluate on valid 3-zone mid-face solve"
+        );
+
+        // 1b. Exercise the strict 24..40 retained-vertex 3-zone mid-face regime
+        //     where effective_min_total (24) is below config.min_total_vertices (40),
+        //     confirming both the support gate and compute_i3d_corr accept it.
+        //     Keep all Forehead (dark, dropped by guard), NoseBridgeAndTip, and
+        //     only the left-side NasalSidewalls + 12 UpperMalarCheeks (masking out
+        //     the right-side mid-face cleanly with no 3x3 splash onto kept vertices)
+        //     so retained mid-face vertices stay strictly in 24..40.
+        let mut rad_sparse = rad_live.clone();
+        let mut kept_ch_l = 0usize;
+        let mut kept_final: Vec<(i32, i32)> = Vec::new();
+        for v in &PHOTOMETRY_SKIN_MESH {
+            let keep = match v.zone {
+                SkinZone::Forehead | SkinZone::NoseBridgeAndTip => true,
+                SkinZone::NasalSidewalls => v.pos_w[0] < 0.0,
+                SkinZone::UpperMalarCheeks => {
+                    if v.pos_w[0] < 0.0 {
+                        kept_ch_l += 1;
+                        kept_ch_l <= 12
+                    } else {
+                        false
+                    }
+                }
+            };
+            if keep {
+                let (ux, uy) = mesh_live[usize::from(v.id)];
+                kept_final.push((ux.round() as i32, uy.round() as i32));
+            }
+        }
+        rad_sparse.valid_mask.fill(0);
+        for (ui, vi) in kept_final {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let xx = ui + dx;
+                    let yy = vi + dy;
+                    if xx >= 0
+                        && yy >= 0
+                        && (xx as u32) < rad_sparse.width
+                        && (yy as u32) < rad_sparse.height
+                    {
+                        let idx = yy as usize * rad_sparse.width as usize + xx as usize;
+                        rad_sparse.valid_mask[idx] = rad_live.valid_mask[idx];
+                    }
+                }
+            }
+        }
+        let out_sparse = evaluate_mesh_photometry(
+            &rad_sparse,
+            &pose,
+            IrSamplingSource::IrNativeMesh(&mesh_live),
+            &cfg,
+        );
+        assert_eq!(out_sparse.abstain_reason, None);
+        assert!(out_sparse.forehead_occluded_dropped);
+        assert!(
+            out_sparse.valid_vertices >= MIN_MIDFACE_TOTAL_VERTICES
+                && out_sparse.valid_vertices < cfg.min_total_vertices,
+            "expected retained mid-face support in 24..40, got {}",
+            out_sparse.valid_vertices
+        );
+        assert!(out_sparse.r2_3d.unwrap_or(0.0) > 0.99);
+        assert!(!is_photometry_flat_spoof(&out_sparse));
+        assert!(
+            out_sparse.i3d_corr.is_some(),
+            "compute_i3d_corr must evaluate in the 24..39 retained-vertex 3-zone regime"
+        );
+
+        // 2. Flat 2D print with a dark printed forehead (triggers forehead guard
+        //    to 3-zone mid-face) must STILL be strongly rejected as flat spoof.
+        let (mesh_spoof, rad_spoof) = build_mesh_and_radiometry(&pose, 0.1, 0.0, |v, _, _, _| {
+            let plane_pt = [v.pos_w[0], v.pos_w[1], 50.0];
+            let base = luces_radiance(1200.0, [3.0, -2.0], plane_pt, [0.0, 0.0, -1.0]);
+            if v.zone == SkinZone::Forehead {
+                0.35 * base
+            } else {
+                base
+            }
+        });
+        let out_spoof = evaluate_mesh_photometry(
+            &rad_spoof,
+            &pose,
+            IrSamplingSource::IrNativeMesh(&mesh_spoof),
+            &cfg,
+        );
+        assert_eq!(out_spoof.abstain_reason, None);
+        assert!(out_spoof.forehead_occluded_dropped);
+        assert!(
+            is_photometry_flat_spoof(&out_spoof),
+            "dark-forehead flat print must still trigger Track 2.2 deny: {out_spoof:?}"
+        );
+    }
+
+    #[test]
+    fn is_photometry_flat_spoof_requires_joint_agreement_and_fails_safe() {
+        let mut m = MeshPhotometryMetrics::abstained(
+            MeshPhotometryAbstainReason::InsufficientValidSupport,
+            false,
+        );
+        m.delta_r2_quad = Some(-1.0);
+        m.huber_loss_ratio_quad_over_3d = Some(0.1);
+        assert!(
+            !is_photometry_flat_spoof(&m),
+            "abstained metrics must never deny"
+        );
+
+        m.abstain_reason = None;
+        assert!(is_photometry_flat_spoof(&m), "joint breach must deny");
+
+        // Single-metric breaches must NOT deny (Huber protects bangs/glare live faces).
+        m.huber_loss_ratio_quad_over_3d = Some(0.45);
+        assert!(!is_photometry_flat_spoof(&m));
+
+        m.delta_r2_quad = Some(-0.40);
+        m.huber_loss_ratio_quad_over_3d = Some(0.20);
+        assert!(!is_photometry_flat_spoof(&m));
+
+        // Exact threshold boundaries do not trigger strict `<`.
+        m.delta_r2_quad = Some(TRACK22_DENY_MAX_DELTA_R2_QUAD);
+        m.huber_loss_ratio_quad_over_3d = Some(0.20);
+        assert!(!is_photometry_flat_spoof(&m));
+
+        m.delta_r2_quad = Some(-0.80);
+        m.huber_loss_ratio_quad_over_3d = Some(TRACK22_DENY_MAX_HUBER_RATIO);
+        assert!(!is_photometry_flat_spoof(&m));
+
+        // Non-finite inputs fail safe (false).
+        m.delta_r2_quad = Some(f32::NAN);
+        m.huber_loss_ratio_quad_over_3d = Some(0.10);
+        assert!(!is_photometry_flat_spoof(&m));
+        m.delta_r2_quad = Some(-1.0);
+        m.huber_loss_ratio_quad_over_3d = Some(f32::NEG_INFINITY);
+        assert!(!is_photometry_flat_spoof(&m));
     }
 }

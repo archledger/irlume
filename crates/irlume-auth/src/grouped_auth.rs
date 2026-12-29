@@ -478,7 +478,7 @@ impl Engine {
 
     /// Pre-identity gates use detected face presence, never missing embeddings
     /// from an unfinished assessment. Final admission repeats its existing gates.
-    fn grouped_evidence_refusal(&self, a: &Assessment) -> Option<Outcome> {
+    pub(crate) fn grouped_evidence_refusal(&self, a: &Assessment) -> Option<Outcome> {
         if let Some(refusal) = self.split_evidence_refusal(a) {
             return Some(refusal);
         }
@@ -538,6 +538,12 @@ impl Engine {
             return Some(Outcome::deny(
                 OutcomeKind::Spoof,
                 "dark liveness: IR PAD cue flags a spoof; use your password",
+            ));
+        }
+        if a.phase2_photometry_denied {
+            return Some(Outcome::deny(
+                OutcomeKind::Spoof,
+                "dark liveness: IR near-field 3D photometry indicates flat surface; use your password",
             ));
         }
         None

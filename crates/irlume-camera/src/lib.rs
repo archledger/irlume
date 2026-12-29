@@ -802,10 +802,13 @@ pub struct IrCaptureStats {
     /// is `None` or `illumination_metadata_inverted` is `true`.
     pub ambient_capture_stats: Option<ir_metadata::FrameCaptureStats>,
     /// Bounded classified (`Lit`/`Dark`) strobe burst telemetry oriented to
-    /// match the returned IR frame. `None` when `dbglog`,
-    /// `IRLUME_IR_AMBIENT_SUBTRACT`, and `IRLUME_PHASE2_SHADOW_TELEMETRY` are
-    /// all off, when illumination metadata is inverted, when the gate frame is
-    /// unclassified, or when both `Lit` and `Dark` frames are not present.
+    /// match the returned IR frame. Retained by default when
+    /// `irlume_common::config::phase2_photometry_enabled()` is on (ADR-0050),
+    /// or whenever `dbglog`, `IRLUME_IR_AMBIENT_SUBTRACT`,
+    /// `IRLUME_PHASE2_SHADOW_TELEMETRY`, or `IRLUME_PHASE4_SHADOW_TELEMETRY`
+    /// requests retention. `None` when all retention triggers are off, when
+    /// illumination metadata is inverted, when the gate frame is unclassified,
+    /// or when both `Lit` and `Dark` frames are not present.
     pub strobe_burst: Option<StrobeBurstTelemetry>,
 }
 
@@ -15653,6 +15656,22 @@ pub struct IrCamera {
     /// Fd-bound Logitech BRIO (`046d:085e`) IR reopen-cooldown identity
     /// resolved once at open from `fd_context` (zero extra syscalls at arming).
     brio_ir_reopen_key: Option<brio_ir_reopen::BrioIrReopenKey>,
+    /// Fd-bound Logitech BRIO (`046d:085e`) IR endpoint marker resolved once at
+    /// open from `fd_context` for ISP white-rail capping (ADR-0050). Fails safe
+    /// to `false` if USB descriptor inspection is unavailable.
+    is_brio_ir: bool,
+}
+
+/// Cap an IR format's nominal white ceiling to Logitech BRIO's measured 8-bit
+/// ISP rail (`250`, [`flat_cross::LOGITECH_BRIO_GREY8_ISP_RAIL`]) on fd-bound
+/// BRIO IR endpoints (ADR-0050). Preserves limited-range `Some(235)` and
+/// unknown-rail `None` unchanged.
+fn cap_brio_ir_rail(ceiling: Option<u8>, is_brio_ir: bool) -> Option<u8> {
+    if is_brio_ir {
+        ceiling.map(|w| w.min(flat_cross::LOGITECH_BRIO_GREY8_ISP_RAIL))
+    } else {
+        ceiling
+    }
 }
 
 fn nexigo_ir_recheck_contract(
@@ -15750,6 +15769,9 @@ impl IrCamera {
         let brio_ir_reopen_key = fd_context
             .as_ref()
             .and_then(|ctx| brio_ir_reopen::BrioIrReopenKey::from_fd_context(device, ctx));
+        let is_brio_ir = fd_context
+            .as_ref()
+            .is_some_and(brio_ir_reopen::brio_ir_reopen_endpoint);
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -15772,6 +15794,7 @@ impl IrCamera {
             sensor_mount,
             ir_metadata_crop,
             brio_ir_reopen_key,
+            is_brio_ir,
         })
     }
 
@@ -16901,7 +16924,7 @@ impl IrSession<'_> {
         Option<RoiSettleFrameStats>,
     )> {
         let white_level = if self.dec.pix == IrPixel::Grey8 {
-            self.dec.white_level()
+            cap_brio_ir_rail(self.dec.white_level(), self.cam.is_brio_ir)
         } else {
             None
         };
@@ -17059,6 +17082,7 @@ impl IrSession<'_> {
         // end early on a plateau below and its ceiling is decided after the
         // burst, from the burst's frames.
         let format_white_level = self.dec.white_level();
+        let format_white_level = cap_brio_ir_rail(format_white_level, self.cam.is_brio_ir);
         let binding = lease
             .frame_binding(device, contracts::StreamRole::Ir)
             .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -17124,10 +17148,14 @@ impl IrSession<'_> {
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(IR_BURST);
         let dbglog_on = irlume_common::dbglog::on();
         let subtract = irlume_common::settings::ir_ambient_subtract_enabled();
+        let phase2_photometry = irlume_common::config::phase2_photometry_enabled();
         let phase2_shadow = phase2_shadow_telemetry_enabled();
         let phase4_shadow = phase4_shadow_telemetry_enabled();
-        let retain_phase2_burst =
-            should_retain_phase2_burst(dbglog_on, subtract, phase2_shadow || phase4_shadow);
+        let retain_phase2_burst = should_retain_phase2_burst(
+            dbglog_on,
+            subtract,
+            phase2_photometry || phase2_shadow || phase4_shadow,
+        );
         let retain_raw_snapshot = dbglog_on || retain_phase2_burst;
         let (raw_pixel, raw_stride, needs_raw_burst, raw_plane_cap) = raw_burst_snapshot_layout(
             retain_raw_snapshot,
@@ -24952,6 +24980,30 @@ mod tests {
                     phase2_shadow_telemetry_enabled() || phase4_shadow_telemetry_enabled()
                 ));
             }
+            {
+                let _gp = testenv::EnvGuard::unset("IRLUME_PHASE2_PHOTOMETRY");
+                assert!(
+                    irlume_common::config::phase2_photometry_enabled(),
+                    "phase2 photometry retention must default ON"
+                );
+                assert!(should_retain_phase2_burst(
+                    false,
+                    false,
+                    irlume_common::config::phase2_photometry_enabled()
+                ));
+            }
+            for val in ["0", "false", "no", "off"] {
+                let _gp = testenv::EnvGuard::set("IRLUME_PHASE2_PHOTOMETRY", val);
+                let _g2 = testenv::EnvGuard::unset("IRLUME_PHASE2_SHADOW_TELEMETRY");
+                let _g4 = testenv::EnvGuard::unset("IRLUME_PHASE4_SHADOW_TELEMETRY");
+                assert!(!should_retain_phase2_burst(
+                    false,
+                    false,
+                    irlume_common::config::phase2_photometry_enabled()
+                        || phase2_shadow_telemetry_enabled()
+                        || phase4_shadow_telemetry_enabled()
+                ));
+            }
         }
 
         let id =
@@ -25028,6 +25080,17 @@ mod tests {
             &plateau_flags,
             Some(&plateau_clipped)
         ));
+    }
+
+    #[test]
+    fn brio_ir_rail_caps_only_fd_bound_brio_full_range_and_preserves_limited_and_unknown() {
+        assert_eq!(cap_brio_ir_rail(Some(255), true), Some(250));
+        assert_eq!(cap_brio_ir_rail(Some(250), true), Some(250));
+        assert_eq!(cap_brio_ir_rail(Some(235), true), Some(235));
+        assert_eq!(cap_brio_ir_rail(None, true), None);
+        assert_eq!(cap_brio_ir_rail(Some(255), false), Some(255));
+        assert_eq!(cap_brio_ir_rail(Some(235), false), Some(235));
+        assert_eq!(cap_brio_ir_rail(None, false), None);
     }
 
     #[test]
@@ -45599,8 +45662,12 @@ mod tests {
         } else {
             assert_eq!(refused, Some(unreadable));
             // Amendment 2026-10-13: only a YUYV decode asks the latch, so a
-            // GREY format keeps its own ceiling whatever the latch holds.
-            assert_eq!(stats.white_level, session.dec.white_level());
+            // GREY format keeps its own ceiling whatever the latch holds
+            // (capped to 250 on fd-bound Logitech BRIO IR per ADR-0050).
+            assert_eq!(
+                stats.white_level,
+                cap_brio_ir_rail(session.dec.white_level(), session.cam.is_brio_ir)
+            );
         }
         session.recover().expect("recovery reopens and rechecks");
         assert_eq!(latched(&session), (first, refused), "recovery keeps it");

@@ -506,12 +506,19 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
     let top_down = raw_h < 0;
     let w = usize::try_from(raw_w).map_err(|_| "BMP width overflow".to_string())?;
     let h = usize::try_from(raw_h.unsigned_abs()).map_err(|_| "BMP height overflow".to_string())?;
+    let width = u32::try_from(w).map_err(|_| "BMP width u32 overflow".to_string())?;
+    let height = u32::try_from(h).map_err(|_| "BMP height u32 overflow".to_string())?;
     let npix = w.checked_mul(h).ok_or("BMP pixel count overflow")?;
-    let mut rgb = vec![0u8; npix.checked_mul(3).ok_or("BMP RGB size overflow")?];
+    let rgb_len = npix.checked_mul(3).ok_or("BMP RGB size overflow")?;
+    if rgb_len > isize::MAX as usize {
+        return Err("BMP RGB allocation exceeds addressable range".to_string());
+    }
 
     match bpp {
         8 => {
-            let pal_start = 14 + dib_size;
+            let pal_start = 14usize
+                .checked_add(dib_size)
+                .ok_or("BMP palette start overflow")?;
             let pal_raw = read_le_u32(bytes, 46)? as usize;
             let pal_entries = if pal_raw == 0 { 256 } else { pal_raw.min(256) };
             let pal_end = pal_start
@@ -520,11 +527,12 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
             if pal_end > bytes.len() || pal_end > data_off {
                 return Err("BMP palette truncated".to_string());
             }
-            let row_stride = (w + 3) & !3;
+            let row_stride = w.checked_add(3).ok_or("BMP stride overflow")? & !3;
             let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 8-bit payload truncated".to_string());
             }
+            let mut rgb = vec![0u8; rgb_len];
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src = &bytes[data_off + row * row_stride..data_off + row * row_stride + w];
@@ -540,16 +548,20 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                     rgb[pi + 2] = bytes[po];
                 }
             }
+            Ok(LoadedImage { rgb, width, height })
         }
         24 => {
-            let row_stride = (w * 3 + 3) & !3;
+            let row_bytes = w.checked_mul(3).ok_or("BMP row byte overflow")?;
+            let row_stride = row_bytes.checked_add(3).ok_or("BMP stride overflow")? & !3;
             let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 24-bit payload truncated".to_string());
             }
+            let mut rgb = vec![0u8; rgb_len];
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
-                let src = &bytes[data_off + row * row_stride..data_off + row * row_stride + w * 3];
+                let src =
+                    &bytes[data_off + row * row_stride..data_off + row * row_stride + row_bytes];
                 for x in 0..w {
                     let pi = (dst_y * w + x) * 3;
                     rgb[pi] = src[x * 3 + 2];
@@ -557,15 +569,10 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                     rgb[pi + 2] = src[x * 3];
                 }
             }
+            Ok(LoadedImage { rgb, width, height })
         }
-        other => return Err(format!("unsupported BMP bit depth {other}")),
+        other => Err(format!("unsupported BMP bit depth {other}")),
     }
-
-    Ok(LoadedImage {
-        rgb,
-        width: u32::try_from(w).map_err(|_| "BMP width u32 overflow".to_string())?,
-        height: u32::try_from(h).map_err(|_| "BMP height u32 overflow".to_string())?,
-    })
 }
 
 fn parse_p6_at(data: &[u8], start_pos: usize) -> Result<(LoadedImage, usize), String> {
@@ -6964,7 +6971,7 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         }
     }
 
-    let repo_invariants_ok = ofiq_count == Some(2)
+    let repo_invariants_ok = ofiq_count == Some(3)
         && vit_clear_count == Some(1)
         && core_has_subtle == Some(false)
         && telemetry_non_serde == Some(true)
@@ -7795,5 +7802,26 @@ mod tests {
                 { } }
         "#;
         assert_eq!(count_unsafe_code_keywords(dirty), 5);
+    }
+
+    #[test]
+    fn decode_bmp_rejects_oversized_truncated_header_without_panicking() {
+        let mut hdr = vec![0u8; 54];
+        hdr[0] = b'B';
+        hdr[1] = b'M';
+        hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+        hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&1_000_000i32.to_le_bytes());
+        hdr[22..26].copy_from_slice(&1_000_000i32.to_le_bytes());
+        hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+        hdr[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let err = match decode_bmp(&hdr) {
+            Err(e) => e,
+            Ok(_) => panic!("oversized truncated BMP must return Err before allocating"),
+        };
+        assert!(
+            err.contains("truncated") || err.contains("overflow"),
+            "unexpected BMP rejection error: {err}"
+        );
     }
 }

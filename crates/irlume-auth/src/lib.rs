@@ -2101,7 +2101,6 @@ type Phase2ShadowWithArtifacts = (
     Option<Vec<f32>>,
 );
 
-#[cfg(test)]
 fn compute_phase2_shadow_telemetry(
     rgb_view: &align::RgbView<'_>,
     rgb_det: &Detection,
@@ -9178,6 +9177,13 @@ impl Engine {
             && !self.grouped_deadline_active
     }
 
+    fn phase4_shadow_eligible(&self) -> bool {
+        phase4_shadow_telemetry_enabled()
+            && self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
+            && !self.grouped_deadline_active
+    }
+
     /// Runs `f` with `grouped_deadline_active` set, restoring the prior flag on
     /// scope exit (including panic unwinds).
     pub(crate) fn with_grouped_deadline_active<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -10384,7 +10390,7 @@ impl Engine {
                     );
                     let mesh_lm = image.rescue_mesh.as_deref().or(owned_mesh.as_deref());
                     assessment.ofiq_quality = ofiq;
-                    if phase4_shadow_telemetry_enabled() {
+                    if self.phase4_shadow_eligible() {
                         let tel = self.evaluate_phase4_materialized_shadow(
                             &Phase4MaterializedRgb {
                                 view: &view,
@@ -10575,7 +10581,7 @@ impl Engine {
             rgb_brightness,
         );
         let high_backlighting = guidance::is_rgb_backlit(rgb_backlight_contrast);
-        if phase4_shadow_telemetry_enabled() {
+        if self.phase4_shadow_eligible() {
             self.phase4_shadow_state.observe_per_vote(
                 captured,
                 &rgb_data,
@@ -12041,7 +12047,7 @@ impl Engine {
             .as_ref()
             .and_then(|f| rgb_luma_stats_opt(&rgb.data, rgb.width, rgb.height, &f.bbox))
             .map(|(mean, _)| mean);
-        if phase4_shadow_telemetry_enabled() {
+        if self.phase4_shadow_eligible() {
             self.phase4_shadow_state.observe_per_vote(
                 rgb.captured,
                 &rgb.data,
@@ -12677,7 +12683,7 @@ impl Engine {
                 let pose_3d = ofiq.as_ref().and_then(|q| q.pose_3d);
                 let mesh_lm = rgb_image.rescue_mesh.as_deref().or(owned_mesh.as_deref());
                 assessment.ofiq_quality = ofiq;
-                let phase4_on = phase4_shadow_telemetry_enabled();
+                let phase4_on = self.phase4_shadow_eligible();
                 let mut phase4_paired = None;
                 if let Some(inputs) = phase2_inputs {
                     let (telemetry, rad_result, owned_ir_lin, rgb_lin_luma) =
@@ -14928,7 +14934,7 @@ impl Engine {
                                         }
                                     }
                                 }
-                                if phase4_shadow_telemetry_enabled() {
+                                if self.phase4_shadow_eligible() {
                                     if let Some(tel) = self.phase4_shadow_state.snapshot() {
                                         assessment.phase4_telemetry = Some(tel);
                                         self.last_phase4_telemetry = Some(tel);
@@ -15129,7 +15135,7 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<Outcome> {
         self.last_phase3_telemetry = None;
-        self.last_phase4_telemetry = if phase4_shadow_telemetry_enabled() {
+        self.last_phase4_telemetry = if self.phase4_shadow_eligible() {
             a.phase4_telemetry
         } else {
             None
@@ -30219,7 +30225,7 @@ mod engine_tests {
         );
 
         // Source-shape invariants: single raw vit_scores.clear(), exact
-        // rgb_ofiq_eligible count == 2, and zero compute_rgb_ofiq_telemetry in
+        // rgb_ofiq_eligible count == 3, and zero compute_rgb_ofiq_telemetry in
         // assess_rgb_only_view_deferred_with_half.
         let lib_src = include_str!("lib.rs");
         let lib_prod = lib_src
@@ -30265,7 +30271,7 @@ mod engine_tests {
             lib_prod
                 .matches("self.rgb_ofiq_eligible(&assessment)")
                 .count(),
-            2
+            3
         );
         let def_start = lib_prod
             .find("\n    fn assess_rgb_only_view_deferred_with_half(")
@@ -30594,7 +30600,7 @@ mod engine_tests {
         else {
             panic!("expected Ready on Vote-4 speculative ON");
         };
-        assert!(spec_on.ofiq_quality.is_none());
+        assert!(spec_on.ofiq_quality.is_some());
         assert!(spec_on.phase2_telemetry.is_none());
         let spec_tel = spec_on
             .phase4_telemetry
@@ -30923,6 +30929,51 @@ mod engine_tests {
             let t4 = make_mat(&mut st, &emb_impostor);
             assert_eq!(t4.swap_alert, SwapAlert::ConfirmedSwapResetRequired);
             assert!(t4.swap_max_cusum > 0.0);
+        }
+
+        // 6. Active authentication, identification, or grouped deadlines must
+        // suppress Phase 4 shadow telemetry eligibility even when env is on.
+        {
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+            assert!(
+                guard.engine.phase4_shadow_eligible(),
+                "non-deadline path with env=1 must be Phase 4 shadow eligible"
+            );
+
+            let prev_deadline = guard.engine.authentication_deadline.take();
+            let prev_ident = guard.engine.identification_control.take();
+            let prev_grouped = guard.engine.grouped_deadline_active;
+
+            guard.engine.authentication_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            assert!(
+                !guard.engine.phase4_shadow_eligible(),
+                "active authentication_deadline must suppress Phase 4 shadow telemetry"
+            );
+            guard.engine.authentication_deadline = None;
+
+            guard.engine.identification_control = Some(irlume_camera::CaptureControl::new(
+                std::sync::Arc::new(|| {}),
+                std::sync::Arc::new(|| false),
+            ));
+            assert!(
+                !guard.engine.phase4_shadow_eligible(),
+                "active identification_control must suppress Phase 4 shadow telemetry"
+            );
+            guard.engine.identification_control = None;
+
+            let grouped_eligible = guard
+                .engine
+                .with_grouped_deadline_active(|engine| engine.phase4_shadow_eligible());
+            assert!(
+                !grouped_eligible,
+                "active grouped_deadline_active must suppress Phase 4 shadow telemetry"
+            );
+            assert!(!guard.engine.grouped_deadline_active);
+
+            guard.engine.authentication_deadline = prev_deadline;
+            guard.engine.identification_control = prev_ident;
+            guard.engine.grouped_deadline_active = prev_grouped;
         }
     }
 

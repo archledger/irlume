@@ -594,7 +594,11 @@ fn fnmr_at_target_fmr(genuine: &[f64], impostor: &[f64], target_fmr: f64) -> Opt
 }
 
 fn eer_from_scores(genuine: &[f64], impostor: &[f64]) -> Option<f64> {
-    if genuine.is_empty() || impostor.is_empty() {
+    if genuine.is_empty()
+        || impostor.is_empty()
+        || !genuine.iter().all(|v| v.is_finite())
+        || !impostor.iter().all(|v| v.is_finite())
+    {
         return None;
     }
     let mut pts: Vec<(f64, bool)> = Vec::with_capacity(genuine.len() + impostor.len());
@@ -609,8 +613,9 @@ fn eer_from_scores(genuine: &[f64], impostor: &[f64]) -> Option<f64> {
     let n0 = impostor.len() as f64;
     let mut fn_cnt = 0usize;
     let mut fp_cnt = impostor.len();
-    let mut best_diff = f64::INFINITY;
-    let mut eer = 0.5;
+    // Initial accept-all operating point before sweeping any threshold.
+    let mut prev_fnr = 0.0_f64;
+    let mut prev_fpr = 1.0_f64;
     let mut idx = 0usize;
     while idx < pts.len() {
         let s = pts[idx].0;
@@ -624,13 +629,20 @@ fn eer_from_scores(genuine: &[f64], impostor: &[f64]) -> Option<f64> {
         }
         let fnr = fn_cnt as f64 / n1;
         let fpr = fp_cnt as f64 / n0;
-        let diff = (fnr - fpr).abs();
-        if diff < best_diff {
-            best_diff = diff;
-            eer = 0.5 * (fnr + fpr);
+        if fnr >= fpr {
+            let denom = (fnr - prev_fnr) + (prev_fpr - fpr);
+            let eer = if denom > 0.0 && denom.is_finite() {
+                let t = ((prev_fpr - prev_fnr) / denom).clamp(0.0, 1.0);
+                (prev_fnr + t * (fnr - prev_fnr)).clamp(0.0, 1.0)
+            } else {
+                fnr.min(prev_fpr).clamp(0.0, 1.0)
+            };
+            return Some(eer);
         }
+        prev_fnr = fnr;
+        prev_fpr = fpr;
     }
-    Some(eer)
+    Some(prev_fnr.max(prev_fpr).clamp(0.0, 1.0))
 }
 
 fn psr_json(m: &irlume_core::llr_fusion::CalibrationAuditMetrics) -> Value {
@@ -5195,8 +5207,10 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         }
     }
 
+    const REQUIRED_CLEAN_SPECIES: [&str; 3] = ["warped_print", "cut_print", "video_replay"];
     let mut clean_worst_tau = f64::NEG_INFINITY;
     let mut clean_worst_name = "";
+    let mut all_clean_species_certified = true;
     let mut species_rows = Vec::new();
     for sp in [
         "warped_print",
@@ -5211,10 +5225,15 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         cal_f_sorted.sort_by(f64::total_cmp);
         let pac_f = pac_clopper_pearson_threshold(&cal_f_sorted, 0.05, 0.05);
         if sp != "hr1_kaggle_mirror" {
-            if let Some(b) = pac_f {
-                if b.threshold > clean_worst_tau {
-                    clean_worst_tau = b.threshold;
-                    clean_worst_name = sp;
+            match pac_f {
+                Some(b) if b.threshold.is_finite() => {
+                    if b.threshold > clean_worst_tau {
+                        clean_worst_tau = b.threshold;
+                        clean_worst_name = sp;
+                    }
+                }
+                _ => {
+                    all_clean_species_certified = false;
                 }
             }
         }
@@ -5228,8 +5247,10 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         }));
     }
 
+    let clean_anchor_tau =
+        (all_clean_species_certified && clean_worst_tau.is_finite()).then_some(clean_worst_tau);
     let mut test_apcer_at_clean_anchor = Map::new();
-    if clean_worst_tau.is_finite() {
+    if let Some(tau) = clean_anchor_tau {
         for sp in [
             "warped_print",
             "cut_print",
@@ -5237,38 +5258,39 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             "hr1_kaggle_mirror",
         ] {
             if let Some(sc) = test_frame_pai.get(sp) {
-                let fa = sc.iter().filter(|&&x| x > clean_worst_tau).count();
+                let fa = sc.iter().filter(|&&x| x > tau).count();
                 test_apcer_at_clean_anchor
                     .insert(sp.to_string(), json!(fa as f64 / sc.len() as f64));
             }
         }
     }
-    let test_live_bpcer = if clean_worst_tau.is_finite() && !test_frame_live.is_empty() {
-        Some(
-            test_frame_live
-                .iter()
-                .filter(|&&x| x <= clean_worst_tau)
-                .count() as f64
+    let test_live_bpcer = match (clean_anchor_tau, test_frame_live.is_empty()) {
+        (Some(tau), false) => Some(
+            test_frame_live.iter().filter(|&&x| x <= tau).count() as f64
                 / test_frame_live.len() as f64,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
 
+    let all_clean_test_present = REQUIRED_CLEAN_SPECIES
+        .iter()
+        .all(|sp| test_apcer_at_clean_anchor.contains_key(*sp));
     let casia_audit_succeeded = !cal_live.is_empty()
         && !test_live.is_empty()
-        && clean_worst_tau.is_finite()
-        && !test_apcer_at_clean_anchor.is_empty()
+        && all_clean_species_certified
+        && clean_anchor_tau.is_some()
+        && all_clean_test_present
         && test_live_bpcer.is_some();
 
     Ok(json!({
         "audit_succeeded": casia_audit_succeeded,
+        "all_clean_species_certified": all_clean_species_certified,
         "cal_live_videos": cal_live.len(),
         "test_live_videos": test_live.len(),
         "species_summary": species_rows,
         "clean_worst_case_pai_frame_anchor": {
-            "species": clean_worst_name,
-            "threshold": json_opt(clean_worst_tau.is_finite().then_some(clean_worst_tau)),
+            "species": if clean_anchor_tau.is_some() { clean_worst_name } else { "" },
+            "threshold": json_opt(clean_anchor_tau),
             "test_frame_apcer_by_species": Value::Object(test_apcer_at_clean_anchor),
             "test_live_frame_bpcer": json_opt(test_live_bpcer),
             "frame_dependence_note": "frame-level thresholds are temporally correlated within videos; video-level independent PAC floors are reported explicitly above",
@@ -6710,6 +6732,92 @@ mod tests {
             rep["early_deny_faster_than_vote5"].as_bool(),
             Some(false),
             "empty test live cohort must fail closed"
+        );
+    }
+
+    #[test]
+    fn eer_from_scores_interpolates_crossing_on_discrete_ties() {
+        // Genuine [1.0], impostor [0.0, 1.0]: exact interpolated crossing is 1/3, not 0.25.
+        let eer = eer_from_scores(&[1.0], &[0.0, 1.0]).expect("valid EER");
+        assert!(
+            (eer - (1.0 / 3.0)).abs() <= 1e-12,
+            "expected interpolated EER 1/3, got {eer}"
+        );
+        // Accept-all single-tie case: exact EER = 0.5.
+        let eer_tie = eer_from_scores(&[0.0], &[0.0]).expect("tie EER");
+        assert!(
+            (eer_tie - 0.5).abs() <= 1e-12,
+            "expected 0.5, got {eer_tie}"
+        );
+        // Perfect separation and complete inversion.
+        assert_eq!(eer_from_scores(&[1.0], &[0.0]), Some(0.0));
+        assert_eq!(eer_from_scores(&[0.0], &[1.0]), Some(1.0));
+        // Non-finite inputs fail closed.
+        assert!(eer_from_scores(&[f64::NAN], &[0.0]).is_none());
+    }
+
+    #[test]
+    fn eval_casia_conformal_fails_when_any_clean_attack_species_lacks_pac_coverage() {
+        // 60 warped_print calibration frames certify alpha=0.05/delta=0.05 (min n=59),
+        // while 58 cut_print frames cannot certify the bound (returns None).
+        // The audit must report all_clean_species_certified=false and audit_succeeded=false.
+        let videos = vec![
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: true,
+                vtype: "1".to_string(),
+                p_fakes: vec![0.05; 10],
+            },
+            CasiaVideoScored {
+                is_train: false,
+                is_live_dir: true,
+                vtype: "1".to_string(),
+                p_fakes: vec![0.05; 10],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                vtype: "3".to_string(), // warped_print: 60 frames (certifiable)
+                p_fakes: vec![0.90; 60],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                vtype: "5".to_string(), // cut_print: 58 frames (< 59, uncertifiable)
+                p_fakes: vec![0.20; 58],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                vtype: "7".to_string(), // video_replay: 60 frames (certifiable)
+                p_fakes: vec![0.90; 60],
+            },
+            CasiaVideoScored {
+                is_train: false,
+                is_live_dir: false,
+                vtype: "3".to_string(),
+                p_fakes: vec![0.90; 10],
+            },
+            CasiaVideoScored {
+                is_train: false,
+                is_live_dir: false,
+                vtype: "5".to_string(),
+                p_fakes: vec![0.20; 10],
+            },
+            CasiaVideoScored {
+                is_train: false,
+                is_live_dir: false,
+                vtype: "7".to_string(),
+                p_fakes: vec![0.90; 10],
+            },
+        ];
+        let rep = eval_casia_conformal(&videos).expect("casia conformal report");
+        assert_eq!(rep["all_clean_species_certified"].as_bool(), Some(false));
+        assert!(rep["clean_worst_case_pai_frame_anchor"]["threshold"].is_null());
+        assert_eq!(
+            rep["audit_succeeded"].as_bool(),
+            Some(false),
+            "omitting an uncertifiable clean attack species must fail Gate 3.4 audit"
         );
     }
 }

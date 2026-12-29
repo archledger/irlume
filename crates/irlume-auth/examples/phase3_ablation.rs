@@ -5720,7 +5720,9 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
     let core_has_subtle = fs::read_to_string(&core_toml_path)
         .ok()
         .map(|s| s.contains("subtle"));
-    let repo_invariants_ok = ofiq_count == Some(2) && core_has_subtle == Some(false);
+    // Three production call sites: direct Engine::assess, materialize_pair_identity,
+    // and Vote-4 speculative consumption (added in PR #1728).
+    let repo_invariants_ok = ofiq_count == Some(3) && core_has_subtle == Some(false);
 
     let pass = permissive_failures == 0 && adr0008_ok && latency_ok && repo_invariants_ok;
 

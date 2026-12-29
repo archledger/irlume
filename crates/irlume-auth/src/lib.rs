@@ -28488,11 +28488,10 @@ mod engine_tests {
         use irlume_core::llr_fusion::{
             CueAbsenceReason, CueObservation, PadCueKind, ThreeClassDecision,
         };
-        use irlume_vision::photometry::{MeshPhotometryAbstainReason, MeshPhotometryMetrics};
+        use irlume_vision::photometry::MeshPhotometryAbstainReason;
         use irlume_vision::radiometry::{
             ExposureNormSource, PhotometryAbstainReason, RadiometricQuality,
         };
-        use irlume_vision::stereo::StereoReliefMetrics;
 
         struct RestoreEnv {
             prev: Option<std::ffi::OsString>,
@@ -28548,7 +28547,7 @@ mod engine_tests {
                 emissive_display_anomaly: false,
                 abstain_reason: Some(PhotometryAbstainReason::ExposureTransient),
             }),
-            photometry: Some(MeshPhotometryMetrics {
+            photometry: Some(Phase2PhotometrySummary {
                 valid_vertices: 0,
                 forehead_count: 0,
                 nose_bridge_count: 0,
@@ -28558,7 +28557,6 @@ mod engine_tests {
                 cheek_right_count: 0,
                 nasal_parallax_uncompensated: false,
                 flat_active_field: false,
-                led_pos_cm: None,
                 flux_phi: None,
                 pedestal_frac: None,
                 r2_3d: None,
@@ -28574,11 +28572,10 @@ mod engine_tests {
             }),
             cross_spectral: None,
             stereo_bulk_disparity_px: Some(2.0),
-            stereo_relief: Some(StereoReliefMetrics {
+            stereo_relief: Some(Phase2StereoReliefSummary {
                 match_count: 80,
                 ref_plane_count: 50,
                 protruding_count: 30,
-                homography_rgb_to_ir: None,
                 sigma_perp_px: Some(0.4),
                 s_relief: Some(6.2),
                 beta_relief: Some(0.5),

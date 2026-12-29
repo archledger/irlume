@@ -30226,8 +30226,10 @@ mod engine_tests {
             Some(KalmanGateStatus::Initialized)
         );
 
-        // Non-actuating shadow AE must never latch ManualExposureIgnored even
-        // across sustained dim votes where exposure is not driven back into the camera.
+        // Non-actuating shadow AE must stay Tracking and never latch
+        // ManualExposureIgnored across sustained dim RGB frames where
+        // exposure is not driven back into the camera.
+        let dim_rgb = vec![40u8; (w * h * 3) as usize];
         for i in 1..=10u64 {
             let ts_dim = ts_after + std::time::Duration::from_millis(i * 33);
             guard.engine.phase4_shadow_state.observe_per_vote(
@@ -30235,11 +30237,11 @@ mod engine_tests {
                     start: ts_dim,
                     end: ts_dim,
                 },
-                &rgb,
+                &dim_rgb,
                 w,
                 h,
                 Some(&det),
-                Some(20.0),
+                Some(40.0),
                 None,
             );
             let snap = guard
@@ -30247,10 +30249,10 @@ mod engine_tests {
                 .phase4_shadow_state
                 .snapshot()
                 .expect("snapshot populated on dim vote");
-            assert_ne!(
+            assert_eq!(
                 snap.ae_shadow_status,
-                Some(irlume_core::ae_control::AeStatus::ManualExposureIgnored),
-                "non-actuating shadow AE must never latch ManualExposureIgnored on dim vote {i}"
+                Some(irlume_core::ae_control::AeStatus::Tracking),
+                "non-actuating shadow AE must stay Tracking and never latch ManualExposureIgnored on dim vote {i}"
             );
         }
 

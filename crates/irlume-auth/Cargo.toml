@@ -46,10 +46,6 @@ irlume-core = { workspace = true, features = ["test-support"] }
 workspace = true
 
 [[example]]
-name = "ir_recorded_pad"
-required-features = ["ir-only-evaluation"]
-
-[[example]]
 name = "calib_ablation"
 
 [[example]]

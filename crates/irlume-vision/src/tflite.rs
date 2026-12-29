@@ -483,6 +483,10 @@ fn err_str(s: impl Into<String>) -> irlume_common::Error {
 }
 
 #[cfg(test)]
+pub(crate) const FULL_RANGE_BLAZE_SHA256: &str =
+    "3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -507,8 +511,6 @@ mod tests {
     /// `IRLUME_TFLITE_TEST_MODEL=<blaze_face_full_range.tflite>`.
     #[test]
     fn pinned_full_range_blaze_runs_end_to_end() {
-        const FULL_RANGE_SHA256: &str =
-            "3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b";
         let Ok(model_path) = std::env::var("IRLUME_TFLITE_TEST_MODEL") else {
             eprintln!("skipping: IRLUME_TFLITE_TEST_MODEL not set");
             return;
@@ -522,11 +524,11 @@ mod tests {
         // buffer is loaded.
         assert_eq!(
             irlume_common::sha256_hex(&bytes),
-            FULL_RANGE_SHA256,
+            FULL_RANGE_BLAZE_SHA256,
             "{model_path}: not the pinned full-range artifact"
         );
         let mut s =
-            TfliteSession::from_pinned_bytes(&bytes, FULL_RANGE_SHA256, 2).expect("session");
+            TfliteSession::from_pinned_bytes(&bytes, FULL_RANGE_BLAZE_SHA256, 2).expect("session");
         let shape = s.input_shape().expect("input shape");
         assert_eq!(shape, vec![1, 192, 192, 3], "measured contract (#295)");
         let out = s.run_f32(&vec![0.0f32; 192 * 192 * 3]).expect("invoke");

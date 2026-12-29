@@ -6,18 +6,6 @@
 //! Shared by `irlume-auth` (enrollment blur gating and authentication quality
 //! telemetry) and `irlume-cli` calibration capture tooling.
 
-/// Summary image-quality cues computed inside a detected face bounding box.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FaceQualityMetrics {
-    /// Variance of the 3x3 discrete Laplacian on luma inside the face bbox.
-    /// Low values indicate defocus or motion blur.
-    pub laplacian_var: f32,
-    /// p90 - p10 luma spread (0..=255) inside the face bbox.
-    pub contrast_p90_p10: f32,
-    /// Inter-ocular distance in pixels between left and right eye landmarks.
-    pub inter_ocular_px: f32,
-}
-
 /// Verify frame dimensions, channel count (`1` or `3`), and buffer length
 /// using overflow-checked arithmetic. Returns `width` as `usize` when valid.
 #[inline]
@@ -154,23 +142,6 @@ pub fn inter_ocular_px(landmarks: &crate::Landmarks5) -> f32 {
         dist
     } else {
         0.0
-    }
-}
-
-/// Compute all [`FaceQualityMetrics`] for a detected face in `data`.
-#[must_use]
-pub fn measure_face_quality(
-    data: &[u8],
-    w: u32,
-    h: u32,
-    ch: usize,
-    bbox: &[f32; 4],
-    landmarks: &crate::Landmarks5,
-) -> FaceQualityMetrics {
-    FaceQualityMetrics {
-        laplacian_var: laplacian_var_bbox(data, w, h, ch, bbox),
-        contrast_p90_p10: contrast_bbox(data, w, h, ch, bbox),
-        inter_ocular_px: inter_ocular_px(landmarks),
     }
 }
 
@@ -1017,27 +988,6 @@ mod tests {
             contrast_bbox(&buf, 16, 16, 3, &oversized),
             contrast_bbox(&buf, 16, 16, 3, &full)
         );
-    }
-
-    #[test]
-    fn measure_face_quality_bundles_all_three_metrics() {
-        let (w, h) = (32u32, 32u32);
-        let img = checkerboard(w, h, 3);
-        let bbox = [2.0, 2.0, 30.0, 30.0];
-        let lm: crate::Landmarks5 = [
-            (10.0, 12.0),
-            (22.0, 12.0),
-            (16.0, 18.0),
-            (12.0, 24.0),
-            (20.0, 24.0),
-        ];
-        let m = measure_face_quality(&img, w, h, 3, &bbox, &lm);
-        assert_eq!(m.laplacian_var, laplacian_var_bbox(&img, w, h, 3, &bbox));
-        assert_eq!(m.contrast_p90_p10, contrast_bbox(&img, w, h, 3, &bbox));
-        assert_eq!(m.inter_ocular_px, inter_ocular_px(&lm));
-        assert!(m.laplacian_var > 1000.0);
-        assert!(m.contrast_p90_p10 > 200.0);
-        assert!((m.inter_ocular_px - 12.0).abs() < 1e-5);
     }
 
     fn synthetic_landmarks5_224() -> crate::Landmarks5 {

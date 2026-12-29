@@ -125,6 +125,11 @@ impl std::fmt::Debug for SecretBytes {
     }
 }
 
+/// Wipes an `i16` slice in memory via [`zeroize::Zeroize`].
+pub fn zeroize_i16_slice(buf: &mut [i16]) {
+    buf.zeroize();
+}
+
 /// The fixed-size KDE wallet salt carried by authorized callers.
 ///
 /// The wrapper makes the 56-byte wire invariant part of deserialization, so a
@@ -6093,6 +6098,18 @@ mod tests {
             serde_json::to_string(&SecretBytes::new(vec![7, 8])).unwrap(),
             "[7,8]"
         );
+    }
+
+    #[test]
+    fn zeroize_i16_slice_wipes_all_elements() {
+        let mut buf = [0i16; 512];
+        for (idx, slot) in buf.iter_mut().enumerate() {
+            let val = (idx as i16) - 256;
+            *slot = if val == 0 { 256 } else { val };
+        }
+        assert!(buf.iter().all(|&v| v != 0));
+        zeroize_i16_slice(&mut buf);
+        assert!(buf.iter().all(|&v| v == 0));
     }
 
     #[test]

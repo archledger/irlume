@@ -472,7 +472,7 @@ pub(super) fn rgb_only_eligible(
 
 impl Engine {
     fn begin_grouped_attempt(&mut self) {
-        self.vit_scores.clear();
+        self.clear_pad_vote_state();
         self.last_attempt_facts = AttemptFacts::default();
     }
 
@@ -738,7 +738,7 @@ impl Engine {
             ))
         })();
         if !matches!(result, Ok(PreparedGroup::Ready(_))) {
-            self.vit_scores.clear();
+            self.clear_pad_vote_state();
         }
         result
     }
@@ -910,12 +910,13 @@ impl Engine {
             PreparedGroup::Refused(outcome) => (Ok(outcome), Some(deferred)),
             PreparedGroup::Ready(a) => {
                 if Instant::now() >= deadline {
-                    self.vit_scores.clear();
+                    self.clear_pad_vote_state();
                     return (Ok(expired()), Some(deferred));
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
-                self.vit_scores.clear();
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
+                self.clear_pad_vote_state();
                 match outcome {
                     Err(error) => {
                         drop(deferred);
@@ -1056,12 +1057,13 @@ impl Engine {
             PreparedGroup::Refused(outcome) => Ok(outcome),
             PreparedGroup::Ready(a) => {
                 if Instant::now() >= deadline {
-                    self.vit_scores.clear();
+                    self.clear_pad_vote_state();
                     return Ok(expired());
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
-                self.vit_scores.clear();
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
+                self.clear_pad_vote_state();
                 if Instant::now() >= deadline {
                     return Ok(expired());
                 }
@@ -1405,12 +1407,13 @@ impl Engine {
             PreparedGroup::Refused(outcome) => Ok(outcome),
             PreparedGroup::Ready(a) => {
                 if Instant::now() >= deadline {
-                    self.vit_scores.clear();
+                    self.clear_pad_vote_state();
                     return Ok(expired());
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
-                self.vit_scores.clear();
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
+                self.clear_pad_vote_state();
                 if Instant::now() >= deadline {
                     return Ok(expired());
                 }

@@ -1757,6 +1757,22 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
     };
     assert_eq!(assessment.embedding, Some(expected_embs.0));
     assert_eq!(assessment.ir_embedding, Some(expected_embs.1.clone()));
+    assert!(assessment
+        .rgb_pre_norm
+        .is_some_and(|n| n.is_finite() && n > 0.0));
+    assert!(assessment
+        .ir_pre_norm
+        .is_some_and(|n| n.is_finite() && n > 0.0));
+    assert_eq!(
+        assessment.rgb_pre_norm.map(f32::to_bits),
+        v4_reference.rgb_pre_norm.map(f32::to_bits),
+        "speculative rgb_pre_norm must be bit-identical to materialize_pair_identity"
+    );
+    assert_eq!(
+        assessment.ir_pre_norm.map(f32::to_bits),
+        v4_reference.ir_pre_norm.map(f32::to_bits),
+        "speculative ir_pre_norm must be bit-identical to materialize_pair_identity"
+    );
     assert!(matches!(
         sink.traces().as_slice(),
         [TraceEventKind::StageTiming {
@@ -1774,6 +1790,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         rgb_norm_bbox: [0.80, 0.80, 0.99, 0.99],
         ir_norm_bbox: [0.80, 0.80, 0.99, 0.99],
         outcome: Ok(expected_embs),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 123_456,
     };
     let sink = RecordingSink::default();
@@ -1805,6 +1823,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         outcome: Err(irlume_common::Error::Protocol(
             "stale vote4 align err".into(),
         )),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let sink = RecordingSink::default();
@@ -1876,6 +1896,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         outcome: Err(irlume_common::Error::Protocol(
             "stale speculative err on presence retry".into(),
         )),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let sink = RecordingSink::default();
@@ -1916,6 +1938,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         outcome: Err(irlume_common::Error::Protocol(
             "stale speculative err on dark ir".into(),
         )),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let calls_before = fallback_calls;
@@ -1955,6 +1979,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         rgb_norm_bbox: v5_norm_box.0,
         ir_norm_bbox: v5_norm_box.1,
         outcome: Err(irlume_common::Error::Protocol("vote4 embed failed".into())),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let calls_before = fallback_calls;
@@ -1985,6 +2011,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         rgb_norm_bbox: v5_norm_box.0,
         ir_norm_bbox: v5_norm_box.1,
         outcome: Err(irlume_common::Error::Preempted("cancelled".into())),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let cancel_result = engine.prepare_pair_authentication_with_speculative(
@@ -2009,6 +2037,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         rgb_norm_bbox: v5_norm_box.0,
         ir_norm_bbox: v5_norm_box.1,
         outcome: Ok(([0.0; 512], vec![0.0; 512])),
+        rgb_pre_norm: None,
+        ir_pre_norm: None,
         elapsed_us: 10,
     };
     let calls_before = fallback_calls;

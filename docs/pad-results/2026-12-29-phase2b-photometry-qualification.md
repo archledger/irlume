@@ -35,16 +35,22 @@ recorded here.
     `delta_r2_quad < -0.45 && huber_loss_ratio_quad_over_3d < 0.42` with zero
     radiometry or photometry abstention. Every abstention is strictly
     fail-neutral.
-  - **Zero-downtime rollback valve:** `IRLUME_PHASE2_PHOTOMETRY=0` disables
-    both Track 2.2 gating and default-on bounded in-memory strobe burst
-    retention.
+  - **Rollback valve:** Set `Environment=IRLUME_PHASE2_PHOTOMETRY=0` in the
+    `irlumed` systemd service override (`sudo systemctl edit irlumed`), reload
+    systemd configuration if edited outside `systemctl edit`
+    (`sudo systemctl daemon-reload`), and restart `irlumed`
+    (`sudo systemctl restart irlumed`) to disable both Track 2.2 gating and
+    default-on bounded in-memory strobe burst retention. Rollback requires no
+    enrollment, template, or schema changes.
 
 ## 2. Five-Camera Evaluation Summary
 
 The unified Track 2.2 algorithm was evaluated across **5 independent active-IR
 cameras** (**568 evaluated live frames across 278 distinct human subjects**,
-**72 flat/tilted/curved/on-actor 2D spoofs**, and **20 3D paper-mask-with-nose-cutout
-spoofs**):
+**90 flat/tilted/curved/on-actor 2D spoof attempts** -- 76 Track 2.2-eligible
+after 14 upstream BRIO `face_in_ir` rejections, comprising 72 non-abstaining
+evaluations and 4 fail-neutral abstentions -- and **20 3D
+paper-mask-with-nose-cutout spoofs**):
 
 1. **Logitech BRIO (`046d:085e`):** 160 attended concurrent strobe-burst trials
    (`250` ISP rail, 1 live subject across frontal, glasses, dark, distance,
@@ -74,13 +80,15 @@ spoofs**):
 | CBSR NIR (197 subjects) | Live (bare + glasses) | 250 | `[-1.152 .. +0.736]` | `[0.413 .. 3.004]` | 1 / 250 | 0.40% BPCER `[0.01%, 2.21%]` |
 | OULU-CASIA NIR (80 subj x 3) | Live (`Dark`, `Weak`, `Strong`, incl. bangs & glare) | 240 | `[-1.352 .. +0.784]` | `[0.439 .. 3.436]` | 0 / 240 | 0.00% BPCER `[0.00%, 1.53%]` |
 | **Combined Live (278 humans)** | **All 4 live active-IR cameras** | **568** | `[-1.352 .. +0.784]` | `[0.413 .. 3.436]` | **1 / 568** | **0.18% BPCER** `[0.00%, 0.98%]` |
-| ASUS UX5406S (`3277:0059`) | Glossy vinyl banner (`vinyl_flat`) | 9 | `[-1.306 .. -0.462]` | `[0.170 .. 0.405]` | 9 / 9 | 100.0% caught `[66.37%, 100.0%]` |
-| Logitech BRIO (`046d:085e`) | Glossy vinyl banner (`vinyl_flat` + `vinyl_tilt`, post `14/20` `face_in_ir` and `3/20` abstentions) | 3 | `[-1.386 .. -0.346]` | `[0.354 .. 0.627]` | 2 / 3 | 66.7% (`16/20` combined w/ `face_in_ir`) |
+| ASUS UX5406S (`3277:0059`) | Glossy vinyl banner (`vinyl_flat`, `10` attempts: `1` abstained) | 9 (10 total) | `[-1.306 .. -0.462]` | `[0.170 .. 0.405]` | 9 / 9 (`9 / 10` all-attempt) | 90.0% all-attempt `[55.50%, 99.75%]` (`100.0%` conditional `[66.37%, 100.0%]`) |
+| Logitech BRIO (`046d:085e`) | Glossy vinyl banner (`vinyl_flat` + `vinyl_tilt`, `20` attempts: `14` `face_in_ir`, `3` abstained) | 3 (6 eligible / 20 total) | `[-1.386 .. -0.346]` | `[0.354 .. 0.627]` | 2 / 3 (`2 / 6` eligible, `16 / 20` combined) | 33.3% Track 2.2 eligible `[4.33%, 77.72%]` (`66.7%` conditional `[9.43%, 99.16%]`; `80.0%` combined w/ `face_in_ir` `[56.34%, 94.27%]`) |
 | AxonData IR (`01_Print_cut`) | Flat paper print with eye cutouts | 20 | `[-3.22 .. -0.83]` | `[0.01 .. 0.30]` | 20 / 20 | 100.0% caught `[83.16%, 100.0%]` |
 | AxonData IR (`02_Culinder`) | Curved cylindrical paper print | 20 | `[-1.98 .. -0.83]` | `[0.01 .. 0.21]` | 20 / 20 | 100.0% caught `[83.16%, 100.0%]` |
 | AxonData IR (`03_On_Actor`) | Moving flat paper mask worn on actor | 20 | `[-10.94 .. -1.59]` | `[0.00 .. 0.19]` | 20 / 20 | 100.0% caught `[83.16%, 100.0%]` |
-| **Combined 2D / Curved Spoofs** | **All 3 spoof cameras (excl. 3D nose cutout)** | **72** | `[-10.94 .. -0.346]` | `[0.004 .. 0.627]` | **71 / 72** | **98.6% caught** `[92.50%, 99.96%]` |
-| AxonData IR (`04_3D`) | 3D paper mask with live actor's real nose | 20 | `[-10.91 .. -0.061]` | `[0.008 .. 0.974]` | 5 / 20 | 25.0% caught (documented residual risk) |
+| **Combined 2D / Curved (all Track 2.2-eligible, incl. 4 abstentions)** | **All 3 spoof cameras (excl. 14 upstream BRIO `face_in_ir` & 3D cutout)** | **76 eligible** | `[-10.94 .. -0.346]` | `[0.004 .. 0.627]` | **71 / 76** | **93.4% caught** `[85.31%, 97.83%]` |
+| **Combined 2D / Curved (conditional on non-abstention)** | **Non-abstaining Track 2.2 evaluations only** | **72 evaluated** | `[-10.94 .. -0.346]` | `[0.004 .. 0.627]` | **71 / 72** | **98.6% conditional** `[92.50%, 99.96%]` |
+| **Combined 2D / Curved (all attempts w/ upstream `face_in_ir`)** | **All 90 attempts incl. 14 BRIO `face_in_ir` rejections and 4 abstentions** | **90 attempts** | `[-10.94 .. -0.346]` | `[0.004 .. 0.627]` | **85 / 90** | **94.4% overall** `[87.51%, 98.17%]` |
+| AxonData IR (`04_3D`) | 3D paper mask with live actor's real nose | 20 | `[-10.91 .. -0.061]` | `[0.008 .. 0.974]` | 5 / 20 | 25.0% caught `[8.66%, 49.10%]` (documented residual risk) |
 
 ### 2.2 SecureDark IR-Only Live Baseline
 

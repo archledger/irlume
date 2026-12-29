@@ -35,8 +35,10 @@ sidewalls, and malar cheeks) or collapses onto a smooth 2D quadratic surface
 typical of flat and curved prints.
 
 Five-camera qualification across 568 evaluated live frames (278 distinct human
-subjects across 4 active-IR cameras) and 72 flat/tilted/curved/on-actor 2D
-spoof frames (3 active-IR cameras) established four implementation requirements:
+subjects across 4 active-IR cameras) and 90 flat/tilted/curved/on-actor 2D
+spoof attempts across 3 active-IR cameras (76 Track 2.2-eligible after 14
+upstream Logitech BRIO `face_in_ir` rejections: 72 non-abstaining evaluations
+and 4 fail-neutral abstentions) established four implementation requirements:
 
 1. **Non-linear 8-bit UVC IR response:** Treating 8-bit UVC IR streams as
    linear shifted median live `delta_r2_quad` from `+0.291` to `-0.432`
@@ -55,8 +57,12 @@ spoof frames (3 active-IR cameras) established four implementation requirements:
    Huber loss ratio high (`>= 0.439`). Requiring joint agreement
    (`delta_r2_quad < -0.45 && huber_loss_ratio_quad_over_3d < 0.42`) cuts
    multi-subject live BPCER from `2.82%` (`16/568`) to `0.18%` (`1/568`,
-   95% CI `[0.00%, 0.98%]`) while catching `71/72` (`98.6%`) of 2D/curved
-   spoofs.
+   95% CI `[0.00%, 0.98%]`) while catching `71/76` (`93.4%`, 95% CI
+   `[85.31%, 97.83%]`) of all Track 2.2-eligible 2D/curved spoof attempts
+   (counting the 4 fail-neutral abstentions as uncaught; `71/72 = 98.6%`, 95%
+   CI `[92.50%, 99.96%]` conditional on non-abstention; `85/90 = 94.4%`, 95% CI
+   `[87.51%, 98.17%]` overall when including the 14 upstream BRIO `face_in_ir`
+   rejections).
 4. **Device-accurate ISP saturation ceiling:** On fd-bound Logitech BRIO
    (`046d:085e`) `Grey8` streams, the ISP clamps clipped highlights around
    `250` rather than `255`, masking `9/10` close-range washout frames as `0%`
@@ -157,13 +163,17 @@ Inside `irlume_vision::photometry::evaluate_mesh_photometry`:
   by default whenever `irlume_common::config::phase2_photometry_enabled()` is
   true.
 
-### 5. Single shared zero-downtime rollback valve
+### 5. Single shared rollback valve
 
 Define `irlume_common::config::phase2_photometry_enabled() -> bool` once in
 `irlume-common` and consume it in both `irlume-camera` and `irlume-auth`.
-Default is ON. Setting `IRLUME_PHASE2_PHOTOMETRY=0` (or `false`/`no`/`off`)
-immediately disables both the Track 2.2 deny gate and default-on strobe burst
-retention with zero restarts of enrollment or schema state.
+Default is ON. To disable both the Track 2.2 deny gate and default-on strobe
+burst retention on `irlumed`, add `Environment=IRLUME_PHASE2_PHOTOMETRY=0` (or
+`false`/`no`/`off`) in a systemd service override (`sudo systemctl edit irlumed`),
+reload systemd configuration if edited outside `systemctl edit`
+(`sudo systemctl daemon-reload`), and restart `irlumed`
+(`sudo systemctl restart irlumed`) so the running daemon picks up the updated
+environment. Rollback requires no enrollment, template, or schema changes.
 
 ### 6. Explicit deferrals
 
@@ -224,5 +234,7 @@ The following Phase 2 items remain inactive and unchanged:
   (case 5 for Track 2.2 dark spoof denial).
 - Offline qualification harnesses: `phase2_ablation --gate all` (5/5 gates pass)
   and `phase2_hw_replay` on both 2026-12-28 hardware bundles (`0/78` live false
-  denies, `9/9` UX5406S vinyl catch, `2/3` BRIO vinyl catch after `14/20`
-  `face_in_ir` rejections and `3/20` abstentions).
+  denies, `9/10` UX5406S vinyl catch with `1` fail-neutral abstention and `9/9`
+  conditional on non-abstention, `2/6` Track 2.2 BRIO vinyl catch after `14/20`
+  `face_in_ir` rejections with `3` abstentions and `2/3` conditional on
+  non-abstention, `16/20` combined BRIO catch).

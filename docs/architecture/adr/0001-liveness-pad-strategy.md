@@ -215,13 +215,19 @@ curved surfaces only when squared-error and robust Huber fits jointly agree
 every abstention strictly fail-neutral.
 
 Across 5 independent active-IR cameras (568 evaluated live frames across 278
-humans and 72 flat/tilted/curved/on-actor 2D spoofs; see
+humans and 90 flat/tilted/curved/on-actor 2D spoof attempts, of which 76
+reached Track 2.2 after 14 upstream BRIO `face_in_ir` rejections: 72
+non-abstaining evaluations and 4 fail-neutral abstentions; see
 [`2026-12-29-phase2b-photometry-qualification.md`](../../pad-results/2026-12-29-phase2b-photometry-qualification.md)),
 the unified gate achieved `1/568` (`0.18%` BPCER, 95% CI `[0.00%, 0.98%]`)
-while catching `71/72` (`98.6%`) of 2D/curved prints (including `9/9` on ASUS
-UX5406S vinyl and `16/20` combined with `14/20` `face_in_ir` on Logitech BRIO
-vinyl, with `3/20` abstained fail-neutral), with instant rollback via
-`IRLUME_PHASE2_PHOTOMETRY=0`.
+while catching `71/76` (`93.4%`, 95% CI `[85.31%, 97.83%]`) of all Track
+2.2-eligible 2D/curved prints (counting the 4 fail-neutral abstentions as
+uncaught: `9/10` on ASUS UX5406S vinyl with `1` abstention and `2/6` on
+Logitech BRIO vinyl with `3` abstentions; `71/72 = 98.6%`, 95% CI
+`[92.50%, 99.96%]` conditional on non-abstention; `85/90 = 94.4%`, 95% CI
+`[87.51%, 98.17%]` overall when including the 14 upstream BRIO `face_in_ir`
+rejections). Rollback uses `IRLUME_PHASE2_PHOTOMETRY=0` via a systemd override
+and `irlumed` restart, with no enrollment or schema changes.
 
 **Retained residual risks:** 3D physical masks (including 3D cutouts with a
 live actor's nose protruding, caught at only `5/20 = 25.0%`), extreme direct

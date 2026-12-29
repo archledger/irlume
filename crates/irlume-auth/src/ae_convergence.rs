@@ -378,6 +378,7 @@ mod tests {
             sequential_pair: false,
             split_pair: false,
             paired_landmarks: None,
+            ofiq_quality: None,
         };
         assert_eq!(
             SampleFaceBrightness::from_assessment(&a),

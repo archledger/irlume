@@ -223,6 +223,7 @@ fn sample_overlap_enrollment(
         scans: vec![sample_overlap_scan(embed_space, ir_space)],
         ir_calib: None,
         ir_calibs: Default::default(),
+        ir_calibs_v2: Default::default(),
     });
     enr
 }

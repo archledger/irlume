@@ -1280,6 +1280,7 @@ mod tests {
                     scans: vec![scan(0.1, true), scan(0.12, true), scan(0.14, true)],
                     ir_calib: None,
                     ir_calibs: Default::default(),
+                    ir_calibs_v2: Default::default(),
                 }],
                 camera_binding: Some(CameraBinding::Ordinary {
                     rgb: Some(RGB_P.into()),

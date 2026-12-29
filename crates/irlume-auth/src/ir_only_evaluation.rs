@@ -597,6 +597,7 @@ mod tests {
                 ambient_lit: None,
                 generation: None,
             }],
+            ir_calibs_v2: Default::default(),
         });
         (signals, enr, probe)
     }

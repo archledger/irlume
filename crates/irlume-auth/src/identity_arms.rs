@@ -549,6 +549,7 @@ fn enrollment(dim: usize) -> irlume_core::storage::Enrollment {
             scans,
             ir_calib: None,
             ir_calibs,
+            ir_calibs_v2: Default::default(),
         });
     }
     enrollment

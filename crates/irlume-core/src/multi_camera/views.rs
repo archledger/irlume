@@ -184,6 +184,7 @@ impl CameraGroupView {
                     scans: view.scans.clone(),
                     ir_calib: None,
                     ir_calibs: view.ir_calibs.clone(),
+                    ir_calibs_v2: Default::default(),
                 })
                 .collect(),
             camera_binding: Some(self.pair.clone()),
@@ -349,6 +350,7 @@ mod tests {
                 ],
                 ir_calib: None,
                 ir_calibs: Default::default(),
+                ir_calibs_v2: Default::default(),
             }],
             ..Enrollment::default()
         };

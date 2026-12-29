@@ -77,6 +77,7 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         split_pair: false,
         paired_landmarks: None,
         high_backlighting: false,
+        ofiq_quality: None,
     }
 }
 
@@ -449,6 +450,7 @@ pub fn managed_pair(
                             score: 1.0,
                             landmarks: crate::align::ARCFACE_REF_112,
                         },
+                        rescue_mesh: None,
                     };
                     let evidence = crate::DeferredAssessment {
                         assessment: a,

@@ -139,6 +139,11 @@ pub struct Engine {
     /// Optional MediaPipe FaceMesh: dense landmarks used to refine a BlazeFace
     /// rescue box into alignment points. Loaded iff the model file is present.
     mesh: Option<irlume_vision::FaceMesh>,
+    /// In-memory dense landmarks captured when BlazeFace rescue runs on RGB,
+    /// consumed immediately by `assess_pair_with_guidance` for the matching
+    /// frame dimensions and exact face box so OFIQ/PnP reuses them without a
+    /// second `FaceMesh` inference.
+    last_rgb_rescue_mesh: Option<RescueMeshCache>,
     /// Optional BlazeFace short-range RESCUE detector: runs only when YuNet
     /// finds no face (saturated outdoor backgrounds; 2026-07-15 bench: 96.9%
     /// vs YuNet's 76.9% on the sunlight walking bursts). Needs `mesh` to
@@ -391,6 +396,64 @@ pub struct Assessment {
     /// `AttemptSituation::HighBacklighting` on `OutcomeKind::Uncertain`;
     /// never gates, scores, or fires on spoof/mismatch verdicts.
     pub(crate) high_backlighting: bool,
+    /// Standardized MIT BSI OFIQ deterministic quality covariates and optional
+    /// 3D head pose computed strictly in memory on materialized Live RGB
+    /// frames. Never serialized, never logged with biometric data, and never
+    /// gates any authentication or enrollment decision.
+    pub ofiq_quality: Option<irlume_vision::quality::OfiqQualityMetrics>,
+}
+
+struct RescueDetection {
+    det: Detection,
+    ambiguous: bool,
+    mesh_landmarks: Vec<(f32, f32)>,
+}
+
+struct RescueMeshCache {
+    width: u32,
+    height: u32,
+    bbox: [f32; 4],
+    landmarks: Vec<(f32, f32)>,
+}
+
+impl RescueMeshCache {
+    fn matches(&self, width: u32, height: u32, bbox: [f32; 4]) -> bool {
+        self.width == width
+            && self.height == height
+            && self.bbox.map(f32::to_bits) == bbox.map(f32::to_bits)
+    }
+}
+
+fn format_ofiq_telemetry_log(
+    metrics: &irlume_vision::quality::OfiqQualityMetrics,
+    mesh_src: &str,
+) -> String {
+    let pose = match metrics.pose_3d {
+        Some(p) => format!(
+            "yaw={:.1} pitch={:.1} roll={:.1} reproj={:.2} pose_q={}/{}/{}",
+            p.yaw_deg,
+            p.pitch_deg,
+            p.roll_deg,
+            p.reproj_rms_px,
+            p.ofiq_pose_q.yaw_q,
+            p.ofiq_pose_q.pitch_q,
+            p.ofiq_pose_q.roll_q,
+        ),
+        None => "pose=n/a".into(),
+    };
+    format!(
+        "ofiq(rgb): src={mesh_src} lum_q={} lum_var_q={} under_q={} over_q={} unif_q={} dyn_q={} sharp_k1={:.1} sharp_k3={:.1} sharp_k5={:.1} sobel={:.1} {pose}",
+        metrics.luminance_mean_q,
+        metrics.luminance_var_q,
+        metrics.under_exposure_q,
+        metrics.over_exposure_q,
+        metrics.illumination_uniformity_q,
+        metrics.dynamic_range_q,
+        metrics.sharpness_lap_k1_mean,
+        metrics.sharpness_lap_k3_mean,
+        metrics.sharpness_lap_k5_mean,
+        metrics.sharpness_sobel_mean,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -440,6 +503,7 @@ struct IdentityImage {
     width: u32,
     height: u32,
     face: Detection,
+    rescue_mesh: Option<Vec<(f32, f32)>>,
 }
 
 type PairIdentity = (Option<IdentityImage>, Option<IdentityImage>);
@@ -2857,6 +2921,7 @@ mod adapter_match_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         enr
     }
@@ -6191,6 +6256,7 @@ impl Engine {
             embed_space,
             rgb_threshold: irlume_core::RGB_MATCH_THRESHOLD,
             mesh: None,
+            last_rgb_rescue_mesh: None,
             blaze: None,
             vit_pad: None,
             vit_scores: Vec::new(),
@@ -7108,16 +7174,17 @@ impl Engine {
     /// 0.087 NME vs YuNet's 0.053; never align from its own keypoints).
     /// Returns a Detection shaped exactly like YuNet's, or None when either
     /// optional model is absent or no face clears the threshold.
+    #[cfg(test)]
     fn rescue_detect(&mut self, view: &align::RgbView<'_>, tag: &str) -> Option<Detection> {
         self.rescue_detect_with_ambiguity(view, tag)
-            .map(|(det, _)| det)
+            .map(|rescued| rescued.det)
     }
 
     fn rescue_detect_with_ambiguity(
         &mut self,
         view: &align::RgbView<'_>,
         tag: &str,
-    ) -> Option<(Detection, bool)> {
+    ) -> Option<RescueDetection> {
         let blaze = self.blaze.as_mut()?;
         let mesh = self.mesh.as_mut()?;
         let (bbox, score, ambiguous) = blaze.detect_top_with_ambiguity(view).ok().flatten()?;
@@ -7145,14 +7212,91 @@ impl Engine {
         irlume_common::dlog!(
             "detect({tag}): blaze rescue fired (score {score:.2}, ambiguous={ambiguous})"
         );
-        Some((
-            Detection {
+        Some(RescueDetection {
+            det: Detection {
                 bbox,
                 score,
                 landmarks: [le, re, lm[1], ml, mr],
             },
             ambiguous,
-        ))
+            mesh_landmarks: lm,
+        })
+    }
+
+    /// Whether `assessment` is eligible for single-call RGB OFIQ/`Pose3D`
+    /// telemetry: no active authentication or identification request deadline,
+    /// strictly `Verdict::Live` with a finite settled RGB PAD score
+    /// (`self.vit_scores.len() >= VIT_PAD_VOTE_N`). Matches
+    /// [`Self::qualify_rgb_pad_evidence`] so PAD-pending samples (`0..3`),
+    /// `Unavailable`, `InferenceFailed`, `Pending`, `NotApplicable`,
+    /// non-finite scores, and deadline-bound authentication/identification
+    /// requests never invoke optional OFIQ/`FaceMesh` telemetry.
+    fn rgb_ofiq_eligible(&self, assessment: &Assessment) -> bool {
+        self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
+            && assessment.verdict == Verdict::Live
+            && matches!(assessment.rgb_pad, PadEvidence::Score(p) if p.is_finite())
+            && self.vit_scores.len() >= VIT_PAD_VOTE_N
+    }
+
+    /// Compute strictly in-memory MIT BSI OFIQ quality covariates and optional
+    /// `oDLT+LOST` 3D head pose on a materialized RGB frame. Returns `None`
+    /// immediately when an authentication or identification deadline is active
+    /// so optional telemetry can never consume request budget or trigger
+    /// `DeadlineExpired`. Otherwise reuses `rescue_mesh` when BlazeFace rescue
+    /// already ran `FaceMesh`, or invokes `self.mesh` at most once when the
+    /// box is valid, falling back to the canonical 5-point masks when
+    /// unavailable or rejected.
+    fn compute_rgb_ofiq_telemetry(
+        &mut self,
+        view: &align::RgbView<'_>,
+        det: &Detection,
+        rescue_mesh: Option<&[(f32, f32)]>,
+    ) -> Option<irlume_vision::quality::OfiqQualityMetrics> {
+        if self.authentication_deadline.is_some() || self.identification_control.is_some() {
+            return None;
+        }
+        let mut owned_mesh = None;
+        let mesh_src = if let Some(lm) = rescue_mesh {
+            if lm.len() >= irlume_vision::MESH_N {
+                "rescue"
+            } else {
+                "5pt"
+            }
+        } else if let Some(mesh) = self.mesh.as_mut() {
+            if irlume_vision::mesh_box_valid(&det.bbox, view.width, view.height).is_ok() {
+                owned_mesh = mesh.landmarks(view, &det.bbox, 0.25).ok();
+                if owned_mesh
+                    .as_deref()
+                    .is_some_and(|lm| lm.len() >= irlume_vision::MESH_N)
+                {
+                    "mesh"
+                } else {
+                    "5pt"
+                }
+            } else {
+                "5pt"
+            }
+        } else {
+            "5pt"
+        };
+        let mesh_lm: Option<&[(f32, f32)]> = rescue_mesh.or(owned_mesh.as_deref());
+        let pose_3d = mesh_lm
+            .and_then(|lm| irlume_vision::pnp::solve_odlt_lost(lm, view.width, view.height, None));
+        let metrics = irlume_vision::quality::measure_ofiq_quality(
+            view.data,
+            view.width,
+            view.height,
+            3,
+            &det.landmarks,
+            mesh_lm,
+            pose_3d,
+        )?;
+        if irlume_common::dbglog::on() {
+            let line = format_ofiq_telemetry_log(&metrics, mesh_src);
+            irlume_common::dlog!("{line}");
+        }
+        Some(metrics)
     }
 
     pub fn has_mesh(&self) -> bool {
@@ -7672,14 +7816,21 @@ impl Engine {
                     width: image.width,
                     height: image.height,
                 };
-                Some(
-                    self.emb
-                        .embed_tta(&align::align_to_arcface(&view, &image.face.landmarks)?)?,
-                )
+                let emb = self
+                    .emb
+                    .embed_tta(&align::align_to_arcface(&view, &image.face.landmarks)?)?;
+                self.check_request_active()?;
+                if self.rgb_ofiq_eligible(&assessment) {
+                    assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
+                        &view,
+                        &image.face,
+                        image.rescue_mesh.as_deref(),
+                    );
+                }
+                Some(emb)
             }
             None => None,
         };
-        self.check_request_active()?;
         assessment.embedding = embedding;
         Ok(assessment)
     }
@@ -7869,6 +8020,7 @@ impl Engine {
             split_pair: false,
             paired_landmarks: None,
             high_backlighting,
+            ofiq_quality: None,
         };
         Ok(DeferredAssessment {
             assessment,
@@ -7878,6 +8030,7 @@ impl Engine {
                     width: rgb_width,
                     height: rgb_height,
                     face,
+                    rescue_mesh: None,
                 }),
                 None,
             ),
@@ -8869,8 +9022,17 @@ impl Engine {
             rgb_faces.len(),
             rgb_top.as_ref().map(|f| f.score).unwrap_or(0.0)
         );
+        self.last_rgb_rescue_mesh = None;
         if rgb_top.is_none() {
-            rgb_top = self.rescue_detect(rgb, "rgb");
+            if let Some(rescued) = self.rescue_detect_with_ambiguity(rgb, "rgb") {
+                self.last_rgb_rescue_mesh = Some(RescueMeshCache {
+                    width: rgb.width,
+                    height: rgb.height,
+                    bbox: rescued.det.bbox,
+                    landmarks: rescued.mesh_landmarks,
+                });
+                rgb_top = Some(rescued.det);
+            }
         }
 
         self.check_request_active()?;
@@ -8926,6 +9088,11 @@ impl Engine {
                 (rgb, ir, stats, false)
             }
         };
+        let mut rgb_rescue_mesh = self.last_rgb_rescue_mesh.take().filter(|cache| {
+            rgb_top
+                .as_ref()
+                .is_some_and(|det| cache.matches(rgb.width, rgb.height, det.bbox))
+        });
         let sequential = sequential || split_pair;
         let control = self.capture_control();
         // The pairing budget is schedule-aware: concurrent captures overlap,
@@ -9007,9 +9174,9 @@ impl Engine {
                 width: ir.width,
                 height: ir.height,
             };
-            if let Some((det, ambiguous)) = self.rescue_detect_with_ambiguity(&iv, "ir") {
-                ir_top = Some(det);
-                ir_rescue_ambiguous = ambiguous;
+            if let Some(rescued) = self.rescue_detect_with_ambiguity(&iv, "ir") {
+                ir_top = Some(rescued.det);
+                ir_rescue_ambiguous = rescued.ambiguous;
                 ir_rescued = true;
             }
         }
@@ -9094,6 +9261,7 @@ impl Engine {
                 heal_started.elapsed().as_millis(),
             );
             rgb_recaptured = true;
+            rgb_rescue_mesh = None;
             rgb_faces = self.det.detect(&align::RgbView {
                 data: &rgb.data,
                 width: rgb.width,
@@ -9226,6 +9394,7 @@ impl Engine {
                     split_pair,
                     paired_landmarks: None,
                     high_backlighting: false,
+                    ofiq_quality: None,
                 }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None });
             }
         };
@@ -9703,6 +9872,7 @@ impl Engine {
                 sensor_transforms,
             ),
             high_backlighting,
+            ofiq_quality: None,
         };
         if split_pair {
             operation.lease().validate().map_err(lease_unavailable)?;
@@ -9710,17 +9880,24 @@ impl Engine {
         Ok(DeferredAssessment {
             assessment,
             identity: (
-                rgb_top.map(|face| IdentityImage {
-                    data: rgb.data,
-                    width: rgb.width,
-                    height: rgb.height,
-                    face,
+                rgb_top.map(|face| {
+                    let rescue_mesh = rgb_rescue_mesh
+                        .filter(|cache| cache.matches(rgb.width, rgb.height, face.bbox))
+                        .map(|cache| cache.landmarks);
+                    IdentityImage {
+                        data: rgb.data,
+                        width: rgb.width,
+                        height: rgb.height,
+                        face,
+                        rescue_mesh,
+                    }
                 }),
                 ir_top.map(|face| IdentityImage {
                     data: ir_grey_rgb,
                     width: ir.width,
                     height: ir.height,
                     face,
+                    rescue_mesh: None,
                 }),
             ),
             ir_washout_roi,
@@ -9746,7 +9923,7 @@ impl Engine {
             ..
         } = evidence;
         self.check_request_active()?;
-        match (rgb, ir) {
+        let rgb_for_ofiq = match (rgb, ir) {
             (Some(rgb_image), Some(ir_image)) => {
                 let started = std::time::Instant::now();
                 let rgb_view = align::RgbView {
@@ -9774,10 +9951,11 @@ impl Engine {
                     "[assessment-stage] embeddings: pair={}ms",
                     started.elapsed().as_millis()
                 );
+                Some(rgb_image)
             }
             (rgb, ir) => {
                 let started = std::time::Instant::now();
-                assessment.embedding = match rgb {
+                let (rgb_emb, rgb_for_ofiq) = match rgb {
                     Some(image) => {
                         let view = align::RgbView {
                             data: &image.data,
@@ -9785,10 +9963,11 @@ impl Engine {
                             height: image.height,
                         };
                         let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
-                        Some(self.emb.embed_tta(&chip)?)
+                        (Some(self.emb.embed_tta(&chip)?), Some(image))
                     }
-                    None => None,
+                    None => (None, None),
                 };
+                assessment.embedding = rgb_emb;
                 self.check_request_active()?;
                 let rgb_embedding_ms = started.elapsed().as_millis();
                 let started = std::time::Instant::now();
@@ -9812,6 +9991,22 @@ impl Engine {
                 irlume_common::dlog!(
                     "[assessment-stage] embeddings: rgb={rgb_embedding_ms}ms ir={}ms",
                     started.elapsed().as_millis()
+                );
+                rgb_for_ofiq
+            }
+        };
+        if self.rgb_ofiq_eligible(&assessment) {
+            if let Some(rgb_image) = rgb_for_ofiq {
+                self.check_request_active()?;
+                let rgb_view = align::RgbView {
+                    data: &rgb_image.data,
+                    width: rgb_image.width,
+                    height: rgb_image.height,
+                };
+                assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
+                    &rgb_view,
+                    &rgb_image.face,
+                    rgb_image.rescue_mesh.as_deref(),
                 );
             }
         }
@@ -11976,6 +12171,20 @@ impl Engine {
                                 let mut assessment = evidence.assessment;
                                 assessment.embedding = Some(rgb_emb);
                                 assessment.ir_embedding = Some(ir_emb);
+                                if self.rgb_ofiq_eligible(&assessment) {
+                                    if let Some(rgb_image) = evidence.identity.0 {
+                                        let rgb_view = align::RgbView {
+                                            data: &rgb_image.data,
+                                            width: rgb_image.width,
+                                            height: rgb_image.height,
+                                        };
+                                        assessment.ofiq_quality = self.compute_rgb_ofiq_telemetry(
+                                            &rgb_view,
+                                            &rgb_image.face,
+                                            rgb_image.rescue_mesh.as_deref(),
+                                        );
+                                    }
+                                }
                                 return Ok(PreparedPairAuthentication::Ready(Box::new(assessment)));
                             }
                             Err(err) => {
@@ -13178,6 +13387,12 @@ impl Engine {
                     );
                     return Ok(None);
                 }
+                if irlume_common::dbglog::on() {
+                    if let Some(ref ofiq) = a.ofiq_quality {
+                        let line = format_ofiq_telemetry_log(ofiq, "saved");
+                        irlume_common::dlog!("[enroll] {line}");
+                    }
+                }
                 return Ok(Some(CapturedScan {
                     rgb: e.to_vec(),
                     ir: a.ir_embedding,
@@ -13946,6 +14161,7 @@ impl Engine {
             ir_calibs: Default::default(),
             name: name.clone(),
             scans: Vec::new(),
+            ir_calibs_v2: Default::default(),
         };
         let mut ambient_lit = 0usize;
         // One capture session, one date (ADR-0030 §2); an added camera's
@@ -14156,6 +14372,7 @@ impl Engine {
         self.primary_attempt = None;
         self.active_registration = None;
         self.last_sample_brightness = None;
+        self.last_rgb_rescue_mesh = None;
         // The request's template key starts empty (ADR-0025 §3): the load
         // that follows adopts this request's key, never a previous one's.
         self.request_key().clear();
@@ -16704,6 +16921,7 @@ mod tests {
                 scans,
                 ir_calib: calib,
                 ir_calibs: Default::default(),
+                ir_calibs_v2: Default::default(),
             },
             probe,
         )
@@ -17755,12 +17973,14 @@ mod tests {
                     ir_calibs: Default::default(),
                     name: "Face Profile 1".into(),
                     scans: vec![scan(face1.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     name: "Face Profile 2".into(),
                     scans: vec![scan(face2.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
         };
@@ -18312,6 +18532,7 @@ mod tests {
             scans: Vec::new(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         profile.scans.extend(
             (0..irlume_core::storage::MAX_SCANS_PER_PROFILE).map(|i| FaceScan {
@@ -18357,12 +18578,14 @@ mod tests {
                     ir_calibs: Default::default(),
                     name: "Mine".into(),
                     scans: vec![scan(mine.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
                 FaceProfile {
                     ir_calib: None,
                     ir_calibs: Default::default(),
                     name: "Theirs".into(),
                     scans: vec![scan(theirs.clone())],
+                    ir_calibs_v2: Default::default(),
                 },
             ],
             ..Default::default()
@@ -18425,6 +18648,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans: vec![scan(b)],
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -18454,6 +18678,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans: vec![foreign],
+                ir_calibs_v2: Default::default(),
             }],
             ..Default::default()
         };
@@ -18509,6 +18734,7 @@ mod tests {
                 ir_calibs: Default::default(),
                 name: "P1".into(),
                 scans,
+                ir_calibs_v2: Default::default(),
             });
             enr
         };
@@ -18585,6 +18811,7 @@ mod tests {
             ir_calibs: Default::default(),
             name: "P2".into(),
             scans: vec![ir_scan(face2.clone(), Some("adapter:deadbeef0123"))],
+            ir_calibs_v2: Default::default(),
         });
         let err = enroll_merge_target(
             &enr,
@@ -18884,6 +19111,7 @@ mod tests {
                 ambient_lit: None,
                 generation: None,
             }],
+            ir_calibs_v2: Default::default(),
         };
         let mut enr = Enrollment::new("u");
         enr.profiles.push(mk_prof("A", &a));
@@ -20284,6 +20512,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let a = Assessment {
             verdict: if deny { Verdict::Spoof } else { Verdict::Live },
@@ -20314,6 +20543,7 @@ mod engine_tests {
             split_pair: false,
             paired_landmarks: None,
             high_backlighting: false,
+            ofiq_quality: None,
         };
         (enr, a)
     }
@@ -20715,6 +20945,7 @@ mod engine_tests {
             scans: vec![scan512(seed, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e
     }
@@ -22037,6 +22268,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut prof);
         let calib = prof.ir_calib.as_ref().expect("calibration fitted");
@@ -22052,6 +22284,7 @@ mod engine_tests {
                     ..scan512(i, true, Some("raw"))
                 })
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut bad);
         assert!(bad.ir_calib.is_none());
@@ -22063,6 +22296,7 @@ mod engine_tests {
             scans: (0..5)
                 .map(|i| scan512(i, true, Some("adapter:deadbeef0123")))
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign);
         assert!(foreign.ir_calib.is_none());
@@ -22078,6 +22312,7 @@ mod engine_tests {
                     ..scan512(i, true, Some("raw"))
                 })
                 .collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut foreign_rec);
         assert!(foreign_rec.ir_calib.is_none());
@@ -22116,6 +22351,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut fresh);
         assert!(fresh.ir_calib.is_none(), "adapter mode must not fit anew");
@@ -22157,6 +22393,7 @@ mod engine_tests {
             ir_calib: None,
             ir_calibs: Default::default(),
             scans: (0..5).map(|i| scan512(i, true, Some("raw"))).collect(),
+            ir_calibs_v2: Default::default(),
         };
         s.engine.refit_profile_calib(&mut prof);
         let shipped_pairs = prof
@@ -22414,6 +22651,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let o = s.engine.authenticate("irlume-test-empty", None).unwrap();
@@ -22427,6 +22665,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e.camera_binding = Some(CameraBinding::Ordinary {
             rgb: Some("dead:beef".into()),
@@ -22451,6 +22690,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut legacy = serde_json::to_value(&e).unwrap();
         legacy
@@ -22479,6 +22719,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s.engine.authenticate("irlume-test-cam", None).unwrap_err();
@@ -22512,6 +22753,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let sink = StageSink::default();
@@ -22662,6 +22904,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let unseals = std::sync::Arc::new(AtomicUsize::new(0));
@@ -22772,6 +23015,7 @@ mod engine_tests {
             scans: vec![],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let loaded = StageSink::default();
@@ -23012,6 +23256,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -23064,6 +23309,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &old);
         let path = dir.join("replacement-test.json");
@@ -23109,6 +23355,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Accept(std::cell::Cell<usize>);
         impl super::EnrollmentObserver for Accept {
@@ -23360,6 +23607,7 @@ mod engine_tests {
             ],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         };
         let cov = profile.coverage_in(space);
         assert_eq!(
@@ -23392,6 +23640,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Decline;
         impl super::EnrollmentObserver for Decline {
@@ -23449,6 +23698,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         struct Decline(std::cell::Cell<usize>);
         impl super::EnrollmentObserver for Decline {
@@ -23594,6 +23844,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &old);
         let path = dir.join("candidate-test.json");
@@ -24020,6 +24271,7 @@ mod engine_tests {
             split_pair: false,
             paired_landmarks: None,
             high_backlighting: true,
+            ofiq_quality: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
         assert_eq!(facts.rgb_face, Some((0.25, 0.75)));
@@ -24086,6 +24338,7 @@ mod engine_tests {
                 split_pair: false,
                 paired_landmarks: None,
                 high_backlighting: false,
+                ofiq_quality: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
         };
@@ -24309,6 +24562,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -24374,6 +24628,7 @@ mod engine_tests {
             scans: vec![scan512(1, false, None)],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let primary_before = std::fs::read(dir.join("irlume-test-add.json")).unwrap();
@@ -24393,6 +24648,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s.engine.add_scan("irlume-test-full", "P1", 1).unwrap_err();
@@ -24413,6 +24669,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let err = s
@@ -24452,6 +24709,564 @@ mod engine_tests {
         let mesh = s.engine.mesh.take();
         assert!(s.engine.rescue_detect(&view, "test").is_none());
         s.engine.mesh = mesh;
+    }
+
+    fn synthetic_ofiq_rgb(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let checker = ((x / 4 + y / 4) % 2) * 32;
+                let grad = x * 110 / w.max(1) + y * 90 / h.max(1);
+                let v = (24 + grad + checker).min(240) as u8;
+                buf.extend_from_slice(&[v, v.saturating_sub(6), v.saturating_add(4).min(245)]);
+            }
+        }
+        buf
+    }
+
+    fn synthetic_frontal_mesh(w: u32, h: u32) -> Vec<(f32, f32)> {
+        let k = irlume_vision::pnp::CameraIntrinsics::default_for_frame(w, h)
+            .expect("non-zero frame dims");
+        let mut lm = vec![(k.cx as f32, k.cy as f32); irlume_vision::MESH_N];
+        for &(id, [xw, yw, zw], _) in &irlume_vision::pnp::RIGID_SKULL_BASIS {
+            let zc = zw + 50.0;
+            let u = k.fx * (xw / zc) + k.cx;
+            let v = k.fy * (yw / zc) + k.cy;
+            lm[usize::from(id)] = (u as f32, v as f32);
+        }
+        lm
+    }
+
+    #[test]
+    fn compute_rgb_ofiq_telemetry_succeeds_without_mesh_using_5pt_fallback() {
+        struct RestoreMesh<'a> {
+            engine: &'a mut Engine,
+            mesh: Option<irlume_vision::FaceMesh>,
+        }
+        impl Drop for RestoreMesh<'_> {
+            fn drop(&mut self) {
+                self.engine.mesh = self.mesh.take();
+            }
+        }
+        let _g = env_guard();
+        let mut s = shared();
+        let saved = s.engine.mesh.take();
+        let guard = RestoreMesh {
+            engine: &mut s.engine,
+            mesh: saved,
+        };
+        let (w, h) = (112u32, 112u32);
+        let rgb = synthetic_ofiq_rgb(w, h);
+        let view = align::RgbView {
+            data: &rgb,
+            width: w,
+            height: h,
+        };
+        let det = Detection {
+            bbox: [0.0, 0.0, 111.0, 111.0],
+            score: 0.9,
+            landmarks: align::ARCFACE_REF_112,
+        };
+
+        let jout_before = irlume_common::journal_out::emitted_lines();
+        let q = guard
+            .engine
+            .compute_rgb_ofiq_telemetry(&view, &det, None)
+            .expect("5pt fallback OFIQ telemetry must succeed without mesh");
+        assert_eq!(
+            irlume_common::journal_out::emitted_lines() - jout_before,
+            u64::from(irlume_common::dbglog::on())
+        );
+        assert!(q.pose_3d.is_none());
+        for score in [
+            q.luminance_mean_q,
+            q.luminance_var_q,
+            q.under_exposure_q,
+            q.over_exposure_q,
+            q.dynamic_range_q,
+            q.illumination_uniformity_q,
+        ] {
+            assert!(score <= 100);
+        }
+        for raw in [
+            q.luminance_mean_raw,
+            q.luminance_var_raw,
+            q.under_exposure_frac,
+            q.over_exposure_frac,
+            q.dynamic_range_bits,
+            q.illumination_uniformity_raw,
+            q.sharpness_lap_k1_mean,
+            q.sharpness_lap_k3_mean,
+            q.sharpness_lap_k5_mean,
+            q.sharpness_sobel_mean,
+        ] {
+            assert!(raw.is_finite());
+        }
+
+        // Passing rescue_mesh reuses the provided dense landmarks and solves
+        // Pose3D even when self.mesh is None (zero second FaceMesh inference).
+        let rescue_lm = synthetic_frontal_mesh(w, h);
+        let q_rescue = guard
+            .engine
+            .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
+            .expect("rescue_mesh OFIQ telemetry must succeed without self.mesh");
+        let pose = q_rescue
+            .pose_3d
+            .expect("valid rescue_mesh must produce pose_3d");
+        assert!(pose.yaw_deg.abs() < 2.0);
+        assert!(pose.pitch_deg.abs() < 2.0);
+        assert!(pose.roll_deg.abs() < 2.0);
+
+        let line = format_ofiq_telemetry_log(&q_rescue, "rescue");
+        assert!(line.starts_with("ofiq(rgb): src=rescue "), "{line}");
+        for expected in [
+            "lum_q=",
+            "lum_var_q=",
+            "under_q=",
+            "over_q=",
+            "unif_q=",
+            "dyn_q=",
+            "sharp_k1=",
+            "sharp_k3=",
+            "sharp_k5=",
+            "sobel=",
+            "yaw=",
+            "pitch=",
+            "roll=",
+            "reproj=",
+            "pose_q=",
+        ] {
+            assert!(line.contains(expected), "missing {expected} in: {line}");
+        }
+        for forbidden in ["embedding", "similarity", "cosine", "match", "score"] {
+            assert!(
+                !line.to_ascii_lowercase().contains(forbidden),
+                "unexpected {forbidden} in: {line}"
+            );
+        }
+        assert!(
+            line.len() < 256,
+            "telemetry line must stay compact and bounded: {}",
+            line.len()
+        );
+    }
+
+    #[test]
+    fn deferred_pad_samples_do_not_populate_ofiq_until_materialized() {
+        struct RestoreVit<'a> {
+            engine: &'a mut Engine,
+            scores: Vec<f32>,
+        }
+        impl Drop for RestoreVit<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.scores);
+            }
+        }
+        let _g = env_guard();
+        let mut s = shared();
+        let saved_vit = std::mem::take(&mut s.engine.vit_scores);
+        let guard = RestoreVit {
+            engine: &mut s.engine,
+            scores: saved_vit,
+        };
+        let (w, h) = (112u32, 112u32);
+        let rgb = synthetic_ofiq_rgb(w, h);
+        let now = std::time::Instant::now();
+        let captured = irlume_camera::CaptureWindow {
+            start: now,
+            end: now,
+        };
+        let deferred = guard
+            .engine
+            .assess_rgb_only_view_deferred_with_half(rgb.clone(), w, h, captured, None, &())
+            .expect("deferred RGB assessment");
+        assert!(
+            deferred.assessment.ofiq_quality.is_none(),
+            "deferred PAD-only assessment must not run OFIQ telemetry"
+        );
+
+        let make_identity = || IdentityImage {
+            data: rgb.clone(),
+            width: w,
+            height: h,
+            face: Detection {
+                bbox: [0.0, 0.0, 111.0, 111.0],
+                score: 0.9,
+                landmarks: align::ARCFACE_REF_112,
+            },
+            rescue_mesh: None,
+        };
+
+        // PAD-pending Live samples (vit_scores.len() < VIT_PAD_VOTE_N, i.e. 0..4)
+        // must skip FaceMesh/OFIQ telemetry completely.
+        for pending_len in [0, VIT_PAD_VOTE_N - 1] {
+            guard.engine.vit_scores = vec![0.2; pending_len];
+            let (_, mut pending_a) = pad_matching_fixture(0.2, false);
+            pending_a.embedding = None;
+            assert!(!guard.engine.rgb_ofiq_eligible(&pending_a));
+            let pending_out = guard
+                .engine
+                .materialize_pair_identity(
+                    DeferredAssessment {
+                        assessment: pending_a,
+                        identity: (Some(make_identity()), None),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    &(),
+                )
+                .expect("pending materialization");
+            assert!(
+                pending_out.ofiq_quality.is_none(),
+                "PAD-pending sample (len={pending_len}) must not populate ofiq_quality"
+            );
+        }
+
+        // Complete the 5-score window; non-score/non-finite/spoof cases must still skip OFIQ.
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
+        for bad_pad in [
+            PadEvidence::Unavailable,
+            PadEvidence::InferenceFailed,
+            PadEvidence::Pending,
+            PadEvidence::NotApplicable,
+            PadEvidence::Score(f32::NAN),
+        ] {
+            let (_, mut bad_a) = pad_matching_fixture(0.2, false);
+            bad_a.embedding = None;
+            bad_a.rgb_pad = bad_pad;
+            assert!(!guard.engine.rgb_ofiq_eligible(&bad_a));
+            let bad_out = guard
+                .engine
+                .materialize_pair_identity(
+                    DeferredAssessment {
+                        assessment: bad_a,
+                        identity: (Some(make_identity()), None),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    &(),
+                )
+                .expect("bad pad materialization");
+            assert!(
+                bad_out.ofiq_quality.is_none(),
+                "non-settled RGB PAD {bad_pad:?} must not populate ofiq_quality"
+            );
+        }
+
+        // Non-Live spoof refusal must skip OFIQ telemetry even with a full window.
+        let (_, mut spoof_a) = pad_matching_fixture(0.95, true);
+        spoof_a.embedding = None;
+        assert!(!guard.engine.rgb_ofiq_eligible(&spoof_a));
+        let spoof_out = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: spoof_a,
+                    identity: (Some(make_identity()), None),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                },
+                &(),
+            )
+            .expect("spoof materialization");
+        assert!(
+            spoof_out.ofiq_quality.is_none(),
+            "non-Live refusal must not populate ofiq_quality"
+        );
+
+        // Settled Live materialized RGB assessment (complete 5-score window and
+        // finite Score) populates ofiq_quality and emits privacy-bounded dlog!
+        // covariates only when debug logging is enabled.
+        let (_, mut live_a) = pad_matching_fixture(0.2, false);
+        live_a.embedding = None;
+        assert!(guard.engine.rgb_ofiq_eligible(&live_a));
+        let jout_before = irlume_common::journal_out::emitted_lines();
+        let mut live_out = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: live_a,
+                    identity: (Some(make_identity()), None),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                },
+                &(),
+            )
+            .expect("live materialization");
+        let q = live_out
+            .ofiq_quality
+            .expect("settled Live RGB assessment must populate ofiq_quality");
+        assert!(q.luminance_mean_q <= 100);
+        assert!(q.under_exposure_q <= 100);
+        assert!(q.over_exposure_q <= 100);
+        assert!(q.dynamic_range_q <= 100);
+        assert!(q.illumination_uniformity_q <= 100);
+        let line = format_ofiq_telemetry_log(&q, "mesh");
+        for forbidden in ["embedding", "similarity", "cosine", "match", "score"] {
+            assert!(
+                !line.to_ascii_lowercase().contains(forbidden),
+                "unexpected {forbidden} in: {line}"
+            );
+        }
+        let jout_delta = irlume_common::journal_out::emitted_lines() - jout_before;
+        if irlume_common::dbglog::on() {
+            assert!(
+                jout_delta >= 1,
+                "expected dlog! emission on live materialization"
+            );
+        } else {
+            assert_eq!(
+                jout_delta, 0,
+                "unexpected journal_out line with debug logging off"
+            );
+        }
+
+        // Saved enrollment scan emits one privacy-bounded [enroll] OFIQ line
+        // when debug logging is enabled, without retaining raw RGB frames.
+        live_out.rgb_sharpness = Some(ENROLL_MIN_LAPLACIAN_VAR);
+        let enroll_jout_before = irlume_common::journal_out::emitted_lines();
+        let saved_scan = guard
+            .engine
+            .enrollment_scan_observed(live_out, false, None, None)
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(saved_scan.is_some(), "settled sharp live scan must admit");
+        assert_eq!(
+            irlume_common::journal_out::emitted_lines() - enroll_jout_before,
+            u64::from(irlume_common::dbglog::on())
+        );
+        let saved_line = format_ofiq_telemetry_log(&q, "saved");
+        assert!(saved_line.starts_with("ofiq(rgb): src=saved "));
+        for forbidden in ["embedding", "similarity", "cosine", "match", "score"] {
+            assert!(
+                !saved_line.to_ascii_lowercase().contains(forbidden),
+                "unexpected {forbidden} in: {saved_line}"
+            );
+        }
+
+        // Framing guide (position_report) and deferred RGB assessment must
+        // never invoke compute_rgb_ofiq_telemetry or mesh.landmarks.
+        let src = include_str!("lib.rs");
+        let pos_start = src.find("\nfn position_report(").expect("position_report");
+        let pos_end = src[pos_start..]
+            .find("\n/// ")
+            .map(|o| pos_start + o)
+            .expect("end of position_report");
+        let pos_body = &src[pos_start..pos_end];
+        assert!(!pos_body.contains("compute_rgb_ofiq_telemetry"));
+        assert!(!pos_body.contains("mesh.landmarks"));
+
+        let def_start = src
+            .find("\n    fn assess_rgb_only_view_deferred_with_half(")
+            .expect("assess_rgb_only_view_deferred_with_half");
+        let def_end = src[def_start..]
+            .find("\n    /// Assess one pair")
+            .map(|o| def_start + o)
+            .expect("end of assess_rgb_only_view_deferred_with_half");
+        let def_body = &src[def_start..def_end];
+        assert!(!def_body.contains("compute_rgb_ofiq_telemetry"));
+
+        // All three production RGB telemetry call sites (single-frame RGB,
+        // pair materialization, and speculative Vote-4 acceptance) must gate
+        // OFIQ on rgb_ofiq_eligible.
+        let prod = src.split("\nmod tests {").next().expect("production code");
+        assert_eq!(
+            prod.matches("self.rgb_ofiq_eligible(&assessment)").count(),
+            3
+        );
+    }
+
+    #[test]
+    fn deadline_bound_ofiq_telemetry_skips_fresh_mesh_and_speculative_path_populates_ofiq() {
+        struct RestoreState<'a> {
+            engine: &'a mut Engine,
+            vit_scores: Vec<f32>,
+            deadline: Option<std::time::Instant>,
+            ident: Option<irlume_camera::CaptureControl>,
+        }
+        impl Drop for RestoreState<'_> {
+            fn drop(&mut self) {
+                self.engine.vit_scores = std::mem::take(&mut self.vit_scores);
+                self.engine.authentication_deadline = self.deadline;
+                self.engine.identification_control = self.ident.take();
+            }
+        }
+        let _g = env_guard();
+        let mut s = shared();
+        let prev_vit = std::mem::take(&mut s.engine.vit_scores);
+        let prev_deadline = s.engine.authentication_deadline.take();
+        let prev_ident = s.engine.identification_control.take();
+        let guard = RestoreState {
+            engine: &mut s.engine,
+            vit_scores: prev_vit,
+            deadline: prev_deadline,
+            ident: prev_ident,
+        };
+
+        let (w, h) = (112u32, 112u32);
+        let rgb = synthetic_ofiq_rgb(w, h);
+        let view = align::RgbView {
+            data: &rgb,
+            width: w,
+            height: h,
+        };
+        let det = Detection {
+            bbox: [0.0, 0.0, 111.0, 111.0],
+            score: 0.9,
+            landmarks: align::ARCFACE_REF_112,
+        };
+
+        // 1. Active authentication_deadline skips ALL optional OFIQ/PnP/FaceMesh
+        // telemetry (including rescue_mesh reuse) so telemetry can never consume
+        // remaining request budget before downstream deadline checks.
+        guard.engine.vit_scores = vec![0.2; VIT_PAD_VOTE_N];
+        guard.engine.authentication_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let (_, mut deadline_a) = pad_matching_fixture(0.2, false);
+        deadline_a.embedding = None;
+        assert!(
+            !guard.engine.rgb_ofiq_eligible(&deadline_a),
+            "deadline-bound assessment must not be eligible for optional telemetry"
+        );
+        assert!(
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, None)
+                .is_none(),
+            "deadline-bound telemetry must return None without running OFIQ or FaceMesh"
+        );
+        let rescue_lm = synthetic_frontal_mesh(w, h);
+        assert!(
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
+                .is_none(),
+            "deadline-bound telemetry must skip rescue_mesh PnP/OFIQ work too"
+        );
+        let deadline_mat = guard
+            .engine
+            .materialize_pair_identity(
+                DeferredAssessment {
+                    assessment: deadline_a,
+                    identity: (
+                        Some(IdentityImage {
+                            data: rgb.clone(),
+                            width: w,
+                            height: h,
+                            face: det.clone(),
+                            rescue_mesh: Some(rescue_lm.clone()),
+                        }),
+                        None,
+                    ),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                },
+                &(),
+            )
+            .expect("deadline-bound materialization must succeed");
+        assert!(
+            deadline_mat.ofiq_quality.is_none(),
+            "materialize_pair_identity must skip optional telemetry when authentication_deadline is set"
+        );
+
+        // 2. Active identification_control likewise skips optional telemetry.
+        guard.engine.authentication_deadline = None;
+        guard.engine.identification_control = Some(irlume_camera::CaptureControl::with_progress(
+            irlume_camera::no_progress(),
+        ));
+        assert!(
+            guard
+                .engine
+                .compute_rgb_ofiq_telemetry(&view, &det, Some(&rescue_lm))
+                .is_none(),
+            "identification-bound telemetry must skip optional OFIQ/PnP/FaceMesh work"
+        );
+        guard.engine.identification_control = None;
+
+        // 3. Vote-4 speculative acceptance populates assessment.ofiq_quality on
+        // settled Live RGB evidence when not deadline-bound without invoking the
+        // materializer closure, and skips telemetry when deadline-bound.
+        let make_identity = |rescue: Option<Vec<(f32, f32)>>| IdentityImage {
+            data: rgb.clone(),
+            width: w,
+            height: h,
+            face: det.clone(),
+            rescue_mesh: rescue,
+        };
+        let mut expected_rgb_emb = [0.0f32; irlume_vision::EMBED_DIM];
+        expected_rgb_emb[0] = 1.0;
+        let expected_ir_emb = expected_rgb_emb.to_vec();
+
+        for deadline_active in [false, true] {
+            guard.engine.authentication_deadline = deadline_active
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let (_, mut assessment) = pad_matching_fixture(0.2, false);
+            assessment.embedding = None;
+            assessment.ir_embedding = None;
+            assessment.ir_pad = PadEvidence::Score(0.1);
+            assessment.sequential_pair = false;
+            assessment.split_pair = false;
+            assert!(!assessment.sequential_posture());
+            let rgb_id = make_identity(Some(rescue_lm.clone()));
+            let ir_id = make_identity(None);
+            let rgb_norm_bbox = managed_pad::normalized_identity_bbox(&rgb_id).expect("rgb bbox");
+            let ir_norm_bbox = managed_pad::normalized_identity_bbox(&ir_id).expect("ir bbox");
+            let spec_result = managed_pad::SpeculativeIdentityResult {
+                rgb_norm_bbox,
+                ir_norm_bbox,
+                outcome: Ok((expected_rgb_emb, expected_ir_emb.clone())),
+                elapsed_us: 1234,
+            };
+            let mut stashed = None;
+            let mut materialized = false;
+            let prepared = guard
+                .engine
+                .prepare_pair_authentication_with_speculative(
+                    DeferredAssessment {
+                        assessment,
+                        identity: (Some(rgb_id), Some(ir_id)),
+                        ir_washout_roi: None,
+                        ir_proactive_roi: None,
+                    },
+                    None,
+                    true,
+                    &mut stashed,
+                    Some(spec_result),
+                    &(),
+                    |_engine, _evidence| {
+                        materialized = true;
+                        unreachable!("speculative acceptance must not re-run materializer");
+                    },
+                )
+                .expect("speculative preparation must succeed");
+            assert!(!materialized);
+            match prepared {
+                PreparedPairAuthentication::Ready(ready) => {
+                    assert_eq!(ready.embedding, Some(expected_rgb_emb));
+                    assert_eq!(ready.ir_embedding, Some(expected_ir_emb.clone()));
+                    if deadline_active {
+                        assert!(
+                            ready.ofiq_quality.is_none(),
+                            "deadline-bound speculative path must skip optional telemetry"
+                        );
+                    } else {
+                        let q = ready.ofiq_quality.expect(
+                            "non-deadline speculative acceptance must populate ofiq_quality",
+                        );
+                        assert!(q.luminance_mean_q <= 100);
+                        assert!(
+                            q.pose_3d.is_some(),
+                            "non-deadline speculative telemetry must reuse rescue_mesh pose_3d"
+                        );
+                    }
+                }
+                PreparedPairAuthentication::Refused(_) => {
+                    panic!("expected Ready from speculative acceptance, got Refused")
+                }
+                PreparedPairAuthentication::PresenceRefused { .. } => {
+                    panic!("expected Ready from speculative acceptance, got PresenceRefused")
+                }
+            }
+        }
     }
 
     #[test]
@@ -24632,6 +25447,7 @@ mod engine_tests {
                     ir_calibs: Default::default(),
                     name: "Face Profile 1".into(),
                     scans: vec![scan512(1, false, None)],
+                    ir_calibs_v2: Default::default(),
                 }],
             },
         );
@@ -26194,6 +27010,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         let cam_a = irlume_core::storage::CameraBinding::Ordinary {
@@ -26739,6 +27556,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut scans_merge = make_scans(Some(cam_a.clone())).into_iter();
         let err_merge = s
@@ -27356,6 +28174,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         // Secondary profile (idx 1): 30 legacy gen-0 scans.
         enr.profiles.push(FaceProfile {
@@ -27365,6 +28184,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         // Without allow_generational_prune, full primary profile keeps exact refusal.
@@ -27475,6 +28295,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         base_enr.profiles.push(FaceProfile {
             name: "Partner".into(),
@@ -27495,6 +28316,7 @@ mod engine_tests {
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
 
         let make_captured = |rgb: Vec<f32>, binding: Option<CameraBinding>| {
@@ -27645,6 +28467,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         let mut previous: Vec<_> = enr.profiles[0]
             .scans
@@ -27807,6 +28630,7 @@ mod engine_tests {
             scans,
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         assert!(enr.profiles[0].calib_for(&space).is_none());
 
@@ -27922,6 +28746,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         e.profiles.push(FaceProfile {
             name: "Secondary".into(),
@@ -27933,6 +28758,7 @@ mod engine_tests {
                 .collect(),
             ir_calib: None,
             ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
         });
         write_enrollment(&dir, &e);
         let emitter_touched = std::cell::Cell::new(false);

@@ -5,6 +5,33 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add the Phase 1A pure-Rust mathematical foundation, ISO/IEC 29794-5 quality
+  telemetry spine, and four offline pre-ship ablation harnesses with zero
+  production authentication-decision changes (`irlume-decision-fingerprint/2`
+  preserved): add zero-dependency `f64` isometric `SO(d)` IR-to-RGB calibration
+  (`IsometricCalibration::{GeodesicTransportV1, ProcrustesSubspaceV1}`,
+  `fit_isometric`, `fit_isometric_with_caps`, MGS-CP QR, One-Sided Jacobi SVD,
+  and skew-symmetric Cayley principal-angle clamping in
+  `crates/irlume-core/src/calib.rs`) stored in downgrade-safe additive
+  `FaceProfile.ir_calibs_v2` (`calib_v2_for` / `set_calib_v2_for` in
+  `crates/irlume-core/src/storage.rs`, preserving legacy `IrCalibration` and
+  the ADR-0004 untagged-IR provenance guard); add constant-time Q15/Q30
+  matching primitives backed by `subtle = "2.6.1"` (`Q15Embedding`,
+  `quantize_q15`, `dot_q30`, `cosine_q15`, `threshold_q30`, `ct_gt_i64`,
+  `ct_ge_i64`, and `ct_select_best_q30` in `crates/irlume-vision/src/align.rs`);
+  add MIT-licensed BSI OFIQ deterministic photometric and multi-scale focus
+  covariates (`OfiqQualityMetrics`, `measure_ofiq_quality`, and 478-point
+  polygon / 5-point fallback masks in `crates/irlume-vision/src/quality.rs`)
+  paired with an Apache-2.0 MediaPipe 33-vertex `oDLT+LOST` 3D head pose solver
+  (`Pose3D`, `solve_odlt_lost` in `crates/irlume-vision/src/pnp.rs`) wired
+  strictly in memory (`Assessment.ofiq_quality` and privacy-bounded
+  `IRLUME_LOG=debug` summaries) once per settled-PAD Live RGB frame and saved
+  enrollment scan; and add `calib_ablation`, `q15_parity_audit`,
+  `norm_quality_audit`, and `pitch_anchor_ablation` in
+  `crates/irlume-auth/examples/` (ADR-0049, ADR-0004 amendment 2026-12-27).
+
 ## [0.21.0] - 2026-12-27
 
 ### Added

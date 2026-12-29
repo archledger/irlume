@@ -91,6 +91,7 @@ fn profile(name: &str, scans: Vec<FaceScan>) -> FaceProfile {
         scans,
         ir_calib: None,
         ir_calibs: Default::default(),
+        ir_calibs_v2: Default::default(),
     }
 }
 

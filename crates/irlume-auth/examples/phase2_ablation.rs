@@ -336,14 +336,13 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
     let npix = w
         .checked_mul(h)
         .ok_or_else(|| "BMP pixel count overflow".to_string())?;
+    let rgb_len = npix.checked_mul(3).ok_or("BMP RGB overflow")?;
 
-    let mut grey = vec![0u8; npix];
-    let mut rgb = vec![0u8; npix.checked_mul(3).ok_or("BMP RGB overflow")?];
-    let mut max_byte = 0u8;
-
-    match bpp {
+    let (row_stride, pal_info) = match bpp {
         8 => {
-            let pal_start = 14 + dib_size;
+            let pal_start = 14usize
+                .checked_add(dib_size)
+                .ok_or("BMP palette offset overflow")?;
             let pal_entries_raw = read_le_u32(bytes, 46)? as usize;
             let pal_entries = if pal_entries_raw == 0 {
                 256
@@ -356,11 +355,34 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
             if pal_end > bytes.len() || pal_end > data_off {
                 return Err("BMP palette truncated or overlaps pixel offset".to_string());
             }
-            let row_stride = (w + 3) & !3;
+            let row_stride = w.checked_add(3).ok_or("BMP 8-bit row stride overflow")? & !3;
             let need = row_stride.checked_mul(h).ok_or("BMP pixel data overflow")?;
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 8-bit pixel data truncated".to_string());
             }
+            (row_stride, Some((pal_start, pal_entries)))
+        }
+        24 => {
+            let row_bytes = w.checked_mul(3).ok_or("BMP 24-bit row width overflow")?;
+            let row_stride = row_bytes
+                .checked_add(3)
+                .ok_or("BMP 24-bit row stride overflow")?
+                & !3;
+            let need = row_stride.checked_mul(h).ok_or("BMP pixel data overflow")?;
+            if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
+                return Err("BMP 24-bit pixel data truncated".to_string());
+            }
+            (row_stride, None)
+        }
+        other => return Err(format!("unsupported BMP bit depth {other}")),
+    };
+
+    let mut grey = vec![0u8; npix];
+    let mut rgb = vec![0u8; rgb_len];
+    let mut max_byte = 0u8;
+
+    match (bpp, pal_info) {
+        (8, Some((pal_start, pal_entries))) => {
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src_row = &bytes[data_off + row * row_stride..data_off + row * row_stride + w];
@@ -386,12 +408,7 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                 }
             }
         }
-        24 => {
-            let row_stride = (w * 3 + 3) & !3;
-            let need = row_stride.checked_mul(h).ok_or("BMP pixel data overflow")?;
-            if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
-                return Err("BMP 24-bit pixel data truncated".to_string());
-            }
+        (24, None) => {
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src_row =
@@ -411,7 +428,7 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                 }
             }
         }
-        other => return Err(format!("unsupported BMP bit depth {other}")),
+        _ => unreachable!("validated bit depth above"),
     }
 
     Ok(LoadedImage {
@@ -1322,14 +1339,23 @@ fn run_gate_radiometry(seed: u64) -> Value {
             mk_input(&dark_s, BurstIllumination::Dark, 43_000, None, false),
         ];
         let rs = demodulate_strobe_burst(&frames_s, &lin_ctx);
-        let expect_abstain = rs.quality.skin_saturated_frac > 0.15;
-        let ok = !expect_abstain || rs.quality.abstain_reason.is_some();
+        let expected_frac = written as f64 / face_area;
+        let expect_abstain = expected_frac > 0.15;
+        let frac_matches = (f64::from(rs.quality.skin_saturated_frac) - expected_frac).abs() < 1e-4;
+        let abstain_matches = if expect_abstain {
+            rs.quality.abstain_reason == Some(PhotometryAbstainReason::ExcessSaturation)
+        } else {
+            rs.quality.abstain_reason.is_none()
+        };
+        let ok = frac_matches && abstain_matches;
         if !ok {
             sat_pass = false;
         }
         sat_results.push(json!({
             "target_sat_pct": target_pct,
+            "expected_sat_frac": expected_frac,
             "skin_saturated_frac": rs.quality.skin_saturated_frac,
+            "expected_abstain": expect_abstain,
             "abstain_reason": rs.quality.abstain_reason.map(|r| format!("{r:?}")),
             "pass": ok,
         }));
@@ -1994,12 +2020,23 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
     let dr2_thresh = 0.05_f64;
-    let nf_apcer_tilted = tilted_delta_r2.iter().filter(|&&v| v >= dr2_thresh).count() as f64
-        / tilted_delta_r2.len().max(1) as f64;
-    let nf_apcer_curved = curved_delta_r2.iter().filter(|&&v| v >= dr2_thresh).count() as f64
-        / curved_delta_r2.len().max(1) as f64;
-    let nf_bpcer_live = live_delta_r2.iter().filter(|&&v| v < dr2_thresh).count() as f64
-        / live_delta_r2.len().max(1) as f64;
+    let tilted_attempted = 70usize;
+    let tilted_scored = tilted_delta_r2.len();
+    let tilted_abstained = tilted_attempted.saturating_sub(tilted_scored);
+    let curved_attempted = 30usize;
+    let curved_scored = curved_delta_r2.len();
+    let curved_abstained = curved_attempted.saturating_sub(curved_scored);
+    let live_scored = live_delta_r2.len();
+    let live_abstained = live_total.saturating_sub(live_scored);
+    let nf_apcer_tilted = (tilted_scored > 0).then(|| {
+        tilted_delta_r2.iter().filter(|&&v| v >= dr2_thresh).count() as f64 / tilted_scored as f64
+    });
+    let nf_apcer_curved = (curved_scored > 0).then(|| {
+        curved_delta_r2.iter().filter(|&&v| v >= dr2_thresh).count() as f64 / curved_scored as f64
+    });
+    let nf_bpcer_live = (live_scored > 0).then(|| {
+        live_delta_r2.iter().filter(|&&v| v < dr2_thresh).count() as f64 / live_scored as f64
+    });
 
     // 4. Black-cotton chin occluder exact 0.0000 delta test.
     let occ_pose = make_pose(5.0, -4.0, 3.0, [2.0, -1.0, 48.0]);
@@ -2148,12 +2185,13 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
     let mut fitz_nf_max_delta = 0.0_f64;
     let mut fitz_nf_max_core_delta = 0.0_f64;
     let mut fitz_noisy_rows = Vec::new();
-    let mut fitz_025_bpcer = 1.0_f64;
-    let mut fitz_025_apcer = 1.0_f64;
+    let mut fitz_025_bpcer: Option<f64> = None;
+    let mut fitz_025_apcer: Option<f64> = None;
 
     // Noisy tilted/curved print comparator at 0.25x..1.0x (40 trials for dark-skin threshold check).
+    let noisy_print_attempted = 40usize;
     let mut noisy_print_dr2 = Vec::new();
-    for i in 0..40 {
+    for i in 0..noisy_print_attempted {
         let yaw = -30.0 + 60.0 * (i as f64 / 39.0);
         let pitch = -18.0 + 36.0 * ((i * 3 % 11) as f64 / 10.0);
         let r_sheet = rot_zyx(yaw, pitch, 0.0);
@@ -2227,9 +2265,10 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
             fitz_nf_max_core_delta = f64::NAN;
         }
 
+        let noisy_live_attempted = 40usize;
         let mut noisy_dr2 = Vec::new();
         let mut noisy_hub = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..noisy_live_attempted {
             let s = render_photometry_scene(
                 make_pose(0.0, 0.0, 0.0, [0.0, 0.0, 50.0]),
                 &led_single,
@@ -2249,23 +2288,31 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
                 }
             }
         }
+        let noisy_live_scored = noisy_dr2.len();
+        let noisy_live_abstained = noisy_live_attempted.saturating_sub(noisy_live_scored);
+        let noisy_print_scored = noisy_print_dr2.len();
         let thr = max_noisy_print_dr2.max(0.05);
-        let bpcer =
-            noisy_dr2.iter().filter(|&&v| v < thr).count() as f64 / noisy_dr2.len().max(1) as f64;
-        let apcer = noisy_print_dr2.iter().filter(|&&v| v >= thr).count() as f64
-            / noisy_print_dr2.len().max(1) as f64;
+        let bpcer = (noisy_live_scored > 0).then(|| {
+            noisy_dr2.iter().filter(|&&v| v < thr).count() as f64 / noisy_live_scored as f64
+        });
+        let apcer = (noisy_print_scored > 0).then(|| {
+            noisy_print_dr2.iter().filter(|&&v| v >= thr).count() as f64 / noisy_print_scored as f64
+        });
         if (albedo - 0.25).abs() < 1e-6 {
             fitz_025_bpcer = bpcer;
             fitz_025_apcer = apcer;
         }
         fitz_noisy_rows.push(json!({
             "albedo": albedo,
+            "attempted": noisy_live_attempted,
+            "scored": noisy_live_scored,
+            "abstained": noisy_live_abstained,
             "noise_free_max_delta": nf_delta,
             "noise_free_detail": nf_detail,
             "noisy_dr2_median": json_opt_f64(median_f64(&noisy_dr2)),
             "noisy_dr2_min": json_opt_f64(noisy_dr2.iter().copied().reduce(f64::min)),
             "noisy_huber_median": json_opt_f64(median_f64(&noisy_hub)),
-            "bpcer_at_0pct_apcer_thr": bpcer,
+            "bpcer_at_0pct_apcer_thr": json_opt_f64(bpcer),
         }));
     }
 
@@ -2286,16 +2333,17 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
             .all(|k| k == "InsufficientValidSupport")
         && disjoint_max_led_err_cm < 0.5
         && median_f64(&live_led_errs).is_some_and(|m| m < 0.5)
-        && nf_apcer_tilted == 0.0
-        && nf_apcer_curved == 0.0
-        && nf_bpcer_live < 0.01
+        && nf_apcer_tilted.is_some_and(|r| r == 0.0)
+        && nf_apcer_curved.is_some_and(|r| r == 0.0)
+        && nf_bpcer_live.is_some_and(|r| r < 0.01)
         && chin_delta == 0.0
         && dual_led_err_cm.is_some_and(|e| e < 0.5)
         && fitz_nf_max_core_delta.is_finite()
         && fitz_nf_max_core_delta < 1e-5
         && fitz_nf_max_delta.is_finite()
         && fitz_nf_max_delta < 1e-4
-        && fitz_025_bpcer < 0.01;
+        && fitz_025_bpcer.is_some_and(|r| r < 0.01)
+        && fitz_025_apcer.is_some_and(|r| r == 0.0);
 
     json!({
         "gate": "2.2_photometry",
@@ -2304,6 +2352,8 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
         "live_3d_envelope": {
             "total": live_total,
             "valid": live_ok_count,
+            "scored": live_scored,
+            "abstained": live_abstained,
             "abstain_reasons": live_abstain_reasons,
             "disjoint_3x3_count": disjoint_count,
             "disjoint_3x3_max_led_err_cm": disjoint_max_led_err_cm,
@@ -2320,21 +2370,25 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
             "nasal_err_ratio_median": json_opt_f64(median_f64(&live_nasal_ratios)),
         },
         "glossy_vinyl_tilted_70": {
-            "n": tilted_delta_r2.len(),
+            "attempted": tilted_attempted,
+            "n": tilted_scored,
+            "abstained": tilted_abstained,
             "delta_r2_quad_max": tilted_max_dr2,
             "delta_r2_quad_median": json_opt_f64(median_f64(&tilted_delta_r2)),
             "huber_ratio_median": json_opt_f64(median_f64(&tilted_huber)),
             "r2_3d_median": json_opt_f64(median_f64(&tilted_r2_3d)),
-            "apcer_at_0_05": nf_apcer_tilted,
+            "apcer_at_0_05": json_opt_f64(nf_apcer_tilted),
         },
         "curved_cylindrical_30": {
-            "n": curved_delta_r2.len(),
+            "attempted": curved_attempted,
+            "n": curved_scored,
+            "abstained": curved_abstained,
             "delta_r2_quad_max": curved_max_dr2,
             "delta_r2_quad_median": json_opt_f64(median_f64(&curved_delta_r2)),
             "huber_ratio_median": json_opt_f64(median_f64(&curved_huber)),
-            "apcer_at_0_05": nf_apcer_curved,
+            "apcer_at_0_05": json_opt_f64(nf_apcer_curved),
         },
-        "noise_free_bpcer_live_at_0_05": nf_bpcer_live,
+        "noise_free_bpcer_live_at_0_05": json_opt_f64(nf_bpcer_live),
         "chin_occluder_exact_delta": chin_delta,
         "baked_flash_i3d": {
             "live_i3d_corr": json_opt_f64(live_i3d),
@@ -2351,8 +2405,11 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
         },
         "fitzpatrick_sweep": {
             "noise_free_max_delta": fitz_nf_max_delta,
-            "dark_025_bpcer": fitz_025_bpcer,
-            "dark_025_apcer": fitz_025_apcer,
+            "noisy_print_attempted": noisy_print_attempted,
+            "noisy_print_scored": noisy_print_dr2.len(),
+            "noisy_print_abstained": noisy_print_attempted.saturating_sub(noisy_print_dr2.len()),
+            "dark_025_bpcer": json_opt_f64(fitz_025_bpcer),
+            "dark_025_apcer": json_opt_f64(fitz_025_apcer),
             "noisy_print_max_dr2": max_noisy_print_dr2,
             "rows": fitz_noisy_rows,
         },
@@ -2739,10 +2796,11 @@ fn run_gate_stereo(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value {
                 ]
             })
             .collect();
-        let gric_3d = fit_f.and_then(|ff| {
+        let fit_f_eq = fit_fundamental_sampson_lm(&eq_rgb, &pool_ir, Some(&pool_hints));
+        let gric_3d = fit_f_eq.and_then(|ff_eq| {
             let w_u = vec![1.0_f64; eq_rgb.len()];
             let h = fit_homography_irls(&eq_rgb, &pool_ir, &w_u)?;
-            pooled_enrollment_torr_gric(&eq_rgb, &pool_ir, &ff.f, &h, 0.25)
+            pooled_enrollment_torr_gric(&eq_rgb, &pool_ir, &ff_eq.f, &h, 0.25)
         });
 
         // Degenerate single-depth flat enrollment check.
@@ -2973,7 +3031,7 @@ fn run_gate_stereo(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value {
                         pitch_deg: -15.0,
                     },
                 ),
-                (false, StereoSurface::ConcaveBent { depth_cm: -1.5 }),
+                (false, StereoSurface::ConcaveBent { depth_cm: 1.5 }),
                 (false, StereoSurface::Cylindrical { radius_cm: 14.0 }),
                 (false, StereoSurface::StaticScreen),
             ];
@@ -3022,7 +3080,7 @@ fn run_gate_stereo(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value {
                     pitch_deg: -12.0,
                 },
             ),
-            (false, StereoSurface::ConcaveBent { depth_cm: -1.5 }),
+            (false, StereoSurface::ConcaveBent { depth_cm: 1.5 }),
             (false, StereoSurface::Cylindrical { radius_cm: 14.0 }),
             (false, StereoSurface::StaticScreen),
         ] {
@@ -3441,15 +3499,24 @@ fn run_gate_flat_cross(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
     let cbsr_fc = nir_cache.map(|c| summarize_real_flat_cross(&c.cbsr_obs, "cbsr_nir"));
     let real_ok = match (oulu_fc.as_ref(), cbsr_fc.as_ref()) {
         (Some(o), Some(cb)) => {
+            let o_cnt = o
+                .get("unclipped_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let c_cnt = cb
+                .get("unclipped_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             let o_rate = o
                 .get("unclipped_false_washout_rate")
                 .and_then(|v| v.as_f64());
             let c_rate = cb
                 .get("unclipped_false_washout_rate")
                 .and_then(|v| v.as_f64());
-            let o_ok = o_rate.is_none_or(|r| r < 0.01);
-            let c_ok = c_rate.is_none_or(|r| r < 0.01);
-            o_ok && c_ok
+            o_cnt > 0
+                && c_cnt > 0
+                && o_rate.is_some_and(|r| r < 0.01)
+                && c_rate.is_some_and(|r| r < 0.01)
         }
         _ => true,
     };
@@ -4442,6 +4509,21 @@ mod tests {
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(img.grey, vec![30, 40, 10, 20]);
         assert_eq!(img.max_byte, 40);
+
+        // Crafted 54-byte header with i32::MAX x i32::MAX dimensions must fail
+        // payload validation before allocating image buffers.
+        let mut huge = [0u8; 54];
+        huge[0..2].copy_from_slice(b"BM");
+        huge[10..14].copy_from_slice(&54u32.to_le_bytes());
+        huge[14..18].copy_from_slice(&40u32.to_le_bytes());
+        huge[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        huge[22..26].copy_from_slice(&i32::MAX.to_le_bytes());
+        huge[26..28].copy_from_slice(&1u16.to_le_bytes());
+        huge[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(
+            decode_bmp(&huge).is_err(),
+            "truncated huge-dimension BMP must return Err without OOM allocation"
+        );
     }
 
     #[test]
@@ -4523,6 +4605,23 @@ mod tests {
             g.get("pass").and_then(|v| v.as_bool()),
             Some(true),
             "gate 2.4 failed: {g}"
+        );
+    }
+
+    #[test]
+    fn gate_2_4_flat_cross_fails_when_real_cache_has_zero_unclipped_coverage() {
+        let empty_cache = NirDatasetCache {
+            oulu_obs: Vec::new(),
+            cbsr_obs: Vec::new(),
+            oulu_consec_pairs: Vec::new(),
+            oulu_grey_equal_rgb: 0,
+            oulu_checked_rgb: 0,
+        };
+        let g = run_gate_flat_cross(DEFAULT_SEED, Some(&empty_cache));
+        assert_eq!(
+            g.get("pass").and_then(|v| v.as_bool()),
+            Some(false),
+            "gate 2.4 must fail when a real dataset cache yields zero unclipped observations: {g}"
         );
     }
 }

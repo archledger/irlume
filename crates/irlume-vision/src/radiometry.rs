@@ -1974,7 +1974,7 @@ fn build_sat_mask_and_linearize(
     }
 }
 
-fn validate_burst_timestamps(frames: &[BurstFrameInput<'_>], max_span_us: u64) -> bool {
+fn validate_burst_timestamps_monotonic(frames: &[BurstFrameInput<'_>], max_span_us: u64) -> bool {
     if max_span_us == 0 || frames.is_empty() {
         return false;
     }
@@ -1994,7 +1994,73 @@ fn validate_burst_timestamps(frames: &[BurstFrameInput<'_>], max_span_us: u64) -
         }
         prev_ts = f.timestamp_us;
     }
-    prev_ts.saturating_sub(frames[0].timestamp_us) < max_span_us
+    true
+}
+
+/// Select the best maximal contiguous window `[start..=end]` whose timestamp
+/// span is strictly below `max_span_us` and contains at least one `Lit` and one
+/// `Dark` frame, prioritizing windows that contain `preferred_anchor`, then
+/// larger frame count, then closest centering around `preferred_anchor`.
+fn select_bounded_burst_window(
+    frames: &[BurstFrameInput<'_>],
+    preferred_anchor: usize,
+    max_span_us: u64,
+) -> Option<(usize, usize)> {
+    let n = frames.len();
+    if n < 2 || max_span_us == 0 {
+        return None;
+    }
+    if frames[n - 1]
+        .timestamp_us
+        .saturating_sub(frames[0].timestamp_us)
+        < max_span_us
+    {
+        return Some((0, n - 1));
+    }
+
+    let mut best: Option<(usize, usize, bool, usize, usize)> = None;
+    let mut r = 0usize;
+    for l in 0..n {
+        if r < l {
+            r = l;
+        }
+        while r + 1 < n
+            && frames[r + 1]
+                .timestamp_us
+                .saturating_sub(frames[l].timestamp_us)
+                < max_span_us
+        {
+            r += 1;
+        }
+        if r <= l {
+            continue;
+        }
+        let mut has_lit = false;
+        let mut has_dark = false;
+        for f in &frames[l..=r] {
+            match f.illumination {
+                BurstIllumination::Lit => has_lit = true,
+                BurstIllumination::Dark => has_dark = true,
+            }
+        }
+        if !has_lit || !has_dark {
+            continue;
+        }
+        let has_anchor = l <= preferred_anchor && preferred_anchor <= r;
+        let count = r - l + 1;
+        let center_dist = (l + r).abs_diff(2 * preferred_anchor);
+        let better = match best {
+            None => true,
+            Some((_, _, b_anchor, b_count, b_dist)) => {
+                (has_anchor, count, usize::MAX - center_dist)
+                    > (b_anchor, b_count, usize::MAX - b_dist)
+            }
+        };
+        if better {
+            best = Some((l, r, has_anchor, count, center_dist));
+        }
+    }
+    best.map(|(l, r, _, _, _)| (l, r))
 }
 
 fn choose_anchor_lit(frames: &[BurstFrameInput<'_>]) -> Option<usize> {
@@ -2530,6 +2596,57 @@ fn compute_strobe_cov_slope(
     (slope, var_x.sqrt())
 }
 
+fn pixel_saturated_in_aligned_frame(
+    raw_valid: &[u8],
+    wu: usize,
+    hu: usize,
+    x: usize,
+    y: usize,
+    dst_to_src: &Affine2,
+) -> bool {
+    let m = dst_to_src.m;
+    if m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        return raw_valid[y * wu + x] == 0;
+    }
+    let sx = f64::from(m[0]) * x as f64 + f64::from(m[1]) * y as f64 + f64::from(m[2]);
+    let sy = f64::from(m[3]) * x as f64 + f64::from(m[4]) * y as f64 + f64::from(m[5]);
+    if !sx.is_finite() || !sy.is_finite() {
+        return false;
+    }
+    let x0 = sx.floor() as i64;
+    let y0 = sy.floor() as i64;
+    let fx = sx - x0 as f64;
+    let fy = sy - y0 as f64;
+    let max_x = wu as i64;
+    let max_y = hu as i64;
+    let need_x1 = fx != 0.0;
+    let need_y1 = fy != 0.0;
+    let x_hi = if need_x1 { x0 + 1 } else { x0 };
+    let y_hi = if need_y1 { y0 + 1 } else { y0 };
+    if x0 < 0 || y0 < 0 || x_hi >= max_x || y_hi >= max_y {
+        // Out-of-bounds pixels are excluded as OOB support, never counted as saturation.
+        return false;
+    }
+    let ux0 = x0 as usize;
+    let uy0 = y0 as usize;
+    let r0 = uy0 * wu;
+    if !need_x1 && !need_y1 {
+        raw_valid[r0 + ux0] == 0
+    } else if !need_y1 {
+        (raw_valid[r0 + ux0] & raw_valid[r0 + ux0 + 1]) == 0
+    } else if !need_x1 {
+        let r1 = (uy0 + 1) * wu;
+        (raw_valid[r0 + ux0] & raw_valid[r1 + ux0]) == 0
+    } else {
+        let r1 = (uy0 + 1) * wu;
+        (raw_valid[r0 + ux0]
+            & raw_valid[r0 + ux0 + 1]
+            & raw_valid[r1 + ux0]
+            & raw_valid[r1 + ux0 + 1])
+            == 0
+    }
+}
+
 /// Demodulate an alternating NIR strobe burst in linear radiance space.
 ///
 /// Validates frame dimensions, strobe metadata, and `TimestampObservation`
@@ -2617,7 +2734,7 @@ pub fn demodulate_strobe_burst(
             ExposureNormSource::Uncompensated,
         );
     }
-    if !validate_burst_timestamps(frames, ctx.max_bracket_span_us) {
+    if !validate_burst_timestamps_monotonic(frames, ctx.max_bracket_span_us) {
         return LinearLockInResult::empty_abstain(
             w,
             h,
@@ -2628,7 +2745,7 @@ pub fn demodulate_strobe_burst(
         );
     }
 
-    let Some(anchor_idx) = choose_anchor_lit(frames) else {
+    let Some(preferred_anchor) = choose_anchor_lit(frames) else {
         return LinearLockInResult::empty_abstain(
             w,
             h,
@@ -2637,6 +2754,40 @@ pub fn demodulate_strobe_burst(
             n_dark,
             ExposureNormSource::Uncompensated,
         );
+    };
+
+    let Some((win_start, win_end)) =
+        select_bounded_burst_window(frames, preferred_anchor, ctx.max_bracket_span_us)
+    else {
+        return LinearLockInResult::empty_abstain(
+            w,
+            h,
+            PhotometryAbstainReason::InvalidTimestamps,
+            n_lit,
+            n_dark,
+            ExposureNormSource::Uncompensated,
+        );
+    };
+    let frames = &frames[win_start..=win_end];
+    let n_lit = frames
+        .iter()
+        .filter(|f| f.illumination == BurstIllumination::Lit)
+        .count();
+    let n_dark = frames.len() - n_lit;
+    let anchor_idx = if (win_start..=win_end).contains(&preferred_anchor) {
+        preferred_anchor - win_start
+    } else {
+        let Some(idx) = choose_anchor_lit(frames) else {
+            return LinearLockInResult::empty_abstain(
+                w,
+                h,
+                PhotometryAbstainReason::MissingOrInvertedStrobe,
+                n_lit,
+                n_dark,
+                ExposureNormSource::Uncompensated,
+            );
+        };
+        idx
     };
 
     // Build saturation masks and raw linearized radiance buffers in one pass.
@@ -2761,67 +2912,100 @@ pub fn demodulate_strobe_burst(
             participating[*dark_idx] = true;
         }
     }
-    let part_indices: Vec<usize> = participating
+    let mut support_indices: Vec<usize> = participating
         .iter()
         .enumerate()
         .filter_map(|(i, &p)| p.then_some(i))
         .collect();
+    if !participating[anchor_idx] {
+        support_indices.push(anchor_idx);
+    }
     let face_total = (roi.2 - roi.0) * (roi.3 - roi.1);
-    let any_part_sat = part_indices.iter().any(|&pi| frame_has_sat[pi]);
+    let any_part_sat = support_indices.iter().any(|&pi| frame_has_sat[pi]);
+    let id_m = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0];
     let mut face_sat_count = 0usize;
     if any_part_sat {
-        match part_indices.as_slice() {
-            [i0, i1] => {
-                let rv0 = &raw_valid[*i0];
-                let rv1 = &raw_valid[*i1];
-                for y in roi.1..roi.3 {
-                    let row = y * wu;
-                    for x in roi.0..roi.2 {
-                        let p = row + x;
-                        if (rv0[p] & rv1[p]) == 0 {
-                            face_sat_count += 1;
-                        }
-                    }
-                }
-            }
-            [i0, i1, i2] => {
-                let rv0 = &raw_valid[*i0];
-                let rv1 = &raw_valid[*i1];
-                let rv2 = &raw_valid[*i2];
-                for y in roi.1..roi.3 {
-                    let row = y * wu;
-                    for x in roi.0..roi.2 {
-                        let p = row + x;
-                        if (rv0[p] & rv1[p] & rv2[p]) == 0 {
-                            face_sat_count += 1;
-                        }
-                    }
-                }
-            }
-            _ => {
-                for y in roi.1..roi.3 {
-                    let row = y * wu;
-                    for x in roi.0..roi.2 {
-                        let p = row + x;
-                        let mut any_sat = false;
-                        for &pi in &part_indices {
-                            if raw_valid[pi][p] == 0 {
-                                any_sat = true;
-                                break;
+        let sat_unwarped = support_indices
+            .iter()
+            .all(|&pi| !frame_has_sat[pi] || pi == anchor_idx || transforms[pi].m == id_m);
+        if sat_unwarped {
+            match support_indices.as_slice() {
+                [i0, i1] => {
+                    let rv0 = &raw_valid[*i0];
+                    let rv1 = &raw_valid[*i1];
+                    for y in roi.1..roi.3 {
+                        let row = y * wu;
+                        for x in roi.0..roi.2 {
+                            let p = row + x;
+                            if (rv0[p] & rv1[p]) == 0 {
+                                face_sat_count += 1;
                             }
                         }
-                        if any_sat {
-                            face_sat_count += 1;
+                    }
+                }
+                [i0, i1, i2] => {
+                    let rv0 = &raw_valid[*i0];
+                    let rv1 = &raw_valid[*i1];
+                    let rv2 = &raw_valid[*i2];
+                    for y in roi.1..roi.3 {
+                        let row = y * wu;
+                        for x in roi.0..roi.2 {
+                            let p = row + x;
+                            if (rv0[p] & rv1[p] & rv2[p]) == 0 {
+                                face_sat_count += 1;
+                            }
                         }
+                    }
+                }
+                _ => {
+                    for y in roi.1..roi.3 {
+                        let row = y * wu;
+                        for x in roi.0..roi.2 {
+                            let p = row + x;
+                            let mut any_sat = false;
+                            for &pi in &support_indices {
+                                if raw_valid[pi][p] == 0 {
+                                    any_sat = true;
+                                    break;
+                                }
+                            }
+                            if any_sat {
+                                face_sat_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let sat_frames: Vec<usize> = support_indices
+                .iter()
+                .copied()
+                .filter(|&pi| frame_has_sat[pi])
+                .collect();
+            for y in roi.1..roi.3 {
+                for x in roi.0..roi.2 {
+                    let mut any_sat = false;
+                    for &pi in &sat_frames {
+                        let t = if pi == anchor_idx {
+                            &Affine2 { m: id_m }
+                        } else {
+                            &transforms[pi]
+                        };
+                        if pixel_saturated_in_aligned_frame(&raw_valid[pi], wu, hu, x, y, t) {
+                            any_sat = true;
+                            break;
+                        }
+                    }
+                    if any_sat {
+                        face_sat_count += 1;
                     }
                 }
             }
         }
     }
 
-    let id_m = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0];
     let all_part_unwarped_unsat = !any_part_sat
-        && part_indices
+        && support_indices
             .iter()
             .all(|&pi| pi == anchor_idx || transforms[pi].m == id_m);
 
@@ -3026,6 +3210,21 @@ pub fn demodulate_strobe_burst(
         }
     };
 
+    // Exported lit_ref_linear always comes from anchor_idx; intersect its
+    // saturation/plateau mask into valid_mask whenever anchor_idx is outside
+    // the demodulation kernel so downstream photometry never samples clipped
+    // anchor pixels through the shared valid_mask.
+    if !participating[anchor_idx] && frame_has_sat[anchor_idx] {
+        let av = &aligned_valid[anchor_idx];
+        for p in 0..len {
+            if av[p] == 0 {
+                valid_mask[p] = 0;
+                active_delta_l[p] = 0.0;
+                ambient_l[p] = 0.0;
+            }
+        }
+    }
+
     // Measure face coverage, active/ambient medians, and negative fraction.
     let mut face_valid_count = 0usize;
     let mut neg_count = 0usize;
@@ -3133,7 +3332,8 @@ pub fn demodulate_strobe_burst(
         })
         .unwrap_or(anchor_idx);
     let cov_w_ref = weights[cov_ref_idx];
-    let cov_ref_mask_covered = participating[cov_ref_idx] || !frame_has_sat[cov_ref_idx];
+    let cov_ref_mask_covered =
+        participating[cov_ref_idx] || cov_ref_idx == anchor_idx || !frame_has_sat[cov_ref_idx];
     let lit_med_override = if (cov_ref_idx == anchor_idx
         || transforms[cov_ref_idx].m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         && scales[cov_ref_idx] == 1.0
@@ -3206,7 +3406,7 @@ pub fn demodulate_strobe_burst(
         active_delta_l,
         ambient_l,
         valid_mask,
-        anchor_idx: Some(anchor_idx),
+        anchor_idx: Some(win_start + anchor_idx),
         quality: RadiometricQuality {
             kernel: Some(kernel),
             exposure_norm_source,
@@ -4640,5 +4840,201 @@ mod tests {
             t.m[2],
             t.m[5]
         );
+    }
+
+    #[test]
+    fn fifteen_fps_ten_frame_burst_selects_bounded_window_around_gate() {
+        let (w, h) = (48u32, 48u32);
+        let bbox = [8.0, 8.0, 40.0, 40.0];
+        let pat = |x: usize, y: usize| -> f64 {
+            0.5 + 0.5 * ((x as f64 - 24.0) * 0.3).sin() * ((y as f64 - 24.0) * 0.3).cos()
+        };
+        let lit = make_face_frame(w, h, |x, y| quantize_u8(0.35 + 0.20 * pat(x, y)));
+        let dark = make_face_frame(w, h, |_x, _y| quantize_u8(0.06));
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut: InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0),
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+
+        // 10 alternating frames at 15 fps (~66,667 us spacing, ~600 ms total span > 300 ms).
+        for gate_idx in [0usize, 4, 8] {
+            let frames: Vec<BurstFrameInput<'_>> = (0..10usize)
+                .map(|i| {
+                    let is_lit = i % 2 == 0;
+                    frame_input(
+                        if is_lit { &lit } else { &dark },
+                        if is_lit {
+                            BurstIllumination::Lit
+                        } else {
+                            BurstIllumination::Dark
+                        },
+                        10_000 + (i as u64) * 66_667,
+                        None,
+                        i == gate_idx,
+                    )
+                })
+                .collect();
+            let res = demodulate_strobe_burst(&frames, &ctx);
+            assert_eq!(
+                res.quality.abstain_reason, None,
+                "15 fps 10-frame burst with gate={gate_idx} should succeed within 300 ms bracket"
+            );
+            assert_eq!(res.quality.kernel, Some(LockInKernel::DetrendedMultiCycle));
+            assert_eq!(res.anchor_idx, Some(gate_idx));
+            assert!(res.quality.active_median > 0.30);
+        }
+
+        // If every adjacent interval exceeds max_bracket_span_us, must still fail closed.
+        let wide_frames: Vec<BurstFrameInput<'_>> = (0..6usize)
+            .map(|i| {
+                let is_lit = i % 2 == 0;
+                frame_input(
+                    if is_lit { &lit } else { &dark },
+                    if is_lit {
+                        BurstIllumination::Lit
+                    } else {
+                        BurstIllumination::Dark
+                    },
+                    10_000 + (i as u64) * 350_000,
+                    None,
+                    i == 2,
+                )
+            })
+            .collect();
+        let wide_res = demodulate_strobe_burst(&wide_frames, &ctx);
+        assert_eq!(
+            wide_res.quality.abstain_reason,
+            Some(PhotometryAbstainReason::InvalidTimestamps)
+        );
+    }
+
+    #[test]
+    fn disjoint_gate_anchor_saturation_propagates_to_valid_mask() {
+        let (w, h) = (48u32, 48u32);
+        let bbox = [8.0, 8.0, 40.0, 40.0];
+        let pat = |x: usize, y: usize| -> f64 {
+            0.5 + 0.5 * ((x as f64 - 24.0) * 0.3).sin() * ((y as f64 - 24.0) * 0.3).cos()
+        };
+        let l0 = make_face_frame(w, h, |x, y| quantize_u8(0.35 + 0.15 * pat(x, y)));
+        let d1 = make_face_frame(w, h, |_x, _y| quantize_u8(0.06));
+        let l2 = l0.clone();
+        // Frame 3 is marked as the gate frame (anchor_idx = 3), outside the
+        // selected [0, 1, 2] triplet, and carries a saturated patch inside the face ROI.
+        let l3 = make_face_frame(w, h, |x, y| {
+            if (16..24).contains(&x) && (16..24).contains(&y) {
+                255
+            } else {
+                quantize_u8(0.35 + 0.15 * pat(x, y))
+            }
+        });
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut: InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0),
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, false),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+                frame_input(&l3, BurstIllumination::Lit, 49_000, None, true),
+            ],
+            &ctx,
+        );
+        assert_eq!(res.quality.abstain_reason, None);
+        assert_eq!(res.anchor_idx, Some(3));
+        assert!(res.quality.skin_saturated_frac > 0.0);
+        for y in 16..24usize {
+            for x in 16..24usize {
+                let p = y * w as usize + x;
+                assert_eq!(
+                    res.valid_mask[p], 0,
+                    "saturated anchor pixel ({x},{y}) must be masked in exported valid_mask"
+                );
+                assert_eq!(res.active_delta_l[p], 0.0);
+                assert_eq!(res.ambient_l[p], 0.0);
+            }
+        }
+        // Unsaturated face pixels outside the patch remain valid.
+        assert_eq!(res.valid_mask[30 * w as usize + 30], 1);
+    }
+
+    #[test]
+    fn aligned_motion_counts_saturation_in_anchor_roi_separately_from_oob() {
+        let (w, h) = (128u32, 128u32);
+        let bbox = [24.0, 24.0, 88.0, 88.0];
+        let pat = |x: f64, y: f64| -> f64 {
+            let g1 = (-((x - 52.0).powi(2) + (y - 54.0).powi(2)) / 90.0).exp();
+            let g2 = 0.7 * (-((x - 66.0).powi(2) + (y - 44.0).powi(2)) / 60.0).exp();
+            let wave = 0.10 * (x * 0.22).sin() * (y * 0.22).cos();
+            (0.22 + 0.32 * (g1 + g2) + wave).clamp(0.05, 0.85)
+        };
+        // Anchor L0 at rest; D1 and L2 shifted by (+8, +8) in source coordinates
+        // with saturated right/bottom strips inside the shifted face [88..96] that
+        // land inside anchor ROI [24..88, 24..88] after alignment (~23.4% of ROI).
+        let l0 = make_face_frame(w, h, |x, y| quantize_u8(pat(x as f64, y as f64)));
+        let d1 = make_face_frame(w, h, |_x, _y| quantize_u8(0.05));
+        let l2 = make_face_frame(w, h, |x, y| {
+            let sx = x as f64 - 8.0;
+            let sy = y as f64 - 8.0;
+            if ((88..96).contains(&x) && (32..96).contains(&y))
+                || ((88..96).contains(&y) && (32..96).contains(&x))
+            {
+                255
+            } else {
+                quantize_u8(pat(sx, sy))
+            }
+        });
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut: InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0),
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res = demodulate_strobe_burst(
+            &[
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, true),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+            ],
+            &ctx,
+        );
+        assert!(
+            res.quality.skin_saturated_frac > 0.20,
+            "aligned saturated strip under (+8,+8) motion must be counted in skin_saturated_frac: {}",
+            res.quality.skin_saturated_frac
+        );
+        assert_eq!(
+            res.quality.abstain_reason,
+            Some(PhotometryAbstainReason::ExcessSaturation)
+        );
+
+        // Verify pure OOB support (no saturation anywhere) keeps skin_saturated_frac == 0.0.
+        let mut rv_clean = vec![1u8; (w * h) as usize];
+        rv_clean[0] = 0; // unsaturated elsewhere; shifted OOB must not count as saturation
+        let shift_oob = Affine2 {
+            m: [1.0, 0.0, -30.0, 0.0, 1.0, -30.0],
+        };
+        assert!(!pixel_saturated_in_aligned_frame(
+            &rv_clean, w as usize, h as usize, 24, 24, &shift_oob
+        ));
     }
 }

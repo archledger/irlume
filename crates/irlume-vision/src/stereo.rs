@@ -4220,7 +4220,18 @@ pub fn fit_fundamental_sampson_lm(
     ];
 
     // Record initial DLT rank-2 Sampson & Kanatani REK errors.
+    // Normalize U to det(U) = +1 by flipping only its unused third column so
+    // F = u0*cos(phi)*v0^T + u1*sin(phi)*v1^T is unchanged and subsequent
+    // nearest_so3 projections never reflect the first two columns.
+    let ensure_proper_u_rank2 = |u: &mut [[f64; 3]; 3]| {
+        if det3_rows(u) < 0.0 {
+            for row in u.iter_mut() {
+                row[2] = -row[2];
+            }
+        }
+    };
     let (mut u_f, s_f, mut v_f) = svd_3x3_so3(&f_tilde)?;
+    ensure_proper_u_rank2(&mut u_f);
     let mut phi = s_f[1].atan2(s_f[0]).clamp(PHI_MIN_RAD, PHI_MAX_RAD);
     f_tilde = f_from_uv_phi(&u_f, &v_f, phi);
     let f_dlt_px = enforce_exact_rank2_unit_norm(&f_from_t_mat(&t_ir, &f_tilde, &t_rgb))?.0;
@@ -4264,7 +4275,8 @@ pub fn fit_fundamental_sampson_lm(
                     [fw[3], fw[4], fw[5]],
                     [fw[6], fw[7], fw[8]],
                 ];
-                if let Some((uw, sw_f, vw)) = svd_3x3_so3(&ft) {
+                if let Some((mut uw, sw_f, vw)) = svd_3x3_so3(&ft) {
+                    ensure_proper_u_rank2(&mut uw);
                     let phiw = sw_f[1].atan2(sw_f[0]).clamp(PHI_MIN_RAD, PHI_MAX_RAD);
                     let ftw = f_from_uv_phi(&uw, &vw, phiw);
                     if let Some((fpx_w, _)) =
@@ -4387,15 +4399,17 @@ pub fn fit_fundamental_sampson_lm(
                 lambda *= 10.0;
                 continue;
             }
-            let u_cand = mul_3x3_3x3(&u_f, &rodrigues_exp(dw_u));
-            let v_cand = mul_3x3_3x3(&v_f, &rodrigues_exp(dw_v));
+            let u_raw = mul_3x3_3x3(&u_f, &rodrigues_exp(dw_u));
+            let v_raw = mul_3x3_3x3(&v_f, &rodrigues_exp(dw_v));
+            let u_cand = nearest_so3(&u_raw).unwrap_or(u_raw);
+            let v_cand = nearest_so3(&v_raw).unwrap_or(v_raw);
             let phi_cand = (phi + xi[6]).clamp(PHI_MIN_RAD, PHI_MAX_RAD);
             if let Some(r_cand) = eval_residuals(&u_cand, &v_cand, phi_cand, &sqrt_w) {
                 let cand_cost = cost_of(&r_cand);
                 if cand_cost < cur_cost {
                     let improvement = cur_cost - cand_cost;
-                    u_f = nearest_so3(&u_cand).unwrap_or(u_cand);
-                    v_f = nearest_so3(&v_cand).unwrap_or(v_cand);
+                    u_f = u_cand;
+                    v_f = v_cand;
                     phi = phi_cand;
                     // Refresh Huber weights on accepted step.
                     let fpx = f_from_t_mat(&t_ir, &f_from_uv_phi(&u_f, &v_f, phi), &t_rgb);
@@ -5847,5 +5861,70 @@ mod tests {
                 "expected empty matches for invalid config {cfg:?}"
             );
         }
+    }
+
+    #[test]
+    fn fundamental_sampson_lm_preserves_u_handedness_and_never_regresses_past_dlt() {
+        let k_rgb = CameraIntrinsics {
+            fx: 900.0,
+            fy: 900.0,
+            cx: 640.0,
+            cy: 360.0,
+        };
+        let k_ir = CameraIntrinsics {
+            fx: 620.0,
+            fy: 620.0,
+            cx: 320.0,
+            cy: 200.0,
+        };
+        let r_rel = rodrigues_exp([0.02, -0.035, 0.025]);
+        let t_rel = [1.5_f64, 0.25, 0.0];
+        let project = |k: CameraIntrinsics, p: [f64; 3]| -> [f64; 2] {
+            [k.fx * p[0] / p[2] + k.cx, k.fy * p[1] / p[2] + k.cy]
+        };
+
+        let mut lcg_state: u64 = 14;
+        let mut lcg_next = || -> f64 {
+            lcg_state = lcg_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((lcg_state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        let mut rgb_pts = Vec::new();
+        let mut ir_pts = Vec::new();
+        for &z_head in &[38.0_f64, 50.0, 62.0] {
+            for (idx, v) in RIGID_STEREO_VERTICES.iter().enumerate() {
+                if idx % 3 != 0 {
+                    continue;
+                }
+                let p_rgb = [v.pos_w_cm[0], v.pos_w_cm[1], z_head + v.pos_w_cm[2]];
+                let rp = mul_3x3_vec3(&r_rel, p_rgb);
+                let p_ir = [rp[0] + t_rel[0], rp[1] + t_rel[1], rp[2] + t_rel[2]];
+                let xr = project(k_rgb, p_rgb);
+                let xi = project(k_ir, p_ir);
+                rgb_pts.push([
+                    xr[0] + 1.2 * (lcg_next() - 0.5),
+                    xr[1] + 1.2 * (lcg_next() - 0.5),
+                ]);
+                ir_pts.push([
+                    xi[0] + 1.2 * (lcg_next() - 0.5),
+                    xi[1] + 1.2 * (lcg_next() - 0.5),
+                ]);
+            }
+        }
+        let fit = fit_fundamental_sampson_lm(&rgb_pts, &ir_pts, None)
+            .expect("fundamental LM fit must succeed");
+        assert!(
+            fit.sampson_rms_px <= fit.dlt_sampson_rms_px + 1e-4,
+            "LM regressed past DLT: final={} vs dlt={}",
+            fit.sampson_rms_px,
+            fit.dlt_sampson_rms_px
+        );
+        assert!(
+            fit.sampson_rms_px < 0.6,
+            "unexpectedly large final Sampson RMS: {}",
+            fit.sampson_rms_px
+        );
     }
 }

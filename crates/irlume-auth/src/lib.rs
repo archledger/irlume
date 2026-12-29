@@ -409,16 +409,120 @@ pub struct Assessment {
     pub phase2_telemetry: Option<Phase2ShadowTelemetry>,
 }
 
+/// Scalar-only, non-serialized Phase 2 near-field 3D-mesh photometry summary
+/// attached to [`Phase2ShadowTelemetry`]. Omits coordinate-bearing fields such
+/// as `led_pos_cm`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Phase2PhotometrySummary {
+    pub valid_vertices: usize,
+    pub forehead_count: usize,
+    pub nose_bridge_count: usize,
+    pub nasal_left_count: usize,
+    pub nasal_right_count: usize,
+    pub cheek_left_count: usize,
+    pub cheek_right_count: usize,
+    pub nasal_parallax_uncompensated: bool,
+    pub flat_active_field: bool,
+    pub flux_phi: Option<f32>,
+    pub pedestal_frac: Option<f32>,
+    pub r2_3d: Option<f32>,
+    pub r2_2d_lin: Option<f32>,
+    pub r2_2d_quad: Option<f32>,
+    pub delta_r2_lin: Option<f32>,
+    pub delta_r2_quad: Option<f32>,
+    pub huber_loss_ratio_quad_over_3d: Option<f32>,
+    pub shared_huber_delta: Option<f32>,
+    pub nasal_err_ratio_2d_over_3d: Option<f32>,
+    pub i3d_corr: Option<f32>,
+    pub abstain_reason: Option<irlume_vision::photometry::MeshPhotometryAbstainReason>,
+}
+
+impl From<&irlume_vision::photometry::MeshPhotometryMetrics> for Phase2PhotometrySummary {
+    fn from(m: &irlume_vision::photometry::MeshPhotometryMetrics) -> Self {
+        Self {
+            valid_vertices: m.valid_vertices,
+            forehead_count: m.forehead_count,
+            nose_bridge_count: m.nose_bridge_count,
+            nasal_left_count: m.nasal_left_count,
+            nasal_right_count: m.nasal_right_count,
+            cheek_left_count: m.cheek_left_count,
+            cheek_right_count: m.cheek_right_count,
+            nasal_parallax_uncompensated: m.nasal_parallax_uncompensated,
+            flat_active_field: m.flat_active_field,
+            flux_phi: m.flux_phi,
+            pedestal_frac: m.pedestal_frac,
+            r2_3d: m.r2_3d,
+            r2_2d_lin: m.r2_2d_lin,
+            r2_2d_quad: m.r2_2d_quad,
+            delta_r2_lin: m.delta_r2_lin,
+            delta_r2_quad: m.delta_r2_quad,
+            huber_loss_ratio_quad_over_3d: m.huber_loss_ratio_quad_over_3d,
+            shared_huber_delta: m.shared_huber_delta,
+            nasal_err_ratio_2d_over_3d: m.nasal_err_ratio_2d_over_3d,
+            i3d_corr: m.i3d_corr,
+            abstain_reason: m.abstain_reason,
+        }
+    }
+}
+
+/// Scalar-only, non-serialized Phase 2 plane-plus-parallax stereo relief
+/// summary attached to [`Phase2ShadowTelemetry`]. Omits coordinate/matrix
+/// fields such as `homography_rgb_to_ir`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Phase2StereoReliefSummary {
+    pub match_count: usize,
+    pub ref_plane_count: usize,
+    pub protruding_count: usize,
+    pub sigma_perp_px: Option<f64>,
+    pub s_relief: Option<f64>,
+    pub beta_relief: Option<f64>,
+    pub beta_raw_px_per_cm: Option<f64>,
+    pub sse_planar: Option<f64>,
+    pub sse_pp: Option<f64>,
+    pub delta_bic_pp: Option<f64>,
+    pub relief_r2: Option<f64>,
+    pub pp_residual_rms_px: Option<f64>,
+    pub nasal_mean_parallax_px: Option<f64>,
+    pub nasal_rms_residual_px: Option<f64>,
+    pub ref_plane_parallax_rms_px: Option<f64>,
+    pub nasal_minus_forehead_px: Option<f64>,
+    pub abstain_reason: Option<irlume_vision::stereo::StereoAbstainReason>,
+}
+
+impl From<&irlume_vision::stereo::StereoReliefMetrics> for Phase2StereoReliefSummary {
+    fn from(m: &irlume_vision::stereo::StereoReliefMetrics) -> Self {
+        Self {
+            match_count: m.match_count,
+            ref_plane_count: m.ref_plane_count,
+            protruding_count: m.protruding_count,
+            sigma_perp_px: m.sigma_perp_px,
+            s_relief: m.s_relief,
+            beta_relief: m.beta_relief,
+            beta_raw_px_per_cm: m.beta_raw_px_per_cm,
+            sse_planar: m.sse_planar,
+            sse_pp: m.sse_pp,
+            delta_bic_pp: m.delta_bic_pp,
+            relief_r2: m.relief_r2,
+            pp_residual_rms_px: m.pp_residual_rms_px,
+            nasal_mean_parallax_px: m.nasal_mean_parallax_px,
+            nasal_rms_residual_px: m.nasal_rms_residual_px,
+            ref_plane_parallax_rms_px: m.ref_plane_parallax_rms_px,
+            nasal_minus_forehead_px: m.nasal_minus_forehead_px,
+            abstain_reason: m.abstain_reason,
+        }
+    }
+}
+
 /// Strictly in-memory, scalar-only Phase 2 shadow telemetry summaries attached
 /// to [`Assessment::phase2_telemetry`]. Never serialized, never persisted, and
 /// never contains raw pixels, landmarks, coordinates, embeddings, or scores.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phase2ShadowTelemetry {
     pub radiometry: Option<irlume_vision::radiometry::RadiometricQuality>,
-    pub photometry: Option<irlume_vision::photometry::MeshPhotometryMetrics>,
+    pub photometry: Option<Phase2PhotometrySummary>,
     pub cross_spectral: Option<irlume_vision::photometry::CrossSpectralMaterialMetrics>,
     pub stereo_bulk_disparity_px: Option<f32>,
-    pub stereo_relief: Option<irlume_vision::stereo::StereoReliefMetrics>,
+    pub stereo_relief: Option<Phase2StereoReliefSummary>,
     pub flat_cross: Option<irlume_camera::FlatCrossSaturation>,
 }
 
@@ -1021,10 +1125,10 @@ fn compute_phase2_shadow_telemetry(
 
     Phase2ShadowTelemetry {
         radiometry: rad_result.map(|r| r.quality),
-        photometry,
+        photometry: photometry.as_ref().map(Phase2PhotometrySummary::from),
         cross_spectral,
         stereo_bulk_disparity_px,
-        stereo_relief,
+        stereo_relief: stereo_relief.as_ref().map(Phase2StereoReliefSummary::from),
         flat_cross: inputs.flat_cross,
     }
 }
@@ -10499,6 +10603,8 @@ impl Engine {
         }
         let ir_rotation = ir.sensor_rotation();
         let phase2_inputs = if !stale_pair
+            && self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
             && (ir_stats.strobe_burst.is_some() || ir_stats.raw_frame_snapshot.is_some())
         {
             ir_top.as_ref().map(|ir_face| {

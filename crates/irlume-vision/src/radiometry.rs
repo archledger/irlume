@@ -4079,6 +4079,345 @@ fn pixel_saturated_in_aligned_frame(
     pixel_saturated_in_aligned_work_roi(raw_valid, wu, hu, (0, 0, wu, hu), x, y, dst_to_src)
 }
 
+#[inline]
+fn sample_raw_tap(
+    pixels: &[u8],
+    plateau_mask: Option<&[u8]>,
+    scaled_lut: &[f32; 256],
+    valid_limit: usize,
+    idx: usize,
+) -> Option<f32> {
+    let px = pixels[idx];
+    if usize::from(px) >= valid_limit || plateau_mask.is_some_and(|m| m[idx] != 0) {
+        return None;
+    }
+    let v = scaled_lut[usize::from(px)];
+    v.is_finite().then_some(v)
+}
+
+struct RawSampleSource<'a> {
+    frame: &'a BurstFrameInput<'a>,
+    full_w: usize,
+    full_h: usize,
+    scaled_lut: &'a [f32; 256],
+    valid_limit: usize,
+    dst_to_src: Option<&'a Affine2>,
+}
+
+fn sample_frame_raw_at(src: &RawSampleSource<'_>, x: usize, y: usize) -> Option<f32> {
+    let (frame, full_w, full_h, scaled_lut, valid_limit) = (
+        src.frame,
+        src.full_w,
+        src.full_h,
+        src.scaled_lut,
+        src.valid_limit,
+    );
+    let Some(aff) = src.dst_to_src else {
+        return sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            y * full_w + x,
+        );
+    };
+    let m = aff.m;
+    if !m.iter().all(|v| v.is_finite()) {
+        return sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            y * full_w + x,
+        );
+    }
+    let wi = full_w as i64;
+    let hi = full_h as i64;
+    if m[0] == 1.0 && m[1] == 0.0 && m[3] == 0.0 && m[4] == 1.0 {
+        let sx = x as f64 + f64::from(m[2]);
+        let sy = y as f64 + f64::from(m[5]);
+        let ix = sx.floor() as i64;
+        let iy = sy.floor() as i64;
+        let fx = sx - ix as f64;
+        let fy = sy - iy as f64;
+        let need_x1 = fx != 0.0;
+        let need_y1 = fy != 0.0;
+        if ix < 0 || iy < 0 || ix + i64::from(need_x1) >= wi || iy + i64::from(need_y1) >= hi {
+            return None;
+        }
+        let ux = ix as usize;
+        let uy = iy as usize;
+        let r0 = uy * full_w;
+        if !need_x1 && !need_y1 {
+            return sample_raw_tap(
+                frame.pixels,
+                frame.plateau_mask,
+                scaled_lut,
+                valid_limit,
+                r0 + ux,
+            );
+        }
+        if !need_y1 {
+            let p0 = sample_raw_tap(
+                frame.pixels,
+                frame.plateau_mask,
+                scaled_lut,
+                valid_limit,
+                r0 + ux,
+            )?;
+            let p1 = sample_raw_tap(
+                frame.pixels,
+                frame.plateau_mask,
+                scaled_lut,
+                valid_limit,
+                r0 + ux + 1,
+            )?;
+            let v = p0 * (1.0 - fx) as f32 + p1 * fx as f32;
+            return v.is_finite().then_some(v);
+        }
+        let r1 = (uy + 1) * full_w;
+        if !need_x1 {
+            let p0 = sample_raw_tap(
+                frame.pixels,
+                frame.plateau_mask,
+                scaled_lut,
+                valid_limit,
+                r0 + ux,
+            )?;
+            let p1 = sample_raw_tap(
+                frame.pixels,
+                frame.plateau_mask,
+                scaled_lut,
+                valid_limit,
+                r1 + ux,
+            )?;
+            let v = p0 * (1.0 - fy) as f32 + p1 * fy as f32;
+            return v.is_finite().then_some(v);
+        }
+        let p00 = sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            r0 + ux,
+        )?;
+        let p10 = sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            r0 + ux + 1,
+        )?;
+        let p01 = sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            r1 + ux,
+        )?;
+        let p11 = sample_raw_tap(
+            frame.pixels,
+            frame.plateau_mask,
+            scaled_lut,
+            valid_limit,
+            r1 + ux + 1,
+        )?;
+        let omx = 1.0 - fx;
+        let omy = 1.0 - fy;
+        let w00 = (omx * omy) as f32;
+        let w10 = (fx * omy) as f32;
+        let w01 = (omx * fy) as f32;
+        let w11 = (fx * fy) as f32;
+        let v = w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11;
+        return v.is_finite().then_some(v);
+    }
+
+    let max_x = full_w.saturating_sub(1) as f64;
+    let max_y = full_h.saturating_sub(1) as f64;
+    let sx = f64::from(m[0]) * x as f64 + f64::from(m[1]) * y as f64 + f64::from(m[2]);
+    let sy = f64::from(m[3]) * x as f64 + f64::from(m[4]) * y as f64 + f64::from(m[5]);
+    if !sx.is_finite() || !sy.is_finite() || sx < 0.0 || sy < 0.0 || sx > max_x || sy > max_y {
+        return None;
+    }
+    let x0 = sx.floor() as i64;
+    let y0 = sy.floor() as i64;
+    if x0 < 0 || y0 < 0 || x0 >= wi || y0 >= hi {
+        return None;
+    }
+    let x1 = if x0 == wi - 1 { x0 } else { x0 + 1 };
+    let y1 = if y0 == hi - 1 { y0 } else { y0 + 1 };
+    let (ux0, uy0, ux1, uy1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+    let p00 = f64::from(sample_raw_tap(
+        frame.pixels,
+        frame.plateau_mask,
+        scaled_lut,
+        valid_limit,
+        uy0 * full_w + ux0,
+    )?);
+    let p10 = f64::from(sample_raw_tap(
+        frame.pixels,
+        frame.plateau_mask,
+        scaled_lut,
+        valid_limit,
+        uy0 * full_w + ux1,
+    )?);
+    let p01 = f64::from(sample_raw_tap(
+        frame.pixels,
+        frame.plateau_mask,
+        scaled_lut,
+        valid_limit,
+        uy1 * full_w + ux0,
+    )?);
+    let p11 = f64::from(sample_raw_tap(
+        frame.pixels,
+        frame.plateau_mask,
+        scaled_lut,
+        valid_limit,
+        uy1 * full_w + ux1,
+    )?);
+    let fx = sx - x0 as f64;
+    let fy = sy - y0 as f64;
+    let top = p00 * (1.0 - fx) + p10 * fx;
+    let bot = p01 * (1.0 - fx) + p11 * fx;
+    let v = (top * (1.0 - fy) + bot * fy) as f32;
+    v.is_finite().then_some(v)
+}
+
+struct LazyBorderMedianInput<'a> {
+    frames: &'a [BurstFrameInput<'a>],
+    ctx: &'a StrobeDemodContext,
+    scales: &'a [f64],
+    transforms: &'a [Affine2],
+    transient: &'a [bool],
+    anchor_idx: usize,
+    support_indices: &'a [usize],
+    amb_weights: &'a [f64],
+    ambient_l: &'a [f32],
+    valid_mask: &'a [u8],
+    full_w: usize,
+    full_h: usize,
+    roi: (usize, usize, usize, usize),
+    out_roi: (usize, usize, usize, usize),
+}
+
+/// Compute the exact border median of the pixelwise-combined ambient radiance
+/// image over the shared validity support of all participating frames (plus a
+/// disjoint anchor), evaluating pixels outside `out_roi` lazily so normal live
+/// frames incur zero full-frame overhead.
+fn compute_lazy_ambient_border_median(input: &LazyBorderMedianInput<'_>) -> Option<f64> {
+    if input.out_roi == (0, 0, input.full_w, input.full_h) {
+        return roi_border_and_face_medians(
+            input.ambient_l,
+            input.valid_mask,
+            input.full_w,
+            input.roi,
+            input.full_h,
+            false,
+        )
+        .0;
+    }
+    let amb_terms: Vec<(usize, f32)> = input
+        .amb_weights
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &aw)| (aw != 0.0).then_some((i, aw as f32)))
+        .collect();
+    if amb_terms.is_empty() {
+        return None;
+    }
+    let non_amb_support: Vec<usize> = input
+        .support_indices
+        .iter()
+        .copied()
+        .filter(|&pi| !amb_terms.iter().any(|&(ai, _)| ai == pi))
+        .collect();
+    let id_m = [1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let mut scaled_luts = vec![[0.0_f32; 256]; input.frames.len()];
+    let mut valid_limits = vec![0usize; input.frames.len()];
+    let mut opt_affines: Vec<Option<&Affine2>> = vec![None; input.frames.len()];
+    for &i in input.support_indices {
+        scaled_luts[i] = build_scaled_lut(&input.ctx.lut, input.scales[i]);
+        valid_limits[i] = frame_valid_u8_limit(
+            input.frames[i].illumination,
+            input.ctx.white_level,
+            input.ctx.grey16_shift,
+        );
+        let is_identity = i == input.anchor_idx
+            || input.transient[i]
+            || input.transforms[i].m == id_m
+            || !input.transforms[i].m.iter().all(|v| v.is_finite());
+        if !is_identity {
+            opt_affines[i] = Some(&input.transforms[i]);
+        }
+    }
+
+    let (rx0, ry0, rx1, ry1) = input.roi;
+    let (ox0, oy0, ox1, oy1) = input.out_roi;
+    let (wu, hu) = (input.full_w, input.full_h);
+    let border_cap = (wu * hu).saturating_sub((rx1 - rx0) * (ry1 - ry0));
+    let mut border = Vec::with_capacity(border_cap);
+
+    let eval_outer_pixel = |x: usize, y: usize| -> Option<f32> {
+        for &pi in &non_amb_support {
+            sample_frame_raw_at(
+                &RawSampleSource {
+                    frame: &input.frames[pi],
+                    full_w: wu,
+                    full_h: hu,
+                    scaled_lut: &scaled_luts[pi],
+                    valid_limit: valid_limits[pi],
+                    dst_to_src: opt_affines[pi],
+                },
+                x,
+                y,
+            )?;
+        }
+        let mut amb = 0.0_f32;
+        for &(fi, aw) in &amb_terms {
+            let val = sample_frame_raw_at(
+                &RawSampleSource {
+                    frame: &input.frames[fi],
+                    full_w: wu,
+                    full_h: hu,
+                    scaled_lut: &scaled_luts[fi],
+                    valid_limit: valid_limits[fi],
+                    dst_to_src: opt_affines[fi],
+                },
+                x,
+                y,
+            )?;
+            amb += aw * val;
+        }
+        amb.is_finite().then_some(amb)
+    };
+
+    for y in 0..hu {
+        let in_roi_y = y >= ry0 && y < ry1;
+        let in_out_y = y >= oy0 && y < oy1;
+        let row = y * wu;
+        for x in 0..wu {
+            if in_roi_y && x >= rx0 && x < rx1 {
+                continue;
+            }
+            if in_out_y && x >= ox0 && x < ox1 {
+                let p = row + x;
+                if input.valid_mask[p] != 0 {
+                    let v = input.ambient_l[p];
+                    if v.is_finite() {
+                        border.push(v);
+                    }
+                }
+            } else if let Some(v) = eval_outer_pixel(x, y) {
+                border.push(v);
+            }
+        }
+    }
+
+    (border.len() >= MIN_BORDER_PIXELS)
+        .then(|| median_f32_slice_fast(&mut border))
+        .flatten()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DemodScope {
     PaddedRoi,
@@ -4362,8 +4701,9 @@ fn demodulate_strobe_burst_scoped(
             .iter()
             .any(|f| f.illumination == BurstIllumination::Lit && f.pixels.contains(&255));
 
-    // Compute compact padded output ROI (covering FaceMesh MESH_MARGIN = 0.25)
-    // and aligned source work ROI (while LK stays bounded to roi_local).
+    // Compute compact padded output ROI covering the exact FaceMesh::landmarks
+    // centered square crop (margin = 0.25 -> 1.5x max side) plus 2 px for
+    // photometry's 3x3 sampling patch, while keeping LK bounded to roi_local.
     let max_shift = MAX_LK_SHIFT_PX.min(MAX_SHIFT_FRAC * f64::from(w.max(h)));
     let (out_roi, work_roi) = match scope {
         DemodScope::PaddedRoi => {
@@ -4372,13 +4712,24 @@ fn demodulate_strobe_burst_scoped(
             } else {
                 ROI_OUT_PAD_FALLBACK_PX
             };
-            let face_span = (roi.2 - roi.0).max(roi.3 - roi.1);
-            let out_pad = base_pad.max(face_span / 4);
+            let cx = 0.5 * (f64::from(ctx.face_bbox[0]) + f64::from(ctx.face_bbox[2]));
+            let cy = 0.5 * (f64::from(ctx.face_bbox[1]) + f64::from(ctx.face_bbox[3]));
+            let box_w = (f64::from(ctx.face_bbox[2]) - f64::from(ctx.face_bbox[0])).max(0.0);
+            let box_h = (f64::from(ctx.face_bbox[3]) - f64::from(ctx.face_bbox[1])).max(0.0);
+            let half = 0.5 * box_w.max(box_h) * 1.5;
+            let mesh_x0 = ((cx - half).floor().clamp(0.0, wu as f64) as usize).saturating_sub(2);
+            let mesh_y0 = ((cy - half).floor().clamp(0.0, hu as f64) as usize).saturating_sub(2);
+            let mesh_x1 = ((cx + half).ceil().clamp(0.0, wu as f64) as usize)
+                .saturating_add(2)
+                .min(wu);
+            let mesh_y1 = ((cy + half).ceil().clamp(0.0, hu as f64) as usize)
+                .saturating_add(2)
+                .min(hu);
             let or = (
-                roi.0.saturating_sub(out_pad),
-                roi.1.saturating_sub(out_pad),
-                (roi.2 + out_pad).min(wu),
-                (roi.3 + out_pad).min(hu),
+                roi.0.saturating_sub(base_pad).min(mesh_x0),
+                roi.1.saturating_sub(base_pad).min(mesh_y0),
+                (roi.2 + base_pad).max(mesh_x1).min(wu),
+                (roi.3 + base_pad).max(mesh_y1).min(hu),
             );
             let warp_pad = (max_shift.ceil() as usize).saturating_add(2);
             let lk_pad = (max_shift.ceil() as usize).saturating_add(4);
@@ -5033,48 +5384,31 @@ fn demodulate_strobe_burst_scoped(
     );
     let strobe_cov_slope = strobe_cov_slope_f64 as f32;
 
-    // Evaluate ambient border median lazily only when sunlight washout or emissive display
-    // classification can actually depend on it.
+    // Evaluate ambient border median lazily from the pixelwise-combined ambient
+    // image over shared validity support only when sunlight washout or emissive
+    // display classification can actually depend on it.
     let need_border_check = (ambient_median >= HIGH_AMBIENT_THRESH
         && active_to_ambient_eta < ETA_MIN_WASHOUT)
         || (strobe_cov_slope < EMISSIVE_SLOPE_MAX && active_to_ambient_eta < EMISSIVE_ETA_MAX);
     let ambient_border_med = if !need_border_check {
         None
-    } else if ctx.lut.monotone_non_decreasing {
-        let mut weighted_sum = 0.0_f64;
-        let mut weight_total = 0.0_f64;
-        let mut all_ok = true;
-        for (i, &aw) in amb_weights.iter().enumerate() {
-            if aw <= 0.0 {
-                continue;
-            }
-            let valid_limit =
-                frame_valid_u8_limit(frames[i].illumination, ctx.white_level, ctx.grey16_shift);
-            let (b_opt, _) = roi_border_and_face_medians_u8_raw(&RawBorderMedianInput {
-                pixels: frames[i].pixels,
-                plateau_mask: frames[i].plateau_mask,
-                valid_limit,
-                w: wu,
-                h: hu,
-                roi,
-                lut: &ctx.lut,
-                need_face: false,
-            });
-            if let Some(b_raw) = b_opt {
-                weighted_sum += aw * (b_raw / scales[i]);
-                weight_total += aw;
-            } else {
-                all_ok = false;
-                break;
-            }
-        }
-        if all_ok && weight_total > 0.0 {
-            Some(weighted_sum / weight_total)
-        } else {
-            roi_border_and_face_medians(&ambient_l, &valid_mask, wu, roi, hu, false).0
-        }
     } else {
-        roi_border_and_face_medians(&ambient_l, &valid_mask, wu, roi, hu, false).0
+        compute_lazy_ambient_border_median(&LazyBorderMedianInput {
+            frames,
+            ctx,
+            scales: &scales,
+            transforms: &transforms,
+            transient: &transient,
+            anchor_idx,
+            support_indices: &support_indices,
+            amb_weights: &amb_weights,
+            ambient_l: &ambient_l,
+            valid_mask: &valid_mask,
+            full_w: wu,
+            full_h: hu,
+            roi,
+            out_roi,
+        })
     };
     let border_is_dark_or_contrasty = ambient_border_med
         .is_some_and(|b| f64::from(ambient_median) / b.max(0.01) > 1.5 || b < 0.15);
@@ -7269,5 +7603,229 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_square_bbox_padded_roi_covers_facemesh_square_crop_and_3x3_margin() {
+        let (w, h) = (640u32, 400u32);
+        let wu = w as usize;
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        let lit = make_face_frame(w, h, |x, y| {
+            quantize_u8(0.45 + 0.10 * ((x as f64) * 0.03).sin() * ((y as f64) * 0.03).cos())
+        });
+        let dark = make_face_frame(w, h, |_x, _y| quantize_u8(0.08));
+        let frames = [
+            frame_input(&lit, BurstIllumination::Lit, 1_000, None, true),
+            frame_input(&dark, BurstIllumination::Dark, 17_000, None, false),
+            frame_input(&lit, BurstIllumination::Lit, 33_000, None, false),
+        ];
+
+        // Wide non-square detector box [220, 120, 420, 220]:
+        // FaceMesh::landmarks (margin=0.25) builds square crop x=170..470, y=20..320.
+        // Pixel (320, 50) lies outside naive rectangle padding [y=70..270] but inside FaceMesh crop.
+        let wide_bbox = [220.0_f32, 120.0, 420.0, 220.0];
+        let ctx_wide = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: wide_bbox,
+            lut,
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let res_roi = demodulate_strobe_burst_scoped(&frames, &ctx_wide, DemodScope::PaddedRoi);
+        let res_full = demodulate_strobe_burst_scoped(&frames, &ctx_wide, DemodScope::FullFrame);
+        assert_eq!(res_roi.quality.abstain_reason, None);
+        for &(px, py) in &[
+            (320usize, 50usize),
+            (320, 20),
+            (320, 320),
+            (170, 170),
+            (470, 170),
+        ] {
+            // Check both the point and its full 3x3 photometry neighborhood.
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let x = (px as isize + dx) as usize;
+                    let y = (py as isize + dy) as usize;
+                    let idx = y * wu + x;
+                    assert_eq!(
+                        res_roi.valid_mask[idx], 1,
+                        "wide bbox FaceMesh crop pixel ({x},{y}) around ({px},{py}) must be valid"
+                    );
+                    assert!(
+                        (res_roi.active_delta_l[idx] - res_full.active_delta_l[idx]).abs() <= 1e-6
+                    );
+                    assert!((res_roi.ambient_l[idx] - res_full.ambient_l[idx]).abs() <= 1e-6);
+                }
+            }
+        }
+        // Far corner outside the FaceMesh square crop remains cleanly zeroed.
+        assert_eq!(res_roi.valid_mask[0], 0);
+
+        // Tall portrait non-square detector box [270, 100, 370, 300]:
+        // FaceMesh square crop spans x=170..470, y=50..350.
+        let tall_bbox = [270.0_f32, 100.0, 370.0, 300.0];
+        let ctx_tall = StrobeDemodContext {
+            face_bbox: tall_bbox,
+            ..ctx_wide
+        };
+        let res_tall = demodulate_strobe_burst_scoped(&frames, &ctx_tall, DemodScope::PaddedRoi);
+        for &(px, py) in &[(180usize, 200usize), (460, 200), (320, 50), (320, 350)] {
+            let idx = py * wu + px;
+            assert_eq!(
+                res_tall.valid_mask[idx], 1,
+                "tall bbox FaceMesh crop pixel ({px},{py}) must be valid"
+            );
+        }
+
+        // Partially off-frame box [-100, 50, 100, 150]: unclamped span is 200
+        // (cx=0, cy=100, half=150 -> x in [0..150], y in [0..250]). Clamping
+        // before padding would stop at x=125 and drop samples in [125..150).
+        let off_edge_bbox = [-100.0_f32, 50.0, 100.0, 150.0];
+        let ctx_off = StrobeDemodContext {
+            face_bbox: off_edge_bbox,
+            ..ctx_wide
+        };
+        let res_off = demodulate_strobe_burst_scoped(&frames, &ctx_off, DemodScope::PaddedRoi);
+        let res_off_full = demodulate_strobe_burst_scoped(&frames, &ctx_off, DemodScope::FullFrame);
+        for &(px, py) in &[(140usize, 100usize), (150, 100), (50, 249)] {
+            let idx = py * wu + px;
+            assert_eq!(
+                res_off.valid_mask[idx], 1,
+                "partially off-frame FaceMesh crop pixel ({px},{py}) must stay valid"
+            );
+            assert!((res_off.active_delta_l[idx] - res_off_full.active_delta_l[idx]).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn dld_disjoint_bright_border_ambient_triggers_sunlight_washout_matching_full_frame() {
+        let (w, h) = (160u32, 120u32);
+        let bbox = [56.0_f32, 36.0, 104.0, 84.0];
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+
+        // High ambient inside face (0.60) and weak active step (0.04 -> eta ~ 0.067 < 0.25)
+        // puts the frame into the sunlight washout border-check branch.
+        // In D0 and D2, disjoint 40% halves of the outer border are bright (0.80) while the
+        // rest is dark (0.10): each single frame has border median 0.10 (< 0.15), yet the
+        // combined D-L-D ambient border (0.5 * D0 + 0.5 * D2) has 80% pixels at 0.45 -> median
+        // 0.45 (not dark/contrasty), so both FullFrame and PaddedRoi must abstain with
+        // SunlightWashoutLowSnr.
+        let in_face = |x: usize, y: usize| (56..104).contains(&x) && (36..84).contains(&y);
+        let border_total = (w as usize) * (h as usize) - 48 * 48;
+        let forty_pct = (border_total * 40) / 100;
+        let mut border_rank = vec![usize::MAX; (w * h) as usize];
+        let mut r = 0usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if !in_face(x, y) {
+                    border_rank[y * w as usize + x] = r;
+                    r += 1;
+                }
+            }
+        }
+        let d0 = make_face_frame(w, h, |x, y| {
+            if in_face(x, y) {
+                quantize_u8(0.60)
+            } else if border_rank[y * w as usize + x] < forty_pct {
+                quantize_u8(0.80)
+            } else {
+                quantize_u8(0.10)
+            }
+        });
+        let d2 = make_face_frame(w, h, |x, y| {
+            if in_face(x, y) {
+                quantize_u8(0.60)
+            } else {
+                let rk = border_rank[y * w as usize + x];
+                if rk >= forty_pct && rk < 2 * forty_pct {
+                    quantize_u8(0.80)
+                } else {
+                    quantize_u8(0.10)
+                }
+            }
+        });
+        let l1 = make_face_frame(w, h, |x, y| {
+            if in_face(x, y) {
+                quantize_u8(0.64)
+            } else {
+                quantize_u8(0.45)
+            }
+        });
+
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut,
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let frames = [
+            frame_input(&d0, BurstIllumination::Dark, 1_000, None, false),
+            frame_input(&l1, BurstIllumination::Lit, 17_000, None, true),
+            frame_input(&d2, BurstIllumination::Dark, 33_000, None, false),
+        ];
+        let res_full = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::FullFrame);
+        let res_roi = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::PaddedRoi);
+        assert_eq!(
+            res_full.quality.abstain_reason,
+            Some(PhotometryAbstainReason::SunlightWashoutLowSnr)
+        );
+        assert_eq!(
+            res_roi.quality.abstain_reason,
+            Some(PhotometryAbstainReason::SunlightWashoutLowSnr),
+            "PaddedRoi must compute border median on combined pixelwise ambient matching FullFrame"
+        );
+        assert_eq!(
+            res_roi.quality.emissive_display_anomaly,
+            res_full.quality.emissive_display_anomaly
+        );
+
+        // Single pair with saturated Lit background: most border pixels have
+        // Dark=13, Lit=255 (clipped), while remaining border has Dark=77, Lit=80.
+        // Shared validity must exclude clipped Lit border pixels so the border
+        // median is 77/255 (not 13/255), triggering SunlightWashoutLowSnr on
+        // both FullFrame and PaddedRoi.
+        let seventy_pct = (border_total * 70) / 100;
+        let sp_dark = make_face_frame(w, h, |x, y| {
+            if in_face(x, y) {
+                80
+            } else if border_rank[y * w as usize + x] < seventy_pct {
+                13
+            } else {
+                77
+            }
+        });
+        let sp_lit = make_face_frame(w, h, |x, y| {
+            if in_face(x, y) {
+                83
+            } else if border_rank[y * w as usize + x] < seventy_pct {
+                255
+            } else {
+                80
+            }
+        });
+        let sp_frames = [
+            frame_input(&sp_lit, BurstIllumination::Lit, 1_000, None, true),
+            frame_input(&sp_dark, BurstIllumination::Dark, 17_000, None, false),
+        ];
+        let sp_full = demodulate_strobe_burst_scoped(&sp_frames, &ctx, DemodScope::FullFrame);
+        let sp_roi = demodulate_strobe_burst_scoped(&sp_frames, &ctx, DemodScope::PaddedRoi);
+        assert_eq!(
+            sp_full.quality.abstain_reason,
+            Some(PhotometryAbstainReason::SunlightWashoutLowSnr)
+        );
+        assert_eq!(
+            sp_roi.quality.abstain_reason,
+            Some(PhotometryAbstainReason::SunlightWashoutLowSnr),
+            "PaddedRoi border median must preserve shared Lit validity support"
+        );
     }
 }

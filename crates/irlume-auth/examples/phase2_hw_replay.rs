@@ -18,7 +18,7 @@ mod bundle_reader;
 #[path = "phase2_hw_common/writer.rs"]
 mod bundle_writer;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::ops::Range;
@@ -2838,7 +2838,32 @@ struct CampaignReportData {
     hw5_fundamental_dlt_s7_s8: Option<f64>,
     hw6_latency: Hw6LatencySummary,
     hw7: Hw7Summary,
-    hw7_effective_white_level: Option<u8>,
+    hw7_effective_white_levels: Vec<Option<u8>>,
+}
+
+fn collect_distinct_effective_white_levels(
+    rails: impl IntoIterator<Item = Option<u8>>,
+) -> Vec<Option<u8>> {
+    let distinct: BTreeSet<Option<u8>> = rails.into_iter().collect();
+    distinct.into_iter().collect()
+}
+
+fn format_effective_white_levels(rails: &[Option<u8>]) -> String {
+    match rails {
+        [] => "none".to_string(),
+        [Some(wl)] => wl.to_string(),
+        [None] => "none".to_string(),
+        many => {
+            let parts: Vec<String> = many
+                .iter()
+                .map(|r| match r {
+                    Some(wl) => wl.to_string(),
+                    None => "none".to_string(),
+                })
+                .collect();
+            format!("mixed ({})", parts.join(", "))
+        }
+    }
 }
 
 fn evaluate_campaign_hw2(
@@ -4880,7 +4905,9 @@ fn analyze_campaign(
         &hw6_latency,
     );
     let hw7_pass = evaluate_hw7_pass(&hw7);
-    let hw7_effective_white_level = intermediates.iter().find_map(|it| it.effective_white_level);
+    let hw7_effective_white_levels = collect_distinct_effective_white_levels(
+        intermediates.iter().map(|it| it.effective_white_level),
+    );
 
     Ok(CampaignReportData {
         campaign,
@@ -4922,7 +4949,7 @@ fn analyze_campaign(
         hw5_fundamental_dlt_s7_s8: stereo_calib.fundamental.map(|f| f.dlt_s7_over_s8),
         hw6_latency,
         hw7,
-        hw7_effective_white_level,
+        hw7_effective_white_levels,
     })
 }
 
@@ -5768,10 +5795,7 @@ fn build_share_safe_exports(
         fmt_opt_f64(report.hw7.alt_9tap_max_unclipped, 5),
         report.hw7.total_plateau_flagged_count,
     );
-    let eff_rail_str = match report.hw7_effective_white_level {
-        Some(wl) => wl.to_string(),
-        None => "none".to_string(),
-    };
+    let eff_rail_str = format_effective_white_levels(&report.hw7_effective_white_levels);
     let _ = writeln!(
         md,
         "- **Effective Ground-Truth ISP Rail (`saturated_frac_of`):** `{eff_rail_str}`"
@@ -7107,7 +7131,7 @@ mod tests {
                 total_plateau_flagged_count: 1,
                 ..Hw7Summary::default()
             },
-            hw7_effective_white_level: Some(255),
+            hw7_effective_white_levels: vec![Some(255)],
         };
 
         let (jsonl, md) = build_share_safe_exports(&report, &canaries)
@@ -7852,7 +7876,7 @@ mod tests {
             hw5_fundamental_dlt_s7_s8: None,
             hw6_latency: Hw6LatencySummary::default(),
             hw7: Hw7Summary::default(),
-            hw7_effective_white_level: Some(255),
+            hw7_effective_white_levels: vec![Some(255)],
         };
         let (_j, md) = build_share_safe_exports(&dummy_report, &[]).expect("not_run export");
         assert!(md.contains("| **HW-6** | CPU Latency & LK Convergence | **NOT_RUN** |"));
@@ -8249,7 +8273,7 @@ mod tests {
             hw5_fundamental_dlt_s7_s8: None,
             hw6_latency: Hw6LatencySummary::default(),
             hw7: Hw7Summary::default(),
-            hw7_effective_white_level: Some(255),
+            hw7_effective_white_levels: vec![Some(255)],
         };
         let (jsonl, md) = build_share_safe_exports(&report, &canary_refs)
             .expect("share-safe export with USER=alice must redact tag and pass audit");
@@ -8806,5 +8830,34 @@ mod tests {
             evaluate_oriented_flat_cross_saturation(&snap_clean, &bbox, &lm, SensorRotation::Deg0)
                 .expect("flat_cross unclipped");
         assert!(!fc_clean.tight_washout_flagged);
+
+        // Campaign effective-rail aggregation reports every distinct effective rail
+        // (and explicit mixed summary) instead of dropping rails after the first Some.
+        assert_eq!(
+            format_effective_white_levels(&collect_distinct_effective_white_levels([
+                Some(250),
+                Some(250),
+            ])),
+            "250"
+        );
+        assert_eq!(
+            format_effective_white_levels(&collect_distinct_effective_white_levels([None, None])),
+            "none"
+        );
+        assert_eq!(
+            format_effective_white_levels(&collect_distinct_effective_white_levels([
+                Some(250),
+                Some(235),
+                Some(250),
+            ])),
+            "mixed (235, 250)"
+        );
+        assert_eq!(
+            format_effective_white_levels(&collect_distinct_effective_white_levels([
+                None,
+                Some(250),
+            ])),
+            "mixed (none, 250)"
+        );
     }
 }

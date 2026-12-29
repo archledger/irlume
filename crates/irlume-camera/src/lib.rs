@@ -54,7 +54,9 @@ pub use connected::{
 pub mod contracts;
 pub mod emitter_journal;
 pub mod flat_cross;
-pub use flat_cross::{FlatCrossSaturation, RawIrFrameSnapshot, RawIrPixelFormat};
+pub use flat_cross::{
+    compute_oriented_bright_plateau_mask, FlatCrossSaturation, RawIrFrameSnapshot, RawIrPixelFormat,
+};
 pub mod frame_interval;
 pub mod frame_provenance;
 mod inventory;
@@ -15873,6 +15875,19 @@ impl IrCamera {
         self.session_with_startup(progress, IrSessionStartup::Fixed)
     }
 
+    /// Start a fixed-startup IR session with cooperative cancellation and
+    /// deadline enforcement.
+    ///
+    /// # Errors
+    /// Returns cancellation, deadline expiration, or the errors of
+    /// [`Self::session_with_progress`].
+    pub fn session_with_control(
+        &self,
+        control: &CaptureControl,
+    ) -> irlume_common::Result<IrSession<'_>> {
+        self.session_with_control_and_startup(control, IrSessionStartup::Fixed)
+    }
+
     /// Arm IR for a held pair, deferring its rate window to [`establish_pair_rate`].
     ///
     /// Emitter setup and metadata ordering are preserved. Image STREAMON waits
@@ -16750,6 +16765,70 @@ impl IrSession<'_> {
             self.cam.sensor_mount.effective_rotation(),
             norm_bbox,
         );
+    }
+
+    /// Drain this IR session non-stalling after an inter-burst IR Face-AE ROI
+    /// write when running in sequential IR-only mode (ADR-0048).
+    ///
+    /// Reuses `drain_pair_for_roi_settle_with` with a no-op RGB drain while
+    /// keeping IR strictly non-retaining and clearing retained probe frames on
+    /// entry, error, cancellation, privacy refusal, or unwind.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation (`Preempted` / `DeadlineExpired`), privacy
+    /// refusal (after IR privacy teardown), and IR transport or continuity
+    /// errors (revoking cached IR rate evidence).
+    pub fn drain_for_roi_settle(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> irlume_common::Result<RoiSettleSummary> {
+        let sensor_bbox = self.pending_roi_settle_sensor_bbox.take();
+        let has_meta = self.meta.is_some();
+        let ir_control = self.stream.control.clone();
+        let is_cancellation =
+            |error: &Error| matches!(error, Error::Preempted(_) | Error::DeadlineExpired);
+        finish_roi_settle(
+            self,
+            |ir| {
+                if let Some(log) = ir.meta.as_mut() {
+                    log.begin_burst();
+                }
+                drain_pair_for_roi_settle_with(
+                    has_meta,
+                    deadline,
+                    std::time::Instant::now,
+                    || ir_control.check(),
+                    |_| Ok(0),
+                    |step_deadline| {
+                        let ready = match ir.wait_ready_until(step_deadline) {
+                            Ok(ready) => ready,
+                            Err(error) => {
+                                if !is_cancellation(&error) {
+                                    ir.invalidate_rate_evidence();
+                                }
+                                return Err(error);
+                            }
+                        };
+                        if !ready {
+                            return Ok(RoiSettleIrStep::DeadlineExpired);
+                        }
+                        match ir.discard_frame_for_roi_settle(sensor_bbox) {
+                            Ok((illum, stats)) => Ok(RoiSettleIrStep::Dequeued(illum, stats)),
+                            Err(error) => {
+                                if !is_cancellation(&error) {
+                                    ir.invalidate_rate_evidence();
+                                }
+                                Err(error)
+                            }
+                        }
+                    },
+                )
+            },
+            |ir| {
+                ir.clear_retained_probe_frames();
+            },
+        )
     }
 
     pub(crate) const fn parked_startup_buffers(&self) -> u32 {
@@ -42545,6 +42624,199 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered.ir_frames, 9);
+    }
+
+    #[test]
+    fn ir_session_drain_for_roi_settle_source_contract() {
+        let lib = include_str!("lib.rs");
+        let ir_impl_idx = lib
+            .find("\nimpl IrSession<'_> {")
+            .expect("impl IrSession present");
+        let drain_tail = source_body(&lib[ir_impl_idx..], "\n    pub fn drain_for_roi_settle(");
+        let drain_end = drain_tail
+            .find("\n    }\n")
+            .expect("drain_for_roi_settle closing brace");
+        let drain_body = &drain_tail[..drain_end];
+
+        assert!(
+            drain_body.contains("self.pending_roi_settle_sensor_bbox.take()"),
+            "IrSession::drain_for_roi_settle must consume pending_roi_settle_sensor_bbox via take()"
+        );
+        assert!(
+            drain_body.contains("finish_roi_settle("),
+            "IrSession::drain_for_roi_settle must run under finish_roi_settle"
+        );
+        assert!(
+            drain_body.contains("drain_pair_for_roi_settle_with("),
+            "IrSession::drain_for_roi_settle must reuse drain_pair_for_roi_settle_with"
+        );
+        assert!(
+            drain_body.contains("|_| Ok(0)"),
+            "IrSession::drain_for_roi_settle must pass a no-op RGB drain"
+        );
+        assert!(
+            drain_body.contains("discard_frame_for_roi_settle(sensor_bbox)"),
+            "IrSession::drain_for_roi_settle must drain IR via discard_frame_for_roi_settle(sensor_bbox)"
+        );
+        assert!(
+            drain_body.contains("clear_retained_probe_frames()"),
+            "IrSession::drain_for_roi_settle must clear retained probe frames via finish_roi_settle"
+        );
+        assert!(
+            !drain_body.contains("discard_frame_retaining"),
+            "IrSession::drain_for_roi_settle must keep IR strictly non-retaining"
+        );
+
+        // Paired drain_pair_for_roi_settle stays present and retains its exact contract.
+        let settle_fn = source_body(lib, "\npub fn drain_pair_for_roi_settle(");
+        assert!(settle_fn.contains("ir.pending_roi_settle_sensor_bbox.take()"));
+        assert!(settle_fn.contains("finish_roi_settle("));
+        assert!(settle_fn
+            .contains("paired_processing::merge_checks(rgb_control.check(), ir_control.check())"));
+        assert!(settle_fn.contains("rgb.discard_frame_retaining()"));
+        assert!(settle_fn.contains("ir.discard_frame_for_roi_settle(sensor_bbox)"));
+        assert!(!settle_fn.contains("ir.discard_frame_retaining()"));
+        assert!(settle_fn.contains("rgb.clear_retained_probe_frames();"));
+        assert!(settle_fn.contains("ir.clear_retained_probe_frames();"));
+    }
+
+    #[test]
+    fn ir_only_roi_settle_drain_noop_rgb_converges_caps_and_cleans_up() {
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(2);
+        let stats = |mean_luma, saturated_frac| {
+            Some(RoiSettleFrameStats {
+                mean_luma,
+                saturated_frac,
+            })
+        };
+
+        // (a) UVCM early convergence with no-op RGB drain -> rgb_frames == 0, lit_frames == 4.
+        let lit_seq = [
+            (220.0, 0.25f32),
+            (190.0, 0.12),
+            (155.0, 0.03),
+            (153.5, 0.02),
+            (153.0, 0.02),
+        ];
+        let mut idx = 0usize;
+        let converged = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                let i = idx;
+                idx += 1;
+                if i % 2 == 0 {
+                    let (m, s) = lit_seq[(i / 2).min(lit_seq.len() - 1)];
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Lit),
+                        stats(m, s),
+                    ))
+                } else {
+                    Ok(RoiSettleIrStep::Dequeued(
+                        Some(ir_metadata::Illumination::Dark),
+                        stats(20.0, 0.0),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(converged.rgb_frames, 0);
+        assert_eq!(converged.lit_frames, 4);
+        assert_eq!(converged.ir_frames, 7);
+
+        // (b) UVCM fallback cap -> lit_frames == 12, rgb_frames == 0.
+        let mut idx = 0u32;
+        let uvcm_cap = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| {
+                idx += 1;
+                Ok(RoiSettleIrStep::Dequeued(
+                    Some(if idx % 2 == 1 {
+                        ir_metadata::Illumination::Lit
+                    } else {
+                        ir_metadata::Illumination::Dark
+                    }),
+                    None,
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(uvcm_cap.rgb_frames, 0);
+        assert_eq!(uvcm_cap.lit_frames, 12);
+        assert_eq!(uvcm_cap.ir_frames, 23);
+
+        // (c) Non-UVCM fallback cap -> ir_frames == 24, rgb_frames == 0.
+        let non_uvcm_cap = drain_pair_for_roi_settle_with(
+            false,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| Ok(RoiSettleIrStep::Dequeued(None, None)),
+        )
+        .unwrap();
+        assert_eq!(non_uvcm_cap.rgb_frames, 0);
+        assert_eq!(non_uvcm_cap.ir_frames, 24);
+        assert_eq!(non_uvcm_cap.lit_frames, 0);
+
+        // (d) DeadlineExpired IR step stops immediately with rgb_frames == 0.
+        let expired = drain_pair_for_roi_settle_with(
+            true,
+            deadline,
+            || start,
+            || Ok(()),
+            |_| Ok(0),
+            |_| Ok(RoiSettleIrStep::DeadlineExpired),
+        )
+        .unwrap();
+        assert_eq!(expired.rgb_frames, 0);
+        assert_eq!(expired.ir_frames, 0);
+        assert_eq!(expired.lit_frames, 0);
+
+        // (e) finish_roi_settle clears retained frames on entry (1x on Ok) and again on error (2x).
+        let mut clears_ok = 0u32;
+        let ok_res = finish_roi_settle(
+            &mut clears_ok,
+            |count| {
+                assert_eq!(*count, 1, "clear must run on entry before drain starts");
+                Ok(RoiSettleSummary::default())
+            },
+            |count| *count += 1,
+        );
+        assert!(ok_res.is_ok());
+        assert_eq!(clears_ok, 1);
+
+        let mut clears_preempted = 0u32;
+        let preempted = finish_roi_settle(
+            &mut clears_preempted,
+            |count| {
+                assert_eq!(*count, 1);
+                Err::<RoiSettleSummary, _>(Error::Preempted("cancelled".into()))
+            },
+            |count| *count += 1,
+        );
+        assert!(matches!(preempted, Err(Error::Preempted(_))));
+        assert_eq!(clears_preempted, 2);
+
+        let mut clears_hw = 0u32;
+        let hw_err = finish_roi_settle(
+            &mut clears_hw,
+            |count| {
+                assert_eq!(*count, 1);
+                Err::<RoiSettleSummary, _>(Error::Hardware("ir stream fault".into()))
+            },
+            |count| *count += 1,
+        );
+        assert!(matches!(hw_err, Err(Error::Hardware(_))));
+        assert_eq!(clears_hw, 2);
     }
 
     #[test]

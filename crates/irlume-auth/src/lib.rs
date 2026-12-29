@@ -722,96 +722,9 @@ fn compute_gate_plateau_mask(
     oriented_h: u32,
     face_bbox: &[f32; 4],
 ) -> Option<Vec<u8>> {
-    use irlume_camera::sensor_mount::SensorRotation;
-    use irlume_camera::RawIrPixelFormat;
-    if snapshot.pixel == RawIrPixelFormat::MjpgLuma || oriented_w < 5 || oriented_h < 5 {
-        return None;
-    }
-    if rotation.oriented_dims(snapshot.width, snapshot.height) != (oriented_w, oriented_h) {
-        return None;
-    }
-    if !face_bbox.iter().all(|v| v.is_finite())
-        || face_bbox[0] >= face_bbox[2]
-        || face_bbox[1] >= face_bbox[3]
-    {
-        return None;
-    }
-    let sw = usize::try_from(snapshot.width).ok()?;
-    let sh = usize::try_from(snapshot.height).ok()?;
-    let min_row = match snapshot.pixel {
-        RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => sw,
-        RawIrPixelFormat::Grey16 | RawIrPixelFormat::YuyvLuma => sw.checked_mul(2)?,
-        RawIrPixelFormat::MjpgLuma => return None,
-    };
-    if sh == 0 || snapshot.stride_bytes < min_row {
-        return None;
-    }
-    let min_bytes = (sh - 1)
-        .checked_mul(snapshot.stride_bytes)?
-        .checked_add(min_row)?;
-    if snapshot.payload.len() < min_bytes {
-        return None;
-    }
-    let w = usize::try_from(oriented_w).ok()?;
-    let h = usize::try_from(oriented_h).ok()?;
-    let len = w.checked_mul(h)?;
-    let sample = |x: usize, y: usize| -> u16 {
-        let (sx, sy) = match rotation {
-            SensorRotation::Deg0 => (x, y),
-            SensorRotation::Deg90 => (h - 1 - y, x),
-            SensorRotation::Deg180 => (w - 1 - x, h - 1 - y),
-            SensorRotation::Deg270 => (y, w - 1 - x),
-        };
-        let row = sy * snapshot.stride_bytes;
-        match snapshot.pixel {
-            RawIrPixelFormat::Grey8 | RawIrPixelFormat::Nv12Luma => {
-                u16::from(snapshot.payload[row + sx])
-            }
-            RawIrPixelFormat::YuyvLuma => u16::from(snapshot.payload[row + 2 * sx]),
-            RawIrPixelFormat::Grey16 => {
-                let off = row + 2 * sx;
-                u16::from_le_bytes([snapshot.payload[off], snapshot.payload[off + 1]])
-            }
-            RawIrPixelFormat::MjpgLuma => 0,
-        }
-    };
-    let max_x = (w - 2) as isize;
-    let max_y = (h - 2) as isize;
-    let fx0 = (face_bbox[0].floor() as isize).clamp(2, max_x) as usize;
-    let fy0 = (face_bbox[1].floor() as isize).clamp(2, max_y) as usize;
-    let fx1 = (face_bbox[2].ceil() as isize).clamp(2, max_x) as usize;
-    let fy1 = (face_bbox[3].ceil() as isize).clamp(2, max_y) as usize;
-    if fx1 <= fx0 || fy1 <= fy0 {
-        return None;
-    }
-    let mut sum = 0u64;
-    let mut count = 0u64;
-    for y in fy0..fy1 {
-        for x in fx0..fx1 {
-            sum += u64::from(sample(x, y));
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return None;
-    }
-    let avg_face_luma = sum as f64 / count as f64;
-    let mut mask = vec![0u8; len];
-    for y in 2..(h - 2) {
-        let row = y * w;
-        for x in 2..(w - 2) {
-            let p = sample(x, y);
-            if f64::from(p) > avg_face_luma
-                && p == sample(x - 2, y)
-                && p == sample(x + 2, y)
-                && p == sample(x, y - 2)
-                && p == sample(x, y + 2)
-            {
-                mask[row + x] = 1;
-            }
-        }
-    }
-    Some(mask)
+    irlume_camera::compute_oriented_bright_plateau_mask(
+        snapshot, rotation, oriented_w, oriented_h, face_bbox,
+    )
 }
 
 fn linearize_rgb_luma(

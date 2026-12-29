@@ -161,13 +161,20 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
 
 ### 5. Empirical Gates 2-4, PR 1B activation, and production disassembly audit
 
+**Gate 2 timing amendment (2026-12-27, maintainer-approved):** The PR 1A draft
+criterion required bit-exact `q30_sha256` parity across baseline `x86_64`,
+`AVX2`, and `aarch64` before PR 1B activation. Because the `x86_64` portion of
+Gate 2 (max delta `5.68e-5 < 1.38e-3`, `0 / 102,520` decision flips,
+`102,520 / 102,520` tie-break parity, and integer-only branchless release
+disassembly) passed while `AVX2`/`aarch64` cross-host verification is scheduled
+for the pre-release qualification lane, PR 1B activates Q15/Q30 scoring on
+`main` and moves the cross-ISA `q30_sha256` / disassembly parity criterion to a
+required pre-`v0.22.0` release gate (never waived).
+
 Phase 1A empirical validation on Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime
 `1.32.0`, packaged TFLite `libtensorflowlite_c.so`, production YuNet + AuraFace +
 FaceMesh weights) completed Gates 1, 3, and 4, AFLW2000-3D PnP validation, and
-the `x86_64` portion of Gate 2 (precision, tie-break, and release disassembly);
-the cross-ISA Gate 2 promotion criterion (bit-exact `q30_sha256` digest and
-disassembly parity across baseline `x86_64`, `AVX2`, and `aarch64`) remains open
-prior to the `v0.22.0` release cut:
+the `x86_64` portion of Gate 2:
 
 1. **Gate 2 (`q15_parity_audit` - `x86_64` complete; `AVX2`/`aarch64` cross-ISA parity pending):**
    Across `102,520` real AuraFace pairs (`2,520` Oulu-CASIA RGB-NIR + `100,000`

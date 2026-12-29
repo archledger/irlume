@@ -42,7 +42,7 @@
 //!     --models /usr/share/irlume/models --json /tmp/phase3a-ablation.json
 
 use irlume_auth::{format_phase3_telemetry_log, Phase3ShadowTelemetry};
-use irlume_core::calib::IsometricCalibration;
+use irlume_core::calib::{fit_isometric, IsometricCalibration};
 use irlume_core::conformal::{
     audit_identity_level_fmr, evaluate_asymmetric_conformal_audit, ln_gamma, log_add_exp,
     pac_clopper_pearson_threshold, split_conformal_quantile, zero_error_pac_risk_floor,
@@ -672,6 +672,9 @@ fn read_le_i32(buf: &[u8], off: usize) -> Result<i32, String> {
 }
 
 fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
+    const MAX_BMP_DIM: usize = 32_768;
+    const MAX_BMP_PIXELS: usize = 64_000_000;
+
     if bytes.len() < 54 || &bytes[0..2] != b"BM" {
         return Err("invalid BMP signature".to_string());
     }
@@ -691,12 +694,26 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
     let top_down = raw_h < 0;
     let w = usize::try_from(raw_w).map_err(|_| "BMP width overflow".to_string())?;
     let h = usize::try_from(raw_h.unsigned_abs()).map_err(|_| "BMP height overflow".to_string())?;
+    if w > MAX_BMP_DIM || h > MAX_BMP_DIM {
+        return Err(format!("BMP dimensions {w}x{h} exceed limit {MAX_BMP_DIM}"));
+    }
     let npix = w.checked_mul(h).ok_or("BMP pixel count overflow")?;
-    let mut rgb = vec![0u8; npix.checked_mul(3).ok_or("BMP RGB size overflow")?];
+    if npix > MAX_BMP_PIXELS {
+        return Err(format!(
+            "BMP pixel count {npix} exceeds limit {MAX_BMP_PIXELS}"
+        ));
+    }
+    let rgb_len = npix.checked_mul(3).ok_or("BMP RGB size overflow")?;
+    if rgb_len > isize::MAX as usize {
+        return Err("BMP RGB buffer exceeds allocation limit".to_string());
+    }
 
-    match bpp {
+    // Validate bit depth, palette, stride, offset, and payload length BEFORE allocating `rgb`.
+    let (pal_start, pal_entries, row_stride) = match bpp {
         8 => {
-            let pal_start = 14 + dib_size;
+            let pal_start = 14usize
+                .checked_add(dib_size)
+                .ok_or("BMP palette start overflow")?;
             let pal_raw = read_le_u32(bytes, 46)? as usize;
             let pal_entries = if pal_raw == 0 { 256 } else { pal_raw.min(256) };
             let pal_end = pal_start
@@ -705,11 +722,35 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
             if pal_end > bytes.len() || pal_end > data_off {
                 return Err("BMP palette truncated".to_string());
             }
-            let row_stride = (w + 3) & !3;
+            let row_stride = w
+                .checked_add(3)
+                .map(|v| v & !3)
+                .ok_or("BMP 8-bit stride overflow")?;
             let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 8-bit payload truncated".to_string());
             }
+            (pal_start, pal_entries, row_stride)
+        }
+        24 => {
+            let row_bytes = w.checked_mul(3).ok_or("BMP 24-bit row overflow")?;
+            let row_stride = row_bytes
+                .checked_add(3)
+                .map(|v| v & !3)
+                .ok_or("BMP 24-bit stride overflow")?;
+            let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
+            if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
+                return Err("BMP 24-bit payload truncated".to_string());
+            }
+            (0, 0, row_stride)
+        }
+        other => return Err(format!("unsupported BMP bit depth {other}")),
+    };
+
+    let mut rgb = vec![0u8; rgb_len];
+
+    match bpp {
+        8 => {
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src = &bytes[data_off + row * row_stride..data_off + row * row_stride + w];
@@ -727,11 +768,6 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
             }
         }
         24 => {
-            let row_stride = (w * 3 + 3) & !3;
-            let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
-            if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
-                return Err("BMP 24-bit payload truncated".to_string());
-            }
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src = &bytes[data_off + row * row_stride..data_off + row * row_stride + w * 3];
@@ -743,7 +779,7 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                 }
             }
         }
-        other => return Err(format!("unsupported BMP bit depth {other}")),
+        _ => unreachable!("bpp already validated"),
     }
 
     Ok(LoadedImage {
@@ -1568,21 +1604,23 @@ fn eval_multi_template_benchmark(
         Ok(())
     };
 
-    if train_ids.len() >= 8 {
-        let mut fold_a = Vec::new();
-        let mut fold_b = Vec::new();
-        for (k, &s) in train_ids.iter().enumerate() {
-            if k % 2 == 0 {
-                fold_a.push(s);
-            } else {
-                fold_b.push(s);
-            }
-        }
-        score_oof_fold(&fold_a, &fold_b)?;
-        score_oof_fold(&fold_b, &fold_a)?;
-    } else {
-        score_oof_fold(&train_ids, &train_ids)?;
+    if train_ids.len() < 4 {
+        return Err(format!(
+            "{dataset_name}: fewer than 4 training identities ({}) required for disjoint 2-fold OOF calibration",
+            train_ids.len()
+        ));
     }
+    let mut fold_a = Vec::new();
+    let mut fold_b = Vec::new();
+    for (k, &s) in train_ids.iter().enumerate() {
+        if k % 2 == 0 {
+            fold_a.push(s);
+        } else {
+            fold_b.push(s);
+        }
+    }
+    score_oof_fold(&fold_a, &fold_b)?;
+    score_oof_fold(&fold_b, &fold_a)?;
 
     // 2. Fit final EM on full `train_ids` and attach OOF-calibrated logistic parameters.
     let (mut raw_params, w_em, med_norm) = fit_split_params(&train_ids)
@@ -2235,8 +2273,12 @@ fn run_gate_3_1_psda(
                         break;
                     }
                 }
-                ordered.extend(probe_tail);
-                if ordered.len() >= 11 {
+                // Require a complete 10-sample enrollment prefix before appending the
+                // reserved 4-image (2 frontal + 2 profile) probe tail so `scans[10..]`
+                // matches the exact 2:2 frontal/profile probe set at `max_n = 10`.
+                if ordered.len() >= 10 {
+                    ordered.truncate(10);
+                    ordered.extend(probe_tail);
                     cfp_ids.push(ordered);
                 }
             }
@@ -2490,15 +2532,17 @@ fn run_gate_3_1_psda(
         real_map.insert("aligned_fr_bundle".to_string(), Value::Object(bundle_map));
 
         // Gate ALL four real multi-template benchmarks (fail closed if any dataset is absent
-        // or fails strict FAR-span / per-N FNMR criteria).
+        // or fails strict FAR-span / per-N FNMR criteria; both criteria must hold for the
+        // same scoring method rather than mixing FAR from one method with FNMR from another).
         let eval_ds_ok = |ds: Option<&Value>| -> bool {
             let Some(v) = ds else {
                 return false;
             };
-            let flatter = v["psda_flatter_or_equal_far"].as_bool().unwrap_or(false)
-                || v["dend_flatter_or_equal_far"].as_bool().unwrap_or(false);
-            let fnmr_ok = v["psda_fnmr_1e3_le_heuristic"].as_bool().unwrap_or(false);
-            flatter && fnmr_ok
+            let psda_ok = v["psda_flatter_or_equal_far"].as_bool().unwrap_or(false)
+                && v["psda_fnmr_1e3_le_heuristic"].as_bool().unwrap_or(false);
+            let dend_ok = v["dend_flatter_or_equal_far"].as_bool().unwrap_or(false)
+                && v["dend_fnmr_1e3_le_heuristic"].as_bool().unwrap_or(false);
+            psda_ok || dend_ok
         };
         let lfw_ok = eval_ds_ok(real_map.get("lfw"));
         let cfpw_ok = eval_ds_ok(real_map.get("cfpw"));
@@ -3126,7 +3170,10 @@ fn run_gate_3_2_fusion(
         real_fusion_ok &= casia_beta_ok;
 
         // Compute concurrent t-EER pairing held-out OULU-CASIA identity LLRs with OULU-NPU PAD LLRs.
-        let t_eer_real = {
+        // Synthetic cross-dataset tandem pairing experiment (OULU-CASIA identity
+        // scores paired by deterministic seeded sampling with unrelated OULU-NPU
+        // PAD scores; NOT matched presentations).
+        let synthetic_cross_dataset_tandem = {
             let npu_live_llrs: Vec<f64> = npu_beta["test_live_llrs"]
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_f64).collect())
@@ -3140,25 +3187,46 @@ fn run_gate_3_2_fusion(
                 && !npu_live_llrs.is_empty()
                 && !npu_spoof_llrs.is_empty()
             {
+                let mut pair_rng = SplitMix64::new(seed ^ 0x3210_CAFE_BABE_0007);
                 let tar_bf: Vec<(f64, f64)> = te_corr_g
                     .iter()
-                    .enumerate()
-                    .map(|(k, &id)| (id, npu_live_llrs[k % npu_live_llrs.len()]))
+                    .map(|&id| {
+                        let idx = (pair_rng.next_u64() as usize) % npu_live_llrs.len();
+                        (id, npu_live_llrs[idx])
+                    })
                     .collect();
                 let non_bf: Vec<(f64, f64)> = te_corr_i
                     .iter()
-                    .enumerate()
                     .take(500)
-                    .map(|(k, &id)| (id, npu_live_llrs[k % npu_live_llrs.len()]))
+                    .map(|&id| {
+                        let idx = (pair_rng.next_u64() as usize) % npu_live_llrs.len();
+                        (id, npu_live_llrs[idx])
+                    })
                     .collect();
                 let spf: Vec<(f64, f64)> = npu_spoof_llrs
                     .iter()
-                    .enumerate()
-                    .map(|(k, &pad)| (te_corr_g[k % te_corr_g.len()], pad))
+                    .map(|&pad| {
+                        let idx = (pair_rng.next_u64() as usize) % te_corr_g.len();
+                        (te_corr_g[idx], pad)
+                    })
                     .collect();
-                evaluate_t_eer(&tar_bf, &non_bf, &spf)
+                let t_eer = evaluate_t_eer(&tar_bf, &non_bf, &spf);
+                json!({
+                    "matched_presentations": false,
+                    "methodology": "synthetic_cross_dataset_independence_pairing",
+                    "disclaimer": "Deterministic seeded pairing of OULU-CASIA identity LLRs with unrelated OULU-NPU PAD LLRs (assigning genuine identity LLRs to attacks under assumed independence); does not measure real-data matched-presentation tandem t-EER.",
+                    "n_target_bonafide": tar_bf.len(),
+                    "n_nontarget_bonafide": non_bf.len(),
+                    "n_spoof_paired": spf.len(),
+                    "t_eer": json_opt(t_eer),
+                })
             } else {
-                None
+                json!({
+                    "matched_presentations": false,
+                    "methodology": "synthetic_cross_dataset_independence_pairing",
+                    "status": "skipped_missing_scores",
+                    "t_eer": Value::Null,
+                })
             }
         };
 
@@ -3178,8 +3246,11 @@ fn run_gate_3_2_fusion(
                 "correlated_llr_psr": psr_oulu_corr.as_ref().map(psr_json),
                 "naive_sum_llr_psr": psr_oulu_naive.as_ref().map(psr_json),
                 "legacy_platt_fusion_psr": psr_oulu_leg.as_ref().map(psr_json),
-                "tandem_t_eer_with_oulu_npu_pad": json_opt(t_eer_real),
             }),
+        );
+        real_map.insert(
+            "synthetic_cross_dataset_tandem_pairing_experiment".to_string(),
+            synthetic_cross_dataset_tandem,
         );
         real_map.insert(
             "pad_results_2026_08_02_center_edge".to_string(),
@@ -3758,9 +3829,8 @@ fn run_gate_3_3_martingale(
             trap1_fixed_fas += 1;
         }
 
-        let mut ui =
-            ProfileNullAr1PadEProcess::new(0.0, d_sep, 1.0, 0.5, 0.0, 10.0, [0.2, 0.6, 0.9])
-                .ok_or("trap1 ui")?;
+        let mut ui = ProfileNullAr1PadEProcess::new(0.0, d_sep, 1.0, 0.5, 0.0, [0.2, 0.6, 0.9])
+            .ok_or("trap1 ui")?;
         for &x in &seq {
             if let Some(le) = ui.update(x) {
                 if le >= thr {
@@ -3808,7 +3878,6 @@ fn run_gate_3_3_martingale(
                 sigma_w.max(0.5),
                 tau_b.max(1.0),
                 0.5,
-                12.0,
                 [0.2, 0.6, 0.9],
             )
             .ok_or("ui_pad")?;
@@ -3891,9 +3960,8 @@ fn run_gate_3_3_martingale(
         let mut ui_fas = 0usize;
         for _ in 0..n_trials {
             let seq = sample_ri_ar1(&mut rng, 30, 0.0, 1.0, 0.0, rho_osc);
-            let mut ui =
-                ProfileNullAr1PadEProcess::new(0.0, d_sep, 1.0, 0.5, 0.0, 10.0, [0.2, 0.6, 0.9])
-                    .ok_or("osc ui")?;
+            let mut ui = ProfileNullAr1PadEProcess::new(0.0, d_sep, 1.0, 0.5, 0.0, [0.2, 0.6, 0.9])
+                .ok_or("osc ui")?;
             for &x in &seq {
                 if let Some(le) = ui.update(x) {
                     if le >= thr {
@@ -3913,7 +3981,7 @@ fn run_gate_3_3_martingale(
     let mut neg_tail_immune = true;
     {
         let mut ri = RiAr1IdentityMartingale::new(0.0, 2.0, 1.0, 2.0, 0.7, 10.0).ok_or("neg ri")?;
-        let mut ui = ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.5, 1.0, 0.5, 10.0, [0.2, 0.6, 0.9])
+        let mut ui = ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.5, 1.0, 0.5, [0.2, 0.6, 0.9])
             .ok_or("neg ui")?;
         for t in 0..20 {
             let x = if t % 2 == 0 { -8.0 } else { -5.0 };
@@ -3926,19 +3994,11 @@ fn run_gate_3_3_martingale(
     // Mean-1e6 shift invariance at rho = 0.999.
     let shift = 1_000_000.0_f64;
     let seq_base = sample_ri_ar1(&mut rng, 20, 0.0, 1.0, 0.0, 0.999);
-    let mut ui_base =
-        ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 0.5, 0.0, 2_000_000.0, [0.2, 0.6, 0.9])
-            .ok_or("ui_base")?;
-    let mut ui_shifted = ProfileNullAr1PadEProcess::new(
-        shift,
-        shift + 2.0,
-        1.0,
-        0.5,
-        0.0,
-        2_000_000.0,
-        [0.2, 0.6, 0.9],
-    )
-    .ok_or("ui_shifted")?;
+    let mut ui_base = ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 0.5, 0.0, [0.2, 0.6, 0.9])
+        .ok_or("ui_base")?;
+    let mut ui_shifted =
+        ProfileNullAr1PadEProcess::new(shift, shift + 2.0, 1.0, 0.5, 0.0, [0.2, 0.6, 0.9])
+            .ok_or("ui_shifted")?;
     let mut max_shift_diff = 0.0_f64;
     for &x in &seq_base {
         let a = ui_base.update(x).ok_or("base upd")?;
@@ -3955,7 +4015,7 @@ fn run_gate_3_3_martingale(
         && evaluate_non_closing_ville(10.0, 0.01, Some(5.0), Some(0.1), 2, 5)
             == SequentialStopDecision::EarlyDenySpoof;
     let reset_ok = {
-        let mut ui = ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 0.5, 0.0, 10.0, [0.2, 0.6, 0.9])
+        let mut ui = ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 0.5, 0.0, [0.2, 0.6, 0.9])
             .ok_or("reset ui")?;
         let first = ui.update(1.5).ok_or("first")?;
         let _ = ui.update(2.2);
@@ -4213,7 +4273,6 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 sigma_w_env,
                 tau_b_env,
                 tau_b_env.min(0.5),
-                10.0,
                 [0.2, 0.7, 0.97],
             );
             let mut avg = FrameAveragedBoundedEProcess::new(
@@ -4232,7 +4291,6 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 rev_sigma_w_env,
                 rev_tau_b_env,
                 rev_tau_b_env,
-                10.0,
                 [0.2, 0.7, 0.97],
             );
             let (mut hit_ui, mut hit_avg, mut hit_mrg, mut hit_iid) = (false, false, false, false);
@@ -4316,24 +4374,18 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 }
             }
         }
-        let rate = |c: usize| -> f64 {
-            if n_vids == 0 {
-                0.0
-            } else {
-                c as f64 / n_vids as f64
-            }
-        };
+        let rate = |c: usize| -> Option<f64> { (n_vids > 0).then(|| c as f64 / n_vids as f64) };
         json!({
             "n_videos": n_vids,
-            "ui_accept_rate": rate(ui_acc),
-            "frame_avg_accept_rate": rate(avg_acc),
-            "vovk_wang_merged_accept_rate": rate(merged_acc),
-            "naive_iid_accept_rate": rate(naive_iid_acc),
-            "frame_avg_early_deny_rate_within_5": rate(avg_deny_hits),
+            "ui_accept_rate": json_opt(rate(ui_acc)),
+            "frame_avg_accept_rate": json_opt(rate(avg_acc)),
+            "vovk_wang_merged_accept_rate": json_opt(rate(merged_acc)),
+            "naive_iid_accept_rate": json_opt(rate(naive_iid_acc)),
+            "frame_avg_early_deny_rate_within_5": json_opt(rate(avg_deny_hits)),
             "frame_avg_early_deny_mean_stop_frame": json_opt(mean_f64(&avg_deny_frames)),
-            "rev_ui_early_deny_rate_within_5": rate(rev_ui_deny_hits),
+            "rev_ui_early_deny_rate_within_5": json_opt(rate(rev_ui_deny_hits)),
             "rev_ui_early_deny_mean_stop_frame": json_opt(mean_f64(&rev_ui_deny_frames)),
-            "fixed_5frame_median_deny_rate": rate(med5_deny_hits),
+            "fixed_5frame_median_deny_rate": json_opt(rate(med5_deny_hits)),
         })
     };
 
@@ -4359,6 +4411,8 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     let spoof_clean_rep = eval_group(&te_spoof_clean);
     let hr1_rep = eval_group(&te_hr1);
 
+    let live_n = live_rep["n_videos"].as_u64().unwrap_or(0);
+    let spoof_clean_n = spoof_clean_rep["n_videos"].as_u64().unwrap_or(0);
     let clean_ui_apcer = spoof_clean_rep["ui_accept_rate"].as_f64().unwrap_or(1.0);
     let clean_mrg_apcer = spoof_clean_rep["vovk_wang_merged_accept_rate"]
         .as_f64()
@@ -4395,8 +4449,13 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         "test_spoof_all_dir": spoof_all_rep,
         "test_spoof_excl_hr1": spoof_clean_rep,
         "test_hr1_isolated": hr1_rep,
-        "clean_spoof_anytime_apcer_ok": clean_ui_apcer <= alpha_apcer + 1e-12 && clean_mrg_apcer <= alpha_apcer + 1e-12,
-        "early_deny_faster_than_vote5": rev_mean_stop < 5.0 && live_rev_deny_rate <= alpha_deny + 1e-12,
+        "clean_spoof_anytime_apcer_ok": spoof_clean_n > 0
+            && clean_ui_apcer <= alpha_apcer + 1e-12
+            && clean_mrg_apcer <= alpha_apcer + 1e-12,
+        "early_deny_faster_than_vote5": live_n > 0
+            && spoof_clean_n > 0
+            && rev_mean_stop < 5.0
+            && live_rev_deny_rate <= alpha_deny + 1e-12,
     }))
 }
 
@@ -4734,16 +4793,17 @@ fn run_gate_3_4_conformal(
         let casia_vids = cache
             .ensure_casia_fasd(datasets_root, m, max_videos, max_frames_per_video)?
             .to_vec();
-        real_map.insert("casia_fasd".to_string(), eval_casia_conformal(&casia_vids)?);
+        let casia_rep = eval_casia_conformal(&casia_vids)?;
+        real_conformal_ok &= casia_rep["audit_succeeded"].as_bool().unwrap_or(false);
+        real_map.insert("casia_fasd".to_string(), casia_rep);
 
         cache.ensure_oulu_identity(datasets_root, m, max_per_id)?;
         let oulu_seqs = cache
             .ensure_oulu_sequences(datasets_root, m, max_frames_per_video)?
             .to_vec();
-        real_map.insert(
-            "oulu_casia_nir_3_lightings".to_string(),
-            eval_oulu_lighting_conformal(&oulu_seqs)?,
-        );
+        let oulu_light_rep = eval_oulu_lighting_conformal(&oulu_seqs)?;
+        real_conformal_ok &= oulu_light_rep["audit_succeeded"].as_bool().unwrap_or(false);
+        real_map.insert("oulu_casia_nir_3_lightings".to_string(), oulu_light_rep);
     }
 
     let ctm_mc_cap =
@@ -5195,7 +5255,14 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         None
     };
 
+    let casia_audit_succeeded = !cal_live.is_empty()
+        && !test_live.is_empty()
+        && clean_worst_tau.is_finite()
+        && !test_apcer_at_clean_anchor.is_empty()
+        && test_live_bpcer.is_some();
+
     Ok(json!({
+        "audit_succeeded": casia_audit_succeeded,
         "cal_live_videos": cal_live.len(),
         "test_live_videos": test_live.len(),
         "species_summary": species_rows,
@@ -5252,12 +5319,22 @@ fn eval_oulu_lighting_conformal(seqs: &[OuluSeqScored]) -> Result<Value, String>
             2,
         )
     };
+    let strong_n = by_light.get("Strong").map_or(0, Vec::len);
+    let weak_n = by_light.get("Weak").map_or(0, Vec::len);
+    let dark_n = by_light.get("Dark").map_or(0, Vec::len);
+    let oulu_audit_succeeded = strong_n > 0
+        && weak_n > 0
+        && dark_n > 0
+        && audit.as_ref().is_some_and(|a| {
+            !a.clustered_quantiles.is_empty() && !a.overlapping_qr_weights.is_empty()
+        });
     Ok(json!({
+        "audit_succeeded": oulu_audit_succeeded,
         "modality": "VL_pad_vit_bonafide_across_3_lightings",
         "counts": {
-            "Strong": by_light.get("Strong").map_or(0, Vec::len),
-            "Weak": by_light.get("Weak").map_or(0, Vec::len),
-            "Dark": by_light.get("Dark").map_or(0, Vec::len),
+            "Strong": strong_n,
+            "Weak": weak_n,
+            "Dark": dark_n,
         },
         "clustered_groups": audit.as_ref().map(|a| {
             a.clustered_quantiles
@@ -5380,7 +5457,7 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
     );
     rec(
         "mart_ui_update_inf",
-        ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.5, 10.0, [0.2, 0.6, 0.9])
+        ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.5, [0.2, 0.6, 0.9])
             .is_some_and(|mut m| m.update(f64::INFINITY).is_none()),
     );
     rec(
@@ -5516,43 +5593,63 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
     let adr0008_ok = log_violations.is_empty();
 
     // 3. End-to-end Phase 3A shadow path incremental CPU latency microbenchmark (< 0.50 ms budget).
-    let mut slots_12 = [[0.0f32; PSDA_EMBED_DIM]; ACCOUNT_SLOTS];
-    let active_12 = [true; ACCOUNT_SLOTS];
-    for slot in &mut slots_12 {
-        *slot = rng.random_unit_512();
-    }
-    let bank_12 = Q15PsdaSlotBank::<ACCOUNT_SLOTS>::from_unit_slots(&slots_12, &active_12)
-        .ok_or("bench bank_12")?;
-    let probe_vec = rng.random_unit_512();
-    let mut galleries_3 = Vec::with_capacity(3);
-    for p_idx in 0..3 {
-        let mut modes = [
-            PsdaModeStat::inactive(),
-            PsdaModeStat::inactive(),
-            PsdaModeStat::inactive(),
-            PsdaModeStat::inactive(),
-        ];
-        for (m_idx, slot) in modes.iter_mut().enumerate() {
-            let dir = slots_12[p_idx * 4 + m_idx];
-            *slot = PsdaModeStat {
-                unit_dir: dir,
-                r_e: 400.0,
-                delta_log_bar_c_re: s511.delta_log_bar_c(400.0),
-                log_weight: -(4.0_f64).ln(),
-                scan_count: 2,
-                active: true,
-            };
+    // Mirrors the per-evaluation preparation performed by Engine::evaluate_phase3_shadow:
+    // rebuilding 3 RGB + 3 IR DEND profile galleries from enrollment scans, constructing
+    // Q15 slot banks during RGB/IR/cross-spectral scoring, applying stored ir_calibs_v2
+    // cross-spectral SO(512) calibration, Stage-2 fusion, 5-frame sequential e-processes,
+    // 4-channel CTM update, and ADR-0008 log formatting. Also benchmarks the unmigrated
+    // legacy in-memory fit_isometric fallback path separately.
+    const BENCH_PROFILES: usize = 3;
+    const BENCH_SCANS_PER_PROFILE: usize = 5;
+    let mut enrolled_rgb_scans: Vec<Vec<([f32; PSDA_EMBED_DIM], f64)>> =
+        Vec::with_capacity(BENCH_PROFILES);
+    let mut enrolled_ir_scans: Vec<Vec<([f32; PSDA_EMBED_DIM], f64)>> =
+        Vec::with_capacity(BENCH_PROFILES);
+    let mut enrolled_rgb_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(BENCH_PROFILES);
+    let mut enrolled_ir_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(BENCH_PROFILES);
+    let mut stored_calibs: Vec<IsometricCalibration> = Vec::with_capacity(BENCH_PROFILES);
+
+    for _ in 0..BENCH_PROFILES {
+        let rgb_anchor = rng.random_unit_512();
+        let ir_anchor = rng.random_unit_512();
+        let mut r_scans = Vec::with_capacity(BENCH_SCANS_PER_PROFILE);
+        let mut i_scans = Vec::with_capacity(BENCH_SCANS_PER_PROFILE);
+        let mut r_rows = Vec::with_capacity(BENCH_SCANS_PER_PROFILE);
+        let mut i_rows = Vec::with_capacity(BENCH_SCANS_PER_PROFILE);
+        for _ in 0..BENCH_SCANS_PER_PROFILE {
+            let rv = mix_unit_512(&rgb_anchor, &rng.random_unit_512(), 1.0, 0.25);
+            let iv = mix_unit_512(&ir_anchor, &rng.random_unit_512(), 1.0, 0.25);
+            r_scans.push((rv, 18.0));
+            i_scans.push((iv, 18.0));
+            r_rows.push(rv.to_vec());
+            i_rows.push(iv.to_vec());
         }
-        galleries_3.push(PsdaProfileGallery {
-            modes,
-            active_modes: 4,
-        });
+        let cal = fit_isometric(&i_rows, &r_rows).ok_or("bench stored calib")?;
+        stored_calibs.push(cal);
+        enrolled_rgb_scans.push(r_scans);
+        enrolled_ir_scans.push(i_scans);
+        enrolled_rgb_rows.push(r_rows);
+        enrolled_ir_rows.push(i_rows);
     }
+    let rgb_probe_vec = mix_unit_512(
+        &enrolled_rgb_scans[0][0].0,
+        &rng.random_unit_512(),
+        1.0,
+        0.2,
+    );
+    let ir_probe_vec = mix_unit_512(&enrolled_ir_scans[0][0].0, &rng.random_unit_512(), 1.0, 0.2);
+
     let cov_bench = ProbeQualityCovariates {
         pre_norm: Some(21.5),
         ofiq_sharpness: Some(0.65),
         arcface_pose_utility: Some(0.92),
         ofiq_illumination: Some(0.80),
+    };
+    let ir_cov_bench = ProbeQualityCovariates {
+        pre_norm: Some(19.0),
+        ofiq_sharpness: None,
+        arcface_pose_utility: None,
+        ofiq_illumination: None,
     };
     let beta_bench = BetaCalibrator::new(1.5, 1.5, 0.0).ok_or("bench beta")?;
     let aff_bench = AffineCalibrator::new(1.2, -0.5).ok_or("bench aff")?;
@@ -5573,59 +5670,171 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
 
     let mut ri_bench =
         RiAr1IdentityMartingale::new(-2.0, 4.0, 1.0, 2.0, 0.80, 12.0).ok_or("bench ri")?;
-    let mut ui_bench =
-        ProfileNullAr1PadEProcess::new(0.0, 3.0, 1.5, 2.0, 1.0, 8.0, [0.2, 0.6, 0.9])
-            .ok_or("bench ui")?;
+    let mut ui_bench = ProfileNullAr1PadEProcess::new(0.0, 3.0, 1.5, 2.0, 1.0, [0.2, 0.6, 0.9])
+        .ok_or("bench ui")?;
     let mut avg_bench =
         FrameAveragedBoundedEProcess::new(0.40, 0.75 / 0.40, 5).ok_or("bench avg")?;
 
+    let mut dend_us = Vec::with_capacity(100);
     let mut q15_us = Vec::with_capacity(100);
     let mut psda_us = Vec::with_capacity(100);
+    let mut cross_stored_us = Vec::with_capacity(100);
     let mut fusion_us = Vec::with_capacity(100);
     let mut mart_us = Vec::with_capacity(100);
     let mut ctm_us = Vec::with_capacity(100);
     let mut total_ms = Vec::with_capacity(100);
 
+    let inv_q30 = 1.0 / (Q30_SCALE as f64);
+
     for iter in 0..120usize {
         let t_all = Instant::now();
 
+        // Stage 1: per-evaluation DEND gallery rebuild (3 RGB + 3 IR profiles).
+        let t_dend = Instant::now();
+        let mut rgb_galleries = Vec::with_capacity(BENCH_PROFILES);
+        let mut ir_galleries = Vec::with_capacity(BENCH_PROFILES);
+        for p_idx in 0..BENCH_PROFILES {
+            let g_rgb =
+                build_dend_profile_gallery(&p_iso, black_box(&enrolled_rgb_scans[p_idx]), 0.25)
+                    .ok_or("bench rgb dend")?;
+            let g_ir =
+                build_dend_profile_gallery(&p_iso, black_box(&enrolled_ir_scans[p_idx]), 0.25)
+                    .ok_or("bench ir dend")?;
+            rgb_galleries.push(g_rgb);
+            ir_galleries.push(g_ir);
+        }
+        let d_dend = t_dend.elapsed().as_secs_f64() * 1e6;
+
+        // Stage 2: per-evaluation Q15 slot bank construction + probe quantization + dots (RGB + IR).
         let t0 = Instant::now();
-        let q_probe_vec = quantize_q15(black_box(&probe_vec)).ok_or("bench q15")?;
-        let q_probe: [i16; PSDA_EMBED_DIM] = q_probe_vec
+        let mut rgb_slots = [[0.0f32; PSDA_EMBED_DIM]; ACCOUNT_SLOTS];
+        let mut rgb_active = [false; ACCOUNT_SLOTS];
+        let mut ir_slots = [[0.0f32; PSDA_EMBED_DIM]; ACCOUNT_SLOTS];
+        let mut ir_active = [false; ACCOUNT_SLOTS];
+        for p_idx in 0..BENCH_PROFILES {
+            let base = p_idx * PSDA_MAX_MODES;
+            for m_idx in 0..PSDA_MAX_MODES {
+                if rgb_galleries[p_idx].modes[m_idx].active {
+                    rgb_slots[base + m_idx] = rgb_galleries[p_idx].modes[m_idx].unit_dir;
+                    rgb_active[base + m_idx] = true;
+                }
+                if ir_galleries[p_idx].modes[m_idx].active {
+                    ir_slots[base + m_idx] = ir_galleries[p_idx].modes[m_idx].unit_dir;
+                    ir_active[base + m_idx] = true;
+                }
+            }
+        }
+        let rgb_bank = Q15PsdaSlotBank::<ACCOUNT_SLOTS>::from_unit_slots(&rgb_slots, &rgb_active)
+            .ok_or("bench rgb bank")?;
+        let ir_bank = Q15PsdaSlotBank::<ACCOUNT_SLOTS>::from_unit_slots(&ir_slots, &ir_active)
+            .ok_or("bench ir bank")?;
+        let q_rgb_vec = quantize_q15(black_box(&rgb_probe_vec)).ok_or("bench q15 rgb")?;
+        let q_rgb: [i16; PSDA_EMBED_DIM] = q_rgb_vec
             .0
             .as_slice()
             .try_into()
-            .map_err(|_| "bench q_probe")?;
-        let dots = black_box(ct_psda_dots_q30::<ACCOUNT_SLOTS>(
-            black_box(&bank_12),
-            black_box(&q_probe),
+            .map_err(|_| "bench q_rgb")?;
+        let q_ir_vec = quantize_q15(black_box(&ir_probe_vec)).ok_or("bench q15 ir")?;
+        let q_ir: [i16; PSDA_EMBED_DIM] =
+            q_ir_vec.0.as_slice().try_into().map_err(|_| "bench q_ir")?;
+        let rgb_dots = black_box(ct_psda_dots_q30::<ACCOUNT_SLOTS>(
+            black_box(&rgb_bank),
+            black_box(&q_rgb),
         ));
+        let ir_dots = black_box(ct_psda_dots_q30::<ACCOUNT_SLOTS>(
+            black_box(&ir_bank),
+            black_box(&q_ir),
+        ));
+        drop(rgb_bank);
+        drop(ir_bank);
         let d_q15 = t0.elapsed().as_secs_f64() * 1e6;
 
+        // Stage 3: RGB + IR PSDA LLR scoring.
         let t1 = Instant::now();
-        let w_probe = p_iso.quality_map.concentration(black_box(&cov_bench));
-        let mut prof_llrs = [0.0_f64; 3];
-        for p_idx in 0..3 {
-            let mut cs = [0.0_f64; PSDA_MAX_MODES];
+        let w_rgb = p_iso.quality_map.concentration(black_box(&cov_bench));
+        let w_ir = p_iso.quality_map.concentration(black_box(&ir_cov_bench));
+        let mut rgb_prof_llrs = [0.0_f64; BENCH_PROFILES];
+        let mut ir_prof_llrs = [0.0_f64; BENCH_PROFILES];
+        for p_idx in 0..BENCH_PROFILES {
+            let mut cs_rgb = [0.0_f64; PSDA_MAX_MODES];
+            let mut cs_ir = [0.0_f64; PSDA_MAX_MODES];
             for m_idx in 0..PSDA_MAX_MODES {
-                cs[m_idx] = (dots[p_idx * 4 + m_idx] as f64) / (Q30_SCALE as f64);
+                cs_rgb[m_idx] = (rgb_dots[p_idx * PSDA_MAX_MODES + m_idx] as f64) * inv_q30;
+                cs_ir[m_idx] = (ir_dots[p_idx * PSDA_MAX_MODES + m_idx] as f64) * inv_q30;
             }
-            prof_llrs[p_idx] = psda_profile_calibrated_llr_from_cosines(
+            rgb_prof_llrs[p_idx] = psda_profile_calibrated_llr_from_cosines(
                 &p_iso,
-                &galleries_3[p_idx],
-                &cs,
-                w_probe,
+                &rgb_galleries[p_idx],
+                &cs_rgb,
+                w_rgb,
+                0.0,
+            )
+            .unwrap_or(0.0);
+            ir_prof_llrs[p_idx] = psda_profile_calibrated_llr_from_cosines(
+                &p_iso,
+                &ir_galleries[p_idx],
+                &cs_ir,
+                w_ir,
                 0.0,
             )
             .unwrap_or(0.0);
         }
-        let acc_llr = black_box(psda_account_llr(&prof_llrs, false).unwrap_or(0.0));
+        let acc_rgb_llr = black_box(psda_account_llr(&rgb_prof_llrs, false).unwrap_or(0.0));
+        let acc_ir_llr = black_box(psda_account_llr(&ir_prof_llrs, false).unwrap_or(0.0));
         let d_psda = t1.elapsed().as_secs_f64() * 1e6;
+
+        // Stage 4: cross-spectral SO(512) IR-to-RGB PSDA with stored ir_calibs_v2.
+        let t_cross = Instant::now();
+        let mut cross_llrs = [0.0_f64; BENCH_PROFILES];
+        for p_idx in 0..BENCH_PROFILES {
+            let cal = &stored_calibs[p_idx];
+            if !cal.is_valid(PSDA_EMBED_DIM) {
+                return Err("bench stored calib invalid".to_string());
+            }
+            let rot_vec = cal
+                .apply(black_box(&ir_probe_vec))
+                .ok_or("bench cross apply")?;
+            let rot_arr: [f32; PSDA_EMBED_DIM] =
+                rot_vec.as_slice().try_into().map_err(|_| "bench rot_arr")?;
+            let q_rot_vec = quantize_q15(&rot_arr).ok_or("bench q15 rot")?;
+            let q_rot: [i16; PSDA_EMBED_DIM] = q_rot_vec
+                .0
+                .as_slice()
+                .try_into()
+                .map_err(|_| "bench q_rot")?;
+            let mut slot_dirs = [[0.0f32; PSDA_EMBED_DIM]; PSDA_MAX_MODES];
+            let mut slot_active = [false; PSDA_MAX_MODES];
+            for (m_idx, mode) in rgb_galleries[p_idx].modes.iter().enumerate() {
+                if mode.active {
+                    slot_dirs[m_idx] = mode.unit_dir;
+                    slot_active[m_idx] = true;
+                }
+            }
+            let bank4 =
+                Q15PsdaSlotBank::<PSDA_MAX_MODES>::from_unit_slots(&slot_dirs, &slot_active)
+                    .ok_or("bench cross bank4")?;
+            let dots4 = ct_psda_dots_q30::<PSDA_MAX_MODES>(&bank4, &q_rot);
+            drop(bank4);
+            let mut cs4 = [0.0_f64; PSDA_MAX_MODES];
+            for m_idx in 0..PSDA_MAX_MODES {
+                cs4[m_idx] = (dots4[m_idx] as f64) * inv_q30;
+            }
+            cross_llrs[p_idx] = psda_profile_calibrated_llr_from_cosines(
+                &p_iso,
+                &rgb_galleries[p_idx],
+                &cs4,
+                w_ir,
+                0.0,
+            )
+            .unwrap_or(0.0);
+        }
+        let acc_cross_llr = black_box(psda_account_llr(&cross_llrs, false).unwrap_or(0.0));
+        let d_cross_stored = t_cross.elapsed().as_secs_f64() * 1e6;
 
         let t2 = Instant::now();
         let fused_id = fuse_identity_llr(
-            Some(acc_llr),
-            Some(acc_llr * 0.9),
+            Some(acc_rgb_llr),
+            Some(acc_ir_llr),
             0.85,
             0.80,
             false,
@@ -5676,9 +5885,9 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
         let (ctm_le, ctm_al) =
             black_box(ctm_bench.observe_session([Some(0.1), Some(-0.2), Some(0.05), Some(0.15)]));
         let tel = Phase3ShadowTelemetry {
-            psda_rgb_llr: Some(acc_llr),
-            psda_ir_llr: Some(acc_llr * 0.9),
-            psda_cross_llr: None,
+            psda_rgb_llr: Some(acc_rgb_llr),
+            psda_ir_llr: Some(acc_ir_llr),
+            psda_cross_llr: Some(acc_cross_llr),
             fused_id_llr: outer.llr_id,
             fused_pad_llr: outer.llr_pad,
             three_class_margin: outer.llr_margin,
@@ -5697,8 +5906,10 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
 
         let d_tot = t_all.elapsed().as_secs_f64() * 1000.0;
         if iter >= 20 {
+            dend_us.push(d_dend);
             q15_us.push(d_q15);
             psda_us.push(d_psda);
+            cross_stored_us.push(d_cross_stored);
             fusion_us.push(d_fus);
             mart_us.push(d_mart);
             ctm_us.push(d_ctm);
@@ -5706,9 +5917,46 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
         }
     }
 
+    // Legacy unmigrated raw-IR fallback: in-memory fit_isometric across 3 profiles
+    // (invoked only when stored ir_calibs_v2 is absent).
+    let mut legacy_fit_us = Vec::with_capacity(50);
+    for iter in 0..60usize {
+        let t_leg = Instant::now();
+        for p_idx in 0..BENCH_PROFILES {
+            let cal = fit_isometric(
+                black_box(&enrolled_ir_rows[p_idx]),
+                black_box(&enrolled_rgb_rows[p_idx]),
+            )
+            .ok_or("bench legacy fit_isometric")?;
+            let rot = cal
+                .apply(black_box(&ir_probe_vec))
+                .ok_or("bench legacy apply")?;
+            let _ = black_box(rot);
+        }
+        let d_leg = t_leg.elapsed().as_secs_f64() * 1e6;
+        if iter >= 10 {
+            legacy_fit_us.push(d_leg);
+        }
+    }
+
     let med_total_ms = median_f64(&total_ms).unwrap_or(f64::NAN);
     let p95_total_ms = quantile_f64(&total_ms, 0.95).unwrap_or(f64::NAN);
-    let latency_ok = med_total_ms.is_finite() && med_total_ms < 0.50;
+    let med_legacy_fit_us = median_f64(&legacy_fit_us).unwrap_or(f64::NAN);
+    let med_cross_stored_us = median_f64(&cross_stored_us).unwrap_or(f64::NAN);
+    let med_total_with_legacy_fit_ms =
+        med_total_ms + ((med_legacy_fit_us - med_cross_stored_us).max(0.0) / 1000.0);
+    let optimized_build = !cfg!(debug_assertions);
+    let latency_ok = if optimized_build {
+        med_total_ms.is_finite()
+            && med_total_ms < 0.50
+            && med_total_with_legacy_fit_ms.is_finite()
+            && med_total_with_legacy_fit_ms < 0.50
+    } else {
+        med_total_ms.is_finite()
+            && med_total_ms >= 0.0
+            && med_total_with_legacy_fit_ms.is_finite()
+            && med_total_with_legacy_fit_ms >= 0.0
+    };
 
     // 4. Required repo invariant diagnostics (fail closed if unreadable).
     let auth_lib_path = repo_root.join("crates/irlume-auth/src/lib.rs");
@@ -5742,13 +5990,22 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
         },
         "incremental_cpu_latency_ms": {
             "measured_iters": total_ms.len(),
-            "q15_12slot_median_us": json_opt(median_f64(&q15_us)),
-            "psda_3prof_median_us": json_opt(median_f64(&psda_us)),
+            "profiles": BENCH_PROFILES,
+            "scans_per_profile": BENCH_SCANS_PER_PROFILE,
+            "includes_per_eval_dend_and_q15_bank_prep": true,
+            "optimized_build": optimized_build,
+            "budget_enforced": optimized_build,
+            "dend_6galleries_median_us": json_opt(median_f64(&dend_us)),
+            "q15_rgb_ir_build_and_dot_median_us": json_opt(median_f64(&q15_us)),
+            "psda_rgb_ir_3prof_median_us": json_opt(median_f64(&psda_us)),
+            "cross_spectral_stored_calib_median_us": json_opt(Some(med_cross_stored_us)),
+            "cross_spectral_legacy_fit_isometric_median_us": json_opt(Some(med_legacy_fit_us)),
             "fusion_nnls_softmin_median_us": json_opt(median_f64(&fusion_us)),
             "martingale_5frames_median_us": json_opt(median_f64(&mart_us)),
             "ctm_4ch_and_log_median_us": json_opt(median_f64(&ctm_us)),
             "total_median_ms": med_total_ms,
             "total_p95_ms": p95_total_ms,
+            "total_with_legacy_fit_isometric_median_ms": med_total_with_legacy_fit_ms,
             "budget_ms": 0.50,
             "pass": latency_ok,
         },
@@ -6163,10 +6420,28 @@ mod tests {
         let latency_ms = report["gates"]["gate_3_5_hygiene"]["incremental_cpu_latency_ms"]
             ["total_median_ms"]
             .as_f64();
-        assert!(
-            latency_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0 && ms < 0.5),
-            "expected finite incremental shadow latency < 0.5 ms, got {latency_ms:?}"
-        );
+        let latency_legacy_ms = report["gates"]["gate_3_5_hygiene"]["incremental_cpu_latency_ms"]
+            ["total_with_legacy_fit_isometric_median_ms"]
+            .as_f64();
+        if cfg!(debug_assertions) {
+            assert!(
+                latency_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0),
+                "expected finite non-negative debug shadow latency, got {latency_ms:?}"
+            );
+            assert!(
+                latency_legacy_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0),
+                "expected finite non-negative debug legacy-fit shadow latency, got {latency_legacy_ms:?}"
+            );
+        } else {
+            assert!(
+                latency_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0 && ms < 0.5),
+                "expected finite release incremental shadow latency < 0.5 ms, got {latency_ms:?}"
+            );
+            assert!(
+                latency_legacy_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0 && ms < 0.5),
+                "expected finite release legacy-fit shadow latency < 0.5 ms, got {latency_legacy_ms:?}"
+            );
+        }
     }
 
     #[test]
@@ -6346,6 +6621,95 @@ mod tests {
             "reverse alternative must maintain >= 0.5 separation: rev_mu0_max={}, rev_mu1={}",
             env.rev_mu0_max,
             env.rev_mu1
+        );
+    }
+
+    #[test]
+    fn decode_bmp_rejects_oversized_truncated_header_without_panicking() {
+        // 54-byte BMP declaring 2147483647 x 2147483647, 1 plane, 24 bpp, no compression.
+        let mut hdr = [0u8; 54];
+        hdr[0..2].copy_from_slice(b"BM");
+        hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+        hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        hdr[22..26].copy_from_slice(&i32::MAX.to_le_bytes());
+        hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+        hdr[28..30].copy_from_slice(&24u16.to_le_bytes());
+        hdr[30..34].copy_from_slice(&0u32.to_le_bytes());
+        let err = match decode_bmp(&hdr) {
+            Err(e) => e,
+            Ok(_) => panic!("oversized truncated BMP must return Err"),
+        };
+        assert!(
+            err.contains("exceed") || err.contains("truncated") || err.contains("overflow"),
+            "unexpected BMP rejection error: {err}"
+        );
+    }
+
+    #[test]
+    fn eval_multi_template_rejects_cohort_too_small_for_disjoint_oof() {
+        let mut rng = SplitMix64::new(0x0F0F_1234);
+        let mut ids: Vec<Vec<EmbedSample>> = Vec::new();
+        for _ in 0..6 {
+            let center = rng.random_unit_512();
+            let mut scans = Vec::new();
+            for _ in 0..4 {
+                scans.push(EmbedSample {
+                    emb: mix_unit_512(&center, &rng.random_unit_512(), 1.0, 0.3),
+                    pre_norm: 19.0,
+                });
+            }
+            ids.push(scans);
+        }
+        let err = eval_multi_template_benchmark(&ids, &[1], 0.3, "tiny_cohort", false)
+            .expect_err("6 identities (3 train) must be rejected instead of in-sample fallback");
+        assert!(
+            err.contains("disjoint 2-fold OOF"),
+            "unexpected small-cohort OOF error: {err}"
+        );
+    }
+
+    #[test]
+    fn eval_casia_sequential_fails_closed_when_test_live_cohort_empty() {
+        let videos = vec![
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: true,
+                vtype: "1".to_string(),
+                p_fakes: vec![0.05, 0.06, 0.04, 0.05, 0.06],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: true,
+                vtype: "2".to_string(),
+                p_fakes: vec![0.08, 0.07, 0.09, 0.06, 0.08],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                vtype: "3".to_string(),
+                p_fakes: vec![0.92, 0.94, 0.91, 0.93, 0.95],
+            },
+            CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                vtype: "5".to_string(),
+                p_fakes: vec![0.89, 0.91, 0.93, 0.90, 0.92],
+            },
+            CasiaVideoScored {
+                is_train: false,
+                is_live_dir: false,
+                vtype: "3".to_string(),
+                p_fakes: vec![0.95, 0.94, 0.96, 0.95, 0.94],
+            },
+        ];
+        let rep = eval_casia_sequential(&videos).expect("sequential report");
+        assert_eq!(rep["test_live"]["n_videos"].as_u64(), Some(0));
+        assert!(rep["test_live"]["rev_ui_early_deny_rate_within_5"].is_null());
+        assert_eq!(
+            rep["early_deny_faster_than_vote5"].as_bool(),
+            Some(false),
+            "empty test live cohort must fail closed"
         );
     }
 }

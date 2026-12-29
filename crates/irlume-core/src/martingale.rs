@@ -11,7 +11,7 @@
 //! - [`RiAr1IdentityMartingale`]: exact division-free O(1)-per-frame Kalman /
 //!   Conjugate-Bayes `RI+AR(1)` test martingale for Identity enforcing a
 //!   conservative subject-persistence floor (`rho_subj >= 0.75`).
-//! - [`ProfileNullAr1PadEProcess`]: clipped, shifted-statistic Composite-Null
+//! - [`ProfileNullAr1PadEProcess`]: shifted-statistic Composite-Null
 //!   `RI+AR(1)` Profile-Null Universal Inference (UI) PAD e-process profiling
 //!   symmetric `rho_0 in [-0.999, +0.999]` and closed-form Sherman-Morrison
 //!   `gamma_b in [0, gamma_b_max]` from 6 shifted O(1) scalars.
@@ -75,6 +75,76 @@ fn logsumexp_3(a: f64, b: f64, c: f64) -> f64 {
         return m;
     }
     m + ((a - m).exp() + (b - m).exp() + (c - m).exp()).ln()
+}
+
+/// Standard normal error function `erf(x)` for moderate `|x|` (`|x| <= 2.5 / sqrt(2)`)
+/// using the convergent Kummer/Taylor series
+/// `erf(x) = (2 / sqrt(pi)) * exp(-x^2) * sum_{n>=0} (2^n * x^(2n+1)) / (2n+1)!!`.
+fn erf_series(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut term = x;
+    let mut total = x;
+    for n in 1..60usize {
+        term *= (2.0 * x2) / ((2 * n + 1) as f64);
+        total += term;
+        if term.abs() <= 1e-17 * total.abs() {
+            break;
+        }
+    }
+    (2.0 / std::f64::consts::PI.sqrt()) * (-x2).exp() * total
+}
+
+/// Standard normal Mills ratio `(1 - Phi(u)) / phi(u)` for `u >= 2.5` via the
+/// 80-term Laplace continued fraction `1 / (u + 1 / (u + 2 / (u + ...)))`.
+fn mills_ratio(u: f64) -> f64 {
+    let mut cf = 0.0_f64;
+    for k in (1..=80usize).rev() {
+        cf = (k as f64) / (u + cf);
+    }
+    1.0 / (u + cf)
+}
+
+/// Accurate `ln(Phi(z))` across the real line without tail underflow.
+fn log_norm_cdf(z: f64) -> f64 {
+    const TAIL_CUTOFF: f64 = 2.5;
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    if z <= -TAIL_CUTOFF {
+        let u = -z;
+        -0.5 * u * u - half_ln_2pi + mills_ratio(u).ln()
+    } else if z >= TAIL_CUTOFF {
+        let tail = (-0.5 * z * z - half_ln_2pi).exp() * mills_ratio(z);
+        (-tail).ln_1p()
+    } else {
+        let p = 0.5 * (1.0 + erf_series(z / std::f64::consts::SQRT_2));
+        p.ln()
+    }
+}
+
+/// Exact right-tail censored Gaussian log-likelihood ratio
+/// `ln(P_1(X >= m_mid + clip_bound) / P_0(X >= m_mid + clip_bound))` for
+/// `m_1 - m_0 = delta > 0`, conditional variance `v_tilde > 0`, and
+/// `clip_bound > 0`.
+///
+/// Uses the cancellation-free Mills-ratio factorization when both tails lie in
+/// the far upper regime (`(clip_bound - 0.5 * delta) / sqrt(v_tilde) >= 2.5`).
+fn censored_gaussian_right_log_lr(delta: f64, v_tilde: f64, clip_bound: f64) -> Option<f64> {
+    let sigma = v_tilde.sqrt();
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return None;
+    }
+    let u_a = (clip_bound - 0.5 * delta) / sigma;
+    let u_b = (clip_bound + 0.5 * delta) / sigma;
+    let ell = if u_a >= 2.5 {
+        let m_a = mills_ratio(u_a);
+        let m_b = mills_ratio(u_b);
+        if !m_a.is_finite() || !m_b.is_finite() || m_a <= 0.0 || m_b <= 0.0 {
+            return None;
+        }
+        (delta * clip_bound) / v_tilde + (m_a / m_b).ln()
+    } else {
+        log_norm_cdf(-u_a) - log_norm_cdf(-u_b)
+    };
+    ell.is_finite().then_some(ell)
 }
 
 /// Division-free O(1)-per-frame Kalman / Conjugate-Bayes `RI+AR(1)` test
@@ -205,54 +275,80 @@ impl RiAr1IdentityMartingale {
 
     /// Updates state in O(1) without dividing by `(1 - rho_ar)` or `tau_b^2`.
     ///
-    /// Clips `x_t` to `[-clip_bound, +clip_bound]`. Returns `None` if
-    /// `!x_t.is_finite()` or on arithmetic overflow, leaving state unchanged.
+    /// Applies predictable symmetric censoring around the conditional midpoint
+    /// `m_mid = 0.5 * (m_0 + m_1)` on `[m_mid - clip_bound, m_mid + clip_bound]`,
+    /// scoring boundary-censored observations with their exact Gaussian tail
+    /// probability mass ratio so `E_{H0}[e_t | F_{t-1}] = 1` holds for all
+    /// valid parameterizations (including null means outside
+    /// `[-clip_bound, +clip_bound]`). Conditioning state tracks the uncensored
+    /// observation history so subsequent conditional laws `X_t | X_{1:t-1}`
+    /// remain exact. Returns `None` if `!x_t.is_finite()` or on arithmetic
+    /// overflow, leaving state unchanged.
     #[must_use]
     pub fn update(&mut self, x_t: f64) -> Option<f64> {
         if !x_t.is_finite() {
             return None;
         }
         let next_t = self.t.checked_add(1)?;
-        let x = x_t.clamp(-self.clip_bound, self.clip_bound);
 
-        let (m0, m1, v_tilde, omega_new, weighted_y_new) = if self.t == 0 {
+        let (m_mid, delta, v_tilde, omega_new, weighted_y_new) = if self.t == 0 {
             let v1 = self.tau_b_sq + self.sigma_w_sq;
+            let mu_mid = 0.5 * (self.mu0 + self.mu1);
+            let delta = self.mu1 - self.mu0;
             (
-                self.mu0,
-                self.mu1,
+                mu_mid,
+                delta,
                 v1,
                 1.0 / self.sigma_w_sq,
-                x / self.sigma_w_sq,
+                x_t / self.sigma_w_sq,
             )
         } else {
             let one_minus_rho = 1.0 - self.rho_ar;
             let one_plus_rho = 1.0 + self.rho_ar;
-            let v_b = self.tau_b_sq / (1.0 + self.tau_b_sq * self.omega_sum);
-            let b_hat_0 = v_b * (self.weighted_y_sum - self.mu0 * self.omega_sum);
-            let b_hat_1 = v_b * (self.weighted_y_sum - self.mu1 * self.omega_sum);
-            let m0 = self.rho_ar * self.prev_x + one_minus_rho * (self.mu0 + b_hat_0);
-            let m1 = self.rho_ar * self.prev_x + one_minus_rho * (self.mu1 + b_hat_1);
+            let inv_denom_b = 1.0 / (1.0 + self.tau_b_sq * self.omega_sum);
+            let v_b = self.tau_b_sq * inv_denom_b;
+            let mu_mid = 0.5 * (self.mu0 + self.mu1);
+            let b_hat_mid = v_b * (self.weighted_y_sum - mu_mid * self.omega_sum);
+            let m_mid = self.rho_ar * self.prev_x + one_minus_rho * (mu_mid + b_hat_mid);
+            // Exact cancellation-free mean separation `m_1 - m_0`:
+            // `(1 - rho_ar) * (mu1 - mu0) / (1 + tau_b^2 * omega_sum)`.
+            let delta = one_minus_rho * (self.mu1 - self.mu0) * inv_denom_b;
             let v_tilde = one_minus_rho * one_minus_rho * v_b
                 + one_minus_rho * one_plus_rho * self.sigma_w_sq;
             let denom = one_plus_rho * self.sigma_w_sq;
             let omega_new = self.omega_sum + one_minus_rho / denom;
-            let weighted_y_new = self.weighted_y_sum + (x - self.rho_ar * self.prev_x) / denom;
-            (m0, m1, v_tilde, omega_new, weighted_y_new)
+            let weighted_y_new = self.weighted_y_sum + (x_t - self.rho_ar * self.prev_x) / denom;
+            (m_mid, delta, v_tilde, omega_new, weighted_y_new)
         };
 
-        if !v_tilde.is_finite() || v_tilde <= 0.0 {
+        if !m_mid.is_finite()
+            || !delta.is_finite()
+            || delta <= 0.0
+            || !v_tilde.is_finite()
+            || v_tilde <= 0.0
+        {
             return None;
         }
-        // Algebraically identical to ((x - m0)^2 - (x - m1)^2) / (2 * v_tilde)
-        // while avoiding squaring cancellation.
-        let ell_t = ((m1 - m0) * ((x - m0) + (x - m1))) / (2.0 * v_tilde);
+        let u = x_t - m_mid;
+        if !u.is_finite() {
+            return None;
+        }
+        let ell_t = if u >= self.clip_bound {
+            censored_gaussian_right_log_lr(delta, v_tilde, self.clip_bound)?
+        } else if u <= -self.clip_bound {
+            -censored_gaussian_right_log_lr(delta, v_tilde, self.clip_bound)?
+        } else {
+            // Algebraically identical to ((x_t - m0)^2 - (x_t - m1)^2) / (2 * v_tilde)
+            // while avoiding squaring cancellation.
+            (delta * u) / v_tilde
+        };
         let next_log_e = self.log_e + ell_t;
         if !next_log_e.is_finite() || !omega_new.is_finite() || !weighted_y_new.is_finite() {
             return None;
         }
 
         self.t = next_t;
-        self.prev_x = x;
+        self.prev_x = x_t;
         self.omega_sum = omega_new;
         self.weighted_y_sum = weighted_y_new;
         self.log_e = next_log_e;
@@ -283,14 +379,16 @@ impl RiAr1IdentityMartingale {
     }
 }
 
-/// Clipped, shifted-statistic Composite-Null `RI+AR(1)` Profile-Null Universal
+/// Shifted-statistic Composite-Null `RI+AR(1)` Profile-Null Universal
 /// Inference (UI) PAD e-process.
 ///
 /// Profiles symmetric `rho_0 in [-0.999, +0.999]` (23-point boundary-clustered
 /// grid plus 15-step golden-section refinement around the top bracket) and
 /// closed-form Sherman-Morrison `gamma_b = tau_b^2 / sigma_w^2 in [0, gamma_b_max]`
 /// from 6 shifted O(1) running scalars (`d_k = X_k - X_1`, avoiding mean-`1e6`
-/// catastrophic cancellation).
+/// catastrophic cancellation). Evaluates exact uncensored Gaussian densities so
+/// the Universal Inference inequality `E_{P0}[E_t] <= 1` holds for every null
+/// parameterization `P0 in H_0` without clipping distortion.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileNullAr1PadEProcess {
     mu0_max: f64,
@@ -298,7 +396,6 @@ pub struct ProfileNullAr1PadEProcess {
     sigma_w_model: f64,
     tau_b_max: f64,
     tau_b_num: f64,
-    clip_bound: f64,
     rho1_grid: [f64; 3],
     t: u32,
     x_first: f64,
@@ -328,7 +425,7 @@ impl ProfileNullAr1PadEProcess {
     ///
     /// Returns `None` if any parameter is non-finite, `mu1 <= mu0_max`,
     /// `sigma_w_model <= 0.0`, `tau_b_max < 0.0`, `tau_b_num < 0.0`,
-    /// `clip_bound <= 0.0`, or any `rho1_grid` entry is outside `(-1.0, 1.0)`.
+    /// or any `rho1_grid` entry is outside `(-1.0, 1.0)`.
     #[must_use]
     pub fn new(
         mu0_max: f64,
@@ -336,7 +433,6 @@ impl ProfileNullAr1PadEProcess {
         sigma_w_model: f64,
         tau_b_max: f64,
         tau_b_num: f64,
-        clip_bound: f64,
         rho1_grid: [f64; 3],
     ) -> Option<Self> {
         if !mu0_max.is_finite()
@@ -344,14 +440,13 @@ impl ProfileNullAr1PadEProcess {
             || !sigma_w_model.is_finite()
             || !tau_b_max.is_finite()
             || !tau_b_num.is_finite()
-            || !clip_bound.is_finite()
         {
             return None;
         }
         if mu1 <= mu0_max || !(mu1 - mu0_max).is_finite() {
             return None;
         }
-        if sigma_w_model <= 0.0 || tau_b_max < 0.0 || tau_b_num < 0.0 || clip_bound <= 0.0 {
+        if sigma_w_model <= 0.0 || tau_b_max < 0.0 || tau_b_num < 0.0 {
             return None;
         }
         let sigma_w_sq = sigma_w_model * sigma_w_model;
@@ -378,7 +473,6 @@ impl ProfileNullAr1PadEProcess {
             sigma_w_model,
             tau_b_max,
             tau_b_num,
-            clip_bound,
             rho1_grid,
             t: 0,
             x_first: 0.0,
@@ -464,9 +558,9 @@ impl ProfileNullAr1PadEProcess {
         (core, gamma_b_hat)
     }
 
-    /// Clips `x_t` to `[-clip_bound, +clip_bound]`, updates the 6 shifted
-    /// scalars, profiles the composite null over `rho_0 in [-0.999, +0.999]`
-    /// and `gamma_b in [0, gamma_b_max]`, and returns `Some(log_e)`.
+    /// Updates the 6 shifted scalars from uncensored `x_t`, profiles the
+    /// composite null over `rho_0 in [-0.999, +0.999]` and
+    /// `gamma_b in [0, gamma_b_max]`, and returns `Some(log_e)`.
     ///
     /// Returns `None` on non-finite input or overflow without mutating state.
     #[must_use]
@@ -475,7 +569,7 @@ impl ProfileNullAr1PadEProcess {
             return None;
         }
         let next_t = self.t.checked_add(1)?;
-        let x = x_t.clamp(-self.clip_bound, self.clip_bound);
+        let x = x_t;
 
         let (next_x_first, next_x_last, next_sum_int, next_sq_int, next_cross_lag) = match self.t {
             0 => (x, x, 0.0, 0.0, 0.0),
@@ -1226,48 +1320,144 @@ mod tests {
             );
         }
 
-        // Clipping guard: extreme score is clamped to [-clip_bound, +clip_bound].
+        // Predictable symmetric censoring guard around m_mid = 0.5 * (m0 + m1):
+        // at step 1 (mu0 = 0, mu1 = 2, clip_bound = 5), m_mid = 1.0 so upper
+        // censoring activates at >= 6.0 and lower censoring activates at <= -4.0.
         let mut m_clip_a = RiAr1IdentityMartingale::new(0.0, 2.0, 1.0, 2.0, 0.8, 5.0).unwrap();
         let mut m_clip_b = RiAr1IdentityMartingale::new(0.0, 2.0, 1.0, 2.0, 0.8, 5.0).unwrap();
         assert_eq!(
             m_clip_a.update(1e9).unwrap().to_bits(),
-            m_clip_b.update(5.0).unwrap().to_bits()
+            m_clip_b.update(6.0).unwrap().to_bits()
         );
         assert_eq!(
             m_clip_a.update(-1e9).unwrap().to_bits(),
             m_clip_b.update(-5.0).unwrap().to_bits()
         );
+        let mut m_lo_a = RiAr1IdentityMartingale::new(0.0, 2.0, 1.0, 2.0, 0.8, 5.0).unwrap();
+        let mut m_lo_b = RiAr1IdentityMartingale::new(0.0, 2.0, 1.0, 2.0, 0.8, 5.0).unwrap();
+        assert_eq!(
+            m_lo_a.update(-1e9).unwrap().to_bits(),
+            m_lo_b.update(-4.0).unwrap().to_bits()
+        );
+    }
+
+    #[test]
+    fn ri_ar1_censored_martingale_preserves_exact_null_expectation_for_shifted_means() {
+        // Verify exact first-step E_{H0}[e_1] == 1.0 across shifted-mean and
+        // heavy-censoring parameterizations (including null means outside
+        // [-clip_bound, +clip_bound]).
+        let cases = [
+            (-20.0_f64, -19.0_f64, 1.0_f64, 2.0_f64, 0.8_f64, 12.0_f64),
+            (-5.0, -4.0, 1.0, 2.0, 0.8, 0.5),
+            (15.0, 17.0, 1.0, 2.0, 0.9, 3.0),
+            (0.0, 2.0, 1.0, 2.0, 0.8, 5.0),
+            (-20.0, -19.0, 1.0, 2.0, 0.8, 1e9),
+        ];
+        for (mu0, mu1, sigma_w, tau_b, rho_ar, clip_bound) in cases {
+            let v1 = sigma_w * sigma_w + tau_b * tau_b;
+            let sigma = v1.sqrt();
+            let delta = mu1 - mu0;
+            let m_mid = 0.5 * (mu0 + mu1);
+            let mut m_hi =
+                RiAr1IdentityMartingale::new(mu0, mu1, sigma_w, tau_b, rho_ar, clip_bound)
+                    .expect("valid params");
+            let ell_right = m_hi.update(m_mid + clip_bound + 1e3).expect("right clip");
+            let mut m_lo =
+                RiAr1IdentityMartingale::new(mu0, mu1, sigma_w, tau_b, rho_ar, clip_bound)
+                    .expect("valid params");
+            let ell_left = m_lo.update(m_mid - clip_bound - 1e3).expect("left clip");
+            assert!(
+                ell_right.is_finite() && ell_right > 0.0,
+                "right-tail log_e must be finite and positive, got {ell_right}"
+            );
+            assert!(
+                (ell_left + ell_right).abs() <= 1e-12,
+                "symmetric censoring must satisfy ell_left == -ell_right: {ell_left} vs {ell_right}"
+            );
+
+            // Under H0, X_1 ~ N(m_mid - delta/2, sigma^2):
+            //   P_0(X_1 <= m_mid - B) = Phi((-B + delta/2) / sigma)
+            //   P_0(X_1 >= m_mid + B) = Phi((-B - delta/2) / sigma)
+            //   int_{m_mid-B}^{m_mid+B} p_1(x) dx = Phi((B - delta/2)/sigma) - Phi((-B - delta/2)/sigma)
+            if clip_bound < 1e3 {
+                let u_a = (clip_bound - 0.5 * delta) / sigma;
+                let u_b = (clip_bound + 0.5 * delta) / sigma;
+                let p0_left = log_norm_cdf(-u_a).exp();
+                let p0_right = log_norm_cdf(-u_b).exp();
+                let p1_interior = log_norm_cdf(u_a).exp() - log_norm_cdf(-u_b).exp();
+                let e_h0 = p0_left * ell_left.exp() + p1_interior + p0_right * ell_right.exp();
+                assert!(
+                    (e_h0 - 1.0).abs() <= 1e-11,
+                    "E_H0[e_1] must equal 1.0 for ({mu0}, {mu1}, B={clip_bound}), got {e_h0}"
+                );
+            }
+        }
+
+        // Regression on shifted null mean mu0 = -20, mu1 = -19, clip_bound = 12:
+        // null observations around -20 (and far left outliers) must yield
+        // negative log_e, never positive +1.5.
+        let mut m_shifted = RiAr1IdentityMartingale::new(-20.0, -19.0, 1.0, 2.0, 0.8, 12.0)
+            .expect("valid shifted params");
+        let log_e_null = m_shifted.update(-20.0).expect("null observation");
+        assert!(
+            log_e_null < 0.0,
+            "typical null draw x=-20 must give negative log_e, got {log_e_null}"
+        );
+        m_shifted.reset();
+        let log_e_outlier = m_shifted.update(-100.0).expect("left censored observation");
+        assert!(
+            log_e_outlier < -2.0,
+            "left-censored draw x=-100 must give strongly negative log_e, got {log_e_outlier}"
+        );
+
+        // Multi-step null Ville FAR <= alpha on both shifted-mean and heavy-censoring configs.
+        let alpha = 0.05_f64;
+        let threshold = (1.0 / alpha).ln();
+        for &(seed, mu0, mu1, clip_bound) in &[
+            (0xA11C_E001_u64, -20.0_f64, -19.0_f64, 12.0_f64),
+            (0xA11C_E002_u64, -5.0_f64, -4.0_f64, 0.5_f64),
+        ] {
+            let mut rng = SplitMix64::new(seed);
+            let n_trials = 2_000usize;
+            let mut false_accepts = 0usize;
+            for _ in 0..n_trials {
+                let xs = sample_ri_ar1_sequence(&mut rng, 8, mu0, 1.0, 2.0, 0.8);
+                let mut m =
+                    RiAr1IdentityMartingale::new(mu0, mu1, 1.0, 2.0, 0.8, clip_bound).unwrap();
+                for &x in &xs {
+                    let le = m.update(x).expect("finite update");
+                    if le >= threshold {
+                        false_accepts += 1;
+                        break;
+                    }
+                }
+            }
+            let far = (false_accepts as f64) / (n_trials as f64);
+            assert!(
+                far <= alpha,
+                "null Ville FAR must stay <= {alpha} for ({mu0}, {mu1}, B={clip_bound}), got {far:.4}"
+            );
+        }
     }
 
     #[test]
     fn profile_null_ui_shifted_stats_and_composite_null_hold_far_across_traps() {
         // Constructor validation.
         assert!(
-            ProfileNullAr1PadEProcess::new(2.0, 2.0, 1.0, 1.0, 0.0, 8.0, [0.0, 0.7, 0.95])
-                .is_none()
+            ProfileNullAr1PadEProcess::new(2.0, 2.0, 1.0, 1.0, 0.0, [0.0, 0.7, 0.95]).is_none()
         );
         assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 0.0, 1.0, 0.0, 8.0, [0.0, 0.7, 0.95])
-                .is_none()
+            ProfileNullAr1PadEProcess::new(0.0, 2.0, 0.0, 1.0, 0.0, [0.0, 0.7, 0.95]).is_none()
         );
         assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, -0.1, 0.0, 8.0, [0.0, 0.7, 0.95])
-                .is_none()
+            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, -0.1, 0.0, [0.0, 0.7, 0.95]).is_none()
         );
         assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, -0.1, 8.0, [0.0, 0.7, 0.95])
-                .is_none()
+            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, -0.1, [0.0, 0.7, 0.95]).is_none()
         );
+        assert!(ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.0, [0.0, 0.7, 1.0]).is_none());
         assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.0, 0.0, [0.0, 0.7, 0.95])
-                .is_none()
-        );
-        assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.0, 8.0, [0.0, 0.7, 1.0]).is_none()
-        );
-        assert!(
-            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.0, 8.0, [0.0, f64::NAN, 0.9])
-                .is_none()
+            ProfileNullAr1PadEProcess::new(0.0, 2.0, 1.0, 1.0, 0.0, [0.0, f64::NAN, 0.9]).is_none()
         );
 
         // 1. Shifted-statistic precision check at mean = 1e6, rho = 0.999, T = 10.
@@ -1275,16 +1465,9 @@ mod tests {
         let base_mean = 1.0e6;
         let xs_shifted = sample_ri_ar1_sequence(&mut rng, 10, base_mean + 2.5, 1.0, 0.5, 0.999);
         let rho1_grid = [0.0, 0.7, 0.999];
-        let mut ui_shift = ProfileNullAr1PadEProcess::new(
-            base_mean,
-            base_mean + 3.0,
-            1.0,
-            1.5,
-            0.5,
-            2.0e6,
-            rho1_grid,
-        )
-        .expect("valid shifted UI");
+        let mut ui_shift =
+            ProfileNullAr1PadEProcess::new(base_mean, base_mean + 3.0, 1.0, 1.5, 0.5, rho1_grid)
+                .expect("valid shifted UI");
         for &x in &xs_shifted {
             let _ = ui_shift.update(x).expect("finite update");
         }
@@ -1364,9 +1547,8 @@ mod tests {
         ];
 
         for &(name, rho_true, sigma_w, tau_b, horizon) in null_regimes {
-            let mut ui =
-                ProfileNullAr1PadEProcess::new(0.0, 6.0, 1.0, 1.5, 0.3, 12.0, [0.0, 0.7, 0.95])
-                    .expect("valid composite null UI");
+            let mut ui = ProfileNullAr1PadEProcess::new(0.0, 6.0, 1.0, 1.5, 0.3, [0.0, 0.7, 0.95])
+                .expect("valid composite null UI");
             let mut false_accepts = 0usize;
             for _ in 0..trials {
                 ui.reset();
@@ -1391,12 +1573,52 @@ mod tests {
             );
         }
 
+        // Shifted-mean null regression (`mu0_max = -20, mu1 = -10`): exact
+        // uncensored UI evaluates `x = -20` to `-50.0` (never inflated by an
+        // arbitrary clipping window) and maintains E_{H0}[E_t] <= 1 and Ville
+        // FAR <= alpha across multi-step null trajectories.
+        let mut ui_neg =
+            ProfileNullAr1PadEProcess::new(-20.0, -10.0, 1.0, 1.0, 0.0, [0.0, 0.7, 0.95])
+                .expect("valid shifted-mean UI");
+        let le_neg = ui_neg.update(-20.0).expect("finite shifted update");
+        assert!(
+            (le_neg - (-50.0)).abs() <= 1e-12,
+            "expected exact uncensored log_e = -50.0 at x=-20, got {le_neg}"
+        );
+        let mut shifted_e_sum = 0.0_f64;
+        let mut shifted_fa = 0usize;
+        let shifted_trials = 1_000usize;
+        for _ in 0..shifted_trials {
+            ui_neg.reset();
+            let seq = sample_ri_ar1_sequence(&mut mc_rng, 10, -20.0, 1.0, 1.0, 0.7);
+            let mut crossed = false;
+            let mut last_le = f64::NEG_INFINITY;
+            for &x in &seq {
+                last_le = ui_neg.update(x).expect("finite shifted null score");
+                if last_le >= thresh {
+                    crossed = true;
+                }
+            }
+            shifted_e_sum += last_le.exp();
+            if crossed {
+                shifted_fa += 1;
+            }
+        }
+        let mean_e = shifted_e_sum / (shifted_trials as f64);
+        assert!(
+            mean_e <= 1.0,
+            "shifted-mean null E_H0[E_T] must stay <= 1.0, got {mean_e}"
+        );
+        assert!(
+            (shifted_fa as f64) / (shifted_trials as f64) <= alpha,
+            "shifted-mean null Ville FAR must stay <= {alpha}, got {shifted_fa}/{shifted_trials}"
+        );
+
         // Genuine alternative achieves high power (> 0.90) under the exact same
         // conservative variance envelope (tau_b_max = 1.5) when separated above
         // the persistent-intercept ceiling (mu_alt = 6.5 vs mu0_max = 0.0).
-        let mut ui_alt =
-            ProfileNullAr1PadEProcess::new(0.0, 6.0, 1.0, 1.5, 0.3, 12.0, [0.0, 0.7, 0.95])
-                .expect("valid alt UI");
+        let mut ui_alt = ProfileNullAr1PadEProcess::new(0.0, 6.0, 1.0, 1.5, 0.3, [0.0, 0.7, 0.95])
+            .expect("valid alt UI");
         let mut detections = 0usize;
         for _ in 0..500 {
             ui_alt.reset();
@@ -1413,7 +1635,7 @@ mod tests {
 
         // 3. Zero negative-tail shake exploit: oscillating [-B, +0.2, -B, ...] never drives log_e > 0.
         let mut ui_shake =
-            ProfileNullAr1PadEProcess::new(0.0, 2.5, 1.0, 1.0, 0.0, 8.0, [0.0, 0.7, 0.95])
+            ProfileNullAr1PadEProcess::new(0.0, 2.5, 1.0, 1.0, 0.0, [0.0, 0.7, 0.95])
                 .expect("valid shake UI");
         for step in 0..40 {
             let x = if step % 2 == 0 { -8.0 } else { 0.2 };

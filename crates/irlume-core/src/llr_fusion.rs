@@ -400,25 +400,45 @@ pub fn evaluate_proper_scoring_rules(
     })
 }
 
-/// Evaluates tandem `(P_miss, max(P_fa_non, P_fa_spf))` from accepted trial counts.
+/// Evaluates tandem `(P_miss, P_fa_non, P_fa_spf)` from accepted trial counts.
 #[inline]
-fn tandem_rates(acc: [usize; 3], totals: [usize; 3]) -> (f64, f64) {
+fn tandem_rates(acc: [usize; 3], totals: [usize; 3]) -> (f64, f64, f64) {
     let p_miss = 1.0 - (acc[0] as f64 / totals[0] as f64);
     let p_fa_non = acc[1] as f64 / totals[1] as f64;
     let p_fa_spf = acc[2] as f64 / totals[2] as f64;
-    (p_miss, p_fa_non.max(p_fa_spf))
+    (p_miss, p_fa_non, p_fa_spf)
 }
 
-/// Computes the linear ROC crossing between adjacent operating points
-/// `(m_lo, f_lo)` with `m_lo < f_lo` and `(m_hi, f_hi)` with `m_hi >= f_hi`.
+/// Computes `min_{t in [0, 1]} max(m(t), fa_non(t), fa_spf(t))` along the
+/// randomized linear tie-block segment between `(m_lo, fa_non_lo, fa_spf_lo)`
+/// and `(m_hi, fa_non_hi, fa_spf_hi)`, interpolating both false-accept rates
+/// separately before taking their maximum.
 #[inline]
-fn interp_crossing(m_lo: f64, f_lo: f64, m_hi: f64, f_hi: f64) -> f64 {
-    let denom = (m_hi - m_lo) + (f_lo - f_hi);
-    if denom <= 0.0 || !denom.is_finite() {
-        return m_hi.min(f_lo).clamp(0.0, 1.0);
+fn interp_tandem_crossing(
+    m_lo: f64,
+    fa_non_lo: f64,
+    fa_spf_lo: f64,
+    m_hi: f64,
+    fa_non_hi: f64,
+    fa_spf_hi: f64,
+) -> f64 {
+    let eval_at = |t: f64| -> f64 {
+        let tc = t.clamp(0.0, 1.0);
+        let m = m_lo + tc * (m_hi - m_lo);
+        let fn_t = fa_non_lo + tc * (fa_non_hi - fa_non_lo);
+        let fs_t = fa_spf_lo + tc * (fa_spf_hi - fa_spf_lo);
+        m.max(fn_t).max(fs_t).clamp(0.0, 1.0)
+    };
+    let mut best = eval_at(0.0).min(eval_at(1.0));
+    let denom_non = (m_hi - m_lo) + (fa_non_lo - fa_non_hi);
+    if denom_non > 0.0 && denom_non.is_finite() {
+        best = best.min(eval_at((fa_non_lo - m_lo) / denom_non));
     }
-    let t = ((f_lo - m_lo) / denom).clamp(0.0, 1.0);
-    (m_lo + t * (m_hi - m_lo)).clamp(0.0, 1.0)
+    let denom_spf = (m_hi - m_lo) + (fa_spf_lo - fa_spf_hi);
+    if denom_spf > 0.0 && denom_spf.is_finite() {
+        best = best.min(eval_at((fa_spf_lo - m_lo) / denom_spf));
+    }
+    best
 }
 
 /// Exact `O(N log N)` two-pointer sweep finding
@@ -478,8 +498,8 @@ fn t_eer_directional_sweep(points: &[(f64, f64, usize)], totals: [usize; 3]) -> 
                 acc_hi[1] + bucket_active[1],
                 acc_hi[2] + bucket_active[2],
             ];
-            let (m_lo, f_lo) = tandem_rates(acc_lo, totals);
-            if m_lo >= f_lo {
+            let (m_lo, fa_non_lo, fa_spf_lo) = tandem_rates(acc_lo, totals);
+            if m_lo >= fa_non_lo.max(fa_spf_lo) {
                 j_hi -= 1;
                 acc_hi = acc_lo;
                 bucket_active = [0usize; 3];
@@ -491,8 +511,9 @@ fn t_eer_directional_sweep(points: &[(f64, f64, usize)], totals: [usize; 3]) -> 
                     }
                 }
             } else {
-                let (m_hi, f_hi) = tandem_rates(acc_hi, totals);
-                let cand = interp_crossing(m_lo, f_lo, m_hi, f_hi);
+                let (m_hi, fa_non_hi, fa_spf_hi) = tandem_rates(acc_hi, totals);
+                let cand =
+                    interp_tandem_crossing(m_lo, fa_non_lo, fa_spf_lo, m_hi, fa_non_hi, fa_spf_hi);
                 if cand < best_eer {
                     best_eer = cand;
                 }
@@ -501,8 +522,8 @@ fn t_eer_directional_sweep(points: &[(f64, f64, usize)], totals: [usize; 3]) -> 
         }
 
         if j_hi == 0 {
-            let (m_hi, f_hi) = tandem_rates(acc_hi, totals);
-            let cand = m_hi.max(f_hi).clamp(0.0, 1.0);
+            let (m_hi, fa_non_hi, fa_spf_hi) = tandem_rates(acc_hi, totals);
+            let cand = m_hi.max(fa_non_hi).max(fa_spf_hi).clamp(0.0, 1.0);
             if cand < best_eer {
                 best_eer = cand;
             }
@@ -2239,5 +2260,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn evaluate_t_eer_interpolates_false_accept_classes_before_max_on_ties() {
+        // When the dominant false-accept class switches across a tie block,
+        // interpolating P_fa_non and P_fa_spf separately yields exact t-EER = 0.5
+        // (not 2/3 from linearly interpolating the kinked max).
+        let target = [(2.0, 1.0), (1.0, 1.0)];
+        let nontarget = [(2.0, 1.0), (2.0, 1.0)];
+        let spoof = [(0.0, 1.0), (1.0, 2.0)];
+        let t_eer = evaluate_t_eer(&target, &nontarget, &spoof).expect("valid t-EER");
+        assert!(
+            (t_eer - 0.5).abs() <= 1e-12,
+            "expected exact tied-score t-EER 0.5, got {t_eer}"
+        );
     }
 }

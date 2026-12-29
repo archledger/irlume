@@ -913,8 +913,9 @@ impl Engine {
                     self.clear_pad_vote_state();
                     return (Ok(expired()), Some(deferred));
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
                 self.clear_pad_vote_state();
                 match outcome {
                     Err(error) => {
@@ -1059,8 +1060,9 @@ impl Engine {
                     self.clear_pad_vote_state();
                     return Ok(expired());
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
                 self.clear_pad_vote_state();
                 if Instant::now() >= deadline {
                     return Ok(expired());
@@ -1408,8 +1410,9 @@ impl Engine {
                     self.clear_pad_vote_state();
                     return Ok(expired());
                 }
-                let outcome =
-                    self.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics);
+                let outcome = self.with_grouped_deadline_active(|engine| {
+                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
+                });
                 self.clear_pad_vote_state();
                 if Instant::now() >= deadline {
                     return Ok(expired());

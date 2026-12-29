@@ -656,13 +656,13 @@ pub fn evaluate_asymmetric_conformal_audit(
                 d1.push(s);
             }
         }
-        if has_non_rare && scores.len() < CLUSTERED_RARE_MIN_LEN {
+        // Singleton strata (`d1.is_empty()`) cannot form an independent D_1 / D_2
+        // split; route them directly to the pooled rare/unclustered fallback
+        // without copying D_2 calibration scores into D_1 for clustering.
+        if d1.is_empty() || (has_non_rare && scores.len() < CLUSTERED_RARE_MIN_LEN) {
             rare_indices.push(idx);
             rare_d2.extend_from_slice(&d2);
         } else {
-            if d1.is_empty() {
-                d1.extend_from_slice(&d2);
-            }
             d1.sort_by(f64::total_cmp);
             let embed = [
                 empirical_quantile_sorted(&d1, 0.10),
@@ -677,6 +677,7 @@ pub fn evaluate_asymmetric_conformal_audit(
     }
 
     let mut clustered_quantiles: Vec<ClusteredConformalGroup> = Vec::new();
+    let mut next_cluster_id = 0usize;
     if !clusterable_indices.is_empty() {
         let m = clusterable_indices.len();
         let k_eff = n_clusters.min(m);
@@ -754,7 +755,6 @@ pub fn evaluate_asymmetric_conformal_audit(
             }
         }
 
-        let mut next_cluster_id = 0usize;
         for c in 0..k_eff {
             let mut members = Vec::new();
             let mut pooled_d2 = Vec::new();
@@ -775,20 +775,20 @@ pub fn evaluate_asymmetric_conformal_audit(
                 next_cluster_id += 1;
             }
         }
+    }
 
-        if !rare_indices.is_empty() {
-            let members: Vec<&'static str> = rare_indices
-                .iter()
-                .map(|&idx| bonafide_strata[idx].0)
-                .collect();
-            let quantile = lower_tail_conformal_quantile(&rare_d2, alpha_bpcer)?;
-            clustered_quantiles.push(ClusteredConformalGroup {
-                cluster_id: next_cluster_id,
-                member_strata: members,
-                n_cal: rare_d2.len(),
-                quantile,
-            });
-        }
+    if !rare_indices.is_empty() {
+        let members: Vec<&'static str> = rare_indices
+            .iter()
+            .map(|&idx| bonafide_strata[idx].0)
+            .collect();
+        let quantile = lower_tail_conformal_quantile(&rare_d2, alpha_bpcer)?;
+        clustered_quantiles.push(ClusteredConformalGroup {
+            cluster_id: next_cluster_id,
+            member_strata: members,
+            n_cal: rare_d2.len(),
+            quantile,
+        });
     }
 
     // 4. Overlapping-Group Conditional Conformal Quantile Regression.
@@ -1610,6 +1610,49 @@ mod tests {
         assert!(
             mean_avg.abs() < 0.35,
             "counter-balanced mean should remain near 0: {mean_avg}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_audit_keeps_singleton_d2_scores_out_of_cluster_selection() {
+        // 100 singleton strata with scores (i + 0.5) / 100 and n_clusters = 2:
+        // because singleton strata have no independent D_1 split, they must
+        // pool into a single unclustered conformal group without inspecting
+        // D_2 scores to form a high-score cluster.
+        let pai_scores: Vec<f64> = (0..80).map(|i| -2.0 + 0.01 * (i as f64)).collect();
+        let singleton_storage: Vec<[f64; 1]> =
+            (0..100).map(|i| [((i as f64) + 0.5) / 100.0]).collect();
+        let strata: Vec<(&'static str, &[f64])> = singleton_storage
+            .iter()
+            .map(|s| ("singleton", s.as_slice()))
+            .collect();
+        let qr_feats: Vec<(&[f64], f64)> = singleton_storage
+            .iter()
+            .map(|s| (&[1.0_f64][..], s[0]))
+            .collect();
+
+        let audit = evaluate_asymmetric_conformal_audit(
+            &[("print", &pai_scores)],
+            &strata,
+            &qr_feats,
+            0.05,
+            0.05,
+            0.05,
+            2,
+        )
+        .expect("singleton strata audit");
+
+        assert_eq!(
+            audit.clustered_quantiles.len(),
+            1,
+            "all-singleton strata must pool without leaking D_2 into D_1 clustering"
+        );
+        let group = &audit.clustered_quantiles[0];
+        assert_eq!(group.n_cal, 100);
+        assert!(
+            group.quantile <= 0.06,
+            "pooled lower conformal quantile must reflect full calibration pool, got {}",
+            group.quantile
         );
     }
 }

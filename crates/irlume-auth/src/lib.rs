@@ -233,6 +233,10 @@ pub struct Engine {
     request_cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     authentication_deadline: Option<std::time::Instant>,
     identification_control: Option<irlume_camera::CaptureControl>,
+    /// True while a grouped attempt is evaluating `authenticate_qualified_assessment`
+    /// inside an explicit grouped deadline check (`grouped_auth.rs`), suppressing
+    /// optional Phase 3 shadow work so it can never push a live grant past its deadline.
+    grouped_deadline_active: bool,
     /// Scoped camera-specific IR-to-RGB affine registration active during a
     /// calibrated verification call (`authenticate`, `verify_test`,
     /// `identify_within`), always restored to its previous value on scope exit
@@ -629,7 +633,6 @@ impl Default for SequentialShadowState {
                 1.5,
                 2.0,
                 1.0,
-                8.0,
                 [0.2, 0.6, 0.9],
             ),
             avg_bounded_pad: irlume_core::martingale::FrameAveragedBoundedEProcess::new(
@@ -7452,6 +7455,7 @@ impl Engine {
             request_cancelled: None,
             authentication_deadline: None,
             identification_control: None,
+            grouped_deadline_active: false,
             active_registration: None,
             #[cfg(test)]
             test_binding_override: None,
@@ -8332,6 +8336,37 @@ impl Engine {
         self.phase3_shadow_state.reset();
     }
 
+    /// True when optional Phase 3 shadow telemetry is opted in and no live
+    /// authentication, identification, or grouped deadline is active, so shadow
+    /// work can never push a live grant past its deadline.
+    fn phase3_shadow_eligible(&self) -> bool {
+        phase3_shadow_telemetry_enabled()
+            && self.authentication_deadline.is_none()
+            && self.identification_control.is_none()
+            && !self.grouped_deadline_active
+    }
+
+    /// Runs `f` with `grouped_deadline_active` set, restoring the prior flag on
+    /// scope exit (including panic unwinds).
+    pub(crate) fn with_grouped_deadline_active<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'a> {
+            engine: &'a mut Engine,
+            previous: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.engine.grouped_deadline_active = self.previous;
+            }
+        }
+        let previous = self.grouped_deadline_active;
+        self.grouped_deadline_active = true;
+        let guard = Guard {
+            engine: self,
+            previous,
+        };
+        f(guard.engine)
+    }
+
     /// Read-only accessor for the strictly in-memory Phase 3 shadow telemetry
     /// computed on the most recent qualified authentication evaluation.
     #[must_use]
@@ -8645,7 +8680,7 @@ impl Engine {
     fn qualify_rgb_pad_evidence(&mut self, a: &mut Assessment) {
         match a.rgb_pad {
             PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Live => {
-                if phase3_shadow_telemetry_enabled() {
+                if self.phase3_shadow_eligible() {
                     if let irlume_core::llr_fusion::CueObservation::Observed(p_live) =
                         irlume_core::llr_fusion::p_live_from_p_fake(f64::from(p))
                     {
@@ -14077,7 +14112,7 @@ impl Engine {
                     sequential: a.sequential_posture(),
                 },
             );
-            if phase3_shadow_telemetry_enabled() {
+            if self.phase3_shadow_eligible() {
                 self.evaluate_phase3_shadow(enr, &mut a);
             }
             let selected = verdict.grant();
@@ -14347,7 +14382,7 @@ impl Engine {
             // explicit IR evidence; gates and scene routing remain independent.
             let verdict =
                 identity_arms::dark_verdict(&m, enr.profiles.len(), self.ir_adapter.is_some());
-            if phase3_shadow_telemetry_enabled() {
+            if self.phase3_shadow_eligible() {
                 self.evaluate_phase3_shadow(enr, &mut a);
             }
             let ir_thr = verdict.thresholds.best;
@@ -28208,6 +28243,72 @@ mod engine_tests {
         assert_eq!(
             prod.matches("self.rgb_ofiq_eligible(&assessment)").count(),
             3
+        );
+
+        // 4. Active authentication, identification, and grouped deadlines
+        // suppress optional Phase 3 shadow telemetry even when opted in.
+        std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", "1");
+        guard.engine.last_phase3_telemetry = None;
+        guard.engine.authentication_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let deadline_out = guard
+            .engine
+            .authenticate_qualified_assessment_inner(
+                &enr,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                make_mat_assessment(),
+                &(),
+            )
+            .expect("auth with active authentication_deadline");
+        guard.engine.authentication_deadline = None;
+        assert!(deadline_out.granted);
+        assert!(
+            guard.engine.last_phase3_telemetry().is_none(),
+            "active authentication_deadline must suppress Phase 3 shadow telemetry"
+        );
+
+        guard.engine.identification_control = Some(irlume_camera::CaptureControl::new(
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(|| false),
+        ));
+        let ident_out = guard
+            .engine
+            .authenticate_qualified_assessment_inner(
+                &enr,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                make_mat_assessment(),
+                &(),
+            )
+            .expect("auth with active identification_control");
+        guard.engine.identification_control = None;
+        assert!(ident_out.granted);
+        assert!(
+            guard.engine.last_phase3_telemetry().is_none(),
+            "active identification_control must suppress Phase 3 shadow telemetry"
+        );
+
+        let grouped_out = guard
+            .engine
+            .with_grouped_deadline_active(|engine| {
+                engine.authenticate_qualified_assessment_inner(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    make_mat_assessment(),
+                    &(),
+                )
+            })
+            .expect("auth inside grouped deadline guard");
+        assert!(grouped_out.granted);
+        assert!(
+            guard.engine.last_phase3_telemetry().is_none(),
+            "grouped deadline guard must suppress Phase 3 shadow telemetry"
+        );
+        assert!(
+            !guard.engine.grouped_deadline_active,
+            "grouped deadline RAII guard must restore flag on exit"
         );
     }
 

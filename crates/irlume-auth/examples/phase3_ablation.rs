@@ -5293,16 +5293,24 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     let all_clean_test_present = REQUIRED_CLEAN_SPECIES
         .iter()
         .all(|sp| test_apcer_at_clean_anchor.contains_key(*sp));
+    let all_clean_test_apcer_le_alpha = all_clean_test_present
+        && REQUIRED_CLEAN_SPECIES.iter().all(|sp| {
+            test_apcer_at_clean_anchor
+                .get(*sp)
+                .and_then(Value::as_f64)
+                .is_some_and(|a| a <= 0.05 + 1e-12)
+        });
     let casia_audit_succeeded = !cal_live.is_empty()
         && !test_live.is_empty()
         && all_clean_species_certified
         && clean_anchor_tau.is_some()
-        && all_clean_test_present
+        && all_clean_test_apcer_le_alpha
         && test_live_bpcer.is_some();
 
     Ok(json!({
         "audit_succeeded": casia_audit_succeeded,
         "all_clean_species_certified": all_clean_species_certified,
+        "all_clean_test_apcer_le_alpha": all_clean_test_apcer_le_alpha,
         "cal_live_videos": cal_live.len(),
         "test_live_videos": test_live.len(),
         "species_summary": species_rows,
@@ -5957,22 +5965,67 @@ fn run_gate_3_5_hygiene(seed: u64, repo_root: &Path) -> Result<Value, String> {
         }
     }
 
-    // Legacy unmigrated raw-IR fallback: in-memory fit_isometric across 3 profiles
-    // (invoked only when stored ir_calibs_v2 is absent).
+    // Legacy unmigrated raw-IR fallback: complete cross-spectral path (in-memory
+    // fit_isometric + apply + probe quantization + 4-slot Q15 bank construction +
+    // dot products + profile/account LLR scoring across all 3 profiles) so it is a
+    // 1:1 replacement for `cross_stored_us` when stored `ir_calibs_v2` is absent.
+    let legacy_rgb_galleries: Vec<PsdaProfileGallery> = (0..BENCH_PROFILES)
+        .map(|p_idx| {
+            build_dend_profile_gallery(&p_iso, &enrolled_rgb_scans[p_idx], 0.25)
+                .ok_or_else(|| "bench legacy rgb dend".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let w_ir_legacy = p_iso.quality_map.concentration(&ir_cov_bench);
     let mut legacy_fit_us = Vec::with_capacity(50);
     for iter in 0..60usize {
         let t_leg = Instant::now();
+        let mut leg_cross_llrs = [0.0_f64; BENCH_PROFILES];
         for p_idx in 0..BENCH_PROFILES {
             let cal = fit_isometric(
                 black_box(&enrolled_ir_rows[p_idx]),
                 black_box(&enrolled_rgb_rows[p_idx]),
             )
             .ok_or("bench legacy fit_isometric")?;
-            let rot = cal
+            let rot_vec = cal
                 .apply(black_box(&ir_probe_vec))
                 .ok_or("bench legacy apply")?;
-            let _ = black_box(rot);
+            let rot_arr: [f32; PSDA_EMBED_DIM] = rot_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| "bench legacy rot_arr")?;
+            let q_rot_vec = quantize_q15(&rot_arr).ok_or("bench legacy q15 rot")?;
+            let q_rot: [i16; PSDA_EMBED_DIM] = q_rot_vec
+                .0
+                .as_slice()
+                .try_into()
+                .map_err(|_| "bench legacy q_rot")?;
+            let mut slot_dirs = [[0.0f32; PSDA_EMBED_DIM]; PSDA_MAX_MODES];
+            let mut slot_active = [false; PSDA_MAX_MODES];
+            for (m_idx, mode) in legacy_rgb_galleries[p_idx].modes.iter().enumerate() {
+                if mode.active {
+                    slot_dirs[m_idx] = mode.unit_dir;
+                    slot_active[m_idx] = true;
+                }
+            }
+            let bank4 =
+                Q15PsdaSlotBank::<PSDA_MAX_MODES>::from_unit_slots(&slot_dirs, &slot_active)
+                    .ok_or("bench legacy bank4")?;
+            let dots4 = ct_psda_dots_q30::<PSDA_MAX_MODES>(&bank4, &q_rot);
+            drop(bank4);
+            let mut cs4 = [0.0_f64; PSDA_MAX_MODES];
+            for m_idx in 0..PSDA_MAX_MODES {
+                cs4[m_idx] = (dots4[m_idx] as f64) * inv_q30;
+            }
+            leg_cross_llrs[p_idx] = psda_profile_calibrated_llr_from_cosines(
+                &p_iso,
+                &legacy_rgb_galleries[p_idx],
+                &cs4,
+                w_ir_legacy,
+                0.0,
+            )
+            .unwrap_or(0.0);
         }
+        let _ = black_box(psda_account_llr(&leg_cross_llrs, false).unwrap_or(0.0));
         let d_leg = t_leg.elapsed().as_secs_f64() * 1e6;
         if iter >= 10 {
             legacy_fit_us.push(d_leg);
@@ -6837,6 +6890,84 @@ mod tests {
             Some(false),
             "omitting an uncertifiable clean attack species must fail Gate 3.4 audit"
         );
+
+        // Certified calibration across all 3 clean species (p_fake=0.9) but
+        // held-out attacks with p_fake=0.1 (100% APCER) must fail audit_succeeded.
+        let make_all_certified = |test_spoof_pfake: f64| {
+            vec![
+                CasiaVideoScored {
+                    is_train: true,
+                    is_live_dir: true,
+                    vtype: "1".to_string(),
+                    p_fakes: vec![0.05; 10],
+                },
+                CasiaVideoScored {
+                    is_train: false,
+                    is_live_dir: true,
+                    vtype: "1".to_string(),
+                    p_fakes: vec![0.05; 10],
+                },
+                CasiaVideoScored {
+                    is_train: true,
+                    is_live_dir: false,
+                    vtype: "3".to_string(),
+                    p_fakes: vec![0.90; 60],
+                },
+                CasiaVideoScored {
+                    is_train: true,
+                    is_live_dir: false,
+                    vtype: "5".to_string(),
+                    p_fakes: vec![0.90; 60],
+                },
+                CasiaVideoScored {
+                    is_train: true,
+                    is_live_dir: false,
+                    vtype: "7".to_string(),
+                    p_fakes: vec![0.90; 60],
+                },
+                CasiaVideoScored {
+                    is_train: false,
+                    is_live_dir: false,
+                    vtype: "3".to_string(),
+                    p_fakes: vec![test_spoof_pfake; 10],
+                },
+                CasiaVideoScored {
+                    is_train: false,
+                    is_live_dir: false,
+                    vtype: "5".to_string(),
+                    p_fakes: vec![test_spoof_pfake; 10],
+                },
+                CasiaVideoScored {
+                    is_train: false,
+                    is_live_dir: false,
+                    vtype: "7".to_string(),
+                    p_fakes: vec![test_spoof_pfake; 10],
+                },
+            ]
+        };
+        let rep_high_apcer =
+            eval_casia_conformal(&make_all_certified(0.10)).expect("high-apcer report");
+        assert_eq!(
+            rep_high_apcer["all_clean_species_certified"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            rep_high_apcer["all_clean_test_apcer_le_alpha"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            rep_high_apcer["audit_succeeded"].as_bool(),
+            Some(false),
+            "100% held-out CASIA APCER must fail Gate 3.4 audit_succeeded"
+        );
+
+        let rep_ok = eval_casia_conformal(&make_all_certified(0.95)).expect("ok report");
+        assert_eq!(rep_ok["all_clean_species_certified"].as_bool(), Some(true));
+        assert_eq!(
+            rep_ok["all_clean_test_apcer_le_alpha"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(rep_ok["audit_succeeded"].as_bool(), Some(true));
     }
 
     #[test]

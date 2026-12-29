@@ -159,10 +159,27 @@ impl DcProfileCoeffs {
         let lin_const = -0.5 * self.k * 4.0_f64.ln() - self.c1_tilde * inv_2sw2;
         let lin_slope = -self.c2_tilde * inv_2sw2;
 
-        let mut ub_lo =
-            conc_val + conc_slope * (s_lo - s_mid) + conv_lo + lin_const + lin_slope * s_lo;
-        let mut ub_hi =
-            conc_val + conc_slope * (s_hi - s_mid) + conv_hi + lin_const + lin_slope * s_hi;
+        // Conservative IEEE-754 rounding slack so near-cancellation in large DC
+        // terms can never cause an interval upper bound to under-round.
+        let part1_scale = conc_val.abs()
+            + (conc_slope * (s_hi - s_mid)).abs()
+            + conv_lo.abs().max(conv_hi.abs())
+            + lin_const.abs()
+            + lin_slope.abs() * s_hi;
+        let slack1 = 64.0 * f64::EPSILON * part1_scale;
+
+        let mut ub_lo = conc_val
+            + conc_slope * (s_lo - s_mid)
+            + conv_lo
+            + lin_const
+            + lin_slope * s_lo
+            + slack1;
+        let mut ub_hi = conc_val
+            + conc_slope * (s_hi - s_mid)
+            + conv_hi
+            + lin_const
+            + lin_slope * s_hi
+            + slack1;
 
         // Part 2: exact piecewise DC linear upper bound on `-0.5 * G(s)` where
         // `G(s) = min_{gb in [0, gamma_b_max]} (ln(1 + gb * n(s)) + c(s) / (1 + gb * n(s)))`.
@@ -190,25 +207,48 @@ impl DcProfileCoeffs {
                 let v_m = -inv_2sw2 * (q_mid * q_mid) / n_mid;
                 let sl_m = -inv_2sw2 * (2.0 * q_mid * q1 * n_mid - q_mid * q_mid * self.k)
                     / (n_mid * n_mid);
-                ub_lo += v_m + sl_m * (s_lo - s_mid);
-                ub_hi += v_m + sl_m * (s_hi - s_mid);
+                let slack = 64.0 * f64::EPSILON * (v_m.abs() + (sl_m * (s_hi - s_mid)).abs());
+                ub_lo += v_m + sl_m * (s_lo - s_mid) + slack;
+                ub_hi += v_m + sl_m * (s_hi - s_mid) + slack;
                 ub_lo.max(ub_hi)
             } else if self.gamma_b_max == 0.0 || c_min >= 1.0 + self.gamma_b_max * n_hi {
-                // Regime 3: gb_hat == gamma_b_max everywhere; partial-fraction DC split:
-                //   concave: `-q(s)^2 / (2 * sw2 * n(s))`
-                //   convex:  `-0.5 * ln(1 + g * n(s)) + g * q(s)^2 / (2 * sw2 * (1 + g * n(s)))`
-                let q_mid = q0 + q1 * s_mid;
-                let n_mid = 1.0 + self.k * s_mid;
-                let v_m = -inv_2sw2 * (q_mid * q_mid) / n_mid;
-                let sl_m = -inv_2sw2 * (2.0 * q_mid * q1 * n_mid - q_mid * q_mid * self.k)
-                    / (n_mid * n_mid);
+                // Regime 3: gb_hat == gamma_b_max everywhere.
                 let u_lo = 1.0 + self.gamma_b_max * n_lo;
                 let u_hi = 1.0 + self.gamma_b_max * n_hi;
-                let cv_lo = -0.5 * u_lo.ln() + (inv_2sw2 * self.gamma_b_max * q_lo * q_lo) / u_lo;
-                let cv_hi = -0.5 * u_hi.ln() + (inv_2sw2 * self.gamma_b_max * q_hi * q_hi) / u_hi;
-                ub_lo += v_m + sl_m * (s_lo - s_mid) + cv_lo;
-                ub_hi += v_m + sl_m * (s_hi - s_mid) + cv_hi;
-                ub_lo.max(ub_hi)
+                if self.gamma_b_max * n_hi > 1024.0 {
+                    // When gamma_b_max * n_hi is large, the partial-fraction DC split
+                    // `1/(n*(1 + g*n)) = 1/n - g/(1 + g*n)` suffers catastrophic
+                    // cancellation of O(g * n). Bound `-0.5 * ln(1 + g * n(s))` via
+                    // its exact convex secant and `-0.5 * c(s) / (1 + g * n(s))`
+                    // directly without subtraction:
+                    //   `md(s)^2 / (sw2 / n(s) + g * sw2) >= md_min^2 / (sw2 / n_lo + g * sw2)`.
+                    let denom_max = self.sigma_w_sq / n_lo + self.gamma_b_max * self.sigma_w_sq;
+                    let quad_ub = -0.5 * (md_min * md_min) / denom_max;
+                    ub_lo += -0.5 * u_lo.ln() + quad_ub;
+                    ub_hi += -0.5 * u_hi.ln() + quad_ub;
+                    ub_lo.max(ub_hi)
+                } else {
+                    // Well-conditioned partial-fraction DC split:
+                    //   concave: `-q(s)^2 / (2 * sw2 * n(s))`
+                    //   convex:  `-0.5 * ln(1 + g * n(s)) + g * q(s)^2 / (2 * sw2 * (1 + g * n(s)))`
+                    let q_mid = q0 + q1 * s_mid;
+                    let n_mid = 1.0 + self.k * s_mid;
+                    let v_m = -inv_2sw2 * (q_mid * q_mid) / n_mid;
+                    let sl_m = -inv_2sw2 * (2.0 * q_mid * q1 * n_mid - q_mid * q_mid * self.k)
+                        / (n_mid * n_mid);
+                    let cv_lo =
+                        -0.5 * u_lo.ln() + (inv_2sw2 * self.gamma_b_max * q_lo * q_lo) / u_lo;
+                    let cv_hi =
+                        -0.5 * u_hi.ln() + (inv_2sw2 * self.gamma_b_max * q_hi * q_hi) / u_hi;
+                    let slack = 64.0
+                        * f64::EPSILON
+                        * (v_m.abs()
+                            + (sl_m * (s_hi - s_mid)).abs()
+                            + cv_lo.abs().max(cv_hi.abs()));
+                    ub_lo += v_m + sl_m * (s_lo - s_mid) + cv_lo + slack;
+                    ub_hi += v_m + sl_m * (s_hi - s_mid) + cv_hi + slack;
+                    ub_lo.max(ub_hi)
+                }
             } else if c_min > 1.0
                 && c_max < 1.0 + self.gamma_b_max * n_lo
                 && q_lo > 0.0
@@ -1965,6 +2005,75 @@ mod tests {
                 "transition DC ub violated at s={s}: ub={ub_trans} < val={val}"
             );
         }
+
+        // Extreme Regime 3 conditioning regression (`sigma_w = 1e-8`, `tau_b_max = 1.0`,
+        // `gamma_b_max = 1e16`): naive partial-fraction splitting cancels O(1e16) terms
+        // and underestimates the null denominator; the cancellation-free Regime 3 bound
+        // must dominate feasible `rho = 0.8991` without wrongly pruning its bracket.
+        let mut ui_ill =
+            ProfileNullAr1PadEProcess::new(0.0, 3.000_000_105, 1e-8, 1.0, 0.0, [0.0, 0.5, 0.9])
+                .expect("valid ill-conditioned Regime 3 UI");
+        let xs_ill: Vec<f64> = (0..30).map(|j| 3.0 + (j as f64) * 1e-8).collect();
+        for &x in &xs_ill {
+            let _ = ui_ill.update(x).expect("finite update");
+        }
+        let ill_x0 = xs_ill[0];
+        let ill_stats = ShiftedStats {
+            t: xs_ill.len() as u32,
+            x_first: ill_x0,
+            d_t: xs_ill[xs_ill.len() - 1] - ill_x0,
+            sum_int: xs_ill[1..xs_ill.len() - 1]
+                .iter()
+                .map(|&x| x - ill_x0)
+                .sum(),
+            sq_int: xs_ill[1..xs_ill.len() - 1]
+                .iter()
+                .map(|&x| (x - ill_x0).powi(2))
+                .sum(),
+            cross_lag: xs_ill
+                .windows(2)
+                .map(|w| (w[1] - ill_x0) * (w[0] - ill_x0))
+                .sum(),
+        };
+        let ill_sw2 = 1e-16_f64;
+        let ill_gb_max = 1.0_f64 / ill_sw2;
+        let c0 = ProfileNullAr1PadEProcess::shifted_core_fixed(
+            &ill_stats,
+            ill_sw2,
+            3.000_000_105,
+            0.0,
+            0.0,
+        );
+        let c1 = ProfileNullAr1PadEProcess::shifted_core_fixed(
+            &ill_stats,
+            ill_sw2,
+            3.000_000_105,
+            0.5,
+            0.0,
+        );
+        let c2 = ProfileNullAr1PadEProcess::shifted_core_fixed(
+            &ill_stats,
+            ill_sw2,
+            3.000_000_105,
+            0.9,
+            0.0,
+        );
+        let num_core_ill = logsumexp_3(c0, c1, c2) - 3.0_f64.ln();
+        let (feasible_p0_core, _) = ProfileNullAr1PadEProcess::shifted_core_profile_null(
+            &ill_stats, ill_sw2, 0.0, ill_gb_max, 0.8991,
+        );
+        let upper_allowed_log_e = num_core_ill - feasible_p0_core;
+        assert!(
+            ui_ill.log_e() <= upper_allowed_log_e + 1e-9,
+            "ill-conditioned Regime 3 log_e must not exceed feasible null ceiling: got {} > {}",
+            ui_ill.log_e(),
+            upper_allowed_log_e
+        );
+        assert!(
+            (ui_ill.last_rho0_hat() - 0.898_3).abs() < 0.01,
+            "must retain peak near rho=0.8983 instead of pruning it, got {}",
+            ui_ill.last_rho0_hat()
+        );
     }
 
     #[test]

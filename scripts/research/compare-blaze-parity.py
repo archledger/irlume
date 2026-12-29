@@ -4,7 +4,7 @@
 """The full-range BlazeFace parity GATE (#295 stage 2): fail-closed.
 
 Compares irlume's decoder output (examples/blaze_full_parity.rs) against the
-official mediapipe runtime's (scripts/mp-face-detector-bench.py --floor 0.6)
+official mediapipe runtime's (scripts/research/mp-face-detector-bench.py --floor 0.6)
 over the same corpus, and exits non-zero unless every bound holds. Both
 inputs must cover the same frame set; a missing frame on either side is a
 failure, not a smaller denominator, so a harness that silently shrank its

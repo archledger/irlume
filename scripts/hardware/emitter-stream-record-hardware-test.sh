@@ -3,7 +3,7 @@
 # Copyright the irlume contributors.
 # The per-stream leftover record (#188), against a real camera.
 #
-#   sudo bash scripts/emitter-stream-record-hardware-test.sh <worktree> <ir-node> [rgb-node]
+#   sudo bash scripts/hardware/emitter-stream-record-hardware-test.sh <worktree> <ir-node> [rgb-node]
 #
 # WHAT THIS PROVES
 #

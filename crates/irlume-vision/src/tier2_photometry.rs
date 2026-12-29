@@ -1590,6 +1590,24 @@ fn validate_one_eye(
     {
         return Err(IrisValidationError::DegenerateIrisRing);
     }
+    // Reject spatially collapsed or collinear iris rings (e.g. landmarks 469..=472
+    // all coincident at 469, which trivially satisfies r_max / r_min == 1.0).
+    let d_horiz = (iris_pts[1][0] - iris_pts[3][0]).hypot(iris_pts[1][1] - iris_pts[3][1]);
+    let d_vert = (iris_pts[2][0] - iris_pts[4][0]).hypot(iris_pts[2][1] - iris_pts[4][1]);
+    let diag1_x = iris_pts[3][0] - iris_pts[1][0];
+    let diag1_y = iris_pts[3][1] - iris_pts[1][1];
+    let diag2_x = iris_pts[4][0] - iris_pts[2][0];
+    let diag2_y = iris_pts[4][1] - iris_pts[2][1];
+    let quad_area = 0.5 * (diag1_x * diag2_y - diag1_y * diag2_x).abs();
+    if !(d_horiz.is_finite()
+        && d_vert.is_finite()
+        && quad_area.is_finite()
+        && d_horiz >= 1.2 * radius_px
+        && d_vert >= 1.2 * radius_px
+        && quad_area >= 0.5 * radius_px * radius_px)
+    {
+        return Err(IrisValidationError::DegenerateIrisRing);
+    }
     let ring_circularity = (r_min / r_max).clamp(0.0, 1.0);
 
     let eye_width_px = (corner_b[0] - corner_a[0]).hypot(corner_b[1] - corner_a[1]);
@@ -2537,7 +2555,7 @@ pub fn evaluate_specdiff_flash(
         return specdiff_abstain(PhotometryCueAbstain::LandmarkDriftOrBlur);
     }
 
-    let clipped_face_frac = max_face_core_clipped_frac(&[frames_flash], w, &geom);
+    let clipped_face_frac = max_face_core_clipped_frac(&holds, w, &geom);
     if clipped_face_frac > config.max_clipped_face_frac {
         return SpecDiffReport {
             clipped_face_frac,
@@ -5505,5 +5523,119 @@ mod tests {
         );
         assert_eq!(nir_huge.left.status, NirPupilStatus::AbstainInvalidRoi);
         assert_eq!(nir_huge.right.status, NirPupilStatus::AbstainInvalidRoi);
+    }
+
+    #[test]
+    fn iris_validation_rejects_collapsed_rings_and_specdiff_checks_baseline_clipping() {
+        let params = SpecDiffSceneParams {
+            width: 640,
+            height: 480,
+            is_flat: false,
+            amb_dir: [0.0, 0.0, 1.0],
+            amb_weight: 0.0,
+            rho_skin: 0.50,
+            rho_iris: 0.08,
+            rho_sclera: 0.70,
+            has_cornea: true,
+            cornea_f0: 0.025,
+            glasses_f: 0.0,
+            psf_sigma: 0.9,
+            bg_lin: 0.08,
+            bg_gain: [1.0, 1.0, 1.0],
+            bg_quad_spill: false,
+            tight_crop: false,
+            lm_len: 478,
+            ear_scale: 0.30,
+        };
+        let sd_scene = render_specdiff_pair(&params);
+
+        // 1. Spatially collapsed iris rings (4 coincident points or collinear pair)
+        // must return DegenerateIrisRing even though center distances are identical.
+        assert!(validate_iris_geometry(&sd_scene.landmarks, params.width, params.height).is_ok());
+
+        let mut coincident = sd_scene.landmarks.clone();
+        let p469 = coincident[469];
+        coincident[470] = p469;
+        coincident[471] = p469;
+        coincident[472] = p469;
+        assert_eq!(
+            validate_iris_geometry(&coincident, params.width, params.height),
+            Err(IrisValidationError::DegenerateIrisRing)
+        );
+
+        let mut collinear = sd_scene.landmarks.clone();
+        collinear[470] = collinear[469];
+        collinear[472] = collinear[471];
+        assert_eq!(
+            validate_iris_geometry(&collinear, params.width, params.height),
+            Err(IrisValidationError::DegenerateIrisRing)
+        );
+
+        // 2. SpecDiff must enforce max_clipped_face_frac on frames_base as well as frames_flash.
+        let cfg = SpecDiffConfig::default();
+        let clean_base = ClrFrameInput {
+            view: RgbView {
+                data: &sd_scene.base_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &sd_scene.landmarks,
+        };
+        let clean_flash = [ClrFrameInput {
+            view: RgbView {
+                data: &sd_scene.flash_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &sd_scene.landmarks,
+        }];
+        let clean_rep = evaluate_specdiff_flash(
+            &[clean_base],
+            &clean_flash,
+            &sd_scene.bbox,
+            &sd_scene.pose,
+            &cfg,
+        );
+        assert_eq!(clean_rep.status, SpecDiffStatus::LiveConsistent);
+
+        // Clip top third of the baseline face core to 255 while keeping flash clean.
+        let mut clipped_base_rgb = sd_scene.base_rgb.clone();
+        let bx0 = sd_scene.bbox[0].floor().max(0.0) as usize;
+        let by0 = sd_scene.bbox[1].floor().max(0.0) as usize;
+        let bx1 = sd_scene.bbox[2].ceil().min(params.width as f32) as usize;
+        let by1 = sd_scene.bbox[3].ceil().min(params.height as f32) as usize;
+        let clip_y1 = by0 + (by1 - by0) / 3;
+        for y in by0..clip_y1 {
+            for x in bx0..bx1 {
+                let off = (y * params.width as usize + x) * 3;
+                clipped_base_rgb[off] = 255;
+                clipped_base_rgb[off + 1] = 255;
+                clipped_base_rgb[off + 2] = 255;
+            }
+        }
+        let clipped_base = ClrFrameInput {
+            view: RgbView {
+                data: &clipped_base_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &sd_scene.landmarks,
+        };
+        let clipped_rep = evaluate_specdiff_flash(
+            &[clipped_base],
+            &clean_flash,
+            &sd_scene.bbox,
+            &sd_scene.pose,
+            &cfg,
+        );
+        assert_eq!(
+            clipped_rep.status,
+            SpecDiffStatus::Abstain(PhotometryCueAbstain::FaceSpecularClipped)
+        );
+        assert!(
+            clipped_rep.clipped_face_frac > cfg.max_clipped_face_frac,
+            "baseline face-core clipping must be measured, got {}",
+            clipped_rep.clipped_face_frac
+        );
     }
 }

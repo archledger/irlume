@@ -1753,41 +1753,41 @@ fn build_unified_rgb_timeline<'a>(
     push_rgb(&mut frames, fx, run_start_ms + b0 + 20, &fx.white_rgb);
     push_rgb(&mut frames, fx, run_start_ms + b0 + 160, &fx.white_rgb);
     push_rgb(&mut frames, fx, run_start_ms + b0 + 193, &fx.white_rgb);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 225, buf_a);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 245, buf_a);
 
     match tear_mode {
         None => {
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 365, buf_a);
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 398, buf_a);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 385, buf_a);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 418, buf_a);
         }
         Some(true) => {
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 362, buf_a);
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 380, &fx.torn_rgb);
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 400, buf_a);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 382, buf_a);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 400, &fx.torn_rgb);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 420, buf_a);
         }
         Some(false) => {
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 365, buf_a);
-            push_rgb(&mut frames, fx, run_start_ms + b0 + 398, &fx.torn_rgb);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 385, buf_a);
+            push_rgb(&mut frames, fx, run_start_ms + b0 + 418, &fx.torn_rgb);
         }
     }
 
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 430, buf_b);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 570, buf_b);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 603, buf_b);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 635, &fx.base_rgb);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 670, &fx.base_rgb);
-    push_rgb(&mut frames, fx, run_start_ms + b0 + 700, &fx.base_rgb);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 470, buf_b);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 610, buf_b);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 643, buf_b);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 695, &fx.base_rgb);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 730, &fx.base_rgb);
+    push_rgb(&mut frames, fx, run_start_ms + b0 + 760, &fx.base_rgb);
     frames
 }
 
 // ---------------------------------------------------------------------------
-// Shared real FairFace-on-OULU-NPU composite cache (Gates 5.2 & 5.3)
+// Shared real FairFace-on-OULU-NPU bounded-memory metadata cache (Gates 5.2 & 5.3)
 // ---------------------------------------------------------------------------
 
-struct RealFaceComposite {
+struct RealFaceCompositeMeta {
     group: &'static str,
-    canvas: LoadedImage,
-    raw_face_crop: LoadedImage,
+    face_path: PathBuf,
+    bg_idx: usize,
     raw_bbox: [f32; 4],
     raw_landmarks: Vec<(f32, f32)>,
     raw_pose: Pose3D,
@@ -1800,16 +1800,57 @@ struct RealFaceComposite {
     paste_h: usize,
 }
 
+struct RealFaceComposite<'a> {
+    meta: &'a RealFaceCompositeMeta,
+    canvas: LoadedImage,
+    raw_face_crop: LoadedImage,
+}
+
+fn materialize_composite<'a>(
+    meta: &'a RealFaceCompositeMeta,
+    face_img: LoadedImage,
+    bgs: &[LoadedImage],
+) -> Option<RealFaceComposite<'a>> {
+    let bg = bgs.get(meta.bg_idx)?;
+    let fw = face_img.width as usize;
+    let fh = face_img.height as usize;
+    let cw = bg.width as usize;
+    let ch = bg.height as usize;
+    if fw != meta.paste_w
+        || fh != meta.paste_h
+        || meta.paste_x0 + fw > cw
+        || meta.paste_y0 + fh > ch
+    {
+        return None;
+    }
+    let mut canvas_rgb = bg.rgb.clone();
+    for y in 0..fh {
+        let src_row = y * fw * 3;
+        let dst_row = ((meta.paste_y0 + y) * cw + meta.paste_x0) * 3;
+        canvas_rgb[dst_row..dst_row + fw * 3]
+            .copy_from_slice(&face_img.rgb[src_row..src_row + fw * 3]);
+    }
+    Some(RealFaceComposite {
+        meta,
+        canvas: LoadedImage {
+            rgb: canvas_rgb,
+            width: bg.width,
+            height: bg.height,
+        },
+        raw_face_crop: face_img,
+    })
+}
+
 struct RealDatasetCache {
     oulu_bgs: Option<Vec<LoadedImage>>,
-    fairface_composites: Option<Vec<RealFaceComposite>>,
+    fairface_metas: Option<Vec<RealFaceCompositeMeta>>,
 }
 
 impl RealDatasetCache {
     fn empty() -> Self {
         Self {
             oulu_bgs: None,
-            fairface_composites: None,
+            fairface_metas: None,
         }
     }
 
@@ -1853,14 +1894,14 @@ impl RealDatasetCache {
             .ok_or_else(|| "oulu_npu bg cache unavailable".to_string())
     }
 
-    fn ensure_fairface_composites(
+    fn ensure_fairface_metas(
         &mut self,
         datasets_root: &Path,
         recog_root: &Path,
         models: &mut VisionModels,
         max_per_group: usize,
-    ) -> Result<&[RealFaceComposite], String> {
-        if self.fairface_composites.is_none() {
+    ) -> Result<(&[RealFaceCompositeMeta], &[LoadedImage]), String> {
+        if self.fairface_metas.is_none() {
             let bg_cap = max_per_group.clamp(12, 40);
             let bgs = self.ensure_oulu_bgs(datasets_root, bg_cap)?.to_vec();
             let ff_root = recog_root.join("fairface");
@@ -1874,7 +1915,11 @@ impl RealDatasetCache {
                 let paths: Vec<PathBuf> = idxs.into_iter().map(|i| all_imgs[i].clone()).collect();
 
                 for chunk in paths.chunks(32) {
-                    for face_img in load_images_chunked(chunk, 32).into_iter().flatten() {
+                    let loaded = load_images_chunked(chunk, 32);
+                    for (path, face_res) in chunk.iter().zip(loaded.into_iter()) {
+                        let Ok(face_img) = face_res else {
+                            continue;
+                        };
                         let Some(raw_bbox) = models.detect_top(&face_img) else {
                             continue;
                         };
@@ -1886,7 +1931,8 @@ impl RealDatasetCache {
                         else {
                             continue;
                         };
-                        let bg = &bgs[bg_idx % bgs.len()];
+                        let chosen_bg = bg_idx % bgs.len();
+                        let bg = &bgs[chosen_bg];
                         bg_idx += 1;
 
                         let fw = face_img.width as usize;
@@ -1924,10 +1970,10 @@ impl RealDatasetCache {
                         else {
                             continue;
                         };
-                        out.push(RealFaceComposite {
+                        out.push(RealFaceCompositeMeta {
                             group,
-                            canvas,
-                            raw_face_crop: face_img,
+                            face_path: path.clone(),
+                            bg_idx: chosen_bg,
                             raw_bbox,
                             raw_landmarks: raw_lm,
                             raw_pose,
@@ -1942,11 +1988,17 @@ impl RealDatasetCache {
                     }
                 }
             }
-            self.fairface_composites = Some(out);
+            self.fairface_metas = Some(out);
         }
-        self.fairface_composites
+        let metas = self
+            .fairface_metas
             .as_deref()
-            .ok_or_else(|| "fairface composite cache unavailable".to_string())
+            .ok_or_else(|| "fairface composite metadata cache unavailable".to_string())?;
+        let bgs = self
+            .oulu_bgs
+            .as_deref()
+            .ok_or_else(|| "oulu_npu bg cache unavailable".to_string())?;
+        Ok((metas, bgs))
     }
 }
 
@@ -2120,9 +2172,9 @@ fn run_gate_5_1_safety_fsm(_cli: &Cli) -> Result<Value, String> {
         ..Tier2SafetyPolicy::default()
     };
     let modes = [
-        (Tier2ChallengeMode::SplitScreenClr, 450u64, 1_350u64),
-        (Tier2ChallengeMode::SpecDiffWhite, 245u64, 735u64),
-        (Tier2ChallengeMode::UnifiedClrAndSpecDiff, 655u64, 1_965u64),
+        (Tier2ChallengeMode::SplitScreenClr, 490u64, 1_470u64),
+        (Tier2ChallengeMode::SpecDiffWhite, 265u64, 795u64),
+        (Tier2ChallengeMode::UnifiedClrAndSpecDiff, 715u64, 2_145u64),
         (Tier2ChallengeMode::OpportunisticPlrStep, 1_330u64, 3_990u64),
     ];
 
@@ -2790,13 +2842,13 @@ fn run_gate_5_2_clr(
     let mut real_ok = true;
     if !cli.synthetic {
         let m = models.ok_or_else(|| "VisionModels required for real Gate 5.2".to_string())?;
-        let composites = cache.ensure_fairface_composites(
+        let (metas, bgs) = cache.ensure_fairface_metas(
             &cli.datasets,
             &cli.recog_datasets,
             m,
             cli.max_per_group,
         )?;
-        let real_eval = eval_fairface_clr_real(composites, &mut rng)?;
+        let real_eval = eval_fairface_clr_real(metas, bgs, &mut rng)?;
         real_ok = real_eval["pass"].as_bool().unwrap_or(false);
         real_section = real_eval;
     }
@@ -2872,7 +2924,8 @@ fn run_gate_5_2_clr(
 }
 
 fn eval_fairface_clr_real(
-    composites: &[RealFaceComposite],
+    metas: &[RealFaceCompositeMeta],
+    bgs: &[LoadedImage],
     rng: &mut SplitMix64,
 ) -> Result<Value, String> {
     let lut = InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
@@ -2898,159 +2951,172 @@ fn eval_fairface_clr_real(
     let amb_scale = 0.45_f64;
     let screen_scale = 0.30_f64;
 
-    for comp in composites {
-        // Keep moderate pose range matching Spec Gate 5.2 (+-20 deg yaw, +-15 deg pitch)
-        // while tracking frontal/usable faces across all 7 FairFace groups.
-        if comp.pose.yaw_deg.abs() > 20.0 || comp.pose.pitch_deg.abs() > 15.0 {
-            continue;
-        }
-        let w = comp.canvas.width as usize;
-        let h = comp.canvas.height as usize;
-        let z_cm = f64::from(comp.pose.translation_cm[2]).clamp(25.0, 90.0);
-        let e_ref = panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], true)
-            + panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], false);
-        let norm_screen = screen_scale / e_ref.max(1e-9);
-
-        let mut v_coords = [(0.0_f64, 0.0_f64); 82];
-        let mut ep_3d = [0.0_f64; 82];
-        let mut em_3d = [0.0_f64; 82];
-        let mut ep_flat = [0.0_f64; 82];
-        let mut em_flat = [0.0_f64; 82];
-        let mut ok_pose = true;
-        for (i, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
-            let Some(pc) = comp.pose.transform_point_cm(v.pos_w) else {
-                ok_pose = false;
-                break;
-            };
-            let Some(nc) = comp.pose.rotate_normal(v.n_w) else {
-                ok_pose = false;
-                break;
-            };
-            ep_3d[i] = panel_half_irrad(pc, nc, true) * norm_screen;
-            em_3d[i] = panel_half_irrad(pc, nc, false) * norm_screen;
-            ep_flat[i] =
-                panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], true) * norm_screen;
-            em_flat[i] =
-                panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], false) * norm_screen;
-            let (mx, my) = comp.landmarks[usize::from(v.id)];
-            v_coords[i] = (f64::from(mx), f64::from(my));
-        }
-        if !ok_pose {
-            continue;
-        }
-
-        // Precompute Voronoi map inside pasted FairFace rectangle.
-        let mut voronoi = vec![0u8; comp.paste_w * comp.paste_h];
-        for dy in 0..comp.paste_h {
-            let yf = (comp.paste_y0 + dy) as f64;
-            let row_v = dy * comp.paste_w;
-            for dx in 0..comp.paste_w {
-                let xf = (comp.paste_x0 + dx) as f64;
-                let mut best_i = 0usize;
-                let mut best_d2 = f64::INFINITY;
-                for (i, &(vx, vy)) in v_coords.iter().enumerate() {
-                    let d2 = (xf - vx) * (xf - vx) + (yf - vy) * (yf - vy);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_i = i;
-                    }
-                }
-                voronoi[row_v + dx] = best_i as u8;
+    for chunk in metas.chunks(32) {
+        let paths: Vec<PathBuf> = chunk.iter().map(|m| m.face_path.clone()).collect();
+        let loaded = load_images_chunked(&paths, 32);
+        for (meta, face_res) in chunk.iter().zip(loaded.into_iter()) {
+            // Keep moderate pose range matching Spec Gate 5.2 (+-20 deg yaw, +-15 deg pitch)
+            // while tracking frontal/usable faces across all 7 FairFace groups.
+            if meta.pose.yaw_deg.abs() > 20.0 || meta.pose.pitch_deg.abs() > 15.0 {
+                continue;
             }
-        }
+            let Ok(face_img) = face_res else {
+                continue;
+            };
+            let Some(comp) = materialize_composite(meta, face_img, bgs) else {
+                continue;
+            };
+            let meta = comp.meta;
+            let w = comp.canvas.width as usize;
+            let h = comp.canvas.height as usize;
+            let z_cm = f64::from(meta.pose.translation_cm[2]).clamp(25.0, 90.0);
+            let e_ref = panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], true)
+                + panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], false);
+            let norm_screen = screen_scale / e_ref.max(1e-9);
 
-        let render_mod = |ep: &[f64; 82],
-                          em: &[f64; 82],
-                          gain_p: f64,
-                          rng: &mut SplitMix64|
-         -> HoldBufferTriplet {
-            let mut b_frames = Vec::with_capacity(2);
-            let mut p_frames = Vec::with_capacity(2);
-            let mut n_frames = Vec::with_capacity(2);
-            for _ in 0..2 {
-                let mut b_buf = vec![0u8; w * h * 3];
-                let mut p_buf = vec![0u8; w * h * 3];
-                let mut n_buf = vec![0u8; w * h * 3];
-                for y in 0..h {
-                    for x in 0..w {
-                        let off = (y * w + x) * 3;
-                        let in_face = x >= comp.paste_x0
-                            && x < comp.paste_x0 + comp.paste_w
-                            && y >= comp.paste_y0
-                            && y < comp.paste_y0 + comp.paste_h;
-                        let (mp, mn) = if in_face {
-                            let vi = usize::from(
-                                voronoi[(y - comp.paste_y0) * comp.paste_w + (x - comp.paste_x0)],
-                            );
-                            (amb_scale + ep[vi], amb_scale + em[vi])
-                        } else {
-                            (amb_scale, amb_scale)
-                        };
-                        for c in 0..3 {
-                            let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
-                            b_buf[off + c] = linear_to_srgb_noisy_u8(lin * amb_scale, 1.0, rng);
-                            p_buf[off + c] = linear_to_srgb_noisy_u8(lin * mp * gain_p, 1.0, rng);
-                            n_buf[off + c] = linear_to_srgb_noisy_u8(lin * mn, 1.0, rng);
+            let mut v_coords = [(0.0_f64, 0.0_f64); 82];
+            let mut ep_3d = [0.0_f64; 82];
+            let mut em_3d = [0.0_f64; 82];
+            let mut ep_flat = [0.0_f64; 82];
+            let mut em_flat = [0.0_f64; 82];
+            let mut ok_pose = true;
+            for (i, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
+                let Some(pc) = meta.pose.transform_point_cm(v.pos_w) else {
+                    ok_pose = false;
+                    break;
+                };
+                let Some(nc) = meta.pose.rotate_normal(v.n_w) else {
+                    ok_pose = false;
+                    break;
+                };
+                ep_3d[i] = panel_half_irrad(pc, nc, true) * norm_screen;
+                em_3d[i] = panel_half_irrad(pc, nc, false) * norm_screen;
+                ep_flat[i] =
+                    panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], true) * norm_screen;
+                em_flat[i] =
+                    panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], false) * norm_screen;
+                let (mx, my) = meta.landmarks[usize::from(v.id)];
+                v_coords[i] = (f64::from(mx), f64::from(my));
+            }
+            if !ok_pose {
+                continue;
+            }
+
+            // Precompute Voronoi map inside pasted FairFace rectangle.
+            let mut voronoi = vec![0u8; meta.paste_w * meta.paste_h];
+            for dy in 0..meta.paste_h {
+                let yf = (meta.paste_y0 + dy) as f64;
+                let row_v = dy * meta.paste_w;
+                for dx in 0..meta.paste_w {
+                    let xf = (meta.paste_x0 + dx) as f64;
+                    let mut best_i = 0usize;
+                    let mut best_d2 = f64::INFINITY;
+                    for (i, &(vx, vy)) in v_coords.iter().enumerate() {
+                        let d2 = (xf - vx) * (xf - vx) + (yf - vy) * (yf - vy);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_i = i;
                         }
                     }
+                    voronoi[row_v + dx] = best_i as u8;
                 }
-                b_frames.push(b_buf);
-                p_frames.push(p_buf);
-                n_frames.push(n_buf);
             }
-            (b_frames, p_frames, n_frames)
-        };
 
-        let comp_meta = ClrEvalMeta {
-            width: comp.canvas.width,
-            height: comp.canvas.height,
-            landmarks: &comp.landmarks,
-            bbox: &comp.bbox,
-            pose: &comp.pose,
-        };
-        let tri_3d = render_mod(&ep_3d, &em_3d, 0.90, rng);
-        let rep_3d = eval_clr_buffers(&tri_3d, false, &comp_meta, &cfg);
+            let render_mod = |ep: &[f64; 82],
+                              em: &[f64; 82],
+                              gain_p: f64,
+                              rng: &mut SplitMix64|
+             -> HoldBufferTriplet {
+                let mut b_frames = Vec::with_capacity(2);
+                let mut p_frames = Vec::with_capacity(2);
+                let mut n_frames = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let mut b_buf = vec![0u8; w * h * 3];
+                    let mut p_buf = vec![0u8; w * h * 3];
+                    let mut n_buf = vec![0u8; w * h * 3];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let off = (y * w + x) * 3;
+                            let in_face = x >= meta.paste_x0
+                                && x < meta.paste_x0 + meta.paste_w
+                                && y >= meta.paste_y0
+                                && y < meta.paste_y0 + meta.paste_h;
+                            let (mp, mn) = if in_face {
+                                let vi = usize::from(
+                                    voronoi
+                                        [(y - meta.paste_y0) * meta.paste_w + (x - meta.paste_x0)],
+                                );
+                                (amb_scale + ep[vi], amb_scale + em[vi])
+                            } else {
+                                (amb_scale, amb_scale)
+                            };
+                            for c in 0..3 {
+                                let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
+                                b_buf[off + c] = linear_to_srgb_noisy_u8(lin * amb_scale, 1.0, rng);
+                                p_buf[off + c] =
+                                    linear_to_srgb_noisy_u8(lin * mp * gain_p, 1.0, rng);
+                                n_buf[off + c] = linear_to_srgb_noisy_u8(lin * mn, 1.0, rng);
+                            }
+                        }
+                    }
+                    b_frames.push(b_buf);
+                    p_frames.push(p_buf);
+                    n_frames.push(n_buf);
+                }
+                (b_frames, p_frames, n_frames)
+            };
 
-        let tri_flat = render_mod(&ep_flat, &em_flat, 0.90, rng);
-        let rep_flat = eval_clr_buffers(&tri_flat, false, &comp_meta, &cfg);
+            let comp_meta = ClrEvalMeta {
+                width: comp.canvas.width,
+                height: comp.canvas.height,
+                landmarks: &meta.landmarks,
+                bbox: &meta.bbox,
+                pose: &meta.pose,
+            };
+            let tri_3d = render_mod(&ep_3d, &em_3d, 0.90, rng);
+            let rep_3d = eval_clr_buffers(&tri_3d, false, &comp_meta, &cfg);
 
-        total_eval += 1;
-        let entry = per_group.entry(comp.group).or_insert((0, 0, 0, 0, 0, 0));
-        entry.0 += 1;
-        match rep_3d.status {
-            ClrStatus::LiveConsistent => {
-                live_3d_accept += 1;
-                entry.1 += 1;
+            let tri_flat = render_mod(&ep_flat, &em_flat, 0.90, rng);
+            let rep_flat = eval_clr_buffers(&tri_flat, false, &comp_meta, &cfg);
+
+            total_eval += 1;
+            let entry = per_group.entry(meta.group).or_insert((0, 0, 0, 0, 0, 0));
+            entry.0 += 1;
+            match rep_3d.status {
+                ClrStatus::LiveConsistent => {
+                    live_3d_accept += 1;
+                    entry.1 += 1;
+                }
+                ClrStatus::SpoofPlanarOrCylinder => {
+                    live_3d_false_spoof += 1;
+                    live_3d_false_spoof_planar += 1;
+                    entry.2 += 1;
+                }
+                ClrStatus::SpoofGlossyMirrorStep => {
+                    live_3d_false_spoof += 1;
+                    live_3d_false_spoof_mirror += 1;
+                    entry.2 += 1;
+                }
+                ClrStatus::Abstain(_) => {
+                    live_3d_abstain += 1;
+                    *live_3d_abstain_tags
+                        .entry(rep_3d.status.log_tag())
+                        .or_insert(0) += 1;
+                    entry.3 += 1;
+                }
             }
-            ClrStatus::SpoofPlanarOrCylinder => {
-                live_3d_false_spoof += 1;
-                live_3d_false_spoof_planar += 1;
-                entry.2 += 1;
-            }
-            ClrStatus::SpoofGlossyMirrorStep => {
-                live_3d_false_spoof += 1;
-                live_3d_false_spoof_mirror += 1;
-                entry.2 += 1;
-            }
-            ClrStatus::Abstain(_) => {
-                live_3d_abstain += 1;
-                *live_3d_abstain_tags
-                    .entry(rep_3d.status.log_tag())
-                    .or_insert(0) += 1;
-                entry.3 += 1;
-            }
-        }
-        match rep_flat.status {
-            ClrStatus::SpoofPlanarOrCylinder | ClrStatus::SpoofGlossyMirrorStep => {
-                flat_print_spoof += 1;
-                entry.4 += 1;
-            }
-            ClrStatus::LiveConsistent => {
-                flat_print_false_live += 1;
-                entry.5 += 1;
-            }
-            ClrStatus::Abstain(_) => {
-                flat_print_abstain += 1;
+            match rep_flat.status {
+                ClrStatus::SpoofPlanarOrCylinder | ClrStatus::SpoofGlossyMirrorStep => {
+                    flat_print_spoof += 1;
+                    entry.4 += 1;
+                }
+                ClrStatus::LiveConsistent => {
+                    flat_print_false_live += 1;
+                    entry.5 += 1;
+                }
+                ClrStatus::Abstain(_) => {
+                    flat_print_abstain += 1;
+                }
             }
         }
     }
@@ -3058,6 +3124,9 @@ fn eval_fairface_clr_real(
     let mut group_json = Map::new();
     let mut min_group_decided_live = 1.0_f64;
     let mut max_group_false_spoof = 0.0_f64;
+    let all_groups_covered = FAIRFACE_GROUPS
+        .iter()
+        .all(|g| per_group.get(g).is_some_and(|v| v.0 > 0));
     for (g, (n, l3d, fs3d, ab3d, fsp, ffl)) in &per_group {
         let decided_3d = l3d + fs3d;
         let live_rate_all = if *n > 0 { *l3d as f64 / *n as f64 } else { 0.0 };
@@ -3091,12 +3160,14 @@ fn eval_fairface_clr_real(
     }
 
     let pass = total_eval > 0
+        && all_groups_covered
         && flat_print_false_live == 0
         && live_3d_false_spoof == 0
         && (live_3d_accept as f64 / total_eval.max(1) as f64) >= 0.85;
 
     Ok(json!({
         "total_evaluated": total_eval,
+        "all_groups_covered": all_groups_covered,
         "live_3d_accept": live_3d_accept,
         "live_3d_false_spoof": live_3d_false_spoof,
         "live_3d_false_spoof_planar": live_3d_false_spoof_planar,
@@ -3477,13 +3548,13 @@ fn run_gate_5_3_specdiff(
     let mut real_ok = true;
     if !cli.synthetic {
         let m = models.ok_or_else(|| "VisionModels required for real Gate 5.3".to_string())?;
-        let composites = cache.ensure_fairface_composites(
+        let (metas, bgs) = cache.ensure_fairface_metas(
             &cli.datasets,
             &cli.recog_datasets,
             m,
             cli.max_per_group,
         )?;
-        let ff_eval = eval_fairface_specdiff_real(composites)?;
+        let ff_eval = eval_fairface_specdiff_real(metas, bgs)?;
         let oulu_eval = eval_oulu_npu_fullframe_specdiff(&cli.datasets, m, cli)?;
         let ff_ok = ff_eval["pass"].as_bool().unwrap_or(false);
         let oulu_ok = oulu_eval["pass"].as_bool().unwrap_or(false);
@@ -3530,7 +3601,10 @@ fn run_gate_5_3_specdiff(
     }))
 }
 
-fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value, String> {
+fn eval_fairface_specdiff_real(
+    metas: &[RealFaceCompositeMeta],
+    bgs: &[LoadedImage],
+) -> Result<Value, String> {
     let lut = InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
     let sd_cfg = SpecDiffConfig::default();
     let clr_cfg = SplitScreenClrConfig::default();
@@ -3555,316 +3629,327 @@ fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value
     let mut print_combined_false_live = 0usize;
     let mut bg_gain_rescue_err_abs: Vec<f64> = Vec::new();
 
-    for comp in composites {
-        // (a) Check raw 224x224 FairFace crop as shipped (informational: many 224x224 crops
-        //     still retain >= 32 px background border strips outside 1.2x face bbox).
-        let rw = comp.raw_face_crop.width as usize;
-        let rh = comp.raw_face_crop.height as usize;
-        let mut raw_base = vec![0u8; rw * rh * 3];
-        let mut raw_flash = vec![0u8; rw * rh * 3];
-        for i in 0..(rw * rh * 3) {
-            let lin = f64::from(lut.lookup(comp.raw_face_crop.rgb[i]));
-            raw_base[i] = linear_to_srgb_u8(lin * amb_scale);
-            raw_flash[i] = linear_to_srgb_u8(lin * (amb_scale + flash_scale));
-        }
-        let raw_rep = evaluate_specdiff_flash(
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &raw_base,
-                    width: comp.raw_face_crop.width,
-                    height: comp.raw_face_crop.height,
-                },
-                landmarks: &comp.raw_landmarks,
-            }],
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &raw_flash,
-                    width: comp.raw_face_crop.width,
-                    height: comp.raw_face_crop.height,
-                },
-                landmarks: &comp.raw_landmarks,
-            }],
-            &comp.raw_bbox,
-            &comp.raw_pose,
-            &sd_cfg,
-        );
-        raw_224_checked += 1;
-        if raw_rep.status == SpecDiffStatus::Abstain(PhotometryCueAbstain::BackgroundUnavailable) {
-            raw_224_bg_unavail += 1;
-        }
-
-        // (b) Check genuine tight crop around the face bbox (+4% margin) -> must 100%
-        //     abstain BackgroundUnavailable because the 1.2x face exclusion box leaves no
-        //     disjoint >= 32x32 background region.
-        let bw_f = (comp.raw_bbox[2] - comp.raw_bbox[0]).max(1.0);
-        let bh_f = (comp.raw_bbox[3] - comp.raw_bbox[1]).max(1.0);
-        let mx = 0.04 * bw_f;
-        let my = 0.04 * bh_f;
-        let cx0 = (comp.raw_bbox[0] - mx).floor().max(0.0) as usize;
-        let cy0 = (comp.raw_bbox[1] - my).floor().max(0.0) as usize;
-        let cx1 = ((comp.raw_bbox[2] + mx).ceil() as usize).min(rw);
-        let cy1 = ((comp.raw_bbox[3] + my).ceil() as usize).min(rh);
-        if cx1 > cx0 + 16 && cy1 > cy0 + 16 {
-            let cw = cx1 - cx0;
-            let ch = cy1 - cy0;
-            let mut tight_base = vec![0u8; cw * ch * 3];
-            let mut tight_flash = vec![0u8; cw * ch * 3];
-            for y in 0..ch {
-                let src_row = ((cy0 + y) * rw + cx0) * 3;
-                let dst_row = y * cw * 3;
-                tight_base[dst_row..dst_row + cw * 3]
-                    .copy_from_slice(&raw_base[src_row..src_row + cw * 3]);
-                tight_flash[dst_row..dst_row + cw * 3]
-                    .copy_from_slice(&raw_flash[src_row..src_row + cw * 3]);
+    for chunk in metas.chunks(32) {
+        let paths: Vec<PathBuf> = chunk.iter().map(|m| m.face_path.clone()).collect();
+        let loaded = load_images_chunked(&paths, 32);
+        for (meta, face_res) in chunk.iter().zip(loaded.into_iter()) {
+            let Ok(face_img) = face_res else {
+                continue;
+            };
+            let Some(comp) = materialize_composite(meta, face_img, bgs) else {
+                continue;
+            };
+            let meta = comp.meta;
+            // (a) Check raw 224x224 FairFace crop as shipped (informational: many 224x224 crops
+            //     still retain >= 32 px background border strips outside 1.2x face bbox).
+            let rw = comp.raw_face_crop.width as usize;
+            let rh = comp.raw_face_crop.height as usize;
+            let mut raw_base = vec![0u8; rw * rh * 3];
+            let mut raw_flash = vec![0u8; rw * rh * 3];
+            for i in 0..(rw * rh * 3) {
+                let lin = f64::from(lut.lookup(comp.raw_face_crop.rgb[i]));
+                raw_base[i] = linear_to_srgb_u8(lin * amb_scale);
+                raw_flash[i] = linear_to_srgb_u8(lin * (amb_scale + flash_scale));
             }
-            let tight_bbox = [
-                comp.raw_bbox[0] - cx0 as f32,
-                comp.raw_bbox[1] - cy0 as f32,
-                comp.raw_bbox[2] - cx0 as f32,
-                comp.raw_bbox[3] - cy0 as f32,
-            ];
-            let tight_lm: Vec<(f32, f32)> = comp
-                .raw_landmarks
-                .iter()
-                .map(|&(x, y)| (x - cx0 as f32, y - cy0 as f32))
-                .collect();
-            let tight_rep = evaluate_specdiff_flash(
+            let raw_rep = evaluate_specdiff_flash(
                 &[ClrFrameInput {
                     view: RgbView {
-                        data: &tight_base,
-                        width: cw as u32,
-                        height: ch as u32,
+                        data: &raw_base,
+                        width: comp.raw_face_crop.width,
+                        height: comp.raw_face_crop.height,
                     },
-                    landmarks: &tight_lm,
+                    landmarks: &meta.raw_landmarks,
                 }],
                 &[ClrFrameInput {
                     view: RgbView {
-                        data: &tight_flash,
-                        width: cw as u32,
-                        height: ch as u32,
+                        data: &raw_flash,
+                        width: comp.raw_face_crop.width,
+                        height: comp.raw_face_crop.height,
                     },
-                    landmarks: &tight_lm,
+                    landmarks: &meta.raw_landmarks,
                 }],
-                &tight_bbox,
-                &comp.raw_pose,
+                &meta.raw_bbox,
+                &meta.raw_pose,
                 &sd_cfg,
             );
-            genuine_tight_checked += 1;
-            if tight_rep.status
+            raw_224_checked += 1;
+            if raw_rep.status
                 == SpecDiffStatus::Abstain(PhotometryCueAbstain::BackgroundUnavailable)
             {
-                genuine_tight_bg_unavail += 1;
+                raw_224_bg_unavail += 1;
             }
-        }
 
-        if comp.pose.yaw_deg.abs() > 20.0 || comp.pose.pitch_deg.abs() > 15.0 {
-            continue;
-        }
-
-        // Printed real FairFace photograph composited onto real OULU-NPU background + AE gain 0.85.
-        let w = comp.canvas.width as usize;
-        let h = comp.canvas.height as usize;
-        let mut base_rgb = vec![0u8; w * h * 3];
-        let mut flash_rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let off = (y * w + x) * 3;
-                let in_face = x >= comp.paste_x0
-                    && x < comp.paste_x0 + comp.paste_w
-                    && y >= comp.paste_y0
-                    && y < comp.paste_y0 + comp.paste_h;
-                let mult_f = if in_face {
-                    (amb_scale + flash_scale) * bg_gain
-                } else {
-                    amb_scale * bg_gain
-                };
-                for c in 0..3 {
-                    let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
-                    base_rgb[off + c] = linear_to_srgb_u8(lin * amb_scale);
-                    flash_rgb[off + c] = linear_to_srgb_u8(lin * mult_f);
+            // (b) Check genuine tight crop around the face bbox (+4% margin) -> must 100%
+            //     abstain BackgroundUnavailable because the 1.2x face exclusion box leaves no
+            //     disjoint >= 32x32 background region.
+            let bw_f = (meta.raw_bbox[2] - meta.raw_bbox[0]).max(1.0);
+            let bh_f = (meta.raw_bbox[3] - meta.raw_bbox[1]).max(1.0);
+            let mx = 0.04 * bw_f;
+            let my = 0.04 * bh_f;
+            let cx0 = (meta.raw_bbox[0] - mx).floor().max(0.0) as usize;
+            let cy0 = (meta.raw_bbox[1] - my).floor().max(0.0) as usize;
+            let cx1 = ((meta.raw_bbox[2] + mx).ceil() as usize).min(rw);
+            let cy1 = ((meta.raw_bbox[3] + my).ceil() as usize).min(rh);
+            if cx1 > cx0 + 16 && cy1 > cy0 + 16 {
+                let cw = cx1 - cx0;
+                let ch = cy1 - cy0;
+                let mut tight_base = vec![0u8; cw * ch * 3];
+                let mut tight_flash = vec![0u8; cw * ch * 3];
+                for y in 0..ch {
+                    let src_row = ((cy0 + y) * rw + cx0) * 3;
+                    let dst_row = y * cw * 3;
+                    tight_base[dst_row..dst_row + cw * 3]
+                        .copy_from_slice(&raw_base[src_row..src_row + cw * 3]);
+                    tight_flash[dst_row..dst_row + cw * 3]
+                        .copy_from_slice(&raw_flash[src_row..src_row + cw * 3]);
+                }
+                let tight_bbox = [
+                    meta.raw_bbox[0] - cx0 as f32,
+                    meta.raw_bbox[1] - cy0 as f32,
+                    meta.raw_bbox[2] - cx0 as f32,
+                    meta.raw_bbox[3] - cy0 as f32,
+                ];
+                let tight_lm: Vec<(f32, f32)> = meta
+                    .raw_landmarks
+                    .iter()
+                    .map(|&(x, y)| (x - cx0 as f32, y - cy0 as f32))
+                    .collect();
+                let tight_rep = evaluate_specdiff_flash(
+                    &[ClrFrameInput {
+                        view: RgbView {
+                            data: &tight_base,
+                            width: cw as u32,
+                            height: ch as u32,
+                        },
+                        landmarks: &tight_lm,
+                    }],
+                    &[ClrFrameInput {
+                        view: RgbView {
+                            data: &tight_flash,
+                            width: cw as u32,
+                            height: ch as u32,
+                        },
+                        landmarks: &tight_lm,
+                    }],
+                    &tight_bbox,
+                    &meta.raw_pose,
+                    &sd_cfg,
+                );
+                genuine_tight_checked += 1;
+                if tight_rep.status
+                    == SpecDiffStatus::Abstain(PhotometryCueAbstain::BackgroundUnavailable)
+                {
+                    genuine_tight_bg_unavail += 1;
                 }
             }
-        }
-        let sd_rep = evaluate_specdiff_flash(
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &base_rgb,
-                    width: comp.canvas.width,
-                    height: comp.canvas.height,
-                },
-                landmarks: &comp.landmarks,
-            }],
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &flash_rgb,
-                    width: comp.canvas.width,
-                    height: comp.canvas.height,
-                },
-                landmarks: &comp.landmarks,
-            }],
-            &comp.bbox,
-            &comp.pose,
-            &sd_cfg,
-        );
-        if let Some(est_g) = sd_rep.bg_gain_rgb {
-            bg_gain_rescue_err_abs.push((est_g[1] - bg_gain).abs());
-        }
 
-        // Also run primary C_LR on the exact same flat-printed FairFace composite so
-        // side-lit real photos that abstain DirectionalAmbientUnsupported in SpecDiff
-        // are proven rejected by C_LR (Spec Sec. 6.2 L1096 & Gate 5.3 L1455).
-        let z_cm = f64::from(comp.pose.translation_cm[2]).clamp(25.0, 90.0);
-        let e_ref = panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], true)
-            + panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], false);
-        let norm_screen = 0.30 / e_ref.max(1e-9);
-        let mut v_coords = [(0.0_f64, 0.0_f64); 82];
-        let mut ep_flat = [0.0_f64; 82];
-        let mut em_flat = [0.0_f64; 82];
-        let mut pose_ok = true;
-        for (i, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
-            let Some(pc) = comp.pose.transform_point_cm(v.pos_w) else {
-                pose_ok = false;
-                break;
-            };
-            ep_flat[i] =
-                panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], true) * norm_screen;
-            em_flat[i] =
-                panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], false) * norm_screen;
-            let (mx, my) = comp.landmarks[usize::from(v.id)];
-            v_coords[i] = (f64::from(mx), f64::from(my));
-        }
-        if !pose_ok {
-            continue;
-        }
-        let mut pos_rgb = vec![0u8; w * h * 3];
-        let mut neg_rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            let yf = y as f64;
-            for x in 0..w {
-                let off = (y * w + x) * 3;
-                let in_face = x >= comp.paste_x0
-                    && x < comp.paste_x0 + comp.paste_w
-                    && y >= comp.paste_y0
-                    && y < comp.paste_y0 + comp.paste_h;
-                let (mp, mn) = if in_face {
-                    let xf = x as f64;
-                    let mut best_i = 0usize;
-                    let mut best_d2 = f64::INFINITY;
-                    for (i, &(vx, vy)) in v_coords.iter().enumerate() {
-                        let d2 = (xf - vx) * (xf - vx) + (yf - vy) * (yf - vy);
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_i = i;
-                        }
+            if meta.pose.yaw_deg.abs() > 20.0 || meta.pose.pitch_deg.abs() > 15.0 {
+                continue;
+            }
+
+            // Printed real FairFace photograph composited onto real OULU-NPU background + AE gain 0.85.
+            let w = comp.canvas.width as usize;
+            let h = comp.canvas.height as usize;
+            let mut base_rgb = vec![0u8; w * h * 3];
+            let mut flash_rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    let in_face = x >= meta.paste_x0
+                        && x < meta.paste_x0 + meta.paste_w
+                        && y >= meta.paste_y0
+                        && y < meta.paste_y0 + meta.paste_h;
+                    let mult_f = if in_face {
+                        (amb_scale + flash_scale) * bg_gain
+                    } else {
+                        amb_scale * bg_gain
+                    };
+                    for c in 0..3 {
+                        let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
+                        base_rgb[off + c] = linear_to_srgb_u8(lin * amb_scale);
+                        flash_rgb[off + c] = linear_to_srgb_u8(lin * mult_f);
                     }
-                    (amb_scale + ep_flat[best_i], amb_scale + em_flat[best_i])
-                } else {
-                    (amb_scale, amb_scale)
+                }
+            }
+            let sd_rep = evaluate_specdiff_flash(
+                &[ClrFrameInput {
+                    view: RgbView {
+                        data: &base_rgb,
+                        width: comp.canvas.width,
+                        height: comp.canvas.height,
+                    },
+                    landmarks: &meta.landmarks,
+                }],
+                &[ClrFrameInput {
+                    view: RgbView {
+                        data: &flash_rgb,
+                        width: comp.canvas.width,
+                        height: comp.canvas.height,
+                    },
+                    landmarks: &meta.landmarks,
+                }],
+                &meta.bbox,
+                &meta.pose,
+                &sd_cfg,
+            );
+            if let Some(est_g) = sd_rep.bg_gain_rgb {
+                bg_gain_rescue_err_abs.push((est_g[1] - bg_gain).abs());
+            }
+
+            // Also run primary C_LR on the exact same flat-printed FairFace composite so
+            // side-lit real photos that abstain DirectionalAmbientUnsupported in SpecDiff
+            // are proven rejected by C_LR (Spec Sec. 6.2 L1096 & Gate 5.3 L1455).
+            let z_cm = f64::from(meta.pose.translation_cm[2]).clamp(25.0, 90.0);
+            let e_ref = panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], true)
+                + panel_half_irrad([0.0, 0.0, z_cm], [0.0, 0.0, -1.0], false);
+            let norm_screen = 0.30 / e_ref.max(1e-9);
+            let mut v_coords = [(0.0_f64, 0.0_f64); 82];
+            let mut ep_flat = [0.0_f64; 82];
+            let mut em_flat = [0.0_f64; 82];
+            let mut pose_ok = true;
+            for (i, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
+                let Some(pc) = meta.pose.transform_point_cm(v.pos_w) else {
+                    pose_ok = false;
+                    break;
                 };
-                for c in 0..3 {
-                    let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
-                    pos_rgb[off + c] = linear_to_srgb_u8(lin * mp);
-                    neg_rgb[off + c] = linear_to_srgb_u8(lin * mn);
+                ep_flat[i] =
+                    panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], true) * norm_screen;
+                em_flat[i] =
+                    panel_half_irrad([pc[0], pc[1], z_cm], [0.0, 0.0, -1.0], false) * norm_screen;
+                let (mx, my) = meta.landmarks[usize::from(v.id)];
+                v_coords[i] = (f64::from(mx), f64::from(my));
+            }
+            if !pose_ok {
+                continue;
+            }
+            let mut pos_rgb = vec![0u8; w * h * 3];
+            let mut neg_rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                let yf = y as f64;
+                for x in 0..w {
+                    let off = (y * w + x) * 3;
+                    let in_face = x >= meta.paste_x0
+                        && x < meta.paste_x0 + meta.paste_w
+                        && y >= meta.paste_y0
+                        && y < meta.paste_y0 + meta.paste_h;
+                    let (mp, mn) = if in_face {
+                        let xf = x as f64;
+                        let mut best_i = 0usize;
+                        let mut best_d2 = f64::INFINITY;
+                        for (i, &(vx, vy)) in v_coords.iter().enumerate() {
+                            let d2 = (xf - vx) * (xf - vx) + (yf - vy) * (yf - vy);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_i = i;
+                            }
+                        }
+                        (amb_scale + ep_flat[best_i], amb_scale + em_flat[best_i])
+                    } else {
+                        (amb_scale, amb_scale)
+                    };
+                    for c in 0..3 {
+                        let lin = f64::from(lut.lookup(comp.canvas.rgb[off + c]));
+                        pos_rgb[off + c] = linear_to_srgb_u8(lin * mp);
+                        neg_rgb[off + c] = linear_to_srgb_u8(lin * mn);
+                    }
                 }
             }
-        }
-        let clr_rep = evaluate_split_screen_clr(
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &base_rgb,
-                    width: comp.canvas.width,
-                    height: comp.canvas.height,
-                },
-                landmarks: &comp.landmarks,
-            }],
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &pos_rgb,
-                    width: comp.canvas.width,
-                    height: comp.canvas.height,
-                },
-                landmarks: &comp.landmarks,
-            }],
-            &[ClrFrameInput {
-                view: RgbView {
-                    data: &neg_rgb,
-                    width: comp.canvas.width,
-                    height: comp.canvas.height,
-                },
-                landmarks: &comp.landmarks,
-            }],
-            &comp.bbox,
-            &comp.pose,
-            &clr_cfg,
-        );
+            let clr_rep = evaluate_split_screen_clr(
+                &[ClrFrameInput {
+                    view: RgbView {
+                        data: &base_rgb,
+                        width: comp.canvas.width,
+                        height: comp.canvas.height,
+                    },
+                    landmarks: &meta.landmarks,
+                }],
+                &[ClrFrameInput {
+                    view: RgbView {
+                        data: &pos_rgb,
+                        width: comp.canvas.width,
+                        height: comp.canvas.height,
+                    },
+                    landmarks: &meta.landmarks,
+                }],
+                &[ClrFrameInput {
+                    view: RgbView {
+                        data: &neg_rgb,
+                        width: comp.canvas.width,
+                        height: comp.canvas.height,
+                    },
+                    landmarks: &meta.landmarks,
+                }],
+                &meta.bbox,
+                &meta.pose,
+                &clr_cfg,
+            );
 
-        let clr_v = match clr_rep.status {
-            ClrStatus::LiveConsistent => CueVerdict::LiveConsistent,
-            ClrStatus::SpoofPlanarOrCylinder => {
-                CueVerdict::DetectedSpoof(Tier2SpoofReason::PlanarOrCylinderClr)
-            }
-            ClrStatus::SpoofGlossyMirrorStep => {
-                CueVerdict::DetectedSpoof(Tier2SpoofReason::GlossyMirrorStepClr)
-            }
-            ClrStatus::Abstain(_) => CueVerdict::Abstain(Tier2AbstainReason::LowSnrOrDarkSkin),
-        };
-        let sd_v = match sd_rep.status {
-            SpecDiffStatus::LiveConsistent => CueVerdict::LiveConsistent,
-            SpecDiffStatus::SpoofFlatDiffuse => {
-                CueVerdict::DetectedSpoof(Tier2SpoofReason::SpecDiffFlatDiffuse)
-            }
-            SpecDiffStatus::SpoofNoCornealCompactness => {
-                CueVerdict::DetectedSpoof(Tier2SpoofReason::SpecDiffNoCornealCompactness)
-            }
-            SpecDiffStatus::Abstain(_) => {
-                CueVerdict::Abstain(Tier2AbstainReason::DirectionalAmbientUnsupported)
-            }
-        };
-        let combined = combine_tier2_evidence(
-            clr_v,
-            sd_v,
-            PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples),
-        );
+            let clr_v = match clr_rep.status {
+                ClrStatus::LiveConsistent => CueVerdict::LiveConsistent,
+                ClrStatus::SpoofPlanarOrCylinder => {
+                    CueVerdict::DetectedSpoof(Tier2SpoofReason::PlanarOrCylinderClr)
+                }
+                ClrStatus::SpoofGlossyMirrorStep => {
+                    CueVerdict::DetectedSpoof(Tier2SpoofReason::GlossyMirrorStepClr)
+                }
+                ClrStatus::Abstain(_) => CueVerdict::Abstain(Tier2AbstainReason::LowSnrOrDarkSkin),
+            };
+            let sd_v = match sd_rep.status {
+                SpecDiffStatus::LiveConsistent => CueVerdict::LiveConsistent,
+                SpecDiffStatus::SpoofFlatDiffuse => {
+                    CueVerdict::DetectedSpoof(Tier2SpoofReason::SpecDiffFlatDiffuse)
+                }
+                SpecDiffStatus::SpoofNoCornealCompactness => {
+                    CueVerdict::DetectedSpoof(Tier2SpoofReason::SpecDiffNoCornealCompactness)
+                }
+                SpecDiffStatus::Abstain(_) => {
+                    CueVerdict::Abstain(Tier2AbstainReason::DirectionalAmbientUnsupported)
+                }
+            };
+            let combined = combine_tier2_evidence(
+                clr_v,
+                sd_v,
+                PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples),
+            );
 
-        print_total += 1;
-        match sd_rep.status {
-            SpecDiffStatus::SpoofFlatDiffuse => print_sd_spoof_flat += 1,
-            SpecDiffStatus::SpoofNoCornealCompactness => print_sd_spoof_no_cornea += 1,
-            SpecDiffStatus::Abstain(PhotometryCueAbstain::DirectionalAmbientUnsupported) => {
-                print_sd_dir_amb_abstain += 1;
-                if matches!(
-                    clr_rep.status,
-                    ClrStatus::SpoofPlanarOrCylinder | ClrStatus::SpoofGlossyMirrorStep
-                ) {
-                    print_dir_amb_clr_spoof += 1;
-                } else if clr_rep.status == ClrStatus::LiveConsistent {
-                    print_dir_amb_clr_false_live += 1;
+            print_total += 1;
+            match sd_rep.status {
+                SpecDiffStatus::SpoofFlatDiffuse => print_sd_spoof_flat += 1,
+                SpecDiffStatus::SpoofNoCornealCompactness => print_sd_spoof_no_cornea += 1,
+                SpecDiffStatus::Abstain(PhotometryCueAbstain::DirectionalAmbientUnsupported) => {
+                    print_sd_dir_amb_abstain += 1;
+                    if matches!(
+                        clr_rep.status,
+                        ClrStatus::SpoofPlanarOrCylinder | ClrStatus::SpoofGlossyMirrorStep
+                    ) {
+                        print_dir_amb_clr_spoof += 1;
+                    } else if clr_rep.status == ClrStatus::LiveConsistent {
+                        print_dir_amb_clr_false_live += 1;
+                    }
+                }
+                SpecDiffStatus::LiveConsistent => print_sd_false_live += 1,
+                SpecDiffStatus::Abstain(_) => {
+                    print_sd_other_abstain += 1;
                 }
             }
-            SpecDiffStatus::LiveConsistent => print_sd_false_live += 1,
-            SpecDiffStatus::Abstain(_) => {
-                print_sd_other_abstain += 1;
+            if combined.verdict == Tier2Verdict::LiveConsistent {
+                print_combined_false_live += 1;
             }
-        }
-        if combined.verdict == Tier2Verdict::LiveConsistent {
-            print_combined_false_live += 1;
         }
     }
 
     let genuine_unavail_rate =
         genuine_tight_bg_unavail as f64 / genuine_tight_checked.max(1) as f64;
     let raw_224_unavail_rate = raw_224_bg_unavail as f64 / raw_224_checked.max(1) as f64;
-    let dir_amb_clr_reject_rate = if print_sd_dir_amb_abstain > 0 {
-        print_dir_amb_clr_spoof as f64 / print_sd_dir_amb_abstain as f64
-    } else {
-        1.0
-    };
+    let dir_amb_clr_reject_rate = (print_sd_dir_amb_abstain > 0)
+        .then(|| print_dir_amb_clr_spoof as f64 / print_sd_dir_amb_abstain as f64);
     let bg_err_med = median_f64(&bg_gain_rescue_err_abs);
     let pass = genuine_tight_checked > 0
         && genuine_tight_bg_unavail == genuine_tight_checked
         && print_total > 0
         && print_sd_false_live == 0
         && print_dir_amb_clr_false_live == 0
+        && print_dir_amb_clr_spoof == print_sd_dir_amb_abstain
         && print_combined_false_live == 0
         && bg_err_med.is_some_and(|e| e < 0.02);
 
@@ -3882,8 +3967,9 @@ fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value
         "specdiff_directional_ambient_frac": print_sd_dir_amb_abstain as f64 / print_total.max(1) as f64,
         "specdiff_other_abstain": print_sd_other_abstain,
         "specdiff_false_live": print_sd_false_live,
+        "directional_ambient_covered": print_sd_dir_amb_abstain > 0,
         "side_lit_rejected_by_clr": print_dir_amb_clr_spoof,
-        "side_lit_clr_reject_rate": dir_amb_clr_reject_rate,
+        "side_lit_clr_reject_rate": json_opt(dir_amb_clr_reject_rate),
         "side_lit_clr_false_live": print_dir_amb_clr_false_live,
         "combined_false_live": print_combined_false_live,
         "bg_gain_rescue_median_abs_err": json_opt(bg_err_med),
@@ -5030,7 +5116,7 @@ fn eval_cbsr_nir_real(
     let mut ng_rho = Vec::new();
     let mut ng_d_eff = Vec::new();
     let mut ng_gt_nmes = Vec::new();
-    let mut subj_rhos: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut subj_rhos: BTreeMap<(String, &'static str), Vec<f64>> = BTreeMap::new();
 
     for p in &ng_paths {
         let Ok(img) = load_image_single(p) else {
@@ -5070,7 +5156,7 @@ fn eval_cbsr_nir_real(
             &pair,
         );
         let subj = fname.split('-').next().unwrap_or("unk").to_string();
-        for eye in [flux.left, flux.right] {
+        for (eye_side, eye) in [("L", flux.left), ("R", flux.right)] {
             if eye.iris_radius_px > 0.0 {
                 ng_d_iris.push(2.0 * eye.iris_radius_px);
             }
@@ -5080,7 +5166,7 @@ fn eval_cbsr_nir_real(
                     ng_rho.push(eye.pupil_area_ratio);
                     ng_d_eff.push(eye.effective_pupil_diam_px);
                     subj_rhos
-                        .entry(subj.clone())
+                        .entry((subj.clone(), eye_side))
                         .or_default()
                         .push(eye.pupil_area_ratio);
                 }
@@ -5090,20 +5176,7 @@ fn eval_cbsr_nir_real(
         }
     }
 
-    let mut subj_rel_iqrs = Vec::new();
-    for vals in subj_rhos.values() {
-        if vals.len() >= 4 {
-            if let (Some(med), Some(q25), Some(q75)) = (
-                median_f64(vals),
-                quantile_f64(vals, 0.25),
-                quantile_f64(vals, 0.75),
-            ) {
-                if med > 1e-6 {
-                    subj_rel_iqrs.push((q75 - q25) / med);
-                }
-            }
-        }
-    }
+    let subj_rel_iqrs = compute_per_eye_rel_iqrs(&subj_rhos);
 
     let mut g_total = 0usize;
     let mut g_open_eyes = 0usize;
@@ -5200,6 +5273,24 @@ fn eval_cbsr_nir_real(
         "glasses_other_abstain_eyes": g_other_abstain_eyes,
         "pass": pass,
     }))
+}
+
+fn compute_per_eye_rel_iqrs(eye_rhos: &BTreeMap<(String, &'static str), Vec<f64>>) -> Vec<f64> {
+    let mut out = Vec::new();
+    for vals in eye_rhos.values() {
+        if vals.len() >= 4 {
+            if let (Some(med), Some(q25), Some(q75)) = (
+                median_f64(vals),
+                quantile_f64(vals, 0.25),
+                quantile_f64(vals, 0.75),
+            ) {
+                if med > 1e-6 {
+                    out.push((q75 - q25) / med);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn eval_oulu_casia_nir_real(
@@ -7022,5 +7113,28 @@ mod tests {
         "###;
         assert_eq!(count_unsafe_code_keywords(dirty), 1);
         assert_eq!(count_prod_forbidden_patterns(dirty), 8);
+    }
+
+    #[test]
+    fn per_eye_rel_iqr_keeps_left_and_right_series_separate() {
+        let mut eye_rhos: BTreeMap<(String, &'static str), Vec<f64>> = BTreeMap::new();
+        for _ in 0..4 {
+            eye_rhos
+                .entry(("subj1".to_string(), "L"))
+                .or_default()
+                .push(0.10);
+            eye_rhos
+                .entry(("subj1".to_string(), "R"))
+                .or_default()
+                .push(0.14);
+        }
+        let iqrs = compute_per_eye_rel_iqrs(&eye_rhos);
+        assert_eq!(iqrs.len(), 2);
+        for v in iqrs {
+            assert!(
+                v.abs() < 1e-12,
+                "constant left/right eye series must yield 0.0 rel IQR, got {v}"
+            );
+        }
     }
 }

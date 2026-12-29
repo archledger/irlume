@@ -454,7 +454,7 @@ impl StimulusTimingConfig {
             | Tier2ChallengeMode::UnifiedClrAndSpecDiff => Self {
                 baseline_pre_ms: TIER2_MIN_BASELINE_PRE_MS,
                 settle_ms: 115,
-                hold_steady_ms: 50,
+                hold_steady_ms: 70,
                 baseline_post_ms: 33,
                 max_frame_gap_ms: 250,
                 max_steady_luma_drift: 0.04,
@@ -634,6 +634,14 @@ impl Tier2StimulusScheduler {
         policy.validate()?;
         if mode.flash_count() > policy.max_flashes_per_challenge {
             return Err(SafetyRejection::InvalidFlashLimit);
+        }
+        if policy.spatial_light_dark_pairs == 0
+            && matches!(
+                mode,
+                Tier2ChallengeMode::SplitScreenClr | Tier2ChallengeMode::UnifiedClrAndSpecDiff
+            )
+        {
+            return Err(SafetyRejection::PatternStripeViolation);
         }
         timing.validate(&policy, mode)?;
         Ok(Self {
@@ -1050,6 +1058,58 @@ impl Tier2StimulusScheduler {
         }
     }
 
+    /// Replace the scheduler's safety policy between runs while preserving
+    /// accumulated cooldown, retry count, rolling flash history, and cumulative
+    /// active-exposure accounting.
+    ///
+    /// # Errors
+    /// Returns [`SafetyRejection::RunAlreadyActive`] if a run is currently
+    /// in flight, or the relevant [`SafetyRejection`] if `policy` violates any
+    /// hard bound or is incompatible with this scheduler's mode or timing.
+    pub fn update_policy(&mut self, policy: Tier2SafetyPolicy) -> Result<(), SafetyRejection> {
+        if self.phase.is_active() {
+            return Err(SafetyRejection::RunAlreadyActive);
+        }
+        policy.validate()?;
+        if self.mode.flash_count() > policy.max_flashes_per_challenge {
+            return Err(SafetyRejection::InvalidFlashLimit);
+        }
+        if policy.spatial_light_dark_pairs == 0
+            && matches!(
+                self.mode,
+                Tier2ChallengeMode::SplitScreenClr | Tier2ChallengeMode::UnifiedClrAndSpecDiff
+            )
+        {
+            return Err(SafetyRejection::PatternStripeViolation);
+        }
+        self.timing.validate(&policy, self.mode)?;
+        self.policy = policy;
+        Ok(())
+    }
+
+    /// Extend flash, active-exposure, and cooldown accounting for an already
+    /// aborted run through `final_ts_ms` (for example, when a parallel NIR
+    /// stream continues past an RGB-triggered abort). No-op unless the
+    /// scheduler is in [`StimulusPhase::Aborted`].
+    pub fn finalize_aborted_through(&mut self, final_ts_ms: u64) {
+        if !matches!(self.phase, StimulusPhase::Aborted(_)) {
+            return;
+        }
+        let effective_ts = final_ts_ms.max(self.last_seen_ts_ms.unwrap_or(0));
+        self.charge_up_to(effective_ts);
+        self.last_run_end_ms = Some(
+            self.last_run_end_ms
+                .map_or(effective_ts, |prev| prev.max(effective_ts)),
+        );
+        self.last_seen_ts_ms = Some(effective_ts);
+    }
+
+    /// Return the configured [`Tier2ChallengeMode`].
+    #[must_use]
+    pub const fn mode(&self) -> Tier2ChallengeMode {
+        self.mode
+    }
+
     /// Count recorded luminance flashes inside the rolling `1,000 ms` window
     /// ending at `window_end_ms`.
     #[must_use]
@@ -1368,7 +1428,7 @@ impl PlrTraceAnalyzer {
         let valid = config.max_ambient_lux.is_finite()
             && config.max_ambient_lux > 0.0
             && config.min_baseline_pupil_px.is_finite()
-            && config.min_baseline_pupil_px > 0.0
+            && config.min_baseline_pupil_px >= PLR_MIN_BASELINE_PUPIL_PX
             && config.min_constriction_drop.is_finite()
             && config.min_constriction_drop > 0.0
             && config.min_constriction_drop < 1.0
@@ -1435,24 +1495,34 @@ impl PlrTraceAnalyzer {
         let onset_max = onset_ms.saturating_add(PLR_ONSET_MAX_MS);
         let min_cov_end = onset_ms.saturating_add(PLR_MIN_COVERAGE_END_MS);
 
-        let mut clean_window: Vec<&PlrSample> = Vec::with_capacity(samples.len());
+        // Exclude every valid sample within PLR_BLINK_ADJACENT_MS (70 ms) of
+        // ANY invalid/blink sample in either direction (linear two-pass scan
+        // exploiting the validated strictly-monotonic timestamp order).
+        let mut excluded_by_blink = vec![false; samples.len()];
+        let mut prev_invalid_ts: Option<u64> = None;
         for (i, sample) in samples.iter().enumerate() {
             if !raw_clean[i] {
-                continue;
+                prev_invalid_ts = Some(sample.timestamp_ms);
+            } else if let Some(inv_ts) = prev_invalid_ts {
+                if sample.timestamp_ms.saturating_sub(inv_ts) <= PLR_BLINK_ADJACENT_MS {
+                    excluded_by_blink[i] = true;
+                }
             }
-            let prev_blink_close = i > 0
-                && !raw_clean[i - 1]
-                && sample
-                    .timestamp_ms
-                    .saturating_sub(samples[i - 1].timestamp_ms)
-                    <= PLR_BLINK_ADJACENT_MS;
-            let next_blink_close = i + 1 < samples.len()
-                && !raw_clean[i + 1]
-                && samples[i + 1]
-                    .timestamp_ms
-                    .saturating_sub(sample.timestamp_ms)
-                    <= PLR_BLINK_ADJACENT_MS;
-            if prev_blink_close || next_blink_close {
+        }
+        let mut next_invalid_ts: Option<u64> = None;
+        for (i, sample) in samples.iter().enumerate().rev() {
+            if !raw_clean[i] {
+                next_invalid_ts = Some(sample.timestamp_ms);
+            } else if let Some(inv_ts) = next_invalid_ts {
+                if inv_ts.saturating_sub(sample.timestamp_ms) <= PLR_BLINK_ADJACENT_MS {
+                    excluded_by_blink[i] = true;
+                }
+            }
+        }
+
+        let mut clean_window: Vec<&PlrSample> = Vec::with_capacity(samples.len());
+        for (i, sample) in samples.iter().enumerate() {
+            if !raw_clean[i] || excluded_by_blink[i] {
                 continue;
             }
             if sample.timestamp_ms >= base_start && sample.timestamp_ms <= hold_end {
@@ -1594,16 +1664,25 @@ impl PlrTraceAnalyzer {
             return report;
         }
 
+        let has_filtered_peak_window_sample = filtered_post
+            .iter()
+            .any(|pt| pt.timestamp_ms >= peak_start && pt.timestamp_ms <= peak_end);
+        if !has_filtered_peak_window_sample {
+            report.outcome = PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples);
+            return report;
+        }
+
+        // Locate each eye's true constriction peak across the entire clean
+        // post-onset hold first so `peak_in_range` validates the real peak's
+        // physiological latency rather than masking an early/late maximum.
         let mut peak_l: Option<(f64, u64)> = None;
         let mut peak_r: Option<(f64, u64)> = None;
         for pt in &filtered_post {
-            if pt.timestamp_ms >= peak_start && pt.timestamp_ms <= peak_end {
-                if peak_l.is_none_or(|(best, _)| pt.c_l > best) {
-                    peak_l = Some((pt.c_l, pt.timestamp_ms));
-                }
-                if peak_r.is_none_or(|(best, _)| pt.c_r > best) {
-                    peak_r = Some((pt.c_r, pt.timestamp_ms));
-                }
+            if peak_l.is_none_or(|(best, _)| pt.c_l > best) {
+                peak_l = Some((pt.c_l, pt.timestamp_ms));
+            }
+            if peak_r.is_none_or(|(best, _)| pt.c_r > best) {
+                peak_r = Some((pt.c_r, pt.timestamp_ms));
             }
         }
         let ((a_l, t_peak_l), (a_r, t_peak_r)) = match (peak_l, peak_r) {
@@ -2047,13 +2126,13 @@ mod tests {
     fn timing_config_validation_and_exact_active_modulation_arithmetic() {
         let pol = enabled_policy();
         let expected = [
-            (Tier2ChallengeMode::SplitScreenClr, 2u8, 450u64, 1_350u64),
-            (Tier2ChallengeMode::SpecDiffWhite, 1u8, 245u64, 735u64),
+            (Tier2ChallengeMode::SplitScreenClr, 2u8, 490u64, 1_470u64),
+            (Tier2ChallengeMode::SpecDiffWhite, 1u8, 265u64, 795u64),
             (
                 Tier2ChallengeMode::UnifiedClrAndSpecDiff,
                 2u8,
-                655u64,
-                1_965u64,
+                715u64,
+                2_145u64,
             ),
             (
                 Tier2ChallengeMode::OpportunisticPlrStep,
@@ -3050,5 +3129,250 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn default_holds_fit_at_least_two_30fps_frames_across_all_phase_offsets() {
+        let pol = enabled_policy();
+        for mode in [
+            Tier2ChallengeMode::SplitScreenClr,
+            Tier2ChallengeMode::SpecDiffWhite,
+            Tier2ChallengeMode::UnifiedClrAndSpecDiff,
+        ] {
+            let timing = StimulusTimingConfig::default_for_mode(mode);
+            for start_offset in 0u64..=33 {
+                let mut sched =
+                    Tier2StimulusScheduler::new(pol, mode, timing).expect("valid scheduler");
+                sched
+                    .begin_run(start_offset, SplitPolarity::PosXFirst, 66)
+                    .expect("begin run");
+                let mut base = 0usize;
+                let mut white = 0usize;
+                let mut stim_a = 0usize;
+                let mut stim_b = 0usize;
+                for i in 0u64..45 {
+                    let ts = start_offset + (i * 1_000) / 30;
+                    match sched.observe_frame(ts, 0.25, 0.25, 0.25) {
+                        FramePhaseDisposition::AcceptBaselinePre => base += 1,
+                        FramePhaseDisposition::AcceptSteadyWhite => white += 1,
+                        FramePhaseDisposition::AcceptSteadyStimulusA => stim_a += 1,
+                        FramePhaseDisposition::AcceptSteadyStimulusB => stim_b += 1,
+                        FramePhaseDisposition::DiscardTransition
+                        | FramePhaseDisposition::AcceptBaselinePost => {}
+                        other => {
+                            panic!("unexpected disposition {other:?} at offset {start_offset}")
+                        }
+                    }
+                }
+                assert!(
+                    base >= 1,
+                    "mode={mode:?} offset={start_offset}: base={base}"
+                );
+                match mode {
+                    Tier2ChallengeMode::SplitScreenClr => {
+                        assert!(
+                            stim_a >= 2 && stim_b >= 2,
+                            "mode={mode:?} offset={start_offset}: a={stim_a}, b={stim_b}"
+                        );
+                    }
+                    Tier2ChallengeMode::SpecDiffWhite => {
+                        assert!(
+                            white >= 2,
+                            "mode={mode:?} offset={start_offset}: white={white}"
+                        );
+                    }
+                    Tier2ChallengeMode::UnifiedClrAndSpecDiff => {
+                        assert!(
+                            white >= 2 && stim_a >= 2 && stim_b >= 2,
+                            "mode={mode:?} offset={start_offset}: w={white}, a={stim_a}, b={stim_b}"
+                        );
+                    }
+                    Tier2ChallengeMode::OpportunisticPlrStep => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduler_enforces_spatial_pair_limit_policy_updates_and_aborted_finalization() {
+        // 1. spatial_light_dark_pairs == 0 rejects split-screen modes while allowing uniform white.
+        let mut zero_pairs = enabled_policy();
+        zero_pairs.spatial_light_dark_pairs = 0;
+        assert_eq!(zero_pairs.validate(), Ok(()));
+        for mode in [
+            Tier2ChallengeMode::SplitScreenClr,
+            Tier2ChallengeMode::UnifiedClrAndSpecDiff,
+        ] {
+            let timing = StimulusTimingConfig::default_for_mode(mode);
+            assert_eq!(
+                Tier2StimulusScheduler::new(zero_pairs, mode, timing),
+                Err(SafetyRejection::PatternStripeViolation)
+            );
+        }
+        for mode in [
+            Tier2ChallengeMode::SpecDiffWhite,
+            Tier2ChallengeMode::OpportunisticPlrStep,
+        ] {
+            let timing = StimulusTimingConfig::default_for_mode(mode);
+            assert!(Tier2StimulusScheduler::new(zero_pairs, mode, timing).is_ok());
+        }
+
+        // 2. update_policy applies tightened cooldown & retry cap while preserving history.
+        let pol = enabled_policy();
+        let timing = StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        let mut sched = Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, timing)
+            .expect("scheduler");
+        sched
+            .begin_run(1_000, SplitPolarity::PosXFirst, 66)
+            .expect("run 1");
+        assert_eq!(
+            sched.update_policy(pol),
+            Err(SafetyRejection::RunAlreadyActive)
+        );
+        sched.abort(1_400, Tier2AbortReason::CallerAborted);
+
+        let mut tighter_cd = pol;
+        tighter_cd.min_cooldown_ms = 10_000;
+        sched.update_policy(tighter_cd).expect("update cooldown");
+        assert_eq!(
+            sched.begin_run(4_500, SplitPolarity::PosXFirst, 66),
+            Err(SafetyRejection::CooldownActive)
+        );
+
+        let mut zero_retries = pol;
+        zero_retries.max_retries_per_session = 0;
+        sched.update_policy(zero_retries).expect("update retries");
+        assert_eq!(
+            sched.begin_run(20_000, SplitPolarity::PosXFirst, 66),
+            Err(SafetyRejection::SessionRetryCapReached)
+        );
+
+        // 3. finalize_aborted_through charges remaining active exposure and updates cooldown anchor.
+        let plr_timing =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::OpportunisticPlrStep);
+        let mut plr_sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::OpportunisticPlrStep, plr_timing)
+                .expect("plr scheduler");
+        plr_sched
+            .begin_run(1_000, SplitPolarity::PosXFirst, 100)
+            .expect("plr begin");
+        let _ = plr_sched.observe_frame(1_000, 0.25, 0.25, 0.25);
+        assert_eq!(
+            plr_sched.observe_frame(1_500, 0.25, 0.25, 0.25),
+            FramePhaseDisposition::Aborted(Tier2AbortReason::FrameDropoutTimeout)
+        );
+        assert_eq!(plr_sched.cumulative_active_ms(), 400);
+        plr_sched.finalize_aborted_through(2_297);
+        assert_eq!(plr_sched.cumulative_active_ms(), 1_197);
+        assert_eq!(
+            plr_sched.begin_run(4_600, SplitPolarity::PosXFirst, 100),
+            Err(SafetyRejection::CooldownActive)
+        );
+        assert!(plr_sched
+            .begin_run(5_300, SplitPolarity::PosXFirst, 100)
+            .is_ok());
+    }
+
+    #[test]
+    fn plr_analyzer_enforces_baseline_floor_full_blink_radius_and_true_peak_timing() {
+        // 1. min_baseline_pupil_px below 4.5 px must be rejected at construction.
+        let mut too_small_cfg = PlrTraceConfig {
+            min_baseline_pupil_px: 1.0,
+            ..PlrTraceConfig::default()
+        };
+        assert!(PlrTraceAnalyzer::new(too_small_cfg).is_none());
+        too_small_cfg.min_baseline_pupil_px = 4.49;
+        assert!(PlrTraceAnalyzer::new(too_small_cfg).is_none());
+        too_small_cfg.min_baseline_pupil_px = PLR_MIN_BASELINE_PUPIL_PX;
+        assert!(PlrTraceAnalyzer::new(too_small_cfg).is_some());
+
+        let analyzer = PlrTraceAnalyzer::new(PlrTraceConfig::default()).expect("default analyzer");
+        let onset = 1_000u64;
+        let mk = |ts: u64, c: f64, valid: bool| -> PlrSample {
+            let rho = 0.20 * (1.0 - c);
+            PlrSample {
+                timestamp_ms: ts,
+                left_pupil_area_ratio: rho,
+                right_pupil_area_ratio: rho,
+                left_iris_radius_px: 12.0,
+                right_iris_radius_px: 12.0,
+                left_iris_reflectance: 100.0,
+                right_iris_reflectance: 100.0,
+                left_pupil_eff_px: 6.0,
+                right_pupil_eff_px: 6.0,
+                left_ear: if valid { 0.30 } else { 0.05 },
+                right_ear: if valid { 0.30 } else { 0.05 },
+                left_valid: valid,
+                right_valid: valid,
+            }
+        };
+
+        // 2. Early out-of-window peak at 300 ms / 400 ms declining to 0.25 / 0.20 at 600-667 ms
+        // must report the true peak (not 600/667 ms) and abstain AmbiguousOrLowSnr.
+        let early_peak_300 = vec![
+            mk(900, 0.0, true),
+            mk(950, 0.0, true),
+            mk(1_000, 0.0, true),
+            mk(1_200, 0.15, true),
+            mk(1_300, 0.40, true),
+            mk(1_450, 0.32, true),
+            mk(1_600, 0.25, true),
+            mk(1_800, 0.20, true),
+            mk(2_000, 0.15, true),
+            mk(2_200, 0.10, true),
+        ];
+        let expected_c = |c: f64| (0.20 * c) / (0.20 + PLR_CONSTRICTION_EPS);
+        let rep300 = analyzer.analyze(onset, Some(50.0), &early_peak_300);
+        assert_eq!(
+            rep300.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::AmbiguousOrLowSnr)
+        );
+        assert_eq!(rep300.peak_time_ms, Some(300));
+        assert!((rep300.peak_drop_left - expected_c(0.40)).abs() < 1e-9);
+
+        let early_peak_400 = vec![
+            mk(900, 0.0, true),
+            mk(950, 0.0, true),
+            mk(1_000, 0.0, true),
+            mk(1_267, 0.20, true),
+            mk(1_400, 0.40, true),
+            mk(1_533, 0.35, true),
+            mk(1_667, 0.20, true),
+            mk(1_800, 0.18, true),
+            mk(1_933, 0.16, true),
+            mk(2_067, 0.14, true),
+            mk(2_200, 0.12, true),
+        ];
+        let rep400 = analyzer.analyze(onset, Some(50.0), &early_peak_400);
+        assert_eq!(
+            rep400.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::AmbiguousOrLowSnr)
+        );
+        assert_eq!(rep400.peak_time_ms, Some(400));
+
+        // 3. Multi-frame blink exclusion radius (70 ms): invalid at 1600 ms must exclude
+        // BOTH 1633 ms (+33 ms) AND 1666 ms (+66 ms <= 70 ms), retaining 1700 ms (+100 ms).
+        let blink_trace = vec![
+            mk(900, 0.0, true),
+            mk(950, 0.0, true),
+            mk(1_000, 0.0, true),
+            mk(1_300, 0.12, true),
+            mk(1_500, 0.18, true),
+            mk(1_600, 0.0, false), // blink
+            mk(1_633, 0.50, true), // +33 ms -> excluded
+            mk(1_666, 0.48, true), // +66 ms <= 70 ms -> excluded too!
+            mk(1_700, 0.22, true), // +100 ms -> kept
+            mk(1_800, 0.26, true), // +200 ms -> true clean peak
+            mk(2_000, 0.20, true),
+            mk(2_200, 0.15, true),
+        ];
+        let rep_blink = analyzer.analyze(onset, Some(50.0), &blink_trace);
+        assert_eq!(rep_blink.outcome, PlrOutcome::LiveReflexConsistent);
+        assert_eq!(rep_blink.peak_time_ms, Some(800));
+        assert!(
+            (rep_blink.peak_drop_left - expected_c(0.26)).abs() < 1e-9,
+            "1666 ms blink-adjacent spike must be excluded, got {}",
+            rep_blink.peak_drop_left
+        );
     }
 }

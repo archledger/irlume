@@ -526,6 +526,28 @@ pub fn evaluate_tier2_sequence_with_scheduler(
             SafetyRejection::InvalidFlashLimit,
         );
     }
+    if config.policy.spatial_light_dark_pairs == 0
+        && matches!(
+            seq.mode,
+            Tier2ChallengeMode::SplitScreenClr | Tier2ChallengeMode::UnifiedClrAndSpecDiff
+        )
+    {
+        return safety_blocked_telemetry(
+            seq.mode,
+            seq.polarity,
+            SafetyRejection::PatternStripeViolation,
+        );
+    }
+    if scheduler.mode() != seq.mode {
+        return safety_blocked_telemetry(
+            seq.mode,
+            seq.polarity,
+            SafetyRejection::InvalidTimingConfig,
+        );
+    }
+    if let Err(rej) = scheduler.update_policy(config.policy) {
+        return safety_blocked_telemetry(seq.mode, seq.polarity, rej);
+    }
     if let Err(rej) = scheduler.begin_run(seq.run_start_ms, seq.polarity, seq.baseline_pre_ms) {
         return safety_blocked_telemetry(seq.mode, seq.polarity, rej);
     }
@@ -587,6 +609,8 @@ pub fn evaluate_tier2_sequence_with_scheduler(
     if let Some(reason) = abort_reason {
         if is_scheduler_active(scheduler.phase()) {
             scheduler.abort(close_ts, reason);
+        } else if matches!(scheduler.phase(), StimulusPhase::Aborted(_)) {
+            scheduler.finalize_aborted_through(close_ts);
         }
         return timeline_aborted_telemetry(
             seq.mode,
@@ -1358,17 +1382,17 @@ mod tests {
         physical_pos_first: bool,
         tear_mode: Option<bool>,
     ) -> Vec<Tier2RgbFrame<'a>> {
-        // Default UnifiedClrAndSpecDiff timing: r=40, settle=115, steady=50 (h=165), post=33.
+        // Default UnifiedClrAndSpecDiff timing: r=40, settle=115, steady=70 (h=185), post=33.
         // BaselinePre: [0, b0)
         // RampUpWhite: [b0, b0+40)
-        // HoldWhite: [b0+40, b0+205), steady: [b0+155, b0+205)
-        // TransitionToA: [b0+205, b0+245)
-        // HoldStimulusA: [b0+245, b0+410), steady: [b0+360, b0+410)
-        // TransitionToB: [b0+410, b0+450)
-        // HoldStimulusB: [b0+450, b0+615), steady: [b0+565, b0+615)
-        // RampDown: [b0+615, b0+655)
-        // BaselinePost: [b0+655, b0+688)
-        // Complete: >= b0+688
+        // HoldWhite: [b0+40, b0+225), steady: [b0+155, b0+225)
+        // TransitionToA: [b0+225, b0+265)
+        // HoldStimulusA: [b0+265, b0+450), steady: [b0+380, b0+450)
+        // TransitionToB: [b0+450, b0+490)
+        // HoldStimulusB: [b0+490, b0+675), steady: [b0+605, b0+675)
+        // RampDown: [b0+675, b0+715)
+        // BaselinePost: [b0+715, b0+748)
+        // Complete: >= b0+748
         let b0 = baseline_pre_ms;
         let (buf_a, buf_b) = if physical_pos_first {
             (&fx.pos_x_rgb, &fx.neg_x_rgb)
@@ -1381,32 +1405,32 @@ mod tests {
         push_rgb(&mut frames, fx, run_start_ms + b0 + 20, &fx.white_rgb);
         push_rgb(&mut frames, fx, run_start_ms + b0 + 160, &fx.white_rgb);
         push_rgb(&mut frames, fx, run_start_ms + b0 + 193, &fx.white_rgb);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 225, buf_a);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 245, buf_a);
 
         match tear_mode {
             None => {
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 365, buf_a);
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 398, buf_a);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 385, buf_a);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 418, buf_a);
             }
             Some(true) => {
                 // Recoverable tear: 3 frames in HoldStimulusA, middle frame torn, 2 clean survive.
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 362, buf_a);
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 380, &fx.torn_rgb);
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 400, buf_a);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 382, buf_a);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 400, &fx.torn_rgb);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 420, buf_a);
             }
             Some(false) => {
                 // Fatal tear: only 2 frames in HoldStimulusA, 2nd torn -> < 2 steady remain.
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 365, buf_a);
-                push_rgb(&mut frames, fx, run_start_ms + b0 + 398, &fx.torn_rgb);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 385, buf_a);
+                push_rgb(&mut frames, fx, run_start_ms + b0 + 418, &fx.torn_rgb);
             }
         }
 
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 430, buf_b);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 570, buf_b);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 603, buf_b);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 635, &fx.base_rgb);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 670, &fx.base_rgb);
-        push_rgb(&mut frames, fx, run_start_ms + b0 + 700, &fx.base_rgb);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 470, buf_b);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 610, buf_b);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 643, buf_b);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 695, &fx.base_rgb);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 730, &fx.base_rgb);
+        push_rgb(&mut frames, fx, run_start_ms + b0 + 760, &fx.base_rgb);
         frames
     }
 
@@ -1666,10 +1690,10 @@ mod tests {
         push_rgb(&mut clr_frames, &fx, run_start + b0 + 20, &fx.pos_x_rgb);
         push_rgb(&mut clr_frames, &fx, run_start + b0 + 160, &fx.pos_x_rgb);
         push_rgb(&mut clr_frames, &fx, run_start + b0 + 193, &fx.pos_x_rgb);
-        push_rgb(&mut clr_frames, &fx, run_start + b0 + 225, &fx.neg_x_rgb);
-        push_rgb(&mut clr_frames, &fx, run_start + b0 + 365, &fx.neg_x_rgb);
-        push_rgb(&mut clr_frames, &fx, run_start + b0 + 398, &fx.neg_x_rgb);
-        push_rgb(&mut clr_frames, &fx, run_start + b0 + 490, &fx.base_rgb);
+        push_rgb(&mut clr_frames, &fx, run_start + b0 + 245, &fx.neg_x_rgb);
+        push_rgb(&mut clr_frames, &fx, run_start + b0 + 385, &fx.neg_x_rgb);
+        push_rgb(&mut clr_frames, &fx, run_start + b0 + 418, &fx.neg_x_rgb);
+        push_rgb(&mut clr_frames, &fx, run_start + b0 + 530, &fx.base_rgb);
 
         let clr_seq = Tier2ChallengeSequence {
             mode: Tier2ChallengeMode::SplitScreenClr,
@@ -1702,10 +1726,10 @@ mod tests {
         push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 20, &fx.pos_x_rgb);
         push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 160, &fx.pos_x_rgb);
         push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 193, &fx.pos_x_rgb);
-        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 225, &fx.neg_x_rgb);
-        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 365, &fx.neg_x_rgb);
-        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 398, &fx.neg_x_rgb);
-        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 490, &fx.base_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 245, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 385, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 418, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 530, &fx.base_rgb);
 
         let eq_seq_live = Tier2ChallengeSequence {
             mode: Tier2ChallengeMode::SplitScreenClr,
@@ -2475,10 +2499,10 @@ mod tests {
             run_start + b0 + 20,
             run_start + b0 + 160,
             run_start + b0 + 193,
-            run_start + b0 + 225,
-            run_start + b0 + 365,
-            run_start + b0 + 398,
-            run_start + b0 + 490,
+            run_start + b0 + 245,
+            run_start + b0 + 385,
+            run_start + b0 + 418,
+            run_start + b0 + 530,
         ] {
             push_rgb(&mut clr_bright, &fx, ts, &fx.base_rgb);
         }
@@ -2629,5 +2653,224 @@ mod tests {
             shadow_src.is_ascii(),
             "tier2_shadow.rs must contain strictly plain ASCII"
         );
+    }
+
+    #[test]
+    fn reused_scheduler_enforces_updated_policy_plr_abort_accounting_and_30fps_phase_alignment() {
+        let fx = build_live_3d_rgb_buffers();
+        let base_cfg = enabled_config();
+
+        // 1. Reused scheduler must enforce tightened cooldown and retry limits from config.policy.
+        let timing_sd = StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        let mut sched_sd = Tier2StimulusScheduler::new(
+            base_cfg.policy,
+            Tier2ChallengeMode::SpecDiffWhite,
+            timing_sd,
+        )
+        .expect("specdiff scheduler");
+        let run1_frames = {
+            let mut v = Vec::new();
+            let s = 1_000u64;
+            let b0 = 66u64;
+            push_rgb(&mut v, &fx, s, &fx.base_rgb);
+            push_rgb(&mut v, &fx, s + 33, &fx.base_rgb);
+            push_rgb(&mut v, &fx, s + b0 + 160, &fx.white_rgb);
+            push_rgb(&mut v, &fx, s + b0 + 193, &fx.white_rgb);
+            push_rgb(&mut v, &fx, s + b0 + 320, &fx.base_rgb);
+            v
+        };
+        let run1_seq = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::SpecDiffWhite,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: 1_000,
+            baseline_pre_ms: 66,
+            ambient_lux_estimate: None,
+            rgb_frames: &run1_frames,
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let t1 = evaluate_tier2_sequence_with_scheduler(&run1_seq, &mut sched_sd, &base_cfg);
+        assert_eq!(t1.decision.verdict, Tier2Verdict::LiveConsistent);
+
+        fn shift_frames<'a>(frames: &[Tier2RgbFrame<'a>], delta: u64) -> Vec<Tier2RgbFrame<'a>> {
+            frames
+                .iter()
+                .map(|f| Tier2RgbFrame {
+                    timestamp_ms: f.timestamp_ms + delta,
+                    view: RgbView {
+                        data: f.view.data,
+                        width: f.view.width,
+                        height: f.view.height,
+                    },
+                    landmarks: f.landmarks,
+                    bbox: f.bbox,
+                    pose: f.pose,
+                })
+                .collect()
+        }
+
+        let mut tighter_cd_cfg = base_cfg;
+        tighter_cd_cfg.policy.min_cooldown_ms = 10_000;
+        let run2_frames = shift_frames(&run1_frames, 4_000);
+        let run2_seq = Tier2ChallengeSequence {
+            run_start_ms: 5_000,
+            rgb_frames: &run2_frames,
+            ..run1_seq
+        };
+        let t2 = evaluate_tier2_sequence_with_scheduler(&run2_seq, &mut sched_sd, &tighter_cd_cfg);
+        assert_eq!(
+            t2.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::CooldownActive
+            ))
+        );
+
+        let mut zero_retry_cfg = base_cfg;
+        zero_retry_cfg.policy.max_retries_per_session = 0;
+        let run3_frames = shift_frames(&run1_frames, 20_000);
+        let run3_seq = Tier2ChallengeSequence {
+            run_start_ms: 21_000,
+            rgb_frames: &run3_frames,
+            ..run1_seq
+        };
+        let t3 = evaluate_tier2_sequence_with_scheduler(&run3_seq, &mut sched_sd, &zero_retry_cfg);
+        assert_eq!(
+            t3.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::SessionRetryCapReached
+            ))
+        );
+
+        // 2. RGB-triggered abort during OpportunisticPlrStep must still account for
+        // continuing NIR frames through close_ts (exposure + cooldown anchor).
+        let timing_plr =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::OpportunisticPlrStep);
+        let mut sched_plr = Tier2StimulusScheduler::new(
+            base_cfg.policy,
+            Tier2ChallengeMode::OpportunisticPlrStep,
+            timing_plr,
+        )
+        .expect("plr scheduler");
+        let rgb_gap = {
+            let mut v = Vec::new();
+            push_rgb(&mut v, &fx, 1_000, &fx.base_rgb);
+            push_rgb(&mut v, &fx, 1_500, &fx.white_rgb); // 500 ms > 400 ms max_frame_gap_ms
+            v
+        };
+        let nir_buf = vec![120u8; (fx.width * fx.height) as usize];
+        let nir_tail = [Tier2NirFrame {
+            timestamp_ms: 2_297,
+            view: Grey8View {
+                data: &nir_buf,
+                width: fx.width,
+                height: fx.height,
+            },
+            landmarks: &fx.landmarks,
+        }];
+        let plr_abort_seq = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::OpportunisticPlrStep,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: 1_000,
+            baseline_pre_ms: 100,
+            ambient_lux_estimate: None,
+            rgb_frames: &rgb_gap,
+            plr_onset_ms: Some(1_100),
+            plr_nir_frames: &nir_tail,
+        };
+        let t_abort =
+            evaluate_tier2_sequence_with_scheduler(&plr_abort_seq, &mut sched_plr, &base_cfg);
+        assert_eq!(
+            t_abort.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::TimelineAborted(
+                Tier2AbortReason::FrameDropoutTimeout
+            ))
+        );
+        assert_eq!(sched_plr.cumulative_active_ms(), 1_197);
+
+        let retry_early_seq = Tier2ChallengeSequence {
+            run_start_ms: 4_600,
+            rgb_frames: &[],
+            plr_nir_frames: &[],
+            ..plr_abort_seq
+        };
+        let t_cd =
+            evaluate_tier2_sequence_with_scheduler(&retry_early_seq, &mut sched_plr, &base_cfg);
+        assert_eq!(
+            t_cd.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::CooldownActive
+            ))
+        );
+
+        // 3. Uniform 30 fps stream (`10 + floor(i * 1000 / 30)` and varied start offsets)
+        // must collect >= 2 steady frames in every hold for SplitScreenClr and UnifiedClrAndSpecDiff.
+        for start_offset in [0u64, 10, 17, 25, 33] {
+            let b0 = 66u64;
+            let mut clr_30 = Vec::new();
+            for i in 0u64..22 {
+                let ts = start_offset + (i * 1_000) / 30;
+                let dt = ts - start_offset;
+                let buf = if dt < b0 {
+                    &fx.base_rgb
+                } else if dt < b0 + 40 + 185 {
+                    &fx.pos_x_rgb
+                } else if dt < b0 + 40 + 185 + 40 + 185 {
+                    &fx.neg_x_rgb
+                } else {
+                    &fx.base_rgb
+                };
+                push_rgb(&mut clr_30, &fx, ts, buf);
+            }
+            let seq_clr = Tier2ChallengeSequence {
+                mode: Tier2ChallengeMode::SplitScreenClr,
+                polarity: SplitPolarity::PosXFirst,
+                run_start_ms: start_offset,
+                baseline_pre_ms: b0,
+                ambient_lux_estimate: None,
+                rgb_frames: &clr_30,
+                plr_onset_ms: None,
+                plr_nir_frames: &[],
+            };
+            let rep_clr = evaluate_tier2_sequence(&seq_clr, &base_cfg);
+            assert_eq!(
+                rep_clr.decision.verdict,
+                Tier2Verdict::LiveConsistent,
+                "SplitScreenClr 30fps offset={start_offset}: {rep_clr:?}"
+            );
+
+            let mut uni_30 = Vec::new();
+            for i in 0u64..30 {
+                let ts = start_offset + (i * 1_000) / 30;
+                let dt = ts - start_offset;
+                let buf = if dt < b0 {
+                    &fx.base_rgb
+                } else if dt < b0 + 40 + 185 {
+                    &fx.white_rgb
+                } else if dt < b0 + 40 + 185 + 40 + 185 {
+                    &fx.pos_x_rgb
+                } else if dt < b0 + 40 + 185 + 40 + 185 + 40 + 185 {
+                    &fx.neg_x_rgb
+                } else {
+                    &fx.base_rgb
+                };
+                push_rgb(&mut uni_30, &fx, ts, buf);
+            }
+            let seq_uni = Tier2ChallengeSequence {
+                mode: Tier2ChallengeMode::UnifiedClrAndSpecDiff,
+                polarity: SplitPolarity::PosXFirst,
+                run_start_ms: start_offset,
+                baseline_pre_ms: b0,
+                ambient_lux_estimate: None,
+                rgb_frames: &uni_30,
+                plr_onset_ms: None,
+                plr_nir_frames: &[],
+            };
+            let rep_uni = evaluate_tier2_sequence(&seq_uni, &base_cfg);
+            assert_eq!(
+                rep_uni.decision.verdict,
+                Tier2Verdict::LiveConsistent,
+                "UnifiedClrAndSpecDiff 30fps offset={start_offset}: {rep_uni:?}"
+            );
+        }
     }
 }

@@ -2297,6 +2297,7 @@ struct TrialIntermediate {
     phot_ngf: Option<MeshPhotometryMetrics>,
     phot_homog: Option<MeshPhotometryMetrics>,
     bulk_eval: Option<BulkScaleEvaluation>,
+    latency_rad_eval_ms: Option<f64>,
     latency_rad_n3_ms: Option<f64>,
     latency_rad_n8_ms: Option<f64>,
     latency_phot_ms: Option<f64>,
@@ -3705,11 +3706,12 @@ fn analyze_campaign(
             phot_ngf: None,
             phot_homog: None,
             bulk_eval: None,
-            latency_rad_n3_ms: if args.profile_latency {
+            latency_rad_eval_ms: if args.profile_latency {
                 None
             } else {
                 single_rad_ms
             },
+            latency_rad_n3_ms: None,
             latency_rad_n8_ms: None,
             latency_phot_ms: if args.profile_latency {
                 None
@@ -3967,6 +3969,16 @@ fn analyze_campaign(
         if args.profile_latency {
             if let Some(det) = it.ir_det.as_ref() {
                 let fc_washout = it.flat_cross.is_some_and(|fc| fc.tight_washout_flagged);
+                // Measure the exact full-burst window evaluated in Pass 1 (`None`)
+                // for pipeline totals so HW-5/HW-6 latency matches the evaluated
+                // radiometry path, while keeping N=3 and N=8 stage timings separate.
+                if it.rad.is_some() {
+                    it.latency_rad_eval_ms = Some(measure_median_ms(|| {
+                        let _ = std::hint::black_box(run_demod_for_bundle(
+                            trial, det.bbox, ir_lut, fc_washout, None,
+                        ));
+                    }));
+                }
                 if let Some(r3) =
                     slice_contiguous_alternating_window(&trial.manifest.burst_frames, 3)
                 {
@@ -4164,13 +4176,13 @@ fn analyze_campaign(
     for (trial, it) in trials.iter().zip(intermediates.iter()) {
         let m = &trial.manifest;
         let tot_ngf_ms = combine_stage_latencies(
-            it.latency_rad_n3_ms,
+            it.latency_rad_eval_ms,
             it.latency_phot_ngf_ms,
             it.latency_stereo_ngf_ms,
             it.latency_flat_cross_ms,
         );
         let tot_dual_ms = combine_stage_latencies(
-            it.latency_rad_n3_ms,
+            it.latency_rad_eval_ms,
             it.latency_phot_ms,
             it.latency_stereo_dual_ms,
             it.latency_flat_cross_ms,
@@ -4413,13 +4425,13 @@ fn analyze_campaign(
         });
 
         let tot_ngf_ms = combine_stage_latencies(
-            it.latency_rad_n3_ms,
+            it.latency_rad_eval_ms,
             it.latency_phot_ngf_ms,
             it.latency_stereo_ngf_ms,
             it.latency_flat_cross_ms,
         );
         let tot_dual_ms = combine_stage_latencies(
-            it.latency_rad_n3_ms,
+            it.latency_rad_eval_ms,
             it.latency_phot_ms,
             it.latency_stereo_dual_ms,
             it.latency_flat_cross_ms,

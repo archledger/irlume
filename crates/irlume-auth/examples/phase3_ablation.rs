@@ -5000,13 +5000,15 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
     ];
     let mut pai_slices: Vec<(&'static str, &[f64])> = Vec::new();
     let mut pai_pac_rows = Vec::new();
+    let mut all_cal_pais_certified = true;
     for (pai_id, name) in pai_labels {
-        if let Some(scores) = cal_pai.get(&pai_id) {
+        if let Some(scores) = cal_pai.get(&pai_id).filter(|s| !s.is_empty()) {
             pai_slices.push((name, scores.as_slice()));
             let mut sorted = scores.clone();
             sorted.sort_by(f64::total_cmp);
             let b05 = pac_clopper_pearson_threshold(&sorted, 0.05, 0.05);
             let floor_img = zero_error_pac_risk_floor(scores.len(), 0.05);
+            all_cal_pais_certified &= b05.is_some();
             pai_pac_rows.push(json!({
                 "pai": name,
                 "n_cal_images": scores.len(),
@@ -5014,6 +5016,16 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
                 "image_level_zero_err_pac_floor_95pct": json_opt(floor_img),
                 "pac_alpha_0.05_delta_0.05_threshold": json_opt(b05.map(|b| b.threshold)),
                 "pac_alpha_0.05_k_err": b05.map(|b| b.k_err),
+            }));
+        } else {
+            all_cal_pais_certified = false;
+            pai_pac_rows.push(json!({
+                "pai": name,
+                "n_cal_images": 0,
+                "n_test_images": test_pai.get(&pai_id).map_or(0, Vec::len),
+                "image_level_zero_err_pac_floor_95pct": Value::Null,
+                "pac_alpha_0.05_delta_0.05_threshold": Value::Null,
+                "pac_alpha_0.05_k_err": Value::Null,
             }));
         }
     }
@@ -5037,8 +5049,11 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         .map(|(f, y)| (f.as_slice(), *y))
         .collect();
 
-    let audit =
-        evaluate_asymmetric_conformal_audit(&pai_slices, &bf_strata, &qr_refs, 0.05, 0.05, 0.10, 2);
+    let audit = if pai_slices.len() == pai_labels.len() && all_cal_pais_certified {
+        evaluate_asymmetric_conformal_audit(&pai_slices, &bf_strata, &qr_refs, 0.05, 0.05, 0.10, 2)
+    } else {
+        None
+    };
 
     let mut test_pai_apcers = Vec::new();
     let mut test_phone_bpcers = Vec::new();
@@ -5048,7 +5063,7 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
     if let Some(ref a) = audit {
         let tau = a.worst_case_pai_threshold;
         for (pai_id, name) in pai_labels {
-            if let Some(sc) = test_pai.get(&pai_id) {
+            if let Some(sc) = test_pai.get(&pai_id).filter(|s| !s.is_empty()) {
                 let fa = sc.iter().filter(|&&x| x > tau).count();
                 test_pai_apcers.push(json!({
                     "pai": name,
@@ -5093,7 +5108,8 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         }
     }
 
-    let all_test_pai_apcer_le_alpha = !test_pai_apcers.is_empty()
+    let all_test_pais_present = test_pai_apcers.len() == pai_labels.len();
+    let all_test_pai_apcer_le_alpha = all_test_pais_present
         && test_pai_apcers
             .iter()
             .all(|v| v["test_apcer"].as_f64().is_some_and(|a| a <= 0.05 + 1e-12));
@@ -5110,6 +5126,8 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
             "note": "images share only 10 calibration subjects (20 total users); image-level PAC certifies alpha=5% within-cohort frames but subject-level independent floor is 25.9% at m_cal=10",
         },
         "per_pai_cal_pac": pai_pac_rows,
+        "all_cal_pais_certified": all_cal_pais_certified,
+        "all_test_pais_present": all_test_pais_present,
         "asymmetric_audit_succeeded": audit.is_some(),
         "all_test_pai_apcer_le_alpha": all_test_pai_apcer_le_alpha,
         "qr_coverage_in_expected_range": qr_coverage_in_expected_range,
@@ -6818,6 +6836,71 @@ mod tests {
             rep["audit_succeeded"].as_bool(),
             Some(false),
             "omitting an uncertifiable clean attack species must fail Gate 3.4 audit"
+        );
+    }
+
+    #[test]
+    fn eval_oulu_npu_conformal_fails_when_any_declared_pai_is_missing() {
+        let make_fixture = |include_cal_pai5: bool, include_test_pai5: bool| {
+            let mut samples = Vec::new();
+            for user in 1..=20u32 {
+                let is_cal = user <= 10;
+                for phone in 1..=6u32 {
+                    for session in 1..=3u32 {
+                        samples.push(OuluNpuScored {
+                            phone,
+                            session,
+                            user,
+                            pai: 1,
+                            is_live: true,
+                            p_fake: 0.05,
+                        });
+                    }
+                }
+                for pai in [2u32, 3, 4, 5] {
+                    if pai == 5
+                        && ((is_cal && !include_cal_pai5) || (!is_cal && !include_test_pai5))
+                    {
+                        continue;
+                    }
+                    for _ in 0..8 {
+                        samples.push(OuluNpuScored {
+                            phone: 1,
+                            session: 1,
+                            user,
+                            pai,
+                            is_live: false,
+                            p_fake: 0.92,
+                        });
+                    }
+                }
+            }
+            samples
+        };
+
+        // Missing calibration PAI 5 must fail asymmetric_audit_succeeded.
+        let rep_no_cal =
+            eval_oulu_npu_conformal(&make_fixture(false, true)).expect("no-cal-pai5 report");
+        assert_eq!(rep_no_cal["all_cal_pais_certified"].as_bool(), Some(false));
+        assert_eq!(
+            rep_no_cal["asymmetric_audit_succeeded"].as_bool(),
+            Some(false),
+            "missing calibration PAI must fail OULU-NPU conformal audit"
+        );
+
+        // Missing held-out test PAI 5 must fail all_test_pai_apcer_le_alpha.
+        let rep_no_test =
+            eval_oulu_npu_conformal(&make_fixture(true, false)).expect("no-test-pai5 report");
+        assert_eq!(rep_no_test["all_cal_pais_certified"].as_bool(), Some(true));
+        assert_eq!(
+            rep_no_test["asymmetric_audit_succeeded"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(rep_no_test["all_test_pais_present"].as_bool(), Some(false));
+        assert_eq!(
+            rep_no_test["all_test_pai_apcer_le_alpha"].as_bool(),
+            Some(false),
+            "missing test PAI must fail OULU-NPU test APCER check"
         );
     }
 }

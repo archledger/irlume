@@ -24,6 +24,8 @@
 //! - [`fan_jiao_wang_mv_e`], [`vovk_wang_arithmetic_merge_log_e`], and
 //!   [`evaluate_non_closing_ville`].
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
 /// Default conservative subject-persistence floor (`rho_subj >= 0.75`, capping
@@ -33,39 +35,210 @@ const DEFAULT_MIN_RHO_SUBJ: f64 = 0.75;
 /// Symmetric profiling domain boundary `[-0.999, +0.999]` for `ProfileNullAr1PadEProcess`.
 const PROFILE_RHO_MAX: f64 = 0.999;
 
-/// Number of boundary-clustered points per side (`11` negative + `0.0` + `11` positive = `23`).
-const PROFILE_GRID_HALF_LEN: usize = 11;
+/// Number of initial log-spaced `s = (1 - rho) / (1 + rho)` grid points across
+/// `[-0.999, +0.999]` (`12` per side + `s = 1.0` at `rho = 0.0` = `25`).
+const PROFILE_S_GRID_LEN: usize = 25;
 
-/// Total number of symmetric boundary-clustered profiling grid points.
-const PROFILE_GRID_LEN: usize = 2 * PROFILE_GRID_HALF_LEN + 1;
+/// Maximum best-first branch-and-bound bisections per frame for certifying a
+/// conservative global upper bound on the profiled composite-null log-density.
+const PROFILE_BNB_MAX_SPLITS: usize = 64;
 
-/// Number of golden-section refinement steps around the top profiling bracket.
-const PROFILE_GOLDEN_STEPS: usize = 15;
+/// Target duality gap (`global_ub - best_feasible <= 1e-8`) for branch-and-bound termination.
+const PROFILE_BNB_TOL: f64 = 1e-8;
 
-/// Inverse golden ratio `(sqrt(5) - 1) / 2`.
-const GOLDEN_INV: f64 = 0.618_033_988_749_894_9;
-
-/// Returns the cached symmetric 23-point boundary-clustered profiling grid on
-/// `[-0.999, +0.999]` (`+-(1 - exp(-u_i))` with `u_i` uniform on `[0, ln(1000)]`).
-fn profile_rho_grid() -> &'static [f64; PROFILE_GRID_LEN] {
-    static GRID: OnceLock<[f64; PROFILE_GRID_LEN]> = OnceLock::new();
+/// Returns the cached 25-point log-spaced grid in `s = (1 - rho) / (1 + rho)`
+/// spanning `[(1 - 0.999) / (1 + 0.999), (1 + 0.999) / (1 - 0.999)]`
+/// symmetrically around `s = 1.0` (`rho = 0.0`).
+fn profile_s_grid() -> &'static [f64; PROFILE_S_GRID_LEN] {
+    static GRID: OnceLock<[f64; PROFILE_S_GRID_LEN]> = OnceLock::new();
     GRID.get_or_init(|| {
-        let mut g = [0.0_f64; PROFILE_GRID_LEN];
-        let ln_1000 = 1_000.0_f64.ln();
-        let steps_f = PROFILE_GRID_HALF_LEN as f64;
-        g[PROFILE_GRID_HALF_LEN] = 0.0;
-        for i in 1..=PROFILE_GRID_HALF_LEN {
-            let r = if i == PROFILE_GRID_HALF_LEN {
-                PROFILE_RHO_MAX
-            } else {
-                let u = (i as f64 / steps_f) * ln_1000;
-                -((-u).exp_m1())
-            };
-            g[PROFILE_GRID_HALF_LEN + i] = r;
-            g[PROFILE_GRID_HALF_LEN - i] = -r;
+        let s_min = (1.0 - PROFILE_RHO_MAX) / (1.0 + PROFILE_RHO_MAX);
+        let s_max = (1.0 + PROFILE_RHO_MAX) / (1.0 - PROFILE_RHO_MAX);
+        let ln_min = s_min.ln();
+        let ln_max = s_max.ln();
+        let mut g = [1.0_f64; PROFILE_S_GRID_LEN];
+        let denom = (PROFILE_S_GRID_LEN - 1) as f64;
+        for (i, slot) in g.iter_mut().enumerate() {
+            *slot = (ln_min + (ln_max - ln_min) * (i as f64 / denom)).exp();
         }
+        g[0] = s_min;
+        g[PROFILE_S_GRID_LEN / 2] = 1.0;
+        g[PROFILE_S_GRID_LEN - 1] = s_max;
         g
     })
+}
+
+/// Priority-queue bracket for best-first branch-and-bound over `s = (1 - rho) / (1 + rho)`.
+#[derive(Clone, Copy)]
+struct ProfileBracket {
+    ub: f64,
+    s_lo: f64,
+    s_hi: f64,
+}
+
+impl PartialEq for ProfileBracket {
+    fn eq(&self, other: &Self) -> bool {
+        self.ub.to_bits() == other.ub.to_bits()
+            && self.s_lo.to_bits() == other.s_lo.to_bits()
+            && self.s_hi.to_bits() == other.s_hi.to_bits()
+    }
+}
+
+impl Eq for ProfileBracket {}
+
+impl PartialOrd for ProfileBracket {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProfileBracket {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ub.total_cmp(&other.ub)
+    }
+}
+
+/// Exact Difference-of-Convex (DC) representation of the profiled composite-null
+/// AR(1)+RI log-density core under the bijection `s = (1 - rho) / (1 + rho) > 0`.
+struct DcProfileCoeffs {
+    k: f64,
+    c0: f64,
+    c1_tilde: f64,
+    c2_tilde: f64,
+    p2: f64,
+    alpha: f64,
+    beta: f64,
+    delta0: f64,
+    sigma_w_sq: f64,
+    gamma_b_max: f64,
+}
+
+impl DcProfileCoeffs {
+    fn from_stats(stats: &ShiftedStats, sigma_w_sq: f64, mu0_max: f64, gamma_b_max: f64) -> Self {
+        let k = f64::from(stats.t - 1);
+        let d_t_sq = stats.d_t * stats.d_t;
+        let c0 = (0.25 * (2.0 * stats.sq_int + d_t_sq - 2.0 * stats.cross_lag)).max(0.0);
+        let c1 = 0.5 * d_t_sq;
+        let c2 = (0.25 * (2.0 * stats.sq_int + d_t_sq + 2.0 * stats.cross_lag)).max(0.0);
+        let alpha = 0.5 * stats.d_t;
+        let beta = 0.5 * stats.d_t + stats.sum_int;
+        let p1 = (beta * beta) / k;
+        let p0 = (2.0 * alpha * beta - p1) / k;
+        let r_rem = alpha - beta / k;
+        let p2 = r_rem * r_rem;
+        Self {
+            k,
+            c0,
+            c1_tilde: c1 - p0,
+            c2_tilde: c2 - p1,
+            p2,
+            alpha,
+            beta,
+            delta0: mu0_max - stats.x_first,
+            sigma_w_sq,
+            gamma_b_max,
+        }
+    }
+
+    /// Provably conservative upper bound on `shifted_core_profile_null(rho(s))`
+    /// for every `s in [s_lo, s_hi]` via exact tangent/secant DC bounding.
+    fn interval_upper_bound(&self, s_lo: f64, s_hi: f64) -> Option<f64> {
+        let s_mid = 0.5 * (s_lo + s_hi);
+        let inv_2sw2 = 0.5 / self.sigma_w_sq;
+        let c0_w = self.c0 * inv_2sw2;
+        let p2_w = self.p2 * inv_2sw2;
+
+        // Part 1: exact DC linear upper bound on `-0.5 * (k * ln(1 - rho^2) + resid / sigma_w^2)`:
+        //   conc(s) = k * ln(1 + s) - c0_w / s          (concave on s > 0 -> <= tangent at s_mid)
+        //   conv(s) = -0.5 * k * ln(s) + p2_w / (1+k*s) (convex on s > 0  -> <= secant on [s_lo, s_hi])
+        //   lin(s)  = -0.5 * k * ln(4) - (c1_tilde + c2_tilde * s) * inv_2sw2
+        let conc_val = self.k * s_mid.ln_1p() - c0_w / s_mid;
+        let conc_slope = self.k / (1.0 + s_mid) + c0_w / (s_mid * s_mid);
+        let conv_lo = -0.5 * self.k * s_lo.ln() + p2_w / (1.0 + self.k * s_lo);
+        let conv_hi = -0.5 * self.k * s_hi.ln() + p2_w / (1.0 + self.k * s_hi);
+        let lin_const = -0.5 * self.k * 4.0_f64.ln() - self.c1_tilde * inv_2sw2;
+        let lin_slope = -self.c2_tilde * inv_2sw2;
+
+        let mut ub_lo =
+            conc_val + conc_slope * (s_lo - s_mid) + conv_lo + lin_const + lin_slope * s_lo;
+        let mut ub_hi =
+            conc_val + conc_slope * (s_hi - s_mid) + conv_hi + lin_const + lin_slope * s_hi;
+
+        // Part 2: exact piecewise DC linear upper bound on `-0.5 * G(s)` where
+        // `G(s) = min_{gb in [0, gamma_b_max]} (ln(1 + gb * n(s)) + c(s) / (1 + gb * n(s)))`.
+        let q0 = self.alpha - self.delta0;
+        let q1 = self.beta - self.k * self.delta0;
+        let q_lo = q0 + q1 * s_lo;
+        let q_hi = q0 + q1 * s_hi;
+        let n_lo = 1.0 + self.k * s_lo;
+        let n_hi = 1.0 + self.k * s_hi;
+
+        let ub = if q_lo <= 0.0 && q_hi <= 0.0 {
+            ub_lo.max(ub_hi)
+        } else if q_lo >= 0.0 && q_hi >= 0.0 {
+            let bn_lo = (self.alpha + self.beta * s_lo) / n_lo;
+            let bn_hi = (self.alpha + self.beta * s_hi) / n_hi;
+            let md_min = (bn_lo.min(bn_hi) - self.delta0).max(0.0);
+            let md_max = (bn_lo.max(bn_hi) - self.delta0).max(0.0);
+            let c_min = (n_lo * md_min * md_min) / self.sigma_w_sq;
+            let c_max = (n_hi * md_max * md_max) / self.sigma_w_sq;
+
+            if c_max <= 1.0 {
+                // Regime 1: gb_hat == 0 everywhere; `-q(s)^2 / (2 * sw2 * n(s))` is concave.
+                let q_mid = q0 + q1 * s_mid;
+                let n_mid = 1.0 + self.k * s_mid;
+                let v_m = -inv_2sw2 * (q_mid * q_mid) / n_mid;
+                let sl_m = -inv_2sw2 * (2.0 * q_mid * q1 * n_mid - q_mid * q_mid * self.k)
+                    / (n_mid * n_mid);
+                ub_lo += v_m + sl_m * (s_lo - s_mid);
+                ub_hi += v_m + sl_m * (s_hi - s_mid);
+                ub_lo.max(ub_hi)
+            } else if self.gamma_b_max == 0.0 || c_min >= 1.0 + self.gamma_b_max * n_hi {
+                // Regime 3: gb_hat == gamma_b_max everywhere; partial-fraction DC split:
+                //   concave: `-q(s)^2 / (2 * sw2 * n(s))`
+                //   convex:  `-0.5 * ln(1 + g * n(s)) + g * q(s)^2 / (2 * sw2 * (1 + g * n(s)))`
+                let q_mid = q0 + q1 * s_mid;
+                let n_mid = 1.0 + self.k * s_mid;
+                let v_m = -inv_2sw2 * (q_mid * q_mid) / n_mid;
+                let sl_m = -inv_2sw2 * (2.0 * q_mid * q1 * n_mid - q_mid * q_mid * self.k)
+                    / (n_mid * n_mid);
+                let u_lo = 1.0 + self.gamma_b_max * n_lo;
+                let u_hi = 1.0 + self.gamma_b_max * n_hi;
+                let cv_lo = -0.5 * u_lo.ln() + (inv_2sw2 * self.gamma_b_max * q_lo * q_lo) / u_lo;
+                let cv_hi = -0.5 * u_hi.ln() + (inv_2sw2 * self.gamma_b_max * q_hi * q_hi) / u_hi;
+                ub_lo += v_m + sl_m * (s_lo - s_mid) + cv_lo;
+                ub_hi += v_m + sl_m * (s_hi - s_mid) + cv_hi;
+                ub_lo.max(ub_hi)
+            } else if c_min > 1.0
+                && c_max < 1.0 + self.gamma_b_max * n_lo
+                && q_lo > 0.0
+                && q_hi > 0.0
+            {
+                // Regime 2: strictly interior gb_hat; `-0.5 * (1 + ln(c(s)))` splits into
+                // concave `+0.5 * ln(n(s))` and convex `-ln(q(s))`.
+                let n_mid = 1.0 + self.k * s_mid;
+                let const_g = -0.5 + 0.5 * self.sigma_w_sq.ln();
+                let v_m = 0.5 * n_mid.ln();
+                let sl_m = 0.5 * self.k / n_mid;
+                ub_lo += const_g + v_m + sl_m * (s_lo - s_mid) - q_lo.ln();
+                ub_hi += const_g + v_m + sl_m * (s_hi - s_mid) - q_hi.ln();
+                ub_lo.max(ub_hi)
+            } else {
+                // Transition interval crossing regime boundary: monotone box lower bound on G.
+                // On [s_lo, s_hi], n(s) <= n_hi expands the feasible u = 1 + gb * n(s) range to
+                // [1, 1 + gamma_b_max * n_hi], and c(s) >= c_min; h(u) = ln(u) + c_min / u is
+                // minimized over [1, U_max] at u_opt = c_min.clamp(1.0, U_max).
+                let u_opt = c_min.clamp(1.0, 1.0 + self.gamma_b_max * n_hi);
+                let g_min = u_opt.ln() + c_min / u_opt;
+                ub_lo.max(ub_hi) - 0.5 * g_min
+            }
+        } else {
+            // Transition interval where q(s) crosses 0: G(s) >= 0.
+            ub_lo.max(ub_hi)
+        };
+
+        ub.is_finite().then_some(ub)
+    }
 }
 
 /// Numerically stable `ln(exp(a) + exp(b) + exp(c))` for finite inputs.
@@ -382,13 +555,14 @@ impl RiAr1IdentityMartingale {
 /// Shifted-statistic Composite-Null `RI+AR(1)` Profile-Null Universal
 /// Inference (UI) PAD e-process.
 ///
-/// Profiles symmetric `rho_0 in [-0.999, +0.999]` (23-point boundary-clustered
-/// grid plus 15-step golden-section refinement around the top bracket) and
+/// Certifies a conservative global upper bound over symmetric
+/// `rho_0 in [-0.999, +0.999]` (25-point log-spaced `s = (1 - rho) / (1 + rho)`
+/// grid plus piecewise Difference-of-Convex best-first branch-and-bound) and
 /// closed-form Sherman-Morrison `gamma_b = tau_b^2 / sigma_w^2 in [0, gamma_b_max]`
 /// from 6 shifted O(1) running scalars (`d_k = X_k - X_1`, avoiding mean-`1e6`
 /// catastrophic cancellation). Evaluates exact uncensored Gaussian densities so
-/// the Universal Inference inequality `E_{P0}[E_t] <= 1` holds for every null
-/// parameterization `P0 in H_0` without clipping distortion.
+/// the Universal Inference inequality `E_{P0}[E_t] <= 1` holds conservatively
+/// for every null parameterization `P0 in H_0`, including multimodal surfaces.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileNullAr1PadEProcess {
     mu0_max: f64,
@@ -643,8 +817,9 @@ impl ProfileNullAr1PadEProcess {
             }
             let num_core = logsumexp_3(c0, c1, c2) - 3.0_f64.ln();
 
-            let grid = profile_rho_grid();
-            let eval_null = |rho0: f64| -> Option<(f64, f64)> {
+            let s_grid = profile_s_grid();
+            let eval_null_s = |s: f64| -> Option<(f64, f64, f64)> {
+                let rho0 = ((1.0 - s) / (1.0 + s)).clamp(-PROFILE_RHO_MAX, PROFILE_RHO_MAX);
                 let (val, gb) = Self::shifted_core_profile_null(
                     &stats,
                     sigma_w_sq,
@@ -653,73 +828,70 @@ impl ProfileNullAr1PadEProcess {
                     rho0,
                 );
                 if val.is_finite() && gb.is_finite() {
-                    Some((val, gb))
+                    Some((val, gb, rho0))
                 } else {
                     None
                 }
             };
 
-            let mut best_idx = 0usize;
-            let (mut best_val, mut best_gb) = eval_null(grid[0])?;
-            let mut best_rho = grid[0];
-            for (idx, &rho_cand) in grid.iter().enumerate().skip(1) {
-                let (val, gb) = eval_null(rho_cand)?;
+            let (mut best_val, mut best_gb, mut best_rho) = eval_null_s(s_grid[0])?;
+            for &s_cand in s_grid.iter().skip(1) {
+                let (val, gb, rho0) = eval_null_s(s_cand)?;
                 if val > best_val {
                     best_val = val;
                     best_gb = gb;
-                    best_rho = rho_cand;
-                    best_idx = idx;
+                    best_rho = rho0;
                 }
             }
 
-            let mut a = if best_idx == 0 {
-                grid[0]
-            } else {
-                grid[best_idx - 1]
-            };
-            let mut b = if best_idx + 1 >= PROFILE_GRID_LEN {
-                grid[PROFILE_GRID_LEN - 1]
-            } else {
-                grid[best_idx + 1]
-            };
-            let mut c_pt = b - GOLDEN_INV * (b - a);
-            let mut d_pt = a + GOLDEN_INV * (b - a);
-            let (mut fc, mut gbc) = eval_null(c_pt)?;
-            let (mut fd, mut gbd) = eval_null(d_pt)?;
-            for _ in 0..PROFILE_GOLDEN_STEPS {
-                if fc >= fd {
-                    b = d_pt;
-                    d_pt = c_pt;
-                    fd = fc;
-                    gbd = gbc;
-                    c_pt = b - GOLDEN_INV * (b - a);
-                    let res = eval_null(c_pt)?;
-                    fc = res.0;
-                    gbc = res.1;
-                } else {
-                    a = c_pt;
-                    c_pt = d_pt;
-                    fc = fd;
-                    gbc = gbd;
-                    d_pt = a + GOLDEN_INV * (b - a);
-                    let res = eval_null(d_pt)?;
-                    fd = res.0;
-                    gbd = res.1;
-                }
-            }
-            let mid = 0.5 * (a + b);
-            let (fmid, gbmid) = eval_null(mid)?;
-            for (cand_rho, cand_val, cand_gb) in
-                [(c_pt, fc, gbc), (d_pt, fd, gbd), (mid, fmid, gbmid)]
-            {
-                if cand_val > best_val {
-                    best_val = cand_val;
-                    best_rho = cand_rho;
-                    best_gb = cand_gb;
+            let dc = DcProfileCoeffs::from_stats(&stats, sigma_w_sq, self.mu0_max, gamma_b_max);
+            let mut heap: BinaryHeap<ProfileBracket> =
+                BinaryHeap::with_capacity(PROFILE_S_GRID_LEN + PROFILE_BNB_MAX_SPLITS);
+            for w in s_grid.windows(2) {
+                let ub = dc.interval_upper_bound(w[0], w[1])?;
+                if ub > best_val {
+                    heap.push(ProfileBracket {
+                        ub,
+                        s_lo: w[0],
+                        s_hi: w[1],
+                    });
                 }
             }
 
-            (num_core, best_val, best_rho, best_gb)
+            let mut splits = 0usize;
+            while splits < PROFILE_BNB_MAX_SPLITS {
+                let Some(top) = heap.pop() else {
+                    break;
+                };
+                if top.ub <= best_val + PROFILE_BNB_TOL || top.s_hi <= top.s_lo * (1.0 + 1e-14) {
+                    heap.push(top);
+                    break;
+                }
+                let s_mid = (top.s_lo * top.s_hi).sqrt();
+                let (val, gb, rho0) = eval_null_s(s_mid)?;
+                if val > best_val {
+                    best_val = val;
+                    best_gb = gb;
+                    best_rho = rho0;
+                }
+                splits += 1;
+                for (a, b) in [(top.s_lo, s_mid), (s_mid, top.s_hi)] {
+                    let ub_sub = dc.interval_upper_bound(a, b)?;
+                    if ub_sub > best_val {
+                        heap.push(ProfileBracket {
+                            ub: ub_sub,
+                            s_lo: a,
+                            s_hi: b,
+                        });
+                    }
+                }
+            }
+
+            // Use the certified global upper bound as the denominator so the
+            // Universal Inference inequality E_{P0}[E_t] <= 1 holds conservatively
+            // even across multimodal null surfaces.
+            let global_ub = heap.peek().map_or(best_val, |top| best_val.max(top.ub));
+            (num_core, global_ub, best_rho, best_gb)
         };
 
         let next_log_e = log_p1_core - log_p0_core;
@@ -1509,7 +1681,7 @@ mod tests {
             "mean=1e6 shifted UI mismatch: fast={log_e_fast} vs dense={dense_log_e}"
         );
 
-        // Also confirm the 23-point + 15-step golden-section profiler matches
+        // Also confirm the DC branch-and-bound global profiler dominates
         // a fine brute-force search over rho_0 in [-0.999, +0.999].
         let mut brute_max_p0 = f64::NEG_INFINITY;
         for step in 0..=400 {
@@ -1652,6 +1824,147 @@ mod tests {
         assert!(ui_shake.update(f64::NAN).is_none());
         assert_eq!(ui_shake.log_e().to_bits(), saved_le.to_bits());
         assert_eq!(ui_shake.frames(), saved_frames);
+    }
+
+    #[test]
+    fn profile_null_ui_global_upper_bound_dominates_bimodal_null_surface() {
+        // Bimodal profiled null likelihood where the global peak lies near
+        // rho = +0.6176 (core = -2.325616) while a secondary peak sits near
+        // rho = -0.9223 (core = -2.351836). Branch-and-bound must locate the
+        // positive global peak and conservatively bound the global supremum.
+        let mu0_max = 0.119_601_548_205_559_46;
+        let mu1 = mu0_max + 0.5;
+        let sigma_w = 0.126_004_649_017_346_3;
+        let tau_b_max = 0.168_736_493_917_308_08;
+        let rho1_grid = [0.0, 0.5, 0.9];
+        let xs = [
+            0.423_638_971_672_804_23,
+            0.354_263_291_129_727_65,
+            0.490_718_982_654_908_2,
+        ];
+        let mut ui =
+            ProfileNullAr1PadEProcess::new(mu0_max, mu1, sigma_w, tau_b_max, 0.0, rho1_grid)
+                .expect("valid bimodal UI");
+        for &x in &xs {
+            let _ = ui.update(x).expect("finite update");
+        }
+        assert!(
+            (ui.last_rho0_hat() - 0.617_6).abs() < 0.01,
+            "must locate the positive global peak near 0.6176, got {}",
+            ui.last_rho0_hat()
+        );
+
+        let num_logs: Vec<f64> = rho1_grid
+            .iter()
+            .map(|&r1| dense_ri_ar1_log_pdf(&xs, mu1, sigma_w, 0.0, r1))
+            .collect();
+        let max_num = num_logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let dense_log_p1 = max_num
+            + num_logs
+                .iter()
+                .map(|&v| (v - max_num).exp())
+                .sum::<f64>()
+                .ln()
+            - (3.0_f64).ln();
+
+        // Fine 2000-point brute-force global supremum over [-0.999, +0.999].
+        let n = xs.len();
+        let ones = vec![1.0; n];
+        let sw2 = sigma_w * sigma_w;
+        let gb_max = (tau_b_max * tau_b_max) / sw2;
+        let mut brute_max_p0 = f64::NEG_INFINITY;
+        for step in 0..=2_000 {
+            let r = -0.999 + 1.998 * (step as f64 / 2_000.0);
+            let cov = ar1_corr_matrix(n, r);
+            let l = dense_cholesky(&cov);
+            let z1 = solve_lower_triangular(&l, &ones);
+            let zx = solve_lower_triangular(&l, &xs);
+            let ne: f64 = z1.iter().map(|v| v * v).sum();
+            let bx: f64 = z1.iter().zip(zx.iter()).map(|(a, b)| a * b).sum();
+            let mu_hat = (bx / ne).min(mu0_max);
+            let c_q = ne * (mu_hat - bx / ne).powi(2) / sw2;
+            let gb = ((c_q - 1.0) / ne).clamp(0.0, gb_max);
+            let lp0 = dense_ri_ar1_log_pdf(&xs, mu_hat, sigma_w, (gb * sw2).sqrt(), r);
+            if lp0 > brute_max_p0 {
+                brute_max_p0 = lp0;
+            }
+        }
+        let exact_ui_log_e = dense_log_p1 - brute_max_p0;
+        assert!(
+            ui.log_e() <= exact_ui_log_e + 1e-9,
+            "profiled log_e must conservatively bound global null supremum: got {} > exact {}",
+            ui.log_e(),
+            exact_ui_log_e
+        );
+        assert!(
+            (ui.log_e() - exact_ui_log_e).abs() <= 1e-5,
+            "global bound must also be tight: got {} vs exact {}",
+            ui.log_e(),
+            exact_ui_log_e
+        );
+
+        // Verify interval_upper_bound soundness across every grid subinterval
+        // and across wide transition intervals crossing Regime 1/2/3 boundaries.
+        let stats = ShiftedStats {
+            t: xs.len() as u32,
+            x_first: xs[0],
+            d_t: xs[2] - xs[0],
+            sum_int: xs[1] - xs[0],
+            sq_int: (xs[1] - xs[0]).powi(2),
+            cross_lag: (xs[2] - xs[0]) * (xs[1] - xs[0]),
+        };
+        let dc = DcProfileCoeffs::from_stats(&stats, sw2, mu0_max, gb_max);
+        let s_grid = profile_s_grid();
+        for w in s_grid.windows(2) {
+            let ub = dc
+                .interval_upper_bound(w[0], w[1])
+                .expect("finite subinterval ub");
+            for j in 0..=20 {
+                let s = w[0] + (w[1] - w[0]) * (j as f64 / 20.0);
+                let r = ((1.0 - s) / (1.0 + s)).clamp(-PROFILE_RHO_MAX, PROFILE_RHO_MAX);
+                let (val, _) = ProfileNullAr1PadEProcess::shifted_core_profile_null(
+                    &stats, sw2, mu0_max, gb_max, r,
+                );
+                assert!(
+                    ub + 1e-11 >= val,
+                    "DC ub violated on [{}, {}] at s={}: ub={} < val={}",
+                    w[0],
+                    w[1],
+                    s,
+                    ub,
+                    val
+                );
+            }
+        }
+        // Wide transition interval where n_lo << n_hi and c_min lies between
+        // 1 + gamma_b_max * n_lo and 1 + gamma_b_max * n_hi.
+        let trans_stats = ShiftedStats {
+            t: 5,
+            x_first: 0.0,
+            d_t: 4.0,
+            sum_int: 12.0,
+            sq_int: 48.0,
+            cross_lag: 44.0,
+        };
+        let dc_trans = DcProfileCoeffs::from_stats(&trans_stats, 1.0, 1.0, 0.5);
+        let ub_trans = dc_trans
+            .interval_upper_bound(0.1, 4.0)
+            .expect("finite transition ub");
+        for j in 0..=200 {
+            let s = 0.1 + 3.9 * (j as f64 / 200.0);
+            let r = ((1.0 - s) / (1.0 + s)).clamp(-PROFILE_RHO_MAX, PROFILE_RHO_MAX);
+            let (val, _) = ProfileNullAr1PadEProcess::shifted_core_profile_null(
+                &trans_stats,
+                1.0,
+                1.0,
+                0.5,
+                r,
+            );
+            assert!(
+                ub_trans + 1e-11 >= val,
+                "transition DC ub violated at s={s}: ub={ub_trans} < val={val}"
+            );
+        }
     }
 
     #[test]

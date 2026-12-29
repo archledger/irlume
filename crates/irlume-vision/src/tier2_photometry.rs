@@ -793,12 +793,10 @@ fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
         let xj = poly[j][0];
         let yj = poly[j][1];
         if (yi > py) != (yj > py) {
-            let denom = yj - yi;
-            if denom.abs() > 1e-12 {
-                let x_int = xi + (py - yi) * (xj - xi) / denom;
-                if px < x_int {
-                    inside = !inside;
-                }
+            let t = (py - yi) / (yj - yi);
+            let x_int = xi + t * (xj - xi);
+            if x_int.is_finite() && px < x_int {
+                inside = !inside;
             }
         }
         j = i;
@@ -1820,7 +1818,20 @@ pub fn evaluate_split_screen_clr(
             }
             (gp.gain_rgb, gn.gain_rgb, Some(max_dev))
         }
-        _ => ([1.0; 3], [1.0; 3], None),
+        (None, None) => ([1.0; 3], [1.0; 3], None),
+        (Some(g), None) | (None, Some(g)) => {
+            let max_dev = g
+                .gain_rgb
+                .iter()
+                .map(|v| (v - 1.0).abs())
+                .fold(0.0_f64, f64::max);
+            return SplitScreenClrReport {
+                bg_gain_max_dev: Some(max_dev),
+                clipped_face_frac,
+                landmark_drift_iod,
+                ..clr_abstain(PhotometryCueAbstain::AeGainPumpExceeded)
+            };
+        }
     };
     if let Some(dev) = bg_gain_max_dev {
         if !dev.is_finite() || dev > config.max_bg_gain_dev {
@@ -2427,7 +2438,7 @@ fn evaluate_corneal_eye(
     }
 
     if omega_count == 0 || pool_vals.is_empty() {
-        return CornealSpecularStatus::BroadOrAbsent;
+        return CornealSpecularStatus::AbstainLegacy468;
     }
     let eta_iris = median_in_place(&mut pool_vals).unwrap_or(0.0) / dy_skin_safe;
 
@@ -2475,11 +2486,7 @@ fn evaluate_corneal_eye(
     }
 
     if proms.is_empty() || !max_p.is_finite() {
-        return if eta_iris >= config.light_iris_skin_ratio_min {
-            CornealSpecularStatus::AbstainLightIris
-        } else {
-            CornealSpecularStatus::BroadOrAbsent
-        };
+        return CornealSpecularStatus::AbstainLegacy468;
     }
 
     let prom_ratio = max_p / dy_skin_safe;
@@ -2852,6 +2859,17 @@ fn measure_one_nir_eye(nir_frame: &Grey8View<'_>, eye: &ValidatedEyeIris) -> Nir
 
     // Wider-orbit railed pixel check (r <= 1.6 * r_iris, I >= 250 DN).
     let r_orb = 1.6 * r_iris;
+    if !r_orb.is_finite() {
+        return nir_eye_abstain(
+            NirPupilStatus::AbstainInvalidRoi,
+            eye,
+            0.0,
+            0.0,
+            0,
+            0.0,
+            0.0,
+        );
+    }
     let ox0 = (cx - r_orb).floor().max(0.0) as usize;
     let oy0 = (cy - r_orb).floor().max(0.0) as usize;
     let ox1 = (cx + r_orb).ceil().min((w - 1) as f64) as usize;
@@ -3141,6 +3159,17 @@ fn measure_one_nir_eye(nir_frame: &Grey8View<'_>, eye: &ValidatedEyeIris) -> Nir
 
     let a_eff = m_dark / delta_c;
     let iris_area = std::f64::consts::PI * r_iris * r_iris;
+    if !(iris_area.is_finite() && iris_area > 0.0) {
+        return nir_eye_abstain(
+            NirPupilStatus::AbstainInvalidRoi,
+            eye,
+            i_iris_bar,
+            delta_c,
+            glint_pixel_count,
+            iris_glint_frac,
+            orbit_railed_frac,
+        );
+    }
     let pupil_area_ratio = a_eff / iris_area;
     let effective_pupil_diam_px = 2.0 * (a_eff / std::f64::consts::PI).max(0.0).sqrt();
 
@@ -4196,6 +4225,61 @@ mod tests {
             clip_rep.status,
             ClrStatus::Abstain(PhotometryCueAbstain::FaceSpecularClipped)
         );
+
+        // Asymmetric background availability: clipping only frames_pos_x background (face unclipped)
+        // yields (None, Some(g)) and abstains fail-safe as AeGainPumpExceeded.
+        let mut asym_pos_buf = pos[0].clone();
+        let bx0 = (bbox[0].floor() as isize).clamp(0, 319) as usize;
+        let by0 = (bbox[1].floor() as isize).clamp(0, 239) as usize;
+        let bx1 = (bbox[2].ceil() as isize).clamp(0, 319) as usize;
+        let by1 = (bbox[3].ceil() as isize).clamp(0, 239) as usize;
+        for py in 0..240usize {
+            for px in 0..320usize {
+                if px < bx0 || px > bx1 || py < by0 || py > by1 {
+                    let off = (py * 320 + px) * 3;
+                    asym_pos_buf[off] = 255;
+                    asym_pos_buf[off + 1] = 255;
+                    asym_pos_buf[off + 2] = 255;
+                }
+            }
+        }
+        let asym_pos = [ClrFrameInput {
+            view: RgbView {
+                data: &asym_pos_buf,
+                width: 320,
+                height: 240,
+            },
+            landmarks: &lm,
+        }];
+        let asym_rep_pos = evaluate_split_screen_clr(
+            &fb[..1],
+            &asym_pos,
+            &fnx[..1],
+            &bbox,
+            &eq_params.pose,
+            &base_cfg,
+        );
+        assert_eq!(
+            asym_rep_pos.status,
+            ClrStatus::Abstain(PhotometryCueAbstain::AeGainPumpExceeded),
+            "asymmetric pos-bg clip must abstain: {asym_rep_pos:?}"
+        );
+        assert!(asym_rep_pos.bg_gain_max_dev.is_some());
+
+        let asym_rep_neg = evaluate_split_screen_clr(
+            &fb[..1],
+            &fp[..1],
+            &asym_pos,
+            &bbox,
+            &eq_params.pose,
+            &base_cfg,
+        );
+        assert_eq!(
+            asym_rep_neg.status,
+            ClrStatus::Abstain(PhotometryCueAbstain::AeGainPumpExceeded),
+            "asymmetric neg-bg clip must abstain: {asym_rep_neg:?}"
+        );
+        assert!(asym_rep_neg.bg_gain_max_dev.is_some());
     }
 
     #[test]
@@ -4334,6 +4418,63 @@ mod tests {
             rep.status,
             ClrStatus::Abstain(PhotometryCueAbstain::AmbientTooBright)
         );
+
+        // Single-frame (len == 1) noisy MST-10 C_LR abstains fail-safe via flat-skin IQR fallback.
+        for equal_flux in [false, true] {
+            let p1 = ClrRenderParams {
+                width: 320,
+                height: 240,
+                pose: make_pose(0.0, 0.0, 45.0),
+                surface: ClrSurface::Real3D,
+                albedo: 0.06,
+                screen_scale: 0.18,
+                amb_to_screen: 2.0,
+                bg_lin: 0.08,
+                bg_gain_pos: [1.0, 1.0, 1.0],
+                bg_gain_neg: [1.0, 1.0, 1.0],
+                sigma_dn: 3.5,
+                equal_flux_base: equal_flux,
+                lm_len: 468,
+            };
+            let ClrTripletFixture {
+                landmarks: lm1,
+                bbox: bbox1,
+                base: b1,
+                pos: pos1,
+                neg: neg1,
+            } = render_clr_triplet(&p1, 1, 7777 + u64::from(equal_flux));
+            let fb1 = [ClrFrameInput {
+                view: RgbView {
+                    data: &b1[0],
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &lm1,
+            }];
+            let fp1 = [ClrFrameInput {
+                view: RgbView {
+                    data: &pos1[0],
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &lm1,
+            }];
+            let fn1 = [ClrFrameInput {
+                view: RgbView {
+                    data: &neg1[0],
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &lm1,
+            }];
+            let cfg = if equal_flux { &eq_cfg } else { &dark_cfg };
+            let rep1 = evaluate_split_screen_clr(&fb1, &fp1, &fn1, &bbox1, &p1.pose, cfg);
+            assert_eq!(
+                rep1.status,
+                ClrStatus::Abstain(PhotometryCueAbstain::LowSnrOrDarkSkin),
+                "single-frame MST-10 must abstain fail-safe: equal_flux={equal_flux} rep={rep1:?}"
+            );
+        }
     }
 
     struct SpecDiffSceneParams {
@@ -4807,6 +4948,72 @@ mod tests {
             sd_drift.status,
             SpecDiffStatus::Abstain(PhotometryCueAbstain::LandmarkDriftOrBlur)
         );
+
+        // Under-resolved small iris (valid geometry: r_iris = 1.5 px, eye_width = 10.0 px >= 8.0)
+        // must fail-safe abstain as AbstainLegacy468 (keeping LiveConsistent, never BroadOrAbsent).
+        let SpecDiffPairFixture {
+            pose: pose_s,
+            landmarks: mut lm_small_iris,
+            bbox: bbox_s,
+            base_rgb: base_s,
+            flash_rgb: flash_s,
+        } = render_specdiff_pair(&SpecDiffSceneParams {
+            has_cornea: false,
+            ..base_live
+        });
+        let pair_orig = validate_iris_geometry(&lm_small_iris, base_live.width, base_live.height)
+            .expect("orig");
+        let sin_3pi8 = (3.0 * std::f64::consts::PI / 8.0).sin();
+        populate_eye_landmarks(
+            &mut lm_small_iris,
+            &OFIQ_LEFT_EYE,
+            &MEDIAPIPE_LEFT_IRIS,
+            pair_orig.left.center_px,
+            [5.0, 5.0 * 0.30 / sin_3pi8],
+            1.5,
+        );
+        populate_eye_landmarks(
+            &mut lm_small_iris,
+            &OFIQ_RIGHT_EYE,
+            &MEDIAPIPE_RIGHT_IRIS,
+            pair_orig.right.center_px,
+            [5.0, 5.0 * 0.30 / sin_3pi8],
+            1.5,
+        );
+        let pair_tiny = validate_iris_geometry(&lm_small_iris, base_live.width, base_live.height)
+            .expect("small r_iris=1.5 px with w_eye=10 px is valid geometry");
+        assert!(pair_tiny.left.eye_open && (pair_tiny.left.radius_px - 1.5).abs() < 0.05);
+        let r_small_iris = evaluate_specdiff_flash(
+            &[ClrFrameInput {
+                view: RgbView {
+                    data: &base_s,
+                    width: base_live.width,
+                    height: base_live.height,
+                },
+                landmarks: &lm_small_iris,
+            }],
+            &[ClrFrameInput {
+                view: RgbView {
+                    data: &flash_s,
+                    width: base_live.width,
+                    height: base_live.height,
+                },
+                landmarks: &lm_small_iris,
+            }],
+            &bbox_s,
+            &pose_s,
+            &cfg,
+        );
+        assert_eq!(
+            r_small_iris.corneal_left,
+            CornealSpecularStatus::AbstainLegacy468,
+            "small iris must fail-safe abstain: {r_small_iris:?}"
+        );
+        assert_eq!(
+            r_small_iris.corneal_right,
+            CornealSpecularStatus::AbstainLegacy468
+        );
+        assert_eq!(r_small_iris.status, SpecDiffStatus::LiveConsistent);
     }
 
     #[test]
@@ -5225,5 +5432,78 @@ mod tests {
             evaluate_specdiff_flash(&ok_frame, &ok_frame, &bbox, &good_pose, &bad_sd_cfg).status,
             SpecDiffStatus::Abstain(PhotometryCueAbstain::InvalidInputs)
         );
+
+        // Adversarial NIR frames: 0x0, 1x1, corner-centered eyes, and overflow-scale radii.
+        let (lm478, _) = build_synthetic_landmarks(320, 240, &good_pose, 478, 0.35, 7.0);
+        let base_pair = validate_iris_geometry(&lm478, 320, 240).expect("valid pair");
+
+        let nir_zero = measure_nir_pupil_dark_flux(
+            &Grey8View {
+                data: &[],
+                width: 0,
+                height: 0,
+            },
+            &base_pair,
+        );
+        assert_eq!(nir_zero.left.status, NirPupilStatus::AbstainInvalidRoi);
+        assert_eq!(nir_zero.right.status, NirPupilStatus::AbstainInvalidRoi);
+
+        let mut corner_pair = base_pair;
+        corner_pair.left.center_px = [0.0, 0.0];
+        corner_pair.left.upper_lid_y_px = 0.0;
+        corner_pair.right.center_px = [0.0, 0.0];
+        corner_pair.right.upper_lid_y_px = 0.0;
+        let nir_1x1 = measure_nir_pupil_dark_flux(
+            &Grey8View {
+                data: &[120u8],
+                width: 1,
+                height: 1,
+            },
+            &corner_pair,
+        );
+        assert_eq!(nir_1x1.left.status, NirPupilStatus::AbstainInvalidRoi);
+        assert_eq!(nir_1x1.right.status, NirPupilStatus::AbstainInvalidRoi);
+
+        let full_grey = vec![120u8; 320 * 240];
+        let mut corners_320 = base_pair;
+        corners_320.left.center_px = [0.0, 0.0];
+        corners_320.right.center_px = [319.0, 239.0];
+        let nir_corners = measure_nir_pupil_dark_flux(
+            &Grey8View {
+                data: &full_grey,
+                width: 320,
+                height: 240,
+            },
+            &corners_320,
+        );
+        assert_eq!(nir_corners.left.status, NirPupilStatus::AbstainInvalidRoi);
+        assert_eq!(nir_corners.right.status, NirPupilStatus::AbstainInvalidRoi);
+
+        // Extreme radius_px = 1e200 (iris_area overflows to +inf) and 1e308 (r_orb overflows).
+        let mut huge_r_pair = base_pair;
+        huge_r_pair.left.radius_px = 1e200;
+        huge_r_pair.left.diameter_px = 2e200;
+        huge_r_pair.right.radius_px = 1e308;
+        huge_r_pair.right.diameter_px = 1e308;
+        let mut contrast_grey = full_grey;
+        let lcx = base_pair.left.center_px[0].round() as usize;
+        let lcy = base_pair.left.center_px[1].round() as usize;
+        for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                let x = (lcx as isize + dx) as usize;
+                let y = (lcy as isize + dy) as usize;
+                contrast_grey[y * 320 + x] = 20;
+            }
+        }
+        let nir_huge = measure_nir_pupil_dark_flux(
+            &Grey8View {
+                data: &contrast_grey,
+                width: 320,
+                height: 240,
+            },
+            &huge_r_pair,
+        );
+        assert_eq!(nir_huge.left.status, NirPupilStatus::AbstainInvalidRoi);
+        assert_eq!(nir_huge.right.status, NirPupilStatus::AbstainInvalidRoi);
     }
 }

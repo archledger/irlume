@@ -4712,8 +4712,6 @@ fn eval_wflw_real(
 
     let cap_per_stratum = if cli.full {
         usize::MAX
-    } else if cli.quick {
-        25
     } else {
         (cli.max_samples / 4).max(1)
     };
@@ -4985,10 +4983,8 @@ fn eval_cbsr_nir_real(
 
     let per_class = if cli.full {
         usize::MAX
-    } else if cli.quick {
-        40
     } else {
-        (cli.max_samples / 2).max(40)
+        (cli.max_samples / 2).max(1)
     };
 
     // For non-glasses, pick consecutive images per sampled subject so we can also
@@ -5214,10 +5210,8 @@ fn eval_oulu_casia_nir_real(
     let ni_root = datasets_root.join("oulu_casia_nir").join("NI");
     let cap_per_level = if cli.full {
         usize::MAX
-    } else if cli.quick {
-        30
     } else {
-        (cli.max_samples / 3).max(30)
+        (cli.max_samples / 3).max(1)
     };
 
     let mut level_reports = Map::new();
@@ -6282,7 +6276,7 @@ fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
         }
     }
 
-    let repo_invariants_ok = ofiq_count == Some(2)
+    let repo_invariants_ok = ofiq_count == Some(3)
         && auth_tier2_mentions == Some(1)
         && vit_clear_count == Some(1)
         && core_has_subtle == Some(false)

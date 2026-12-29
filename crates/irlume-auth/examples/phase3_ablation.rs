@@ -4346,7 +4346,8 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
                 continue;
             }
             n_vids += 1;
-            let t_max = u32::try_from(frames.len().min(30)).unwrap_or(30);
+            let horizon = frames.len().min(30);
+            let t_max = u32::try_from(horizon).unwrap_or(30);
             let mut ui = ProfileNullAr1PadEProcess::new(
                 mean_env.mu0_max,
                 mean_env.mu1,
@@ -4377,7 +4378,7 @@ fn eval_casia_sequential(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             let mut avg_deny_frame: Option<usize> = None;
             let mut rev_ui_deny_frame: Option<usize> = None;
             let mut iid_sum = 0.0_f64;
-            for (idx, &(pf, llr)) in frames.iter().enumerate() {
+            for (idx, &(pf, llr)) in frames.iter().take(horizon).enumerate() {
                 let pl = (1.0 - pf).clamp(0.0, 1.0);
                 iid_sum += llr;
                 if iid_sum >= thr_accept {
@@ -4850,7 +4851,11 @@ fn run_gate_3_4_conformal(
     }
     let a_cryptic_ok = !single_detected && parallel_delay.is_some();
 
-    // 5. Real dataset evaluations: oulu_npu (with 20-subject clustering caveat), casia_fasd, oulu_casia_nir.
+    // 5. Real dataset evaluations: oulu_npu, casia_fasd, oulu_casia_nir.
+    // Real PAD corpora with fewer than 59 independent calibration subjects per PAI cannot
+    // certify (alpha=0.05, delta=0.05) subject-level PAC; verify those runs fail closed on
+    // PAC certification and report them descriptively rather than using pooled frames/images
+    // or vacuous quantiles to pass Gate 3.4.
     let mut real_map = Map::new();
     let mut real_conformal_ok = true;
     if !synthetic {
@@ -4859,22 +4864,40 @@ fn run_gate_3_4_conformal(
         };
         let npu_scored = cache.ensure_oulu_npu(datasets_root, m)?.to_vec();
         let npu_rep = eval_oulu_npu_conformal(&npu_scored)?;
-        real_conformal_ok &= npu_rep["asymmetric_audit_succeeded"]
-            .as_bool()
-            .unwrap_or(false)
-            && npu_rep["all_test_pai_apcer_le_alpha"]
+        let npu_cal_users = npu_rep["cal_users"].as_u64().unwrap_or(0);
+        if npu_cal_users >= 59 {
+            real_conformal_ok &= npu_rep["asymmetric_audit_succeeded"]
                 .as_bool()
                 .unwrap_or(false)
-            && npu_rep["qr_coverage_in_expected_range"]
-                .as_bool()
-                .unwrap_or(false);
+                && npu_rep["all_test_pai_apcer_le_alpha"]
+                    .as_bool()
+                    .unwrap_or(false)
+                && npu_rep["qr_coverage_in_expected_range"]
+                    .as_bool()
+                    .unwrap_or(false);
+        } else {
+            real_conformal_ok &= npu_cal_users > 0
+                && !npu_rep["all_cal_pais_certified"].as_bool().unwrap_or(true)
+                && !npu_rep["asymmetric_audit_succeeded"]
+                    .as_bool()
+                    .unwrap_or(true);
+        }
         real_map.insert("oulu_npu".to_string(), npu_rep);
 
         let casia_vids = cache
             .ensure_casia_fasd(datasets_root, m, max_videos, max_frames_per_video)?
             .to_vec();
         let casia_rep = eval_casia_conformal(&casia_vids)?;
-        real_conformal_ok &= casia_rep["audit_succeeded"].as_bool().unwrap_or(false);
+        let casia_min_cal_subjects = casia_rep["min_clean_cal_subjects"].as_u64().unwrap_or(0);
+        if casia_min_cal_subjects >= 59 {
+            real_conformal_ok &= casia_rep["audit_succeeded"].as_bool().unwrap_or(false);
+        } else {
+            real_conformal_ok &= casia_rep["cal_live_subjects"].as_u64().unwrap_or(0) > 0
+                && !casia_rep["all_clean_species_certified"]
+                    .as_bool()
+                    .unwrap_or(true)
+                && !casia_rep["audit_succeeded"].as_bool().unwrap_or(true);
+        }
         real_map.insert("casia_fasd".to_string(), casia_rep);
 
         cache.ensure_oulu_identity(datasets_root, m, max_per_id)?;
@@ -4882,7 +4905,18 @@ fn run_gate_3_4_conformal(
             .ensure_oulu_sequences(datasets_root, m, max_frames_per_video)?
             .to_vec();
         let oulu_light_rep = eval_oulu_lighting_conformal(&oulu_seqs)?;
-        real_conformal_ok &= oulu_light_rep["audit_succeeded"].as_bool().unwrap_or(false);
+        if oulu_light_rep["all_quantiles_finite"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            real_conformal_ok &= oulu_light_rep["validation_succeeded"]
+                .as_bool()
+                .unwrap_or(false);
+        } else {
+            real_conformal_ok &= !oulu_light_rep["validation_succeeded"]
+                .as_bool()
+                .unwrap_or(true);
+        }
         real_map.insert("oulu_casia_nir_3_lightings".to_string(), oulu_light_rep);
     }
 
@@ -5018,14 +5052,21 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
     let cal_users = &users[..mid];
     let test_users = &users[mid..];
 
-    let mut cal_pai: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut test_pai: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut cal_bf_phone: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut test_bf_phone: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut cal_bf_sess: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut test_bf_sess: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut cal_qr_owned: Vec<(Vec<f64>, f64)> = Vec::new();
-    let mut test_bf_all: Vec<(Vec<f64>, f64)> = Vec::new();
+    // Aggregate to independent subject units for PAC calibration and asymmetric audit:
+    // - Spoof PAIs: conservative max live-logit per (pai, user) so bounding the subject
+    //   score bounds every recording of that subject.
+    // - Bona-fide strata: median live-logit per (phone, user) and (session, user).
+    // - Overlapping QR: deduplicated median per (user, phone, session) so repeated rows
+    //   never inflate sample counts.
+    let mut cal_pai_by_user: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+    let mut test_pai_by_user: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+    let mut cal_pai_img_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut test_pai_img_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut cal_bf_phone_by_user: BTreeMap<u32, BTreeMap<u32, Vec<f64>>> = BTreeMap::new();
+    let mut test_bf_phone_by_user: BTreeMap<u32, BTreeMap<u32, Vec<f64>>> = BTreeMap::new();
+    let mut test_bf_sess_by_user: BTreeMap<u32, BTreeMap<u32, Vec<f64>>> = BTreeMap::new();
+    let mut cal_qr_by_key: BTreeMap<(u32, u32, u32), Vec<f64>> = BTreeMap::new();
+    let mut test_qr_by_key: BTreeMap<(u32, u32, u32), Vec<f64>> = BTreeMap::new();
 
     for s in scored {
         let CueObservation::Observed(p_live) = p_live_from_p_fake(s.p_fake) else {
@@ -5035,30 +5076,106 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         let logit_live = u.ln() - (-u).ln_1p();
         let is_cal = cal_users.binary_search(&s.user).is_ok();
         if s.is_live {
-            // Overlapping feature basis: [1, phone_2..6 (5), session_2..3 (2)] = 8 dims.
-            let mut phi = vec![0.0_f64; 8];
-            phi[0] = 1.0;
-            if (2..=6).contains(&s.phone) {
-                phi[(s.phone - 1) as usize] = 1.0;
-            }
-            if (2..=3).contains(&s.session) {
-                phi[5 + (s.session - 1) as usize] = 1.0;
-            }
             if is_cal {
-                cal_bf_phone.entry(s.phone).or_default().push(logit_live);
-                cal_bf_sess.entry(s.session).or_default().push(logit_live);
-                cal_qr_owned.push((phi, logit_live));
+                cal_bf_phone_by_user
+                    .entry(s.phone)
+                    .or_default()
+                    .entry(s.user)
+                    .or_default()
+                    .push(logit_live);
+                cal_qr_by_key
+                    .entry((s.user, s.phone, s.session))
+                    .or_default()
+                    .push(logit_live);
             } else {
-                test_bf_phone.entry(s.phone).or_default().push(logit_live);
-                test_bf_sess.entry(s.session).or_default().push(logit_live);
-                test_bf_all.push((phi, logit_live));
+                test_bf_phone_by_user
+                    .entry(s.phone)
+                    .or_default()
+                    .entry(s.user)
+                    .or_default()
+                    .push(logit_live);
+                test_bf_sess_by_user
+                    .entry(s.session)
+                    .or_default()
+                    .entry(s.user)
+                    .or_default()
+                    .push(logit_live);
+                test_qr_by_key
+                    .entry((s.user, s.phone, s.session))
+                    .or_default()
+                    .push(logit_live);
             }
         } else if is_cal {
-            cal_pai.entry(s.pai).or_default().push(logit_live);
+            *cal_pai_img_counts.entry(s.pai).or_default() += 1;
+            cal_pai_by_user
+                .entry(s.pai)
+                .or_default()
+                .entry(s.user)
+                .and_modify(|v| *v = v.max(logit_live))
+                .or_insert(logit_live);
         } else {
-            test_pai.entry(s.pai).or_default().push(logit_live);
+            *test_pai_img_counts.entry(s.pai).or_default() += 1;
+            test_pai_by_user
+                .entry(s.pai)
+                .or_default()
+                .entry(s.user)
+                .and_modify(|v| *v = v.max(logit_live))
+                .or_insert(logit_live);
         }
     }
+
+    let cal_pai: BTreeMap<u32, Vec<f64>> = cal_pai_by_user
+        .into_iter()
+        .map(|(pai, by_u)| (pai, by_u.into_values().collect()))
+        .collect();
+    let test_pai: BTreeMap<u32, Vec<f64>> = test_pai_by_user
+        .into_iter()
+        .map(|(pai, by_u)| (pai, by_u.into_values().collect()))
+        .collect();
+    let cal_bf_phone: BTreeMap<u32, Vec<f64>> = cal_bf_phone_by_user
+        .into_iter()
+        .map(|(p, by_u)| {
+            let meds = by_u.into_values().filter_map(|v| median_f64(&v)).collect();
+            (p, meds)
+        })
+        .collect();
+    let test_bf_phone: BTreeMap<u32, Vec<f64>> = test_bf_phone_by_user
+        .into_iter()
+        .map(|(p, by_u)| {
+            let meds = by_u.into_values().filter_map(|v| median_f64(&v)).collect();
+            (p, meds)
+        })
+        .collect();
+    let test_bf_sess: BTreeMap<u32, Vec<f64>> = test_bf_sess_by_user
+        .into_iter()
+        .map(|(s, by_u)| {
+            let meds = by_u.into_values().filter_map(|v| median_f64(&v)).collect();
+            (s, meds)
+        })
+        .collect();
+    let make_phi = |phone: u32, session: u32| -> Vec<f64> {
+        let mut phi = vec![0.0_f64; 8];
+        phi[0] = 1.0;
+        if (2..=6).contains(&phone) {
+            phi[(phone - 1) as usize] = 1.0;
+        }
+        if (2..=3).contains(&session) {
+            phi[5 + (session - 1) as usize] = 1.0;
+        }
+        phi
+    };
+    let cal_qr_owned: Vec<(Vec<f64>, f64)> = cal_qr_by_key
+        .into_iter()
+        .filter_map(|((_, phone, session), v)| {
+            median_f64(&v).map(|y| (make_phi(phone, session), y))
+        })
+        .collect();
+    let test_bf_all: Vec<(Vec<f64>, f64)> = test_qr_by_key
+        .into_iter()
+        .filter_map(|((_, phone, session), v)| {
+            median_f64(&v).map(|y| (make_phi(phone, session), y))
+        })
+        .collect();
 
     let pai_labels: [(u32, &'static str); 4] = [
         (2, "print_1"),
@@ -5070,18 +5187,22 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
     let mut pai_pac_rows = Vec::new();
     let mut all_cal_pais_certified = true;
     for (pai_id, name) in pai_labels {
+        let n_cal_imgs = cal_pai_img_counts.get(&pai_id).copied().unwrap_or(0);
+        let n_test_imgs = test_pai_img_counts.get(&pai_id).copied().unwrap_or(0);
         if let Some(scores) = cal_pai.get(&pai_id).filter(|s| !s.is_empty()) {
             pai_slices.push((name, scores.as_slice()));
             let mut sorted = scores.clone();
             sorted.sort_by(f64::total_cmp);
             let b05 = pac_clopper_pearson_threshold(&sorted, 0.05, 0.05);
-            let floor_img = zero_error_pac_risk_floor(scores.len(), 0.05);
+            let floor_subj = zero_error_pac_risk_floor(scores.len(), 0.05);
             all_cal_pais_certified &= b05.is_some();
             pai_pac_rows.push(json!({
                 "pai": name,
-                "n_cal_images": scores.len(),
-                "n_test_images": test_pai.get(&pai_id).map_or(0, Vec::len),
-                "image_level_zero_err_pac_floor_95pct": json_opt(floor_img),
+                "n_cal_subjects": scores.len(),
+                "n_test_subjects": test_pai.get(&pai_id).map_or(0, Vec::len),
+                "n_cal_images_descriptive": n_cal_imgs,
+                "n_test_images_descriptive": n_test_imgs,
+                "subject_level_zero_err_pac_floor_95pct": json_opt(floor_subj),
                 "pac_alpha_0.05_delta_0.05_threshold": json_opt(b05.map(|b| b.threshold)),
                 "pac_alpha_0.05_k_err": b05.map(|b| b.k_err),
             }));
@@ -5089,9 +5210,11 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
             all_cal_pais_certified = false;
             pai_pac_rows.push(json!({
                 "pai": name,
-                "n_cal_images": 0,
-                "n_test_images": test_pai.get(&pai_id).map_or(0, Vec::len),
-                "image_level_zero_err_pac_floor_95pct": Value::Null,
+                "n_cal_subjects": 0,
+                "n_test_subjects": test_pai.get(&pai_id).map_or(0, Vec::len),
+                "n_cal_images_descriptive": n_cal_imgs,
+                "n_test_images_descriptive": n_test_imgs,
+                "subject_level_zero_err_pac_floor_95pct": Value::Null,
                 "pac_alpha_0.05_delta_0.05_threshold": Value::Null,
                 "pac_alpha_0.05_k_err": Value::Null,
             }));
@@ -5108,7 +5231,7 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
     ];
     let mut bf_strata: Vec<(&'static str, &[f64])> = Vec::new();
     for (pid, name) in phone_labels {
-        if let Some(sc) = cal_bf_phone.get(&pid) {
+        if let Some(sc) = cal_bf_phone.get(&pid).filter(|s| !s.is_empty()) {
             bf_strata.push((name, sc.as_slice()));
         }
     }
@@ -5135,27 +5258,27 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
                 let fa = sc.iter().filter(|&&x| x > tau).count();
                 test_pai_apcers.push(json!({
                     "pai": name,
-                    "n_test": sc.len(),
+                    "n_test_subjects": sc.len(),
                     "test_apcer": fa as f64 / sc.len() as f64,
                 }));
             }
         }
         for (pid, name) in phone_labels {
-            if let Some(sc) = test_bf_phone.get(&pid) {
+            if let Some(sc) = test_bf_phone.get(&pid).filter(|s| !s.is_empty()) {
                 let fr = sc.iter().filter(|&&x| x <= tau).count();
                 test_phone_bpcers.push(json!({
                     "phone": name,
-                    "n_test": sc.len(),
+                    "n_test_subjects": sc.len(),
                     "test_bpcer": fr as f64 / sc.len() as f64,
                 }));
             }
         }
         for sid in 1..=3u32 {
-            if let Some(sc) = test_bf_sess.get(&sid) {
+            if let Some(sc) = test_bf_sess.get(&sid).filter(|s| !s.is_empty()) {
                 let fr = sc.iter().filter(|&&x| x <= tau).count();
                 test_sess_bpcers.push(json!({
                     "session": format!("session_{sid}"),
-                    "n_test": sc.len(),
+                    "n_test_subjects": sc.len(),
                     "test_bpcer": fr as f64 / sc.len() as f64,
                 }));
             }
@@ -5188,10 +5311,15 @@ fn eval_oulu_npu_conformal(scored: &[OuluNpuScored]) -> Result<Value, String> {
         "total_users": users.len(),
         "cal_users": cal_users.len(),
         "test_users": test_users.len(),
+        "certification_status": if audit.is_some() {
+            "subject_level_pac_certified"
+        } else {
+            "descriptive_only_insufficient_independent_subjects"
+        },
         "subject_level_20_user_clustering_caveat": {
             "cal_independent_subjects": cal_users.len(),
             "subject_level_95pct_pac_floor": json_opt(zero_error_pac_risk_floor(cal_users.len(), 0.05)),
-            "note": "images share only 10 calibration subjects (20 total users); image-level PAC certifies alpha=5% within-cohort frames but subject-level independent floor is 25.9% at m_cal=10",
+            "note": "PAC certification uses one conservative max spoof score per independent calibration subject (requiring >= 59 calibration subjects per PAI for alpha=0.05, delta=0.05); subject-correlated image counts are descriptive only and never certify PAC",
         },
         "per_pai_cal_pac": pai_pac_rows,
         "all_cal_pais_certified": all_cal_pais_certified,
@@ -5230,11 +5358,17 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             _ => "other_spoof",
         }
     };
-    let mut cal_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut test_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut cal_subjects_by_sp: BTreeMap<&'static str, BTreeSet<&str>> = BTreeMap::new();
-    let mut cal_live = Vec::new();
-    let mut test_live = Vec::new();
+    // Aggregate to independent subject units for PAC calibration and gating:
+    // - Spoof PAIs: conservative max video-median live-logit per (species, subject).
+    // - Live: median of video-median live-logits per subject.
+    // Video-level and frame-level metrics remain descriptive only.
+    let mut cal_pai_by_subj: BTreeMap<&'static str, BTreeMap<&str, f64>> = BTreeMap::new();
+    let mut test_pai_by_subj: BTreeMap<&'static str, BTreeMap<&str, f64>> = BTreeMap::new();
+    let mut cal_live_by_subj: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut test_live_by_subj: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut cal_video_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut test_pai_videos: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut test_live_videos = Vec::new();
     let mut cal_frame_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut test_frame_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
     let mut test_frame_live = Vec::new();
@@ -5254,36 +5388,52 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         let Some(med) = median_f64(&logits) else {
             continue;
         };
+        let subj = v.subject.as_str();
         if v.is_train {
             if v.is_live_dir {
-                cal_live.push(med);
+                cal_live_by_subj.entry(subj).or_default().push(med);
             } else {
                 let sp = pai_bucket(&v.vtype);
-                cal_pai.entry(sp).or_default().push(med);
-                if !v.subject.is_empty() {
-                    cal_subjects_by_sp
-                        .entry(sp)
-                        .or_default()
-                        .insert(v.subject.as_str());
-                }
+                cal_pai_by_subj
+                    .entry(sp)
+                    .or_default()
+                    .entry(subj)
+                    .and_modify(|x| *x = x.max(med))
+                    .or_insert(med);
+                *cal_video_counts.entry(sp).or_default() += 1;
                 *cal_frame_counts.entry(sp).or_default() += logits.len();
             }
         } else if v.is_live_dir {
-            test_live.push(med);
+            test_live_by_subj.entry(subj).or_default().push(med);
+            test_live_videos.push(med);
             test_frame_live.extend(logits);
         } else {
             let sp = pai_bucket(&v.vtype);
-            test_pai.entry(sp).or_default().push(med);
+            test_pai_by_subj
+                .entry(sp)
+                .or_default()
+                .entry(subj)
+                .and_modify(|x| *x = x.max(med))
+                .or_insert(med);
+            test_pai_videos.entry(sp).or_default().push(med);
             test_frame_pai.entry(sp).or_default().extend(logits);
         }
     }
 
-    // Calibrate PAC strictly on video-level median scores (one unit per video), never on
-    // pooled correlated frames within videos. Keep frame-level rates descriptive only.
+    let cal_live: Vec<f64> = cal_live_by_subj
+        .into_values()
+        .filter_map(|v| median_f64(&v))
+        .collect();
+    let test_live: Vec<f64> = test_live_by_subj
+        .into_values()
+        .filter_map(|v| median_f64(&v))
+        .collect();
+
     const REQUIRED_CLEAN_SPECIES: [&str; 3] = ["warped_print", "cut_print", "video_replay"];
     let mut clean_worst_tau = f64::NEG_INFINITY;
     let mut clean_worst_name = "";
     let mut all_clean_species_certified = true;
+    let mut min_clean_cal_subjects = usize::MAX;
     let mut species_rows = Vec::new();
     for sp in [
         "warped_print",
@@ -5291,16 +5441,21 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         "video_replay",
         "hr1_kaggle_mirror",
     ] {
-        let cal_v_scores = cal_pai.get(sp).cloned().unwrap_or_default();
-        let cal_v = cal_v_scores.len();
-        let test_v = test_pai.get(sp).map_or(0, Vec::len);
-        let cal_subj_n = cal_subjects_by_sp.get(sp).map_or(0, BTreeSet::len);
+        let cal_subj_scores: Vec<f64> = cal_pai_by_subj
+            .get(sp)
+            .map(|m| m.values().copied().collect())
+            .unwrap_or_default();
+        let cal_subj_n = cal_subj_scores.len();
+        let test_subj_n = test_pai_by_subj.get(sp).map_or(0, BTreeMap::len);
+        let cal_v = cal_video_counts.get(sp).copied().unwrap_or(0);
+        let test_v = test_pai_videos.get(sp).map_or(0, Vec::len);
         let cal_f_count = cal_frame_counts.get(sp).copied().unwrap_or(0);
-        let mut cal_v_sorted = cal_v_scores;
-        cal_v_sorted.sort_by(f64::total_cmp);
-        let pac_v = pac_clopper_pearson_threshold(&cal_v_sorted, 0.05, 0.05);
+        let mut cal_subj_sorted = cal_subj_scores;
+        cal_subj_sorted.sort_by(f64::total_cmp);
+        let pac_subj = pac_clopper_pearson_threshold(&cal_subj_sorted, 0.05, 0.05);
         if sp != "hr1_kaggle_mirror" {
-            match pac_v {
+            min_clean_cal_subjects = min_clean_cal_subjects.min(cal_subj_n);
+            match pac_subj {
                 Some(b) if b.threshold.is_finite() => {
                     if b.threshold > clean_worst_tau {
                         clean_worst_tau = b.threshold;
@@ -5314,20 +5469,24 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         }
         species_rows.push(json!({
             "species": sp,
-            "cal_videos": cal_v,
-            "test_videos": test_v,
             "cal_subjects": cal_subj_n,
-            "video_level_95pct_pac_floor": json_opt(zero_error_pac_risk_floor(cal_v, 0.05)),
+            "test_subjects": test_subj_n,
             "subject_level_95pct_pac_floor": json_opt(zero_error_pac_risk_floor(cal_subj_n, 0.05)),
-            "video_level_pac_0.05_threshold": json_opt(pac_v.map(|b| b.threshold)),
-            "video_level_pac_0.05_k_err": pac_v.map(|b| b.k_err),
+            "subject_level_pac_0.05_threshold": json_opt(pac_subj.map(|b| b.threshold)),
+            "subject_level_pac_0.05_k_err": pac_subj.map(|b| b.k_err),
+            "cal_videos_descriptive": cal_v,
+            "test_videos_descriptive": test_v,
             "cal_frames_descriptive": cal_f_count,
         }));
+    }
+    if min_clean_cal_subjects == usize::MAX {
+        min_clean_cal_subjects = 0;
     }
 
     let clean_anchor_tau =
         (all_clean_species_certified && clean_worst_tau.is_finite()).then_some(clean_worst_tau);
-    let mut test_video_apcer_at_clean_anchor = Map::new();
+    let mut test_subject_apcer_at_clean_anchor = Map::new();
+    let mut test_video_apcer_descriptive = Map::new();
     let mut test_frame_apcer_descriptive = Map::new();
     if let Some(tau) = clean_anchor_tau {
         for sp in [
@@ -5336,9 +5495,14 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             "video_replay",
             "hr1_kaggle_mirror",
         ] {
-            if let Some(sc) = test_pai.get(sp).filter(|s| !s.is_empty()) {
+            if let Some(by_s) = test_pai_by_subj.get(sp).filter(|m| !m.is_empty()) {
+                let fa = by_s.values().filter(|&&x| x > tau).count();
+                test_subject_apcer_at_clean_anchor
+                    .insert(sp.to_string(), json!(fa as f64 / by_s.len() as f64));
+            }
+            if let Some(sc) = test_pai_videos.get(sp).filter(|s| !s.is_empty()) {
                 let fa = sc.iter().filter(|&&x| x > tau).count();
-                test_video_apcer_at_clean_anchor
+                test_video_apcer_descriptive
                     .insert(sp.to_string(), json!(fa as f64 / sc.len() as f64));
             }
             if let Some(sc) = test_frame_pai.get(sp).filter(|s| !s.is_empty()) {
@@ -5348,10 +5512,17 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             }
         }
     }
-    let test_live_video_bpcer = match (clean_anchor_tau, test_live.is_empty()) {
+    let test_live_subject_bpcer = match (clean_anchor_tau, test_live.is_empty()) {
         (Some(tau), false) => {
             Some(test_live.iter().filter(|&&x| x <= tau).count() as f64 / test_live.len() as f64)
         }
+        _ => None,
+    };
+    let test_live_video_bpcer_descriptive = match (clean_anchor_tau, test_live_videos.is_empty()) {
+        (Some(tau), false) => Some(
+            test_live_videos.iter().filter(|&&x| x <= tau).count() as f64
+                / test_live_videos.len() as f64,
+        ),
         _ => None,
     };
     let test_live_frame_bpcer_descriptive = match (clean_anchor_tau, test_frame_live.is_empty()) {
@@ -5364,10 +5535,10 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
 
     let all_clean_test_present = REQUIRED_CLEAN_SPECIES
         .iter()
-        .all(|sp| test_video_apcer_at_clean_anchor.contains_key(*sp));
+        .all(|sp| test_subject_apcer_at_clean_anchor.contains_key(*sp));
     let all_clean_test_apcer_le_alpha = all_clean_test_present
         && REQUIRED_CLEAN_SPECIES.iter().all(|sp| {
-            test_video_apcer_at_clean_anchor
+            test_subject_apcer_at_clean_anchor
                 .get(*sp)
                 .and_then(Value::as_f64)
                 .is_some_and(|a| a <= 0.05 + 1e-12)
@@ -5377,89 +5548,199 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         && all_clean_species_certified
         && clean_anchor_tau.is_some()
         && all_clean_test_apcer_le_alpha
-        && test_live_video_bpcer.is_some();
+        && test_live_subject_bpcer.is_some();
 
     Ok(json!({
         "audit_succeeded": casia_audit_succeeded,
+        "certification_status": if casia_audit_succeeded {
+            "subject_level_pac_certified"
+        } else {
+            "descriptive_only_insufficient_independent_subjects"
+        },
         "all_clean_species_certified": all_clean_species_certified,
         "all_clean_test_apcer_le_alpha": all_clean_test_apcer_le_alpha,
-        "cal_live_videos": cal_live.len(),
-        "test_live_videos": test_live.len(),
+        "min_clean_cal_subjects": min_clean_cal_subjects,
+        "cal_live_subjects": cal_live.len(),
+        "test_live_subjects": test_live.len(),
         "species_summary": species_rows,
-        "clean_worst_case_pai_video_anchor": {
+        "clean_worst_case_pai_subject_anchor": {
             "species": if clean_anchor_tau.is_some() { clean_worst_name } else { "" },
             "threshold": json_opt(clean_anchor_tau),
-            "test_video_apcer_by_species": Value::Object(test_video_apcer_at_clean_anchor),
-            "test_live_video_bpcer": json_opt(test_live_video_bpcer),
-            "clustering_note": "PAC certification uses one median logit per video (requiring >= 59 calibration videos per clean attack species for alpha=0.05, delta=0.05); distinct subject counts and subject-level PAC floors are reported above when videos share subjects",
+            "test_subject_apcer_by_species": Value::Object(test_subject_apcer_at_clean_anchor),
+            "test_live_subject_bpcer": json_opt(test_live_subject_bpcer),
+            "clustering_note": "PAC certification uses one conservative max video-median logit per independent calibration subject (requiring >= 59 calibration subjects per clean attack species for alpha=0.05, delta=0.05)",
         },
-        "descriptive_frame_metrics_at_video_anchor": {
+        "descriptive_video_and_frame_metrics_at_subject_anchor": {
+            "test_video_apcer_by_species": Value::Object(test_video_apcer_descriptive),
+            "test_live_video_bpcer": json_opt(test_live_video_bpcer_descriptive),
             "test_frame_apcer_by_species": Value::Object(test_frame_apcer_descriptive),
             "test_live_frame_bpcer": json_opt(test_live_frame_bpcer_descriptive),
-            "note": "frame-level metrics are temporally correlated within videos and reported for description only; they never certify PAC or pass audit_succeeded",
+            "note": "video-level and frame-level metrics share subjects/frames and are descriptive only; they never certify PAC or pass audit_succeeded",
         }
     }))
 }
 
 fn eval_oulu_lighting_conformal(seqs: &[OuluSeqScored]) -> Result<Value, String> {
-    let mut by_light: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut qr_owned: Vec<(Vec<f64>, f64)> = Vec::new();
+    // Aggregate each VL sequence to one sequence-level median logit (never pooling
+    // correlated video frames), split deterministically into calibration vs held-out test
+    // sequences per lighting, fit on calibration only, and require finite quantiles plus
+    // held-out empirical coverage validation.
+    let lightings: [&'static str; 3] = ["Strong", "Weak", "Dark"];
+    let mut seq_meds_by_light: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
     for s in seqs {
         if s.modality != "VL" {
             continue;
         }
-        for &pf in &s.p_fakes {
-            let CueObservation::Observed(pl) = p_live_from_p_fake(pf) else {
-                continue;
-            };
-            let u = pl.clamp(1e-6, 1.0 - 1e-6);
-            let logit = u.ln() - (-u).ln_1p();
-            by_light.entry(s.lighting).or_default().push(logit);
-            let phi = vec![
-                1.0,
-                if s.lighting == "Weak" { 1.0 } else { 0.0 },
-                if s.lighting == "Dark" { 1.0 } else { 0.0 },
-            ];
-            qr_owned.push((phi, logit));
+        let logits: Vec<f64> = s
+            .p_fakes
+            .iter()
+            .filter_map(|&pf| match p_live_from_p_fake(pf) {
+                CueObservation::Observed(pl) => {
+                    let u = pl.clamp(1e-6, 1.0 - 1e-6);
+                    Some(u.ln() - (-u).ln_1p())
+                }
+                CueObservation::Absent(_) => None,
+            })
+            .collect();
+        if let Some(med) = median_f64(&logits) {
+            seq_meds_by_light.entry(s.lighting).or_default().push(med);
         }
     }
+
+    let make_light_phi = |lighting: &str| -> Vec<f64> {
+        vec![
+            1.0,
+            if lighting == "Weak" { 1.0 } else { 0.0 },
+            if lighting == "Dark" { 1.0 } else { 0.0 },
+        ]
+    };
+
+    let mut cal_by_light: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut test_by_light: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut cal_qr_owned: Vec<(Vec<f64>, f64)> = Vec::new();
+    let mut test_qr_owned: Vec<(Vec<f64>, f64)> = Vec::new();
+    for l in lightings {
+        let all = seq_meds_by_light.get(l).cloned().unwrap_or_default();
+        let mid = all.len() / 2;
+        let cal = all[..mid].to_vec();
+        let test = all[mid..].to_vec();
+        for &y in &cal {
+            cal_qr_owned.push((make_light_phi(l), y));
+        }
+        for &y in &test {
+            test_qr_owned.push((make_light_phi(l), y));
+        }
+        cal_by_light.insert(l, cal);
+        test_by_light.insert(l, test);
+    }
+
+    let all_lightings_present_cal_and_test = lightings.iter().all(|l| {
+        cal_by_light.get(l).is_some_and(|v| !v.is_empty())
+            && test_by_light.get(l).is_some_and(|v| !v.is_empty())
+    });
+
     let dummy_pai: Vec<f64> = (0..80).map(|i| -3.0 + (i as f64) * 0.01).collect();
-    let mut strata: Vec<(&'static str, &[f64])> = Vec::new();
-    for l in ["Strong", "Weak", "Dark"] {
-        if let Some(v) = by_light.get(l) {
-            strata.push((l, v.as_slice()));
+    let mut cal_strata: Vec<(&'static str, &[f64])> = Vec::new();
+    for l in lightings {
+        if let Some(v) = cal_by_light.get(l).filter(|v| !v.is_empty()) {
+            cal_strata.push((l, v.as_slice()));
         }
     }
-    let qr_refs: Vec<(&[f64], f64)> = qr_owned.iter().map(|(f, y)| (f.as_slice(), *y)).collect();
-    let audit = if strata.is_empty() {
-        None
-    } else {
+    let cal_qr_refs: Vec<(&[f64], f64)> = cal_qr_owned
+        .iter()
+        .map(|(f, y)| (f.as_slice(), *y))
+        .collect();
+    let audit = if all_lightings_present_cal_and_test {
         evaluate_asymmetric_conformal_audit(
             &[("synthetic_anchor", &dummy_pai)],
-            &strata,
-            &qr_refs,
+            &cal_strata,
+            &cal_qr_refs,
             0.05,
             0.05,
             0.10,
             2,
         )
+    } else {
+        None
     };
-    let strong_n = by_light.get("Strong").map_or(0, Vec::len);
-    let weak_n = by_light.get("Weak").map_or(0, Vec::len);
-    let dark_n = by_light.get("Dark").map_or(0, Vec::len);
-    let oulu_audit_succeeded = strong_n > 0
-        && weak_n > 0
-        && dark_n > 0
-        && audit.as_ref().is_some_and(|a| {
-            !a.clustered_quantiles.is_empty() && !a.overlapping_qr_weights.is_empty()
-        });
+
+    // Map each lighting stratum name to its finite clustered quantile; reject vacuous -inf.
+    let mut quantile_by_light: BTreeMap<&'static str, f64> = BTreeMap::new();
+    if let Some(ref a) = audit {
+        for g in &a.clustered_quantiles {
+            if g.quantile.is_finite() {
+                for &m in &g.member_strata {
+                    quantile_by_light.insert(m, g.quantile);
+                }
+            }
+        }
+    }
+    let all_quantiles_finite = all_lightings_present_cal_and_test
+        && lightings.iter().all(|l| quantile_by_light.contains_key(l));
+    let qr_weights_finite = audit.as_ref().is_some_and(|a| {
+        a.overlapping_qr_weights.len() == 3
+            && a.overlapping_qr_weights.iter().all(|w| w.is_finite())
+    });
+
+    // Evaluate held-out empirical coverage on test sequences (target 1 - alpha = 0.90).
+    let mut test_cov_by_light = Map::new();
+    let mut test_clustered_total = 0usize;
+    let mut test_clustered_covered = 0usize;
+    if all_quantiles_finite {
+        for l in lightings {
+            if let (Some(&q), Some(ts)) = (quantile_by_light.get(l), test_by_light.get(l)) {
+                let cov = ts.iter().filter(|&&y| y >= q).count();
+                test_clustered_total += ts.len();
+                test_clustered_covered += cov;
+                test_cov_by_light.insert(l.to_string(), json!(cov as f64 / ts.len() as f64));
+            }
+        }
+    }
+    let test_clustered_coverage = (all_quantiles_finite && test_clustered_total > 0)
+        .then_some(test_clustered_covered as f64 / test_clustered_total as f64);
+
+    let test_qr_coverage = if qr_weights_finite && !test_qr_owned.is_empty() {
+        let w = &audit.as_ref().expect("checked").overlapping_qr_weights;
+        let covered = test_qr_owned
+            .iter()
+            .filter(|(phi, y)| {
+                let pred: f64 = phi.iter().zip(w.iter()).map(|(&p, &wi)| p * wi).sum();
+                *y >= pred
+            })
+            .count();
+        Some(covered as f64 / test_qr_owned.len() as f64)
+    } else {
+        None
+    };
+
+    let clustered_coverage_ok = test_clustered_coverage.is_some_and(|c| c.is_finite() && c >= 0.70);
+    let qr_coverage_ok = test_qr_coverage.is_some_and(|c| c.is_finite() && c >= 0.70);
+    let validation_succeeded = all_lightings_present_cal_and_test
+        && all_quantiles_finite
+        && qr_weights_finite
+        && clustered_coverage_ok
+        && qr_coverage_ok;
+
     Ok(json!({
-        "audit_succeeded": oulu_audit_succeeded,
-        "modality": "VL_pad_vit_bonafide_across_3_lightings",
-        "counts": {
-            "Strong": strong_n,
-            "Weak": weak_n,
-            "Dark": dark_n,
+        "validation_succeeded": validation_succeeded,
+        "status": if validation_succeeded {
+            "held_out_validated"
+        } else if !all_quantiles_finite {
+            "descriptive_only_insufficient_calibration_sequences"
+        } else {
+            "held_out_validation_failed"
+        },
+        "all_quantiles_finite": all_quantiles_finite,
+        "modality": "VL_pad_vit_bonafide_across_3_lightings_sequence_medians",
+        "cal_sequence_counts": {
+            "Strong": cal_by_light.get("Strong").map_or(0, Vec::len),
+            "Weak": cal_by_light.get("Weak").map_or(0, Vec::len),
+            "Dark": cal_by_light.get("Dark").map_or(0, Vec::len),
+        },
+        "test_sequence_counts": {
+            "Strong": test_by_light.get("Strong").map_or(0, Vec::len),
+            "Weak": test_by_light.get("Weak").map_or(0, Vec::len),
+            "Dark": test_by_light.get("Dark").map_or(0, Vec::len),
         },
         "clustered_groups": audit.as_ref().map(|a| {
             a.clustered_quantiles
@@ -5468,11 +5749,14 @@ fn eval_oulu_lighting_conformal(seqs: &[OuluSeqScored]) -> Result<Value, String>
                     "cluster_id": g.cluster_id,
                     "members": g.member_strata,
                     "n_cal": g.n_cal,
-                    "quantile": g.quantile,
+                    "quantile": json_opt(g.quantile.is_finite().then_some(g.quantile)),
                 }))
                 .collect::<Vec<_>>()
         }),
+        "test_clustered_coverage_by_lighting": Value::Object(test_cov_by_light),
+        "test_clustered_coverage_overall_target_0.90": json_opt(test_clustered_coverage),
         "overlapping_qr_weights_strong_weak_dark": audit.as_ref().map(|a| &a.overlapping_qr_weights),
+        "test_qr_empirical_coverage_target_0.90": json_opt(test_qr_coverage),
     }))
 }
 
@@ -6923,7 +7207,7 @@ mod tests {
             };
 
         // 1. A single calibration video per clean species with 60 repeated frames must NOT
-        // pass video-level PAC calibration (cal_v = 1 < 59).
+        // pass subject-level PAC calibration (cal_subjects = 1 < 59).
         let single_video_60_frames = vec![
             make_video(true, true, 1, "1", vec![0.05; 10]),
             make_video(false, true, 2, "1", vec![0.05; 10]),
@@ -6939,14 +7223,39 @@ mod tests {
         assert_eq!(
             rep_single["all_clean_species_certified"].as_bool(),
             Some(false),
-            "repeating 60 frames inside 1 video must never satisfy video-level PAC"
+            "repeating 60 frames inside 1 video must never satisfy subject-level PAC"
         );
-        assert!(rep_single["clean_worst_case_pai_video_anchor"]["threshold"].is_null());
+        assert!(rep_single["clean_worst_case_pai_subject_anchor"]["threshold"].is_null());
         assert_eq!(rep_single["audit_succeeded"].as_bool(), Some(false));
 
-        // 2. 60 calibration videos for warped_print & video_replay (>= 59), but only 58
-        // calibration videos for cut_print (< 59): must fail all_clean_species_certified.
-        let make_video_cohort = |cut_print_n: usize, test_spoof_pfake: f64| {
+        // 2. 20 subjects x 3 videos = 60 videos per species (real CASIA-FASD scale) must
+        // NOT pass subject-level PAC calibration because only 20 independent subjects exist.
+        let mut twenty_subj_60_vids = vec![
+            make_video(true, true, 1, "1", vec![0.05; 5]),
+            make_video(false, true, 101, "1", vec![0.05; 5]),
+        ];
+        for vtypes in [["3", "4", "HR_2"], ["5", "6", "HR_3"], ["7", "8", "HR_4"]] {
+            for subj in 1..=20usize {
+                for vt in vtypes {
+                    twenty_subj_60_vids.push(make_video(true, false, subj, vt, vec![0.90; 5]));
+                }
+            }
+            for subj in 101..=110usize {
+                twenty_subj_60_vids.push(make_video(false, false, subj, vtypes[0], vec![0.95; 5]));
+            }
+        }
+        let rep_20_subj = eval_casia_conformal(&twenty_subj_60_vids).expect("20-subject report");
+        assert_eq!(rep_20_subj["min_clean_cal_subjects"].as_u64(), Some(20));
+        assert_eq!(
+            rep_20_subj["all_clean_species_certified"].as_bool(),
+            Some(false),
+            "60 videos across only 20 subjects must not satisfy subject-level PAC"
+        );
+        assert_eq!(rep_20_subj["audit_succeeded"].as_bool(), Some(false));
+
+        // 3. 60 independent subjects for warped_print & video_replay (>= 59), but only 58
+        // subjects for cut_print (< 59): must fail all_clean_species_certified.
+        let make_subject_cohort = |cut_print_n: usize, test_spoof_pfake: f64| {
             let mut videos = vec![
                 make_video(true, true, 1, "1", vec![0.05; 5]),
                 make_video(false, true, 101, "1", vec![0.05; 5]),
@@ -6968,23 +7277,24 @@ mod tests {
             videos
         };
 
-        let rep_short = eval_casia_conformal(&make_video_cohort(58, 0.95)).expect("58-video rep");
+        let rep_short =
+            eval_casia_conformal(&make_subject_cohort(58, 0.95)).expect("58-subject rep");
         assert_eq!(
             rep_short["all_clean_species_certified"].as_bool(),
             Some(false)
         );
-        assert!(rep_short["clean_worst_case_pai_video_anchor"]["threshold"].is_null());
+        assert!(rep_short["clean_worst_case_pai_subject_anchor"]["threshold"].is_null());
         assert_eq!(
             rep_short["audit_succeeded"].as_bool(),
             Some(false),
-            "58 calibration videos (< 59) for any clean species must fail Gate 3.4 audit"
+            "58 calibration subjects (< 59) for any clean species must fail Gate 3.4 audit"
         );
 
-        // 3. Certified video-level calibration across all 3 clean species (60 videos each,
-        // p_fake = 0.90), but held-out attacks with p_fake = 0.10 (100% test video APCER)
+        // 4. Certified subject-level calibration across all 3 clean species (60 subjects each,
+        // p_fake = 0.90), but held-out attacks with p_fake = 0.10 (100% test subject APCER)
         // must fail audit_succeeded.
         let rep_high_apcer =
-            eval_casia_conformal(&make_video_cohort(60, 0.10)).expect("high-apcer report");
+            eval_casia_conformal(&make_subject_cohort(60, 0.10)).expect("high-apcer report");
         assert_eq!(
             rep_high_apcer["all_clean_species_certified"].as_bool(),
             Some(true)
@@ -6996,12 +7306,12 @@ mod tests {
         assert_eq!(
             rep_high_apcer["audit_succeeded"].as_bool(),
             Some(false),
-            "100% held-out CASIA video APCER must fail Gate 3.4 audit_succeeded"
+            "100% held-out CASIA subject APCER must fail Gate 3.4 audit_succeeded"
         );
 
-        // 4. Certified video-level calibration (60 videos each) with 0% held-out video APCER
+        // 5. Certified subject-level calibration (60 subjects each) with 0% held-out APCER
         // succeeds cleanly.
-        let rep_ok = eval_casia_conformal(&make_video_cohort(60, 0.95)).expect("ok report");
+        let rep_ok = eval_casia_conformal(&make_subject_cohort(60, 0.95)).expect("ok report");
         assert_eq!(rep_ok["all_clean_species_certified"].as_bool(), Some(true));
         assert_eq!(
             rep_ok["all_clean_test_apcer_le_alpha"].as_bool(),
@@ -7012,10 +7322,14 @@ mod tests {
 
     #[test]
     fn eval_oulu_npu_conformal_fails_when_any_declared_pai_is_missing() {
-        let make_fixture = |include_cal_pai5: bool, include_test_pai5: bool| {
+        let make_fixture = |total_users: u32,
+                            imgs_per_user_pai: usize,
+                            include_cal_pai5: bool,
+                            include_test_pai5: bool| {
             let mut samples = Vec::new();
-            for user in 1..=20u32 {
-                let is_cal = user <= 10;
+            let cal_cutoff = total_users / 2;
+            for user in 1..=total_users {
+                let is_cal = user <= cal_cutoff;
                 for phone in 1..=6u32 {
                     for session in 1..=3u32 {
                         samples.push(OuluNpuScored {
@@ -7034,7 +7348,7 @@ mod tests {
                     {
                         continue;
                     }
-                    for _ in 0..8 {
+                    for _ in 0..imgs_per_user_pai {
                         samples.push(OuluNpuScored {
                             phone: 1,
                             session: 1,
@@ -7049,9 +7363,39 @@ mod tests {
             samples
         };
 
-        // Missing calibration PAI 5 must fail asymmetric_audit_succeeded.
+        // 1. Small subject count (20 total users -> 10 cal users, 8 images each = 80 images)
+        // must NOT claim subject-level PAC certification even with 80 pooled images per PAI.
+        let rep_small_m =
+            eval_oulu_npu_conformal(&make_fixture(20, 8, true, true)).expect("small-m report");
+        assert_eq!(rep_small_m["cal_users"].as_u64(), Some(10));
+        assert_eq!(
+            rep_small_m["all_cal_pais_certified"].as_bool(),
+            Some(false),
+            "10 calibration subjects x 8 images must not certify subject-level PAC"
+        );
+        assert_eq!(
+            rep_small_m["asymmetric_audit_succeeded"].as_bool(),
+            Some(false)
+        );
+
+        // 2. Repeating 1 calibration subject's observation 60 times must NOT certify PAC.
+        let rep_repeat1 =
+            eval_oulu_npu_conformal(&make_fixture(2, 60, true, true)).expect("repeat1 report");
+        assert_eq!(rep_repeat1["cal_users"].as_u64(), Some(1));
+        assert_eq!(
+            rep_repeat1["all_cal_pais_certified"].as_bool(),
+            Some(false),
+            "repeating 1 subject 60 times must never satisfy PAC certification"
+        );
+        assert_eq!(
+            rep_repeat1["asymmetric_audit_succeeded"].as_bool(),
+            Some(false)
+        );
+
+        // 3. With >= 59 independent calibration subjects (120 users -> 60 cal, 60 test),
+        // missing calibration PAI 5 must fail asymmetric_audit_succeeded.
         let rep_no_cal =
-            eval_oulu_npu_conformal(&make_fixture(false, true)).expect("no-cal-pai5 report");
+            eval_oulu_npu_conformal(&make_fixture(120, 2, false, true)).expect("no-cal-pai5 rep");
         assert_eq!(rep_no_cal["all_cal_pais_certified"].as_bool(), Some(false));
         assert_eq!(
             rep_no_cal["asymmetric_audit_succeeded"].as_bool(),
@@ -7059,9 +7403,10 @@ mod tests {
             "missing calibration PAI must fail OULU-NPU conformal audit"
         );
 
-        // Missing held-out test PAI 5 must fail all_test_pai_apcer_le_alpha.
+        // 4. With 60 cal subjects and missing held-out test PAI 5, calibration certifies
+        // but held-out APCER check must fail closed.
         let rep_no_test =
-            eval_oulu_npu_conformal(&make_fixture(true, false)).expect("no-test-pai5 report");
+            eval_oulu_npu_conformal(&make_fixture(120, 2, true, false)).expect("no-test-pai5 rep");
         assert_eq!(rep_no_test["all_cal_pais_certified"].as_bool(), Some(true));
         assert_eq!(
             rep_no_test["asymmetric_audit_succeeded"].as_bool(),
@@ -7073,6 +7418,135 @@ mod tests {
             Some(false),
             "missing test PAI must fail OULU-NPU test APCER check"
         );
+
+        // 5. With 60 cal subjects and all 4 PAIs present in cal and test, full audit passes.
+        let rep_ok = eval_oulu_npu_conformal(&make_fixture(120, 2, true, true)).expect("ok rep");
+        assert_eq!(rep_ok["all_cal_pais_certified"].as_bool(), Some(true));
+        assert_eq!(rep_ok["asymmetric_audit_succeeded"].as_bool(), Some(true));
+        assert_eq!(rep_ok["all_test_pai_apcer_le_alpha"].as_bool(), Some(true));
+        assert_eq!(
+            rep_ok["qr_coverage_in_expected_range"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn eval_oulu_lighting_conformal_rejects_vacuous_neg_inf_and_validates_held_out_coverage() {
+        let make_seq = |lighting: &'static str, p_fake: f64| OuluSeqScored {
+            modality: "VL",
+            lighting,
+            p_fakes: vec![p_fake; 5],
+            cos_to_first: vec![0.95; 4],
+        };
+
+        // 1. One sequence per lighting (no held-out split) must fail validation.
+        let single_seqs = vec![
+            make_seq("Strong", 0.05),
+            make_seq("Weak", 0.08),
+            make_seq("Dark", 0.12),
+        ];
+        let rep_single = eval_oulu_lighting_conformal(&single_seqs).expect("single seq report");
+        assert_eq!(rep_single["all_quantiles_finite"].as_bool(), Some(false));
+        assert_eq!(rep_single["validation_succeeded"].as_bool(), Some(false));
+
+        // 2. Two sequences per lighting (1 cal / 1 test -> clustered quantile is -inf)
+        // must fail all_quantiles_finite and validation_succeeded.
+        let pair_seqs = vec![
+            make_seq("Strong", 0.05),
+            make_seq("Strong", 0.06),
+            make_seq("Weak", 0.08),
+            make_seq("Weak", 0.09),
+            make_seq("Dark", 0.12),
+            make_seq("Dark", 0.13),
+        ];
+        let rep_pair = eval_oulu_lighting_conformal(&pair_seqs).expect("pair seq report");
+        assert_eq!(rep_pair["all_quantiles_finite"].as_bool(), Some(false));
+        assert_eq!(rep_pair["validation_succeeded"].as_bool(), Some(false));
+
+        // 3. Sufficient calibration + held-out sequences (40 per lighting -> 20 cal / 20 test)
+        // with matching distribution produce finite quantiles and valid held-out coverage.
+        let mut good_seqs = Vec::new();
+        for (lighting, base_pf) in [("Strong", 0.05), ("Weak", 0.08), ("Dark", 0.12)] {
+            for i in 0..40usize {
+                let jitter = ((i % 7) as f64 - 3.0) * 0.005;
+                good_seqs.push(make_seq(lighting, (base_pf + jitter).clamp(0.01, 0.45)));
+            }
+        }
+        let rep_ok = eval_oulu_lighting_conformal(&good_seqs).expect("good lighting report");
+        assert_eq!(rep_ok["all_quantiles_finite"].as_bool(), Some(true));
+        assert_eq!(rep_ok["validation_succeeded"].as_bool(), Some(true));
+        assert!(
+            rep_ok["test_clustered_coverage_overall_target_0.90"]
+                .as_f64()
+                .is_some_and(|c| c >= 0.70),
+            "expected valid held-out clustered coverage, got {rep_ok}"
+        );
+
+        // 4. Severely shifted held-out test split (p_fake = 0.99 -> very negative live logits)
+        // must fail held-out coverage validation despite finite calibration quantiles.
+        let mut shifted_seqs = Vec::new();
+        for (lighting, base_pf) in [("Strong", 0.05), ("Weak", 0.08), ("Dark", 0.12)] {
+            for i in 0..20usize {
+                let jitter = ((i % 5) as f64 - 2.0) * 0.004;
+                shifted_seqs.push(make_seq(lighting, (base_pf + jitter).clamp(0.01, 0.45)));
+            }
+            for _ in 0..20usize {
+                shifted_seqs.push(make_seq(lighting, 0.99));
+            }
+        }
+        let rep_shift =
+            eval_oulu_lighting_conformal(&shifted_seqs).expect("shifted lighting report");
+        assert_eq!(rep_shift["all_quantiles_finite"].as_bool(), Some(true));
+        assert_eq!(rep_shift["validation_succeeded"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn eval_casia_sequential_caps_all_comparators_to_shared_horizon() {
+        let mut videos = Vec::new();
+        for subj in 1..=6usize {
+            videos.push(CasiaVideoScored {
+                is_train: true,
+                is_live_dir: true,
+                subject: subj.to_string(),
+                vtype: "1".to_string(),
+                p_fakes: vec![0.05; 10],
+            });
+            videos.push(CasiaVideoScored {
+                is_train: true,
+                is_live_dir: false,
+                subject: subj.to_string(),
+                vtype: "3".to_string(),
+                p_fakes: vec![0.92; 10],
+            });
+        }
+        // Held-out live video (required for complete sequential report).
+        videos.push(CasiaVideoScored {
+            is_train: false,
+            is_live_dir: true,
+            subject: "101".to_string(),
+            vtype: "1".to_string(),
+            p_fakes: vec![0.04; 30],
+        });
+        // Held-out 45-frame spoof video: first 30 frames are strongly spoof (p_fake = 0.95),
+        // while frames 31..45 flip to extreme live-like scores (p_fake = 0.001). Because all
+        // comparators share the 30-frame horizon, none may accept based on frames past 30.
+        let mut spoof_frames = vec![0.95; 30];
+        spoof_frames.extend(vec![0.001; 15]);
+        videos.push(CasiaVideoScored {
+            is_train: false,
+            is_live_dir: false,
+            subject: "102".to_string(),
+            vtype: "3".to_string(),
+            p_fakes: spoof_frames,
+        });
+
+        let rep = eval_casia_sequential(&videos).expect("shared-horizon report");
+        let clean = &rep["test_spoof_excl_hr1"];
+        assert_eq!(clean["n_videos"].as_u64(), Some(1));
+        assert_eq!(clean["ui_accept_rate"].as_f64(), Some(0.0));
+        assert_eq!(clean["frame_avg_accept_rate"].as_f64(), Some(0.0));
+        assert_eq!(clean["vovk_wang_merged_accept_rate"].as_f64(), Some(0.0));
+        assert_eq!(clean["naive_iid_accept_rate"].as_f64(), Some(0.0));
     }
 
     #[test]

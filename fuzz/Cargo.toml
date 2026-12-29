@@ -40,7 +40,7 @@ irlume-camera = { path = "../crates/irlume-camera" }
 [workspace]
 
 [patch.crates-io]
-tss-esapi = { git = "https://github.com/archledger/rust-tss-esapi", branch = "irlume-patches" }
+tss-esapi = { git = "https://github.com/archledger/rust-tss-esapi", rev = "7567f6048d2bcb42779e80c0dad90e7eacf6185c" }
 
 [[bin]]
 name = "ipc_request"

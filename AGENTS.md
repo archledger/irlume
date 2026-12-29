@@ -313,7 +313,7 @@ documentation applies; it does not bypass the generation or link checks.
 10. **Pinned dependencies.** `pamlume` is pinned by commit (`rev`) in the root
     `Cargo.toml` `[workspace.dependencies]` and `tss-esapi` is pinned by commit
     (`rev`) in `[patch.crates-io]`, never by branch or tag (ADR-0012);
-    `fuzz/Cargo.toml` repeats the tss-esapi patch by branch, frozen by
+    `fuzz/Cargo.toml` repeats the same `tss-esapi` `rev` pin, frozen by
     `fuzz/Cargo.lock`. `edgefirst-tflite` is pinned to registry `=0.11.2`;
     `Cargo.lock` pins the reviewed wrapper/sys versions and checksums, and
     `fuzz/Cargo.lock` holds neither crate nor `zip`

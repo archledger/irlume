@@ -20,7 +20,7 @@ SCHEMAS = Path("docs/reference/SCHEMAS.md")
 CLI_MARKERS = ("<!-- cli-help:start -->", "<!-- cli-help:end -->")
 HISTORICAL_DOCS = (
     "docs/architecture/adr/", "docs/cross-distro/", "docs/pad-results/",
-    "docs/plans/", "docs/recognition-results/", "docs/research/",
+    "docs/recognition-results/", "docs/research/",
     "docs/superpowers/", "docs/validation/",
 )
 ENV = re.compile(r"\bIRLUME_[A-Z][A-Z0-9_]*\b")

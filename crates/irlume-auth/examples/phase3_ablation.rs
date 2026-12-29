@@ -72,7 +72,7 @@ use irlume_vision::align::{
 };
 use irlume_vision::{detection_is_finite, Detector, Embedder, PadIr, PadVit};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
@@ -1095,6 +1095,18 @@ struct EmbedSample {
     pre_norm: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OuluSampleKey {
+    lighting: String,
+    expression: String,
+}
+
+#[derive(Clone)]
+struct OuluIdentitySample {
+    key: OuluSampleKey,
+    sample: EmbedSample,
+}
+
 #[derive(Clone)]
 struct OuluNpuScored {
     user: u32,
@@ -1122,8 +1134,8 @@ struct OuluSeqScored {
 }
 
 struct RealDatasetCache {
-    oulu_ni_by_id: BTreeMap<String, Vec<EmbedSample>>,
-    oulu_vl_by_id: BTreeMap<String, Vec<EmbedSample>>,
+    oulu_ni_by_id: BTreeMap<String, Vec<OuluIdentitySample>>,
+    oulu_vl_by_id: BTreeMap<String, Vec<OuluIdentitySample>>,
     oulu_npu_scored: Option<Vec<OuluNpuScored>>,
     casia_videos: Option<Vec<CasiaVideoScored>>,
     oulu_seqs: Option<Vec<OuluSeqScored>>,
@@ -1156,10 +1168,12 @@ impl RealDatasetCache {
             ("NI", false, &mut self.oulu_ni_by_id),
             ("VL", true, &mut self.oulu_vl_by_id),
         ] {
-            // Collect per-(id, lighting) paths, then interleave across [Strong, Weak, Dark]
-            // by expression round so enrollment prefixes and fixed probe tails are both
-            // lighting-balanced across N.
-            let mut per_id_light: BTreeMap<String, [Vec<PathBuf>; 3]> = BTreeMap::new();
+            // Collect per-(id, lighting) paths with (lighting, expression) sample keys,
+            // then interleave across [Strong, Weak, Dark] by expression round so
+            // enrollment prefixes and fixed probe tails are lighting-balanced across N
+            // while cross-modality pairing can inner-join on exact capture keys.
+            let mut per_id_light: BTreeMap<String, [Vec<(OuluSampleKey, PathBuf)>; 3]> =
+                BTreeMap::new();
             for (li, lighting) in lightings.iter().enumerate() {
                 let ldir = base.join(modality).join(lighting);
                 for subj_dir in list_sorted_dirs(&ldir)? {
@@ -1175,30 +1189,40 @@ impl RealDatasetCache {
                         if frames.is_empty() {
                             continue;
                         }
+                        let expression = exprs[ei]
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         let mid = frames.len() / 2;
-                        entry[li].push(frames[mid].clone());
+                        entry[li].push((
+                            OuluSampleKey {
+                                lighting: (*lighting).to_string(),
+                                expression,
+                            },
+                            frames[mid].clone(),
+                        ));
                     }
                 }
             }
-            let mut batch_meta: Vec<(String, PathBuf)> = Vec::new();
+            let mut batch_meta: Vec<(String, OuluSampleKey, PathBuf)> = Vec::new();
             for (id, by_light) in per_id_light {
                 for r in 0..per_light {
                     for light_paths in &by_light {
-                        if let Some(p) = light_paths.get(r) {
-                            batch_meta.push((id.clone(), p.clone()));
+                        if let Some((key, p)) = light_paths.get(r) {
+                            batch_meta.push((id.clone(), key.clone(), p.clone()));
                         }
                     }
                 }
             }
-            let paths: Vec<PathBuf> = batch_meta.iter().map(|m| m.1.clone()).collect();
+            let paths: Vec<PathBuf> = batch_meta.iter().map(|m| m.2.clone()).collect();
             let imgs = load_images_chunked(&paths, 64);
-            for ((id, _), img_res) in batch_meta.into_iter().zip(imgs.into_iter()) {
+            for ((id, key, _), img_res) in batch_meta.into_iter().zip(imgs.into_iter()) {
                 if let Ok(img) = img_res {
                     if let Some((emb, pre_norm)) = models.embed_frame(&img, use_tta) {
-                        store
-                            .entry(id)
-                            .or_default()
-                            .push(EmbedSample { emb, pre_norm });
+                        store.entry(id).or_default().push(OuluIdentitySample {
+                            key,
+                            sample: EmbedSample { emb, pre_norm },
+                        });
                     }
                 }
             }
@@ -1465,6 +1489,75 @@ impl RealDatasetCache {
             .as_deref()
             .ok_or_else(|| "oulu_casia_nir sequence cache unavailable".to_string())
     }
+}
+
+type PairedScoreVec = Vec<(f64, f64)>;
+
+fn has_shared_oulu_key(nis: &[OuluIdentitySample], vls: &[OuluIdentitySample]) -> bool {
+    let vl_keys: BTreeSet<&OuluSampleKey> = vls.iter().map(|s| &s.key).collect();
+    nis.iter().any(|s| vl_keys.contains(&s.key))
+}
+
+fn collect_keyed_oulu_pairs(
+    ids: &[String],
+    ni_by_id: &BTreeMap<String, Vec<OuluIdentitySample>>,
+    vl_by_id: &BTreeMap<String, Vec<OuluIdentitySample>>,
+) -> (PairedScoreVec, PairedScoreVec) {
+    let mut matched_by_id: BTreeMap<&str, Vec<(&EmbedSample, &EmbedSample)>> = BTreeMap::new();
+    for id in ids {
+        let (Some(nis), Some(vls)) = (ni_by_id.get(id), vl_by_id.get(id)) else {
+            continue;
+        };
+        let mut vl_map: BTreeMap<&OuluSampleKey, &EmbedSample> = BTreeMap::new();
+        for s in vls {
+            vl_map.entry(&s.key).or_insert(&s.sample);
+        }
+        let mut seen = BTreeSet::new();
+        let mut pairs = Vec::new();
+        for s in nis {
+            if seen.insert(&s.key) {
+                if let Some(&vl_sample) = vl_map.get(&s.key) {
+                    pairs.push((vl_sample, &s.sample));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            matched_by_id.insert(id.as_str(), pairs);
+        }
+    }
+
+    let mut gen = Vec::new();
+    let mut imp = Vec::new();
+    for (i, id_i) in ids.iter().enumerate() {
+        let Some(pairs_i) = matched_by_id.get(id_i.as_str()) else {
+            continue;
+        };
+        if pairs_i.len() < 2 {
+            continue;
+        }
+        let (e_vl, e_ni) = pairs_i[0];
+        for &(p_vl, p_ni) in &pairs_i[1..] {
+            gen.push((
+                f64::from(cosine(&e_vl.emb, &p_vl.emb)),
+                f64::from(cosine(&e_ni.emb, &p_ni.emb)),
+            ));
+        }
+        for (j, id_j) in ids.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if let Some(&(pv, pn)) = matched_by_id
+                .get(id_j.as_str())
+                .and_then(|pairs_j| pairs_j.first())
+            {
+                imp.push((
+                    f64::from(cosine(&e_vl.emb, &pv.emb)),
+                    f64::from(cosine(&e_ni.emb, &pn.emb)),
+                ));
+            }
+        }
+    }
+    (gen, imp)
 }
 
 // ---------------------------------------------------------------------------
@@ -2349,7 +2442,7 @@ fn run_gate_3_1_psda(
                 let mut cs = Vec::new();
                 for sa in a {
                     for sb in b {
-                        cs.push(f64::from(cosine(&sa.emb, &sb.emb)));
+                        cs.push(f64::from(cosine(&sa.sample.emb, &sb.sample.emb)));
                     }
                 }
                 mean_f64(&cs)
@@ -2364,7 +2457,7 @@ fn run_gate_3_1_psda(
                 let mut cs = Vec::new();
                 for sa in a {
                     for sb in b {
-                        cs.push(f64::from(cosine(&sa.emb, &sb.emb)));
+                        cs.push(f64::from(cosine(&sa.sample.emb, &sb.sample.emb)));
                     }
                 }
                 mean_f64(&cs)
@@ -2375,7 +2468,7 @@ fn run_gate_3_1_psda(
             .oulu_ni_by_id
             .iter()
             .filter(|(k, _)| k.as_str() != "P043")
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.iter().map(|s| s.sample.clone()).collect())
             .collect();
         let oulu_res = eval_multi_template_benchmark(
             &oulu_ni_nontwin,
@@ -3037,56 +3130,24 @@ fn run_gate_3_2_fusion(
         cache.ensure_oulu_identity(datasets_root, m, max_per_id)?;
         let common_ids: Vec<String> = cache
             .oulu_ni_by_id
-            .keys()
-            .filter(|k| k.as_str() != "P043" && cache.oulu_vl_by_id.contains_key(*k))
-            .cloned()
+            .iter()
+            .filter(|(k, nis)| {
+                k.as_str() != "P043"
+                    && cache
+                        .oulu_vl_by_id
+                        .get(*k)
+                        .is_some_and(|vls| has_shared_oulu_key(nis, vls))
+            })
+            .map(|(k, _)| k.clone())
             .collect();
         let split_id = common_ids.len() / 2;
         let tr_ids = &common_ids[..split_id];
         let te_ids = &common_ids[split_id..];
 
-        type PairedScoreVec = Vec<(f64, f64)>;
-        let collect_paired = |ids: &[String]| -> (PairedScoreVec, PairedScoreVec) {
-            let mut gen = Vec::new();
-            let mut imp = Vec::new();
-            for (i, id_i) in ids.iter().enumerate() {
-                let (Some(nis_i), Some(vls_i)) =
-                    (cache.oulu_ni_by_id.get(id_i), cache.oulu_vl_by_id.get(id_i))
-                else {
-                    continue;
-                };
-                if nis_i.len() < 2 || vls_i.len() < 2 {
-                    continue;
-                }
-                let e_ni = &nis_i[0].emb;
-                let e_vl = &vls_i[0].emb;
-                let n_gen = nis_i.len().min(vls_i.len()) - 1;
-                for k in 1..=n_gen {
-                    gen.push((
-                        f64::from(cosine(e_vl, &vls_i[k].emb)),
-                        f64::from(cosine(e_ni, &nis_i[k].emb)),
-                    ));
-                }
-                for (j, id_j) in ids.iter().enumerate() {
-                    if i == j {
-                        continue;
-                    }
-                    if let (Some(nis_j), Some(vls_j)) =
-                        (cache.oulu_ni_by_id.get(id_j), cache.oulu_vl_by_id.get(id_j))
-                    {
-                        if let (Some(pn), Some(pv)) = (nis_j.first(), vls_j.first()) {
-                            imp.push((
-                                f64::from(cosine(e_vl, &pv.emb)),
-                                f64::from(cosine(e_ni, &pn.emb)),
-                            ));
-                        }
-                    }
-                }
-            }
-            (gen, imp)
-        };
-        let (tr_gen_p, tr_imp_p) = collect_paired(tr_ids);
-        let (te_gen_p, te_imp_p) = collect_paired(te_ids);
+        let (tr_gen_p, tr_imp_p) =
+            collect_keyed_oulu_pairs(tr_ids, &cache.oulu_ni_by_id, &cache.oulu_vl_by_id);
+        let (te_gen_p, te_imp_p) =
+            collect_keyed_oulu_pairs(te_ids, &cache.oulu_ni_by_id, &cache.oulu_vl_by_id);
 
         let tr_rgb_g: Vec<f64> = tr_gen_p.iter().map(|x| x.0).collect();
         let tr_rgb_i: Vec<f64> = tr_imp_p.iter().map(|x| x.0).collect();
@@ -7033,5 +7094,104 @@ mod tests {
             Some(false),
             "missing test PAI must fail OULU-NPU test APCER check"
         );
+    }
+
+    #[test]
+    fn collect_keyed_oulu_pairs_aligns_modalities_after_single_modality_drop() {
+        let make_sample = |lighting: &str, expression: &str, angle: f32| {
+            let mut emb = [0.0f32; PSDA_EMBED_DIM];
+            emb[0] = angle.cos();
+            emb[1] = angle.sin();
+            OuluIdentitySample {
+                key: OuluSampleKey {
+                    lighting: lighting.to_string(),
+                    expression: expression.to_string(),
+                },
+                sample: EmbedSample { emb, pre_norm: 1.0 },
+            }
+        };
+
+        let mut ni_by_id = BTreeMap::new();
+        let mut vl_by_id = BTreeMap::new();
+
+        // P001 drops Dark/Anger in VL only; Strong/Anger and Weak/Happiness survive in both.
+        ni_by_id.insert(
+            "P001".to_string(),
+            vec![
+                make_sample("Dark", "Anger", 0.0),
+                make_sample("Strong", "Anger", 0.25),
+                make_sample("Weak", "Happiness", 0.65),
+            ],
+        );
+        vl_by_id.insert(
+            "P001".to_string(),
+            vec![
+                make_sample("Strong", "Anger", 0.20),
+                make_sample("Weak", "Happiness", 0.50),
+            ],
+        );
+
+        // P002 drops Dark/Anger in NI only; Strong/Anger and Weak/Happiness survive in both.
+        ni_by_id.insert(
+            "P002".to_string(),
+            vec![
+                make_sample("Strong", "Anger", 1.10),
+                make_sample("Weak", "Happiness", 1.35),
+            ],
+        );
+        vl_by_id.insert(
+            "P002".to_string(),
+            vec![
+                make_sample("Dark", "Anger", 1.50),
+                make_sample("Strong", "Anger", 1.00),
+                make_sample("Weak", "Happiness", 1.20),
+            ],
+        );
+
+        // P003 has disjoint keys across NI and VL and must not contribute any pair.
+        ni_by_id.insert("P003".to_string(), vec![make_sample("Dark", "Anger", 2.0)]);
+        vl_by_id.insert(
+            "P003".to_string(),
+            vec![make_sample("Strong", "Anger", 2.1)],
+        );
+
+        assert!(has_shared_oulu_key(&ni_by_id["P001"], &vl_by_id["P001"]));
+        assert!(has_shared_oulu_key(&ni_by_id["P002"], &vl_by_id["P002"]));
+        assert!(!has_shared_oulu_key(&ni_by_id["P003"], &vl_by_id["P003"]));
+
+        let ids = vec!["P001".to_string(), "P002".to_string(), "P003".to_string()];
+        let (gen, imp) = collect_keyed_oulu_pairs(&ids, &ni_by_id, &vl_by_id);
+
+        assert_eq!(
+            gen.len(),
+            2,
+            "expected 1 keyed genuine pair per matched subject"
+        );
+        assert!(
+            (gen[0].0 - f64::from(0.30f32.cos())).abs() < 1e-6
+                && (gen[0].1 - f64::from(0.40f32.cos())).abs() < 1e-6,
+            "P001 genuine pair must match Strong/Anger vs Weak/Happiness in both modalities, got {:?}",
+            gen[0]
+        );
+        assert!(
+            (gen[1].0 - f64::from(0.20f32.cos())).abs() < 1e-6
+                && (gen[1].1 - f64::from(0.25f32.cos())).abs() < 1e-6,
+            "P002 genuine pair must match Strong/Anger vs Weak/Happiness in both modalities, got {:?}",
+            gen[1]
+        );
+
+        assert_eq!(
+            imp.len(),
+            2,
+            "expected matched Strong/Anger impostor pairs between P001 and P002"
+        );
+        for pair in &imp {
+            assert!(
+                (pair.0 - f64::from(0.80f32.cos())).abs() < 1e-6
+                    && (pair.1 - f64::from(0.85f32.cos())).abs() < 1e-6,
+                "impostor pair must align Strong/Anger across both modalities, got {:?}",
+                pair
+            );
+        }
     }
 }

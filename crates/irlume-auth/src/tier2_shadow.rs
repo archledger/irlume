@@ -519,6 +519,13 @@ pub fn evaluate_tier2_sequence_with_scheduler(
     if let Err(rej) = config.policy.validate() {
         return safety_blocked_telemetry(seq.mode, seq.polarity, rej);
     }
+    if seq.mode.flash_count() > config.policy.max_flashes_per_challenge {
+        return safety_blocked_telemetry(
+            seq.mode,
+            seq.polarity,
+            SafetyRejection::InvalidFlashLimit,
+        );
+    }
     if let Err(rej) = scheduler.begin_run(seq.run_start_ms, seq.polarity, seq.baseline_pre_ms) {
         return safety_blocked_telemetry(seq.mode, seq.polarity, rej);
     }
@@ -568,9 +575,18 @@ pub fn evaluate_tier2_sequence_with_scheduler(
         }
     }
 
+    let close_ts = if matches!(seq.mode, Tier2ChallengeMode::OpportunisticPlrStep) {
+        seq.plr_nir_frames
+            .iter()
+            .map(|f| f.timestamp_ms)
+            .fold(last_ts, u64::max)
+    } else {
+        last_ts
+    };
+
     if let Some(reason) = abort_reason {
         if is_scheduler_active(scheduler.phase()) {
-            scheduler.abort(last_ts, reason);
+            scheduler.abort(close_ts, reason);
         }
         return timeline_aborted_telemetry(
             seq.mode,
@@ -606,7 +622,7 @@ pub fn evaluate_tier2_sequence_with_scheduler(
 
     if !holds_sufficient {
         if is_scheduler_active(scheduler.phase()) {
-            scheduler.abort(last_ts, Tier2AbortReason::InsufficientSteadyFrames);
+            scheduler.abort(close_ts, Tier2AbortReason::InsufficientSteadyFrames);
         }
         return timeline_aborted_telemetry(
             seq.mode,
@@ -620,19 +636,6 @@ pub fn evaluate_tier2_sequence_with_scheduler(
     // before the trailing Complete boundary so cooldown and flash/exposure caps
     // remain strictly enforced across consecutive runs.
     if is_scheduler_active(scheduler.phase()) {
-        let close_ts = if seq.rgb_frames.is_empty()
-            && matches!(seq.mode, Tier2ChallengeMode::OpportunisticPlrStep)
-            && seq
-                .plr_nir_frames
-                .windows(2)
-                .all(|pair| pair[1].timestamp_ms > pair[0].timestamp_ms)
-        {
-            seq.plr_nir_frames
-                .last()
-                .map_or(last_ts, |f| f.timestamp_ms.max(last_ts))
-        } else {
-            last_ts
-        };
         scheduler.abort(close_ts, Tier2AbortReason::CallerAborted);
     }
 
@@ -682,12 +685,23 @@ pub fn evaluate_tier2_sequence_with_scheduler(
                     &config.clr,
                 );
                 clr_verdict = map_clr_status(report.status);
-                clr_partial_corr = Some(report.partial_corr);
-                clr_nose_dipole = Some(report.nose_dipole);
-                clr_raw_cheek_rev = Some(report.raw_cheek_reversal);
-                clr_fh_ns_ratio = Some(report.fh_to_nose_step_ratio);
-                clr_outer_excess = Some(report.outer_excess_over_flat);
-                clr_snr = Some(report.snr_clr);
+                if !matches!(report.status, ClrStatus::Abstain(_)) {
+                    clr_partial_corr = Some(report.partial_corr);
+                    clr_nose_dipole = Some(report.nose_dipole);
+                    clr_raw_cheek_rev = Some(report.raw_cheek_reversal);
+                    clr_fh_ns_ratio = Some(report.fh_to_nose_step_ratio);
+                    clr_outer_excess = Some(report.outer_excess_over_flat);
+                    clr_snr = Some(report.snr_clr);
+                } else if matches!(
+                    report.status,
+                    ClrStatus::Abstain(
+                        PhotometryCueAbstain::AmbientTooBright
+                            | PhotometryCueAbstain::LowSnrOrDarkSkin
+                    )
+                ) || report.snr_clr > 0.0
+                {
+                    clr_snr = Some(report.snr_clr);
+                }
             }
 
             if run_specdiff {
@@ -701,10 +715,20 @@ pub fn evaluate_tier2_sequence_with_scheduler(
                     &config.specdiff,
                 );
                 specdiff_verdict = map_specdiff_status(report.status);
-                specdiff_r_flash = Some(report.r_flash);
-                specdiff_diffuse_corr = Some(report.diffuse_corr_nz);
-                specdiff_corneal_left = Some(report.corneal_left);
-                specdiff_corneal_right = Some(report.corneal_right);
+                if !matches!(report.status, SpecDiffStatus::Abstain(_)) {
+                    specdiff_r_flash = Some(report.r_flash);
+                    specdiff_diffuse_corr = Some(report.diffuse_corr_nz);
+                    specdiff_corneal_left = Some(report.corneal_left);
+                    specdiff_corneal_right = Some(report.corneal_right);
+                } else if matches!(
+                    report.status,
+                    SpecDiffStatus::Abstain(
+                        PhotometryCueAbstain::AmbientTooBright
+                            | PhotometryCueAbstain::DirectionalAmbientUnsupported
+                    )
+                ) {
+                    specdiff_r_flash = Some(report.r_flash);
+                }
             }
         }
     }
@@ -829,7 +853,7 @@ mod tests {
     use irlume_vision::photometry::PHOTOMETRY_SKIN_MESH;
     use irlume_vision::pnp::{CameraIntrinsics, OfiqHeadPoseQuality};
     use irlume_vision::tier2_photometry::{
-        MEDIAPIPE_LEFT_IRIS, MEDIAPIPE_RIGHT_IRIS, TIER2_MESH_N_IRIS,
+        SplitBaselineMode, MEDIAPIPE_LEFT_IRIS, MEDIAPIPE_RIGHT_IRIS, TIER2_MESH_N_IRIS,
     };
 
     const TEST_LEFT_EYE: [usize; 16] = [
@@ -1044,6 +1068,7 @@ mod tests {
         landmarks: Vec<(f32, f32)>,
         bbox: [f32; 4],
         base_rgb: Vec<u8>,
+        eq_base_rgb: Vec<u8>,
         white_rgb: Vec<u8>,
         pos_x_rgb: Vec<u8>,
         neg_x_rgb: Vec<u8>,
@@ -1070,6 +1095,7 @@ mod tests {
         let norm_screen = screen_scale / e_ref.max(1e-9);
 
         let mut vert_base = [0.0_f64; 82];
+        let mut vert_eq_base = [0.0_f64; 82];
         let mut vert_white = [0.0_f64; 82];
         let mut vert_pos = [0.0_f64; 82];
         let mut vert_neg = [0.0_f64; 82];
@@ -1082,6 +1108,7 @@ mod tests {
             let ep = panel_half_irrad(pc, nc, true) * norm_screen;
             let em = panel_half_irrad(pc, nc, false) * norm_screen;
             vert_base[i] = rho_skin * e_amb;
+            vert_eq_base[i] = rho_skin * (e_amb + 0.5 * (ep + em));
             vert_white[i] = rho_skin * (e_amb + e_flash_scale * nt[2].max(0.0));
             vert_pos[i] = rho_skin * (e_amb + ep);
             vert_neg[i] = rho_skin * (e_amb + em);
@@ -1090,6 +1117,7 @@ mod tests {
         }
 
         let mut base_grid = vec![bg_lin; w * h];
+        let mut eq_base_grid = vec![bg_lin; w * h];
         let mut white_grid = vec![bg_lin; w * h];
         let mut pos_grid = vec![bg_lin; w * h];
         let mut neg_grid = vec![bg_lin; w * h];
@@ -1113,6 +1141,7 @@ mod tests {
                 }
                 let idx = y * w + x;
                 base_grid[idx] = vert_base[best_i];
+                eq_base_grid[idx] = vert_eq_base[best_i];
                 white_grid[idx] = vert_white[best_i];
                 pos_grid[idx] = vert_pos[best_i];
                 neg_grid[idx] = vert_neg[best_i];
@@ -1197,6 +1226,7 @@ mod tests {
             landmarks: lm,
             bbox,
             base_rgb: to_rgb(&base_grid),
+            eq_base_rgb: to_rgb(&eq_base_grid),
             white_rgb: to_rgb(&white_grid),
             pos_x_rgb: to_rgb(&pos_grid),
             neg_x_rgb: to_rgb(&neg_grid),
@@ -1661,6 +1691,51 @@ mod tests {
         assert!(tel_clr.clr_partial_corr.is_some());
         assert!(tel_clr.specdiff_r_flash.is_none());
         assert!(!tel_clr.decision.plr_corroborated);
+
+        // SplitScreenClr in EqualFluxNeutral (I_50% pre-baseline; dark BaselinePost ignored):
+        // matching polarity passes LiveConsistent, inverted polarity fails PlanarOrCylinderClr.
+        let mut eq_cfg = cfg;
+        eq_cfg.clr.baseline_mode = SplitBaselineMode::EqualFluxNeutral;
+        let mut eq_clr_frames = Vec::new();
+        push_rgb(&mut eq_clr_frames, &fx, run_start, &fx.eq_base_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + 33, &fx.eq_base_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 20, &fx.pos_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 160, &fx.pos_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 193, &fx.pos_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 225, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 365, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 398, &fx.neg_x_rgb);
+        push_rgb(&mut eq_clr_frames, &fx, run_start + b0 + 490, &fx.base_rgb);
+
+        let eq_seq_live = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::SplitScreenClr,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: None,
+            rgb_frames: &eq_clr_frames,
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let tel_eq_live = evaluate_tier2_sequence(&eq_seq_live, &eq_cfg);
+        assert_eq!(tel_eq_live.decision.verdict, Tier2Verdict::LiveConsistent);
+        assert_eq!(tel_eq_live.decision.clr_verdict, CueVerdict::LiveConsistent);
+        assert!(tel_eq_live.clr_partial_corr.is_some());
+        assert!(tel_eq_live.clr_snr.is_some());
+
+        let eq_seq_inv = Tier2ChallengeSequence {
+            polarity: SplitPolarity::NegXFirst,
+            ..eq_seq_live
+        };
+        let tel_eq_inv = evaluate_tier2_sequence(&eq_seq_inv, &eq_cfg);
+        assert_eq!(
+            tel_eq_inv.decision.verdict,
+            Tier2Verdict::DetectedSpoof(Tier2SpoofReason::PlanarOrCylinderClr)
+        );
+        assert_eq!(
+            tel_eq_inv.decision.clr_verdict,
+            CueVerdict::DetectedSpoof(Tier2SpoofReason::PlanarOrCylinderClr)
+        );
 
         // SpecDiffWhite only.
         let mut sd_frames = Vec::new();
@@ -2230,6 +2305,204 @@ mod tests {
             tel_rm.safety_rejection,
             Some(SafetyRejection::ReducedMotionActive)
         );
+
+        // Tighten max_flashes_per_challenge mid-session on a 2-flash UnifiedClrAndSpecDiff
+        // scheduler: must block with InvalidFlashLimit before starting a run.
+        let mut sched_2f = Tier2StimulusScheduler::new(
+            cfg.policy,
+            Tier2ChallengeMode::UnifiedClrAndSpecDiff,
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::UnifiedClrAndSpecDiff),
+        )
+        .expect("valid 2-flash scheduler");
+        let one_flash_cfg = Tier2EvaluationConfig {
+            policy: Tier2SafetyPolicy {
+                enabled: true,
+                max_flashes_per_challenge: 1,
+                ..Tier2SafetyPolicy::default()
+            },
+            ..cfg
+        };
+        let seq_2f = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::UnifiedClrAndSpecDiff,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: None,
+            rgb_frames: &[],
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let tel_flash_cap =
+            evaluate_tier2_sequence_with_scheduler(&seq_2f, &mut sched_2f, &one_flash_cfg);
+        assert_eq!(
+            tel_flash_cap.safety_rejection,
+            Some(SafetyRejection::InvalidFlashLimit)
+        );
+        assert_eq!(
+            tel_flash_cap.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::InvalidFlashLimit
+            ))
+        );
+        assert_eq!(sched_2f.phase(), StimulusPhase::Idle);
+
+        // OpportunisticPlrStep closeout accounting on BOTH non-monotonic NIR-only AND
+        // partial-RGB + NIR hybrid runs: emitted flash, cumulative_active_ms, and cooldown
+        // must always be charged and anchored to the latest NIR timestamp.
+        let plr_mode = Tier2ChallengeMode::OpportunisticPlrStep;
+        let plr_timing = StimulusTimingConfig::default_for_mode(plr_mode);
+        let max_nir_ts = nir_non_mono
+            .iter()
+            .map(|f| f.timestamp_ms)
+            .max()
+            .expect("non-empty nir");
+
+        let mut sched_nm_plr =
+            Tier2StimulusScheduler::new(cfg.policy, plr_mode, plr_timing).expect("valid plr sched");
+        let tel_nm_plr =
+            evaluate_tier2_sequence_with_scheduler(&seq_plr_non_mono, &mut sched_nm_plr, &cfg);
+        assert_eq!(
+            tel_nm_plr.decision.plr_outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::NonMonotonicTimestamps)
+        );
+        assert_eq!(sched_nm_plr.flashes_in_rolling_second(onset + 100), 1);
+        assert!(sched_nm_plr.cumulative_active_ms() > 0);
+        let retry_early_nm = Tier2ChallengeSequence {
+            run_start_ms: max_nir_ts + 500,
+            ..seq_plr_non_mono
+        };
+        let tel_nm_retry =
+            evaluate_tier2_sequence_with_scheduler(&retry_early_nm, &mut sched_nm_plr, &cfg);
+        assert_eq!(
+            tel_nm_retry.safety_rejection,
+            Some(SafetyRejection::CooldownActive)
+        );
+
+        // Partial-RGB + NIR hybrid OpportunisticPlrStep (insufficient RGB steady frames):
+        // abort must still anchor cooldown & charge flash/exposure at max_nir_ts.
+        let mut partial_rgb = Vec::new();
+        push_rgb(&mut partial_rgb, &fx, run_start, &fx.base_rgb);
+        let seq_hybrid_partial = Tier2ChallengeSequence {
+            mode: plr_mode,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: Some(50.0),
+            rgb_frames: &partial_rgb,
+            plr_onset_ms: Some(onset),
+            plr_nir_frames: &nir_with_blink,
+        };
+        let mut sched_hybrid =
+            Tier2StimulusScheduler::new(cfg.policy, plr_mode, plr_timing).expect("valid plr sched");
+        let tel_hybrid =
+            evaluate_tier2_sequence_with_scheduler(&seq_hybrid_partial, &mut sched_hybrid, &cfg);
+        assert_eq!(
+            tel_hybrid.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::TimelineAborted(
+                Tier2AbortReason::InsufficientSteadyFrames
+            ))
+        );
+        assert_eq!(sched_hybrid.flashes_in_rolling_second(onset + 100), 1);
+        assert!(sched_hybrid.cumulative_active_ms() > 0);
+        let hybrid_max_nir = nir_with_blink
+            .iter()
+            .map(|f| f.timestamp_ms)
+            .max()
+            .expect("non-empty nir");
+        let retry_early_hybrid = Tier2ChallengeSequence {
+            run_start_ms: hybrid_max_nir + 500,
+            ..seq_hybrid_partial
+        };
+        let tel_hybrid_retry =
+            evaluate_tier2_sequence_with_scheduler(&retry_early_hybrid, &mut sched_hybrid, &cfg);
+        assert_eq!(
+            tel_hybrid_retry.safety_rejection,
+            Some(SafetyRejection::CooldownActive)
+        );
+
+        // Abstain telemetry omits uncomputed placeholder metrics:
+        // 1) SpecDiff BackgroundUnavailable on valid 478-pt face emits cl=n/a cr=n/a (not mesh_468).
+        let tight_bbox = [2.0_f32, 2.0, fx.width as f32 - 2.0, fx.height as f32 - 2.0];
+        let mut sd_tight = Vec::new();
+        for &(ts, buf) in &[
+            (run_start, &fx.base_rgb),
+            (run_start + 33, &fx.base_rgb),
+            (run_start + b0 + 20, &fx.white_rgb),
+            (run_start + b0 + 160, &fx.white_rgb),
+            (run_start + b0 + 193, &fx.white_rgb),
+            (run_start + b0 + 290, &fx.base_rgb),
+        ] {
+            sd_tight.push(Tier2RgbFrame {
+                timestamp_ms: ts,
+                view: RgbView {
+                    data: buf,
+                    width: fx.width,
+                    height: fx.height,
+                },
+                bbox: tight_bbox,
+                landmarks: &fx.landmarks,
+                pose: fx.pose,
+            });
+        }
+        let seq_sd_nobg = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::SpecDiffWhite,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: None,
+            rgb_frames: &sd_tight,
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let tel_sd_nobg = evaluate_tier2_sequence(&seq_sd_nobg, &cfg);
+        assert_eq!(
+            tel_sd_nobg.decision.specdiff_verdict,
+            CueVerdict::Abstain(Tier2AbstainReason::BackgroundUnavailable)
+        );
+        assert!(tel_sd_nobg.specdiff_r_flash.is_none());
+        assert!(tel_sd_nobg.specdiff_diffuse_corr.is_none());
+        assert!(tel_sd_nobg.specdiff_corneal_left.is_none());
+        assert!(tel_sd_nobg.specdiff_corneal_right.is_none());
+        let nobg_log = format_tier2_telemetry_log(&tel_sd_nobg);
+        assert!(nobg_log.contains("cl=n/a cr=n/a"), "log={nobg_log}");
+
+        // 2) C_LR AmbientTooBright (zero flash modulation) omits partial_corr..outer_excess
+        //    while retaining computed clr_snr.
+        let mut clr_bright = Vec::new();
+        for ts in [
+            run_start,
+            run_start + 33,
+            run_start + b0 + 20,
+            run_start + b0 + 160,
+            run_start + b0 + 193,
+            run_start + b0 + 225,
+            run_start + b0 + 365,
+            run_start + b0 + 398,
+            run_start + b0 + 490,
+        ] {
+            push_rgb(&mut clr_bright, &fx, ts, &fx.base_rgb);
+        }
+        let seq_clr_bright = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::SplitScreenClr,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: None,
+            rgb_frames: &clr_bright,
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let tel_clr_bright = evaluate_tier2_sequence(&seq_clr_bright, &cfg);
+        assert_eq!(
+            tel_clr_bright.decision.clr_verdict,
+            CueVerdict::Abstain(Tier2AbstainReason::AmbientTooBright)
+        );
+        assert!(tel_clr_bright.clr_partial_corr.is_none());
+        assert!(tel_clr_bright.clr_nose_dipole.is_none());
+        assert!(tel_clr_bright.clr_raw_cheek_rev.is_none());
+        assert!(tel_clr_bright.clr_fh_ns_ratio.is_none());
+        assert!(tel_clr_bright.clr_outer_excess.is_none());
+        assert!(tel_clr_bright.clr_snr.is_some());
     }
 
     #[test]

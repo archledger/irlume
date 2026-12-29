@@ -361,6 +361,32 @@ impl LogExposureSmithAe {
         Some((t0, g0, v0))
     }
 
+    /// Re-splits the held `(last_t_act, last_g_act)` only when the current
+    /// motion cap forces a shorter exposure (`last_t_act > t_cap`) or when a
+    /// relaxed cap permits trading elevated gain (`last_g_act > g_min_linear`)
+    /// for a strictly longer exposure. Preserving an already valid actuator
+    /// pair keeps deadband and latch holds idempotent under quantized
+    /// anti-banding ticks.
+    fn resplit_held_actuator(
+        &self,
+        v_prev: f64,
+        t_cap: f64,
+        limits: SensorExposureLimits,
+    ) -> (f64, f64, f64) {
+        if self.last_t_act > t_cap + 1e-12 {
+            Self::split_and_quantize(v_prev, t_cap, limits)
+        } else if self.last_g_act > limits.g_min_linear + 1e-12 {
+            let cand = Self::split_and_quantize(v_prev, t_cap, limits);
+            if cand.0 > self.last_t_act + 1e-12 {
+                cand
+            } else {
+                (self.last_t_act, self.last_g_act, v_prev)
+            }
+        } else {
+            (self.last_t_act, self.last_g_act, v_prev)
+        }
+    }
+
     /// Pushes the post-quantization realized `v_act` into the most-recent-first ring.
     #[inline]
     fn push_ring(&mut self, v_act: f64) {
@@ -626,9 +652,9 @@ impl LogExposureSmithAe {
             };
         }
 
-        // Re-split the held total log-exposure under the current motion cap so
-        // hold branches immediately honor tightening or relaxing `t_cap`.
-        let (t_hold, g_hold, v_hold) = Self::split_and_quantize(v_prev, t_cap, limits);
+        // Re-split the held total log-exposure only when the motion cap
+        // requires tightening or permits trading elevated gain for longer exposure.
+        let (t_hold, g_hold, v_hold) = self.resplit_held_actuator(v_prev, t_cap, limits);
         let hold_actuator_changed =
             (t_hold - self.last_t_act).abs() > 1e-12 || (g_hold - self.last_g_act).abs() > 1e-12;
         let hold_v_changed = (v_hold - v_prev).abs() > 1e-12;
@@ -888,7 +914,7 @@ impl LogExposureSmithAe {
             };
         }
 
-        let (t_hold, g_hold, v_hold) = Self::split_and_quantize(v_prev, t_cap, limits);
+        let (t_hold, g_hold, v_hold) = self.resplit_held_actuator(v_prev, t_cap, limits);
         if e_raw.abs() <= deadband_eff {
             let status = if (v_hold - v_prev).abs() > 1e-12 {
                 AeStatus::Tracking
@@ -1827,6 +1853,62 @@ mod tests {
         assert!(
             cmd_iso.exposure_sec <= 0.005 + 1e-9 && (cmd_iso.gain_linear - 2.0).abs() <= 1e-9,
             "iso-exposure zero-dv step must commit (5 ms, 2x), got {cmd_iso:?}"
+        );
+
+        // 5. Unchanged motion cap with quantized Hz60 anti-banding tick (16.6 ms,
+        // slightly below 2/120 s = 16.667 ms) must preserve 16.6 ms idempotently
+        // in SettledDeadband (never halving to 8.2 ms) in both step() and step_shadow().
+        let ab_cfg = AeControllerConfig {
+            target_linear_luma: 0.25,
+            max_blur_px: 1.5,
+            limits: SensorExposureLimits {
+                t_min_sec: 0.0001,
+                t_max_sec: 0.0333,
+                t_step_sec: 0.0003,
+                g_min_linear: 1.0,
+                g_max_linear: 1.0,
+                g_step_linear: 0.1,
+                t_frame_sec: 0.0333,
+                anti_banding: AntiBanding::Hz60,
+            },
+            ..default_cfg()
+        };
+        let mut ae_ab = LogExposureSmithAe::new(ab_cfg, 0.0166, 1.0).expect("valid Hz60 cfg");
+        let cmd_ab = ae_ab.step(AeMeasurement {
+            roi_linear_median: 0.25,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(0.0),
+        });
+        assert_eq!(cmd_ab.status, AeStatus::SettledDeadband);
+        assert!(
+            (cmd_ab.exposure_sec - 0.0166).abs() <= 1e-12,
+            "unchanged-cap Hz60 deadband hold must preserve 0.0166 s, got {}",
+            cmd_ab.exposure_sec
+        );
+        let cmd_ab_shadow = ae_ab.step_shadow(AeMeasurement {
+            roi_linear_median: 0.25,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(0.0),
+        });
+        assert_eq!(cmd_ab_shadow.status, AeStatus::SettledDeadband);
+        assert!(
+            (cmd_ab_shadow.exposure_sec - 0.0166).abs() <= 1e-12,
+            "unchanged-cap Hz60 shadow hold must preserve 0.0166 s, got {}",
+            cmd_ab_shadow.exposure_sec
+        );
+        // Tightening speed afterward must still enforce the shorter motion cap.
+        let cmd_ab_fast = ae_ab.step(AeMeasurement {
+            roi_linear_median: 0.25,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(300.0),
+        });
+        assert!(
+            cmd_ab_fast.exposure_sec <= 0.005 + 1e-9,
+            "tightened cap must still enforce <= 5 ms, got {}",
+            cmd_ab_fast.exposure_sec
         );
     }
 

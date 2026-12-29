@@ -5610,8 +5610,9 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "- **HW-4 LED Offset Diagnostic Note:** Single-frame `led_offset_err_cm` (`p95 = {}` cm) is reported as diagnostic telemetry rather than a hard HW-4 gate because eyeglasses and working-distance changes introduce wide single-frame LED position scatter even when `delta_r2_quad` separates live vs vinyl at `ROC-AUC = 1.0000`.",
+        "- **HW-4 LED Offset Diagnostic Note:** Single-frame `led_offset_err_cm` (`p95 = {}` cm) is reported as diagnostic telemetry rather than a hard HW-4 gate because eyeglasses and working-distance changes introduce wide single-frame LED position scatter even when `delta_r2_quad` separates live vs vinyl cleanly (campaign phot `ROC-AUC = {}`; 2026-12-28 two-camera dev-set `ROC-AUC = 1.0000`).",
         fmt_opt_f64(report.hw4_led_err_p95_cm, 3),
+        fmt_opt_f64(report.hw3_phot_auc, 4),
     );
     let _ = writeln!(md);
 

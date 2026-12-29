@@ -319,10 +319,16 @@ pub struct LinearLockInResult {
     /// Anchor `Lit` frame linearized normalized radiance (`width * height`).
     pub lit_ref_linear: Vec<f32>,
     /// Demodulated active radiance `Delta L_act` (`width * height`).
+    /// `demodulate_strobe_burst` populates pixels inside the padded `face_bbox`
+    /// ROI and zeroes pixels outside (`valid_mask == 0`).
     pub active_delta_l: Vec<f32>,
     /// Estimated ambient radiance `L_amb` (`width * height`).
+    /// `demodulate_strobe_burst` populates pixels inside the padded `face_bbox`
+    /// ROI and zeroes pixels outside (`valid_mask == 0`).
     pub ambient_l: Vec<f32>,
     /// Per-pixel validity mask (`1` = valid, `0` = invalid/saturated/out-of-bounds).
+    /// `demodulate_strobe_burst` populates pixels inside the padded `face_bbox`
+    /// ROI and leaves pixels outside set to `0`.
     pub valid_mask: Vec<u8>,
     /// Index of the anchor `Lit` frame in the input slice, when selected.
     pub anchor_idx: Option<usize>,
@@ -1173,6 +1179,9 @@ fn run_lk_level(level: LkLevel<'_>) -> Option<(f64, f64)> {
         let (bx_raw, by_raw, sum_gx, sum_gy, sum_r, sum_r2, valid_n) = {
             let Some(plan) = translation_plan(level.w, level.h, (rx1, ry1, rx2, ry2), dx, dy)
             else {
+                if track_r2 {
+                    return None;
+                }
                 break;
             };
             let span = plan.xe - plan.xs;
@@ -3896,7 +3905,6 @@ fn compute_strobe_cov_slope(
     let mut sum_xy = 0.0_f64;
     let mut count = 0usize;
     let lit_med_f32 = lit_med as f32;
-    let spec_f32 = spec_thresh as f32;
     for y in input.roi.1..input.roi.3 {
         let Some(lr) = input.planes.row_in_roi(input.cov_ref_idx, y, input.roi) else {
             return (0.0, 0.0);
@@ -3911,7 +3919,7 @@ fn compute_strobe_cov_slope(
                     row_max = xv;
                 }
             }
-            if row_max <= spec_f32 {
+            if f64::from(row_max) <= spec_thresh {
                 let chunks = span / 8;
                 let main = chunks * 8;
                 let mut vdx = [0.0_f32; 8];
@@ -4354,15 +4362,18 @@ fn demodulate_strobe_burst_scoped(
             .iter()
             .any(|f| f.illumination == BurstIllumination::Lit && f.pixels.contains(&255));
 
-    // Compute compact padded output ROI and aligned source work ROI.
+    // Compute compact padded output ROI (covering FaceMesh MESH_MARGIN = 0.25)
+    // and aligned source work ROI (while LK stays bounded to roi_local).
     let max_shift = MAX_LK_SHIFT_PX.min(MAX_SHIFT_FRAC * f64::from(w.max(h)));
     let (out_roi, work_roi) = match scope {
         DemodScope::PaddedRoi => {
-            let out_pad = if ctx.lut.monotone_non_decreasing {
+            let base_pad = if ctx.lut.monotone_non_decreasing {
                 ROI_OUT_PAD_MONOTONE_PX
             } else {
                 ROI_OUT_PAD_FALLBACK_PX
             };
+            let face_span = (roi.2 - roi.0).max(roi.3 - roi.1);
+            let out_pad = base_pad.max(face_span / 4);
             let or = (
                 roi.0.saturating_sub(out_pad),
                 roi.1.saturating_sub(out_pad),
@@ -4688,6 +4699,8 @@ fn demodulate_strobe_burst_scoped(
                             row_any_invalid |= ok ^ 1;
                             val_dst[col] = ok;
                         }
+                    } else {
+                        row_any_invalid = 1;
                     }
                     if tr.first_is_lit {
                         for col in 0..out_w {
@@ -4802,6 +4815,8 @@ fn demodulate_strobe_burst_scoped(
                         row_any_invalid |= ok ^ 1;
                         val_dst[col] = ok;
                     }
+                } else {
+                    row_any_invalid = 1;
                 }
                 for col in 0..out_w {
                     act_dst[col] = al[col] - ad[col];
@@ -7042,6 +7057,216 @@ mod tests {
                     "near-black dark pixel ({x},{y}) must stay unwarped: got {} expected {expected}",
                     res.ambient_l[i]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn padded_roi_preserves_mesh_margin_forehead_vertex_above_face_bbox() {
+        // 640x400 frame with 200x200 face_bbox: 0.25 MESH_MARGIN extends 50 px
+        // outside face_bbox. Verify an upper-forehead vertex 25 px above face_bbox
+        // (> 8 px) remains valid and matches full-frame demodulation cleanly.
+        let (w, h) = (640u32, 400u32);
+        let bbox = [220.0_f32, 120.0, 420.0, 320.0];
+        let lut = InverseCrfLut::new(
+            InverseCrfModel::PowerGamma { gamma: 2.2 },
+            CodeRange::Full0To255,
+            0.0,
+        );
+        let ctx = StrobeDemodContext {
+            width: w,
+            height: h,
+            face_bbox: bbox,
+            lut,
+            white_level: Some(255),
+            grey16_shift: None,
+            flat_cross_tight_washout: false,
+            metadata_inverted: false,
+            max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+        };
+        let scene = |x: f64, y: f64, is_lit: bool| -> u8 {
+            let tex = 0.14 * (x * 0.08).sin() * (y * 0.07).cos();
+            let amb = 0.08 + 0.02 * (y / 400.0);
+            let act = if is_lit { 0.35 + tex } else { 0.0 };
+            quantize_u8((amb + act).clamp(0.0, 0.90).powf(1.0 / 2.2))
+        };
+        let l0 = make_face_frame(w, h, |x, y| scene(x as f64, y as f64, true));
+        let d1 = make_face_frame(w, h, |x, y| scene(x as f64 - 1.0, y as f64 + 0.5, false));
+        let l2 = make_face_frame(w, h, |x, y| scene(x as f64 - 2.0, y as f64 + 1.0, true));
+        let frames = [
+            frame_input(&l0, BurstIllumination::Lit, 1_000, None, true),
+            frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+            frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+        ];
+        let res_roi = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::PaddedRoi);
+        let res_full = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::FullFrame);
+        assert!(res_roi.quality.abstain_reason.is_none());
+
+        // Vertex 25 px above top of face_bbox (y = 95, x = 320), well inside 0.25*200=50 px margin.
+        let vx = 320usize;
+        let vy = 95usize;
+        let v_idx = vy * w as usize + vx;
+        assert_eq!(
+            res_roi.valid_mask[v_idx], 1,
+            "upper-forehead vertex 25 px above face_bbox must remain valid"
+        );
+        assert!(
+            (res_roi.active_delta_l[v_idx] - res_full.active_delta_l[v_idx]).abs() < 1e-6,
+            "upper-forehead active_delta_l mismatch: roi={} full={}",
+            res_roi.active_delta_l[v_idx],
+            res_full.active_delta_l[v_idx]
+        );
+        assert!(
+            (res_roi.ambient_l[v_idx] - res_full.ambient_l[v_idx]).abs() < 1e-6,
+            "upper-forehead ambient_l mismatch: roi={} full={}",
+            res_roi.ambient_l[v_idx],
+            res_full.ambient_l[v_idx]
+        );
+        // Far corner outside padded ROI remains zeroed with valid_mask == 0.
+        assert_eq!(res_roi.valid_mask[0], 0);
+        assert_eq!(res_roi.active_delta_l[0], 0.0);
+        assert_eq!(res_roi.ambient_l[0], 0.0);
+    }
+
+    #[test]
+    fn run_lk_level_fast_path_fails_closed_when_iter0_has_no_overlap() {
+        let (w, h) = (32usize, 32usize);
+        let mut img = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                img[y * w + x] = 0.5 + 0.25 * ((x as f32 * 0.45).sin() * (y as f32 * 0.35).cos());
+            }
+        }
+        let valid = vec![1u8; w * h];
+        let row_clean = vec![1u8; h];
+        let level = LkLevel {
+            anchor: &img,
+            anchor_valid: &valid,
+            anchor_row_clean: &row_clean,
+            moving: &img,
+            moving_valid: &valid,
+            moving_row_clean: &row_clean,
+            w,
+            h,
+            roi: (4, 4, 28, 28),
+            // Shift completely outside the 32x32 frame so translation_plan returns None on iter 0.
+            init: (40.0, 40.0),
+            max_shift: 8.0,
+            max_iters: LK_MAX_ITERS_FINE,
+            all_valid_finite: true,
+            all_finite: true,
+            precomputed_hessian: None,
+        };
+        assert!(
+            run_lk_level(level).is_none(),
+            "iter-0 out-of-overlap fast path must fail closed to None"
+        );
+    }
+
+    #[test]
+    fn padded_roi_handles_tiny_frames_and_edge_touching_bboxes_under_max_motion() {
+        let lut = InverseCrfLut::new(InverseCrfModel::Linear, CodeRange::Full0To255, 0.0);
+        // 1x1, 3x3, and 4x4 tiny frames must never panic and must match FullFrame
+        // (< MIN_VALID_FACE_PIXELS abstains; 4x4 == 16 pixels demodulates cleanly).
+        for (tw, th) in [(1u32, 1u32), (3u32, 3u32), (4u32, 4u32)] {
+            let lit = vec![140u8; (tw * th) as usize];
+            let dark = vec![40u8; (tw * th) as usize];
+            let ctx = StrobeDemodContext {
+                width: tw,
+                height: th,
+                face_bbox: [0.0, 0.0, tw as f32, th as f32],
+                lut,
+                white_level: Some(255),
+                grey16_shift: None,
+                flat_cross_tight_washout: false,
+                metadata_inverted: false,
+                max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+            };
+            let frames = [
+                frame_input(&lit, BurstIllumination::Lit, 1_000, None, true),
+                frame_input(&dark, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&lit, BurstIllumination::Lit, 33_000, None, false),
+            ];
+            let res_roi = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::PaddedRoi);
+            let res_full = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::FullFrame);
+            assert_eq!(
+                res_roi.quality.abstain_reason,
+                res_full.quality.abstain_reason
+            );
+            assert_eq!(res_roi.valid_mask, res_full.valid_mask);
+            assert_eq!(res_roi.active_delta_l, res_full.active_delta_l);
+            assert_eq!(res_roi.ambient_l, res_full.ambient_l);
+            if (tw * th) as usize >= MIN_VALID_FACE_PIXELS {
+                assert!(res_roi.quality.abstain_reason.is_none());
+            } else {
+                assert_eq!(
+                    res_roi.quality.abstain_reason,
+                    Some(PhotometryAbstainReason::InsufficientValidSupport)
+                );
+            }
+        }
+
+        // Edge-touching bboxes at opposite corners under max +-8 px motion must
+        // clamp cleanly with zero panic and match full-frame inside face_bbox.
+        let (w, h) = (128u32, 128u32);
+        let scene = |x: f64, y: f64, is_lit: bool| -> u8 {
+            let g = 0.25 * (x * 0.14).sin() * (y * 0.11).cos() + 0.15 * ((x + y) * 0.09).cos();
+            let base = if is_lit {
+                0.45 + g * 0.4
+            } else {
+                0.10 + g * 0.08
+            };
+            quantize_u8(base.clamp(0.02, 0.90))
+        };
+        for (bbox, shift_x, shift_y) in [
+            ([0.0_f32, 0.0, 48.0, 48.0], 8.0_f64, 8.0_f64),
+            ([80.0_f32, 80.0, 128.0, 128.0], -8.0_f64, -8.0_f64),
+        ] {
+            let ctx = StrobeDemodContext {
+                width: w,
+                height: h,
+                face_bbox: bbox,
+                lut,
+                white_level: Some(255),
+                grey16_shift: None,
+                flat_cross_tight_washout: false,
+                metadata_inverted: false,
+                max_bracket_span_us: DEFAULT_MAX_BRACKET_SPAN_US,
+            };
+            let l0 = make_face_frame(w, h, |x, y| scene(x as f64, y as f64, true));
+            let d1 = make_face_frame(w, h, |x, y| {
+                scene(x as f64 - 0.5 * shift_x, y as f64 - 0.5 * shift_y, false)
+            });
+            let l2 = make_face_frame(w, h, |x, y| {
+                scene(x as f64 - shift_x, y as f64 - shift_y, true)
+            });
+            let frames = [
+                frame_input(&l0, BurstIllumination::Lit, 1_000, None, true),
+                frame_input(&d1, BurstIllumination::Dark, 17_000, None, false),
+                frame_input(&l2, BurstIllumination::Lit, 33_000, None, false),
+            ];
+            let res_roi = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::PaddedRoi);
+            let res_full = demodulate_strobe_burst_scoped(&frames, &ctx, DemodScope::FullFrame);
+            assert_eq!(
+                res_roi.quality.abstain_reason,
+                res_full.quality.abstain_reason
+            );
+            let (x0, y0, x1, y1) = clamp_bbox_bounds(bbox, w, h).expect("edge bbox");
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * w as usize + x;
+                    assert_eq!(res_roi.valid_mask[i], res_full.valid_mask[i]);
+                    if res_roi.valid_mask[i] != 0 {
+                        assert!(
+                            (res_roi.active_delta_l[i] - res_full.active_delta_l[i]).abs() <= 1e-6,
+                            "edge bbox {bbox:?} active mismatch at ({x},{y})"
+                        );
+                        assert!(
+                            (res_roi.ambient_l[i] - res_full.ambient_l[i]).abs() <= 1e-6,
+                            "edge bbox {bbox:?} ambient mismatch at ({x},{y})"
+                        );
+                    }
+                }
             }
         }
     }

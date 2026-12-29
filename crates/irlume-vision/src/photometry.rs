@@ -998,8 +998,17 @@ fn resolve_skin_ir_coords(
                 if z_cnt == 0 {
                     return Err(MeshPhotometryAbstainReason::InvalidPose);
                 }
+                // Match stereo::evaluate_plane_plus_parallax yaw-foreshortening
+                // normalization (`iod_ir_3d = iod_ir_px / cos(yaw).max(0.70)`)
+                // so beta_relief * iod_ir_3d^2 reconstructs the exact slope.
+                const YAW_COS_FLOOR: f64 = 0.70;
+                let yaw_cos = f64::from(pose.yaw_deg)
+                    .to_radians()
+                    .cos()
+                    .max(YAW_COS_FLOOR);
+                let iod_ir_3d = iod_ir_px / yaw_cos;
                 (
-                    beta_relief * iod_ir_px * iod_ir_px,
+                    beta_relief * iod_ir_3d * iod_ir_3d,
                     epipole_unit_ir[0] / epi_norm,
                     epipole_unit_ir[1] / epi_norm,
                     z_sum / z_cnt as f64,
@@ -3369,5 +3378,78 @@ mod tests {
             inkjet.rho_rel_brow_contrast.expect("inkjet brow") > 2.5,
             "inkjet={inkjet:?}"
         );
+    }
+
+    #[test]
+    fn homography_plus_parallax_restores_yaw_corrected_iod_slope() {
+        let mut pose = make_pose(30.0, 0.0, 0.0, [0.0, 0.0, 48.0]);
+        let iod_ir_px = 60.0_f64;
+        let yaw_cos = 30.0_f64.to_radians().cos().max(0.70);
+        let iod_ir_3d = iod_ir_px / yaw_cos;
+        let target_beta_raw = 0.8_f64; // px per cm of protrusion
+        let beta_relief = target_beta_raw / (iod_ir_3d * iod_ir_3d);
+
+        let mut rgb_mesh = vec![(0.0_f32, 0.0_f32); MESH_MIN_LANDMARKS];
+        for v in &PHOTOMETRY_SKIN_MESH {
+            rgb_mesh[usize::from(v.id)] = (200.0, 200.0);
+        }
+        let id_h = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (coords, uncomp) = resolve_skin_ir_coords(
+            IrSamplingSource::HomographyPlusParallax {
+                rgb_mesh: &rgb_mesh,
+                homography_rgb_to_ir: id_h,
+                beta_relief,
+                iod_ir_px,
+                epipole_unit_ir: [1.0, 0.0],
+            },
+            &pose,
+        )
+        .expect("resolved yawed HomographyPlusParallax");
+        assert!(!uncomp);
+
+        let mut z_sum = 0.0_f64;
+        let mut z_cnt = 0usize;
+        for v in &PHOTOMETRY_SKIN_MESH {
+            if is_coplanar_zone(v.zone) {
+                z_sum += pose.transform_point_cm(v.pos_w).expect("pt")[2];
+                z_cnt += 1;
+            }
+        }
+        let mean_plane_z = z_sum / z_cnt as f64;
+        let mut checked = 0usize;
+        for (c, v) in coords.iter().zip(PHOTOMETRY_SKIN_MESH.iter()) {
+            let (u, _) = c.expect("vertex coord");
+            let dz = -(pose.transform_point_cm(v.pos_w).expect("pt")[2] - mean_plane_z);
+            if dz.abs() > 0.5 {
+                let recovered_slope = (u - 200.0) / dz;
+                assert!(
+                    (recovered_slope - target_beta_raw).abs() < 1e-9,
+                    "yaw=30deg parallax slope mismatch: got {recovered_slope}, expected {target_beta_raw}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+
+        // Sanity-check frontal pose (yaw = 0) recovers the exact same slope too.
+        pose.yaw_deg = 0.0;
+        let beta_relief_0 = target_beta_raw / (iod_ir_px * iod_ir_px);
+        let (coords0, _) = resolve_skin_ir_coords(
+            IrSamplingSource::HomographyPlusParallax {
+                rgb_mesh: &rgb_mesh,
+                homography_rgb_to_ir: id_h,
+                beta_relief: beta_relief_0,
+                iod_ir_px,
+                epipole_unit_ir: [1.0, 0.0],
+            },
+            &pose,
+        )
+        .expect("resolved frontal HomographyPlusParallax");
+        let (u0, _) = coords0[PHOTOMETRY_SKIN_MESH
+            .iter()
+            .position(|v| !is_coplanar_zone(v.zone))
+            .expect("nasal vertex")]
+        .expect("nasal coord");
+        assert!((u0 - 200.0).abs() > 0.1);
     }
 }

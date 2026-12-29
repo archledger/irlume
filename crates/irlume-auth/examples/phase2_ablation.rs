@@ -1598,6 +1598,7 @@ struct RenderedPhotometryScene {
     ir_landmarks: Vec<(f32, f32)>,
     pose: Pose3D,
     min_vertex_spacing_px: f64,
+    patches_disjoint_3x3: bool,
 }
 
 fn near_field_radiance(xc: [f64; 3], nc: [f64; 3], led_cm: [f64; 3], phi: f64) -> f64 {
@@ -1723,11 +1724,19 @@ fn render_photometry_scene(
     }
 
     let mut min_d = f64::INFINITY;
+    let mut patches_disjoint_3x3 = true;
     for i in 0..pts_uv.len() {
+        let cxi = pts_uv[i][0].round() as isize;
+        let cyi = pts_uv[i][1].round() as isize;
         for j in (i + 1)..pts_uv.len() {
             let d = (pts_uv[i][0] - pts_uv[j][0]).hypot(pts_uv[i][1] - pts_uv[j][1]);
             if d < min_d {
                 min_d = d;
+            }
+            let cxj = pts_uv[j][0].round() as isize;
+            let cyj = pts_uv[j][1].round() as isize;
+            if (cxi - cxj).abs().max((cyi - cyj).abs()) < 3 {
+                patches_disjoint_3x3 = false;
             }
         }
     }
@@ -1781,6 +1790,7 @@ fn render_photometry_scene(
         ir_landmarks: lm,
         pose,
         min_vertex_spacing_px: min_d,
+        patches_disjoint_3x3,
     })
 }
 
@@ -1899,7 +1909,7 @@ fn run_gate_photometry(seed: u64, nir_cache: Option<&NirDatasetCache>) -> Value 
                                 m.r2_3d, s.min_vertex_spacing_px
                             );
                         }
-                        if s.min_vertex_spacing_px >= 3.0 {
+                        if s.patches_disjoint_3x3 {
                             disjoint_max_led_err_cm = disjoint_max_led_err_cm.max(e);
                             disjoint_count += 1;
                         }

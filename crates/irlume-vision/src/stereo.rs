@@ -3496,6 +3496,14 @@ fn solve_homography_dlt_weighted(
             -sw * xp,
         ]);
     }
+    if rows.len() < 8 {
+        return None;
+    }
+    // Exactly four correspondences produce an 8x9 homogeneous DLT system; pad
+    // one zero row so the 9-column Householder QR preserves its 1D nullspace.
+    if rows.len() == 8 {
+        rows.push([0.0; 9]);
+    }
     let r_cols = householder_qr_cols_9(&mut rows)?;
     let svd = jacobi_svd::<9>(&r_cols)?;
     let hv = svd.v_cols[8];
@@ -5926,5 +5934,20 @@ mod tests {
             "unexpectedly large final Sampson RMS: {}",
             fit.sampson_rms_px
         );
+    }
+
+    #[test]
+    fn fit_homography_irls_accepts_minimal_four_point_input() {
+        let src = [[0.0, 0.0], [100.0, 0.0], [100.0, 80.0], [0.0, 80.0]];
+        let dst = [[10.0, 20.0], [130.0, 24.0], [126.0, 108.0], [14.0, 102.0]];
+        let w = [1.0, 1.0, 1.0, 1.0];
+        let h = fit_homography_irls(&src, &dst, &w).expect("4-point homography must succeed");
+        for (p, q) in src.iter().zip(&dst) {
+            let proj = project_homog_2d(&h, *p).expect("projected point");
+            assert!(
+                (proj[0] - q[0]).hypot(proj[1] - q[1]) < 1e-6,
+                "4-point homography mismatch: got {proj:?}, expected {q:?}"
+            );
+        }
     }
 }

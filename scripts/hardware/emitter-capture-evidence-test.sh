@@ -288,7 +288,7 @@ exe_sha=$(sha256sum <"/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)
 # overrides one of these is caught before the run rather than after it.
 for wanted in "IRLUME_IR_EMITTER=$model_override" IRLUME_LOG=debug \
     IRLUME_LOG_EMITTER_WRITES=1 IRLUME_DEBUG_IR_FRAMES=1; do
-    if ! tr '\0' '\n' <"/proc/$pid/environ" | grep -Fxq -- "$wanted"; then
+    if ! tr '\0' '\n' <"/proc/$pid/environ" | grep -Fx -- "$wanted" >/dev/null; then
         echo "refusing: irlumed (pid $pid) is not running with $wanted; another drop-in may override it"
         exit 2
     fi

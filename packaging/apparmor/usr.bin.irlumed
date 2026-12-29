@@ -232,9 +232,6 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   # scopes the crash-recovery sweep to irlume's own leaked handles.
   /run/lock/irlume/tpm-raw-conversation rw,
   /run/lock/irlume/.tpm-raw-conversation.tmp-[0-9]*-[0-9]* rw,
-  # Pre-0.11.1 flat-path locks (kept one release so a still-running old
-  # binary stays confined during an upgrade's restart window).
-  /run/lock/irlume-emitter-*.lock rwk,
 
   # The per-stream emitter bookkeeping lock is a flock too, and it lives
   # under the state dir, whose ** rule grants rw WITHOUT the flock 'k'
@@ -297,11 +294,9 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   /home/*/.local/share/keyrings/login.keyring r,
   /home/*/.local/share/keyrings/login.keyring.migrated r,
   /home/*/.local/share/keyrings/v1/ r,
-  # Retry accounting verifies its fixed ancestors, reads the boot identity,
-  # and flocks the private directory inode before publishing account records.
-  / r,
-  /var/ r,
-  /var/lib/ r,
+  # Retry accounting verifies its fixed ancestors (/, /var/, /var/lib/ granted
+  # above), reads the boot identity, and flocks the private directory inode
+  # before publishing account records.
   /proc/sys/kernel/random/boot_id r,
   /var/lib/irlume/retry/ rwk,
   # Per-account operation locks serialize face requests and retry recovery;
@@ -351,6 +346,9 @@ profile irlumed /usr/bin/irlumed flags=(attach_disconnected) {
   /proc/[0-9]*/status r,
   # Inspect open descriptor flags/metadata on the daemon's own descriptors.
   owner @{PROC}/@{pid}/fdinfo/[0-9]* r,
+  # Detect single-UID unprivileged user namespaces when checking file ownership
+  # (platform.rs, trusted_lib.rs, kwallet.rs, fingerprint, pamwire.rs).
+  owner @{PROC}/@{pid}/uid_map r,
   # NETLINK_SOCK_DIAG listener verification at socket-activated startup.
   network netlink raw,
   /run/dbus/system_bus_socket rw,

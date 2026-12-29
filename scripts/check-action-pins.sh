@@ -57,7 +57,7 @@ while IFS= read -r line; do
     ./*) continue ;;
   esac
   # Everything else must be owner/repo(/path)@<40-hex-sha>.
-  if ! printf '%s' "$ref" | grep -Eq '@[0-9a-f]{40}$'; then
+  if ! printf '%s' "$ref" | grep -E '@[0-9a-f]{40}$' >/dev/null; then
     echo "NOT SHA-PINNED: $file -> $ref"
     fail=1
   fi

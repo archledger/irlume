@@ -298,6 +298,8 @@ fn compute_bezel_step_ratio(
     h: usize,
     bbox: [f64; 4],
 ) -> f64 {
+    const CANONICAL_BEZEL_FACE_SPAN_PX: f64 = 80.0;
+
     if w < 3 || h < 3 {
         return 0.0;
     }
@@ -314,21 +316,33 @@ fn compute_bezel_step_ratio(
 
     let wf_m1 = (w - 1) as f64;
     let hf_m1 = (h - 1) as f64;
-    let outer_hx0 = (cx - HALO_OUTER_HALF_SCALE * bw).floor().clamp(1.0, wf_m1) as usize;
-    let outer_hx1 = (cx + HALO_OUTER_HALF_SCALE * bw).ceil().clamp(1.0, wf_m1) as usize;
-    let outer_hy0 = (cy - HALO_OUTER_HALF_SCALE * bh).floor().clamp(1.0, hf_m1) as usize;
-    let outer_hy1 = (cy + HALO_OUTER_HALF_SCALE * bh).ceil().clamp(1.0, hf_m1) as usize;
+    let outer_hx0_f = (cx - HALO_OUTER_HALF_SCALE * bw).clamp(1.0, wf_m1);
+    let outer_hx1_f = (cx + HALO_OUTER_HALF_SCALE * bw).clamp(1.0, wf_m1);
+    let outer_hy0_f = (cy - HALO_OUTER_HALF_SCALE * bh).clamp(1.0, hf_m1);
+    let outer_hy1_f = (cy + HALO_OUTER_HALF_SCALE * bh).clamp(1.0, hf_m1);
+    let outer_hx0 = outer_hx0_f.floor() as usize;
+    let outer_hx1 = outer_hx1_f.ceil() as usize;
+    let outer_hy0 = outer_hy0_f.floor() as usize;
+    let outer_hy1 = outer_hy1_f.ceil() as usize;
 
     // Face interior core (12.5% H / 10% V inset, fallback to 1 px inset inside ir_bbox).
-    let mut int_x0 = (bx0 + 0.125 * bw).floor().clamp(1.0, wf_m1) as usize;
-    let mut int_x1 = (bx1 - 0.125 * bw).ceil().clamp(1.0, wf_m1) as usize;
-    let mut int_y0 = (by0 + 0.10 * bh).floor().clamp(1.0, hf_m1) as usize;
-    let mut int_y1 = (by1 - 0.10 * bh).ceil().clamp(1.0, hf_m1) as usize;
+    let mut int_x0_f = (bx0 + 0.125 * bw).clamp(1.0, wf_m1);
+    let mut int_x1_f = (bx1 - 0.125 * bw).clamp(1.0, wf_m1);
+    let mut int_y0_f = (by0 + 0.10 * bh).clamp(1.0, hf_m1);
+    let mut int_y1_f = (by1 - 0.10 * bh).clamp(1.0, hf_m1);
+    let mut int_x0 = int_x0_f.floor() as usize;
+    let mut int_x1 = int_x1_f.ceil() as usize;
+    let mut int_y0 = int_y0_f.floor() as usize;
+    let mut int_y1 = int_y1_f.ceil() as usize;
     if int_x1 <= int_x0 || int_y1 <= int_y0 {
-        int_x0 = bx0.floor().clamp(1.0, wf_m1) as usize;
-        int_x1 = bx1.ceil().clamp(1.0, wf_m1) as usize;
-        int_y0 = by0.floor().clamp(1.0, hf_m1) as usize;
-        int_y1 = by1.ceil().clamp(1.0, hf_m1) as usize;
+        int_x0_f = bx0.clamp(1.0, wf_m1);
+        int_x1_f = bx1.clamp(1.0, wf_m1);
+        int_y0_f = by0.clamp(1.0, hf_m1);
+        int_y1_f = by1.clamp(1.0, hf_m1);
+        int_x0 = int_x0_f.floor() as usize;
+        int_x1 = int_x1_f.ceil() as usize;
+        int_y0 = int_y0_f.floor() as usize;
+        int_y1 = int_y1_f.ceil() as usize;
     }
 
     let win_x0 = outer_hx0.min(int_x0).saturating_sub(1);
@@ -341,32 +355,114 @@ fn compute_bezel_step_ratio(
         return 0.0;
     }
 
-    let mut roi_img = Vec::with_capacity(win_w * win_h);
-    let mut roi_valid = Vec::with_capacity(win_w * win_h);
-    for y in win_y0..win_y1 {
-        let row = y * w;
-        for x in win_x0..win_x1 {
-            let idx = row + x;
-            let val = ambient_l[idx];
-            roi_img.push(val);
-            roi_valid.push(valid_mask[idx] != 0 && val.is_finite());
-        }
-    }
+    // Normalize larger face ROIs to a fixed canonical face span (80 px) so a
+    // ~2 px Sobel bezel step keeps a scale-invariant area fraction inside the
+    // halo rather than shrinking below the P90 quantile at high resolutions.
+    let face_span = bw.max(bh);
+    let (roi_img, roi_valid, roi_w, roi_h, scale_x, scale_y) =
+        if face_span > CANONICAL_BEZEL_FACE_SPAN_PX {
+            let s = CANONICAL_BEZEL_FACE_SPAN_PX / face_span;
+            let out_w = ((win_w as f64) * s).round().max(3.0) as usize;
+            let out_h = ((win_h as f64) * s).round().max(3.0) as usize;
+            let mut img = Vec::with_capacity(out_w * out_h);
+            let mut vld = Vec::with_capacity(out_w * out_h);
+            let inv_sx = (win_w as f64) / (out_w as f64);
+            let inv_sy = (win_h as f64) / (out_h as f64);
+            let max_lx = (win_w - 1) as f64;
+            let max_ly = (win_h - 1) as f64;
+            for oy in 0..out_h {
+                let sy = (((oy as f64) + 0.5) * inv_sy - 0.5).clamp(0.0, max_ly);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(win_h - 1);
+                let fy = sy - (y0 as f64);
+                let wy0 = 1.0 - fy;
+                let wy1 = fy;
+                let row0 = (win_y0 + y0) * w;
+                let row1 = (win_y0 + y1) * w;
+                for ox in 0..out_w {
+                    let sx = (((ox as f64) + 0.5) * inv_sx - 0.5).clamp(0.0, max_lx);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(win_w - 1);
+                    let fx = sx - (x0 as f64);
+                    let wx0 = 1.0 - fx;
+                    let wx1 = fx;
+                    let coords = [
+                        (row0 + win_x0 + x0, wx0 * wy0),
+                        (row0 + win_x0 + x1, wx1 * wy0),
+                        (row1 + win_x0 + x0, wx0 * wy1),
+                        (row1 + win_x0 + x1, wx1 * wy1),
+                    ];
+                    let mut sum = 0.0_f64;
+                    let mut ok = true;
+                    for &(idx, wt) in &coords {
+                        if wt > 0.0 {
+                            let val = ambient_l[idx];
+                            if valid_mask[idx] == 0 || !val.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                            sum += wt * f64::from(val);
+                        }
+                    }
+                    if ok && sum.is_finite() {
+                        img.push(sum as f32);
+                        vld.push(true);
+                    } else {
+                        img.push(0.0);
+                        vld.push(false);
+                    }
+                }
+            }
+            (
+                img,
+                vld,
+                out_w,
+                out_h,
+                (out_w as f64) / (win_w as f64),
+                (out_h as f64) / (win_h as f64),
+            )
+        } else {
+            let mut img = Vec::with_capacity(win_w * win_h);
+            let mut vld = Vec::with_capacity(win_w * win_h);
+            for y in win_y0..win_y1 {
+                let row = y * w;
+                for x in win_x0..win_x1 {
+                    let idx = row + x;
+                    let val = ambient_l[idx];
+                    img.push(val);
+                    vld.push(valid_mask[idx] != 0 && val.is_finite());
+                }
+            }
+            (img, vld, win_w, win_h, 1.0, 1.0)
+        };
 
-    let (grad, g_valid, _) = compute_sobel_roi_f32(&roi_img, &roi_valid, win_w, win_h);
+    let (grad, g_valid, _) = compute_sobel_roi_f32(&roi_img, &roi_valid, roi_w, roi_h);
+
+    let map_x = |x: f64| -> f64 { (x - (win_x0 as f64)) * scale_x };
+    let map_y = |y: f64| -> f64 { (y - (win_y0 as f64)) * scale_y };
+    let roi_wf_m1 = (roi_w - 1) as f64;
+    let roi_hf_m1 = (roi_h - 1) as f64;
+
+    let s_inner_hx0 = map_x(inner_hx0);
+    let s_inner_hx1 = map_x(inner_hx1);
+    let s_inner_hy0 = map_y(inner_hy0);
+    let s_inner_hy1 = map_y(inner_hy1);
+    let s_outer_hx0 = map_x(outer_hx0_f).floor().clamp(1.0, roi_wf_m1) as usize;
+    let s_outer_hx1 = map_x(outer_hx1_f).ceil().clamp(1.0, roi_wf_m1) as usize;
+    let s_outer_hy0 = map_y(outer_hy0_f).floor().clamp(1.0, roi_hf_m1) as usize;
+    let s_outer_hy1 = map_y(outer_hy1_f).ceil().clamp(1.0, roi_hf_m1) as usize;
 
     let mut halo_mags_sq = Vec::new();
-    for y in outer_hy0..outer_hy1 {
-        let ly = y - win_y0;
-        let py = (y as f64) + 0.5;
-        let row = ly * win_w;
-        for x in outer_hx0..outer_hx1 {
-            let px = (x as f64) + 0.5;
-            let in_halo = px < inner_hx0 || px > inner_hx1 || py < inner_hy0 || py > inner_hy1;
+    for ly in s_outer_hy0..s_outer_hy1 {
+        let py = (ly as f64) + 0.5;
+        let row = ly * roi_w;
+        for lx in s_outer_hx0..s_outer_hx1 {
+            let px = (lx as f64) + 0.5;
+            let in_halo =
+                px < s_inner_hx0 || px > s_inner_hx1 || py < s_inner_hy0 || py > s_inner_hy1;
             if !in_halo {
                 continue;
             }
-            let lx = x - win_x0;
             let idx = row + lx;
             if g_valid[idx] {
                 let g = grad[idx];
@@ -378,12 +474,14 @@ fn compute_bezel_step_ratio(
         return 0.0;
     }
 
+    let s_int_x0 = map_x(int_x0_f).floor().clamp(1.0, roi_wf_m1) as usize;
+    let s_int_x1 = map_x(int_x1_f).ceil().clamp(1.0, roi_wf_m1) as usize;
+    let s_int_y0 = map_y(int_y0_f).floor().clamp(1.0, roi_hf_m1) as usize;
+    let s_int_y1 = map_y(int_y1_f).ceil().clamp(1.0, roi_hf_m1) as usize;
     let mut int_mags = Vec::new();
-    for y in int_y0..int_y1 {
-        let ly = y - win_y0;
-        let row = ly * win_w;
-        for x in int_x0..int_x1 {
-            let lx = x - win_x0;
+    for ly in s_int_y0..s_int_y1 {
+        let row = ly * roi_w;
+        for lx in s_int_x0..s_int_x1 {
             let idx = row + lx;
             if g_valid[idx] {
                 let g = grad[idx];
@@ -1087,6 +1185,44 @@ mod tests {
             rep_bezel.bezel_step_ratio >= 2.2,
             "expected bezel_step_ratio >= 2.2, got {}",
             rep_bezel.bezel_step_ratio
+        );
+
+        // Scenario 4b: Doubled spatial scale (160 px face box on 400x400 frame) must
+        // preserve bezel detection via canonical halo scale normalization.
+        let (w2, h2) = (400u32, 400u32);
+        let (w2u, h2u) = (w2 as usize, h2 as usize);
+        let bbox2 = [120.0_f32, 120.0_f32, 280.0_f32, 280.0_f32];
+        let mut amb_bezel2 = vec![0.02_f32; w2u * h2u];
+        let act_bezel2 = vec![0.01_f32; w2u * h2u];
+        for y in 96..304 {
+            for x in 96..304 {
+                let u = (x - 96) as f32 / 208.0;
+                amb_bezel2[y * w2u + x] = 0.36 + 0.02 * (u - 0.5);
+            }
+        }
+        let rad_bezel2 = make_rad_fixture(RadFixtureSpec {
+            w: w2,
+            h: h2,
+            ambient_l: amb_bezel2,
+            active_delta_l: act_bezel2,
+            ambient_median: 0.36,
+            active_median: 0.01,
+            eta: 0.028,
+            emva_snr_est: 1.2,
+            strobe_cov_slope: 0.02,
+            emissive_display_anomaly: true,
+            abstain_reason: None,
+        });
+        let rep_bezel2 = evaluate_tightened_emitter_off_guard(&rad_bezel2, &bbox2, None, None);
+        assert_eq!(
+            rep_bezel2.verdict,
+            EmitterOffVerdict::DetectedEmissiveDisplay,
+            "doubled 160px bezel fixture must remain DetectedEmissiveDisplay: {rep_bezel2:?}"
+        );
+        assert!(
+            rep_bezel2.bezel_step_ratio >= 2.2,
+            "expected scale-normalized bezel_step_ratio >= 2.2, got {}",
+            rep_bezel2.bezel_step_ratio
         );
 
         // Scenario 5: Glass-glare 850 nm OLED spoof -> DetectedGlassReflectionSpoof.

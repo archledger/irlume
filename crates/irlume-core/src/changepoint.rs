@@ -686,6 +686,54 @@ impl DsmBocd1D {
 
         Some((p_lag1, p_short, confirmed))
     }
+
+    /// Conditional posterior mean shift `E[theta_tilde | L_t in start..end]`
+    /// relative to the anchored baseline `c_base`, using log-sum-exp weight
+    /// normalization so extreme shifts never underflow.
+    fn posterior_mean_shift_range(&self, start: usize, end: usize) -> f64 {
+        let hi = end.min(self.active_len);
+        if start >= hi {
+            return 0.0;
+        }
+        let mut max_lw = f64::NEG_INFINITY;
+        for slot in start..hi {
+            if self.precisions[slot] > 0.0 && self.log_weights[slot].is_finite() {
+                max_lw = max_lw.max(self.log_weights[slot]);
+            }
+        }
+        if !max_lw.is_finite() {
+            return 0.0;
+        }
+        let mut w_sum = 0.0_f64;
+        let mut m_sum = 0.0_f64;
+        for slot in start..hi {
+            if self.precisions[slot] > 0.0 && self.log_weights[slot].is_finite() {
+                let w = (self.log_weights[slot] - max_lw).exp();
+                let mean = self.nat_means[slot] / self.precisions[slot];
+                if w.is_finite() && mean.is_finite() {
+                    w_sum += w;
+                    m_sum += w * mean;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            m_sum / w_sum
+        } else {
+            0.0
+        }
+    }
+
+    /// Posterior-weighted mean shift of the short post-changepoint runs
+    /// (`L_t in {1, 2}`) relative to the anchored baseline `c_base`.
+    fn short_run_posterior_mean_shift(&self) -> f64 {
+        self.posterior_mean_shift_range(1, 3)
+    }
+
+    /// Posterior-weighted mean shift of the pre-changepoint long runs
+    /// (`L_t >= 3`) relative to the anchored baseline `c_base`.
+    fn long_run_posterior_mean_shift(&self) -> f64 {
+        self.posterior_mean_shift_range(3, self.active_len)
+    }
 }
 
 /// Per-frame multi-channel residual observation fed into [`SwapChangePointGuard::observe`].
@@ -944,7 +992,15 @@ impl SwapChangePointGuard {
                 if p_lag1 > max_bocd_lag1_prob {
                     max_bocd_lag1_prob = p_lag1;
                 }
-                if b_alarm {
+                // Gate two-sided BOCD confirmations on positive degradation
+                // direction: worse than calibrated baseline (`z > 0`), upward
+                // relative to the session anchor (`short_shift > 0`), and
+                // strictly higher than the pre-changepoint long-run posterior
+                // mean (`short_shift > long_shift`) so both direct benign live
+                // improvements and multi-step up-then-down recoveries stay quiet.
+                let short_shift = next_bocd[c].short_run_posterior_mean_shift();
+                let long_shift = next_bocd[c].long_run_posterior_mean_shift();
+                if b_alarm && z > 0.0 && short_shift > 0.0 && short_shift > long_shift {
                     bocd_alarm_mask |= 1u8 << c;
                 }
             }
@@ -1567,9 +1623,9 @@ mod tests {
             assert_eq!(cfm.bocd_alarm_mask & (1u8 << ch), 1u8 << ch, "ch={ch}");
         }
 
-        // Spoof-then-live reversal regression: anchored Ch0 shifts strongly positive while
-        // two-sided DsmBocd1D also catches downward recovery on Ch1 (NGF 0.65 -> 0.90) and
-        // Ch3 (strobe slope 0.55 -> 0.95).
+        // Spoof-then-live identity reversal regression: anchored Ch0 shifts strongly positive
+        // (confirming via both CUSUM and BOCD), while benign downward quality recoveries on
+        // Ch1 (NGF 0.65 -> 0.90) and Ch3 (strobe slope 0.55 -> 0.95) do not trip BOCD bits.
         guard.reset();
         let spoof_anchor_obs = SwapObservation {
             pose_comp_anchor_id_dev: Some(0.04),
@@ -1593,11 +1649,11 @@ mod tests {
         assert_eq!(rev_cfm.alert, SwapAlert::ConfirmedSwapResetRequired);
         assert_eq!(rev_cfm.cusum_alarm_mask & 0b0001, 0b0001);
         assert_eq!(rev_cfm.bocd_alarm_mask & 0b0001, 0b0001);
-        assert_eq!(rev_cfm.bocd_alarm_mask & 0b0010, 0b0010);
-        assert_eq!(rev_cfm.bocd_alarm_mask & 0b1000, 0b1000);
+        assert_eq!(rev_cfm.bocd_alarm_mask & 0b0010, 0);
+        assert_eq!(rev_cfm.bocd_alarm_mask & 0b1000, 0);
 
-        // Single-channel downward recovery (Ch1 NGF 0.65 -> 0.90 alone) is still flagged by
-        // two-sided DsmBocd1D as SuspectedSingleChannel.
+        // Single-channel downward quality recovery (Ch1 NGF 0.65 -> 0.90 alone) stays
+        // Stationary under the directional BOCD degradation gate.
         guard.reset();
         let ch1_spoof = SwapObservation {
             pose_comp_anchor_id_dev: None,
@@ -1618,8 +1674,8 @@ mod tests {
         }
         let _ = guard.observe(ch1_live);
         let ch1_rev = guard.observe(ch1_live);
-        assert_eq!(ch1_rev.alert, SwapAlert::SuspectedSingleChannel);
-        assert_eq!(ch1_rev.bocd_alarm_mask, 0b0010);
+        assert_eq!(ch1_rev.alert, SwapAlert::Stationary);
+        assert_eq!(ch1_rev.bocd_alarm_mask, 0);
     }
 
     #[test]
@@ -1784,5 +1840,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn swap_guard_ignores_downward_bocd_improvements_while_catching_upward_degradations() {
+        let mut guard = SwapChangePointGuard::default_calibrated();
+        let baseline = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.78),
+            tracker_mahalanobis_sq: Some(1.596 * 1.596),
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..4 {
+            let out = guard.observe(baseline);
+            assert_eq!(out.alert, SwapAlert::Stationary);
+        }
+
+        // Benign live quality improvement (NGF rises 0.78 -> 0.98, d_M^2 drops to 0.0)
+        // must NOT trigger BOCD swap alarms or ConfirmedSwapResetRequired.
+        let improved = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.98),
+            tracker_mahalanobis_sq: Some(0.0),
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..3 {
+            let out = guard.observe(improved);
+            assert_eq!(
+                out.bocd_alarm_mask, 0,
+                "benign quality improvement must not set bocd_alarm_mask: {out:?}"
+            );
+            assert_eq!(out.cusum_alarm_mask, 0);
+            assert_eq!(out.alert, SwapAlert::Stationary);
+        }
+
+        // Elevated slightly noisy baseline improving toward nominal must likewise stay quiet.
+        let mut guard2 = SwapChangePointGuard::default_calibrated();
+        let noisy = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.72),              // z = +1.0
+            tracker_mahalanobis_sq: Some(2.269 * 2.269), // z = +1.0
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..4 {
+            let _ = guard2.observe(noisy);
+        }
+        let calmer = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.774), // z = +0.1 (improved toward nominal)
+            tracker_mahalanobis_sq: Some(1.663 * 1.663), // z = +0.1
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..3 {
+            let out = guard2.observe(calmer);
+            assert_eq!(
+                out.bocd_alarm_mask, 0,
+                "improvement from noisy baseline toward nominal must not fire BOCD alarm: {out:?}"
+            );
+        }
+
+        // Multi-step up-then-down recovery (z: 0.0 -> +3.5 for several frames -> +0.5):
+        // even though z=+0.5 > 0 and short_shift > 0 relative to mu0=0, short_shift < long_shift
+        // so the improving step back down to +0.5 must NOT fire a BOCD alarm.
+        let mut guard_rec = SwapChangePointGuard::default_calibrated();
+        let z0_obs = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.78), // z = 0.0
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        let z35_obs = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.78 - 3.5 * 0.06), // z = +3.5
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        let z05_obs = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.78 - 0.5 * 0.06), // z = +0.5 (recovery!)
+            tracker_mahalanobis_sq: None,
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        for _ in 0..3 {
+            let _ = guard_rec.observe(z0_obs);
+        }
+        let mut degraded_bocd = false;
+        for _ in 0..5 {
+            if (guard_rec.observe(z35_obs).bocd_alarm_mask & 0b0010) != 0 {
+                degraded_bocd = true;
+            }
+        }
+        assert!(degraded_bocd, "upward 0 -> +3.5 step must fire BOCD");
+        for _ in 0..3 {
+            let out = guard_rec.observe(z05_obs);
+            assert_eq!(
+                out.bocd_alarm_mask & 0b0010,
+                0,
+                "multi-step recovery +3.5 -> +0.5 must NOT fire BOCD alarm: {out:?}"
+            );
+        }
+
+        // Genuine upward degradation (NGF collapses, Mahalanobis jumps) must confirm swap.
+        let mut guard3 = SwapChangePointGuard::default_calibrated();
+        for _ in 0..4 {
+            let _ = guard3.observe(baseline);
+        }
+        let swap = SwapObservation {
+            pose_comp_anchor_id_dev: None,
+            cross_spectral_ngf: Some(0.42),
+            tracker_mahalanobis_sq: Some(25.0),
+            tracker_swap_reset: false,
+            strobe_cov_slope: None,
+        };
+        let mut confirmed = false;
+        for _ in 0..3 {
+            let out = guard3.observe(swap);
+            if out.alert == SwapAlert::ConfirmedSwapResetRequired && out.bocd_alarm_mask != 0 {
+                confirmed = true;
+            }
+        }
+        assert!(
+            confirmed,
+            "genuine upward swap degradation must still confirm via BOCD + CUSUM"
+        );
     }
 }

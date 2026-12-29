@@ -244,6 +244,47 @@ fn evenly_spaced_indices(len: usize, cap: usize) -> Vec<usize> {
     (0..cap).map(|i| i * (len - 1) / (cap - 1)).collect()
 }
 
+/// Distribute `total_cap` across buckets using balanced water-filling so the
+/// allocated sum never exceeds `total_cap` (and each bucket stays `<= len`).
+fn allocate_bucket_caps(total_cap: usize, bucket_lens: &[usize]) -> Vec<usize> {
+    if bucket_lens.is_empty() || total_cap == 0 {
+        return vec![0; bucket_lens.len()];
+    }
+    if total_cap == usize::MAX {
+        return bucket_lens.to_vec();
+    }
+    let mut alloc = vec![0usize; bucket_lens.len()];
+    let mut remaining = total_cap;
+    while remaining > 0 {
+        let active = alloc
+            .iter()
+            .zip(bucket_lens.iter())
+            .filter(|(&a, &cap)| a < cap)
+            .count();
+        if active == 0 {
+            break;
+        }
+        let base = remaining / active;
+        let mut extra = remaining % active;
+        let mut granted = 0usize;
+        for (a, &cap) in alloc.iter_mut().zip(bucket_lens.iter()) {
+            if *a >= cap {
+                continue;
+            }
+            let want = base + usize::from(extra > 0);
+            extra = extra.saturating_sub(1);
+            let add = want.min(cap - *a);
+            *a += add;
+            granted += add;
+        }
+        if granted == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(granted);
+    }
+    alloc
+}
+
 fn linear_to_srgb_u8(c: f64) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
@@ -1318,29 +1359,20 @@ fn eval_oulu_npu_forensics(
         }
     }
 
-    let live_cap = if max_samples == usize::MAX {
-        usize::MAX
-    } else {
-        (max_samples / 2).max(16)
-    };
-    let spoof_cap = if max_samples == usize::MAX {
-        usize::MAX
-    } else {
-        max_samples.saturating_sub(live_cap).max(16)
-    };
+    let total_spoof: usize = spoof_by_pai.values().map(Vec::len).sum();
+    let class_caps = allocate_bucket_caps(max_samples, &[live_items.len(), total_spoof]);
+    let live_cap = class_caps[0];
+    let spoof_cap = class_caps[1];
 
     let mut chosen: Vec<(bool, u32, &'static str, PathBuf)> = Vec::new();
     for idx in evenly_spaced_indices(live_items.len(), live_cap) {
         let (user, kind, ref p) = live_items[idx];
         chosen.push((false, user, kind, p.clone()));
     }
-    let n_pais = spoof_by_pai.len().max(1);
-    let per_pai = if spoof_cap == usize::MAX {
-        usize::MAX
-    } else {
-        (spoof_cap / n_pais).max(4)
-    };
-    for (_, bucket) in spoof_by_pai {
+    let spoof_buckets: Vec<_> = spoof_by_pai.into_values().collect();
+    let spoof_lens: Vec<usize> = spoof_buckets.iter().map(Vec::len).collect();
+    let pai_caps = allocate_bucket_caps(spoof_cap, &spoof_lens);
+    for (bucket, per_pai) in spoof_buckets.into_iter().zip(pai_caps.into_iter()) {
         for idx in evenly_spaced_indices(bucket.len(), per_pai) {
             let (user, kind, ref p) = bucket[idx];
             chosen.push((true, user, kind, p.clone()));
@@ -1432,6 +1464,9 @@ fn eval_casia_fasd_forensics(
         };
 
     let stratify = |items: Vec<(String, PathBuf)>, cap: usize| -> Vec<(String, PathBuf)> {
+        if cap == 0 {
+            return Vec::new();
+        }
         if items.len() <= cap {
             return items;
         }
@@ -1439,28 +1474,35 @@ fn eval_casia_fasd_forensics(
         for (vt, p) in items {
             by_type.entry(vt).or_default().push(p);
         }
-        let n_types = by_type.len().max(1);
-        let per_type = (cap / n_types).max(1);
-        let mut chosen = Vec::new();
-        for (vt, bucket) in by_type {
+        let type_entries: Vec<(String, Vec<PathBuf>)> = by_type.into_iter().collect();
+        let type_lens: Vec<usize> = type_entries.iter().map(|(_, b)| b.len()).collect();
+        let type_caps = allocate_bucket_caps(cap, &type_lens);
+        let mut chosen = Vec::with_capacity(cap);
+        for ((vt, bucket), per_type) in type_entries.into_iter().zip(type_caps.into_iter()) {
             for idx in evenly_spaced_indices(bucket.len(), per_type) {
-                if chosen.len() < cap {
-                    chosen.push((vt.clone(), bucket[idx].clone()));
-                }
+                chosen.push((vt.clone(), bucket[idx].clone()));
             }
         }
         chosen
     };
 
-    let per_quad = if max_samples == usize::MAX {
-        usize::MAX
-    } else {
-        (max_samples / 4).max(16)
-    };
-    let train_live = stratify(collect_mid_frames("train", "live", true)?, per_quad);
-    let train_spoof = stratify(collect_mid_frames("train", "spoof", false)?, per_quad);
-    let test_live = stratify(collect_mid_frames("test", "live", false)?, per_quad);
-    let test_spoof = stratify(collect_mid_frames("test", "spoof", false)?, per_quad);
+    let train_live_all = collect_mid_frames("train", "live", true)?;
+    let train_spoof_all = collect_mid_frames("train", "spoof", false)?;
+    let test_live_all = collect_mid_frames("test", "live", false)?;
+    let test_spoof_all = collect_mid_frames("test", "spoof", false)?;
+    let quad_caps = allocate_bucket_caps(
+        max_samples,
+        &[
+            train_live_all.len(),
+            train_spoof_all.len(),
+            test_live_all.len(),
+            test_spoof_all.len(),
+        ],
+    );
+    let train_live = stratify(train_live_all, quad_caps[0]);
+    let train_spoof = stratify(train_spoof_all, quad_caps[1]);
+    let test_live = stratify(test_live_all, quad_caps[2]);
+    let test_spoof = stratify(test_spoof_all, quad_caps[3]);
 
     let mut chosen: Vec<(bool, bool, String, PathBuf)> = Vec::new();
     for (vt, p) in train_live {
@@ -2315,17 +2357,24 @@ fn render_synthetic_sh_scene(
         light_dir_viewer[2] / llen,
     ];
 
-    let mut mesh_landmarks = vec![(160.0_f32, 120.0_f32); MESH_MIN_LM];
+    const SYNTH_OFIQ_FACE_OVAL: [usize; 36] = [
+        10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377,
+        152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+    ];
+
+    let center_2d = project_mesh_pt(&intr, &pose, [0.0, 0.0, -5.0]);
+    let mut mesh_landmarks = vec![center_2d; MESH_MIN_LM];
     let mut skin_pts_2d = Vec::with_capacity(PHOTOMETRY_SKIN_MESH.len());
     let mut skin_normals_v = Vec::with_capacity(PHOTOMETRY_SKIN_MESH.len());
 
-    // Populate face-oval vertices on an ellipse around the face so OFIQ_FACE_OVAL rasterizes cleanly.
-    for (idx, pt) in mesh_landmarks.iter_mut().enumerate() {
-        let ang = (idx as f64 / MESH_MIN_LM as f64) * std::f64::consts::TAU;
-        *pt = (
-            (160.0 + 55.0 * ang.cos()) as f32,
-            (120.0 + 70.0 * ang.sin()) as f32,
-        );
+    // Populate the 36 canonical MediaPipe face-oval vertices in polygon order
+    // so OFIQ_FACE_OVAL rasterizes a convex face ellipse instead of a star polygon.
+    for (i, &vid) in SYNTH_OFIQ_FACE_OVAL.iter().enumerate() {
+        let ang = (i as f64) * std::f64::consts::TAU / (SYNTH_OFIQ_FACE_OVAL.len() as f64);
+        let x_w = 7.4 * ang.sin();
+        let y_w = -9.2 * ang.cos() + 0.2;
+        let z_w = -2.5;
+        mesh_landmarks[vid] = project_mesh_pt(&intr, &pose, [x_w, y_w, z_w]);
     }
 
     for v in &PHOTOMETRY_SKIN_MESH {
@@ -5574,10 +5623,11 @@ fn channel_z_sequence_4(cusum_on: bool, bocd_on: bool) -> [f64; 4] {
         // z = +2.3 latches baseline_anchor (+2.3 <= 2.5 sigma -> BOCD sees 0),
         // while Huber-CUSUM accumulates 4 * (2.3 - 0.75) = 6.20 >= 4.0.
         (true, false) => [2.3, 2.3, 2.3, 2.3],
-        // z = +2.45 strictly inside |z| <= 2.5 (zero IEEE-754 boundary rounding across
-        // all 4 channel transforms) latches baseline_anchor, then drops to -1.25 (-3.70 sigma
-        // jump for two-sided BOCD on frames 3-4 -> confirmed), while upper CUSUM resets to 0.
-        (false, true) => [2.45, 2.45, -1.25, -1.25],
+        // z = -1.25 strictly inside |z| <= 2.5 and within every channel's physical domain
+        // latches baseline_anchor, then steps upward to +2.45 (+3.70 sigma degradation for
+        // BOCD on frames 3-4 -> confirmed), while upper CUSUM accumulates only
+        // 2 * (2.45 - 0.75) = 3.40 < 4.0 (no CUSUM alarm).
+        (false, true) => [-1.25, -1.25, 2.45, 2.45],
         // Baseline 0 on frames 1-2, sustained +8 sigma swap on frames 3-4 -> both alarm.
         (true, true) => [0.0, 0.0, 8.0, 8.0],
     }
@@ -7822,6 +7872,90 @@ mod tests {
         assert!(
             err.contains("truncated") || err.contains("overflow"),
             "unexpected BMP rejection error: {err}"
+        );
+    }
+
+    #[test]
+    fn allocate_bucket_caps_strictly_honors_small_zero_and_uneven_budgets() {
+        // Small cap across 2 top-level buckets (OULU live/spoof) and 4 PAI buckets
+        assert_eq!(allocate_bucket_caps(8, &[100, 100]), vec![4, 4]);
+        let pai = allocate_bucket_caps(4, &[25, 25, 25, 25]);
+        assert_eq!(pai, vec![1, 1, 1, 1]);
+        assert_eq!(pai.iter().sum::<usize>(), 4);
+
+        // Small cap across 4 CASIA quadrants
+        assert_eq!(allocate_bucket_caps(8, &[50, 50, 50, 50]), vec![2, 2, 2, 2]);
+        assert_eq!(allocate_bucket_caps(3, &[10, 10, 10, 10]), vec![1, 1, 1, 0]);
+        assert_eq!(allocate_bucket_caps(0, &[10, 10, 10, 10]), vec![0, 0, 0, 0]);
+
+        // Uneven bucket sizes redistribute unused quota without exceeding total_cap
+        let uneven = allocate_bucket_caps(10, &[2, 100, 100]);
+        assert_eq!(uneven, vec![2, 4, 4]);
+        assert!(uneven.iter().sum::<usize>() <= 10);
+
+        // Total smaller than cap takes all items; usize::MAX takes all items
+        assert_eq!(allocate_bucket_caps(10, &[2, 3]), vec![2, 3]);
+        assert_eq!(allocate_bucket_caps(usize::MAX, &[5, 7]), vec![5, 7]);
+    }
+
+    #[test]
+    fn synthetic_sh_face_oval_is_simple_polygon_in_canonical_order() {
+        const OVAL: [usize; 36] = [
+            10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400,
+            377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67,
+            109,
+        ];
+        let scene = render_synthetic_sh_scene(
+            make_frontal_pose(),
+            [0.55, 0.42, 0.34],
+            0.30,
+            0.60,
+            [0.0, 0.0, 1.0],
+        )
+        .expect("synthetic SH scene");
+        let pts: Vec<(f64, f64)> = OVAL
+            .iter()
+            .map(|&idx| {
+                let (x, y) = scene.mesh_landmarks[idx];
+                (f64::from(x), f64::from(y))
+            })
+            .collect();
+        let n = pts.len();
+        let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        };
+        // Verify zero non-adjacent edge self-intersections (simple polygon, not a star)
+        // and full face interior area (> 5000 px^2 in 320x240 image space).
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let c = pts[j];
+                let d = pts[(j + 1) % n];
+                let o1 = orient(a, b, c);
+                let o2 = orient(a, b, d);
+                let o3 = orient(c, d, a);
+                let o4 = orient(c, d, b);
+                let crosses = (o1 * o2 < 0.0) && (o3 * o4 < 0.0);
+                assert!(
+                    !crosses,
+                    "face oval edges {i} and {j} must not self-intersect"
+                );
+            }
+        }
+        let mut signed_area2 = 0.0f64;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            signed_area2 += a.0 * b.1 - b.0 * a.1;
+        }
+        assert!(
+            0.5 * signed_area2 > 5000.0,
+            "face oval positive shoelace area too small: {}",
+            0.5 * signed_area2
         );
     }
 }

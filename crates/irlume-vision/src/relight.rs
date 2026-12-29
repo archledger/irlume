@@ -244,8 +244,32 @@ fn rec709_linear_luma(lut: &InverseCrfLut, r: u8, g: u8, b: u8) -> f64 {
         + 0.0722 * f64::from(lut.lookup(b))
 }
 
+struct LinearToSrgbLut {
+    base_u8: [u8; 4096],
+    thresh: [f64; 255],
+}
+
+impl LinearToSrgbLut {
+    #[inline]
+    fn encode(&self, c: f64) -> u8 {
+        if c.is_nan() || c <= 0.0 {
+            return 0;
+        }
+        if c >= 1.0 {
+            return 255;
+        }
+        let idx = ((c * 4096.0) as usize).min(4095);
+        let k = self.base_u8[idx];
+        if k < 255 && c >= self.thresh[usize::from(k)] {
+            k + 1
+        } else {
+            k
+        }
+    }
+}
+
 #[inline]
-fn linear_to_srgb_u8(c: f64) -> u8 {
+fn linear_to_srgb_u8_reference(c: f64) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
         12.92 * c
@@ -253,6 +277,37 @@ fn linear_to_srgb_u8(c: f64) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn linear_to_srgb_lut() -> &'static LinearToSrgbLut {
+    static LUT: OnceLock<LinearToSrgbLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut base_u8 = [0u8; 4096];
+        for (i, slot) in base_u8.iter_mut().enumerate() {
+            *slot = linear_to_srgb_u8_reference((i as f64) / 4096.0);
+        }
+        let mut thresh = [0.0f64; 255];
+        for (k, slot) in thresh.iter_mut().enumerate() {
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if usize::from(linear_to_srgb_u8_reference(mid)) > k {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            *slot = hi;
+        }
+        LinearToSrgbLut { base_u8, thresh }
+    })
+}
+
+#[cfg(test)]
+#[inline]
+fn linear_to_srgb_u8(c: f64) -> u8 {
+    linear_to_srgb_lut().encode(c)
 }
 
 fn median_f64(vals: &mut [f64]) -> Option<f64> {
@@ -1002,26 +1057,53 @@ pub fn evaluate_and_relight_chip_sh9(
 
     let applied_beta = config.max_beta * trigger_severity;
     let obs_floor = 0.15 * e_med;
+    let srgb_lut = linear_to_srgb_lut();
     let mut relit = aligned_chip_rgb.to_vec();
+    let mut nx_row = [0.0f64; CHIP_SIZE];
+    let mut ny_row = [0.0f64; CHIP_SIZE];
+    let mut nz_row = [0.0f64; CHIP_SIZE];
 
     for y in 0..CHIP_SIZE {
         let row = y * CHIP_SIZE;
-        for x in 0..CHIP_SIZE {
-            let idx = row + x;
-            let m_oval = feathered_oval[idx];
+        let row_mask = &feathered_oval[row..row + CHIP_SIZE];
+        let Some(x_start) = row_mask.iter().position(|&m| m > 0.0) else {
+            continue;
+        };
+        let x_end = row_mask.iter().rposition(|&m| m > 0.0).unwrap_or(x_start);
+
+        let span_nx = &mut nx_row[x_start..=x_end];
+        let span_ny = &mut ny_row[x_start..=x_end];
+        let span_nz = &mut nz_row[x_start..=x_end];
+        span_nx.fill(0.0);
+        span_ny.fill(0.0);
+        span_nz.fill(0.0);
+        for (i, s) in samples.iter().enumerate() {
+            let wy = wy_tables[i][y];
+            let sx = wy * s.n_viewer[0];
+            let sy = wy * s.n_viewer[1];
+            let sz = wy * s.n_viewer[2];
+            let wx = &wx_tables[i][x_start..=x_end];
+            for (((nx, ny), nz), &w) in span_nx
+                .iter_mut()
+                .zip(span_ny.iter_mut())
+                .zip(span_nz.iter_mut())
+                .zip(wx.iter())
+            {
+                *nx += sx * w;
+                *ny += sy * w;
+                *nz += sz * w;
+            }
+        }
+
+        for x in x_start..=x_end {
+            let m_oval = row_mask[x];
             if m_oval <= 0.0 {
                 continue;
             }
-
-            let mut nx = 0.0f64;
-            let mut ny = 0.0f64;
-            let mut nz = 0.0f64;
-            for (i, s) in samples.iter().enumerate() {
-                let w = wy_tables[i][y] * wx_tables[i][x];
-                nx += w * s.n_viewer[0];
-                ny += w * s.n_viewer[1];
-                nz += w * s.n_viewer[2];
-            }
+            let idx = row + x;
+            let nx = nx_row[x];
+            let ny = ny_row[x];
+            let nz = nz_row[x];
             let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
             let nt_xy = if n_len > 1e-12 {
                 [nx / n_len, ny / n_len, nz / n_len]
@@ -1043,9 +1125,9 @@ pub fn evaluate_and_relight_chip_sh9(
             let max_rgb = r_lin.max(g_lin).max(b_lin);
             if max_rgb > 0.0 {
                 let g_safe = g_eff.min(1.0 / max_rgb);
-                relit[off] = linear_to_srgb_u8(r_lin * g_safe);
-                relit[off + 1] = linear_to_srgb_u8(g_lin * g_safe);
-                relit[off + 2] = linear_to_srgb_u8(b_lin * g_safe);
+                relit[off] = srgb_lut.encode(r_lin * g_safe);
+                relit[off + 1] = srgb_lut.encode(g_lin * g_safe);
+                relit[off + 2] = srgb_lut.encode(b_lin * g_safe);
             } else {
                 relit[off] = 0;
                 relit[off + 1] = 0;
@@ -1872,5 +1954,54 @@ mod tests {
             .status,
             RelightStatus::AbstainInvalidInput
         );
+    }
+
+    #[test]
+    fn linear_to_srgb_lut_matches_reference_bit_for_bit() {
+        let lut = linear_to_srgb_lut();
+        for special in [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            0.003_130_8,
+            1.0,
+            1.5,
+            f64::INFINITY,
+        ] {
+            assert_eq!(
+                lut.encode(special),
+                linear_to_srgb_u8_reference(special),
+                "mismatch on special value {special:?}"
+            );
+        }
+        for i in 0..=100_000usize {
+            let c = (i as f64) / 100_000.0;
+            assert_eq!(
+                lut.encode(c),
+                linear_to_srgb_u8_reference(c),
+                "mismatch at c={c}"
+            );
+        }
+        for (k, &t) in lut.thresh.iter().enumerate() {
+            let below = f64::from_bits(t.to_bits().saturating_sub(1));
+            let above = f64::from_bits(t.to_bits().saturating_add(1));
+            assert_eq!(
+                lut.encode(below),
+                linear_to_srgb_u8_reference(below),
+                "mismatch 1 ULP below thresh[{k}]"
+            );
+            assert_eq!(
+                lut.encode(t),
+                linear_to_srgb_u8_reference(t),
+                "mismatch at thresh[{k}]"
+            );
+            assert_eq!(
+                lut.encode(above),
+                linear_to_srgb_u8_reference(above),
+                "mismatch 1 ULP above thresh[{k}]"
+            );
+        }
     }
 }

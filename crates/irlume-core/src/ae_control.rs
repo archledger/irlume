@@ -626,20 +626,41 @@ impl LogExposureSmithAe {
             };
         }
 
+        // Re-split the held total log-exposure under the current motion cap so
+        // hold branches immediately honor tightening or relaxing `t_cap`.
+        let (t_hold, g_hold, v_hold) = Self::split_and_quantize(v_prev, t_cap, limits);
+        let hold_actuator_changed =
+            (t_hold - self.last_t_act).abs() > 1e-12 || (g_hold - self.last_g_act).abs() > 1e-12;
+        let hold_v_changed = (v_hold - v_prev).abs() > 1e-12;
+
         // Quantization-latch hold / scene-change unlock.
         if self.locked_quant {
             let unlock_thresh = self.cfg.deadband_np.max(1.15 * q_act);
             if e_raw.abs() <= unlock_thresh {
-                self.push_ring(v_prev);
+                if hold_actuator_changed {
+                    self.last_t_act = t_hold;
+                    self.last_g_act = g_hold;
+                }
+                if hold_v_changed {
+                    self.locked_quant = false;
+                    self.flip_count = 0;
+                    self.last_nonzero_dv = v_hold - v_prev;
+                }
+                self.push_ring(v_hold);
                 self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_k.abs();
                 self.surprise_cooldown = self.surprise_cooldown.saturating_sub(1);
+                let status = if hold_v_changed {
+                    AeStatus::Tracking
+                } else {
+                    AeStatus::ConvergedQuantized
+                };
                 return AeCommand {
                     exposure_sec: self.last_t_act,
                     gain_linear: self.last_g_act,
-                    log_exposure_actual: v_prev,
+                    log_exposure_actual: v_hold,
                     predicted_error_np: e_k,
                     empirical_kp_est: self.last_kp_est,
-                    status: AeStatus::ConvergedQuantized,
+                    status,
                 };
             }
             self.locked_quant = false;
@@ -648,22 +669,27 @@ impl LogExposureSmithAe {
 
         // Active deadband hold.
         if e_k.abs() <= deadband_eff {
-            self.push_ring(v_prev);
+            if hold_actuator_changed {
+                self.last_t_act = t_hold;
+                self.last_g_act = g_hold;
+            }
+            if hold_v_changed {
+                self.last_nonzero_dv = v_hold - v_prev;
+            }
+            self.push_ring(v_hold);
             self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_k.abs();
             self.surprise_cooldown = self.surprise_cooldown.saturating_sub(1);
-            let status = if delta_flight.abs() < 1e-9 {
-                if e_k.abs() <= self.cfg.deadband_np {
-                    AeStatus::SettledDeadband
-                } else {
-                    AeStatus::ConvergedQuantized
-                }
-            } else {
+            let status = if hold_v_changed || delta_flight.abs() >= 1e-9 {
                 AeStatus::Tracking
+            } else if e_k.abs() <= self.cfg.deadband_np {
+                AeStatus::SettledDeadband
+            } else {
+                AeStatus::ConvergedQuantized
             };
             return AeCommand {
                 exposure_sec: self.last_t_act,
                 gain_linear: self.last_g_act,
-                log_exposure_actual: v_prev,
+                log_exposure_actual: v_hold,
                 predicted_error_np: e_k,
                 empirical_kp_est: self.last_kp_est,
                 status,
@@ -691,10 +717,16 @@ impl LogExposureSmithAe {
         let v_req = v_prev + dv_req;
         let (t_cand, g_cand, v_cand) = Self::split_and_quantize(v_req, t_cap, limits);
         let step_dv = v_cand - v_prev;
+        let cand_actuator_changed =
+            (t_cand - self.last_t_act).abs() > 1e-12 || (g_cand - self.last_g_act).abs() > 1e-12;
 
-        // Hardware quantized to the same tick or actuator rail.
+        // Hardware quantized to the same tick/actuator pair or rail.
         if step_dv.abs() < 1e-12 {
-            self.push_ring(v_prev);
+            if cand_actuator_changed {
+                self.last_t_act = t_cand;
+                self.last_g_act = g_cand;
+            }
+            self.push_ring(v_cand);
             self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_k.abs();
             let status = if delta_flight.abs() < 1e-9 {
                 AeStatus::ConvergedQuantized
@@ -704,7 +736,7 @@ impl LogExposureSmithAe {
             return AeCommand {
                 exposure_sec: self.last_t_act,
                 gain_linear: self.last_g_act,
-                log_exposure_actual: v_prev,
+                log_exposure_actual: v_cand,
                 predicted_error_np: e_k,
                 empirical_kp_est: self.last_kp_est,
                 status,
@@ -719,16 +751,25 @@ impl LogExposureSmithAe {
         }
         let conv_raw_thresh = self.cfg.deadband_np.max(0.85 * q_act);
         if self.flip_count >= 2 && step_dv.abs() <= 2.05 * q_act && e_raw.abs() <= conv_raw_thresh {
-            self.locked_quant = true;
-            self.push_ring(v_prev);
+            if hold_actuator_changed {
+                self.last_t_act = t_hold;
+                self.last_g_act = g_hold;
+            }
+            self.locked_quant = !hold_v_changed;
+            self.push_ring(v_hold);
             self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_k.abs();
+            let status = if hold_v_changed {
+                AeStatus::Tracking
+            } else {
+                AeStatus::ConvergedQuantized
+            };
             return AeCommand {
                 exposure_sec: self.last_t_act,
                 gain_linear: self.last_g_act,
-                log_exposure_actual: v_prev,
+                log_exposure_actual: v_hold,
                 predicted_error_np: e_k,
                 empirical_kp_est: self.last_kp_est,
-                status: AeStatus::ConvergedQuantized,
+                status,
             };
         }
 
@@ -749,6 +790,141 @@ impl LogExposureSmithAe {
             predicted_error_np: e_k,
             empirical_kp_est: self.last_kp_est,
             status: AeStatus::Tracking,
+        }
+    }
+
+    /// Executes one strictly non-actuating shadow-telemetry step.
+    ///
+    /// Evaluates what exposure/gain adjustment the controller would recommend
+    /// for `meas` relative to the unactuated baseline without pretending that
+    /// discarded recommendations were written to the sensor, without advancing
+    /// the Smith predictor ring with unissued commands, and without arming the
+    /// [`AeStatus::ManualExposureIgnored`] hardware-response probe.
+    #[must_use]
+    pub fn step_shadow(&mut self, meas: AeMeasurement) -> AeCommand {
+        let speed_valid = match meas.face_speed_px_per_sec {
+            Some(v) => v.is_finite() && v >= 0.0,
+            None => true,
+        };
+        if !meas.roi_linear_median.is_finite()
+            || !(0.0..=1.0).contains(&meas.roi_linear_median)
+            || !meas.saturated_frac.is_finite()
+            || !(0.0..=1.0).contains(&meas.saturated_frac)
+            || !meas.dark_crushed_frac.is_finite()
+            || !(0.0..=1.0).contains(&meas.dark_crushed_frac)
+            || !speed_valid
+        {
+            return AeCommand {
+                exposure_sec: self.last_t_act,
+                gain_linear: self.last_g_act,
+                log_exposure_actual: self.v_act_ring[0],
+                predicted_error_np: 0.0,
+                empirical_kp_est: None,
+                status: AeStatus::InvalidMeasurement,
+            };
+        }
+
+        let y_star = (self.cfg.target_linear_luma + LUMA_LOG_EPS).ln();
+        let y_k = (meas.roi_linear_median + LUMA_LOG_EPS).ln();
+        let v_prev = self.v_act_ring[0];
+        let e_raw = y_star - y_k;
+
+        let limits = self.cfg.limits;
+        let t_floor = limits
+            .t_min_sec
+            .max(MOTION_BLUR_FLOOR_SEC)
+            .min(limits.t_frame_sec);
+        let t_blur = match meas.face_speed_px_per_sec {
+            Some(v) => clamp_safe(
+                self.cfg.max_blur_px / v.max(1e-3),
+                t_floor,
+                limits.t_frame_sec,
+            ),
+            None => limits.t_frame_sec,
+        };
+        let t_cap = limits.t_max_sec.min(t_blur).min(limits.t_frame_sec);
+
+        let q_t = (1.0 + limits.t_step_sec / self.last_t_act.max(limits.t_min_sec)).ln();
+        let q_g = (1.0 + limits.g_step_linear / self.last_g_act.max(limits.g_min_linear)).ln();
+        let gain_fixed = limits.g_max_linear <= limits.g_min_linear + 1e-12;
+        let q_act = if (self.last_g_act <= limits.g_min_linear + 1e-12
+            && self.last_t_act < t_cap - 1e-12)
+            || gain_fixed
+        {
+            q_t
+        } else {
+            q_g
+        };
+        let deadband_eff = self.cfg.deadband_np.max(0.6 * q_act);
+        self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_raw.abs();
+
+        let is_saturated = meas.saturated_frac > 0.15;
+        let is_dark_crushed = !is_saturated && meas.dark_crushed_frac > 0.50;
+        if is_saturated || is_dark_crushed {
+            let min_cens = 0.693_f64.min(self.cfg.max_step_np);
+            let (dv_cmd, status) = if is_saturated {
+                let mag = clamp_safe(
+                    0.693 + 1.4 * (meas.saturated_frac - 0.15) / 0.85,
+                    min_cens,
+                    self.cfg.max_step_np,
+                );
+                (-mag, AeStatus::CensoredSaturationBackoff)
+            } else {
+                let mag = clamp_safe(
+                    0.693 + 1.4 * (meas.dark_crushed_frac - 0.50) / 0.50,
+                    min_cens,
+                    self.cfg.max_step_np,
+                );
+                (mag, AeStatus::CensoredDarkBoost)
+            };
+            let (t_cand, g_cand, v_cand) = Self::split_and_quantize(v_prev + dv_cmd, t_cap, limits);
+            return AeCommand {
+                exposure_sec: t_cand,
+                gain_linear: g_cand,
+                log_exposure_actual: v_cand,
+                predicted_error_np: e_raw,
+                empirical_kp_est: None,
+                status,
+            };
+        }
+
+        let (t_hold, g_hold, v_hold) = Self::split_and_quantize(v_prev, t_cap, limits);
+        if e_raw.abs() <= deadband_eff {
+            let status = if (v_hold - v_prev).abs() > 1e-12 {
+                AeStatus::Tracking
+            } else if e_raw.abs() <= self.cfg.deadband_np {
+                AeStatus::SettledDeadband
+            } else {
+                AeStatus::ConvergedQuantized
+            };
+            return AeCommand {
+                exposure_sec: t_hold,
+                gain_linear: g_hold,
+                log_exposure_actual: v_hold,
+                predicted_error_np: e_raw,
+                empirical_kp_est: None,
+                status,
+            };
+        }
+
+        let dv_req = clamp_safe(
+            self.cfg.lambda * e_raw,
+            -self.cfg.max_step_np,
+            self.cfg.max_step_np,
+        );
+        let (t_cand, g_cand, v_cand) = Self::split_and_quantize(v_prev + dv_req, t_cap, limits);
+        let status = if (v_cand - v_prev).abs() < 1e-12 {
+            AeStatus::ConvergedQuantized
+        } else {
+            AeStatus::Tracking
+        };
+        AeCommand {
+            exposure_sec: t_cand,
+            gain_linear: g_cand,
+            log_exposure_actual: v_cand,
+            predicted_error_np: e_raw,
+            empirical_kp_est: None,
+            status,
         }
     }
 }
@@ -1544,5 +1720,146 @@ mod tests {
             assert!(!seen.contains(&tag), "duplicate AeStatus log_tag {tag}");
             seen.push(tag);
         }
+    }
+
+    #[test]
+    fn motion_cap_reapplies_in_deadband_quant_latch_and_iso_exposure_paths() {
+        let limits = default_limits();
+        let cfg = AeControllerConfig {
+            target_linear_luma: 0.22,
+            max_blur_px: 1.5,
+            ..default_cfg()
+        };
+
+        // 1. Deadband hold at 30 ms, luma = 0.22 -> speed rises to 400 px/s (t_cap = 3.75 ms).
+        let mut ae = LogExposureSmithAe::new(cfg, 0.030, 1.0).expect("valid controller");
+        let cmd_still = ae.step(AeMeasurement {
+            roi_linear_median: 0.22,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(0.0),
+        });
+        assert_eq!(cmd_still.status, AeStatus::SettledDeadband);
+        assert!((cmd_still.exposure_sec - 0.030).abs() <= 1e-4);
+
+        let cmd_fast = ae.step(AeMeasurement {
+            roi_linear_median: 0.22,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(400.0),
+        });
+        let expected_cap = 1.5 / 400.0;
+        assert!(
+            cmd_fast.exposure_sec <= expected_cap + 1e-9,
+            "deadband hold must enforce motion cap {expected_cap}, got {}",
+            cmd_fast.exposure_sec
+        );
+
+        // 2. 10 ms / g=1.0 -> speed 300 px/s (t_cap = 5 ms), both deadband hold (luma=0.235)
+        // and iso-exposure resplit (step_dv == 0 -> 5 ms, g=2.0).
+        let cfg2 = AeControllerConfig {
+            target_linear_luma: 0.25,
+            max_blur_px: 1.5,
+            ..default_cfg()
+        };
+        let mut ae_db = LogExposureSmithAe::new(cfg2, 0.010, 1.0).expect("valid");
+        let cmd_db = ae_db.step(AeMeasurement {
+            roi_linear_median: 0.235,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(300.0),
+        });
+        assert!(
+            cmd_db.exposure_sec <= 0.005 + 1e-9,
+            "deadband hold must enforce 5 ms cap, got {}",
+            cmd_db.exposure_sec
+        );
+        assert!(
+            (cmd_db.gain_linear - 2.0).abs() <= 0.1,
+            "iso-exposure resplit should compensate with ~2x gain, got {}",
+            cmd_db.gain_linear
+        );
+
+        // 3. Quantization-latch hold must likewise enforce tightened motion cap.
+        let mut ae_latch = LogExposureSmithAe::new(cfg2, 0.010, 1.0).expect("valid");
+        ae_latch.locked_quant = true;
+        let cmd_latch = ae_latch.step(AeMeasurement {
+            roi_linear_median: 0.25,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(300.0),
+        });
+        assert!(
+            cmd_latch.exposure_sec <= 0.005 + 1e-9,
+            "quantization-latch hold must enforce 5 ms cap, got {}",
+            cmd_latch.exposure_sec
+        );
+
+        // 4. Outside-deadband iso-exposure quantization (step_dv == 0) must commit new (t, g).
+        // With g_step=1.0, q_act=ln(2)=0.693 -> d_eff=0.520. At luma=0.433 (target=0.25),
+        // e_k=-0.549 exceeds d_eff, lambda=0.45 yields dv=-0.247 -> g_raw=1.562 rounds to 2.0
+        // at t_cap=5 ms, giving v_act==v_prev (step_dv==0) with new actuator split (5 ms, 2x).
+        let mut ae_iso = LogExposureSmithAe::new(
+            AeControllerConfig {
+                target_linear_luma: 0.25,
+                deadband_np: 0.01,
+                lambda: 0.45,
+                surprise_boost: 1.0,
+                max_blur_px: 1.5,
+                limits: SensorExposureLimits {
+                    g_step_linear: 1.0,
+                    t_step_sec: 0.005,
+                    t_min_sec: 0.005,
+                    ..limits
+                },
+                ..default_cfg()
+            },
+            0.010,
+            1.0,
+        )
+        .expect("valid");
+        let cmd_iso = ae_iso.step(AeMeasurement {
+            roi_linear_median: 0.433,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(300.0),
+        });
+        assert!(
+            cmd_iso.exposure_sec <= 0.005 + 1e-9 && (cmd_iso.gain_linear - 2.0).abs() <= 1e-9,
+            "iso-exposure zero-dv step must commit (5 ms, 2x), got {cmd_iso:?}"
+        );
+    }
+
+    #[test]
+    fn step_shadow_never_latches_manual_exposure_ignored_on_sustained_dim_scene() {
+        let mut ae = LogExposureSmithAe::new(default_cfg(), 0.010, 1.0).expect("valid");
+        for _ in 0..12 {
+            let cmd = ae.step_shadow(AeMeasurement {
+                roi_linear_median: 0.04,
+                saturated_frac: 0.0,
+                dark_crushed_frac: 0.0,
+                face_speed_px_per_sec: Some(10.0),
+            });
+            assert_ne!(
+                cmd.status,
+                AeStatus::ManualExposureIgnored,
+                "shadow AE must never infer ManualExposureIgnored from unissued commands"
+            );
+            assert_eq!(cmd.status, AeStatus::Tracking);
+        }
+        let settled = ae.step_shadow(AeMeasurement {
+            roi_linear_median: 0.25,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: Some(0.0),
+        });
+        assert_eq!(settled.status, AeStatus::SettledDeadband);
+        let bad = ae.step_shadow(AeMeasurement {
+            roi_linear_median: f64::NAN,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: None,
+        });
+        assert_eq!(bad.status, AeStatus::InvalidMeasurement);
     }
 }

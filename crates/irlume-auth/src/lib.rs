@@ -1278,7 +1278,7 @@ impl Phase4ShadowState {
                 });
             if let Some((roi_linear_median, saturated_frac, dark_crushed_frac)) = ae_stats {
                 if let Some(ref mut ae) = self.ae_shadow {
-                    let cmd = ae.step(AeMeasurement {
+                    let cmd = ae.step_shadow(AeMeasurement {
                         roi_linear_median,
                         saturated_frac,
                         dark_crushed_frac,
@@ -12503,6 +12503,7 @@ impl Engine {
         let phase2_inputs = if !stale_pair
             && self.authentication_deadline.is_none()
             && self.identification_control.is_none()
+            && !self.grouped_deadline_active
             && (ir_stats.strobe_burst.is_some() || ir_stats.raw_frame_snapshot.is_some())
         {
             ir_top.as_ref().map(|ir_face| {
@@ -30140,6 +30141,7 @@ mod engine_tests {
             }
         }
 
+        let _env = env_guard();
         let mut s = shared();
         let saved_vit = std::mem::take(&mut s.engine.vit_scores);
         let saved_p3 = std::mem::take(&mut s.engine.phase3_shadow_state);
@@ -30223,6 +30225,34 @@ mod engine_tests {
             after_reset.tracker_gate,
             Some(KalmanGateStatus::Initialized)
         );
+
+        // Non-actuating shadow AE must never latch ManualExposureIgnored even
+        // across sustained dim votes where exposure is not driven back into the camera.
+        for i in 1..=10u64 {
+            let ts_dim = ts_after + std::time::Duration::from_millis(i * 33);
+            guard.engine.phase4_shadow_state.observe_per_vote(
+                irlume_camera::CaptureWindow {
+                    start: ts_dim,
+                    end: ts_dim,
+                },
+                &rgb,
+                w,
+                h,
+                Some(&det),
+                Some(20.0),
+                None,
+            );
+            let snap = guard
+                .engine
+                .phase4_shadow_state
+                .snapshot()
+                .expect("snapshot populated on dim vote");
+            assert_ne!(
+                snap.ae_shadow_status,
+                Some(irlume_core::ae_control::AeStatus::ManualExposureIgnored),
+                "non-actuating shadow AE must never latch ManualExposureIgnored on dim vote {i}"
+            );
+        }
 
         // Source-shape invariants: single raw vit_scores.clear(), exact
         // rgb_ofiq_eligible count == 3, and zero compute_rgb_ofiq_telemetry in

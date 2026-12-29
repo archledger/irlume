@@ -1172,6 +1172,13 @@ fn compute_pce_2d(w: &[f64], p: &[f64], side: usize) -> f64 {
 
 /// Fits an `8x8`-whitened PRNU fingerprint from `>= 20` enrollment luma frames
 /// and enforces the mandatory split-half `self_pce >= 80.0` self-calibration gate.
+///
+/// **Scene-diversity precondition:** Enrollment frames must either be smooth
+/// flat-field captures or span diverse scenes across the burst so static scene
+/// texture cancels out between even and odd split halves. Static textured bursts
+/// with high even/odd `4x4`-block spatial correlation abstain as
+/// [`PrnuCalibrationStatus::AbstainInsufficientSensorSignal`] rather than
+/// memorizing scene content as a sensor fingerprint.
 #[must_use]
 pub fn fit_prnu_fingerprint(
     frames_luma: &[&[u8]],
@@ -1179,6 +1186,10 @@ pub fn fit_prnu_fingerprint(
     height: u32,
     whiten_16x16: bool,
 ) -> Option<PrnuFingerprint> {
+    const PRNU_STATIC_SCENE_BLOCK: usize = 4;
+    const PRNU_STATIC_SCENE_MIN_STD: f64 = 4.0;
+    const PRNU_STATIC_SCENE_MAX_CORR: f64 = 0.85;
+
     let w = usize::try_from(width).ok()?;
     let h = usize::try_from(height).ok()?;
     let crop_side = select_prnu_crop_side(w, h)?;
@@ -1201,6 +1212,8 @@ pub fn fit_prnu_fingerprint(
     let mut den_all = vec![0.0_f64; n_px];
     let mut num_even = vec![0.0_f64; n_px];
     let mut den_even = vec![0.0_f64; n_px];
+    let mut i_even_sum = vec![0.0_f64; n_px];
+    let mut even_count = 0usize;
     let mut w_odd_sum = vec![0.0_f64; n_px];
     let mut i_odd_sum = vec![0.0_f64; n_px];
     let mut odd_count = 0usize;
@@ -1215,6 +1228,7 @@ pub fn fit_prnu_fingerprint(
 
         let is_even = (idx & 1) == 0;
         if is_even {
+            even_count += 1;
             for p in 0..n_px {
                 let ip = crop[p];
                 let wp = resid[p];
@@ -1224,6 +1238,7 @@ pub fn fit_prnu_fingerprint(
                 den_all[p] += ii;
                 num_even[p] += wi;
                 den_even[p] += ii;
+                i_even_sum[p] += ip;
             }
         } else {
             odd_count += 1;
@@ -1248,6 +1263,58 @@ pub fn fit_prnu_fingerprint(
         });
     }
 
+    // Static-scene guard: compare 4x4 block means of even vs odd halves so
+    // zero-mean pixel PRNU on flat-field captures averages down while a fixed
+    // textured scene shared across even and odd halves fails closed.
+    let inv_even = 1.0 / (even_count.max(1) as f64);
+    let inv_odd = 1.0 / (odd_count.max(1) as f64);
+    let b_dim = crop_side / PRNU_STATIC_SCENE_BLOCK;
+    let n_blocks = b_dim * b_dim;
+    let mut b_even = Vec::with_capacity(n_blocks);
+    let mut b_odd = Vec::with_capacity(n_blocks);
+    let inv_blk = 1.0 / ((PRNU_STATIC_SCENE_BLOCK * PRNU_STATIC_SCENE_BLOCK) as f64);
+    for by in 0..b_dim {
+        for bx in 0..b_dim {
+            let mut se = 0.0_f64;
+            let mut so = 0.0_f64;
+            for dy in 0..PRNU_STATIC_SCENE_BLOCK {
+                let row = (by * PRNU_STATIC_SCENE_BLOCK + dy) * crop_side;
+                for dx in 0..PRNU_STATIC_SCENE_BLOCK {
+                    let p = row + bx * PRNU_STATIC_SCENE_BLOCK + dx;
+                    se += i_even_sum[p] * inv_even;
+                    so += i_odd_sum[p] * inv_odd;
+                }
+            }
+            b_even.push(se * inv_blk);
+            b_odd.push(so * inv_blk);
+        }
+    }
+    let mu_e = b_even.iter().sum::<f64>() / (n_blocks.max(1) as f64);
+    let mu_o = b_odd.iter().sum::<f64>() / (n_blocks.max(1) as f64);
+    let mut ve = 0.0_f64;
+    let mut vo = 0.0_f64;
+    let mut cov = 0.0_f64;
+    for (&e, &o) in b_even.iter().zip(b_odd.iter()) {
+        let de = e - mu_e;
+        let do_ = o - mu_o;
+        ve += de * de;
+        vo += do_ * do_;
+        cov += de * do_;
+    }
+    let std_e = (ve / (n_blocks.max(1) as f64)).sqrt();
+    let std_o = (vo / (n_blocks.max(1) as f64)).sqrt();
+    if std_e > PRNU_STATIC_SCENE_MIN_STD && std_o > PRNU_STATIC_SCENE_MIN_STD {
+        let corr = cov / (ve * vo).sqrt();
+        if corr.is_finite() && corr > PRNU_STATIC_SCENE_MAX_CORR {
+            return Some(PrnuFingerprint {
+                crop_side,
+                k_hat: Vec::new(),
+                self_pce: 0.0,
+                status: PrnuCalibrationStatus::AbstainInsufficientSensorSignal,
+            });
+        }
+    }
+
     // Split-half even/odd self-calibration gate.
     let mut k_even = Vec::with_capacity(n_px);
     for p in 0..n_px {
@@ -1255,7 +1322,6 @@ pub fn fit_prnu_fingerprint(
     }
     whiten_prnu_residual(&mut k_even, crop_side, whiten_16x16);
 
-    let inv_odd = 1.0 / (odd_count.max(1) as f64);
     let mut w_odd_avg = Vec::with_capacity(n_px);
     let mut p_odd = Vec::with_capacity(n_px);
     for p in 0..n_px {
@@ -2297,6 +2363,43 @@ mod tests {
         assert_eq!(
             probe_prnu_pce(&sat_probe, side as u32, side as u32, &fp_a, false, 60.0).verdict,
             PrnuVerdict::AbstainLowTextureOrHeavyJpeg
+        );
+
+        // Static textured scene with zero PRNU must abstain instead of memorizing
+        // static scene texture across split halves.
+        let mut rng_static = SplitMix64::new(5001);
+        let mut base_scene = vec![0.0_f64; side * side];
+        for y in 0..side {
+            for x in 0..side {
+                let yf = y as f64;
+                let xf = x as f64;
+                let edge = if ((x / 16) + (y / 16)) % 2 == 0 {
+                    28.0
+                } else {
+                    -28.0
+                };
+                base_scene[y * side + x] = 128.0
+                    + edge
+                    + 22.0 * (xf * 0.17).sin() * (yf * 0.13).cos()
+                    + 15.0 * ((xf + 2.0 * yf) * 0.29).sin();
+            }
+        }
+        let mut static_frames = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let mut img = vec![0u8; side * side];
+            for p in 0..(side * side) {
+                let val = base_scene[p] + 1.5 * rng_static.next_normal();
+                img[p] = val.round().clamp(1.0, 240.0) as u8;
+            }
+            static_frames.push(img);
+        }
+        let static_refs: Vec<&[u8]> = static_frames.iter().map(Vec::as_slice).collect();
+        let fp_static = fit_prnu_fingerprint(&static_refs, side as u32, side as u32, false)
+            .expect("static scene returns Some fingerprint with abstain status");
+        assert_eq!(
+            fp_static.status,
+            PrnuCalibrationStatus::AbstainInsufficientSensorSignal,
+            "static textured scene with zero PRNU must abstain rather than calibrate"
         );
 
         // ADR-0008 log tags clean across all PrnuVerdict and PrnuCalibrationStatus variants.

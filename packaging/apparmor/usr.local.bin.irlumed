@@ -137,9 +137,6 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   # read + executable-map, and a missing rule silently kills native .tflite
   # detection on every AppArmor-enforcing install (#297 review).
   /usr/share/irlume/tflite/libtensorflowlite_c.so mr,
-  # TFLite C runtime bundled by every FHS packaging lane (#295): dlopen needs
-  # read + executable-map, and a missing rule silently kills native .tflite
-  # detection on every AppArmor-enforcing install (#297 review).
 
   # Fixed paths for the packaged backend receipt and the verified LiteRT payload.
   /usr/lib/ r,
@@ -229,8 +226,7 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   # TPM (template-key sealing, keyring unlock).
   # Emitter locks: the undo-journal per-camera flock under the setgid
   # /run/lock/irlume directory (#542), and the per-stream bookkeeping flock,
-  # whose 'k' the state-dir ** rule does not grant (#283). The flat-path rule
-  # is kept one release for a still-running old binary at upgrade time.
+  # whose 'k' the state-dir ** rule does not grant (#283).
   /run/lock/irlume/ rw,
   /run/lock/irlume/irlume-emitter-*.lock rwk,
   # Raw TPM device conversation marker (ADR-0026): the handles already loaded
@@ -238,7 +234,6 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   # scopes the crash-recovery sweep to irlume's own leaked handles.
   /run/lock/irlume/tpm-raw-conversation rw,
   /run/lock/irlume/.tpm-raw-conversation.tmp-[0-9]*-[0-9]* rw,
-  /run/lock/irlume-emitter-*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/*.lock rwk,
   /var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,
   # Per-camera IR Face-AE ROI crash-recovery lock (ADR-0048).
@@ -292,11 +287,9 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /home/*/.local/share/keyrings/login.keyring r,
   /home/*/.local/share/keyrings/login.keyring.migrated r,
   /home/*/.local/share/keyrings/v1/ r,
-  # Retry accounting verifies its fixed ancestors, reads the boot identity,
-  # and flocks the private directory inode before publishing account records.
-  / r,
-  /var/ r,
-  /var/lib/ r,
+  # Retry accounting verifies its fixed ancestors (/, /var/, /var/lib/ granted
+  # above), reads the boot identity, and flocks the private directory inode
+  # before publishing account records.
   /proc/sys/kernel/random/boot_id r,
   /var/lib/irlume/retry/ rwk,
   # Per-account operation locks serialize face requests and retry recovery;
@@ -346,6 +339,9 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   /proc/[0-9]*/status r,
   # Inspect open descriptor flags/metadata on the daemon's own descriptors.
   owner @{PROC}/@{pid}/fdinfo/[0-9]* r,
+  # Detect single-UID unprivileged user namespaces when checking file ownership
+  # (platform.rs, trusted_lib.rs, kwallet.rs, fingerprint, pamwire.rs).
+  owner @{PROC}/@{pid}/uid_map r,
   # NETLINK_SOCK_DIAG listener verification at socket-activated startup.
   network netlink raw,
   /run/dbus/system_bus_socket rw,

@@ -16,7 +16,7 @@ own recipe. Everything the daemon does at *runtime* stays capability-detected.
 | models (bundled) | `/usr/share/irlume/models/*.onnx` |
 | camera profiles (ADR-0023) | `/usr/share/irlume/cameras.d/` (`0755` dir, `*.toml` `0644`) |
 | systemd units | `/usr/lib/systemd/system/irlumed.service` + `irlume-reconcile.path`/`.service` (self-heal watcher; all families incl. PPA enable the `.path`) |
-| LSM policy | Fedora SELinux module · Debian `apparmor/usr.bin.irlumed` (path-adjusted) · Arch none |
+| LSM policy | Fedora SELinux module · Debian/Ubuntu and Arch `apparmor/usr.bin.irlumed` (source installs: `apparmor/usr.local.bin.irlumed`) |
 
 Models are hosted as release assets (the `models-v2` release), not Git LFS; each
 lane fetches and sha256-verifies them at build time (`scripts/fetch-models.sh`,

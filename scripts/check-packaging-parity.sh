@@ -272,7 +272,7 @@ uncommented() { sed 's/[[:space:]]*#.*$//' "$1"; }
 for model in $models; do
   for lane in "${LANES[@]}"; do
     dest="$(dest_for "$lane")"
-    if uncommented "$lane" | grep -F -A1 -- "$model" | grep -qF -- "$dest"; then
+    if uncommented "$lane" | grep -F -A1 -- "$model" | grep -F -- "$dest" >/dev/null; then
       printf '  ok    %-34s %s\n' "$model" "$lane"
     else
       printf '  MISS  %-34s %s (named but not installed)\n' "$model" "$lane"
@@ -285,8 +285,8 @@ for model in $models; do
   # that was downloaded and then never copied into the derivation output.
   ext="${model##*.}"
   # shellcheck disable=SC2016  # `$out` is literal text in the derivation
-  if uncommented nix/package.nix | grep -F -- "$model" | grep -qF -- '$out' \
-    && uncommented nix/package.nix | grep -qF -- "*.$ext"; then
+  if uncommented nix/package.nix | grep -F -- "$model" | grep -F -- '$out' >/dev/null \
+    && uncommented nix/package.nix | grep -F -- "*.$ext" >/dev/null; then
     printf '  ok    %-34s %s\n' "$model" nix/package.nix
   else
     printf '  MISS  %-34s %s (named but not installed)\n' "$model" nix/package.nix
@@ -303,7 +303,7 @@ AUTH_PAYLOAD=(irlume-password-verify irlume-retry-reset org.irlume.enroll.policy
 for artifact in "${AUTH_PAYLOAD[@]}"; do
   for lane in "${LANES[@]}"; do
     dest="$(dest_for "$lane")"
-    if uncommented "$lane" | grep -F -A1 -- "$artifact" | grep -qF -- "$dest"; then
+    if uncommented "$lane" | grep -F -A1 -- "$artifact" | grep -F -- "$dest" >/dev/null; then
       printf '  ok    %-34s %s\n' "$artifact" "$lane"
     else
       printf '  MISS  %-34s %s (not installed)\n' "$artifact" "$lane"
@@ -317,9 +317,9 @@ for artifact in "${AUTH_PAYLOAD[@]}"; do
     irlume-retry-reset) target="share/irlume/pam/$artifact" ;;
     *) target="share/polkit-1/actions/$artifact" ;;
   esac
-  if uncommented nix/package.nix | grep -F -- "\$out/$target" | grep -qF 'install -'; then
+  if uncommented nix/package.nix | grep -F -- "\$out/$target" | grep -F 'install -' >/dev/null; then
     printf '  ok    %-34s %s\n' "$artifact" nix/package.nix
-  elif uncommented nix/package.nix | grep -F -B1 -- "\$out/$target" | grep -qF 'install -'; then
+  elif uncommented nix/package.nix | grep -F -B1 -- "\$out/$target" | grep -F 'install -' >/dev/null; then
     printf '  ok    %-34s %s\n' "$artifact" nix/package.nix
   else
     printf '  MISS  %-34s %s (not installed)\n' "$artifact" nix/package.nix
@@ -619,7 +619,7 @@ if [ -z "$ort_sha_ref" ] || [ -z "$ort_ref" ]; then
 else
   doc_check="echo '$ort_sha_ref  onnxruntime-linux-x64-$ort_ref.tgz' | sha256sum -c - &&"
   if grep -F -A1 -- "$doc_check" "$ORT_DEV_GUIDE" \
-      | grep -qF -- "tar xzf onnxruntime-linux-x64-$ort_ref.tgz"; then
+      | grep -F -- "tar xzf onnxruntime-linux-x64-$ort_ref.tgz" >/dev/null; then
     printf '  ok    %-42s %s\n' "$ORT_DEV_GUIDE" "$doc_check"
   else
     printf '  MISS  %-42s %s, then the tar command\n' "$ORT_DEV_GUIDE" "$doc_check"
@@ -801,7 +801,6 @@ APPARMOR_RUNTIME_RULES=(
   "/var/lib/ r,"
   "/run/lock/irlume/ rw,"
   "/run/lock/irlume/irlume-emitter-*.lock rwk,"
-  "/run/lock/irlume-emitter-*.lock rwk,"
   "/var/lib/irlume/ir-emitter-stream/*.lock rwk,"
   "/var/lib/irlume/ir-emitter-stream/selectors/*.lock rwk,"
   "/var/lib/irlume/ir-roi/*.lock rwk,"
@@ -846,6 +845,8 @@ APPARMOR_RUNTIME_RULES=(
   "/var/cache/irlume/** rwk,"
   # Inspect open descriptor flags/metadata on the daemon's own descriptors.
   "owner @{PROC}/@{pid}/fdinfo/[0-9]* r,"
+  # Detect single-UID unprivileged user namespaces when checking file ownership.
+  "owner @{PROC}/@{pid}/uid_map r,"
   # NETLINK_SOCK_DIAG listener verification at socket-activated startup.
   "network netlink raw,"
   # Verified O_PATH/fstat GNOME keyring backend detection (kwallet.rs):
@@ -879,7 +880,7 @@ for profile in "${APPARMOR_PROFILES[@]}"; do
   done
   normalized="$(uncommented "$profile" | tr -s '[:space:]' ' ')"
   for dbus_rule in "${APPARMOR_DBUS_RULES[@]}"; do
-    if printf '%s' "$normalized" | grep -Fq -- "$dbus_rule"; then
+    if printf '%s' "$normalized" | grep -F -- "$dbus_rule" >/dev/null; then
       printf '  ok    %-48s %s\n' "dbus login1 Properties.Get" "$profile"
     else
       printf '  MISS  %-48s %s\n' "$dbus_rule" "$profile"
@@ -1463,11 +1464,6 @@ if errors:
     sys.exit(1)
 PY
 
-if [ "$fail" -ne 0 ]; then
-  echo "packaging parity: FAILED"
-  exit 1
-fi
-
 echo
 echo "== packaging license metadata consistency =="
 python3 - <<'PY' || fail=1
@@ -1659,11 +1655,6 @@ if spec_text is not None:
 if errors:
     sys.exit(1)
 PY
-
-if [ "$fail" -ne 0 ]; then
-  echo "packaging parity: FAILED"
-  exit 1
-fi
 
 # The hardware matrix is GENERATED (survey action item: Howdy's and visage's
 # hand-maintained compat pages both rotted). The committed HARDWARE.md must

@@ -447,7 +447,7 @@ end_case() {
     for e in /proc/[0-9]*/environ; do
         p="${e#/proc/}"; p="${p%/environ}"
         [[ "$p" == "$BASHPID" ]] && continue
-        if { tr '\0' '\n' <"$e"; } 2>/dev/null | grep -qxF "$needle"; then
+        if { tr '\0' '\n' <"$e"; } 2>/dev/null | grep -xF "$needle" >/dev/null; then
             kill "$p" 2>/dev/null; left+=" $p"
         fi
     done
@@ -580,7 +580,7 @@ check_delivered() {  # the assertions shared by every case that delivers
 }
 
 check_clean() {  # no bus name activated by the helper, no helper process left
-    if grep -a 'Activating service' "$DIR/dbus.log" | grep -q 'irlume-gkr-unlock'; then
+    if grep -a 'Activating service' "$DIR/dbus.log" | grep 'irlume-gkr-unlock' >/dev/null; then
         bad "the helper activated a bus name: $(grep -a 'Activating service' "$DIR/dbus.log" | grep 'irlume-gkr-unlock' | head -1)"
     else
         ok "the helper activated no bus name"

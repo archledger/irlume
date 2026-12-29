@@ -314,7 +314,7 @@ test result: ok. 2 passed; 0 failed'
   passthrough="$("$0" --min 1 -- printf 'test result: ok. 1 passed;\n' 2>/dev/null)"
 
   n=$((n + 1))
-  if printf '%s' "$passthrough" | grep -qF 'test result: ok. 1 passed;'; then
+  if printf '%s' "$passthrough" | grep -F 'test result: ok. 1 passed;' >/dev/null; then
     printf '  ok   %s\n' "command output is passed through to stdout"
   else
     printf '  FAIL %s\n' "command output is passed through to stdout"
@@ -324,7 +324,7 @@ test result: ok. 2 passed; 0 failed'
   # The confirmation line is the only evidence in a CI log that the guard ran at
   # all. Without it, a guard someone deleted looks exactly like a passing one.
   n=$((n + 1))
-  if printf '%s' "$passthrough" | grep -qF 'run-tests-guarded: 1 test(s) passed'; then
+  if printf '%s' "$passthrough" | grep -F 'run-tests-guarded: 1 test(s) passed' >/dev/null; then
     printf '  ok   %s\n' "the observed count is reported for the log"
   else
     printf '  FAIL %s\n' "the observed count is reported for the log"

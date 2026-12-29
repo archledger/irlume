@@ -161,7 +161,7 @@ ident() { # ir node -> "vid:pid devpath"
     bus=$(v4l2-ctl -d "$1" --info 2>/dev/null | grep "Bus info" | head -1 | sed 's/.*usb-//;s/ .*//')
     for d in /sys/bus/usb/devices/*/; do
         [ -f "$d/idVendor" ] || continue
-        if find "$d" -maxdepth 3 -name "$(basename "$1")" 2>/dev/null | grep -q .; then
+        if find "$d" -maxdepth 3 -name "$(basename "$1")" 2>/dev/null | grep . >/dev/null; then
             echo "$(cat "$d/idVendor"):$(cat "$d/idProduct") $(readlink -f "$d" | sed 's,/sys,,')"
             return
         fi

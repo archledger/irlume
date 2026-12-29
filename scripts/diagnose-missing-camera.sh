@@ -39,7 +39,7 @@ lsusb -t 2>&1 || true
 # writing to, since some camera controllers enumerate under a different ID when
 # they are not running normal firmware.
 say "Camera identity"
-if lsusb 2>/dev/null | grep -qiE '174f:'; then
+if lsusb 2>/dev/null | grep -iE '174f:' >/dev/null; then
   lsusb | grep -iE '174f:'
 else
   echo "The camera (174f:*) is not on the bus."

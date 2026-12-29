@@ -404,7 +404,7 @@ setup >"$OUT/run-killed.out" 2>&1 &
 client=$!
 killed=no
 for _ in $(seq 1 900); do
-    if since killed "$at" | grep -aq "journal saved"; then
+    if since killed "$at" | grep -a "journal saved" >/dev/null; then
         kill -KILL "$daemon_pid" 2>/dev/null && killed=yes
         break
     fi

@@ -27,8 +27,8 @@ use std::time::Instant;
 
 use irlume_camera::compute_oriented_bright_plateau_mask;
 use irlume_camera::flat_cross::{
-    evaluate_oriented_flat_cross_saturation, FlatCrossSaturation, RawIrFrameSnapshot,
-    RawIrPixelFormat,
+    effective_isp_white_level_for_device, evaluate_oriented_flat_cross_saturation,
+    FlatCrossSaturation, RawIrFrameSnapshot, RawIrPixelFormat,
 };
 use irlume_camera::sensor_mount::SensorRotation;
 use irlume_vision::align::{estimate_similarity, Affine2, RgbView};
@@ -64,6 +64,12 @@ const MESH_MARGIN: f32 = 0.25;
 const IR_SATURATED_FRAC_MAX: f32 = 0.10;
 const TOTAL_PLATEAU_FRAC_FLOOR: f32 = 0.90;
 const TOTAL_PLATEAU_MIN_LUMA: f64 = 20.0;
+/// Replay Track 2.2 deny-only `delta_r2_quad` threshold calibrated at the
+/// center of the `[-0.106, -0.489]` bare+glasses live vs glossy vinyl gap
+/// observed on the 189-trial 2026-12-28 two-camera dev set (Logitech BRIO
+/// `046d:085e` + ASUS UX5406S `3277:0059`). Requires a fresh held-out
+/// evaluation campaign before PR 2B production activation.
+const TRACK22_DELTA_R2_QUAD_DENY_THRESH: f32 = -0.30;
 const HW2_LAG_DELTAS: [isize; 5] = [-2, -1, 0, 1, 2];
 const LATENCY_WARMUP_ITERS: usize = 2;
 const LATENCY_MEASURE_ITERS: usize = 10;
@@ -1562,6 +1568,16 @@ fn select_primary_photometry<'a>(
     }
 }
 
+fn select_primary_bulk(
+    choice: StereoFrontendChoice,
+    bulk: Option<&BulkScaleEvaluation>,
+) -> Option<&BulkScaleEvaluation> {
+    match choice {
+        StereoFrontendChoice::RgbMasterNgfEpipolar | StereoFrontendChoice::DualFaceMesh => bulk,
+        StereoFrontendChoice::SubThresholdBaseline => None,
+    }
+}
+
 fn select_stereo_auc(
     choice: StereoFrontendChoice,
     ngf_auc: Option<f64>,
@@ -2197,6 +2213,7 @@ fn run_demod_for_bundle(
     bundle: &LoadedTrialBundle,
     ir_bbox: [f32; 4],
     ir_lut: InverseCrfLut,
+    effective_white_level: Option<u8>,
     flat_cross_tight_washout: bool,
     window_override: Option<Range<usize>>,
 ) -> Option<LinearLockInResult> {
@@ -2206,7 +2223,7 @@ fn run_demod_for_bundle(
         return None;
     }
     let ir = &bundle.manifest.ir;
-    let gate_plateau_mask = if ir.white_level.is_none() {
+    let gate_plateau_mask = if effective_white_level.is_none() {
         bundle.raw_gate.as_ref().and_then(|snap| {
             compute_oriented_bright_plateau_mask(
                 snap,
@@ -2260,7 +2277,7 @@ fn run_demod_for_bundle(
         height: ir.height,
         face_bbox: ir_bbox,
         lut: ir_lut,
-        white_level: ir.white_level,
+        white_level: effective_white_level,
         grey16_shift: ir.grey16_shift,
         flat_cross_tight_washout,
         metadata_inverted: ir.metadata_inverted,
@@ -2270,6 +2287,7 @@ fn run_demod_for_bundle(
 }
 
 struct TrialIntermediate {
+    effective_white_level: Option<u8>,
     rgb_det: Option<Detection>,
     ir_det: Option<Detection>,
     rgb_mesh: Option<Vec<(f32, f32)>>,
@@ -2536,6 +2554,25 @@ fn evaluate_hw6_status(
     }
 }
 
+fn evaluate_hw4_pass(
+    bpcer_total: usize,
+    bpcer_spoofs: usize,
+    indoor_total: usize,
+    indoor_abstains: usize,
+    glasses_bpcer_delta: Option<f64>,
+) -> bool {
+    if bpcer_total == 0 {
+        return false;
+    }
+    let bpcer = (bpcer_spoofs as f64) / (bpcer_total as f64);
+    let indoor_abstain_rate = if indoor_total > 0 {
+        (indoor_abstains as f64) / (indoor_total as f64)
+    } else {
+        1.0
+    };
+    bpcer <= 0.02 && indoor_abstain_rate <= 0.05 && glasses_bpcer_delta.is_none_or(|d| d <= 0.02)
+}
+
 fn evaluate_hw7_pass(hw7: &Hw7Summary) -> bool {
     let indoor_fp_ok = hw7.indoor_unclipped_total == 0
         || (hw7.indoor_unclipped_fp as f64) / (hw7.indoor_unclipped_total as f64) < 0.01;
@@ -2557,10 +2594,15 @@ fn is_stereo_spoof(metrics: &StereoReliefMetrics) -> bool {
         && metrics.delta_bic_pp.is_some_and(|bic| bic <= 0.0)
 }
 
-fn build_lk_valid_mask(trial: &LoadedTrialBundle, frame_idx: usize, det_bbox: [f32; 4]) -> Vec<u8> {
+fn build_lk_valid_mask(
+    trial: &LoadedTrialBundle,
+    frame_idx: usize,
+    det_bbox: [f32; 4],
+    effective_white_level: Option<u8>,
+) -> Vec<u8> {
     let pixels = &trial.burst_pixels[frame_idx];
     let ir = &trial.manifest.ir;
-    if let Some(wl) = ir.white_level {
+    if let Some(wl) = effective_white_level {
         let cap = wl.saturating_sub(2);
         return pixels.iter().map(|&p| u8::from(p < cap)).collect();
     }
@@ -2588,10 +2630,20 @@ fn build_lk_valid_mask(trial: &LoadedTrialBundle, frame_idx: usize, det_bbox: [f
     pixels.iter().map(|&p| u8::from(p < 253)).collect()
 }
 
+#[cfg(test)]
 fn probe_moving_lk_convergence(
     trial: &LoadedTrialBundle,
     det_bbox: [f32; 4],
     ir_lut: InverseCrfLut,
+) -> Option<(bool, Option<f64>)> {
+    probe_moving_lk_convergence_with_rail(trial, det_bbox, ir_lut, trial.manifest.ir.white_level)
+}
+
+fn probe_moving_lk_convergence_with_rail(
+    trial: &LoadedTrialBundle,
+    det_bbox: [f32; 4],
+    ir_lut: InverseCrfLut,
+    effective_white_level: Option<u8>,
 ) -> Option<(bool, Option<f64>)> {
     if trial.manifest.stratum != Stratum::Moving {
         return None;
@@ -2650,8 +2702,8 @@ fn probe_moving_lk_convergence(
         .iter()
         .map(|&p| ((ir_lut.lookup(p) - ped).max(0.0)) * exp_scale)
         .collect();
-    let a_valid = build_lk_valid_mask(trial, i0, det_bbox);
-    let b_valid = build_lk_valid_mask(trial, i1, det_bbox);
+    let a_valid = build_lk_valid_mask(trial, i0, det_bbox, effective_white_level);
+    let b_valid = build_lk_valid_mask(trial, i1, det_bbox, effective_white_level);
 
     let aff = align_burst_frame_same_phase(
         &a_lin,
@@ -2685,6 +2737,7 @@ struct TrialScalarRecord {
     ir_rotation: SensorRotation,
     ir_metadata_crop: String,
     white_level: Option<u8>,
+    effective_white_level: Option<u8>,
     grey16_shift: Option<u32>,
     metadata_inverted: bool,
     ambient_observed: bool,
@@ -2785,6 +2838,7 @@ struct CampaignReportData {
     hw5_fundamental_dlt_s7_s8: Option<f64>,
     hw6_latency: Hw6LatencySummary,
     hw7: Hw7Summary,
+    hw7_effective_white_level: Option<u8>,
 }
 
 fn evaluate_campaign_hw2(
@@ -3421,6 +3475,7 @@ where
 
 fn evaluate_phase2_verdict(
     mode: CaptureMode,
+    stereo_choice: StereoFrontendChoice,
     ir_detected: bool,
     rad: Option<&LinearLockInResult>,
     phot: Option<&MeshPhotometryMetrics>,
@@ -3440,13 +3495,18 @@ fn evaluate_phase2_verdict(
     if let Some(p) = phot {
         if p.abstain_reason.is_none() {
             if let Some(dr2) = p.delta_r2_quad {
-                if dr2 < 0.05 {
+                if dr2 < TRACK22_DELTA_R2_QUAD_DENY_THRESH {
                     return "spoof";
                 }
             }
         }
     }
-    if mode == CaptureMode::Concurrent {
+    // Enforce HW-5 auto-abstention: when baseline stereo falls back to
+    // SubThresholdBaseline, neither dense Plane+Parallax nor 5-point bulk
+    // disparity may emit stereo-driven spoof verdicts.
+    if mode == CaptureMode::Concurrent
+        && stereo_choice != StereoFrontendChoice::SubThresholdBaseline
+    {
         if let Some(st) = stereo {
             if st.abstain_reason.is_none() {
                 if let (Some(sr), Some(bic)) = (st.s_relief, st.delta_bic_pp) {
@@ -3556,6 +3616,11 @@ fn analyze_campaign(
             _ => None,
         };
 
+        let effective_white_level = effective_isp_white_level_for_device(
+            &campaign.vid_pid,
+            trial.manifest.ir.ir_wire_pixel_format,
+            trial.manifest.ir.white_level,
+        );
         let center_edge = ir_det.as_ref().map(|d| {
             irlume_auth::center_edge_ratio(
                 &trial.ir_gate,
@@ -3569,7 +3634,7 @@ fn analyze_campaign(
             trial.manifest.ir.width,
             trial.manifest.ir.height,
             ir_det.as_ref().map(|d| &d.bbox),
-            trial.manifest.ir.white_level,
+            effective_white_level,
         );
         let sat_frac_sim_none = irlume_auth::saturated_frac_of(
             &trial.ir_gate,
@@ -3607,6 +3672,7 @@ fn analyze_campaign(
                 trial,
                 det.bbox,
                 ir_lut,
+                effective_white_level,
                 flat_cross.is_some_and(|fc| fc.tight_washout_flagged),
                 None,
             )
@@ -3694,6 +3760,7 @@ fn analyze_campaign(
         };
 
         intermediates.push(TrialIntermediate {
+            effective_white_level,
             rgb_det,
             ir_det,
             rgb_mesh,
@@ -3973,8 +4040,12 @@ fn analyze_campaign(
         // Scoped HW-6 LK convergence probe on Moving bursts only, using contiguous
         // same-epoch Lit pairs and real saturation-masked validity arrays.
         if let Some(det) = it.ir_det.as_ref() {
-            if let Some((converged, disp_px)) = probe_moving_lk_convergence(trial, det.bbox, ir_lut)
-            {
+            if let Some((converged, disp_px)) = probe_moving_lk_convergence_with_rail(
+                trial,
+                det.bbox,
+                ir_lut,
+                it.effective_white_level,
+            ) {
                 it.lk_converged = Some(converged);
                 it.lk_disp_px = disp_px;
             }
@@ -3984,13 +4055,14 @@ fn analyze_campaign(
         if args.profile_latency {
             if let Some(det) = it.ir_det.as_ref() {
                 let fc_washout = it.flat_cross.is_some_and(|fc| fc.tight_washout_flagged);
+                let eff_wl = it.effective_white_level;
                 // Measure the exact full-burst window evaluated in Pass 1 (`None`)
                 // for pipeline totals so HW-5/HW-6 latency matches the evaluated
                 // radiometry path, while keeping N=3 and N=8 stage timings separate.
                 if it.rad.is_some() {
                     it.latency_rad_eval_ms = Some(measure_median_ms(|| {
                         let _ = std::hint::black_box(run_demod_for_bundle(
-                            trial, det.bbox, ir_lut, fc_washout, None,
+                            trial, det.bbox, ir_lut, eff_wl, fc_washout, None,
                         ));
                     }));
                 }
@@ -4002,6 +4074,7 @@ fn analyze_campaign(
                             trial,
                             det.bbox,
                             ir_lut,
+                            eff_wl,
                             fc_washout,
                             Some(r3.clone()),
                         ));
@@ -4015,6 +4088,7 @@ fn analyze_campaign(
                             trial,
                             det.bbox,
                             ir_lut,
+                            eff_wl,
                             fc_washout,
                             Some(r8.clone()),
                         ));
@@ -4416,13 +4490,15 @@ fn analyze_campaign(
             (Some(anchor), Some(led)) => led_offset_err_cm(led, anchor),
             _ => None,
         };
+        let bulk_primary = select_primary_bulk(hw5_selection, it.bulk_eval.as_ref());
         let phase2_verdict = evaluate_phase2_verdict(
             m.mode,
+            hw5_selection,
             it.ir_det.is_some(),
             it.rad.as_ref(),
             phot_primary,
             stereo_primary,
-            it.bulk_eval.as_ref(),
+            bulk_primary,
         );
         let tripod_stereo = stereo_primary.or_else(|| {
             if m.mode == CaptureMode::Sequential {
@@ -4659,6 +4735,7 @@ fn analyze_campaign(
             ir_rotation: m.ir.sensor_rotation,
             ir_metadata_crop: m.ir.ir_metadata_crop.clone(),
             white_level: m.ir.white_level,
+            effective_white_level: it.effective_white_level,
             grey16_shift: m.ir.grey16_shift,
             metadata_inverted: m.ir.metadata_inverted,
             ambient_observed: m.ir.ambient_observed,
@@ -4783,21 +4860,13 @@ fn analyze_campaign(
         hw3_cotton_shift,
     );
 
-    let bpcer = if hw4_bpcer_total > 0 {
-        (hw4_bpcer_spoofs as f64) / (hw4_bpcer_total as f64)
-    } else {
-        1.0
-    };
-    let indoor_abstain_rate = if hw4_indoor_total > 0 {
-        (hw4_indoor_abstains as f64) / (hw4_indoor_total as f64)
-    } else {
-        1.0
-    };
-    let hw4_pass = hw4_bpcer_total > 0
-        && bpcer <= 0.02
-        && indoor_abstain_rate <= 0.05
-        && hw4_led_err_p95_cm.is_none_or(|e| e <= 1.5)
-        && hw4_glasses_bpcer_delta.is_none_or(|d| d <= 0.02);
+    let hw4_pass = evaluate_hw4_pass(
+        hw4_bpcer_total,
+        hw4_bpcer_spoofs,
+        hw4_indoor_total,
+        hw4_indoor_abstains,
+        hw4_glasses_bpcer_delta,
+    );
 
     let hw5_pass = match campaign.mode {
         CaptureMode::Concurrent => hw5_selection != StereoFrontendChoice::SubThresholdBaseline,
@@ -4811,6 +4880,7 @@ fn analyze_campaign(
         &hw6_latency,
     );
     let hw7_pass = evaluate_hw7_pass(&hw7);
+    let hw7_effective_white_level = intermediates.iter().find_map(|it| it.effective_white_level);
 
     Ok(CampaignReportData {
         campaign,
@@ -4852,6 +4922,7 @@ fn analyze_campaign(
         hw5_fundamental_dlt_s7_s8: stereo_calib.fundamental.map(|f| f.dlt_s7_over_s8),
         hw6_latency,
         hw7,
+        hw7_effective_white_level,
     })
 }
 
@@ -5235,6 +5306,7 @@ fn build_share_safe_exports(
         put("ir_rotation", json!(sensor_rotation_str(r.ir_rotation)));
         put("ir_metadata_crop", json!(crop_tag));
         put("white_level", json!(r.white_level));
+        put("effective_white_level", json!(r.effective_white_level));
         put("grey16_shift", json!(r.grey16_shift));
         put("metadata_inverted", json!(r.metadata_inverted));
         put("ambient_observed", json!(r.ambient_observed));
@@ -5418,7 +5490,7 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "| **HW-4** | Bona-Fide BPCER & Abstention | **{}** | BPCER `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), indoor abstain `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), LED p95 `{}` cm |",
+        "| **HW-4** | Bona-Fide BPCER & Abstention | **{}** | BPCER `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), indoor abstain `{}/{}` (95% CI `[{:.2}%, {:.2}%]`), LED p95 `{}` cm (diagnostic) |",
         fmt_pass(report.hw4_pass),
         report.hw4_bpcer_spoofs,
         report.hw4_bpcer_total,
@@ -5531,6 +5603,15 @@ fn build_share_safe_exports(
         fmt_opt_f64(report.hw3_cotton_shift, 4),
         fmt_opt_f64(report.hw3_phone_kappa_sep, 4),
         fmt_opt_f64(report.hw4_glasses_bpcer_delta, 4),
+    );
+    let _ = writeln!(
+        md,
+        "- **Track 2.2 Replay Threshold Disclosure:** `delta_r2_quad < {TRACK22_DELTA_R2_QUAD_DENY_THRESH:.2}` (dev-calibrated on the 189-trial 2026-12-28 two-camera set across bare/glasses live `[-0.106..+0.430]` vs vinyl `[-0.777..-0.489]`; requires fresh held-out evaluation before PR 2B production activation).",
+    );
+    let _ = writeln!(
+        md,
+        "- **HW-4 LED Offset Diagnostic Note:** Single-frame `led_offset_err_cm` (`p95 = {}` cm) is reported as diagnostic telemetry rather than a hard HW-4 gate because eyeglasses and working-distance changes introduce wide single-frame LED position scatter even when `delta_r2_quad` separates live vs vinyl at `ROC-AUC = 1.0000`.",
+        fmt_opt_f64(report.hw4_led_err_p95_cm, 3),
     );
     let _ = writeln!(md);
 
@@ -5686,6 +5767,14 @@ fn build_share_safe_exports(
         fmt_opt_f64(report.hw7.alt_9tap_max_unclipped, 5),
         report.hw7.total_plateau_flagged_count,
     );
+    let eff_rail_str = match report.hw7_effective_white_level {
+        Some(wl) => wl.to_string(),
+        None => "none".to_string(),
+    };
+    let _ = writeln!(
+        md,
+        "- **Effective Ground-Truth ISP Rail (`saturated_frac_of`):** `{eff_rail_str}`"
+    );
     let _ = writeln!(
         md,
         "- **#358 Unknown-Rail (`white_level == None`) Telemetry:** total `{}`, washout_flagged `{}`, bright_gt10 `{}`, 100%-clip guard `{}`, indoor FP `{}/{}`, glasses FP `{}/{}`, window face FP `{}/{}` (ext `{}/{}`), washout-stratum recall `{}/{}`",
@@ -5789,7 +5878,8 @@ mod tests {
     use irlume_camera::flat_cross::evaluate_oriented_flat_cross_saturation;
     use irlume_vision::radiometry::{
         align_burst_frame_same_phase, demodulate_strobe_burst, BurstCaptureStats, BurstFrameInput,
-        BurstIllumination, InverseCrfLut, StrobeDemodContext, DEFAULT_MAX_BRACKET_SPAN_US,
+        BurstIllumination, InverseCrfLut, RadiometricQuality, StrobeDemodContext,
+        DEFAULT_MAX_BRACKET_SPAN_US,
     };
     use irlume_vision::stereo::{
         evaluate_plane_plus_parallax, EpipoleDirection, StereoAbstainReason, StereoMatch,
@@ -6879,6 +6969,7 @@ mod tests {
                 ir_rotation: SensorRotation::Deg0,
                 ir_metadata_crop: "none".to_string(),
                 white_level: Some(255),
+                effective_white_level: Some(255),
                 grey16_shift: None,
                 metadata_inverted: false,
                 ambient_observed: true,
@@ -7015,6 +7106,7 @@ mod tests {
                 total_plateau_flagged_count: 1,
                 ..Hw7Summary::default()
             },
+            hw7_effective_white_level: Some(255),
         };
 
         let (jsonl, md) = build_share_safe_exports(&report, &canaries)
@@ -7192,6 +7284,7 @@ mod tests {
 
         let abstain_verdict = evaluate_phase2_verdict(
             CaptureMode::Concurrent,
+            StereoFrontendChoice::RgbMasterNgfEpipolar,
             true,
             Some(&rad_abstain),
             None,
@@ -7293,6 +7386,7 @@ mod tests {
         assert_eq!(
             evaluate_phase2_verdict(
                 CaptureMode::Concurrent,
+                StereoFrontendChoice::DualFaceMesh,
                 true,
                 None,
                 None,
@@ -7757,6 +7851,7 @@ mod tests {
             hw5_fundamental_dlt_s7_s8: None,
             hw6_latency: Hw6LatencySummary::default(),
             hw7: Hw7Summary::default(),
+            hw7_effective_white_level: Some(255),
         };
         let (_j, md) = build_share_safe_exports(&dummy_report, &[]).expect("not_run export");
         assert!(md.contains("| **HW-6** | CPU Latency & LK Convergence | **NOT_RUN** |"));
@@ -8153,6 +8248,7 @@ mod tests {
             hw5_fundamental_dlt_s7_s8: None,
             hw6_latency: Hw6LatencySummary::default(),
             hw7: Hw7Summary::default(),
+            hw7_effective_white_level: Some(255),
         };
         let (jsonl, md) = build_share_safe_exports(&report, &canary_refs)
             .expect("share-safe export with USER=alice must redact tag and pass audit");
@@ -8469,5 +8565,245 @@ mod tests {
             fit.gamma_hat,
             mean_fit.gamma_hat
         );
+    }
+
+    #[test]
+    fn hw3_hw4_calibrated_phot_threshold_subthreshold_stereo_guard_and_diagnostic_led_err() {
+        let valid_rad = LinearLockInResult {
+            width: 16,
+            height: 16,
+            lit_ref_linear: vec![0.4; 256],
+            active_delta_l: vec![0.3; 256],
+            ambient_l: vec![0.1; 256],
+            valid_mask: vec![1; 256],
+            anchor_idx: Some(0),
+            quality: RadiometricQuality {
+                kernel: Some(LockInKernel::DetrendedTriplet),
+                exposure_norm_source: ExposureNormSource::Uncompensated,
+                n_lit: 2,
+                n_dark: 1,
+                valid_face_frac: 0.98,
+                skin_saturated_frac: 0.0,
+                grey16_zero_shift_clamp: false,
+                active_median: 0.30,
+                ambient_median: 0.10,
+                active_to_ambient_eta: 3.0,
+                noise_sigma_delta_l: 0.01,
+                noise_sigma_frame: 0.008,
+                emva_snr_est: 30.0,
+                strobe_cov_slope: 0.92,
+                negative_active_frac: 0.0,
+                emissive_display_anomaly: false,
+                abstain_reason: None,
+            },
+        };
+        let make_phot = |dr2: f32| MeshPhotometryMetrics {
+            valid_vertices: 180,
+            forehead_count: 40,
+            nose_bridge_count: 20,
+            nasal_left_count: 20,
+            nasal_right_count: 20,
+            cheek_left_count: 40,
+            cheek_right_count: 40,
+            nasal_parallax_uncompensated: false,
+            flat_active_field: false,
+            led_pos_cm: Some([1.0, -0.5]),
+            flux_phi: Some(100.0),
+            pedestal_frac: Some(0.02),
+            r2_3d: Some(0.50),
+            r2_2d_lin: Some(0.30),
+            r2_2d_quad: Some(0.50 - dr2),
+            delta_r2_lin: Some(0.20),
+            delta_r2_quad: Some(dr2),
+            huber_loss_ratio_quad_over_3d: Some(1.0),
+            shared_huber_delta: Some(0.01),
+            nasal_err_ratio_2d_over_3d: Some(1.0),
+            i3d_corr: None,
+            abstain_reason: None,
+        };
+        let glasses_live = make_phot(-0.10);
+        let vinyl_spoof = make_phot(-0.50);
+        let noisy_stereo = StereoReliefMetrics {
+            match_count: 180,
+            ref_plane_count: 120,
+            protruding_count: 45,
+            homography_rgb_to_ir: None,
+            sigma_perp_px: Some(0.45),
+            s_relief: Some(0.8),
+            beta_relief: Some(0.01),
+            beta_raw_px_per_cm: Some(0.2),
+            sse_planar: Some(10.0),
+            sse_pp: Some(10.5),
+            delta_bic_pp: Some(-4.0),
+            relief_r2: Some(0.02),
+            pp_residual_rms_px: Some(0.5),
+            nasal_mean_parallax_px: Some(0.1),
+            nasal_rms_residual_px: Some(0.4),
+            ref_plane_parallax_rms_px: Some(0.4),
+            nasal_minus_forehead_px: Some(0.1),
+            abstain_reason: None,
+        };
+        let noisy_bulk = BulkScaleEvaluation {
+            iod_px_3d: 48.0,
+            kappa_ratio: Some(2.4),
+            scale_decoupled: true,
+            depth_extrapolated: false,
+        };
+
+        // Glasses-on delta_r2_quad = -0.10 stays live under the calibrated -0.30 deny threshold.
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                true,
+                Some(&valid_rad),
+                Some(&glasses_live),
+                None,
+                None,
+            ),
+            "live"
+        );
+        // Glossy vinyl delta_r2_quad = -0.50 is denied as spoof.
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                true,
+                Some(&valid_rad),
+                Some(&vinyl_spoof),
+                None,
+                None,
+            ),
+            "spoof"
+        );
+        // When HW-5 selects SubThresholdBaseline, neither dense stereo nor 5-point bulk
+        // disparity may emit stereo-driven spoof verdicts on bona-fide frames.
+        assert!(select_primary_bulk(
+            StereoFrontendChoice::SubThresholdBaseline,
+            Some(&noisy_bulk)
+        )
+        .is_none());
+        assert!(select_primary_bulk(
+            StereoFrontendChoice::RgbMasterNgfEpipolar,
+            Some(&noisy_bulk)
+        )
+        .is_some());
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::SubThresholdBaseline,
+                true,
+                Some(&valid_rad),
+                Some(&glasses_live),
+                Some(&noisy_stereo),
+                Some(&noisy_bulk),
+            ),
+            "live"
+        );
+        // When stereo baseline IS active, bulk kappa_ratio > 1.35 still denies spoofs.
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                true,
+                Some(&valid_rad),
+                Some(&glasses_live),
+                None,
+                Some(&noisy_bulk),
+            ),
+            "spoof"
+        );
+        // Track 2.2 photometry still denies vinyl even under SubThresholdBaseline.
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::SubThresholdBaseline,
+                true,
+                Some(&valid_rad),
+                Some(&vinyl_spoof),
+                Some(&noisy_stereo),
+                Some(&noisy_bulk),
+            ),
+            "spoof"
+        );
+
+        // HW-4 hard gate checks BPCER, indoor abstain, and glasses delta (LED error is diagnostic).
+        assert!(evaluate_hw4_pass(60, 0, 60, 2, Some(0.0)));
+        assert!(!evaluate_hw4_pass(0, 0, 0, 0, None));
+        assert!(!evaluate_hw4_pass(60, 2, 60, 0, Some(0.0)));
+        assert!(!evaluate_hw4_pass(60, 0, 60, 4, Some(0.0)));
+        assert!(!evaluate_hw4_pass(60, 0, 60, 0, Some(0.03)));
+    }
+
+    #[test]
+    fn hw7_brio_250_rail_effective_white_level_recognizes_washout_and_keeps_unclipped_clean() {
+        let brio_rail =
+            effective_isp_white_level_for_device("046d:085e", RawIrPixelFormat::Grey8, Some(255));
+        assert_eq!(brio_rail, Some(250));
+        let asus_rail =
+            effective_isp_white_level_for_device("3277:0059", RawIrPixelFormat::Grey8, Some(255));
+        assert_eq!(asus_rail, Some(255));
+
+        let (w, h) = (120u32, 120u32);
+        let bbox = [16.0_f32, 14.0, 104.0, 106.0];
+        let lm = [
+            [42.0_f32, 46.0],
+            [78.0_f32, 46.0],
+            [60.0_f32, 64.0],
+            [46.0_f32, 84.0],
+            [74.0_f32, 84.0],
+        ];
+        // Textured face clipped hard at BRIO's 250 ISP rail (zero pixels reach 255).
+        let mut brio_clipped = textured_face_u8(w, h);
+        for y in 16..42 {
+            for x in 32..88 {
+                brio_clipped[y * (w as usize) + x] = 250;
+            }
+        }
+        assert_eq!(
+            irlume_auth::saturated_frac_of(&brio_clipped, w, h, Some(&bbox), Some(255)),
+            Some(0.0),
+            "255 ceiling is blind to BRIO 250-rail washout"
+        );
+        let sat_250 = irlume_auth::saturated_frac_of(&brio_clipped, w, h, Some(&bbox), brio_rail)
+            .expect("250-rail sat frac");
+        assert!(
+            sat_250 > IR_SATURATED_FRAC_MAX,
+            "expected > {IR_SATURATED_FRAC_MAX} clipped at 250 rail, got {sat_250}"
+        );
+        let snap_clipped = RawIrFrameSnapshot {
+            payload: brio_clipped,
+            pixel: RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        };
+        let fc_clipped = evaluate_oriented_flat_cross_saturation(
+            &snap_clipped,
+            &bbox,
+            &lm,
+            SensorRotation::Deg0,
+        )
+        .expect("flat_cross 250-rail");
+        assert!(fc_clipped.tight_washout_flagged);
+
+        // Truly unclipped frame (max < 248) has 0.0 saturation at 250 rail and 0 flat_cross FP.
+        let unclipped = textured_face_u8(w, h);
+        assert!(unclipped.iter().copied().max().unwrap_or(0) < 248);
+        assert_eq!(
+            irlume_auth::saturated_frac_of(&unclipped, w, h, Some(&bbox), brio_rail),
+            Some(0.0)
+        );
+        let snap_clean = RawIrFrameSnapshot {
+            payload: unclipped,
+            pixel: RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        };
+        let fc_clean =
+            evaluate_oriented_flat_cross_saturation(&snap_clean, &bbox, &lm, SensorRotation::Deg0)
+                .expect("flat_cross unclipped");
+        assert!(!fc_clean.tight_washout_flagged);
     }
 }

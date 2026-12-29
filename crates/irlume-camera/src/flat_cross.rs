@@ -17,6 +17,44 @@
 use crate::sensor_mount::SensorRotation;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Empirically measured `GREY8` ISP hard-clip rail for Logitech BRIO
+/// (`046d:085e`), whose unsubtracted wire bytes cap at `250..=251` despite
+/// advertising `V4L2_QUANTIZATION_DEFAULT` ("maps to Full Range").
+pub const LOGITECH_BRIO_GREY8_ISP_RAIL: u8 = 250;
+
+fn is_logitech_brio_vid_pid(vid_pid: &str) -> bool {
+    let Some((vid_hex, pid_hex)) = vid_pid.trim().split_once(':') else {
+        return false;
+    };
+    u16::from_str_radix(vid_hex, 16).ok() == Some(0x046d)
+        && u16::from_str_radix(pid_hex, 16).ok() == Some(0x085e)
+}
+
+/// Resolve the effective `GREY8` hardware ISP clipping rail for a known USB
+/// `vid:pid` device without altering `clipping_white_level` or
+/// production `#358` / ADR-0031 exposure gates.
+///
+/// - Returns `None` whenever `declared_white_level` is `None` (never fabricates
+///   a ceiling for unknown-rail formats such as `Grey16`, `Nv12Luma`,
+///   `YuyvLuma`, or `MjpgLuma`).
+/// - For Logitech BRIO (`046d:085e`) in [`RawIrPixelFormat::Grey8`], caps a
+///   declared ceiling above [`LOGITECH_BRIO_GREY8_ISP_RAIL`] (`250`) to `250`
+///   while preserving lower explicit ceilings such as limited-range `235`.
+/// - For all other devices or wire formats, returns `declared_white_level`
+///   unchanged.
+#[must_use]
+pub fn effective_isp_white_level_for_device(
+    vid_pid: &str,
+    pixel: RawIrPixelFormat,
+    declared_white_level: Option<u8>,
+) -> Option<u8> {
+    let declared = declared_white_level?;
+    if pixel == RawIrPixelFormat::Grey8 && is_logitech_brio_vid_pid(vid_pid) {
+        return Some(declared.min(LOGITECH_BRIO_GREY8_ISP_RAIL));
+    }
+    Some(declared)
+}
+
 /// Wire pixel layout of a raw pre-decode IR frame snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawIrPixelFormat {
@@ -1336,5 +1374,97 @@ mod tests {
                 "expected None for bad_bbox={bad_bbox:?}"
             );
         }
+    }
+
+    #[test]
+    fn effective_isp_white_level_handles_brio_250_rail_and_preserves_358_invariants() {
+        // Logitech BRIO (046d:085e) GREY8 hard-clips at 250-251 despite Full/Default V4L2 255.
+        assert_eq!(
+            effective_isp_white_level_for_device("046d:085e", RawIrPixelFormat::Grey8, Some(255)),
+            Some(LOGITECH_BRIO_GREY8_ISP_RAIL)
+        );
+        assert_eq!(
+            effective_isp_white_level_for_device(" 046D:085E ", RawIrPixelFormat::Grey8, Some(255)),
+            Some(250)
+        );
+        // Never raises a lower explicit ceiling such as limited-range 235.
+        assert_eq!(
+            effective_isp_white_level_for_device("046d:085e", RawIrPixelFormat::Grey8, Some(235)),
+            Some(235)
+        );
+        // Never fabricates a rail when the negotiated format has unknown ceiling (#358).
+        assert_eq!(
+            effective_isp_white_level_for_device("046d:085e", RawIrPixelFormat::Grey8, None),
+            None
+        );
+        for other_fmt in [
+            RawIrPixelFormat::Grey16,
+            RawIrPixelFormat::Nv12Luma,
+            RawIrPixelFormat::YuyvLuma,
+            RawIrPixelFormat::MjpgLuma,
+        ] {
+            assert_eq!(
+                effective_isp_white_level_for_device("046d:085e", other_fmt, None),
+                None
+            );
+            assert_eq!(
+                effective_isp_white_level_for_device("046d:085e", other_fmt, Some(255)),
+                Some(255)
+            );
+        }
+        // ASUS UX5406S (3277:0059) and other sensors keep their declared 255 ceiling.
+        assert_eq!(
+            effective_isp_white_level_for_device("3277:0059", RawIrPixelFormat::Grey8, Some(255)),
+            Some(255)
+        );
+        assert_eq!(
+            effective_isp_white_level_for_device("invalid", RawIrPixelFormat::Grey8, Some(255)),
+            Some(255)
+        );
+
+        // Verify flat_cross detects a sub-255 250-rail plateau cleanly while staying quiet on unclipped.
+        let (w, h) = (120u32, 120u32);
+        let bbox = [16.0_f32, 14.0, 104.0, 106.0];
+        let lm = [
+            [42.0_f32, 46.0],
+            [78.0_f32, 46.0],
+            [60.0_f32, 64.0],
+            [46.0_f32, 84.0],
+            [74.0_f32, 84.0],
+        ];
+        let mut img = vec![0u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let tex = ((x * 13 + y * 29) % 37) as u8;
+                img[y * (w as usize) + x] = 90u8.saturating_add(tex);
+            }
+        }
+        let unclipped = RawIrFrameSnapshot {
+            payload: img.clone(),
+            pixel: RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        };
+        let fc_clean = evaluate_flat_cross_saturation(&unclipped, &bbox, &lm)
+            .expect("unclipped 8-bit reading");
+        assert!(!fc_clean.tight_washout_flagged);
+
+        for y in 18..38usize {
+            for x in 34..86usize {
+                img[y * (w as usize) + x] = LOGITECH_BRIO_GREY8_ISP_RAIL;
+            }
+        }
+        let clipped_250 = RawIrFrameSnapshot {
+            payload: img,
+            pixel: RawIrPixelFormat::Grey8,
+            width: w,
+            height: h,
+            stride_bytes: w as usize,
+        };
+        let fc_250 = evaluate_flat_cross_saturation(&clipped_250, &bbox, &lm)
+            .expect("250-rail clipped reading");
+        assert!(fc_250.tight_washout_flagged);
+        assert!(fc_250.tight_bright_frac > 0.10);
     }
 }

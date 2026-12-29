@@ -2432,6 +2432,7 @@ struct Hw7Summary {
     unknown_rail_washout_stratum_total: usize,
     unknown_rail_washout_stratum_recalled: usize,
     roi_settle_pairs: usize,
+    roi_settle_incomplete_pairs: usize,
     roi_settle_monotonic_drops: usize,
     mild_specular_confusion: Hw7Confusion,
     overall_confusion: Hw7Confusion,
@@ -2544,8 +2545,9 @@ fn evaluate_hw7_pass(hw7: &Hw7Summary) -> bool {
         hw7.window_total == 0 || (hw7.window_face_fp as f64) / (hw7.window_total as f64) < 0.02;
     let washout_recall_ok = hw7.true_washout_total > 0
         && (hw7.true_washout_recalled as f64) / (hw7.true_washout_total as f64) >= 0.95;
-    let roi_monotonic_ok = hw7.roi_settle_pairs == 0
-        || (hw7.roi_settle_monotonic_drops as f64) / (hw7.roi_settle_pairs as f64) >= 0.90;
+    let roi_attempted = hw7.roi_settle_pairs + hw7.roi_settle_incomplete_pairs;
+    let roi_monotonic_ok = roi_attempted == 0
+        || (hw7.roi_settle_monotonic_drops as f64) / (roi_attempted as f64) >= 0.90;
     indoor_fp_ok && glasses_fp_ok && window_fp_ok && washout_recall_ok && roi_monotonic_ok
 }
 
@@ -4743,6 +4745,13 @@ fn analyze_campaign(
             if post < pre {
                 hw7.roi_settle_monotonic_drops += 1;
             }
+        } else {
+            hw7.roi_settle_incomplete_pairs += 1;
+        }
+    }
+    for idx in roi_post_bright.keys() {
+        if !roi_pre_bright.contains_key(idx) {
+            hw7.roi_settle_incomplete_pairs += 1;
         }
     }
     hw7.alt_9tap_max_unclipped = alt_9tap_unclipped.iter().copied().reduce(f64::max);
@@ -5596,8 +5605,8 @@ fn build_share_safe_exports(
          | Track 2.3 Stereo (NGF) | {} | {} |\n\
          | Track 2.3 Stereo (DualMesh) | {} | {} |\n\
          | Track 2.4 flat_cross | {} | {} |\n\
-         | Total NGF Path (N=3) | {} | {} |\n\
-         | Total DualMesh Path (N=3) | {} | {} |",
+         | Total NGF Path (evaluated burst) | {} | {} |\n\
+         | Total DualMesh Path (evaluated burst) | {} | {} |",
         fmt_opt_f64(report.hw6_latency.rad_n3_p50, 2),
         fmt_opt_f64(report.hw6_latency.rad_n3_p95, 2),
         fmt_opt_f64(report.hw6_latency.rad_n8_p50, 2),
@@ -5666,8 +5675,10 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "- **ADR-0048 ROI Settle Monotonicity:** `{}/{}` pre/post pairs dropped `tight_bright_frac`",
-        report.hw7.roi_settle_monotonic_drops, report.hw7.roi_settle_pairs,
+        "- **ADR-0048 ROI Settle Monotonicity:** `{}/{}` completed pre/post pairs dropped `tight_bright_frac` (`{}` incomplete pairs)",
+        report.hw7.roi_settle_monotonic_drops,
+        report.hw7.roi_settle_pairs,
+        report.hw7.roi_settle_incomplete_pairs,
     );
     let _ = writeln!(
         md,
@@ -7553,9 +7564,19 @@ mod tests {
         // Failing ADR-0048 ROI settle monotonicity fails HW-7.
         let bad_roi = Hw7Summary {
             roi_settle_monotonic_drops: 5,
-            ..full_pass
+            ..full_pass.clone()
         };
         assert!(!evaluate_hw7_pass(&bad_roi));
+
+        // Attempted ROI settle comparisons where post-settle expired (0 completed
+        // pairs, >= 1 incomplete pair) must fail HW-7 rather than vacuously pass.
+        let incomplete_roi = Hw7Summary {
+            roi_settle_pairs: 0,
+            roi_settle_incomplete_pairs: 3,
+            roi_settle_monotonic_drops: 0,
+            ..full_pass
+        };
+        assert!(!evaluate_hw7_pass(&incomplete_roi));
     }
 
     #[test]

@@ -607,6 +607,7 @@ pub struct Tier2StimulusScheduler {
     mode: Tier2ChallengeMode,
     polarity: SplitPolarity,
     active_baseline_pre_ms: u64,
+    active_run_ramp_ms: u64,
     phase: StimulusPhase,
     run_start_ms: Option<u64>,
     last_frame_ms: Option<u64>,
@@ -650,6 +651,7 @@ impl Tier2StimulusScheduler {
             mode,
             polarity: SplitPolarity::PosXFirst,
             active_baseline_pre_ms: timing.baseline_pre_ms,
+            active_run_ramp_ms: policy.ramp_ms,
             phase: StimulusPhase::Idle,
             run_start_ms: None,
             last_frame_ms: None,
@@ -666,9 +668,9 @@ impl Tier2StimulusScheduler {
     }
 
     /// Compute scheduled flash midpoint offsets relative to `run_start_ms` for
-    /// a given `baseline_pre_ms`.
-    fn flash_offsets_for(&self, baseline_pre_ms: u64) -> ([u64; 2], usize) {
-        let r = self.policy.ramp_ms;
+    /// a given `baseline_pre_ms` and `ramp_ms`.
+    fn flash_offsets_for(&self, baseline_pre_ms: u64, ramp_ms: u64) -> ([u64; 2], usize) {
+        let r = ramp_ms;
         let half_r = r / 2;
         let hold = self
             .timing
@@ -690,7 +692,8 @@ impl Tier2StimulusScheduler {
     }
 
     /// Incrementally record all scheduled flashes and active modulation elapsed
-    /// at or before `ts_ms` for the currently active run.
+    /// at or before `ts_ms` for the currently active (or aborted) run using the
+    /// `ramp_ms` captured when that run started.
     fn charge_up_to(&mut self, ts_ms: u64) {
         let start_ms = match self.run_start_ms {
             Some(s) => s,
@@ -701,7 +704,8 @@ impl Tier2StimulusScheduler {
         }
         let dt = ts_ms - start_ms;
 
-        let (offsets, count) = self.flash_offsets_for(self.active_baseline_pre_ms);
+        let (offsets, count) =
+            self.flash_offsets_for(self.active_baseline_pre_ms, self.active_run_ramp_ms);
         let already = usize::from(self.run_flashes_recorded);
         for &offset in offsets.iter().take(count).skip(already) {
             if dt >= offset {
@@ -716,7 +720,7 @@ impl Tier2StimulusScheduler {
 
         let active_total = self
             .timing
-            .active_modulation_ms(self.policy.ramp_ms, self.mode);
+            .active_modulation_ms(self.active_run_ramp_ms, self.mode);
         let elapsed_active = dt
             .saturating_sub(self.active_baseline_pre_ms)
             .min(active_total);
@@ -730,7 +734,7 @@ impl Tier2StimulusScheduler {
     /// Map elapsed milliseconds `dt` since `run_start_ms` onto the exact mode timeline.
     fn classify_offset(&self, dt: u64) -> PhaseSlot {
         let b0 = self.active_baseline_pre_ms;
-        let r = self.policy.ramp_ms;
+        let r = self.active_run_ramp_ms;
         let h = self
             .timing
             .settle_ms
@@ -883,7 +887,7 @@ impl Tier2StimulusScheduler {
             return Err(SafetyRejection::InvalidTimingConfig);
         }
 
-        let (offsets, count) = self.flash_offsets_for(baseline_pre_ms);
+        let (offsets, count) = self.flash_offsets_for(baseline_pre_ms, self.policy.ramp_ms);
         if self.flash_history_len.saturating_add(count) > self.flash_history_ms.len() {
             return Err(SafetyRejection::InvalidFlashLimit);
         }
@@ -908,6 +912,7 @@ impl Tier2StimulusScheduler {
 
         self.polarity = polarity;
         self.active_baseline_pre_ms = baseline_pre_ms;
+        self.active_run_ramp_ms = self.policy.ramp_ms;
         self.phase = StimulusPhase::BaselinePre;
         self.run_start_ms = Some(now_ms);
         self.last_frame_ms = None;
@@ -1108,6 +1113,12 @@ impl Tier2StimulusScheduler {
     #[must_use]
     pub const fn mode(&self) -> Tier2ChallengeMode {
         self.mode
+    }
+
+    /// Return the configured [`StimulusTimingConfig`].
+    #[must_use]
+    pub const fn timing(&self) -> StimulusTimingConfig {
+        self.timing
     }
 
     /// Count recorded luminance flashes inside the rolling `1,000 ms` window
@@ -3143,8 +3154,10 @@ mod tests {
             for start_offset in 0u64..=33 {
                 let mut sched =
                     Tier2StimulusScheduler::new(pol, mode, timing).expect("valid scheduler");
+                // Keep run_start fixed at 0 and vary only the camera capture phase
+                // (`start_offset + floor(i * 1000 / 30)`).
                 sched
-                    .begin_run(start_offset, SplitPolarity::PosXFirst, 66)
+                    .begin_run(0, SplitPolarity::PosXFirst, 66)
                     .expect("begin run");
                 let mut base = 0usize;
                 let mut white = 0usize;
@@ -3271,6 +3284,37 @@ mod tests {
         assert!(plr_sched
             .begin_run(5_300, SplitPolarity::PosXFirst, 100)
             .is_ok());
+
+        // 4. Updating policy ramp_ms between abort and finalize_aborted_through must
+        // preserve the aborted run's original ramp_ms for exposure and flash accounting.
+        let mut pol_r50 = pol;
+        pol_r50.ramp_ms = 50;
+        let sd_timing = StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        let mut sched_updated =
+            Tier2StimulusScheduler::new(pol_r50, Tier2ChallengeMode::SpecDiffWhite, sd_timing)
+                .expect("sd updated");
+        let mut sched_control =
+            Tier2StimulusScheduler::new(pol_r50, Tier2ChallengeMode::SpecDiffWhite, sd_timing)
+                .expect("sd control");
+        sched_updated
+            .begin_run(1_000, SplitPolarity::PosXFirst, 66)
+            .expect("begin updated");
+        sched_control
+            .begin_run(1_000, SplitPolarity::PosXFirst, 66)
+            .expect("begin control");
+        sched_updated.abort(1_200, Tier2AbortReason::CallerAborted);
+        sched_control.abort(1_200, Tier2AbortReason::CallerAborted);
+        let mut pol_r33 = pol_r50;
+        pol_r33.ramp_ms = 33;
+        assert_eq!(sched_updated.update_policy(pol_r33), Ok(()));
+        sched_updated.finalize_aborted_through(1_400);
+        sched_control.finalize_aborted_through(1_400);
+        assert_eq!(
+            sched_updated.cumulative_active_ms(),
+            sched_control.cumulative_active_ms()
+        );
+        assert_eq!(sched_updated.cumulative_active_ms(), 285);
+        assert_eq!(sched_updated.timing(), sd_timing);
     }
 
     #[test]

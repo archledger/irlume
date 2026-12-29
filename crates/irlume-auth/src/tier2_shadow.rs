@@ -510,6 +510,11 @@ pub fn evaluate_tier2_sequence(
 /// Evaluate a Tier-2 challenge sequence against a caller-owned multi-run
 /// [`Tier2StimulusScheduler`], preserving cross-run cooldown, rolling 1-second
 /// flash history, retry cap, and cumulative active exposure accounting.
+///
+/// Leaving `config.timing` as `None` retains the scheduler's configured timing.
+/// Providing `Some(timing)` that differs from `scheduler.timing()` (including
+/// invalid timing overrides) fails closed with
+/// [`SafetyRejection::InvalidTimingConfig`].
 #[must_use]
 pub fn evaluate_tier2_sequence_with_scheduler(
     seq: &Tier2ChallengeSequence<'_>,
@@ -544,6 +549,15 @@ pub fn evaluate_tier2_sequence_with_scheduler(
             seq.polarity,
             SafetyRejection::InvalidTimingConfig,
         );
+    }
+    if let Some(req_timing) = config.timing {
+        if req_timing != scheduler.timing() {
+            return safety_blocked_telemetry(
+                seq.mode,
+                seq.polarity,
+                SafetyRejection::InvalidTimingConfig,
+            );
+        }
     }
     if let Err(rej) = scheduler.update_policy(config.policy) {
         return safety_blocked_telemetry(seq.mode, seq.polarity, rej);
@@ -2741,6 +2755,45 @@ mod tests {
             ))
         );
 
+        // 1b. Reused scheduler must reject invalid or mismatched `config.timing` overrides
+        // while accepting `None` or an exact match with `scheduler.timing()`.
+        let mut bad_timing =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        bad_timing.settle_ms = 0;
+        let mut bad_timing_cfg = base_cfg;
+        bad_timing_cfg.timing = Some(bad_timing);
+        let t_bad_timing =
+            evaluate_tier2_sequence_with_scheduler(&run3_seq, &mut sched_sd, &bad_timing_cfg);
+        assert_eq!(
+            t_bad_timing.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::InvalidTimingConfig
+            ))
+        );
+
+        let mut other_timing =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        other_timing.hold_steady_ms = 80;
+        let mut mismatch_timing_cfg = base_cfg;
+        mismatch_timing_cfg.timing = Some(other_timing);
+        let t_mismatch_timing =
+            evaluate_tier2_sequence_with_scheduler(&run3_seq, &mut sched_sd, &mismatch_timing_cfg);
+        assert_eq!(
+            t_mismatch_timing.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::SafetyDisabledOrBlocked(
+                SafetyRejection::InvalidTimingConfig
+            ))
+        );
+
+        let mut matching_timing_cfg = base_cfg;
+        matching_timing_cfg.timing = Some(sched_sd.timing());
+        let t_match_timing =
+            evaluate_tier2_sequence_with_scheduler(&run3_seq, &mut sched_sd, &matching_timing_cfg);
+        assert_eq!(
+            t_match_timing.decision.verdict,
+            Tier2Verdict::LiveConsistent
+        );
+
         // 2. RGB-triggered abort during OpportunisticPlrStep must still account for
         // continuing NIR frames through close_ts (exposure + cooldown anchor).
         let timing_plr =
@@ -2802,14 +2855,15 @@ mod tests {
             ))
         );
 
-        // 3. Uniform 30 fps stream (`10 + floor(i * 1000 / 30)` and varied start offsets)
-        // must collect >= 2 steady frames in every hold for SplitScreenClr and UnifiedClrAndSpecDiff.
-        for start_offset in [0u64, 10, 17, 25, 33] {
+        // 3. Uniform 30 fps stream (`start_offset + floor(i * 1000 / 30)` with fixed
+        // run_start_ms = 0) must collect >= 2 steady frames in every hold for
+        // SplitScreenClr and UnifiedClrAndSpecDiff across capture phases.
+        for start_offset in [0u64, 5, 10, 17, 25, 33] {
             let b0 = 66u64;
             let mut clr_30 = Vec::new();
             for i in 0u64..22 {
                 let ts = start_offset + (i * 1_000) / 30;
-                let dt = ts - start_offset;
+                let dt = ts;
                 let buf = if dt < b0 {
                     &fx.base_rgb
                 } else if dt < b0 + 40 + 185 {
@@ -2824,7 +2878,7 @@ mod tests {
             let seq_clr = Tier2ChallengeSequence {
                 mode: Tier2ChallengeMode::SplitScreenClr,
                 polarity: SplitPolarity::PosXFirst,
-                run_start_ms: start_offset,
+                run_start_ms: 0,
                 baseline_pre_ms: b0,
                 ambient_lux_estimate: None,
                 rgb_frames: &clr_30,
@@ -2841,7 +2895,7 @@ mod tests {
             let mut uni_30 = Vec::new();
             for i in 0u64..30 {
                 let ts = start_offset + (i * 1_000) / 30;
-                let dt = ts - start_offset;
+                let dt = ts;
                 let buf = if dt < b0 {
                     &fx.base_rgb
                 } else if dt < b0 + 40 + 185 {
@@ -2858,7 +2912,7 @@ mod tests {
             let seq_uni = Tier2ChallengeSequence {
                 mode: Tier2ChallengeMode::UnifiedClrAndSpecDiff,
                 polarity: SplitPolarity::PosXFirst,
-                run_start_ms: start_offset,
+                run_start_ms: 0,
                 baseline_pre_ms: b0,
                 ambient_lux_estimate: None,
                 rgb_frames: &uni_30,

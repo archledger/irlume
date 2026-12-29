@@ -5648,18 +5648,157 @@ fn count_unsafe_code_keywords(src: &str) -> usize {
     count
 }
 
-/// Strips comments and string/char literals from production Rust code before `#[cfg(test)]`.
-fn strip_prod_comments_and_strings(src: &str) -> String {
-    let mut prod_end = src.len();
-    let mut offset = 0usize;
-    for line in src.split_inclusive('\n') {
-        if line.trim_start().starts_with("#[cfg(test)]") {
-            prod_end = offset;
-            break;
-        }
-        offset += line.len();
+/// Matches an outer `#[cfg(test)]` attribute starting at `bytes[start]`
+/// (ignoring ASCII whitespace inside brackets) and returns the index right after `]`.
+fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start).copied() != Some(b'#') {
+        return None;
     }
-    strip_rust_comments_and_literals(&src[..prod_end])
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'[') {
+        return None;
+    }
+    let open = i;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let compact: Vec<u8> = bytes[open + 1..i]
+                        .iter()
+                        .copied()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .collect();
+                    if compact == b"cfg(test)" {
+                        return Some(i + 1);
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Skips any outer attributes stacked after `#[cfg(test)]` and the attached item
+/// (terminated by `;` or balanced `{...}` at top-level delimiter depth).
+/// Returns `None` on unbalanced or incomplete input so callers fail closed.
+fn skip_cfg_test_item(bytes: &[u8], after_cfg_test: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut j = after_cfg_test;
+    loop {
+        while j < n && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < n && bytes[j] == b'#' {
+            let mut k = j + 1;
+            while k < n && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < n && bytes[k] == b'[' {
+                let mut depth = 0usize;
+                while k < n {
+                    match bytes[k] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                j = k + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while j < n {
+        match bytes[j] {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 => {
+                return Some(j + 1);
+            }
+            b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                let mut brace_depth = 0usize;
+                while j < n {
+                    match bytes[j] {
+                        b'{' => brace_depth += 1,
+                        b'}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if brace_depth == 0 {
+                                return Some(j + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            b'}' if paren_depth == 0 && bracket_depth == 0 => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strips comments and string/char literals first, then removes `#[cfg(test)]`
+/// items by balanced delimiter matching so comments containing `#[cfg(test)]`
+/// or production items following a test item are never silently skipped.
+fn strip_prod_comments_and_strings(src: &str) -> String {
+    let cleaned = strip_rust_comments_and_literals(src);
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut copy_start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'#' {
+            if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+                if let Some(item_end) = skip_cfg_test_item(bytes, after_attr) {
+                    out.push_str(&cleaned[copy_start..i]);
+                    out.push(' ');
+                    i = item_end;
+                    copy_start = item_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&cleaned[copy_start..]);
+    out
 }
 
 /// Counts occurrences of forbidden non-test tokens (`.unwrap(`, `.expect(`, `panic!(`,
@@ -7141,6 +7280,34 @@ mod tests {
         "###;
         assert_eq!(count_unsafe_code_keywords(dirty), 1);
         assert_eq!(count_prod_forbidden_patterns(dirty), 8);
+
+        // A `#[cfg(test)]` marker inside a block comment or string literal must
+        // never truncate or hide subsequent production code.
+        let commented_cfg = r###"
+            /*
+            #[cfg(test)]
+            */
+            fn production() { Some(1).unwrap(); }
+        "###;
+        assert_eq!(count_prod_forbidden_patterns(commented_cfg), 1);
+
+        let string_cfg = r###"
+            const TAG: &str = "#[cfg(test)]";
+            fn production() { Some(1).expect("hidden"); }
+        "###;
+        assert_eq!(count_prod_forbidden_patterns(string_cfg), 1);
+
+        // Production code placed after an actual `#[cfg(test)]` item must still be scanned,
+        // while stacked attributes on the test item itself are ignored.
+        let interleaved = r###"
+            #[cfg(test)]
+            #[allow(dead_code)]
+            mod tests {
+                fn helper() { Some(1).unwrap(); }
+            }
+            fn later_production() { Some(2).unwrap(); }
+        "###;
+        assert_eq!(count_prod_forbidden_patterns(interleaved), 1);
     }
 
     #[test]

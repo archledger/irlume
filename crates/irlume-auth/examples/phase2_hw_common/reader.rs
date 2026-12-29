@@ -359,7 +359,7 @@ fn parse_capture_stats(val: &Value) -> Result<Option<CaptureStatsManifest>, Stri
     }))
 }
 
-fn read_campaign_manifest(campaign_dir: &Path) -> Result<CampaignManifest, String> {
+pub fn read_campaign_manifest(campaign_dir: &Path) -> Result<CampaignManifest, String> {
     let raw = read_regular_file_string(&campaign_dir.join(CAMPAIGN_FILE), CAMPAIGN_FILE)?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid campaign.json: {e}"))?;
@@ -681,6 +681,14 @@ pub fn load_campaign_trials(
                     bundle.trial_dir_name,
                     bundle.manifest.stratum.as_str(),
                     expected_stratum.as_str()
+                ));
+            }
+            if bundle.manifest.mode != campaign.mode {
+                return Err(format!(
+                    "trial '{}' mode '{}' disagrees with campaign mode '{}'",
+                    bundle.trial_dir_name,
+                    bundle.manifest.mode.as_str(),
+                    campaign.mode.as_str()
                 ));
             }
             trials.push(bundle);

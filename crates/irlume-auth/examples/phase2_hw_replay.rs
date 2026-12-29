@@ -420,21 +420,29 @@ fn eval_crf_gamma_f64(code_u8: f64, gamma: f64, range: CodeRange) -> f64 {
     u.powf(gamma.clamp(0.4, 3.0))
 }
 
-fn strobe_cv_and_eps_for_fn<F>(pairs: &[(f64, f64, f64)], map_fn: F) -> Option<(f64, f64, f64)>
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StrobeCrfPair {
+    i_dark: f64,
+    i_lit: f64,
+    e_dark: f64,
+    e_lit: f64,
+}
+
+fn strobe_cv_and_eps_for_fn<F>(pairs: &[StrobeCrfPair], map_fn: F) -> Option<(f64, f64, f64)>
 where
     F: Fn(f64) -> f64,
 {
     let mut act = Vec::with_capacity(pairs.len());
     let mut amb_phys = Vec::with_capacity(pairs.len());
-    for &(i_dark, i_lit, e_m) in pairs {
-        let l_d = map_fn(i_dark);
-        let l_l = map_fn(i_lit);
-        let a_m = (l_l - l_d) / e_m;
-        if !a_m.is_finite() || a_m <= 1e-9 {
+    for &p in pairs {
+        let l_d = map_fn(p.i_dark) / p.e_dark;
+        let l_l = map_fn(p.i_lit) / p.e_lit;
+        let a_m = l_l - l_d;
+        if !a_m.is_finite() || !l_d.is_finite() || a_m <= 1e-9 {
             return None;
         }
         act.push(a_m);
-        amb_phys.push(l_d / e_m);
+        amb_phys.push(l_d);
     }
     let (mean_a, std_a) = mean_and_std_f64(&act)?;
     if mean_a <= 1e-9 {
@@ -492,32 +500,54 @@ where
 
 /// Fit an inverse CRF via active strobe superposition (`HW-1` Method 1A).
 fn fit_crf_strobe_superposition(
-    pairs: &[(f64, f64, f64)],
+    pairs: &[StrobeCrfPair],
     range: CodeRange,
 ) -> Option<CrfFitSummary> {
-    let valid: Vec<(f64, f64, f64)> = pairs
+    let valid: Vec<StrobeCrfPair> = pairs
         .iter()
         .copied()
-        .filter(|&(d, l, e)| {
-            d.is_finite()
-                && l.is_finite()
-                && e.is_finite()
-                && (0.0..=255.0).contains(&d)
-                && (0.0..=255.0).contains(&l)
-                && l > d
-                && e > 0.0
+        .filter(|p| {
+            p.i_dark.is_finite()
+                && p.i_lit.is_finite()
+                && p.e_dark.is_finite()
+                && p.e_lit.is_finite()
+                && (0.0..=255.0).contains(&p.i_dark)
+                && (0.0..=255.0).contains(&p.i_lit)
+                && p.e_dark > 0.0
+                && p.e_lit > 0.0
+                && ((p.e_dark - p.e_lit).abs() > 1e-12 || p.i_lit > p.i_dark)
         })
         .collect();
     if valid.len() < 2 {
         return None;
     }
 
-    let (_, eps_raw_u8, _) = strobe_cv_and_eps_for_fn(&valid, |c| c / 255.0)?;
-    let (cv_lin, eps_lin, _) =
-        strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_raw(c, InverseCrfModel::Linear, range))?;
-    let (_, eps_g22, _) = strobe_cv_and_eps_for_fn(&valid, |c| {
+    // Normalize CaptureStats exposure units (e.g. exposure_time_100ns * iso_speed
+    // around 1e8) against their median reference so a_m and amb_phys stay O(1)
+    // and never trip the 1e-9 physical floor solely due to unit scale.
+    let mut all_exps: Vec<f64> = Vec::with_capacity(valid.len() * 2);
+    for p in &valid {
+        all_exps.push(p.e_dark);
+        all_exps.push(p.e_lit);
+    }
+    let e_ref = median_f64(&all_exps).filter(|&v| v.is_finite() && v > 0.0)?;
+    let valid: Vec<StrobeCrfPair> = valid
+        .into_iter()
+        .map(|p| StrobeCrfPair {
+            i_dark: p.i_dark,
+            i_lit: p.i_lit,
+            e_dark: p.e_dark / e_ref,
+            e_lit: p.e_lit / e_ref,
+        })
+        .collect();
+
+    let eps_raw_u8 = strobe_cv_and_eps_for_fn(&valid, |c| c / 255.0).map(|(_, e, _)| e);
+    let lin_eval =
+        strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_raw(c, InverseCrfModel::Linear, range));
+    let eps_g22 = strobe_cv_and_eps_for_fn(&valid, |c| {
         eval_crf_raw(c, InverseCrfModel::PowerGamma { gamma: 2.2 }, range)
-    })?;
+    })
+    .map(|(_, e, _)| e);
     let srgb_eval = strobe_cv_and_eps_for_fn(&valid, |c| {
         eval_crf_raw(c, InverseCrfModel::SrgbPiecewise, range)
     });
@@ -557,16 +587,21 @@ fn fit_crf_strobe_superposition(
     let mut best_eps = eps_gamma;
     let mut reported_gamma = gamma_hat;
 
-    if (gamma_hat - 1.0).abs() < 0.05 && cv_lin <= best_cv + 1e-3 {
-        best_model = InverseCrfModel::Linear;
-        best_cv = cv_lin;
-        best_eps = eps_lin;
-        reported_gamma = gamma_hat;
-    } else if let Some((cv_srgb, eps_srgb, _)) = srgb_eval {
-        if cv_srgb + 1e-4 < best_cv {
-            best_model = InverseCrfModel::SrgbPiecewise;
-            best_cv = cv_srgb;
-            best_eps = eps_srgb;
+    if let Some((cv_lin, eps_lin, _)) = lin_eval {
+        if (gamma_hat - 1.0).abs() < 0.05 && cv_lin <= best_cv + 1e-3 {
+            best_model = InverseCrfModel::Linear;
+            best_cv = cv_lin;
+            best_eps = eps_lin;
+            reported_gamma = gamma_hat;
+        }
+    }
+    if !matches!(best_model, InverseCrfModel::Linear) {
+        if let Some((cv_srgb, eps_srgb, _)) = srgb_eval {
+            if cv_srgb + 1e-4 < best_cv {
+                best_model = InverseCrfModel::SrgbPiecewise;
+                best_cv = cv_srgb;
+                best_eps = eps_srgb;
+            }
         }
     }
 
@@ -576,9 +611,9 @@ fn fit_crf_strobe_superposition(
         gamma_hat: reported_gamma,
         black_pedestal: 0.0,
         cv_active: Some(best_cv),
-        eps_amb_raw_u8: Some(eps_raw_u8),
-        eps_amb_linear: Some(eps_lin),
-        eps_amb_gamma_2_2: Some(eps_g22),
+        eps_amb_raw_u8: eps_raw_u8,
+        eps_amb_linear: lin_eval.map(|(_, e, _)| e),
+        eps_amb_gamma_2_2: eps_g22,
         eps_amb_fitted: Some(best_eps),
         r2: None,
         residual_rms: None,
@@ -2136,6 +2171,7 @@ struct TrialIntermediate {
     latency_rad_n3_ms: Option<f64>,
     latency_rad_n8_ms: Option<f64>,
     latency_phot_ms: Option<f64>,
+    latency_phot_ngf_ms: Option<f64>,
     single_ir_mesh_ms: Option<f64>,
     single_dual_extract_ms: Option<f64>,
     single_ngf_extract_ms: Option<f64>,
@@ -2725,10 +2761,18 @@ fn fit_hw1_for_range(
     Option<CrfFitSummary>,
     Option<CrfFitSummary>,
 ) {
+    struct RawStrobeTrial {
+        label: String,
+        i_dark: f64,
+        i_lit: f64,
+        exp_pair: Option<(f64, f64)>,
+    }
+
     // Collect strobe trials first so we either use CaptureStats on every strobe
-    // trial uniformly (when lag-0 verified and universally present) or fall back
-    // uniformly to e_m = 1.0 without mixing units.
-    let mut strobe_raw: Vec<(String, f64, f64, Option<f64>)> = Vec::new();
+    // trial uniformly (when lag-0 verified and universally present for both Lit
+    // and Dark phases) or fall back uniformly to e_dark = e_lit = 1.0 without
+    // mixing units.
+    let mut strobe_raw: Vec<RawStrobeTrial> = Vec::new();
     let mut chart_fits: Vec<CrfFitSummary> = Vec::new();
     let mut manual_samples: Vec<(f64, f64)> = Vec::new();
     let center_box = [0.25_f32, 0.25, 0.75, 0.75];
@@ -2744,6 +2788,7 @@ fn fit_hw1_for_range(
                 let mut lit_vals = Vec::new();
                 let mut dark_vals = Vec::new();
                 let mut lit_exp_vals = Vec::new();
+                let mut dark_exp_vals = Vec::new();
                 for (bf, px) in trial
                     .manifest
                     .burst_frames
@@ -2764,18 +2809,36 @@ fn fit_hw1_for_range(
                                 }
                             }
                         }
-                        BurstIllumination::Dark => dark_vals.push(luma),
+                        BurstIllumination::Dark => {
+                            dark_vals.push(luma);
+                            if hw2_lag_verified {
+                                if let Some(ev) = capture_stats_exposure(bf.capture_stats) {
+                                    dark_exp_vals.push(ev);
+                                }
+                            }
+                        }
                     }
                 }
                 if !lit_vals.is_empty() && !dark_vals.is_empty() {
                     let i_lit = lit_vals.iter().sum::<f64>() / (lit_vals.len() as f64);
                     let i_dark = dark_vals.iter().sum::<f64>() / (dark_vals.len() as f64);
-                    let exp_opt = if hw2_lag_verified && !lit_exp_vals.is_empty() {
-                        Some(lit_exp_vals.iter().sum::<f64>() / (lit_exp_vals.len() as f64))
+                    let exp_opt = if hw2_lag_verified
+                        && lit_exp_vals.len() == lit_vals.len()
+                        && dark_exp_vals.len() == dark_vals.len()
+                    {
+                        let e_dark =
+                            dark_exp_vals.iter().sum::<f64>() / (dark_exp_vals.len() as f64);
+                        let e_lit = lit_exp_vals.iter().sum::<f64>() / (lit_exp_vals.len() as f64);
+                        Some((e_dark, e_lit))
                     } else {
                         None
                     };
-                    strobe_raw.push((meta.step_label.clone(), i_dark, i_lit, exp_opt));
+                    strobe_raw.push(RawStrobeTrial {
+                        label: meta.step_label.clone(),
+                        i_dark,
+                        i_lit,
+                        exp_pair: exp_opt,
+                    });
                 }
             }
             CrfMethod::GreyscaleChart => {
@@ -2810,31 +2873,42 @@ fn fit_hw1_for_range(
 
     let use_capture_stats = hw2_lag_verified
         && !strobe_raw.is_empty()
-        && strobe_raw.iter().all(|(_, _, _, e)| e.is_some());
-    let mut strobe_groups: BTreeMap<String, Vec<(f64, f64, f64)>> = BTreeMap::new();
-    for (label, i_dark, i_lit, exp_opt) in strobe_raw {
-        let e_m = if use_capture_stats {
-            exp_opt.unwrap_or(1.0)
+        && strobe_raw.iter().all(|s| s.exp_pair.is_some());
+    let mut strobe_groups: BTreeMap<String, Vec<StrobeCrfPair>> = BTreeMap::new();
+    for s in strobe_raw {
+        let (e_dark, e_lit) = if use_capture_stats {
+            s.exp_pair.unwrap_or((1.0, 1.0))
         } else {
-            1.0
+            (1.0, 1.0)
         };
         strobe_groups
-            .entry(label)
+            .entry(s.label)
             .or_default()
-            .push((i_dark, i_lit, e_m));
+            .push(StrobeCrfPair {
+                i_dark: s.i_dark,
+                i_lit: s.i_lit,
+                e_dark,
+                e_lit,
+            });
     }
 
-    let strobe_step_pairs: Vec<(f64, f64, f64)> = strobe_groups
+    let strobe_step_pairs: Vec<StrobeCrfPair> = strobe_groups
         .values()
         .filter_map(|pts| {
             if pts.is_empty() {
                 return None;
             }
             let n = pts.len() as f64;
-            let md = pts.iter().map(|p| p.0).sum::<f64>() / n;
-            let ml = pts.iter().map(|p| p.1).sum::<f64>() / n;
-            let me = pts.iter().map(|p| p.2).sum::<f64>() / n;
-            Some((md, ml, me))
+            let i_dark = pts.iter().map(|p| p.i_dark).sum::<f64>() / n;
+            let i_lit = pts.iter().map(|p| p.i_lit).sum::<f64>() / n;
+            let e_dark = pts.iter().map(|p| p.e_dark).sum::<f64>() / n;
+            let e_lit = pts.iter().map(|p| p.e_lit).sum::<f64>() / n;
+            Some(StrobeCrfPair {
+                i_dark,
+                i_lit,
+                e_dark,
+                e_lit,
+            })
         })
         .collect();
     let strobe_fit = fit_crf_strobe_superposition(&strobe_step_pairs, range);
@@ -3212,7 +3286,7 @@ fn analyze_campaign(
     trials: &[LoadedTrialBundle],
     models: &mut ReplayModels,
     args: &CliArgs,
-) -> CampaignReportData {
+) -> Result<CampaignReportData, String> {
     // Pass 0A: log-space CaptureStats lag probe (gamma-invariant) before HW-1.
     let hw2_lag_probe = evaluate_campaign_hw2(trials, None);
     // Pass 0B: HW-1 CRF calibration (uses CaptureStats iff lag-0 sync verified).
@@ -3242,16 +3316,20 @@ fn analyze_campaign(
             height: trial.manifest.ir.height,
         };
 
-        let rgb_det = models
-            .detector
-            .detect(&rgb_view)
-            .ok()
-            .and_then(top_finite_detection);
-        let ir_det = models
-            .detector
-            .detect(&ir_view)
-            .ok()
-            .and_then(top_finite_detection);
+        // Keep detector runtime errors distinct from successful no-face results
+        // so inference failures never masquerade as spoof rejections in HW-3.
+        let rgb_det = top_finite_detection(models.detector.detect(&rgb_view).map_err(|e| {
+            format!(
+                "RGB detector inference failed on trial '{}': {e}",
+                trial.trial_dir_name
+            )
+        })?);
+        let ir_det = top_finite_detection(models.detector.detect(&ir_view).map_err(|e| {
+            format!(
+                "IR detector inference failed on trial '{}': {e}",
+                trial.trial_dir_name
+            )
+        })?);
 
         let rgb_mesh = rgb_det.as_ref().and_then(|d| {
             models
@@ -3465,6 +3543,7 @@ fn analyze_campaign(
             } else {
                 single_phot_ms
             },
+            latency_phot_ngf_ms: None,
             single_ir_mesh_ms,
             single_dual_extract_ms,
             single_ngf_extract_ms: None,
@@ -3613,12 +3692,16 @@ fn analyze_campaign(
                         })
                         .collect();
                     if !ngf_pairs.is_empty() {
+                        let t_phot_ngf = Instant::now();
                         it.phot_ngf = Some(evaluate_mesh_photometry(
                             r,
                             p,
                             IrSamplingSource::NgfRefinedVertices(&ngf_pairs),
                             &phot_cfg,
                         ));
+                        if !args.profile_latency {
+                            it.latency_phot_ngf_ms = Some(t_phot_ngf.elapsed().as_secs_f64() * 1e3);
+                        }
                     }
                     if let (Some(rm), Some(h_mat), Some(beta)) = (
                         it.rgb_mesh.as_deref(),
@@ -3643,6 +3726,16 @@ fn analyze_campaign(
                         }
                     }
                 }
+            }
+
+            // On sequential rigs, primary photometry uses IrNativeMesh (requiring IR
+            // FaceMesh inference once), whereas concurrent NGF uses NgfRefinedVertices
+            // (zero IR FaceMesh inference).
+            if trial.manifest.mode == CaptureMode::Sequential && !args.profile_latency {
+                it.latency_phot_ngf_ms = match (it.single_ir_mesh_ms, it.latency_phot_ms) {
+                    (Some(im_ms), Some(p_ms)) => Some(im_ms + p_ms),
+                    _ => None,
+                };
             }
 
             it.stereo_ngf = Some(s_ngf);
@@ -3731,23 +3824,71 @@ fn analyze_campaign(
                         ));
                     }));
                 }
-                if let (Some(rad), Some(pose), Some(im)) = (
+                if let (Some(rad), Some(pose)) = (
                     it.rad.as_ref(),
                     it.ir_pose.as_ref().or(it.rgb_pose.as_ref()),
-                    it.ir_mesh.as_deref(),
                 ) {
                     let cfg = MeshPhotometryConfig {
                         eye_union_box_ir: eye_union_box_from_5pt(&det.landmarks),
                         ..MeshPhotometryConfig::default()
                     };
-                    it.latency_phot_ms = Some(measure_median_ms(|| {
-                        let _ = std::hint::black_box(evaluate_mesh_photometry(
-                            rad,
-                            pose,
-                            IrSamplingSource::IrNativeMesh(im),
-                            &cfg,
-                        ));
-                    }));
+                    if let Some(im) = it.ir_mesh.as_deref() {
+                        it.latency_phot_ms = Some(measure_median_ms(|| {
+                            let _ = std::hint::black_box(evaluate_mesh_photometry(
+                                rad,
+                                pose,
+                                IrSamplingSource::IrNativeMesh(im),
+                                &cfg,
+                            ));
+                        }));
+                    }
+                    // For Concurrent NGF total latency, time NgfRefinedVertices
+                    // photometry (uses RGB mesh + NGF matches, no IR FaceMesh).
+                    // For Sequential mode, primary photometry requires IrNativeMesh,
+                    // so include the IR FaceMesh inference once in latency_phot_ngf_ms
+                    // while Dual counts IR FaceMesh once inside latency_stereo_dual_ms.
+                    if trial.manifest.mode == CaptureMode::Concurrent {
+                        let ngf_pairs: Vec<(u16, (f32, f32))> = it
+                            .ngf_matches
+                            .iter()
+                            .filter_map(|m| {
+                                let vid = m.vertex_id?;
+                                (m.ir_xy[0].is_finite() && m.ir_xy[1].is_finite())
+                                    .then_some((vid, (m.ir_xy[0] as f32, m.ir_xy[1] as f32)))
+                            })
+                            .collect();
+                        if !ngf_pairs.is_empty() {
+                            it.latency_phot_ngf_ms = Some(measure_median_ms(|| {
+                                let _ = std::hint::black_box(evaluate_mesh_photometry(
+                                    rad,
+                                    pose,
+                                    IrSamplingSource::NgfRefinedVertices(&ngf_pairs),
+                                    &cfg,
+                                ));
+                            }));
+                        }
+                    } else if let Some(im) = it.ir_mesh.as_deref() {
+                        let ir_rgb3 = grey_to_rgb3(&trial.ir_gate);
+                        let ir_view = RgbView {
+                            data: &ir_rgb3,
+                            width: trial.manifest.ir.width,
+                            height: trial.manifest.ir.height,
+                        };
+                        it.latency_phot_ngf_ms = Some(measure_median_ms(|| {
+                            let live_im =
+                                models.mesh.landmarks(&ir_view, &det.bbox, MESH_MARGIN).ok();
+                            let im_use = live_im
+                                .as_deref()
+                                .filter(|m| m.len() >= MESH_N)
+                                .unwrap_or(im);
+                            let _ = std::hint::black_box(evaluate_mesh_photometry(
+                                rad,
+                                pose,
+                                IrSamplingSource::IrNativeMesh(im_use),
+                                &cfg,
+                            ));
+                        }));
+                    }
                 }
                 if let (Some(iod), Some(rm), Some(seed)) =
                     (iod_ir, it.rgb_mesh.as_deref(), it.seed_rgb_to_ir.as_ref())
@@ -3849,7 +3990,7 @@ fn analyze_campaign(
         let m = &trial.manifest;
         let tot_ngf_ms = combine_stage_latencies(
             it.latency_rad_n3_ms,
-            it.latency_phot_ms,
+            it.latency_phot_ngf_ms,
             it.latency_stereo_ngf_ms,
             it.latency_flat_cross_ms,
         );
@@ -4070,7 +4211,7 @@ fn analyze_campaign(
 
         let tot_ngf_ms = combine_stage_latencies(
             it.latency_rad_n3_ms,
-            it.latency_phot_ms,
+            it.latency_phot_ngf_ms,
             it.latency_stereo_ngf_ms,
             it.latency_flat_cross_ms,
         );
@@ -4175,7 +4316,9 @@ fn analyze_campaign(
                 (false, false) => c.unflagged_and_le10 += 1,
             };
             update_conf(&mut hw7.overall_confusion);
-            let recalled = fc.tight_washout_flagged || total_plateau_flagged;
+            // Count HW-7 washout recall from the production flat_cross flag only;
+            // the replay-only total-plateau diagnostic is reported separately.
+            let recalled = fc.tight_washout_flagged;
             if let Some(sat) = it.sat_frac_true {
                 if (0.03..=0.10).contains(&sat) {
                     update_conf(&mut hw7.mild_specular_confusion);
@@ -4427,7 +4570,7 @@ fn analyze_campaign(
     let hw6_status = evaluate_hw6_status(args.profile_latency, &hw6_latency);
     let hw7_pass = evaluate_hw7_pass(&hw7);
 
-    CampaignReportData {
+    Ok(CampaignReportData {
         campaign,
         n_subjects: args.n_subjects,
         records,
@@ -4467,7 +4610,7 @@ fn analyze_campaign(
         hw5_fundamental_dlt_s7_s8: stereo_calib.fundamental.map(|f| f.dlt_s7_over_s8),
         hw6_latency,
         hw7,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4531,7 +4674,7 @@ fn sanitize_schema_tag(raw: &str, extra_canaries: &[&str]) -> String {
 
 fn is_distinctive_runtime_token(tok: &str) -> bool {
     let t = tok.trim();
-    if t.len() < 6 || t.bytes().any(|b| b.is_ascii_whitespace()) {
+    if t.len() < 5 || t.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
     }
     let low = t.to_ascii_lowercase();
@@ -4539,6 +4682,53 @@ fn is_distinctive_runtime_token(tok: &str) -> bool {
         return false;
     }
     const BENIGN_REPORT_VOCAB: &[&str] = &[
+        "audit",
+        "bpcer",
+        "burst",
+        "chart",
+        "count",
+        "cross",
+        "delta",
+        "drops",
+        "false",
+        "frame",
+        "front",
+        "gamma",
+        "guard",
+        "homog",
+        "index",
+        "jsonl",
+        "kappa",
+        "label",
+        "level",
+        "linux",
+        "local",
+        "match",
+        "media",
+        "model",
+        "multi",
+        "pairs",
+        "phase",
+        "phone",
+        "range",
+        "ratio",
+        "scope",
+        "share",
+        "shift",
+        "sigma",
+        "slope",
+        "spoof",
+        "stage",
+        "stats",
+        "suite",
+        "sweep",
+        "tight",
+        "total",
+        "trial",
+        "valid",
+        "value",
+        "vinyl",
+        "white",
         "models",
         "irlume",
         "campaign",
@@ -5292,7 +5482,7 @@ fn run() -> Result<(), String> {
         args.pad_vit.as_deref(),
     )?;
 
-    let report = analyze_campaign(campaign, &trials, &mut models, &args);
+    let report = analyze_campaign(campaign, &trials, &mut models, &args)?;
 
     let mut raw_paths: Vec<&Path> = vec![args.campaign.as_path(), args.models.as_path()];
     if let Some(ref p) = args.pad_ir {
@@ -5511,7 +5701,7 @@ mod tests {
         let varied_exposures = [0.60_f64, 0.85, 1.00, 1.25, 1.45];
 
         for &(model, gamma_true, range) in &cases {
-            let locked_pairs: Vec<(f64, f64, f64)> = ambient_levels
+            let locked_pairs: Vec<StrobeCrfPair> = ambient_levels
                 .iter()
                 .map(|&amb| {
                     let i_dark = encode_synthetic_u8(amb, model, range);
@@ -5520,7 +5710,12 @@ mod tests {
                         (30.0..=215.0).contains(&i_dark) && (30.0..=215.0).contains(&i_lit),
                         "expected codes in 30..=215, got dark={i_dark} lit={i_lit}"
                     );
-                    (i_dark, i_lit, 1.0)
+                    StrobeCrfPair {
+                        i_dark,
+                        i_lit,
+                        e_dark: 1.0,
+                        e_lit: 1.0,
+                    }
                 })
                 .collect();
 
@@ -5543,13 +5738,18 @@ mod tests {
                 );
             }
 
-            let varied_pairs: Vec<(f64, f64, f64)> = ambient_levels
+            let varied_pairs: Vec<StrobeCrfPair> = ambient_levels
                 .iter()
                 .zip(varied_exposures.iter())
                 .map(|(&amb, &e_m)| {
                     let i_dark = encode_synthetic_u8(e_m * amb * 0.65, model, range);
                     let i_lit = encode_synthetic_u8(e_m * (amb + active_step) * 0.65, model, range);
-                    (i_dark, i_lit, e_m)
+                    StrobeCrfPair {
+                        i_dark,
+                        i_lit,
+                        e_dark: e_m,
+                        e_lit: e_m,
+                    }
                 })
                 .collect();
             let fit_var = fit_crf_strobe_superposition(&varied_pairs, range)
@@ -5562,6 +5762,35 @@ mod tests {
             assert!(
                 fit_var.eps_amb_fitted.is_some_and(|e| e < 0.08),
                 "varied fitted eps_amb should be < 0.08: {fit_var:?}"
+            );
+
+            // Phase-alternating AE: distinct Lit and Dark exposures (e_lit=1.0, e_dark=0.8)
+            // must recover gamma_true accurately rather than biasing a linear camera to ~0.73.
+            let alternating_pairs: Vec<StrobeCrfPair> = ambient_levels
+                .iter()
+                .map(|&amb| {
+                    let e_dark = 0.80;
+                    let e_lit = 1.00;
+                    let i_dark = encode_synthetic_u8(e_dark * amb, model, range);
+                    let i_lit = encode_synthetic_u8(e_lit * (amb + active_step), model, range);
+                    StrobeCrfPair {
+                        i_dark,
+                        i_lit,
+                        e_dark,
+                        e_lit,
+                    }
+                })
+                .collect();
+            let fit_alt = fit_crf_strobe_superposition(&alternating_pairs, range)
+                .expect("phase-alternating AE strobe fit");
+            assert!(
+                (fit_alt.gamma_hat - gamma_true).abs() <= 0.05,
+                "phase-alternating AE strobe gamma mismatch for {model:?}/{range:?}: got {}, expected {gamma_true}",
+                fit_alt.gamma_hat
+            );
+            assert!(
+                fit_alt.eps_amb_fitted.is_some_and(|e| e < 0.08),
+                "phase-alternating AE fitted eps_amb should be < 0.08: {fit_alt:?}"
             );
         }
 
@@ -7381,5 +7610,231 @@ mod tests {
             "/tmp/a.md",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn hw1_strobe_normalizes_large_capture_stats_units_and_phase_alternating_ae() {
+        // Exposure of 25 ms (250_000 * 100ns) at ISO 400 yields e = 100_000_000.
+        // Without reference normalization, a_m = 0.08 / 1e8 = 8e-10 < 1e-9 would
+        // reject valid hardware measurements; with phase-alternating AE (Lit 25ms,
+        // Dark 20ms at ISO 400), both phase exposures must normalize independently.
+        let ambient_levels = [0.12_f64, 0.19, 0.27, 0.36, 0.44];
+        let active_step = 0.20_f64;
+        let lit_t_100ns = 250_000u64;
+        let dark_t_100ns = 200_000u64;
+        let iso = 400u32;
+
+        let mut trials = Vec::new();
+        for (idx, &amb) in ambient_levels.iter().enumerate() {
+            let dark_code = (0.80 * amb * 255.0).round().clamp(1.0, 254.0) as u8;
+            let lit_code = (1.00 * (amb + active_step) * 255.0)
+                .round()
+                .clamp(1.0, 254.0) as u8;
+            let dark_px = vec![dark_code; 8 * 8];
+            let lit_px = vec![lit_code; 8 * 8];
+            let mk_bf =
+                |fi: usize, illum: BurstIllumination, exp: u64, luma: u8| BurstFrameManifest {
+                    index: fi,
+                    sub_burst_index: 0,
+                    file: format!("ir_burst/frame_{fi:02}.pgm"),
+                    illumination: illum,
+                    capture_stats: Some(CaptureStatsManifest {
+                        exposure_time_100ns: Some(exp),
+                        iso_speed: Some(iso),
+                        sensor_framerate_num: Some(30),
+                        sensor_framerate_den: Some(1),
+                    }),
+                    timestamp_us: 10_000 + (fi as u64) * 33_333,
+                    clock: "Monotonic".to_string(),
+                    source: "EndOfFrame".to_string(),
+                    stream_epoch: 0,
+                    discontinuity: false,
+                    mean_luma: f64::from(luma),
+                    is_gate_frame: fi == 0,
+                };
+            trials.push(LoadedTrialBundle {
+                trial_dir_name: format!("trial_{idx:03}"),
+                manifest: TrialManifest {
+                    schema: BUNDLE_SCHEMA_V1.to_string(),
+                    stratum: Stratum::CrfStrobe,
+                    trial_index: idx as u32,
+                    roi_phase: RoiPhase::None,
+                    chained_bursts: 1,
+                    crf_meta: Some(crate::phase2_hw_common::CrfSweepMeta {
+                        method: CrfMethod::StrobeSuperposition,
+                        step_label: format!("amb_{idx}"),
+                        patch_reflectances: None,
+                        patch_boxes_norm: None,
+                        manual_exposure_100ns: None,
+                    }),
+                    mode: CaptureMode::Concurrent,
+                    rgb: RgbFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        capture_start_offset_us: 0,
+                        capture_end_offset_us: 10,
+                    },
+                    ir: IrFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        ir_metadata_crop: "none".to_string(),
+                        ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                        white_level: Some(255),
+                        grey16_shift: None,
+                        metadata_inverted: false,
+                        ambient_observed: true,
+                        camera_classified_frames: 2,
+                        camera_lit_frames: 1,
+                        gate_index: Some(0),
+                        lit_mean: f32::from(lit_code),
+                        ambient_mean: f32::from(dark_code),
+                        rgb_ir_skew_ms: 0.0,
+                    },
+                    raw_gate_snapshot: None,
+                    burst_frames: vec![
+                        mk_bf(0, BurstIllumination::Lit, lit_t_100ns, lit_code),
+                        mk_bf(1, BurstIllumination::Dark, dark_t_100ns, dark_code),
+                    ],
+                },
+                rgb: vec![128u8; 8 * 8 * 3],
+                ir_gate: lit_px.clone(),
+                burst_pixels: vec![lit_px, dark_px],
+                raw_gate: None,
+            });
+        }
+
+        let (strobe_fit, _, _) = fit_hw1_for_range(&trials, true, CodeRange::Full0To255);
+        let fit = strobe_fit.expect("HW-1 fit must succeed with 1e8 CaptureStats units");
+        assert!(
+            (fit.gamma_hat - 1.0).abs() <= 0.05,
+            "expected linear gamma ~1.0 under phase-alternating AE, got {}",
+            fit.gamma_hat
+        );
+        assert!(
+            fit.pass,
+            "expected HW-1 strobe pass under phase-alternating 1e8 CaptureStats: {fit:?}"
+        );
+    }
+
+    #[test]
+    fn five_byte_username_canary_redacts_camera_tag_without_breaking_prose() {
+        assert!(
+            is_distinctive_runtime_token("alice"),
+            "5-byte username 'alice' must be registered as a distinctive canary"
+        );
+        for benign in ["frame", "phase", "trial", "spoof", "model", "total"] {
+            assert!(
+                !is_distinctive_runtime_token(benign),
+                "fixed report word '{benign}' must stay in BENIGN_REPORT_VOCAB"
+            );
+        }
+
+        let canaries = collect_runtime_canaries(&[], &[], None, Some("alice"), None);
+        assert!(
+            canaries.iter().any(|c| c == "alice"),
+            "collect_runtime_canaries must include USER=alice: {canaries:?}"
+        );
+        let canary_refs: Vec<&str> = canaries.iter().map(String::as_str).collect();
+        assert_eq!(
+            sanitize_share_safe_tag("alice-laptop", &canary_refs),
+            "redacted",
+            "camera_tag containing 5-byte USER=alice must be redacted"
+        );
+
+        let report = CampaignReportData {
+            campaign: CampaignManifest {
+                schema: BUNDLE_SCHEMA_V1.to_string(),
+                camera_tag: "alice-laptop".to_string(),
+                vid_pid: "3277:0059".to_string(),
+                driver: "uvcvideo".to_string(),
+                kernel: "6.15.0".to_string(),
+                mode: CaptureMode::Sequential,
+                git_sha: "416823eb".to_string(),
+                created_utc: "2026-12-29T00:00:00Z".to_string(),
+            },
+            n_subjects: 1,
+            records: Vec::new(),
+            hw1: Hw1CampaignSummary {
+                strobe_fit: None,
+                chart_fit: None,
+                manual_fit: None,
+                selected_model: InverseCrfModel::Linear,
+                selected_range: CodeRange::Full0To255,
+                selected_pedestal: 0.0,
+                pass: false,
+            },
+            hw2: Hw2CampaignSummary {
+                ae_sync_trials: 0,
+                valid_lag_trials: 0,
+                lag_aligned_trials: 0,
+                lag_mismatched_trials: 0,
+                passed_lag_trials: 0,
+                lag_sync_verified: false,
+                median_r_lit_0: None,
+                median_r_lit_m1: None,
+                median_r_lit_p1: None,
+                median_res_capture_stats: None,
+                median_res_border_only: None,
+                median_res_uncompensated: None,
+                phase_alternating_count: 0,
+                inverted_detected_count: 0,
+                last_diagnostic: LagDiagnostic::ConstantExposure,
+                pass: false,
+            },
+            hw3_pass: false,
+            hw4_pass: false,
+            hw5_pass: false,
+            hw6_status: GateStatus::NotRun,
+            hw7_pass: false,
+            hw3_attacks_accepted: 0,
+            hw3_attacks_abstained: 0,
+            hw3_attacks_total: 0,
+            hw3_vinyl_accepted: 0,
+            hw3_vinyl_abstained: 0,
+            hw3_vinyl_total: 0,
+            hw3_phot_auc: None,
+            hw3_stereo_auc: None,
+            hw3_tripod_stereo_auc: None,
+            hw3_cotton_shift: None,
+            hw3_phone_kappa_sep: None,
+            hw4_bpcer_spoofs: 0,
+            hw4_bpcer_total: 0,
+            hw4_indoor_abstains: 0,
+            hw4_indoor_total: 0,
+            hw4_led_err_p95_cm: None,
+            hw4_glasses_bpcer_delta: None,
+            hw5_ngf_stats: FrontendStats {
+                valid_match_rate: 0.0,
+                median_match_count: 0.0,
+                flat_vinyl_abs_s_relief_median: f64::INFINITY,
+                genuine_vs_vinyl_auc: 0.0,
+                bias_gap_sigma: 0.0,
+                p95_total_cpu_ms: f64::INFINITY,
+            },
+            hw5_dual_stats: FrontendStats {
+                valid_match_rate: 0.0,
+                median_match_count: 0.0,
+                flat_vinyl_abs_s_relief_median: f64::INFINITY,
+                genuine_vs_vinyl_auc: 0.0,
+                bias_gap_sigma: 0.0,
+                p95_total_cpu_ms: f64::INFINITY,
+            },
+            hw5_selection: StereoFrontendChoice::SubThresholdBaseline,
+            hw5_seq_high_noise_abstains: 0,
+            hw5_seq_false_stereo_spoofs: 0,
+            hw5_seq_evaluated: 0,
+            hw5_seq_skew_p50_ms: None,
+            hw5_torr_gric_margin: None,
+            hw5_fundamental_sampson_rms_px: None,
+            hw5_fundamental_dlt_s7_s8: None,
+            hw6_latency: Hw6LatencySummary::default(),
+            hw7: Hw7Summary::default(),
+        };
+        let (jsonl, md) = build_share_safe_exports(&report, &canary_refs)
+            .expect("share-safe export with USER=alice must redact tag and pass audit");
+        assert!(!jsonl.to_ascii_lowercase().contains("alice"));
+        assert!(!md.to_ascii_lowercase().contains("alice"));
     }
 }

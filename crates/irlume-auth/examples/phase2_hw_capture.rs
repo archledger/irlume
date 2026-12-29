@@ -15,7 +15,7 @@ mod phase2_hw_common;
 #[path = "phase2_hw_common/writer.rs"]
 mod bundle_writer;
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[path = "phase2_hw_common/reader.rs"]
 mod bundle_reader;
 
@@ -1024,11 +1024,15 @@ fn capture_sequential_trial(
         .map_err(|e| format!("sequential RGB capture failed: {e}"))?;
 
     let ir_cam = IrCamera::open(&args.ir).map_err(|e| format!("IR camera open failed: {e}"))?;
-    // Start timing BEFORE session() because IrSessionStartup::Fixed enables the
-    // emitter and runs warm-up/rate-fill frames before returning.
+    // Start timing BEFORE session_with_control() because IrSessionStartup::Fixed
+    // enables the emitter and runs warm-up/rate-fill frames before returning.
+    // Binding CaptureControl::with_deadline enforces SEQUENTIAL_IR_BUDGET across
+    // startup warm-up and every subsequent capture on the session.
     let t_ir_open = Instant::now();
+    let ir_control = CaptureControl::with_progress(no_progress())
+        .with_deadline(Some(t_ir_open + SEQUENTIAL_IR_BUDGET));
     let mut ir_session = ir_cam
-        .session()
+        .session_with_control(&ir_control)
         .map_err(|e| format!("IR session start failed: {e}"))?;
     let stratum_dir = out_dir.join(args.stratum.as_str());
 
@@ -1058,20 +1062,25 @@ fn capture_sequential_trial(
                         settle.ir_frames, settle.lit_frames, settle.rgb_frames
                     );
 
-                    let (ir_post_frame, post_primary_stats) = ir_session
-                        .capture_with_stats()
-                        .map_err(|e| format!("sequential post-settle IR capture failed: {e}"))?;
-                    let mut extra_stats = Vec::new();
-                    for _ in 1..args.chained_bursts {
-                        if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
-                            break;
+                    if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
+                        println!("roi_post_settle_budget_exhausted=true skipping_post_settle=true");
+                    } else {
+                        let (ir_post_frame, post_primary_stats) =
+                            ir_session.capture_with_stats().map_err(|e| {
+                                format!("sequential post-settle IR capture failed: {e}")
+                            })?;
+                        let mut extra_stats = Vec::new();
+                        for _ in 1..args.chained_bursts {
+                            if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
+                                break;
+                            }
+                            let (_frame, stats) = ir_session.capture_with_stats().map_err(|e| {
+                                format!("chained sequential post-settle IR capture failed: {e}")
+                            })?;
+                            extra_stats.push(stats);
                         }
-                        let (_frame, stats) = ir_session.capture_with_stats().map_err(|e| {
-                            format!("chained sequential post-settle IR capture failed: {e}")
-                        })?;
-                        extra_stats.push(stats);
+                        post_capture = Some((ir_post_frame, post_primary_stats, extra_stats));
                     }
-                    post_capture = Some((ir_post_frame, post_primary_stats, extra_stats));
                 } else {
                     println!("roi_settle_budget_exhausted=true skipping_post_settle=true");
                 }
@@ -1209,6 +1218,37 @@ fn print_usage() {
     );
 }
 
+fn ensure_or_validate_campaign_manifest(
+    out_dir: &Path,
+    expected: &CampaignManifest,
+) -> Result<(), String> {
+    let campaign_path = out_dir.join(CAMPAIGN_FILE);
+    if campaign_path.exists() {
+        let existing = bundle_reader::read_campaign_manifest(out_dir)?;
+        if existing.camera_tag != expected.camera_tag {
+            return Err(format!(
+                "existing {CAMPAIGN_FILE} camera_tag '{}' disagrees with requested '{}'",
+                existing.camera_tag, expected.camera_tag
+            ));
+        }
+        if existing.vid_pid != expected.vid_pid {
+            return Err(format!(
+                "existing {CAMPAIGN_FILE} vid_pid '{}' disagrees with resolved '{}'",
+                existing.vid_pid, expected.vid_pid
+            ));
+        }
+        if existing.mode != expected.mode {
+            return Err(format!(
+                "existing {CAMPAIGN_FILE} mode '{}' disagrees with requested '{}'",
+                existing.mode.as_str(),
+                expected.mode.as_str()
+            ));
+        }
+        return Ok(());
+    }
+    bundle_writer::write_campaign_manifest(out_dir, expected)
+}
+
 fn run() -> Result<(), String> {
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
@@ -1221,6 +1261,24 @@ fn run() -> Result<(), String> {
 
     let args = parse_cli_args(&raw_args)?;
     let out_dir = validate_local_private_dir(&args.out_dir, true)?;
+
+    let vid_pid = args
+        .vid_pid
+        .clone()
+        .or_else(|| read_sysfs_vid_pid(&args.ir))
+        .or_else(|| read_sysfs_vid_pid(&args.rgb))
+        .unwrap_or_else(|| "0000:0000".to_string());
+    let campaign = CampaignManifest {
+        schema: BUNDLE_SCHEMA_V1.to_string(),
+        camera_tag: args.camera_tag.clone(),
+        vid_pid,
+        driver: read_sysfs_driver(&args.ir),
+        kernel: read_kernel_osrelease(),
+        mode: args.mode,
+        git_sha: read_git_sha(),
+        created_utc: now_utc_iso8601(),
+    };
+    ensure_or_validate_campaign_manifest(&out_dir, &campaign)?;
 
     let mut detector = if args.ir_roi {
         let models_dir = args
@@ -1238,27 +1296,6 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-
-    let campaign_path = out_dir.join(CAMPAIGN_FILE);
-    if !campaign_path.exists() {
-        let vid_pid = args
-            .vid_pid
-            .clone()
-            .or_else(|| read_sysfs_vid_pid(&args.ir))
-            .or_else(|| read_sysfs_vid_pid(&args.rgb))
-            .unwrap_or_else(|| "0000:0000".to_string());
-        let campaign = CampaignManifest {
-            schema: BUNDLE_SCHEMA_V1.to_string(),
-            camera_tag: args.camera_tag.clone(),
-            vid_pid,
-            driver: read_sysfs_driver(&args.ir),
-            kernel: read_kernel_osrelease(),
-            mode: args.mode,
-            git_sha: read_git_sha(),
-            created_utc: now_utc_iso8601(),
-        };
-        bundle_writer::write_campaign_manifest(&out_dir, &campaign)?;
-    }
 
     let campaign_t0 = Instant::now();
     let start_idx = next_trial_start_index(&out_dir.join(args.stratum.as_str()));
@@ -2323,8 +2360,7 @@ mod tests {
         assert_eq!(ordered.gate_index, Some(1));
 
         // Reader rejects symlinked files and duplicate burst frame paths.
-        let bundle_dir = validate_local_private_dir(&root.path().join("trial_001"), true)
-            .expect("create bundle dir");
+        let bundle_dir = root.path().join("trial_001");
         let rgb = vec![10u8; 4 * 4 * 3];
         let ir = vec![20u8; 4 * 4];
         let manifest = TrialManifest {
@@ -2420,6 +2456,158 @@ mod tests {
         assert!(
             read_trial_bundle(&bundle_dir).is_err(),
             "reader must reject symlinked rgb.ppm"
+        );
+    }
+
+    #[test]
+    fn existing_campaign_validation_and_reader_reject_incompatible_appends() {
+        let root = PrivateTempDir::new("campaign-compat");
+        let mk_campaign =
+            |tag: &str, vp: &str, mode: CaptureMode, created: &str| CampaignManifest {
+                schema: BUNDLE_SCHEMA_V1.to_string(),
+                camera_tag: tag.to_string(),
+                vid_pid: vp.to_string(),
+                driver: "uvcvideo".to_string(),
+                kernel: "6.12.0".to_string(),
+                mode,
+                git_sha: "deadbeef".to_string(),
+                created_utc: created.to_string(),
+            };
+        ensure_or_validate_campaign_manifest(
+            root.path(),
+            &mk_campaign(
+                "cam_alpha",
+                "046d:085e",
+                CaptureMode::Concurrent,
+                "2026-12-28T00:00:00Z",
+            ),
+        )
+        .expect("create initial campaign manifest");
+
+        // Matching identity succeeds without clobbering existing metadata.
+        ensure_or_validate_campaign_manifest(
+            root.path(),
+            &mk_campaign(
+                "cam_alpha",
+                "046d:085e",
+                CaptureMode::Concurrent,
+                "2026-12-29T00:00:00Z",
+            ),
+        )
+        .expect("compatible append must succeed");
+        let persisted =
+            bundle_reader::read_campaign_manifest(root.path()).expect("read persisted campaign");
+        assert_eq!(persisted.created_utc, "2026-12-28T00:00:00Z");
+
+        // Mismatched camera_tag, vid_pid, or mode must fail closed.
+        for (tag, vp, mode, label) in [
+            (
+                "cam_beta",
+                "046d:085e",
+                CaptureMode::Concurrent,
+                "camera_tag",
+            ),
+            ("cam_alpha", "3277:0059", CaptureMode::Concurrent, "vid_pid"),
+            ("cam_alpha", "046d:085e", CaptureMode::Sequential, "mode"),
+        ] {
+            assert!(
+                ensure_or_validate_campaign_manifest(
+                    root.path(),
+                    &mk_campaign(tag, vp, mode, "2026-12-29T00:00:00Z"),
+                )
+                .is_err(),
+                "expected mismatch rejection for {label}"
+            );
+        }
+
+        // load_campaign_trials must also reject a trial whose mode disagrees
+        // with campaign.json, and write_trial_bundle must refuse overwriting
+        // an existing trial directory.
+        let bundle_dir = root
+            .path()
+            .join(Stratum::EnrollPool.as_str())
+            .join("trial_000");
+        let rgb = vec![120u8; 4 * 4 * 3];
+        let ir = vec![80u8; 4 * 4];
+        let manifest = TrialManifest {
+            schema: BUNDLE_SCHEMA_V1.to_string(),
+            stratum: Stratum::EnrollPool,
+            trial_index: 0,
+            roi_phase: RoiPhase::None,
+            chained_bursts: 1,
+            crf_meta: None,
+            mode: CaptureMode::Sequential,
+            rgb: RgbFrameManifest {
+                width: 4,
+                height: 4,
+                sensor_rotation: SensorRotation::Deg0,
+                capture_start_offset_us: 0,
+                capture_end_offset_us: 10,
+            },
+            ir: IrFrameManifest {
+                width: 4,
+                height: 4,
+                sensor_rotation: SensorRotation::Deg0,
+                ir_metadata_crop: "none".to_string(),
+                ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                white_level: Some(255),
+                grey16_shift: None,
+                metadata_inverted: false,
+                ambient_observed: true,
+                camera_classified_frames: 1,
+                camera_lit_frames: 1,
+                gate_index: Some(0),
+                lit_mean: 80.0,
+                ambient_mean: 10.0,
+                rgb_ir_skew_ms: 0.0,
+            },
+            raw_gate_snapshot: None,
+            burst_frames: vec![BurstFrameManifest {
+                index: 0,
+                sub_burst_index: 0,
+                file: format!("{IR_BURST_DIR}/frame_00.pgm"),
+                illumination: BurstIllumination::Lit,
+                capture_stats: None,
+                timestamp_us: 100,
+                clock: "Monotonic".to_string(),
+                source: "EndOfFrame".to_string(),
+                stream_epoch: 0,
+                discontinuity: false,
+                mean_luma: 80.0,
+                is_gate_frame: true,
+            }],
+        };
+        write_trial_bundle(&bundle_dir, &manifest, &rgb, &ir, &[ir.as_slice()], None)
+            .expect("write mismatched-mode trial");
+
+        // Writing a second time to the same trial_dir must fail without
+        // modifying existing files.
+        let orig_rgb = fs::read(bundle_dir.join(RGB_FILE)).expect("read original rgb.ppm");
+        let alt_rgb = vec![10u8; 4 * 4 * 3];
+        let dup_err = write_trial_bundle(
+            &bundle_dir,
+            &manifest,
+            &alt_rgb,
+            &ir,
+            &[ir.as_slice()],
+            None,
+        )
+        .expect_err("write_trial_bundle must refuse existing trial directory");
+        assert!(
+            dup_err.contains("refusing to overwrite existing trial directory"),
+            "unexpected overwrite error: {dup_err}"
+        );
+        assert_eq!(
+            fs::read(bundle_dir.join(RGB_FILE)).expect("re-read rgb.ppm"),
+            orig_rgb,
+            "existing trial payload must remain untouched on overwrite refusal"
+        );
+
+        let err = load_campaign_trials(root.path())
+            .expect_err("load_campaign_trials must reject trial/campaign mode mismatch");
+        assert!(
+            err.contains("disagrees with campaign mode"),
+            "unexpected error: {err}"
         );
     }
 }

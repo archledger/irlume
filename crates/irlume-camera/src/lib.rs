@@ -15875,6 +15875,19 @@ impl IrCamera {
         self.session_with_startup(progress, IrSessionStartup::Fixed)
     }
 
+    /// Start a fixed-startup IR session with cooperative cancellation and
+    /// deadline enforcement.
+    ///
+    /// # Errors
+    /// Returns cancellation, deadline expiration, or the errors of
+    /// [`Self::session_with_progress`].
+    pub fn session_with_control(
+        &self,
+        control: &CaptureControl,
+    ) -> irlume_common::Result<IrSession<'_>> {
+        self.session_with_control_and_startup(control, IrSessionStartup::Fixed)
+    }
+
     /// Arm IR for a held pair, deferring its rate window to [`establish_pair_rate`].
     ///
     /// Emitter setup and metadata ordering are preserved. Image STREAMON waits

@@ -47,6 +47,34 @@ fn burst_illumination_to_str(illum: BurstIllumination) -> &'static str {
     }
 }
 
+fn create_new_dir_0700(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir_0700(parent)?;
+        }
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "refusing to overwrite existing trial directory '{}'",
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("<non-utf8>")
+            ));
+        }
+        Err(err) => {
+            return Err(format!("failed to create mode-0700 trial directory: {err}"));
+        }
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to verify trial directory metadata: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o077) != 0 {
+        return Err("trial directory failed mode-0700 verification".to_string());
+    }
+    Ok(())
+}
+
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -443,7 +471,7 @@ pub fn write_trial_bundle(
         .map_err(|e| format!("failed to serialize trial manifest: {e}"))?;
     manifest_text.push('\n');
 
-    ensure_dir_0700(trial_dir)?;
+    create_new_dir_0700(trial_dir)?;
     ensure_dir_0700(&trial_dir.join(IR_BURST_DIR))?;
 
     write_ppm_p6(

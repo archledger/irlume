@@ -3601,6 +3601,31 @@ fn run_gate_5_3_specdiff(
     }))
 }
 
+#[derive(Clone, Copy)]
+struct FairFaceSpecDiffCounts {
+    genuine_tight_checked: usize,
+    genuine_tight_bg_unavail: usize,
+    print_total: usize,
+    print_sd_false_live: usize,
+    print_sd_dir_amb_abstain: usize,
+    print_dir_amb_clr_false_live: usize,
+    print_dir_amb_clr_spoof: usize,
+    print_combined_false_live: usize,
+    bg_err_med: Option<f64>,
+}
+
+fn fairface_specdiff_real_passed(c: &FairFaceSpecDiffCounts) -> bool {
+    c.genuine_tight_checked > 0
+        && c.genuine_tight_bg_unavail == c.genuine_tight_checked
+        && c.print_total > 0
+        && c.print_sd_false_live == 0
+        && c.print_sd_dir_amb_abstain > 0
+        && c.print_dir_amb_clr_false_live == 0
+        && c.print_dir_amb_clr_spoof == c.print_sd_dir_amb_abstain
+        && c.print_combined_false_live == 0
+        && c.bg_err_med.is_some_and(|e| e < 0.02)
+}
+
 fn eval_fairface_specdiff_real(
     metas: &[RealFaceCompositeMeta],
     bgs: &[LoadedImage],
@@ -3944,14 +3969,17 @@ fn eval_fairface_specdiff_real(
     let dir_amb_clr_reject_rate = (print_sd_dir_amb_abstain > 0)
         .then(|| print_dir_amb_clr_spoof as f64 / print_sd_dir_amb_abstain as f64);
     let bg_err_med = median_f64(&bg_gain_rescue_err_abs);
-    let pass = genuine_tight_checked > 0
-        && genuine_tight_bg_unavail == genuine_tight_checked
-        && print_total > 0
-        && print_sd_false_live == 0
-        && print_dir_amb_clr_false_live == 0
-        && print_dir_amb_clr_spoof == print_sd_dir_amb_abstain
-        && print_combined_false_live == 0
-        && bg_err_med.is_some_and(|e| e < 0.02);
+    let pass = fairface_specdiff_real_passed(&FairFaceSpecDiffCounts {
+        genuine_tight_checked,
+        genuine_tight_bg_unavail,
+        print_total,
+        print_sd_false_live,
+        print_sd_dir_amb_abstain,
+        print_dir_amb_clr_false_live,
+        print_dir_amb_clr_spoof,
+        print_combined_false_live,
+        bg_err_med,
+    });
 
     Ok(json!({
         "genuine_tight_crop_checked": genuine_tight_checked,
@@ -7136,5 +7164,35 @@ mod tests {
                 "constant left/right eye series must yield 0.0 rel IQR, got {v}"
             );
         }
+    }
+
+    #[test]
+    fn fairface_specdiff_real_predicate_requires_directional_ambient_coverage_and_full_clr_rejection(
+    ) {
+        let base = FairFaceSpecDiffCounts {
+            genuine_tight_checked: 10,
+            genuine_tight_bg_unavail: 10,
+            print_total: 20,
+            print_sd_false_live: 0,
+            print_sd_dir_amb_abstain: 5,
+            print_dir_amb_clr_false_live: 0,
+            print_dir_amb_clr_spoof: 5,
+            print_combined_false_live: 0,
+            bg_err_med: Some(0.005),
+        };
+        assert!(fairface_specdiff_real_passed(&base));
+
+        // Zero directional-ambient coverage must not pass vacuously.
+        assert!(!fairface_specdiff_real_passed(&FairFaceSpecDiffCounts {
+            print_sd_dir_amb_abstain: 0,
+            print_dir_amb_clr_spoof: 0,
+            ..base
+        }));
+
+        // Partial C_LR rejection of side-lit prints must fail.
+        assert!(!fairface_specdiff_real_passed(&FairFaceSpecDiffCounts {
+            print_dir_amb_clr_spoof: 4,
+            ..base
+        }));
     }
 }

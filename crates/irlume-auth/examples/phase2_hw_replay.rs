@@ -420,6 +420,7 @@ fn eval_crf_gamma_f64(code_u8: f64, gamma: f64, range: CodeRange) -> f64 {
     u.powf(gamma.clamp(0.4, 3.0))
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct StrobeCrfPair {
     i_dark: f64,
@@ -428,15 +429,45 @@ struct StrobeCrfPair {
     e_lit: f64,
 }
 
-fn strobe_cv_and_eps_for_fn<F>(pairs: &[StrobeCrfPair], map_fn: F) -> Option<(f64, f64, f64)>
+#[derive(Clone, Debug, PartialEq)]
+enum StrobeCrfSample {
+    #[cfg(test)]
+    Scalar(StrobeCrfPair),
+    WeightedHist {
+        w_dark: [f64; 256],
+        w_lit: [f64; 256],
+    },
+}
+
+fn strobe_cv_and_eps_for_samples<F>(
+    samples: &[StrobeCrfSample],
+    map_fn: F,
+) -> Option<(f64, f64, f64)>
 where
     F: Fn(f64) -> f64,
 {
-    let mut act = Vec::with_capacity(pairs.len());
-    let mut amb_phys = Vec::with_capacity(pairs.len());
-    for &p in pairs {
-        let l_d = map_fn(p.i_dark) / p.e_dark;
-        let l_l = map_fn(p.i_lit) / p.e_lit;
+    let mut lut = [0.0_f64; 256];
+    for (c, slot) in lut.iter_mut().enumerate() {
+        *slot = map_fn(c as f64);
+    }
+
+    let mut act = Vec::with_capacity(samples.len());
+    let mut amb_phys = Vec::with_capacity(samples.len());
+    for s in samples {
+        let (l_d, l_l) = match s {
+            #[cfg(test)]
+            StrobeCrfSample::Scalar(p) => (map_fn(p.i_dark) / p.e_dark, map_fn(p.i_lit) / p.e_lit),
+            StrobeCrfSample::WeightedHist { w_dark, w_lit } => {
+                let mut sum_d = 0.0_f64;
+                let mut sum_l = 0.0_f64;
+                for c in 0..256 {
+                    let v = lut[c];
+                    sum_d += w_dark[c] * v;
+                    sum_l += w_lit[c] * v;
+                }
+                (sum_d, sum_l)
+            }
+        };
         let a_m = l_l - l_d;
         if !a_m.is_finite() || !l_d.is_finite() || a_m <= 1e-9 {
             return None;
@@ -451,7 +482,7 @@ where
     let cv = std_a / mean_a;
 
     // Identify lowest-ambient and highest-ambient operating points.
-    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let mut order: Vec<usize> = (0..samples.len()).collect();
     order.sort_by(|&a, &b| amb_phys[a].total_cmp(&amb_phys[b]));
     let dim_idx = order[0];
     let bright_idx = order[order.len() - 1];
@@ -498,57 +529,21 @@ where
     }
 }
 
-/// Fit an inverse CRF via active strobe superposition (`HW-1` Method 1A).
-fn fit_crf_strobe_superposition(
-    pairs: &[StrobeCrfPair],
-    range: CodeRange,
-) -> Option<CrfFitSummary> {
-    let valid: Vec<StrobeCrfPair> = pairs
-        .iter()
-        .copied()
-        .filter(|p| {
-            p.i_dark.is_finite()
-                && p.i_lit.is_finite()
-                && p.e_dark.is_finite()
-                && p.e_lit.is_finite()
-                && (0.0..=255.0).contains(&p.i_dark)
-                && (0.0..=255.0).contains(&p.i_lit)
-                && p.e_dark > 0.0
-                && p.e_lit > 0.0
-                && ((p.e_dark - p.e_lit).abs() > 1e-12 || p.i_lit > p.i_dark)
-        })
-        .collect();
-    if valid.len() < 2 {
+/// Fit an inverse CRF via active strobe superposition (`HW-1` Method 1A) over
+/// exact exposure-normalized pixel histograms (or continuous scalar test pairs).
+fn fit_crf_strobe_samples(samples: &[StrobeCrfSample], range: CodeRange) -> Option<CrfFitSummary> {
+    if samples.len() < 2 {
         return None;
     }
 
-    // Normalize CaptureStats exposure units (e.g. exposure_time_100ns * iso_speed
-    // around 1e8) against their median reference so a_m and amb_phys stay O(1)
-    // and never trip the 1e-9 physical floor solely due to unit scale.
-    let mut all_exps: Vec<f64> = Vec::with_capacity(valid.len() * 2);
-    for p in &valid {
-        all_exps.push(p.e_dark);
-        all_exps.push(p.e_lit);
-    }
-    let e_ref = median_f64(&all_exps).filter(|&v| v.is_finite() && v > 0.0)?;
-    let valid: Vec<StrobeCrfPair> = valid
-        .into_iter()
-        .map(|p| StrobeCrfPair {
-            i_dark: p.i_dark,
-            i_lit: p.i_lit,
-            e_dark: p.e_dark / e_ref,
-            e_lit: p.e_lit / e_ref,
-        })
-        .collect();
-
-    let eps_raw_u8 = strobe_cv_and_eps_for_fn(&valid, |c| c / 255.0).map(|(_, e, _)| e);
+    let eps_raw_u8 = strobe_cv_and_eps_for_samples(samples, |c| c / 255.0).map(|(_, e, _)| e);
     let lin_eval =
-        strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_raw(c, InverseCrfModel::Linear, range));
-    let eps_g22 = strobe_cv_and_eps_for_fn(&valid, |c| {
+        strobe_cv_and_eps_for_samples(samples, |c| eval_crf_raw(c, InverseCrfModel::Linear, range));
+    let eps_g22 = strobe_cv_and_eps_for_samples(samples, |c| {
         eval_crf_raw(c, InverseCrfModel::PowerGamma { gamma: 2.2 }, range)
     })
     .map(|(_, e, _)| e);
-    let srgb_eval = strobe_cv_and_eps_for_fn(&valid, |c| {
+    let srgb_eval = strobe_cv_and_eps_for_samples(samples, |c| {
         eval_crf_raw(c, InverseCrfModel::SrgbPiecewise, range)
     });
 
@@ -558,7 +553,7 @@ fn fit_crf_strobe_superposition(
     for step in 0..=52usize {
         let g = 0.40 + (step as f64) * 0.05;
         if let Some((cv, _, _)) =
-            strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_gamma_f64(c, g, range))
+            strobe_cv_and_eps_for_samples(samples, |c| eval_crf_gamma_f64(c, g, range))
         {
             if cv < best_grid_cv {
                 best_grid_cv = cv;
@@ -573,12 +568,12 @@ fn fit_crf_strobe_superposition(
     let lo = (best_grid_g - 0.05).max(0.40);
     let hi = (best_grid_g + 0.05).min(3.00);
     let (gamma_hat, _refined_cv) = golden_section_min(lo, hi, 1e-3, |g| {
-        strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_gamma_f64(c, g, range))
+        strobe_cv_and_eps_for_samples(samples, |c| eval_crf_gamma_f64(c, g, range))
             .map_or(f64::INFINITY, |(cv, _, _)| cv)
     });
 
     let (cv_gamma, eps_gamma, amb_ratio) =
-        strobe_cv_and_eps_for_fn(&valid, |c| eval_crf_gamma_f64(c, gamma_hat, range))?;
+        strobe_cv_and_eps_for_samples(samples, |c| eval_crf_gamma_f64(c, gamma_hat, range))?;
 
     let mut best_model = InverseCrfModel::PowerGamma {
         gamma: gamma_hat as f32,
@@ -618,9 +613,53 @@ fn fit_crf_strobe_superposition(
         r2: None,
         residual_rms: None,
         ambient_ratio: Some(amb_ratio),
-        sample_count: valid.len(),
-        pass: best_eps < 0.08 && amb_ratio >= 3.0 && valid.len() >= 4,
+        sample_count: samples.len(),
+        pass: best_eps < 0.08 && amb_ratio >= 3.0 && samples.len() >= 4,
     })
+}
+
+#[cfg(test)]
+fn fit_crf_strobe_superposition(
+    pairs: &[StrobeCrfPair],
+    range: CodeRange,
+) -> Option<CrfFitSummary> {
+    let valid: Vec<StrobeCrfPair> = pairs
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.i_dark.is_finite()
+                && p.i_lit.is_finite()
+                && p.e_dark.is_finite()
+                && p.e_lit.is_finite()
+                && (0.0..=255.0).contains(&p.i_dark)
+                && (0.0..=255.0).contains(&p.i_lit)
+                && p.e_dark > 0.0
+                && p.e_lit > 0.0
+                && ((p.e_dark - p.e_lit).abs() > 1e-12 || p.i_lit > p.i_dark)
+        })
+        .collect();
+    if valid.len() < 2 {
+        return None;
+    }
+
+    let mut all_exps: Vec<f64> = Vec::with_capacity(valid.len() * 2);
+    for p in &valid {
+        all_exps.push(p.e_dark);
+        all_exps.push(p.e_lit);
+    }
+    let e_ref = median_f64(&all_exps).filter(|&v| v.is_finite() && v > 0.0)?;
+    let samples: Vec<StrobeCrfSample> = valid
+        .into_iter()
+        .map(|p| {
+            StrobeCrfSample::Scalar(StrobeCrfPair {
+                i_dark: p.i_dark,
+                i_lit: p.i_lit,
+                e_dark: p.e_dark / e_ref,
+                e_lit: p.e_lit / e_ref,
+            })
+        })
+        .collect();
+    fit_crf_strobe_samples(&samples, range)
 }
 
 fn eval_origin_ols(ys: &[f64], xs: &[f64], b0: f64) -> Option<(f64, f64)> {
@@ -818,6 +857,46 @@ fn sample_norm_box_mean_u8(grey: &[u8], w: u32, h: u32, box_norm: &[f32; 4]) -> 
         }
     }
     (count > 0).then_some((sum as f64) / (count as f64))
+}
+
+fn sample_norm_box_hist_u8(grey: &[u8], w: u32, h: u32, box_norm: &[f32; 4]) -> Option<[f64; 256]> {
+    let wu = usize::try_from(w).ok()?;
+    let hu = usize::try_from(h).ok()?;
+    if wu == 0 || hu == 0 || grey.len() != wu.checked_mul(hu)? {
+        return None;
+    }
+    if !box_norm.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = ((f64::from(box_norm[0]).clamp(0.0, 1.0)) * (wu as f64)).floor() as usize;
+    let y0 = ((f64::from(box_norm[1]).clamp(0.0, 1.0)) * (hu as f64)).floor() as usize;
+    let x1 = ((f64::from(box_norm[2]).clamp(0.0, 1.0)) * (wu as f64))
+        .ceil()
+        .min(wu as f64) as usize;
+    let y1 = ((f64::from(box_norm[3]).clamp(0.0, 1.0)) * (hu as f64))
+        .ceil()
+        .min(hu as f64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut counts = [0u64; 256];
+    let mut total = 0u64;
+    for y in y0..y1 {
+        let row = y * wu;
+        for x in x0..x1 {
+            counts[usize::from(grey[row + x])] += 1;
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let inv = 1.0 / (total as f64);
+    let mut hist = [0.0_f64; 256];
+    for c in 0..256 {
+        hist[c] = (counts[c] as f64) * inv;
+    }
+    Some(hist)
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,6 +1268,22 @@ fn compute_border_only_active_residual(
     (mean.abs() > 1e-6).then_some(std / mean.abs())
 }
 
+/// Verify lag-0 dominance against all evaluated nonzero lag offsets (`-2, -1, +1, +2`).
+///
+/// Checking `-2` and `+2` in addition to `+-1` catches 2-frame metadata
+/// displacements under phase-alternating AE, where `+-1` compares opposite
+/// phases (weak correlation) while `+-2` compares the same phase.
+fn lag0_dominates_offsets(r_lit: [Option<f64>; 5]) -> bool {
+    let (Some(rm1), Some(r0), Some(rp1)) = (r_lit[1], r_lit[2], r_lit[3]) else {
+        return false;
+    };
+    r0 > 0.90
+        && r0 > rm1 + 0.15
+        && r0 > rp1 + 0.15
+        && r_lit[0].is_none_or(|rm2| r0 > rm2 + 0.15)
+        && r_lit[4].is_none_or(|rp2| r0 > rp2 + 0.15)
+}
+
 /// Evaluate raw-index `CaptureStats` lag cross-correlation (`HW-2`) with optional
 /// per-frame pixel buffers and inverse-CRF linearization for active-signal residuals.
 fn evaluate_capture_stats_lag_with_pixels(
@@ -1331,10 +1426,7 @@ fn evaluate_capture_stats_lag_with_pixels(
     let (r_lit, n_pairs_lit) = compute_phase_lag_correlations(seg, BurstIllumination::Lit);
     let (r_dark, n_pairs_dark) = compute_phase_lag_correlations(seg, BurstIllumination::Dark);
 
-    let lag0_dominates = match (r_lit[1], r_lit[2], r_lit[3]) {
-        (Some(rm1), Some(r0), Some(rp1)) => r0 > 0.90 && r0 > rm1 + 0.15 && r0 > rp1 + 0.15,
-        _ => false,
-    };
+    let lag0_dominates = lag0_dominates_offsets(r_lit);
     let residual_ok = match (active_residual_capture_stats, active_residual_uncompensated) {
         (Some(cs), Some(unc)) => cs < 0.05 && cs < unc,
         (Some(cs), None) => cs < 0.05,
@@ -2691,6 +2783,8 @@ fn evaluate_campaign_hw2(
     let mut r0s = Vec::new();
     let mut rm1s = Vec::new();
     let mut rp1s = Vec::new();
+    let mut rm2s = Vec::new();
+    let mut rp2s = Vec::new();
     let mut res_cs = Vec::new();
     let mut res_border = Vec::new();
     let mut res_unc = Vec::new();
@@ -2735,6 +2829,9 @@ fn evaluate_campaign_hw2(
         if summary.hw2_lag_passed {
             passed_lag_trials += 1;
         }
+        if let Some(rm2) = summary.r_lit[0] {
+            rm2s.push(rm2);
+        }
         if let Some(r0) = summary.r_lit[2] {
             r0s.push(r0);
         }
@@ -2743,6 +2840,9 @@ fn evaluate_campaign_hw2(
         }
         if let Some(rp1) = summary.r_lit[3] {
             rp1s.push(rp1);
+        }
+        if let Some(rp2) = summary.r_lit[4] {
+            rp2s.push(rp2);
         }
         if let Some(v) = summary.active_residual_capture_stats {
             res_cs.push(v);
@@ -2755,17 +2855,22 @@ fn evaluate_campaign_hw2(
         }
     }
 
+    let median_r_lit_m2 = median_f64(&rm2s);
     let median_r_lit_0 = median_f64(&r0s);
     let median_r_lit_m1 = median_f64(&rm1s);
     let median_r_lit_p1 = median_f64(&rp1s);
+    let median_r_lit_p2 = median_f64(&rp2s);
     let median_res_capture_stats = median_f64(&res_cs);
     let median_res_border_only = median_f64(&res_border);
     let median_res_uncompensated = median_f64(&res_unc);
 
-    let lag_ok = match (median_r_lit_0, median_r_lit_m1, median_r_lit_p1) {
-        (Some(r0), Some(rm1), Some(rp1)) => r0 > 0.90 && r0 > rm1 + 0.15 && r0 > rp1 + 0.15,
-        _ => false,
-    };
+    let lag_ok = lag0_dominates_offsets([
+        median_r_lit_m2,
+        median_r_lit_m1,
+        median_r_lit_0,
+        median_r_lit_p1,
+        median_r_lit_p2,
+    ]);
     let res_ok = match (median_res_capture_stats, median_res_uncompensated) {
         (Some(cs), Some(unc)) => cs < 0.05 && cs < unc,
         _ => false,
@@ -2802,17 +2907,22 @@ fn fit_hw1_for_range(
     Option<CrfFitSummary>,
     Option<CrfFitSummary>,
 ) {
-    struct RawStrobeTrial {
-        label: String,
-        i_dark: f64,
-        i_lit: f64,
-        exp_pair: Option<(f64, f64)>,
+    struct StrobeFrameHist {
+        hist: [f64; 256],
+        exp: Option<f64>,
     }
 
-    // Collect strobe trials first so we either use CaptureStats on every strobe
-    // trial uniformly (when lag-0 verified and universally present for both Lit
-    // and Dark phases) or fall back uniformly to e_dark = e_lit = 1.0 without
-    // mixing units.
+    struct RawStrobeTrial {
+        label: String,
+        lit_frames: Vec<StrobeFrameHist>,
+        dark_frames: Vec<StrobeFrameHist>,
+    }
+
+    // Collect per-frame 256-bin pixel histograms first so candidate inverse CRFs
+    // are always applied to individual pixels BEFORE spatial/frame averaging and
+    // per-frame exposure normalization. Use CaptureStats uniformly across every
+    // frame (when lag-0 verified and universally present) or fall back uniformly
+    // to e = 1.0 without mixing units.
     let mut strobe_raw: Vec<RawStrobeTrial> = Vec::new();
     let mut chart_fits: Vec<CrfFitSummary> = Vec::new();
     let mut manual_samples: Vec<(f64, f64)> = Vec::new();
@@ -2826,59 +2936,42 @@ fn fit_hw1_for_range(
         let ir_h = trial.manifest.ir.height;
         match meta.method {
             CrfMethod::StrobeSuperposition => {
-                let mut lit_vals = Vec::new();
-                let mut dark_vals = Vec::new();
-                let mut lit_exp_vals = Vec::new();
-                let mut dark_exp_vals = Vec::new();
+                let mut lit_frames = Vec::new();
+                let mut dark_frames = Vec::new();
                 for (bf, px) in trial
                     .manifest
                     .burst_frames
                     .iter()
                     .zip(trial.burst_pixels.iter())
                 {
-                    let luma = sample_norm_box_mean_u8(px, ir_w, ir_h, &center_box)
-                        .unwrap_or(bf.mean_luma);
-                    if !luma.is_finite() {
+                    let Some(hist) =
+                        sample_norm_box_hist_u8(px, ir_w, ir_h, &center_box).or_else(|| {
+                            bf.mean_luma.is_finite().then(|| {
+                                let mut h = [0.0_f64; 256];
+                                let bin = bf.mean_luma.round().clamp(0.0, 255.0) as usize;
+                                h[bin] = 1.0;
+                                h
+                            })
+                        })
+                    else {
                         continue;
-                    }
-                    match bf.illumination {
-                        BurstIllumination::Lit => {
-                            lit_vals.push(luma);
-                            if hw2_lag_verified {
-                                if let Some(ev) = capture_stats_exposure(bf.capture_stats) {
-                                    lit_exp_vals.push(ev);
-                                }
-                            }
-                        }
-                        BurstIllumination::Dark => {
-                            dark_vals.push(luma);
-                            if hw2_lag_verified {
-                                if let Some(ev) = capture_stats_exposure(bf.capture_stats) {
-                                    dark_exp_vals.push(ev);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !lit_vals.is_empty() && !dark_vals.is_empty() {
-                    let i_lit = lit_vals.iter().sum::<f64>() / (lit_vals.len() as f64);
-                    let i_dark = dark_vals.iter().sum::<f64>() / (dark_vals.len() as f64);
-                    let exp_opt = if hw2_lag_verified
-                        && lit_exp_vals.len() == lit_vals.len()
-                        && dark_exp_vals.len() == dark_vals.len()
-                    {
-                        let e_dark =
-                            dark_exp_vals.iter().sum::<f64>() / (dark_exp_vals.len() as f64);
-                        let e_lit = lit_exp_vals.iter().sum::<f64>() / (lit_exp_vals.len() as f64);
-                        Some((e_dark, e_lit))
+                    };
+                    let exp = if hw2_lag_verified {
+                        capture_stats_exposure(bf.capture_stats)
                     } else {
                         None
                     };
+                    let entry = StrobeFrameHist { hist, exp };
+                    match bf.illumination {
+                        BurstIllumination::Lit => lit_frames.push(entry),
+                        BurstIllumination::Dark => dark_frames.push(entry),
+                    }
+                }
+                if !lit_frames.is_empty() && !dark_frames.is_empty() {
                     strobe_raw.push(RawStrobeTrial {
                         label: meta.step_label.clone(),
-                        i_dark,
-                        i_lit,
-                        exp_pair: exp_opt,
+                        lit_frames,
+                        dark_frames,
                     });
                 }
             }
@@ -2914,45 +3007,85 @@ fn fit_hw1_for_range(
 
     let use_capture_stats = hw2_lag_verified
         && !strobe_raw.is_empty()
-        && strobe_raw.iter().all(|s| s.exp_pair.is_some());
-    let mut strobe_groups: BTreeMap<String, Vec<StrobeCrfPair>> = BTreeMap::new();
+        && strobe_raw.iter().all(|s| {
+            s.lit_frames.iter().all(|f| f.exp.is_some())
+                && s.dark_frames.iter().all(|f| f.exp.is_some())
+        });
+    let e_ref = if use_capture_stats {
+        let mut all_exps = Vec::new();
+        for s in &strobe_raw {
+            for f in &s.lit_frames {
+                if let Some(ev) = f.exp {
+                    all_exps.push(ev);
+                }
+            }
+            for f in &s.dark_frames {
+                if let Some(ev) = f.exp {
+                    all_exps.push(ev);
+                }
+            }
+        }
+        median_f64(&all_exps)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+
+    // Collapse each step_label into exact exposure-normalized pixel-weight
+    // histograms so E[f(I)/e] = sum_c w[c] * f(c) for any candidate inverse CRF f.
+    let mut strobe_groups: BTreeMap<String, ([f64; 256], usize, [f64; 256], usize)> =
+        BTreeMap::new();
     for s in strobe_raw {
-        let (e_dark, e_lit) = if use_capture_stats {
-            s.exp_pair.unwrap_or((1.0, 1.0))
-        } else {
-            (1.0, 1.0)
-        };
-        strobe_groups
+        let entry = strobe_groups
             .entry(s.label)
-            .or_default()
-            .push(StrobeCrfPair {
-                i_dark: s.i_dark,
-                i_lit: s.i_lit,
-                e_dark,
-                e_lit,
-            });
+            .or_insert_with(|| ([0.0_f64; 256], 0, [0.0_f64; 256], 0));
+        for f in &s.dark_frames {
+            let norm_e = if use_capture_stats {
+                f.exp.unwrap_or(e_ref) / e_ref
+            } else {
+                1.0
+            };
+            if norm_e.is_finite() && norm_e > 0.0 {
+                let inv_e = 1.0 / norm_e;
+                for c in 0..256 {
+                    entry.0[c] += f.hist[c] * inv_e;
+                }
+                entry.1 += 1;
+            }
+        }
+        for f in &s.lit_frames {
+            let norm_e = if use_capture_stats {
+                f.exp.unwrap_or(e_ref) / e_ref
+            } else {
+                1.0
+            };
+            if norm_e.is_finite() && norm_e > 0.0 {
+                let inv_e = 1.0 / norm_e;
+                for c in 0..256 {
+                    entry.2[c] += f.hist[c] * inv_e;
+                }
+                entry.3 += 1;
+            }
+        }
     }
 
-    let strobe_step_pairs: Vec<StrobeCrfPair> = strobe_groups
-        .values()
-        .filter_map(|pts| {
-            if pts.is_empty() {
+    let strobe_step_samples: Vec<StrobeCrfSample> = strobe_groups
+        .into_values()
+        .filter_map(|(mut w_dark, n_dark, mut w_lit, n_lit)| {
+            if n_dark == 0 || n_lit == 0 {
                 return None;
             }
-            let n = pts.len() as f64;
-            let i_dark = pts.iter().map(|p| p.i_dark).sum::<f64>() / n;
-            let i_lit = pts.iter().map(|p| p.i_lit).sum::<f64>() / n;
-            let e_dark = pts.iter().map(|p| p.e_dark).sum::<f64>() / n;
-            let e_lit = pts.iter().map(|p| p.e_lit).sum::<f64>() / n;
-            Some(StrobeCrfPair {
-                i_dark,
-                i_lit,
-                e_dark,
-                e_lit,
-            })
+            let inv_d = 1.0 / (n_dark as f64);
+            let inv_l = 1.0 / (n_lit as f64);
+            for c in 0..256 {
+                w_dark[c] *= inv_d;
+                w_lit[c] *= inv_l;
+            }
+            Some(StrobeCrfSample::WeightedHist { w_dark, w_lit })
         })
         .collect();
-    let strobe_fit = fit_crf_strobe_superposition(&strobe_step_pairs, range);
+    let strobe_fit = fit_crf_strobe_samples(&strobe_step_samples, range);
 
     let chart_fit = if chart_fits.is_empty() {
         None
@@ -8029,5 +8162,193 @@ mod tests {
                 Some(0.77)
             );
         }
+    }
+
+    #[test]
+    fn hw2_rejects_two_frame_lag_displacement_and_hw1_applies_crf_before_pixel_averaging() {
+        // 1. HW-2: 240-frame phase-alternating sequence with a 2-frame CaptureStats
+        // displacement (r(0) ~ 0.998, r(+-1) ~ 0.09, r(-2) ~ 0.9999) MUST fail
+        // lag0_dominates and hw2_lag_passed both per-trial and campaign-wide.
+        let n_frames = 240usize;
+        let true_exps: Vec<f64> = (0..n_frames)
+            .map(|k| {
+                let phase = (k as f64) / (n_frames as f64);
+                if k % 2 == 0 {
+                    // Slowly varying Lit exposure (10_000..30_000).
+                    10_000.0 + 20_000.0 * (0.5 - 0.5 * (std::f64::consts::TAU * phase).cos())
+                } else {
+                    // Opposite-phase Dark exposure (constant/low correlation with Lit).
+                    8_000.0 + 4_000.0 * (std::f64::consts::TAU * 3.0 * phase).sin().abs()
+                }
+            })
+            .collect();
+        let lag2_frames: Vec<BurstFrameManifest> = (0..n_frames)
+            .map(|k| {
+                let illum = if k % 2 == 0 {
+                    BurstIllumination::Lit
+                } else {
+                    BurstIllumination::Dark
+                };
+                let scale = true_exps[k] / 10_000.0;
+                let luma = if illum == BurstIllumination::Lit {
+                    scale * 60.0
+                } else {
+                    scale * 20.0
+                };
+                // Report metadata displaced by +2 frames (so true exposure sits at k-2).
+                let meta_exp = true_exps[k.saturating_sub(2)].round() as u64;
+                make_burst_frame(
+                    k,
+                    illum,
+                    Some(meta_exp),
+                    Some(100),
+                    1_000_000 + (k as u64) * 33_333,
+                    1,
+                    luma,
+                )
+            })
+            .collect();
+        let lag2_eval = evaluate_capture_stats_lag(&lag2_frames);
+        assert_eq!(lag2_eval.diagnostic, LagDiagnostic::Valid);
+        assert!(
+            lag2_eval.r_lit[0].is_some_and(|rm2| rm2 > 0.99),
+            "expected strong r(-2) on 2-frame displacement: {:?}",
+            lag2_eval.r_lit
+        );
+        assert!(
+            !lag2_eval.lag0_dominates,
+            "2-frame displaced phase-alternating metadata must fail lag0_dominates: {:?}",
+            lag2_eval.r_lit
+        );
+        assert!(!lag2_eval.hw2_lag_passed);
+
+        // 2. HW-1: gamma=2.2 camera with spatially nonuniform equal-area dark radiances
+        // k * [0.02, 0.10] and fixed additive active radiances [0.10, 0.01] across
+        // k = 1..=4. Applying candidate inverse CRFs to individual pixels before
+        // averaging recovers gamma ~ 2.20 instead of biasing to ~1.79.
+        let model = InverseCrfModel::PowerGamma { gamma: 2.2 };
+        let range = CodeRange::Full0To255;
+        let mut trials = Vec::new();
+        for k in 1..=4usize {
+            let kf = k as f64;
+            let d0 = encode_synthetic_u8(kf * 0.02, model, range).round() as u8;
+            let d1 = encode_synthetic_u8(kf * 0.10, model, range).round() as u8;
+            let l0 = encode_synthetic_u8(kf * 0.02 + 0.10, model, range).round() as u8;
+            let l1 = encode_synthetic_u8(kf * 0.10 + 0.01, model, range).round() as u8;
+            // Build 8x8 frames where center_box [0.25..0.75] (rows 2..6, cols 2..6)
+            // has exact equal-area split (left half vs right half).
+            let mk_frame = |a: u8, b: u8| -> Vec<u8> {
+                let mut px = vec![0u8; 8 * 8];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        px[y * 8 + x] = if x < 4 { a } else { b };
+                    }
+                }
+                px
+            };
+            let lit_px = mk_frame(l0, l1);
+            let dark_px = mk_frame(d0, d1);
+            let lit_mean = lit_px.iter().map(|&p| f64::from(p)).sum::<f64>() / 64.0;
+            let dark_mean = dark_px.iter().map(|&p| f64::from(p)).sum::<f64>() / 64.0;
+            trials.push(LoadedTrialBundle {
+                trial_dir_name: format!("trial_{k:03}"),
+                manifest: TrialManifest {
+                    schema: BUNDLE_SCHEMA_V1.to_string(),
+                    stratum: Stratum::CrfStrobe,
+                    trial_index: k as u32,
+                    roi_phase: RoiPhase::None,
+                    chained_bursts: 1,
+                    crf_meta: Some(crate::phase2_hw_common::CrfSweepMeta {
+                        method: CrfMethod::StrobeSuperposition,
+                        step_label: format!("step_{k}"),
+                        patch_reflectances: None,
+                        patch_boxes_norm: None,
+                        manual_exposure_100ns: None,
+                    }),
+                    mode: CaptureMode::Concurrent,
+                    rgb: RgbFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        capture_start_offset_us: 0,
+                        capture_end_offset_us: 10,
+                    },
+                    ir: IrFrameManifest {
+                        width: 8,
+                        height: 8,
+                        sensor_rotation: SensorRotation::Deg0,
+                        ir_metadata_crop: "none".to_string(),
+                        ir_wire_pixel_format: RawIrPixelFormat::Grey8,
+                        white_level: Some(255),
+                        grey16_shift: None,
+                        metadata_inverted: false,
+                        ambient_observed: true,
+                        camera_classified_frames: 2,
+                        camera_lit_frames: 1,
+                        gate_index: Some(0),
+                        lit_mean: lit_mean as f32,
+                        ambient_mean: dark_mean as f32,
+                        rgb_ir_skew_ms: 0.0,
+                    },
+                    raw_gate_snapshot: None,
+                    burst_frames: vec![
+                        make_burst_frame(
+                            0,
+                            BurstIllumination::Lit,
+                            None,
+                            None,
+                            10_000,
+                            1,
+                            lit_mean,
+                        ),
+                        make_burst_frame(
+                            1,
+                            BurstIllumination::Dark,
+                            None,
+                            None,
+                            43_333,
+                            1,
+                            dark_mean,
+                        ),
+                    ],
+                },
+                rgb: vec![128u8; 8 * 8 * 3],
+                ir_gate: lit_px.clone(),
+                burst_pixels: vec![lit_px, dark_px],
+                raw_gate: None,
+            });
+        }
+        let (strobe_fit, _, _) = fit_hw1_for_range(&trials, false, range);
+        let fit = strobe_fit.expect("nonuniform gamma-2.2 HW-1 strobe fit");
+        // Under 8-bit quantization of the 2-code active step on the bright half
+        // (168->170 at k=4), the exact pixel-first optimum is ~2.097 (versus
+        // ~1.790 when averaging encoded codes before applying the inverse CRF).
+        assert!(
+            (fit.gamma_hat - 2.2).abs() <= 0.12,
+            "pixel-first inverse CRF must stay near 2.20 on 8-bit nonuniform scene (got {})",
+            fit.gamma_hat
+        );
+        assert!(
+            fit.pass,
+            "nonuniform gamma-2.2 HW-1 fit should pass: {fit:?}"
+        );
+        // Contrast against the biased mean-first scalar fit on the same frames.
+        let mean_pairs: Vec<StrobeCrfPair> = trials
+            .iter()
+            .map(|t| StrobeCrfPair {
+                i_dark: f64::from(t.manifest.ir.ambient_mean),
+                i_lit: f64::from(t.manifest.ir.lit_mean),
+                e_dark: 1.0,
+                e_lit: 1.0,
+            })
+            .collect();
+        let mean_fit =
+            fit_crf_strobe_superposition(&mean_pairs, range).expect("mean-first comparison fit");
+        assert!(
+            mean_fit.gamma_hat < 1.85 && fit.gamma_hat > mean_fit.gamma_hat + 0.25,
+            "pixel-first fit ({}) must remove mean-first Jensen bias ({})",
+            fit.gamma_hat,
+            mean_fit.gamma_hat
+        );
     }
 }

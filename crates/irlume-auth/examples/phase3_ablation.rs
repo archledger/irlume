@@ -1121,6 +1121,7 @@ struct OuluNpuScored {
 struct CasiaVideoScored {
     is_train: bool,
     is_live_dir: bool,
+    subject: String,
     vtype: String,
     p_fakes: Vec<f64>,
 }
@@ -1378,28 +1379,33 @@ impl RealDatasetCache {
                 (tr_l, tr_s, te_l, te_s)
             };
 
-            let selected: Vec<(bool, bool, String, Vec<PathBuf>)> = stratify(train_live, tr_l_cap)
-                .into_iter()
-                .map(|(_, vt, ps)| (true, true, vt, ps))
-                .chain(
-                    stratify(train_spoof, tr_s_cap)
-                        .into_iter()
-                        .map(|(_, vt, ps)| (true, false, vt, ps)),
-                )
-                .chain(
-                    stratify(test_live, te_l_cap)
-                        .into_iter()
-                        .map(|(_, vt, ps)| (false, true, vt, ps)),
-                )
-                .chain(
-                    stratify(test_spoof, te_s_cap)
-                        .into_iter()
-                        .map(|(_, vt, ps)| (false, false, vt, ps)),
-                )
-                .collect();
+            let parse_subject = |vid: &str| -> String {
+                vid.split_once('v')
+                    .map_or_else(|| vid.to_string(), |(s, _)| s.to_string())
+            };
+            let selected: Vec<(bool, bool, String, String, Vec<PathBuf>)> =
+                stratify(train_live, tr_l_cap)
+                    .into_iter()
+                    .map(|(vid, vt, ps)| (true, true, parse_subject(&vid), vt, ps))
+                    .chain(
+                        stratify(train_spoof, tr_s_cap)
+                            .into_iter()
+                            .map(|(vid, vt, ps)| (true, false, parse_subject(&vid), vt, ps)),
+                    )
+                    .chain(
+                        stratify(test_live, te_l_cap)
+                            .into_iter()
+                            .map(|(vid, vt, ps)| (false, true, parse_subject(&vid), vt, ps)),
+                    )
+                    .chain(
+                        stratify(test_spoof, te_s_cap)
+                            .into_iter()
+                            .map(|(vid, vt, ps)| (false, false, parse_subject(&vid), vt, ps)),
+                    )
+                    .collect();
 
             let mut videos = Vec::with_capacity(selected.len());
-            for (is_train, is_live_dir, vtype, mut paths) in selected {
+            for (is_train, is_live_dir, subject, vtype, mut paths) in selected {
                 if paths.len() > max_frames_per_video {
                     paths.truncate(max_frames_per_video);
                 }
@@ -1414,6 +1420,7 @@ impl RealDatasetCache {
                     videos.push(CasiaVideoScored {
                         is_train,
                         is_live_dir,
+                        subject,
                         vtype,
                         p_fakes,
                     });
@@ -5225,8 +5232,12 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
     };
     let mut cal_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
     let mut test_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut cal_subjects_by_sp: BTreeMap<&'static str, BTreeSet<&str>> = BTreeMap::new();
     let mut cal_live = Vec::new();
     let mut test_live = Vec::new();
+    let mut cal_frame_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut test_frame_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut test_frame_live = Vec::new();
 
     for v in videos {
         let logits: Vec<f64> = v
@@ -5247,45 +5258,28 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             if v.is_live_dir {
                 cal_live.push(med);
             } else {
-                cal_pai.entry(pai_bucket(&v.vtype)).or_default().push(med);
+                let sp = pai_bucket(&v.vtype);
+                cal_pai.entry(sp).or_default().push(med);
+                if !v.subject.is_empty() {
+                    cal_subjects_by_sp
+                        .entry(sp)
+                        .or_default()
+                        .insert(v.subject.as_str());
+                }
+                *cal_frame_counts.entry(sp).or_default() += logits.len();
             }
         } else if v.is_live_dir {
             test_live.push(med);
+            test_frame_live.extend(logits);
         } else {
-            test_pai.entry(pai_bucket(&v.vtype)).or_default().push(med);
+            let sp = pai_bucket(&v.vtype);
+            test_pai.entry(sp).or_default().push(med);
+            test_frame_pai.entry(sp).or_default().extend(logits);
         }
     }
 
-    // Video-level calibration counts are small (e.g. 6-60 videos/species), so report exact
-    // video-level split conformal & PAC floor alongside frame-level PAC on clean attack species.
-    let mut cal_frame_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut test_frame_pai: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
-    let mut test_frame_live = Vec::new();
-    for v in videos {
-        for &pf in &v.p_fakes {
-            let CueObservation::Observed(pl) = p_live_from_p_fake(pf) else {
-                continue;
-            };
-            let u = pl.clamp(1e-6, 1.0 - 1e-6);
-            let logit = u.ln() - (-u).ln_1p();
-            if v.is_train && !v.is_live_dir {
-                cal_frame_pai
-                    .entry(pai_bucket(&v.vtype))
-                    .or_default()
-                    .push(logit);
-            } else if !v.is_train {
-                if v.is_live_dir {
-                    test_frame_live.push(logit);
-                } else {
-                    test_frame_pai
-                        .entry(pai_bucket(&v.vtype))
-                        .or_default()
-                        .push(logit);
-                }
-            }
-        }
-    }
-
+    // Calibrate PAC strictly on video-level median scores (one unit per video), never on
+    // pooled correlated frames within videos. Keep frame-level rates descriptive only.
     const REQUIRED_CLEAN_SPECIES: [&str; 3] = ["warped_print", "cut_print", "video_replay"];
     let mut clean_worst_tau = f64::NEG_INFINITY;
     let mut clean_worst_name = "";
@@ -5297,14 +5291,16 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         "video_replay",
         "hr1_kaggle_mirror",
     ] {
-        let cal_v = cal_pai.get(sp).map_or(0, Vec::len);
+        let cal_v_scores = cal_pai.get(sp).cloned().unwrap_or_default();
+        let cal_v = cal_v_scores.len();
         let test_v = test_pai.get(sp).map_or(0, Vec::len);
-        let cal_f = cal_frame_pai.get(sp).cloned().unwrap_or_default();
-        let mut cal_f_sorted = cal_f.clone();
-        cal_f_sorted.sort_by(f64::total_cmp);
-        let pac_f = pac_clopper_pearson_threshold(&cal_f_sorted, 0.05, 0.05);
+        let cal_subj_n = cal_subjects_by_sp.get(sp).map_or(0, BTreeSet::len);
+        let cal_f_count = cal_frame_counts.get(sp).copied().unwrap_or(0);
+        let mut cal_v_sorted = cal_v_scores;
+        cal_v_sorted.sort_by(f64::total_cmp);
+        let pac_v = pac_clopper_pearson_threshold(&cal_v_sorted, 0.05, 0.05);
         if sp != "hr1_kaggle_mirror" {
-            match pac_f {
+            match pac_v {
                 Some(b) if b.threshold.is_finite() => {
                     if b.threshold > clean_worst_tau {
                         clean_worst_tau = b.threshold;
@@ -5320,15 +5316,19 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             "species": sp,
             "cal_videos": cal_v,
             "test_videos": test_v,
+            "cal_subjects": cal_subj_n,
             "video_level_95pct_pac_floor": json_opt(zero_error_pac_risk_floor(cal_v, 0.05)),
-            "cal_frames": cal_f.len(),
-            "frame_level_pac_0.05_threshold": json_opt(pac_f.map(|b| b.threshold)),
+            "subject_level_95pct_pac_floor": json_opt(zero_error_pac_risk_floor(cal_subj_n, 0.05)),
+            "video_level_pac_0.05_threshold": json_opt(pac_v.map(|b| b.threshold)),
+            "video_level_pac_0.05_k_err": pac_v.map(|b| b.k_err),
+            "cal_frames_descriptive": cal_f_count,
         }));
     }
 
     let clean_anchor_tau =
         (all_clean_species_certified && clean_worst_tau.is_finite()).then_some(clean_worst_tau);
-    let mut test_apcer_at_clean_anchor = Map::new();
+    let mut test_video_apcer_at_clean_anchor = Map::new();
+    let mut test_frame_apcer_descriptive = Map::new();
     if let Some(tau) = clean_anchor_tau {
         for sp in [
             "warped_print",
@@ -5336,14 +5336,25 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
             "video_replay",
             "hr1_kaggle_mirror",
         ] {
-            if let Some(sc) = test_frame_pai.get(sp) {
+            if let Some(sc) = test_pai.get(sp).filter(|s| !s.is_empty()) {
                 let fa = sc.iter().filter(|&&x| x > tau).count();
-                test_apcer_at_clean_anchor
+                test_video_apcer_at_clean_anchor
+                    .insert(sp.to_string(), json!(fa as f64 / sc.len() as f64));
+            }
+            if let Some(sc) = test_frame_pai.get(sp).filter(|s| !s.is_empty()) {
+                let fa = sc.iter().filter(|&&x| x > tau).count();
+                test_frame_apcer_descriptive
                     .insert(sp.to_string(), json!(fa as f64 / sc.len() as f64));
             }
         }
     }
-    let test_live_bpcer = match (clean_anchor_tau, test_frame_live.is_empty()) {
+    let test_live_video_bpcer = match (clean_anchor_tau, test_live.is_empty()) {
+        (Some(tau), false) => {
+            Some(test_live.iter().filter(|&&x| x <= tau).count() as f64 / test_live.len() as f64)
+        }
+        _ => None,
+    };
+    let test_live_frame_bpcer_descriptive = match (clean_anchor_tau, test_frame_live.is_empty()) {
         (Some(tau), false) => Some(
             test_frame_live.iter().filter(|&&x| x <= tau).count() as f64
                 / test_frame_live.len() as f64,
@@ -5353,10 +5364,10 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
 
     let all_clean_test_present = REQUIRED_CLEAN_SPECIES
         .iter()
-        .all(|sp| test_apcer_at_clean_anchor.contains_key(*sp));
+        .all(|sp| test_video_apcer_at_clean_anchor.contains_key(*sp));
     let all_clean_test_apcer_le_alpha = all_clean_test_present
         && REQUIRED_CLEAN_SPECIES.iter().all(|sp| {
-            test_apcer_at_clean_anchor
+            test_video_apcer_at_clean_anchor
                 .get(*sp)
                 .and_then(Value::as_f64)
                 .is_some_and(|a| a <= 0.05 + 1e-12)
@@ -5366,7 +5377,7 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         && all_clean_species_certified
         && clean_anchor_tau.is_some()
         && all_clean_test_apcer_le_alpha
-        && test_live_bpcer.is_some();
+        && test_live_video_bpcer.is_some();
 
     Ok(json!({
         "audit_succeeded": casia_audit_succeeded,
@@ -5375,12 +5386,17 @@ fn eval_casia_conformal(videos: &[CasiaVideoScored]) -> Result<Value, String> {
         "cal_live_videos": cal_live.len(),
         "test_live_videos": test_live.len(),
         "species_summary": species_rows,
-        "clean_worst_case_pai_frame_anchor": {
+        "clean_worst_case_pai_video_anchor": {
             "species": if clean_anchor_tau.is_some() { clean_worst_name } else { "" },
             "threshold": json_opt(clean_anchor_tau),
-            "test_frame_apcer_by_species": Value::Object(test_apcer_at_clean_anchor),
-            "test_live_frame_bpcer": json_opt(test_live_bpcer),
-            "frame_dependence_note": "frame-level thresholds are temporally correlated within videos; video-level independent PAC floors are reported explicitly above",
+            "test_video_apcer_by_species": Value::Object(test_video_apcer_at_clean_anchor),
+            "test_live_video_bpcer": json_opt(test_live_video_bpcer),
+            "clustering_note": "PAC certification uses one median logit per video (requiring >= 59 calibration videos per clean attack species for alpha=0.05, delta=0.05); distinct subject counts and subject-level PAC floors are reported above when videos share subjects",
+        },
+        "descriptive_frame_metrics_at_video_anchor": {
+            "test_frame_apcer_by_species": Value::Object(test_frame_apcer_descriptive),
+            "test_live_frame_bpcer": json_opt(test_live_frame_bpcer_descriptive),
+            "note": "frame-level metrics are temporally correlated within videos and reported for description only; they never certify PAC or pass audit_succeeded",
         }
     }))
 }
@@ -6829,30 +6845,35 @@ mod tests {
             CasiaVideoScored {
                 is_train: true,
                 is_live_dir: true,
+                subject: "1".to_string(),
                 vtype: "1".to_string(),
                 p_fakes: vec![0.05, 0.06, 0.04, 0.05, 0.06],
             },
             CasiaVideoScored {
                 is_train: true,
                 is_live_dir: true,
+                subject: "2".to_string(),
                 vtype: "2".to_string(),
                 p_fakes: vec![0.08, 0.07, 0.09, 0.06, 0.08],
             },
             CasiaVideoScored {
                 is_train: true,
                 is_live_dir: false,
+                subject: "1".to_string(),
                 vtype: "3".to_string(),
                 p_fakes: vec![0.92, 0.94, 0.91, 0.93, 0.95],
             },
             CasiaVideoScored {
                 is_train: true,
                 is_live_dir: false,
+                subject: "2".to_string(),
                 vtype: "5".to_string(),
                 p_fakes: vec![0.89, 0.91, 0.93, 0.90, 0.92],
             },
             CasiaVideoScored {
                 is_train: false,
                 is_live_dir: false,
+                subject: "3".to_string(),
                 vtype: "3".to_string(),
                 p_fakes: vec![0.95, 0.94, 0.96, 0.95, 0.94],
             },
@@ -6890,124 +6911,80 @@ mod tests {
 
     #[test]
     fn eval_casia_conformal_fails_when_any_clean_attack_species_lacks_pac_coverage() {
-        // 60 warped_print calibration frames certify alpha=0.05/delta=0.05 (min n=59),
-        // while 58 cut_print frames cannot certify the bound (returns None).
-        // The audit must report all_clean_species_certified=false and audit_succeeded=false.
-        let videos = vec![
-            CasiaVideoScored {
-                is_train: true,
-                is_live_dir: true,
-                vtype: "1".to_string(),
-                p_fakes: vec![0.05; 10],
-            },
-            CasiaVideoScored {
-                is_train: false,
-                is_live_dir: true,
-                vtype: "1".to_string(),
-                p_fakes: vec![0.05; 10],
-            },
-            CasiaVideoScored {
-                is_train: true,
-                is_live_dir: false,
-                vtype: "3".to_string(), // warped_print: 60 frames (certifiable)
-                p_fakes: vec![0.90; 60],
-            },
-            CasiaVideoScored {
-                is_train: true,
-                is_live_dir: false,
-                vtype: "5".to_string(), // cut_print: 58 frames (< 59, uncertifiable)
-                p_fakes: vec![0.20; 58],
-            },
-            CasiaVideoScored {
-                is_train: true,
-                is_live_dir: false,
-                vtype: "7".to_string(), // video_replay: 60 frames (certifiable)
-                p_fakes: vec![0.90; 60],
-            },
-            CasiaVideoScored {
-                is_train: false,
-                is_live_dir: false,
-                vtype: "3".to_string(),
-                p_fakes: vec![0.90; 10],
-            },
-            CasiaVideoScored {
-                is_train: false,
-                is_live_dir: false,
-                vtype: "5".to_string(),
-                p_fakes: vec![0.20; 10],
-            },
-            CasiaVideoScored {
-                is_train: false,
-                is_live_dir: false,
-                vtype: "7".to_string(),
-                p_fakes: vec![0.90; 10],
-            },
+        let make_video =
+            |is_train: bool, is_live_dir: bool, subject: usize, vtype: &str, p_fakes: Vec<f64>| {
+                CasiaVideoScored {
+                    is_train,
+                    is_live_dir,
+                    subject: subject.to_string(),
+                    vtype: vtype.to_string(),
+                    p_fakes,
+                }
+            };
+
+        // 1. A single calibration video per clean species with 60 repeated frames must NOT
+        // pass video-level PAC calibration (cal_v = 1 < 59).
+        let single_video_60_frames = vec![
+            make_video(true, true, 1, "1", vec![0.05; 10]),
+            make_video(false, true, 2, "1", vec![0.05; 10]),
+            make_video(true, false, 1, "3", vec![0.90; 60]),
+            make_video(true, false, 1, "5", vec![0.90; 60]),
+            make_video(true, false, 1, "7", vec![0.90; 60]),
+            make_video(false, false, 2, "3", vec![0.95; 10]),
+            make_video(false, false, 2, "5", vec![0.95; 10]),
+            make_video(false, false, 2, "7", vec![0.95; 10]),
         ];
-        let rep = eval_casia_conformal(&videos).expect("casia conformal report");
-        assert_eq!(rep["all_clean_species_certified"].as_bool(), Some(false));
-        assert!(rep["clean_worst_case_pai_frame_anchor"]["threshold"].is_null());
+        let rep_single =
+            eval_casia_conformal(&single_video_60_frames).expect("single-video report");
         assert_eq!(
-            rep["audit_succeeded"].as_bool(),
+            rep_single["all_clean_species_certified"].as_bool(),
             Some(false),
-            "omitting an uncertifiable clean attack species must fail Gate 3.4 audit"
+            "repeating 60 frames inside 1 video must never satisfy video-level PAC"
+        );
+        assert!(rep_single["clean_worst_case_pai_video_anchor"]["threshold"].is_null());
+        assert_eq!(rep_single["audit_succeeded"].as_bool(), Some(false));
+
+        // 2. 60 calibration videos for warped_print & video_replay (>= 59), but only 58
+        // calibration videos for cut_print (< 59): must fail all_clean_species_certified.
+        let make_video_cohort = |cut_print_n: usize, test_spoof_pfake: f64| {
+            let mut videos = vec![
+                make_video(true, true, 1, "1", vec![0.05; 5]),
+                make_video(false, true, 101, "1", vec![0.05; 5]),
+            ];
+            for (vtype, count) in [("3", 60usize), ("5", cut_print_n), ("7", 60usize)] {
+                for i in 0..count {
+                    videos.push(make_video(true, false, i + 1, vtype, vec![0.90; 3]));
+                }
+                for i in 0..10usize {
+                    videos.push(make_video(
+                        false,
+                        false,
+                        100 + i,
+                        vtype,
+                        vec![test_spoof_pfake; 3],
+                    ));
+                }
+            }
+            videos
+        };
+
+        let rep_short = eval_casia_conformal(&make_video_cohort(58, 0.95)).expect("58-video rep");
+        assert_eq!(
+            rep_short["all_clean_species_certified"].as_bool(),
+            Some(false)
+        );
+        assert!(rep_short["clean_worst_case_pai_video_anchor"]["threshold"].is_null());
+        assert_eq!(
+            rep_short["audit_succeeded"].as_bool(),
+            Some(false),
+            "58 calibration videos (< 59) for any clean species must fail Gate 3.4 audit"
         );
 
-        // Certified calibration across all 3 clean species (p_fake=0.9) but
-        // held-out attacks with p_fake=0.1 (100% APCER) must fail audit_succeeded.
-        let make_all_certified = |test_spoof_pfake: f64| {
-            vec![
-                CasiaVideoScored {
-                    is_train: true,
-                    is_live_dir: true,
-                    vtype: "1".to_string(),
-                    p_fakes: vec![0.05; 10],
-                },
-                CasiaVideoScored {
-                    is_train: false,
-                    is_live_dir: true,
-                    vtype: "1".to_string(),
-                    p_fakes: vec![0.05; 10],
-                },
-                CasiaVideoScored {
-                    is_train: true,
-                    is_live_dir: false,
-                    vtype: "3".to_string(),
-                    p_fakes: vec![0.90; 60],
-                },
-                CasiaVideoScored {
-                    is_train: true,
-                    is_live_dir: false,
-                    vtype: "5".to_string(),
-                    p_fakes: vec![0.90; 60],
-                },
-                CasiaVideoScored {
-                    is_train: true,
-                    is_live_dir: false,
-                    vtype: "7".to_string(),
-                    p_fakes: vec![0.90; 60],
-                },
-                CasiaVideoScored {
-                    is_train: false,
-                    is_live_dir: false,
-                    vtype: "3".to_string(),
-                    p_fakes: vec![test_spoof_pfake; 10],
-                },
-                CasiaVideoScored {
-                    is_train: false,
-                    is_live_dir: false,
-                    vtype: "5".to_string(),
-                    p_fakes: vec![test_spoof_pfake; 10],
-                },
-                CasiaVideoScored {
-                    is_train: false,
-                    is_live_dir: false,
-                    vtype: "7".to_string(),
-                    p_fakes: vec![test_spoof_pfake; 10],
-                },
-            ]
-        };
+        // 3. Certified video-level calibration across all 3 clean species (60 videos each,
+        // p_fake = 0.90), but held-out attacks with p_fake = 0.10 (100% test video APCER)
+        // must fail audit_succeeded.
         let rep_high_apcer =
-            eval_casia_conformal(&make_all_certified(0.10)).expect("high-apcer report");
+            eval_casia_conformal(&make_video_cohort(60, 0.10)).expect("high-apcer report");
         assert_eq!(
             rep_high_apcer["all_clean_species_certified"].as_bool(),
             Some(true)
@@ -7019,10 +6996,12 @@ mod tests {
         assert_eq!(
             rep_high_apcer["audit_succeeded"].as_bool(),
             Some(false),
-            "100% held-out CASIA APCER must fail Gate 3.4 audit_succeeded"
+            "100% held-out CASIA video APCER must fail Gate 3.4 audit_succeeded"
         );
 
-        let rep_ok = eval_casia_conformal(&make_all_certified(0.95)).expect("ok report");
+        // 4. Certified video-level calibration (60 videos each) with 0% held-out video APCER
+        // succeeds cleanly.
+        let rep_ok = eval_casia_conformal(&make_video_cohort(60, 0.95)).expect("ok report");
         assert_eq!(rep_ok["all_clean_species_certified"].as_bool(), Some(true));
         assert_eq!(
             rep_ok["all_clean_test_apcer_le_alpha"].as_bool(),

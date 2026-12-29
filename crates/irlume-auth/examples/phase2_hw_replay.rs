@@ -2506,7 +2506,12 @@ fn combine_stage_latencies(
     }
 }
 
-fn evaluate_hw6_status(profile_latency: bool, latency: &Hw6LatencySummary) -> GateStatus {
+fn evaluate_hw6_status(
+    profile_latency: bool,
+    mode: CaptureMode,
+    hw5_selection: StereoFrontendChoice,
+    latency: &Hw6LatencySummary,
+) -> GateStatus {
     if !profile_latency {
         return GateStatus::NotRun;
     }
@@ -2514,8 +2519,16 @@ fn evaluate_hw6_status(profile_latency: bool, latency: &Hw6LatencySummary) -> Ga
         && latency.total_ngf_p95.is_some_and(|v| v <= 6.0);
     let dual_ok = latency.total_dual_p50.is_some_and(|v| v <= 10.0)
         && latency.total_dual_p95.is_some_and(|v| v <= 14.0);
+    let cpu_ok = match (mode, hw5_selection) {
+        (CaptureMode::Concurrent, StereoFrontendChoice::RgbMasterNgfEpipolar) => ngf_ok,
+        (CaptureMode::Concurrent, StereoFrontendChoice::DualFaceMesh) => dual_ok,
+        (CaptureMode::Concurrent, StereoFrontendChoice::SubThresholdBaseline) => false,
+        // Sequential rigs do not run concurrent stereo selection; their primary
+        // photometry uses IrNativeMesh (Dual-equivalent IR FaceMesh CPU budget).
+        (CaptureMode::Sequential, _) => dual_ok,
+    };
     let lk_ok = latency.lk_tested == 0 || latency.lk_converged == latency.lk_tested;
-    if (ngf_ok || dual_ok) && lk_ok {
+    if cpu_ok && lk_ok {
         GateStatus::Pass
     } else {
         GateStatus::Fail
@@ -4782,7 +4795,12 @@ fn analyze_campaign(
         CaptureMode::Sequential => hw5_seq_evaluated > 0 && hw5_seq_false_stereo_spoofs == 0,
     };
 
-    let hw6_status = evaluate_hw6_status(args.profile_latency, &hw6_latency);
+    let hw6_status = evaluate_hw6_status(
+        args.profile_latency,
+        campaign.mode,
+        hw5_selection,
+        &hw6_latency,
+    );
     let hw7_pass = evaluate_hw7_pass(&hw7);
 
     Ok(CampaignReportData {
@@ -7542,7 +7560,12 @@ mod tests {
 
     #[test]
     fn hw6_not_run_without_profile_latency_and_lk_probe_scoped_to_moving_stratum() {
-        let not_run = evaluate_hw6_status(false, &Hw6LatencySummary::default());
+        let not_run = evaluate_hw6_status(
+            false,
+            CaptureMode::Concurrent,
+            StereoFrontendChoice::RgbMasterNgfEpipolar,
+            &Hw6LatencySummary::default(),
+        );
         assert_eq!(not_run, GateStatus::NotRun);
         assert!(!not_run.is_pass());
         assert_eq!(not_run.as_str(), "NOT_RUN");
@@ -7554,12 +7577,75 @@ mod tests {
             lk_converged: 10,
             ..Hw6LatencySummary::default()
         };
-        assert_eq!(evaluate_hw6_status(true, &fast_lat), GateStatus::Pass);
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                &fast_lat,
+            ),
+            GateStatus::Pass
+        );
+        // When NGF is selected but exceeds its 4 ms p50 budget, a fast unselected
+        // DualFaceMesh path must NOT cause HW-6 to pass.
+        let ngf_slow_dual_fast = Hw6LatencySummary {
+            total_ngf_p50: Some(4.5),
+            total_ngf_p95: Some(4.8),
+            total_dual_p50: Some(8.0),
+            total_dual_p95: Some(9.0),
+            lk_tested: 10,
+            lk_converged: 10,
+            ..Hw6LatencySummary::default()
+        };
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                &ngf_slow_dual_fast,
+            ),
+            GateStatus::Fail
+        );
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::DualFaceMesh,
+                &ngf_slow_dual_fast,
+            ),
+            GateStatus::Pass
+        );
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::SubThresholdBaseline,
+                &ngf_slow_dual_fast,
+            ),
+            GateStatus::Fail
+        );
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Sequential,
+                StereoFrontendChoice::SubThresholdBaseline,
+                &ngf_slow_dual_fast,
+            ),
+            GateStatus::Pass
+        );
         let lk_failed = Hw6LatencySummary {
             lk_converged: 9,
             ..fast_lat
         };
-        assert_eq!(evaluate_hw6_status(true, &lk_failed), GateStatus::Fail);
+        assert_eq!(
+            evaluate_hw6_status(
+                true,
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                &lk_failed,
+            ),
+            GateStatus::Fail
+        );
 
         // Verify Markdown export displays NOT_RUN and pass=false when hw6_status == NotRun.
         let dummy_report = CampaignReportData {

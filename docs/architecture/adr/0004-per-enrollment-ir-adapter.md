@@ -118,12 +118,14 @@ a no-op, and the old startup marker only caches compatibility notices.
 
 ## Amendment 2026-12-27: Isometric SO(512) calibration and ir_calibs_v2
 
-**Status:** Accepted (PR 1A + PR 1B implemented; aarch64 and live hardware
-qualification pending). PR 1A landed the foundation (`crates/irlume-core/src/calib.rs`,
-`crates/irlume-core/src/storage.rs`, `crates/irlume-auth/examples/calib_ablation.rs`),
-and PR 1B activated `ir_calibs_v2` lifecycle management, in-memory `SecondaryStore`
-isometric derivation, and `SO(512)` cross-spectral rescue with pinned Gate 1
-constants (`irlume-decision-fingerprint/3`).
+**Status:** Accepted (PR 1A + PR 1B implemented; cross-ISA `AVX2`/`aarch64`
+parity, Tufts NIR-RGB cross-check if re-acquired, and live maintainer hardware
+qualification pending prior to `v0.22.0` release cut). PR 1A landed the
+foundation (`crates/irlume-core/src/calib.rs`, `crates/irlume-core/src/storage.rs`,
+`crates/irlume-auth/examples/calib_ablation.rs`), and PR 1B activated
+`ir_calibs_v2` lifecycle management, in-memory `SecondaryStore` isometric
+derivation, and `SO(512)` cross-spectral rescue with pinned Gate 1 constants
+(`irlume-decision-fingerprint/3`).
 
 ### 1. Angular Central Gaussian ridge hubness proof
 
@@ -205,6 +207,17 @@ alongside `calib_v2_for` and `set_calib_v2_for`:
 
 ### 5. Gate 1 empirical measurements and PR 1B activation
 
+**Corpus amendment (2026-12-27, maintainer-approved):** The PR 1A draft Gate 1
+bar originally listed Tufts NIR-RGB alongside CBSR NIR and the maintainer
+multi-condition corpus. Because the local Tufts NIR-RGB archive was no longer
+available on the qualification host, PR 1B Gate 1 cross-spectral FAR/FRR
+evaluation was executed on Oulu-CASIA NIR-VIS (`79` non-twin subjects,
+`421,044` non-twin impostor trials) plus CBSR NIR (`25,280` impostor trials)
+under the same `<= 4.86e-5` FAR bar at equal or lower FRR, while retaining
+live maintainer multi-condition hardware dark/lit qualification (and a Tufts
+NIR-RGB cross-check if re-acquired) as open pre-`v0.22.0` release-qualification
+items.
+
 Gate 1 (`calib_ablation`) established the empirical operating parameters on
 Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, production YuNet +
 AuraFace `glintr100.onnx` weights):
@@ -255,6 +268,6 @@ PR 1B pins and activates these constants and runtime behaviors:
   `ir_request_evaluation` emits schema 2 (accepting schemas 1..2 in
   `scripts/ir-evaluation/request_contract.py`), recording `cross_spectral_best`
   and `cross_spectral_centroid` under `identity_acceptance`.
-- **Pending pre-ship qualification:** Optional Tufts cross-check (if available)
-  and live maintainer hardware dark/lit qualification remain pending prior to
-  `v0.22.0` release cut.
+- **Pending pre-ship qualification:** Live maintainer multi-condition hardware
+  dark/lit qualification, cross-ISA `AVX2`/`aarch64` parity, and a Tufts NIR-RGB
+  cross-check (if re-acquired) remain open prior to `v0.22.0` release cut.

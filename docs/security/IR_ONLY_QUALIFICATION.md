@@ -90,12 +90,17 @@ within the declared procedure; otherwise its rejection cannot qualify targeted
 attack resistance. Record artifact coverage without saving its image. Do not
 claim paper or screens can never produce a detectable IR face.
 
-Diagnostic schema 5 exposes which existing identity predicates passed as the
+Diagnostic schema 5 exposes the selected identity acceptance path as the
 bounded `identity_acceptance` label: `best_template`, `centroid`, `both`,
 `cross_spectral_best`, or `cross_spectral_centroid` for a final
 `candidate_match`, and null for every other category (historical schemas 1 through
 4 remain accepted by `scripts/ir-evaluation/`, with schema 4 reporting only
-`best_template`, `centroid`, or `both`). Synthetic tests verify
+`best_template`, `centroid`, or `both`). This label identifies the selected
+acceptance path under precedence, not complete per-predicate coverage: any
+passing raw IR predicate (`both`, `best_template`, or `centroid`) takes
+precedence and hides whether either cross-spectral predicate also passed, and
+when no raw predicate passed but both cross-spectral predicates passed, only
+`cross_spectral_best` is recorded. Synthetic tests verify
 the arm logic, but they cannot establish empirical arm coverage. Instrumentation
 makes that coverage measurable; only predeclared, completed trials can supply it.
 Never infer arm coverage from older `candidate_match` records, disable an arm to

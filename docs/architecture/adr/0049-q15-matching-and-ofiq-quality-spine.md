@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-27; PR 1A + PR 1B implemented; aarch64 cross-host parity and
-live hardware qualification pending). It builds on ADR-0001 (clean-BOM PAD
+Accepted (2026-12-27; PR 1A + PR 1B implemented; cross-ISA `AVX2`/`aarch64`
+parity and live hardware qualification pending prior to `v0.22.0` release cut). It builds on ADR-0001 (clean-BOM PAD
 strategy), ADR-0004 (per-enrollment IR calibration and provenance), ADR-0015 (no
 third-party model lane), ADR-0016 (SecureDark IR path), ADR-0017 (immutable
 templates at auth), ADR-0025 (single template-key unseal), ADR-0030 (no score or
@@ -161,20 +161,28 @@ ridge hubness addressed in the ADR-0004 2026-12-27 addendum:
 
 ### 5. Empirical Gates 2-4, PR 1B activation, and production disassembly audit
 
-All four Phase 1A empirical gates plus AFLW2000-3D PnP validation passed on
-Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, packaged TFLite
-`libtensorflowlite_c.so`, production YuNet + AuraFace + FaceMesh weights):
+Phase 1A empirical validation on Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime
+`1.32.0`, packaged TFLite `libtensorflowlite_c.so`, production YuNet + AuraFace +
+FaceMesh weights) completed Gates 1, 3, and 4, AFLW2000-3D PnP validation, and
+the `x86_64` portion of Gate 2 (precision, tie-break, and release disassembly);
+the cross-ISA Gate 2 promotion criterion (bit-exact `q30_sha256` digest and
+disassembly parity across baseline `x86_64`, `AVX2`, and `aarch64`) remains open
+prior to the `v0.22.0` release cut:
 
-1. **Gate 2 (`q15_parity_audit`):** Across `102,520` real AuraFace pairs
-   (`2,520` Oulu-CASIA RGB-NIR + `100,000` CBSR NIR), maximum
-   `|dot_q30/Q30 - f32|` was `5.68e-5` (`5.56e-5` Oulu-CASIA, `5.68e-5` CBSR,
-   limit `< 1.38e-3`), RMS delta was `1.26e-5` (`1.27e-5` Oulu-CASIA, `1.26e-5`
-   CBSR, limit `< 3.5e-4`), with `0 / 102,520` decision flips across `0.55`,
-   `0.60`, and `0.635`, and `102,520 / 102,520` tie-break parity (`x86_64`
-   `q30_sha256`: `611d88eccbc42344ba7dcd1367fe7c70b30027bb011d65412096a9513483111a`
-   for Oulu-CASIA, `7524f2c120fae316aba41770f2215694aa6530088615bbb5e3ff656f84f7ce43`
-   for CBSR NIR, and `d925b864a3649b20bf8a430106ed7b78f77c43a0895aa70d62a117abf4ed738f`
-   for `100,000` synthetic `S^511` pairs).
+1. **Gate 2 (`q15_parity_audit` - `x86_64` complete; `AVX2`/`aarch64` cross-ISA parity pending):**
+   Across `102,520` real AuraFace pairs (`2,520` Oulu-CASIA RGB-NIR + `100,000`
+   CBSR NIR), maximum `|dot_q30/Q30 - f32|` was `5.68e-5` (`5.56e-5` Oulu-CASIA,
+   `5.68e-5` CBSR, limit `< 1.38e-3`), RMS delta was `1.26e-5` (`1.27e-5`
+   Oulu-CASIA, `1.26e-5` CBSR, limit `< 3.5e-4`), with `0 / 102,520` decision
+   flips across `0.55`, `0.60`, and `0.635`, and `102,520 / 102,520` tie-break
+   parity (`x86_64` `q30_sha256`:
+   `611d88eccbc42344ba7dcd1367fe7c70b30027bb011d65412096a9513483111a` for
+   Oulu-CASIA, `7524f2c120fae316aba41770f2215694aa6530088615bbb5e3ff656f84f7ce43`
+   for CBSR NIR, and
+   `d925b864a3649b20bf8a430106ed7b78f77c43a0895aa70d62a117abf4ed738f` for
+   `100,000` synthetic `S^511` pairs). Bit-exact `q30_sha256` and disassembly
+   parity across explicit baseline `x86_64`, `AVX2`, and `aarch64` builds
+   remains a required pre-`v0.22.0` release gate.
 2. **Gate 3 (`norm_quality_audit`):** AuraFace `pre_norm` achieved genuine
    `r = +0.702` / `rho = +0.681` and impostor `r = +0.007` on CFP-W + LFW RGB
    (`3,785` genuine / `564,926` impostor; `r = +0.546` Oulu-CASIA RGB; `r = +0.310`
@@ -239,11 +247,16 @@ Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, packaged TFLite
   cross-spectral centroid scoring to `dot_q30` (`0x2f6d74` in `irlumed`;
   `0x0c0c88` in `ir_only_evaluation`) with inlined `ct_gt_i64`
   (`xor $0x8000000000000000` + bit-folding + `subtle::black_box` +
-  `neg`/`xor`/`and`/`xor`), performing winner `String` allocation and
-  `q30_to_f32` conversion only after all scoring loops finish.
+  `neg`/`xor`/`and`/`xor`), keeping winner `String` allocation and `q30_to_f32`
+  conversion outside every template and centroid scoring loop (resolving the
+  raw best-template winner immediately after the raw-template
+  `ct_select_best_q30` pass, before the raw-centroid `ct_select_best_q30` pass,
+  and resolving the raw-centroid and cross-spectral winners after their
+  respective scoring passes complete).
 
-`aarch64` cross-host `q30_sha256` / disassembly parity and live hardware dark/lit
-qualification remain pending prior to `v0.22.0` release cut.
+Cross-ISA `q30_sha256` / disassembly parity (explicit baseline `x86_64`, `AVX2`,
+and `aarch64`) and live hardware dark/lit qualification remain open release gates
+prior to `v0.22.0` release cut.
 
 ## Consequences
 
@@ -275,9 +288,9 @@ qualification remain pending prior to `v0.22.0` release cut.
   strictly additive (`#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`)
   and Q15 quantization runs strictly in memory over existing `f32` templates,
   so rolling back to raw `f32` matching or `<= v0.21.0` leaves stored
-  enrollments intact. `aarch64` cross-host `q30_sha256` / disassembly parity and
-  live maintainer hardware dark/lit qualification remain pending before
-  `v0.22.0` release cut.
+  enrollments intact. Cross-ISA `q30_sha256` / disassembly parity (explicit
+  baseline `x86_64`, `AVX2`, and `aarch64`) and live maintainer hardware
+  dark/lit qualification remain open release gates before `v0.22.0` release cut.
 
 ## Acceptance tests
 

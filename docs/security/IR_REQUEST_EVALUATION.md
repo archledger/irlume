@@ -86,7 +86,10 @@ The request-evaluation report namespace is `operation: "ir_request_evaluation"`,
 
 - `phase`: `preflight` or `evaluation`.
 - `result`: preflight-only `{"kind":"ready"}`; evaluation-only
-  `{"kind":"would_grant","identity_acceptance":"best_template|centroid|both|cross_spectral_best|cross_spectral_centroid"}`;
+  `{"kind":"would_grant","identity_acceptance":"best_template|centroid|both|cross_spectral_best|cross_spectral_centroid"}`
+  (selected acceptance path under precedence: passing raw IR predicates take
+  precedence over and hide cross-spectral predicates, and `cross_spectral_best`
+  takes precedence over `cross_spectral_centroid` when both pass);
   or `{"kind":"refused","cause":"..."}` / `{"kind":"incomplete","cause":"..."}`.
 - `scope`: `primary`, `secondary`, or null before resolution.
 - `window_ms`, `elapsed_ms`: selected request window and elapsed request time.

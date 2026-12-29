@@ -29,11 +29,32 @@ pub(super) enum Role {
     LitCentroid = 2,
     DarkBest = 3,
     DarkCentroid = 4,
+    LitCrossSpectralBest = 5,
+    LitCrossSpectralCentroid = 6,
+    DarkCrossSpectralBest = 7,
+    DarkCrossSpectralCentroid = 8,
 }
 
 impl Role {
     fn is_centroid(self) -> bool {
-        matches!(self, Self::LitCentroid | Self::DarkCentroid)
+        matches!(
+            self,
+            Self::LitCentroid
+                | Self::DarkCentroid
+                | Self::LitCrossSpectralCentroid
+                | Self::DarkCrossSpectralCentroid
+        )
+    }
+
+    fn is_raw_only(self) -> bool {
+        matches!(
+            self,
+            Self::Rgb
+                | Self::LitCrossSpectralBest
+                | Self::LitCrossSpectralCentroid
+                | Self::DarkCrossSpectralBest
+                | Self::DarkCrossSpectralCentroid
+        )
     }
 
     fn threshold(self, adapter: bool, count: usize) -> f32 {
@@ -43,8 +64,12 @@ impl Role {
             },
             Self::LitFallback => ThresholdArm::LitFallback { adapter },
             Self::LitCentroid => ThresholdArm::LitCentroid { adapter },
+            Self::LitCrossSpectralBest => ThresholdArm::LitCrossSpectralBest,
+            Self::LitCrossSpectralCentroid => ThresholdArm::LitCrossSpectralCentroid,
             Self::DarkBest => ThresholdArm::DarkBest { adapter },
             Self::DarkCentroid => ThresholdArm::DarkCentroid { adapter },
+            Self::DarkCrossSpectralBest => ThresholdArm::DarkCrossSpectralBest,
+            Self::DarkCrossSpectralCentroid => ThresholdArm::DarkCrossSpectralCentroid,
         };
         arm_threshold(arm, count)
     }
@@ -109,17 +134,21 @@ fn generate_with_record_budget(
     if templates > MAX_TEMPLATE_COUNT || profiles > MAX_TEMPLATE_COUNT {
         return Err(ThresholdError::CountBudgetExceeded);
     }
-    let mut series = Vec::with_capacity(9);
+    let mut series = Vec::with_capacity(13);
     let mut record_count = 0usize;
     for role in [
         Role::Rgb,
         Role::LitFallback,
         Role::LitCentroid,
+        Role::LitCrossSpectralBest,
+        Role::LitCrossSpectralCentroid,
         Role::DarkBest,
         Role::DarkCentroid,
+        Role::DarkCrossSpectralBest,
+        Role::DarkCrossSpectralCentroid,
     ] {
         for adapter in [false, true] {
-            if (role == Role::Rgb && adapter)
+            if (role.is_raw_only() && adapter)
                 || (domain == Domain::Enrollable && role.is_centroid() && adapter)
             {
                 continue;
@@ -330,9 +359,12 @@ mod tests {
         let complete = generate(Domain::Complete).unwrap();
         assert_eq!(enrolled.saturation, 102);
         assert_eq!(complete.saturation, 102);
-        assert_eq!((enrolled.records.len(), complete.records.len()), (463, 927));
-        assert_eq!((enrolled.rgb.len(), enrolled.ir.len()), (90, 180));
-        assert_eq!((complete.rgb.len(), complete.ir.len()), (102, 204));
+        assert_eq!(
+            (enrolled.records.len(), complete.records.len()),
+            (653, 1339)
+        );
+        assert_eq!((enrolled.rgb.len(), enrolled.ir.len()), (90, 234));
+        assert_eq!((complete.rgb.len(), complete.ir.len()), (102, 265));
         for set in [&enrolled, &complete] {
             for values in [&set.rgb, &set.ir] {
                 assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
@@ -368,15 +400,15 @@ mod tests {
             Err(ThresholdError::RecordBudgetExceeded)
         ));
         assert!(matches!(
-            generate_with_record_budget(Domain::Complete, 926),
+            generate_with_record_budget(Domain::Complete, 1338),
             Err(ThresholdError::RecordBudgetExceeded)
         ));
         assert_eq!(
-            generate_with_record_budget(Domain::Complete, 927)
+            generate_with_record_budget(Domain::Complete, 1339)
                 .unwrap()
                 .records
                 .len(),
-            927
+            1339
         );
     }
 
@@ -388,8 +420,12 @@ mod tests {
                 Role::Rgb,
                 Role::LitFallback,
                 Role::LitCentroid,
+                Role::LitCrossSpectralBest,
+                Role::LitCrossSpectralCentroid,
                 Role::DarkBest,
                 Role::DarkCentroid,
+                Role::DarkCrossSpectralBest,
+                Role::DarkCrossSpectralCentroid,
             ] {
                 for adapter in [false, true] {
                     let rows: Vec<_> = set
@@ -397,7 +433,7 @@ mod tests {
                         .iter()
                         .filter(|point| point.role == role && point.adapter == adapter)
                         .collect();
-                    if (role == Role::Rgb && adapter)
+                    if (role.is_raw_only() && adapter)
                         || (domain == Domain::Enrollable && role.is_centroid() && adapter)
                     {
                         assert!(rows.is_empty());
@@ -427,6 +463,12 @@ mod tests {
                                 irlume_core::scaled_threshold(base, count)
                                     + irlume_core::IR_FALLBACK_MARGIN
                             }
+                            Role::LitCrossSpectralBest | Role::LitCrossSpectralCentroid => {
+                                irlume_core::scaled_threshold(
+                                    irlume_core::LIT_CROSS_SPECTRAL_BASE,
+                                    count,
+                                )
+                            }
                             Role::DarkBest | Role::DarkCentroid => {
                                 let base = if adapter {
                                     irlume_core::IR_ADAPTED_MATCH_THRESHOLD
@@ -434,6 +476,12 @@ mod tests {
                                     irlume_core::IR_DARK_MATCH_THRESHOLD
                                 };
                                 irlume_core::scaled_threshold(base, count)
+                            }
+                            Role::DarkCrossSpectralBest | Role::DarkCrossSpectralCentroid => {
+                                irlume_core::scaled_threshold(
+                                    irlume_core::DARK_CROSS_SPECTRAL_BASE,
+                                    count,
+                                )
                             }
                         };
                         assert_eq!(points[0].value.to_bits(), expected.to_bits());
@@ -459,6 +507,10 @@ mod tests {
                             + irlume_core::IR_FALLBACK_MARGIN)
                             .to_bits(),
                         irlume_core::scaled_threshold(irlume_core::IR_DARK_MATCH_THRESHOLD, count)
+                            .to_bits(),
+                        irlume_core::scaled_threshold(irlume_core::LIT_CROSS_SPECTRAL_BASE, count)
+                            .to_bits(),
+                        irlume_core::scaled_threshold(irlume_core::DARK_CROSS_SPECTRAL_BASE, count)
                             .to_bits(),
                     ]
                 })

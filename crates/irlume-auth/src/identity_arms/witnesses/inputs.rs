@@ -4,8 +4,9 @@
 use crate::identity_arms::{
     ir_match_in, lit_verdict, DecisionContext, IrMatch, LitProbe, LitVerdict,
 };
-use irlume_core::calib::IrCalibration;
+use irlume_core::calib::{self, IsometricCalibration};
 use irlume_core::storage::{Enrollment, FaceProfile, FaceScan};
+use irlume_vision::align;
 
 const SPACE: &str = "embed:witness";
 const IR_SPACE: &str = "raw";
@@ -54,6 +55,73 @@ impl Inputs {
     }
 }
 
+fn q30_probe() -> Vec<f32> {
+    let mut p = vec![0.0f32; 8];
+    p[0] = 32_760.0 / align::Q15_SCALE as f32;
+    for slot in &mut p[1..5] {
+        *slot = 1.0 / align::Q15_SCALE as f32;
+    }
+    let sum_sq: f64 = p[0..5].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    p[5] = (1.0 - sum_sq).max(0.0).sqrt() as f32;
+    p
+}
+
+pub(super) fn q30_template(target_q30: i64) -> Vec<f32> {
+    let q = (target_q30 + 16_380) / 32_760;
+    let r = target_q30 - q * 32_760;
+    let r1 = r / 4;
+    let r2 = (r - r1) / 3;
+    let r3 = (r - r1 - r2) / 2;
+    let r4 = r - r1 - r2 - r3;
+
+    let mut t = vec![0.0f32; 8];
+    t[0] = q as f32 / align::Q15_SCALE as f32;
+    t[1] = r1 as f32 / align::Q15_SCALE as f32;
+    t[2] = r2 as f32 / align::Q15_SCALE as f32;
+    t[3] = r3 as f32 / align::Q15_SCALE as f32;
+    t[4] = r4 as f32 / align::Q15_SCALE as f32;
+    let sum_sq: f64 = t[0..5].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    t[6] = (1.0 - sum_sq).max(0.0).sqrt() as f32;
+    t
+}
+
+fn q30_centroid_pair(target_q30: i64) -> (Vec<f32>, Vec<f32>) {
+    let base = q30_template(target_q30);
+    let mut pos = vec![0.0f32; 8];
+    for i in 0..7 {
+        pos[i] = 0.5 * base[i];
+    }
+    pos[7] = (1.0f64 - 0.25).sqrt() as f32;
+    let mut neg = pos.clone();
+    neg[7] = -pos[7];
+    (pos, neg)
+}
+
+fn orth_e5() -> Vec<f32> {
+    let mut v = vec![0.0f32; 8];
+    v[5] = 1.0;
+    v
+}
+
+fn orth_e7() -> Vec<f32> {
+    let mut v = vec![0.0f32; 8];
+    v[7] = 1.0;
+    v
+}
+
+fn identity_v2(fitted_pairs: usize) -> IsometricCalibration {
+    let mut u1 = vec![0.0f32; 8];
+    u1[0] = 1.0;
+    IsometricCalibration::GeodesicTransportV1 {
+        u1,
+        u2: vec![0.0; 8],
+        cos_theta: 1.0,
+        sin_theta: 0.0,
+        theta_rad: 0.0,
+        fitted_pairs,
+    }
+}
+
 fn vector(cosine: f32) -> Vec<f32> {
     let mut v = vec![0.0; 8];
     v[0] = cosine;
@@ -65,6 +133,16 @@ fn vector(cosine: f32) -> Vec<f32> {
     v[1] = y;
     v[2] = (1.0 - x * x - f64::from(y).powi(2)).sqrt() as f32;
     v
+}
+
+fn rotate_xy(v: &[f32], angle_rad: f64) -> Vec<f32> {
+    let (s, c) = angle_rad.sin_cos();
+    let mut out = v.to_vec();
+    let x = f64::from(v[0]);
+    let y = f64::from(v[1]);
+    out[0] = (c * x - s * y) as f32;
+    out[1] = (s * x + c * y) as f32;
+    out
 }
 
 fn scan(rgb: Vec<f32>, ir: Vec<f32>) -> FaceScan {
@@ -126,19 +204,7 @@ pub(super) fn accumulation() -> Inputs {
 
 pub(super) fn provenance(mixed: bool) -> Inputs {
     let mut p = profile("provenance", vec![scan(vector(0.1), vector(0.4))]);
-    let mut m = vec![vec![0.0]; 8];
-    m[0][0] = 1.0;
-    let mut n = vec![0.0; 8];
-    n[0] = 1.0;
-    p.set_calib_for(
-        SPACE,
-        Some(IrCalibration {
-            m,
-            n_rows: vec![n],
-            lambda: 0.5,
-            fitted_pairs: 3,
-        }),
-    );
+    p.set_calib_v2_for(SPACE, Some(identity_v2(3)));
     if mixed {
         let mut untagged = scan(vector(0.1), vector(0.9));
         untagged.ir_space = None;
@@ -157,56 +223,152 @@ pub(super) fn fusion_winner(ir_score: f32, rgb_brightness: f32, ir_brightness: f
     input
 }
 
-pub(super) fn rgb_boundary(count: usize, score: f32) -> Inputs {
-    inputs(vec![profile(
+pub(super) fn rgb_boundary_q30(count: usize, target_q30: i64) -> Inputs {
+    let mut input = inputs(vec![profile(
         "rgb-boundary",
-        vec![scan(vector(score), vector(0.1)); count],
-    )])
+        vec![scan(q30_template(target_q30), orth_e7()); count],
+    )]);
+    input.rgb = q30_probe();
+    input.ir = q30_probe();
+    input
 }
 
-pub(super) fn fallback_boundary(count: usize, score: f32) -> Inputs {
-    inputs(vec![profile(
-        "ir-boundary",
-        vec![scan(vector(0.1), vector(score)); count],
-    )])
+pub(super) fn fallback_boundary_q30(count: usize, target_q30: i64) -> Inputs {
+    let mut scans = Vec::with_capacity(count);
+    scans.push(scan(orth_e7(), q30_template(target_q30)));
+    if count >= 2 {
+        let neg: Vec<f32> = q30_template(target_q30).into_iter().map(|v| -v).collect();
+        scans.push(scan(orth_e7(), neg));
+    }
+    for _ in 2..count {
+        scans.push(scan(orth_e7(), orth_e7()));
+    }
+    let mut input = inputs(vec![profile("ir-boundary", scans)]);
+    input.rgb = q30_probe();
+    input.ir = q30_probe();
+    input
 }
 
-pub(super) fn centroid_boundary(profiles: usize, score: f32) -> Inputs {
-    let mut positive = vector(0.25);
-    // Keep the centroid on e0 while the probe's orthogonal components
-    // remain in dimensions 1/2 and cancel neither template's dimension 3.
-    positive[3] = positive[1];
-    positive[1] = 0.0;
-    positive[2] = 0.0;
-    let mut negative = positive.clone();
-    negative[3] = -negative[3];
+pub(super) fn centroid_boundary_q30(profiles: usize, target_q30: i64) -> Inputs {
+    let (positive, negative) = q30_centroid_pair(target_q30);
     let mut p = profile(
         "ir-centroid",
-        vec![scan(vector(0.1), positive), scan(vector(0.1), negative)],
+        vec![scan(orth_e7(), positive), scan(orth_e7(), negative)],
     );
-    p.set_calib_for(
-        SPACE,
-        Some(IrCalibration {
-            m: vec![vec![0.0]; 8],
-            n_rows: vec![vec![0.0; 8]],
-            lambda: 0.5,
-            fitted_pairs: 3,
-        }),
-    );
+    p.set_calib_v2_for(SPACE, Some(identity_v2(3)));
     let mut input = inputs(vec![p; profiles]);
     for (index, profile) in input.enrollment.profiles.iter_mut().enumerate().skip(1) {
         profile.name = format!("ir-centroid-{index}");
     }
-    input.ir = vector(score);
+    input.rgb = q30_probe();
+    input.ir = q30_probe();
+    input
+}
+
+pub(super) fn cross_spectral_best_boundary_q30(count: usize, target_q30: i64) -> Inputs {
+    let mut scans = Vec::with_capacity(count);
+    scans.push(scan(q30_template(target_q30), orth_e7()));
+    if count >= 2 {
+        let neg: Vec<f32> = q30_template(target_q30).into_iter().map(|v| -v).collect();
+        scans.push(scan(neg, orth_e7()));
+    }
+    for _ in 2..count {
+        scans.push(scan(orth_e7(), orth_e7()));
+    }
+    let mut p = profile("cs-best", scans);
+    p.set_calib_v2_for(SPACE, Some(identity_v2(3)));
+    let mut input = inputs(vec![p]);
+    input.rgb = orth_e5();
+    input.ir = q30_probe();
+    input.ir_brightness = 100.0;
+    input.rgb_brightness = 120.0;
+    input
+}
+
+pub(super) fn cross_spectral_centroid_boundary_q30(profiles: usize, target_q30: i64) -> Inputs {
+    let (positive, negative) = q30_centroid_pair(target_q30);
+    let mut p = profile(
+        "cs-centroid",
+        vec![scan(positive, orth_e7()), scan(negative, orth_e7())],
+    );
+    p.set_calib_v2_for(SPACE, Some(identity_v2(3)));
+    let mut input = inputs(vec![p; profiles]);
+    for (index, profile) in input.enrollment.profiles.iter_mut().enumerate().skip(1) {
+        profile.name = format!("cs-centroid-{index}");
+    }
+    input.rgb = orth_e5();
+    input.ir = q30_probe();
+    input.ir_brightness = 100.0;
+    input.rgb_brightness = 120.0;
+    input
+}
+
+pub(super) fn cross_spectral_rotated(use_procrustes: bool, legacy_ridge_only: bool) -> Inputs {
+    let n = if use_procrustes { 9 } else { 5 };
+    let angle = std::f64::consts::FRAC_PI_3;
+    let scans: Vec<FaceScan> = (0..n)
+        .map(|i| {
+            let theta = -0.2 + 0.05 * i as f64;
+            let mut ir = vec![0.0f32; 8];
+            ir[0] = theta.cos() as f32;
+            ir[1] = theta.sin() as f32;
+            if use_procrustes && i % 2 == 1 {
+                ir[2] = 0.05;
+                if let Some(norm) = align::normalize_embedding(&ir) {
+                    ir = norm;
+                }
+            }
+            let rgb = rotate_xy(&ir, angle);
+            scan(rgb, ir)
+        })
+        .collect();
+    let ir_rows: Vec<_> = scans.iter().filter_map(|s| s.ir.clone()).collect();
+    let rgb_rows: Vec<_> = scans.iter().map(|s| s.rgb.clone()).collect();
+    let mut p = profile("rotated", scans);
+    if legacy_ridge_only {
+        if let Some(legacy) = calib::fit(&ir_rows, &rgb_rows) {
+            p.set_calib_for(SPACE, Some(legacy));
+        }
+    } else if let Some(v2) = calib::fit_isometric(&ir_rows, &rgb_rows) {
+        p.set_calib_v2_for(SPACE, Some(v2));
+    }
+    let mut input = inputs(vec![p]);
+    let mut ir_probe = vec![0.0f32; 8];
+    ir_probe[0] = 1.0;
+    input.rgb = orth_e7();
+    input.ir = ir_probe;
+    input.sequential = true;
+    input
+}
+
+pub(super) fn cross_spectral_precedence(kind: usize) -> Inputs {
+    let high_q30 = align::threshold_q30(0.90);
+    let t_high = q30_template(high_q30);
+    let (t_pos, t_neg) = q30_centroid_pair(high_q30);
+    let scans = match kind {
+        0 => vec![scan(t_high.clone(), q30_probe()), scan(t_high, q30_probe())],
+        1 => vec![scan(t_high.clone(), t_pos), scan(t_high, t_neg)],
+        2 => vec![scan(t_high.clone(), orth_e7()), scan(t_high, orth_e7())],
+        _ => vec![scan(t_pos, orth_e7()), scan(t_neg, orth_e7())],
+    };
+    let mut p = profile("precedence", scans);
+    p.set_calib_v2_for(SPACE, Some(identity_v2(3)));
+    let mut input = inputs(vec![p]);
+    input.rgb = orth_e5();
+    input.ir = q30_probe();
+    input.sequential = true;
     input
 }
 
 pub(super) fn competing() -> Inputs {
-    let mut input = centroid_boundary(1, 1.0);
-    input
-        .enrollment
-        .profiles
-        .insert(0, profile("ir-best", vec![scan(vector(0.4), vector(0.8))]));
+    let mut input = centroid_boundary_q30(1, align::threshold_q30(0.95));
+    input.enrollment.profiles.insert(
+        0,
+        profile(
+            "ir-best",
+            vec![scan(vector(0.4), q30_template(align::threshold_q30(0.8)))],
+        ),
+    );
     input
 }
 
@@ -215,7 +377,8 @@ pub(super) fn rgb_priority() -> Inputs {
     input
         .enrollment
         .profiles
-        .push(profile("rgb-winner", vec![scan(vector(0.9), vector(0.1))]));
+        .push(profile("rgb-winner", vec![scan(vector(0.9), orth_e7())]));
+    input.rgb = vector(1.0);
     input
 }
 
@@ -249,12 +412,21 @@ pub(super) fn unavailable(kind: Unavailable) -> Inputs {
         }
         Unavailable::Empty => input.enrollment.profiles.clear(),
         Unavailable::MalformedCalibration => {
-            input.enrollment.profiles[0].set_calib_for(
+            let mut s = input.enrollment.profiles[0].scans[0].clone();
+            input.enrollment.profiles[0].scans = vec![s.clone(), s.clone(), {
+                s.name = "s2".into();
+                s
+            }];
+            let mut bad_u1 = vec![0.0f32; 8];
+            bad_u1[0] = 2.0;
+            input.enrollment.profiles[0].set_calib_v2_for(
                 SPACE,
-                Some(IrCalibration {
-                    m: vec![vec![0.0]; 1],
-                    n_rows: vec![vec![0.0]],
-                    lambda: 0.5,
+                Some(IsometricCalibration::GeodesicTransportV1 {
+                    u1: bad_u1,
+                    u2: vec![0.0; 8],
+                    cos_theta: 1.0,
+                    sin_theta: 0.0,
+                    theta_rad: 0.0,
                     fitted_pairs: 3,
                 }),
             );
@@ -266,7 +438,9 @@ pub(super) fn unavailable(kind: Unavailable) -> Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity_arms::{dark_verdict, DarkGrant, LitGrant};
+    use crate::identity_arms::{
+        arm_threshold, dark_verdict, q30_to_f32, DarkGrant, LitGrant, ThresholdArm,
+    };
 
     #[test]
     fn production_width_witness_uses_successive_accumulation_chunks() {
@@ -311,10 +485,12 @@ mod tests {
         let raw = provenance(true).matched();
         assert_eq!(calibrated.n_templates, 1);
         assert_eq!(raw.n_templates, 1);
-        assert_ne!(calibrated.best.to_bits(), 0.4f32.to_bits());
+        assert_eq!(calibrated.best_q30, raw.best_q30);
         assert!(calibrated.centroid.is_some());
-        assert_eq!(raw.best.to_bits(), 0.4f32.to_bits());
+        assert!(calibrated.cross_spectral_best.is_some());
         assert!(raw.centroid.is_none());
+        assert!(raw.cross_spectral_best.is_none());
+        assert!(raw.cross_spectral_centroid.is_none());
         assert_eq!(raw.best_who, "provenance");
     }
 
@@ -330,11 +506,8 @@ mod tests {
                     } else {
                         "ir-winner"
                     };
-                    assert_eq!(lit.rgb.score.to_bits(), 0.5f32.to_bits());
-                    assert_eq!(
-                        lit.ir.as_ref().unwrap().matched.best.to_bits(),
-                        ir_score.to_bits()
-                    );
+                    assert!((lit.rgb.score - 0.5).abs() < 1e-4);
+                    assert!((lit.ir.as_ref().unwrap().matched.best - ir_score).abs() < 1e-4);
                     assert!(
                         matches!(lit.grant(), Some(LitGrant::Fusion { who, .. }) if who == expected)
                     );
@@ -345,7 +518,6 @@ mod tests {
 
     #[test]
     fn matched_boundary_scores_remain_exact_with_and_without_normalization() {
-        use crate::identity_arms::{arm_threshold, ThresholdArm};
         for count in [1, 17, 90, 102] {
             let threshold = arm_threshold(
                 ThresholdArm::Rgb {
@@ -353,25 +525,28 @@ mod tests {
                 },
                 count,
             );
-            for score in [threshold.next_down(), threshold, threshold.next_up()] {
-                let lit = rgb_boundary(count, score).lit();
-                assert_eq!(lit.rgb.score.to_bits(), score.to_bits());
-                assert_eq!(lit.rgb.grants, score >= threshold);
+            let thr_q30 = align::threshold_q30(threshold);
+            for score_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
+                let lit = rgb_boundary_q30(count, score_q30).lit();
+                assert_eq!(lit.rgb.score_q30, Some(score_q30));
+                assert_eq!(lit.rgb.score.to_bits(), q30_to_f32(score_q30).to_bits());
+                assert_eq!(lit.rgb.grants, score_q30 >= thr_q30);
             }
             for adapter in [false, true] {
                 let threshold = arm_threshold(ThresholdArm::LitFallback { adapter }, count);
-                for score in [threshold.next_down(), threshold, threshold.next_up()] {
+                let thr_q30 = align::threshold_q30(threshold);
+                for score_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
                     for sequential in [false, true] {
-                        let mut input = fallback_boundary(count, score);
+                        let mut input = fallback_boundary_q30(count, score_q30);
                         input.adapter = adapter;
                         input.sequential = sequential;
                         let lit = input.lit();
                         let matched = &lit.ir.as_ref().unwrap().matched;
-                        assert_eq!(matched.best.to_bits(), score.to_bits());
+                        assert_eq!(matched.best_q30, Some(score_q30));
                         assert_eq!(matched.n_templates, count);
                         assert_eq!(
                             matches!(lit.grant(), Some(LitGrant::Fallback { .. })),
-                            score >= threshold
+                            score_q30 >= thr_q30
                         );
                     }
                 }
@@ -381,23 +556,20 @@ mod tests {
 
     #[test]
     fn normalized_centroid_boundaries_remain_exact() {
-        use crate::identity_arms::{arm_threshold, ThresholdArm};
         for count in [1, 2, 3] {
             let threshold = arm_threshold(ThresholdArm::LitCentroid { adapter: false }, count);
-            for score in [threshold.next_down(), threshold, threshold.next_up()] {
+            let thr_q30 = align::threshold_q30(threshold);
+            for score_q30 in [thr_q30 - 1, thr_q30, thr_q30 + 1] {
                 for sequential in [false, true] {
-                    let mut input = centroid_boundary(count, score);
+                    let mut input = centroid_boundary_q30(count, score_q30);
                     input.sequential = sequential;
                     let lit = input.lit();
                     let matched = &lit.ir.as_ref().unwrap().matched;
-                    assert!(matched.best < 0.3);
-                    assert_eq!(
-                        matched.centroid.as_ref().unwrap().0.to_bits(),
-                        score.to_bits()
-                    );
+                    assert!(matched.best < 0.4);
+                    assert_eq!(matched.centroid.as_ref().unwrap().score_q30, score_q30);
                     assert_eq!(
                         matches!(lit.grant(), Some(LitGrant::Centroid { .. })),
-                        score >= threshold
+                        score_q30 >= thr_q30
                     );
                 }
             }
@@ -407,13 +579,13 @@ mod tests {
     #[test]
     fn calibrated_profile_ties_keep_the_first_distinct_name() {
         for count in [2, 3] {
-            let input = centroid_boundary(count, 1.0);
+            let input = centroid_boundary_q30(count, align::threshold_q30(0.95));
             assert_ne!(
                 input.enrollment.profiles[0].name,
                 input.enrollment.profiles[1].name
             );
             let matched = input.matched();
-            assert_eq!(matched.centroid.as_ref().unwrap().1, "ir-centroid");
+            assert_eq!(matched.centroid.as_ref().unwrap().who, "ir-centroid");
             assert!(matches!(
                 input.lit().grant(),
                 Some(LitGrant::Centroid {
@@ -427,42 +599,38 @@ mod tests {
     #[test]
     fn priorities_have_distinct_successful_alternatives() {
         let mut input = competing();
+        let mut orth_e6 = vec![0.0f32; 8];
+        orth_e6[6] = 1.0;
+        input.rgb = orth_e6;
         let lit = input.lit();
         let ir = lit.ir.as_ref().unwrap();
-        assert!(ir.matched.best >= ir.arms.fallback_threshold);
-        assert!(ir.matched.centroid.as_ref().unwrap().0 >= ir.arms.centroid_threshold.unwrap());
+        assert!(ir.arms.fallback_passes);
+        assert!(ir.arms.centroid_passes);
         assert_eq!(ir.matched.best_who, "ir-best");
-        assert_eq!(ir.matched.centroid.as_ref().unwrap().1, "ir-centroid");
+        assert_eq!(ir.matched.centroid.as_ref().unwrap().who, "ir-centroid");
         assert!(matches!(
             lit.grant(),
-            Some(LitGrant::Fusion { who: "ir-best", .. })
+            Some(LitGrant::Fallback { who: "ir-best", .. })
         ));
         input.sequential = true;
         let lit = input.lit();
-        assert!(lit.ir.as_ref().unwrap().fusion_deferred);
         assert!(matches!(
             lit.grant(),
             Some(LitGrant::Fallback { who: "ir-best", .. })
         ));
-        input.sequential = false;
-        for profile in &mut input.enrollment.profiles {
-            for scan in &mut profile.scans {
-                scan.rgb = vector(0.1);
-            }
-        }
-        assert!(matches!(
-            input.lit().grant(),
-            Some(LitGrant::Fallback { who: "ir-best", .. })
-        ));
-        input.enrollment.profiles[0].scans[0].rgb = vector(0.9);
+        let mut input = rgb_priority();
+        input.rgb = vector(1.0);
         let lit = input.lit();
         assert!(lit.ir.is_none());
         assert!(matches!(
             lit.grant(),
-            Some(LitGrant::Rgb { who: "ir-best", .. })
+            Some(LitGrant::Rgb {
+                who: "rgb-winner",
+                ..
+            })
         ));
         assert!(matches!(
-            dark_verdict(&input.matched(), 2, false).grant,
+            dark_verdict(&input.matched(), 3, false).grant,
             Some(DarkGrant::Best { who: "ir-best", .. })
         ));
     }
@@ -483,7 +651,9 @@ mod tests {
         }
         let input = unavailable(Unavailable::MalformedCalibration);
         let matched = input.matched();
-        assert_eq!(matched.best.to_bits(), 0.4f32.to_bits());
+        assert_eq!(matched.n_templates, 3);
         assert!(matched.centroid.is_none());
+        assert!(matched.cross_spectral_best.is_none());
+        assert!(matched.cross_spectral_centroid.is_none());
     }
 }

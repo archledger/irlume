@@ -127,7 +127,7 @@ class ContractTests(unittest.TestCase):
         mutations = [
             ("authentication_granted", True),
             ("schema", True),
-            ("schema", 2),
+            ("schema", 3),
             ("operation", "ir_only_evaluation"),
             ("phase", "preflight"),
             ("scope", None),
@@ -167,6 +167,54 @@ class ContractTests(unittest.TestCase):
         record["counts"]["assessments"] = 1
         with self.assertRaises(ValueError):
             request_contract.checked_report(record)
+
+    def test_schema_two_accepts_cross_spectral_and_schema_one_rejects_it(self):
+        for acceptance in (
+            "best_template",
+            "centroid",
+            "both",
+            "cross_spectral_best",
+            "cross_spectral_centroid",
+        ):
+            record = report()
+            record["schema"] = 2
+            record["result"] = {
+                "kind": "would_grant",
+                "identity_acceptance": acceptance,
+            }
+            self.assertEqual(request_contract.checked_report(record), record)
+        for invalid in ("unknown", None, True, 1):
+            record = report()
+            record["schema"] = 2
+            record["result"] = {
+                "kind": "would_grant",
+                "identity_acceptance": invalid,
+            }
+            with self.assertRaises(ValueError):
+                request_contract.checked_report(record)
+        for cross_spectral in ("cross_spectral_best", "cross_spectral_centroid"):
+            record = report()
+            record["result"] = {
+                "kind": "would_grant",
+                "identity_acceptance": cross_spectral,
+            }
+            with self.assertRaises(ValueError):
+                request_contract.checked_report(record)
+        preflight = report()
+        preflight.update(schema=2, phase="preflight", result={"kind": "ready"})
+        preflight["counts"] = dict.fromkeys(request_contract.COUNTS, 0)
+        preflight["timings_ms"] = dict.fromkeys(request_contract.TIMINGS, None)
+        self.assertEqual(request_contract.checked_report(preflight), preflight)
+        bad_counts = copy.deepcopy(report())
+        bad_counts["schema"] = 2
+        bad_counts["counts"]["identity"] = 0
+        with self.assertRaises(ValueError):
+            request_contract.checked_report(bad_counts)
+        bad_timings = copy.deepcopy(report())
+        bad_timings["schema"] = 2
+        bad_timings["timings_ms"]["identity"] = None
+        with self.assertRaises(ValueError):
+            request_contract.checked_report(bad_timings)
 
 
 if __name__ == "__main__":

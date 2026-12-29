@@ -7729,11 +7729,13 @@ fn summarize_profile_ir(
             _ => summary.incompatible_scans += 1,
         }
     }
-    let stored_calibration = profile.ir_calibs.contains_key(recognizer)
+    let stored_calibration = profile.ir_calibs_v2.contains_key(recognizer)
+        || profile.ir_calibs.contains_key(recognizer)
         || (recognizer == LEGACY_RECOGNIZER_SPACE && profile.ir_calib.is_some());
     summary.calibration_withheld = ir_space == IR_RAW_SPACE
         && stored_calibration
         && summary.unknown_scans > 0
+        && profile.calib_v2_for(recognizer).is_none()
         && profile.calib_for(recognizer).is_none();
     summary
 }
@@ -13857,8 +13859,13 @@ fn dispatch_after_authorization(
                     // with them. Cleared even when the scans are already gone
                     // (deleted one by one), because a stale fit can outlive
                     // its scans.
-                    if p.calib_for(&space).is_some() {
+                    let has_v2 = p.ir_calibs_v2.contains_key(&space);
+                    let has_legacy = p.ir_calibs.contains_key(&space)
+                        || (space == irlume_core::storage::LEGACY_RECOGNIZER_SPACE
+                            && p.ir_calib.is_some());
+                    if has_v2 || has_legacy {
                         calibs_removed += 1;
+                        p.set_calib_v2_for(&space, None);
                         p.set_calib_for(&space, None);
                     }
                 }
@@ -17241,6 +17248,58 @@ mod tests {
                 .profiles
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn summarize_profile_ir_reports_withheld_v2_calibration() {
+        use irlume_core::calib::IsometricCalibration;
+        use irlume_core::storage::{FaceProfile, FaceScan, IR_RAW_SPACE, LEGACY_RECOGNIZER_SPACE};
+
+        let mut u1 = vec![0.0; 8];
+        u1[0] = 1.0;
+        let mut u2 = vec![0.0; 8];
+        u2[1] = 1.0;
+        let geo = IsometricCalibration::GeodesicTransportV1 {
+            u1,
+            u2,
+            cos_theta: 1.0,
+            sin_theta: 0.0,
+            theta_rad: 0.0,
+            fitted_pairs: 4,
+        };
+        let mut p = FaceProfile {
+            name: "P".into(),
+            scans: vec![FaceScan {
+                name: "Face Scan 1".into(),
+                rgb: vec![0.0; 8],
+                ir: Some(vec![0.0; 8]),
+                ir_space: None,
+                embed_space: None,
+                ir_center_edge_ratio: 0.0,
+                ir_brightness: 0.0,
+                pitch: 0.0,
+                captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
+                generation: None,
+            }],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+        p.set_calib_v2_for(LEGACY_RECOGNIZER_SPACE, Some(geo));
+        assert!(p.ir_calib.is_none());
+        assert!(p.ir_calibs.is_empty());
+
+        let withheld = summarize_profile_ir(&p, LEGACY_RECOGNIZER_SPACE, IR_RAW_SPACE, 8);
+        assert!(withheld.calibration_withheld);
+        assert_eq!(withheld.unknown_scans, 1);
+
+        p.scans[0].ir_space = Some(IR_RAW_SPACE.into());
+        let cleared = summarize_profile_ir(&p, LEGACY_RECOGNIZER_SPACE, IR_RAW_SPACE, 8);
+        assert!(!cleared.calibration_withheld);
+        assert_eq!(cleared.compatible_scans, 1);
     }
 
     #[test]
@@ -31350,6 +31409,94 @@ mod tests {
         let enr = irlume_core::storage::load("carol").unwrap().unwrap();
         assert_eq!(enr.profiles[0].scans.len(), 1, "scans are untouched");
         assert!(enr.profiles[0].calib_for("embed:model-b").is_none());
+    }
+
+    #[test]
+    fn forget_recognizer_clears_v2_and_withheld_v2_calibrations() {
+        let _g = env_lock();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let mut e = engine();
+        let sb = sandbox("forget-v2-withheld");
+
+        let geo =
+            |fitted_pairs: usize| irlume_core::calib::IsometricCalibration::GeodesicTransportV1 {
+                u1: vec![1.0, 0.0, 0.0, 0.0],
+                u2: vec![0.0, 1.0, 0.0, 0.0],
+                cos_theta: 1.0,
+                sin_theta: 0.0,
+                theta_rad: 0.0,
+                fitted_pairs,
+            };
+        let legacy_geo = geo(4);
+
+        let mut enr = enrollment_with("carol", &["Face Scan 1"]);
+        enr.profiles[0].scans.push(FaceScan {
+            name: "Face Scan 2".into(),
+            ir: Some(unit512(7)),
+            ir_space: None,
+            embed_space: Some("embed:model-c".into()),
+            ..rgb_scan("Face Scan 2", 7)
+        });
+        enr.profiles[0].set_calib_v2_for(
+            irlume_core::storage::LEGACY_RECOGNIZER_SPACE,
+            Some(legacy_geo.clone()),
+        );
+        enr.profiles[0].set_calib_v2_for("embed:model-b", Some(geo(5)));
+        enr.profiles[0].set_calib_v2_for("embed:model-c", Some(geo(6)));
+        assert!(enr.profiles[0].ir_calibs.is_empty());
+        assert!(enr.profiles[0].ir_calib.is_none());
+        assert!(enr.profiles[0].calib_v2_for("embed:model-c").is_none());
+        assert!(enr.profiles[0].ir_calibs_v2.contains_key("embed:model-c"));
+        write_enrollment(&sb.dir, &enr);
+
+        match dispatch(
+            Request::ForgetRecognizer {
+                user: "carol".into(),
+                space: "embed:model-b".into(),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Ok(msg) => {
+                assert_eq!(msg, "forgot recognizer embed:model-b: 0 scan(s) removed")
+            }
+            other => panic!("stale v2 calibration forget must succeed, got {other:?}"),
+        }
+        let after_b = irlume_core::storage::load("carol").unwrap().unwrap();
+        assert!(!after_b.profiles[0]
+            .ir_calibs_v2
+            .contains_key("embed:model-b"));
+        assert_eq!(
+            after_b.profiles[0]
+                .ir_calibs_v2
+                .get(irlume_core::storage::LEGACY_RECOGNIZER_SPACE),
+            Some(&legacy_geo)
+        );
+
+        match dispatch(
+            Request::ForgetRecognizer {
+                user: "carol".into(),
+                space: "embed:model-c".into(),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Ok(msg) => {
+                assert_eq!(msg, "forgot recognizer embed:model-c: 1 scan(s) removed")
+            }
+            other => panic!("withheld v2 calibration forget must succeed, got {other:?}"),
+        }
+        let after_c = irlume_core::storage::load("carol").unwrap().unwrap();
+        assert!(!after_c.profiles[0]
+            .ir_calibs_v2
+            .contains_key("embed:model-c"));
+        assert_eq!(
+            after_c.profiles[0]
+                .ir_calibs_v2
+                .get(irlume_core::storage::LEGACY_RECOGNIZER_SPACE),
+            Some(&legacy_geo)
+        );
+        assert_eq!(after_c.profiles[0].scans.len(), 1);
     }
 
     #[test]

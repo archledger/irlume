@@ -405,6 +405,18 @@ pub(super) fn assessed_outcome(
                 format!("match: {who} (experimental IR-only centroid)"),
             );
         }
+        Some(identity_arms::DarkGrant::CrossSpectralBest { score, who }) => {
+            return Outcome::grant(
+                score,
+                format!("match: {who} (experimental IR-only cross-spectral)"),
+            );
+        }
+        Some(identity_arms::DarkGrant::CrossSpectralCentroid { score, who }) => {
+            return Outcome::grant(
+                score,
+                format!("match: {who} (experimental IR-only cross-spectral centroid)"),
+            );
+        }
         None => {}
     }
     Outcome::deny_live(
@@ -797,9 +809,13 @@ mod tests {
             self.step("identify").unwrap();
             IrMatch {
                 best: 1.0,
+                best_q30: Some(irlume_vision::align::Q30_SCALE),
                 best_who: "synthetic".into(),
                 n_templates: 1,
                 centroid: None,
+                n_rgb_templates: 0,
+                cross_spectral_best: None,
+                cross_spectral_centroid: None,
             }
         }
     }
@@ -1001,9 +1017,13 @@ mod tests {
                 self.work("identify");
                 IrMatch {
                     best: 1.0,
+                    best_q30: Some(irlume_vision::align::Q30_SCALE),
                     best_who: "synthetic".into(),
                     n_templates: 1,
                     centroid: None,
+                    n_rgb_templates: 0,
+                    cross_spectral_best: None,
+                    cross_spectral_centroid: None,
                 }
             }
         }
@@ -1887,9 +1907,17 @@ mod tests {
                 let assessment = IrAssessment {
                     matched: IrMatch {
                         best,
+                        best_q30: best.is_finite().then(|| align::threshold_q30(best)),
                         best_who: "best-profile".into(),
                         n_templates: 2,
-                        centroid: Some((centroid, "centroid-profile".into())),
+                        centroid: Some(identity_arms::Q30Candidate {
+                            score: centroid,
+                            score_q30: align::threshold_q30(centroid),
+                            who: "centroid-profile".into(),
+                        }),
+                        n_rgb_templates: 0,
+                        cross_spectral_best: None,
+                        cross_spectral_centroid: None,
                     },
                     signals: Signals {
                         ir_face: Some(irlume_liveness::FaceBox {
@@ -1913,6 +1941,59 @@ mod tests {
                 assert_eq!(outcome.reason, reason);
             }
         }
+        for (cs_best, cs_cent, want_reason, want_score) in [
+            (
+                Some(0.92f32),
+                Some(0.95f32),
+                "match: cs-best (experimental IR-only cross-spectral)",
+                0.92f32,
+            ),
+            (
+                Some(0.40f32),
+                Some(0.95f32),
+                "match: cs-cent (experimental IR-only cross-spectral centroid)",
+                0.95f32,
+            ),
+        ] {
+            let assessment = IrAssessment {
+                matched: IrMatch {
+                    best: 0.2,
+                    best_q30: Some(align::threshold_q30(0.2)),
+                    best_who: "best-profile".into(),
+                    n_templates: 2,
+                    centroid: None,
+                    n_rgb_templates: 2,
+                    cross_spectral_best: cs_best.map(|s| identity_arms::Q30Candidate {
+                        score: s,
+                        score_q30: align::threshold_q30(s),
+                        who: "cs-best".into(),
+                    }),
+                    cross_spectral_centroid: cs_cent.map(|s| identity_arms::Q30Candidate {
+                        score: s,
+                        score_q30: align::threshold_q30(s),
+                        who: "cs-cent".into(),
+                    }),
+                },
+                signals: Signals {
+                    ir_face: Some(irlume_liveness::FaceBox {
+                        cx: 0.5,
+                        cy: 0.5,
+                        score: 0.99,
+                    }),
+                    ir_face_brightness: 100.0,
+                    ir_center_edge_ratio: 1.5,
+                    ir_ceiling_known: true,
+                    ir_saturated_frac: Some(0.0),
+                    ..Default::default()
+                },
+                pad: PadEvidence::Score(0.1),
+            };
+            let outcome = assessed_outcome(&assessment, &enrollment, false);
+            assert!(outcome.granted && outcome.live);
+            assert_eq!(outcome.score.to_bits(), want_score.to_bits());
+            assert_eq!(outcome.reason, want_reason);
+            assert!(!assessed_outcome(&assessment, &enrollment, true).granted);
+        }
     }
 
     #[test]
@@ -1924,12 +2005,16 @@ mod tests {
             } else {
                 irlume_core::IR_DARK_MATCH_THRESHOLD
             };
-            let assessment = |pad, best, ratio| IrAssessment {
+            let assessment = |pad, best: f32, ratio| IrAssessment {
                 matched: IrMatch {
                     best,
+                    best_q30: best.is_finite().then(|| align::threshold_q30(best)),
                     best_who: "synthetic".into(),
                     n_templates: 1,
                     centroid: None,
+                    n_rgb_templates: 0,
+                    cross_spectral_best: None,
+                    cross_spectral_centroid: None,
                 },
                 signals: Signals {
                     ir_face: Some(irlume_liveness::FaceBox {
@@ -1999,29 +2084,48 @@ mod tests {
             let best = irlume_core::scaled_threshold(base, 30);
             let centroid = irlume_core::scaled_threshold(base, 2);
             for (b, c, want) in [
-                (best - 0.01, centroid - 0.01, (false, false)),
-                (best, centroid - 0.01, (true, false)),
-                (best - 0.01, centroid, (false, true)),
-                (best, centroid, (true, true)),
-                (f32::NAN, f32::INFINITY, (false, false)),
+                (best - 0.01, centroid - 0.01, (false, false, false, false)),
+                (best, centroid - 0.01, (true, false, false, false)),
+                (best - 0.01, centroid, (false, true, false, false)),
+                (best, centroid, (true, true, false, false)),
+                (f32::NAN, f32::INFINITY, (false, false, false, false)),
             ] {
                 let matched = IrMatch {
                     best: b,
+                    best_q30: b.is_finite().then(|| align::threshold_q30(b)),
                     best_who: "synthetic".into(),
                     n_templates: 30,
-                    centroid: Some((c, "synthetic".into())),
+                    centroid: c.is_finite().then(|| identity_arms::Q30Candidate {
+                        score: c,
+                        score_q30: align::threshold_q30(c),
+                        who: "synthetic".into(),
+                    }),
+                    n_rgb_templates: 0,
+                    cross_spectral_best: None,
+                    cross_spectral_centroid: None,
                 };
-                assert_eq!(IdentityThresholds::new(30, 2, adapter).arms(&matched), want);
+                assert_eq!(
+                    IdentityThresholds::new(30, 0, 2, adapter).arms(&matched),
+                    want
+                );
             }
             let incompatible = IrMatch {
                 best: 1.0,
+                best_q30: Some(align::Q30_SCALE),
                 best_who: "synthetic".into(),
                 n_templates: 0,
-                centroid: Some((1.0, "synthetic".into())),
+                centroid: Some(identity_arms::Q30Candidate {
+                    score: 1.0,
+                    score_q30: align::Q30_SCALE,
+                    who: "synthetic".into(),
+                }),
+                n_rgb_templates: 0,
+                cross_spectral_best: None,
+                cross_spectral_centroid: None,
             };
             assert_eq!(
-                IdentityThresholds::new(0, 2, adapter).arms(&incompatible),
-                (false, false)
+                IdentityThresholds::new(0, 0, 2, adapter).arms(&incompatible),
+                (false, false, false, false)
             );
         }
     }

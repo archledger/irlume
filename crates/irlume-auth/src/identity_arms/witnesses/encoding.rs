@@ -4,10 +4,13 @@
 use super::WitnessError;
 use crate::identity_arms::{
     DarkGrant, DarkVerdict, IdentityThresholds, IrArm, IrArms, IrMatch, LitGrant, LitIrDecision,
-    LitVerdict, RgbDecision,
+    LitVerdict, Q30Candidate, RgbDecision,
 };
 use irlume_core::fusion::Fusion;
-use irlume_core::{calib::IrCalibration, storage::Enrollment};
+use irlume_core::{
+    calib::{IrCalibration, IsometricCalibration},
+    storage::Enrollment,
+};
 
 #[derive(Default)]
 pub(super) struct Writer(Vec<u8>);
@@ -21,6 +24,9 @@ impl Writer {
     }
     pub(super) fn float(&mut self, value: f32) {
         self.0.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    pub(super) fn int64(&mut self, value: i64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
     }
     pub(super) fn count(&mut self, value: usize) -> Result<(), WitnessError> {
         self.0.extend_from_slice(
@@ -77,6 +83,64 @@ fn calibration(out: &mut Writer, value: Option<&IrCalibration>) -> Result<(), Wi
     Ok(())
 }
 
+fn isometric_calibration(
+    out: &mut Writer,
+    value: &IsometricCalibration,
+) -> Result<(), WitnessError> {
+    match value {
+        IsometricCalibration::GeodesicTransportV1 {
+            u1,
+            u2,
+            cos_theta,
+            sin_theta,
+            theta_rad,
+            fitted_pairs,
+        } => {
+            out.byte(0);
+            vector(out, u1)?;
+            vector(out, u2)?;
+            out.float(*cos_theta);
+            out.float(*sin_theta);
+            out.float(*theta_rad);
+            out.count(*fitted_pairs)?;
+        }
+        IsometricCalibration::ProcrustesSubspaceV1 {
+            dim,
+            rank,
+            q_t,
+            delta,
+            lambda,
+            max_angle_rad,
+            fitted_pairs,
+        } => {
+            out.byte(1);
+            out.count(*dim)?;
+            out.count(*rank)?;
+            vector(out, q_t)?;
+            vector(out, delta)?;
+            out.float(*lambda);
+            out.float(*max_angle_rad);
+            out.count(*fitted_pairs)?;
+        }
+    }
+    Ok(())
+}
+
+fn q30_candidate(out: &mut Writer, value: Option<&Q30Candidate>) -> Result<(), WitnessError> {
+    out.boolean(value.is_some());
+    if let Some(Q30Candidate {
+        score,
+        score_q30,
+        who,
+    }) = value
+    {
+        out.float(*score);
+        out.int64(*score_q30);
+        out.text(who)?;
+    }
+    Ok(())
+}
+
 // Record the actual synthetic matching inputs, not merely a scenario label.
 // In particular, different zero-template refusals must not be interchangeable.
 pub(super) fn enrollment(out: &mut Writer, value: &Enrollment) -> Result<(), WitnessError> {
@@ -100,6 +164,11 @@ pub(super) fn enrollment(out: &mut Writer, value: &Enrollment) -> Result<(), Wit
             out.text(space)?;
             calibration(out, Some(value))?;
         }
+        out.count(profile.ir_calibs_v2.len())?;
+        for (space, value) in &profile.ir_calibs_v2 {
+            out.text(space)?;
+            isometric_calibration(out, value)?;
+        }
     }
     Ok(())
 }
@@ -120,18 +189,25 @@ pub(super) fn fusion(out: &mut Writer, value: &Fusion) {
 pub(super) fn matched(out: &mut Writer, value: &IrMatch) -> Result<(), WitnessError> {
     let IrMatch {
         best,
+        best_q30,
         best_who,
         n_templates,
         centroid,
+        n_rgb_templates,
+        cross_spectral_best,
+        cross_spectral_centroid,
     } = value;
     out.float(*best);
+    out.boolean(best_q30.is_some());
+    if let Some(q) = best_q30 {
+        out.int64(*q);
+    }
     out.text(best_who)?;
     out.count(*n_templates)?;
-    out.boolean(centroid.is_some());
-    if let Some((score, who)) = centroid {
-        out.float(*score);
-        out.text(who)?;
-    }
+    q30_candidate(out, centroid.as_ref())?;
+    out.count(*n_rgb_templates)?;
+    q30_candidate(out, cross_spectral_best.as_ref())?;
+    q30_candidate(out, cross_spectral_centroid.as_ref())?;
     Ok(())
 }
 
@@ -144,6 +220,8 @@ pub(super) fn lit(out: &mut Writer, value: &LitVerdict) -> Result<(), WitnessErr
                 LitGrant::Fusion { score, who } => (2, score, who),
                 LitGrant::Fallback { score, who } => (3, score, who),
                 LitGrant::Centroid { score, who } => (4, score, who),
+                LitGrant::CrossSpectralBest { score, who } => (5, score, who),
+                LitGrant::CrossSpectralCentroid { score, who } => (6, score, who),
             };
             out.byte(tag);
             out.float(score);
@@ -153,16 +231,23 @@ pub(super) fn lit(out: &mut Writer, value: &LitVerdict) -> Result<(), WitnessErr
     let LitVerdict { rgb, ir } = value;
     let RgbDecision {
         score,
+        score_q30,
         who,
         templates,
         threshold,
+        threshold_q30,
         grants,
         deferred,
     } = rgb;
     out.float(*score);
+    out.boolean(score_q30.is_some());
+    if let Some(q) = score_q30 {
+        out.int64(*q);
+    }
     out.text(who)?;
     out.count(*templates)?;
     out.float(*threshold);
+    out.int64(*threshold_q30);
     out.boolean(*grants);
     out.boolean(*deferred);
     out.boolean(ir.is_some());
@@ -176,20 +261,40 @@ pub(super) fn lit(out: &mut Writer, value: &LitVerdict) -> Result<(), WitnessErr
         let IrArms {
             fusion: result,
             fallback_threshold,
+            fallback_passes,
             centroid_threshold,
+            centroid_passes,
+            cross_spectral_best_threshold,
+            cross_spectral_best_passes,
+            cross_spectral_centroid_threshold,
+            cross_spectral_centroid_passes,
             grant,
         } = arms;
         fusion(out, result);
         out.float(*fallback_threshold);
+        out.boolean(*fallback_passes);
         out.boolean(centroid_threshold.is_some());
         if let Some(threshold) = centroid_threshold {
             out.float(*threshold);
         }
+        out.boolean(*centroid_passes);
+        out.boolean(cross_spectral_best_threshold.is_some());
+        if let Some(threshold) = cross_spectral_best_threshold {
+            out.float(*threshold);
+        }
+        out.boolean(*cross_spectral_best_passes);
+        out.boolean(cross_spectral_centroid_threshold.is_some());
+        if let Some(threshold) = cross_spectral_centroid_threshold {
+            out.float(*threshold);
+        }
+        out.boolean(*cross_spectral_centroid_passes);
         out.byte(match grant {
             None => 0,
             Some(IrArm::Fusion) => 1,
             Some(IrArm::Fallback) => 2,
             Some(IrArm::Centroid) => 3,
+            Some(IrArm::CrossSpectralBest) => 4,
+            Some(IrArm::CrossSpectralCentroid) => 5,
         });
         out.boolean(*fusion_deferred);
     }
@@ -201,22 +306,38 @@ pub(super) fn dark(out: &mut Writer, value: &DarkVerdict<'_>) -> Result<(), Witn
         thresholds,
         best,
         centroid,
+        cross_spectral_best,
+        cross_spectral_centroid,
         grant,
     } = value;
     let IdentityThresholds {
         best: best_threshold,
         centroid: centroid_threshold,
+        cross_spectral_best: cross_spectral_best_threshold,
+        cross_spectral_centroid: cross_spectral_centroid_threshold,
     } = thresholds;
     out.float(*best_threshold);
     out.float(*centroid_threshold);
+    out.boolean(cross_spectral_best_threshold.is_some());
+    if let Some(threshold) = cross_spectral_best_threshold {
+        out.float(*threshold);
+    }
+    out.boolean(cross_spectral_centroid_threshold.is_some());
+    if let Some(threshold) = cross_spectral_centroid_threshold {
+        out.float(*threshold);
+    }
     out.boolean(*best);
     out.boolean(*centroid);
+    out.boolean(*cross_spectral_best);
+    out.boolean(*cross_spectral_centroid);
     match grant {
         None => out.byte(0),
         Some(grant) => {
             let (tag, score, who) = match grant {
                 DarkGrant::Best { score, who } => (1, score, who),
                 DarkGrant::Centroid { score, who } => (2, score, who),
+                DarkGrant::CrossSpectralBest { score, who } => (3, score, who),
+                DarkGrant::CrossSpectralCentroid { score, who } => (4, score, who),
             };
             out.byte(tag);
             out.float(*score);

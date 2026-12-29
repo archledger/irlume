@@ -195,6 +195,26 @@ pub const IR_ADAPTED_MATCH_THRESHOLD: f32 = 0.40;
 /// re-tune against live genuine IR-fallback margins.
 pub const IR_FALLBACK_MARGIN: f32 = 0.05;
 
+/// Cross-spectral IR-to-RGB match threshold base for LIT (dim-light fallback)
+/// evaluation under isometric `SO(d)` calibration (ADR-0004, 2026-12-27
+/// amendment).
+///
+/// Gate 1 Oulu-CASIA empirical measurements yielded `0 / 421,044` false accepts
+/// at `0.635` with `MAX_SECONDARY_ANGLE_RAD = pi / 4` (above the
+/// `IR_MATCH_THRESHOLD + IR_FALLBACK_MARGIN = 0.60` floor).
+pub const LIT_CROSS_SPECTRAL_BASE: f32 = 0.635;
+
+/// Cross-spectral IR-to-RGB match threshold base for DARK (IR-only)
+/// evaluation under isometric `SO(d)` calibration (ADR-0004, 2026-12-27
+/// amendment).
+///
+/// Strictly higher than both [`LIT_CROSS_SPECTRAL_BASE`] and
+/// [`IR_DARK_MATCH_THRESHOLD`], while staying capped at `<= 0.75` under
+/// [`scaled_threshold`]. Gate 1 Oulu-CASIA empirical measurements recorded
+/// `0 / 421,044` false accepts already at `0.635` with
+/// `MAX_SECONDARY_ANGLE_RAD = pi / 4`.
+pub const DARK_CROSS_SPECTRAL_BASE: f32 = 0.650;
+
 /// Threshold scaling per doubling of the template count. Matching takes the
 /// MAX cosine over a profile's N templates, which inflates the false-accept rate
 /// roughly linearly in N (union bound: P(any of N exceeds) ≈ N·p). Windows Hello
@@ -240,6 +260,20 @@ mod tests {
         assert!(t10 < 0.65, "10-template thr {t10} too high");
         // Capped: even an absurd count can't exceed base + MAX_BUMP.
         assert!(scaled_threshold(0.55, 100_000) <= 0.55 + TEMPLATE_SCALE_MAX_BUMP + 1e-6);
+    }
+
+    #[test]
+    #[expect(
+        clippy::assertions_on_constants,
+        reason = "pin cross-spectral threshold ordering invariants"
+    )]
+    fn cross_spectral_threshold_bases_satisfy_security_ordering() {
+        assert_eq!(LIT_CROSS_SPECTRAL_BASE, 0.635);
+        assert_eq!(DARK_CROSS_SPECTRAL_BASE, 0.650);
+        assert!(LIT_CROSS_SPECTRAL_BASE >= IR_MATCH_THRESHOLD + IR_FALLBACK_MARGIN);
+        assert!(DARK_CROSS_SPECTRAL_BASE > LIT_CROSS_SPECTRAL_BASE);
+        assert!(DARK_CROSS_SPECTRAL_BASE > IR_DARK_MATCH_THRESHOLD);
+        assert!(scaled_threshold(DARK_CROSS_SPECTRAL_BASE, 100_000) <= 0.75 + 1e-6);
     }
 }
 

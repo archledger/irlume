@@ -18,9 +18,12 @@
 //! group's existing single-camera results.
 
 use super::{Activation, GroupPair, SecondaryStore};
-use crate::storage::{Enrollment, FaceProfile, FaceScan};
+use crate::storage::{
+    recognizer_space_matches, Enrollment, FaceProfile, FaceScan, IR_RAW_SPACE,
+    LEGACY_RECOGNIZER_SPACE,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The camera scope a view is bound to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,71 @@ pub struct ScopedProfileView {
     /// the matching bridge can hand the engine calibrated IR without any
     /// cross-group borrowing.
     pub ir_calibs: BTreeMap<String, crate::calib::IrCalibration>,
+    /// Per-recognizer isometric `SO(d)` IR-to-RGB calibrations (primary view:
+    /// the primary profile's map; secondary view: derived in memory from this
+    /// group's raw-tagged scans without altering `SecondaryProfileScans`).
+    pub ir_calibs_v2: BTreeMap<String, crate::calib::IsometricCalibration>,
+}
+
+/// Derives per-recognizer isometric `SO(d)` calibrations in memory from a
+/// profile's scoped scans (ADR-0004).
+///
+/// Enforces the ADR-0004 untagged-IR provenance guard per recognizer space:
+/// if any scan matching `space` has `ir.is_some()` and `ir_space.is_none()`,
+/// calibration for `space` is withheld. Otherwise, paired scans tagged with
+/// [`IR_RAW_SPACE`] whose IR and RGB vectors share a non-zero width (matching
+/// the first valid pair's width) are passed to [`crate::calib::fit_isometric`].
+#[must_use]
+pub fn derive_isometric_calibs(
+    scans: &[FaceScan],
+) -> BTreeMap<String, crate::calib::IsometricCalibration> {
+    let spaces: BTreeSet<&str> = scans
+        .iter()
+        .map(|s| s.embed_space.as_deref().unwrap_or(LEGACY_RECOGNIZER_SPACE))
+        .collect();
+    let mut out = BTreeMap::new();
+    for space in spaces {
+        let has_untagged = scans.iter().any(|s| {
+            s.ir.is_some()
+                && s.ir_space.is_none()
+                && recognizer_space_matches(s.embed_space.as_deref(), space)
+        });
+        if has_untagged {
+            continue;
+        }
+        let mut expected_dim: Option<usize> = None;
+        let mut ir_rows = Vec::new();
+        let mut rgb_rows = Vec::new();
+        for s in scans {
+            if !recognizer_space_matches(s.embed_space.as_deref(), space)
+                || s.ir_space.as_deref() != Some(IR_RAW_SPACE)
+            {
+                continue;
+            }
+            let Some(ir) = &s.ir else {
+                continue;
+            };
+            if ir.is_empty() || ir.len() != s.rgb.len() {
+                continue;
+            }
+            let dim = match expected_dim {
+                Some(d) => d,
+                None => {
+                    expected_dim = Some(ir.len());
+                    ir.len()
+                }
+            };
+            if ir.len() != dim {
+                continue;
+            }
+            ir_rows.push(ir.clone());
+            rgb_rows.push(s.rgb.clone());
+        }
+        if let Some(cal) = crate::calib::fit_isometric(&ir_rows, &rgb_rows) {
+            out.insert(space.to_owned(), cal);
+        }
+    }
+    out
 }
 
 impl ScopedProfileView {
@@ -184,7 +252,7 @@ impl CameraGroupView {
                     scans: view.scans.clone(),
                     ir_calib: None,
                     ir_calibs: view.ir_calibs.clone(),
-                    ir_calibs_v2: Default::default(),
+                    ir_calibs_v2: view.ir_calibs_v2.clone(),
                 })
                 .collect(),
             camera_binding: Some(self.pair.clone()),
@@ -257,6 +325,7 @@ impl CameraScopedViews {
                     profile: profile.name.clone(),
                     scans: profile.scans.clone(),
                     ir_calibs: profile.ir_calibs.clone(),
+                    ir_calibs_v2: profile.ir_calibs_v2.clone(),
                 })
                 .collect(),
             ir_to_rgb_registration: primary.ir_to_rgb_registration.clone(),
@@ -279,6 +348,7 @@ impl CameraScopedViews {
                                 profile: scans.profile.clone(),
                                 scans: scans.scans.clone(),
                                 ir_calibs: scans.ir_calibs.clone(),
+                                ir_calibs_v2: derive_isometric_calibs(&scans.scans),
                             })
                             .collect(),
                         ir_to_rgb_registration: group.ir_to_rgb_registration.clone(),
@@ -581,5 +651,132 @@ mod tests {
             .matching_enrollment("alice")
             .ir_to_rgb_registration
             .is_none());
+    }
+
+    fn raw_scan_8d(rgb: [f32; 8], ir: [f32; 8], embed_space: &str) -> FaceScan {
+        FaceScan {
+            name: "raw".into(),
+            rgb: rgb.to_vec(),
+            ir: Some(ir.to_vec()),
+            ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+            embed_space: Some(embed_space.into()),
+            ir_center_edge_ratio: 1.5,
+            ir_brightness: 1.0,
+            pitch: 0.1,
+            captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
+            generation: None,
+        }
+    }
+
+    #[test]
+    fn secondary_matching_enrollment_derives_ir_calibs_v2_in_memory_without_primary_borrowing() {
+        let primary_cal = crate::calib::fit_isometric(
+            &[
+                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            &[
+                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+        )
+        .expect("primary calib");
+        let (mut enrollment, _) = primary();
+        enrollment.profiles[0].set_calib_v2_for("embed:test", Some(primary_cal.clone()));
+        let bytes = serde_json::to_vec(&enrollment).expect("serialize primary");
+
+        let mut secondary = secondary_for(&bytes);
+        secondary.groups[0].profiles[0].ir_calibs = Default::default();
+        secondary.groups[0].profiles[0].scans = vec![
+            raw_scan_8d(
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+            raw_scan_8d(
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+            raw_scan_8d(
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+        ];
+
+        let views =
+            CameraScopedViews::compose(&enrollment, &bytes, Some(&secondary)).expect("compose");
+        let desk = views.secondary_view("desk").expect("desk view");
+        let cal = desk.profiles[0]
+            .ir_calibs_v2
+            .get("embed:test")
+            .expect("derived ir_calibs_v2");
+        assert!(cal.is_valid(8));
+        assert_eq!(cal.fitted_pairs(), 3);
+        let bridged = desk.matching_enrollment("alice");
+        assert_eq!(bridged.profiles[0].calib_v2_for("embed:test"), Some(cal));
+        assert_ne!(cal, &primary_cal);
+
+        let json = serde_json::to_string(&secondary).expect("serialize secondary");
+        assert!(
+            !json.contains("ir_calibs_v2"),
+            "SecondaryStore must not persist ir_calibs_v2: {json}"
+        );
+    }
+
+    #[test]
+    fn secondary_derive_isometric_calibs_withholds_recognizer_with_untagged_ir() {
+        let mut untagged = raw_scan_8d(
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "embed:test",
+        );
+        untagged.ir_space = None;
+
+        let scans = vec![
+            untagged,
+            raw_scan_8d(
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+            raw_scan_8d(
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+            raw_scan_8d(
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0],
+                "embed:test",
+            ),
+            raw_scan_8d(
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:other",
+            ),
+            raw_scan_8d(
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "embed:other",
+            ),
+            raw_scan_8d(
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0],
+                "embed:other",
+            ),
+        ];
+
+        let derived = derive_isometric_calibs(&scans);
+        assert!(!derived.contains_key("embed:test"));
+        let other = derived.get("embed:other").expect("embed:other derived");
+        assert!(other.is_valid(8));
+        assert_eq!(other.fitted_pairs(), 3);
     }
 }

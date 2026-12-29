@@ -116,13 +116,16 @@ It preserves the stored format and existing explicit tags; it does not claim
 to reconstruct missing historical provenance. The legacy retag API remains
 a no-op, and the old startup marker only caches compatibility notices.
 
-## Amendment 2026-12-27 (PR 1A draft): Isometric SO(512) calibration and ir_calibs_v2
+## Amendment 2026-12-27: Isometric SO(512) calibration and ir_calibs_v2
 
-**Status:** PR 1A draft foundation landed (`crates/irlume-core/src/calib.rs`,
-`crates/irlume-core/src/storage.rs`, `crates/irlume-auth/examples/calib_ablation.rs`).
-Production authentication continues using legacy `IrCalibration` and preserves
-`irlume-decision-fingerprint/2` unchanged until PR 1B passes Gate 1 on Tufts,
-CBSR, and maintainer multi-condition corpora.
+**Status:** Accepted (PR 1A + PR 1B implemented; cross-ISA `AVX2`/`aarch64`
+parity, Tufts NIR-RGB cross-check if re-acquired, and live maintainer hardware
+qualification pending prior to `v0.22.0` release cut). PR 1A landed the
+foundation (`crates/irlume-core/src/calib.rs`, `crates/irlume-core/src/storage.rs`,
+`crates/irlume-auth/examples/calib_ablation.rs`), and PR 1B activated
+`ir_calibs_v2` lifecycle management, in-memory `SecondaryStore` isometric
+derivation, and `SO(512)` cross-spectral rescue with pinned Gate 1 constants
+(`irlume-decision-fingerprint/3`).
 
 ### 1. Angular Central Gaussian ridge hubness proof
 
@@ -202,14 +205,69 @@ alongside `calib_v2_for` and `set_calib_v2_for`:
   in the target recognizer space withholds v2 calibration without mutating
   stored profile state.
 
-### 5. Gate 1 PR 1B promotion bar
+### 5. Gate 1 empirical measurements and PR 1B activation
 
-Before PR 1B activates `ir_calibs_v2` writes or cross-spectral IR-to-RGB rescue,
-`calib_ablation` across Tufts NIR-RGB, CBSR NIR, and the maintainer
-multi-condition corpus must establish:
+**Corpus amendment (2026-12-27, maintainer-approved):** The PR 1A draft Gate 1
+bar originally listed Tufts NIR-RGB alongside CBSR NIR and the maintainer
+multi-condition corpus. Because the local Tufts NIR-RGB archive was no longer
+available on the qualification host, PR 1B Gate 1 cross-spectral FAR/FRR
+evaluation was executed on Oulu-CASIA NIR-VIS (`79` non-twin subjects,
+`421,044` non-twin impostor trials) plus CBSR NIR (`25,280` impostor trials)
+under the same `<= 4.86e-5` FAR bar at equal or lower FRR, while retaining
+live maintainer multi-condition hardware dark/lit qualification (and a Tufts
+NIR-RGB cross-check if re-acquired) as open pre-`v0.22.0` release-qualification
+items.
 
-- Tufts cross-spectral / combined FAR `<= 4.86e-5` at equal or lower FRR
-  relative to uncalibrated raw IR;
-- Gram orthogonality error `< 1e-6` across every fitted `IsometricCalibration`;
-- Pinned empirical constants for `LIT_CROSS_SPECTRAL_BASE`,
-  `DARK_CROSS_SPECTRAL_BASE`, and `MAX_SECONDARY_ANGLE_RAD`.
+Gate 1 (`calib_ablation`) established the empirical operating parameters on
+Archhost (`x86_64`, `rustc 1.88.0`, ONNX Runtime `1.32.0`, production YuNet +
+AuraFace `glintr100.onnx` weights):
+
+- **Oulu-CASIA NIR-VIS (79 non-twin subjects after isolating twin/duplicate pair `P001`/`P043`, `2,484` paired embeddings, `Strong` lit enroll vs `Weak`/`Dark` probe, `421,044` total non-twin impostor trials across `n = 3, 8, 15`):**
+  - `iso_ir_to_rgb_best_of_n` (`n = 3` executes rank-2 `GeodesicTransportV1`
+    with no secondary subspace angle cap; `n = 8, 15` execute
+    `ProcrustesSubspaceV1` with the `45 deg` secondary cap) produced
+    `0 / 421,044` false accepts (`FAR = 0.0`) at `tau = 0.635` across
+    `n = 3, 8, 15` (FRR `8.68%` at `n = 3`, `2.32%` at `n = 8`, `1.15%` at
+    `n = 15`).
+  - `combined_rescue_best_of_n` cut FRR by `10%` to `13%` relative at `n = 3..8`
+    (`3.65%` vs `4.18%` raw IR at `n = 3, tau = 0.600`; `6.59%` vs `6.85%` at
+    `n = 3, tau = 0.635`; `0.70%` vs `0.86%` at `n = 8, tau = 0.600`; `1.46%` vs
+    `1.62%` at `n = 8, tau = 0.635`; `1.89%` vs `2.11%` at `n = 8, tau = 0.650`;
+    equal `0.15%` FRR at `n = 15, tau = 0.635`) with zero FAR inflation over raw
+    IR (`0.0` at `n = 3`, `1.4e-5` at `n = 8`, `3.9e-5` at `n = 15` at
+    `tau = 0.635`).
+  - `legacy_ridge_ir_best_of_n` inflated FAR `2.1x-5.0x` (and centroid
+    `6.6x-7.9x`) over raw IR, failing the `<= 4.86e-5` threshold at
+    `n = 15, tau = 0.635` with `FAR = 7.9e-5`.
+  - Secondary principal-angle cap `theta_sec` sensitivity (80 subjects,
+    `n = 15`): `45 deg` (`MAX_SECONDARY_ANGLE_RAD = std::f64::consts::FRAC_PI_4`)
+    matched `90 deg` (`1.14%` FRR at `tau = 0.635`), whereas `15 deg` over-clamped
+    and doubled `iso_ir_to_rgb` FRR (`2.42%`).
+  - Exact isometry held across all fitted calibrations: `max_gram_orth_err = 8.69e-8`
+    (`< 1e-6`) and `max_unit_norm_err = 5.51e-8`.
+- **CBSR NIR pure IR-vs-IR check (80 subjects, `n = 8` enroll, 320 genuine / 25,280 impostor trials):** `0.63%` FRR and `0.0` FAR (`0 / 25,280`) at `tau = 0.635`.
+
+PR 1B pins and activates these constants and runtime behaviors:
+
+- **Pinned constants:** `LIT_CROSS_SPECTRAL_BASE = 0.635` and
+  `DARK_CROSS_SPECTRAL_BASE = 0.650` (`crates/irlume-core/src/lib.rs`), and
+  `MAX_SECONDARY_ANGLE_RAD = pi / 4` (`crates/irlume-core/src/calib.rs`).
+- **Auth matching & daemon lifecycle:** `ir_match_in`, `lit_verdict`, and
+  `dark_verdict` (`crates/irlume-auth/src/identity_arms.rs`) score raw IR-vs-IR
+  arms separately from `SO(512)` cross-spectral rescue (`CrossSpectralBest`,
+  `CrossSpectralCentroid`) using `calib_v2_for` (or bounded on-the-fly
+  `fit_isometric` when `ir_calibs_v2` is absent and the untagged-IR provenance
+  guard is clear); `irlumed` (`crates/irlume-daemon/src/main.rs`) refreshes and
+  forgets `ir_calibs_v2` alongside `ir_calibs`.
+- **In-memory `SecondaryStore` derivation:** `SecondaryProfileScans` remains
+  unchanged on disk (`#[serde(deny_unknown_fields)]`), while
+  `ScopedProfileView.ir_calibs_v2` is derived in memory via
+  `derive_isometric_calibs` (`crates/irlume-core/src/multi_camera/views.rs`).
+- **IR evaluation schemas:** `ir_only_evaluation` emits schema 5 (accepting
+  schemas 1..5 in `scripts/ir-evaluation/harness.py`), and
+  `ir_request_evaluation` emits schema 2 (accepting schemas 1..2 in
+  `scripts/ir-evaluation/request_contract.py`), recording `cross_spectral_best`
+  and `cross_spectral_centroid` under `identity_acceptance`.
+- **Pending pre-ship qualification:** Live maintainer multi-condition hardware
+  dark/lit qualification, cross-ISA `AVX2`/`aarch64` parity, and a Tufts NIR-RGB
+  cross-check (if re-acquired) remain open prior to `v0.22.0` release cut.

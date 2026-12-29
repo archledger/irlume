@@ -44,7 +44,7 @@ def checked_report(record):
         raise ValueError("invalid_request_report")
     if (
         type(record["schema"]) is not int
-        or record["schema"] != 1
+        or record["schema"] not in (1, 2)
         or record["operation"] != "ir_request_evaluation"
         or record["authentication_granted"] is not False
         or record["phase"] not in ("preflight", "evaluation")
@@ -86,10 +86,22 @@ def checked_report(record):
             and record["window_ms"] > 0
         )
     elif kind == "would_grant":
+        allowed_acceptance = (
+            ("best_template", "centroid", "both")
+            if record["schema"] == 1
+            else (
+                "best_template",
+                "centroid",
+                "both",
+                "cross_spectral_best",
+                "cross_spectral_centroid",
+            )
+        )
         valid = (
             result.keys() == {"kind", "identity_acceptance"}
             and record["phase"] == "evaluation"
-            and result["identity_acceptance"] in ("best_template", "centroid", "both")
+            and type(result["identity_acceptance"]) is str
+            and result["identity_acceptance"] in allowed_acceptance
             and values[-1] > 0
             and record["scope"] is not None
             and record["window_ms"] > 0

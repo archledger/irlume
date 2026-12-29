@@ -122,10 +122,13 @@ fn fusion_uses_ir_on_a_score_tie_and_otherwise_the_stronger_profile() {
         let Some(LitGrant::Fusion { score, who }) = verdict.grant() else {
             panic!("expected fusion grant");
         };
+        let q_probe = align::quantize_q15(&[1.0, 0.0]).unwrap();
+        let q_rgb = align::quantize_q15(&unit2(0.5)).unwrap();
+        let q_ir = align::quantize_q15(&unit2(ir_score)).unwrap();
         let expected = fusion::fuse(
-            fusion::rgb_genuine_prob(0.5),
+            fusion::rgb_genuine_prob(q30_to_f32(align::dot_q30(&q_probe.0, &q_rgb.0))),
             fusion::rgb_quality_weight(100.0),
-            fusion::ir_genuine_prob(ir_score),
+            fusion::ir_genuine_prob(q30_to_f32(align::dot_q30(&q_probe.0, &q_ir.0))),
             fusion::ir_quality_weight(true, 100.0),
         );
         assert_eq!(score.to_bits(), expected.prob.to_bits());
@@ -140,6 +143,19 @@ fn fusion_uses_ir_on_a_score_tie_and_otherwise_the_stronger_profile() {
     }
 }
 
+fn identity_v2(dim: usize) -> irlume_core::calib::IsometricCalibration {
+    let mut u1 = vec![0.0f32; dim];
+    u1[0] = 1.0;
+    irlume_core::calib::IsometricCalibration::GeodesicTransportV1 {
+        u1,
+        u2: vec![0.0; dim],
+        cos_theta: 1.0,
+        sin_theta: 0.0,
+        theta_rad: 0.0,
+        fitted_pairs: 3,
+    }
+}
+
 #[test]
 fn centroid_retains_its_own_score_and_profile() {
     let mut en = enrollment();
@@ -150,15 +166,7 @@ fn centroid_retains_its_own_score_and_profile() {
     reflected[1] = -reflected[1];
     second.ir = Some(reflected);
     profile.scans.push(second);
-    profile.set_calib_for(
-        "test-recognizer",
-        Some(irlume_core::calib::IrCalibration {
-            m: vec![vec![0.0; 3]; 2],
-            n_rows: vec![vec![0.0; 2]; 3],
-            lambda: 0.5,
-            fitted_pairs: 3,
-        }),
-    );
+    profile.set_calib_v2_for("test-recognizer", Some(identity_v2(2)));
     let rgb = unit2(0.2);
     let input = probe(&rgb, Some(&[1.0, 0.0]), false);
     let verdict = lit_verdict(&context(), &en, &input);
@@ -181,18 +189,28 @@ fn incompatible_ir_has_no_ir_decision() {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct ThresholdsSnapshot {
+    fallback: (u32, bool),
+    centroid: (Option<u32>, bool),
+    cross_spectral_best: (Option<u32>, bool),
+    cross_spectral_centroid: (Option<u32>, bool),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct IrSnapshot {
-    best: (u32, String, usize),
-    centroid: Option<(u32, String)>,
+    best: (u32, Option<i64>, String, usize, usize),
+    centroid: Option<(u32, i64, String)>,
+    cross_spectral_best: Option<(u32, i64, String)>,
+    cross_spectral_centroid: Option<(u32, i64, String)>,
     fusion: (u32, u32, u32, bool),
-    thresholds: (u32, Option<u32>),
+    thresholds: ThresholdsSnapshot,
     arm: Option<IrArm>,
     deferred: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
-    rgb: (u32, String, usize, u32, bool, bool),
+    rgb: (u32, Option<i64>, String, usize, u32, i64, bool, bool),
     ir: Option<IrSnapshot>,
     grant: Option<(u8, u32, String)>,
 }
@@ -201,43 +219,66 @@ fn ir_snapshot(matched: &IrMatch, arms: &IrArms, sequential: bool) -> IrSnapshot
     IrSnapshot {
         best: (
             matched.best.to_bits(),
+            matched.best_q30,
             matched.best_who.clone(),
             matched.n_templates,
+            matched.n_rgb_templates,
         ),
         centroid: matched
             .centroid
             .as_ref()
-            .map(|(score, who)| (score.to_bits(), who.clone())),
+            .map(|c| (c.score.to_bits(), c.score_q30, c.who.clone())),
+        cross_spectral_best: matched
+            .cross_spectral_best
+            .as_ref()
+            .map(|c| (c.score.to_bits(), c.score_q30, c.who.clone())),
+        cross_spectral_centroid: matched
+            .cross_spectral_centroid
+            .as_ref()
+            .map(|c| (c.score.to_bits(), c.score_q30, c.who.clone())),
         fusion: (
             arms.fusion.prob.to_bits(),
             arms.fusion.p_rgb.to_bits(),
             arms.fusion.p_ir.to_bits(),
             arms.fusion.grant,
         ),
-        thresholds: (
-            arms.fallback_threshold.to_bits(),
-            arms.centroid_threshold.map(f32::to_bits),
-        ),
+        thresholds: ThresholdsSnapshot {
+            fallback: (arms.fallback_threshold.to_bits(), arms.fallback_passes),
+            centroid: (
+                arms.centroid_threshold.map(f32::to_bits),
+                arms.centroid_passes,
+            ),
+            cross_spectral_best: (
+                arms.cross_spectral_best_threshold.map(f32::to_bits),
+                arms.cross_spectral_best_passes,
+            ),
+            cross_spectral_centroid: (
+                arms.cross_spectral_centroid_threshold.map(f32::to_bits),
+                arms.cross_spectral_centroid_passes,
+            ),
+        },
         arm: arms.grant,
         deferred: arms.fusion.grant && sequential,
     }
 }
 
 // Transcribed from the engine before lit_verdict: this does not call the new
-// constructor or its grant selector. The old arm helpers remain independently
-// pinned by the fixed arm-grid fingerprint.
+// constructor or its grant selector.
 fn old_composition(ctx: &DecisionContext<'_>, en: &Enrollment, input: &LitProbe<'_>) -> Snapshot {
     let scans = en.rgb_scans_in(ctx.embed_space);
-    let (score, who) = best_rgb(input.rgb, &scans);
-    let (threshold, grants) = rgb_arm(score, ctx.rgb_base, scans.len(), input.sequential);
+    let (score, score_q30, who) = best_rgb(input.rgb, &scans);
+    let (threshold, threshold_q30, grants, deferred) =
+        rgb_arm(score_q30, ctx.rgb_base, scans.len(), input.sequential);
     let mut result = Snapshot {
         rgb: (
             score.to_bits(),
+            score_q30,
             who.clone(),
             scans.len(),
             threshold.to_bits(),
+            threshold_q30,
             grants,
-            input.sequential && score >= threshold,
+            deferred,
         ),
         ir: None,
         grant: None,
@@ -264,19 +305,25 @@ fn old_composition(ctx: &DecisionContext<'_>, en: &Enrollment, input: &LitProbe<
     );
     result.ir = Some(ir_snapshot(&matched, &arms, input.sequential));
     result.grant = match arms.grant {
-        Some(IrArm::Fusion) => Some((
-            1,
-            arms.fusion.prob.to_bits(),
-            if matched.best >= score {
-                matched.best_who
-            } else {
-                who
-            },
-        )),
+        Some(IrArm::Fusion) => {
+            let ir_wins = match (matched.best_q30, score_q30) {
+                (Some(iq), Some(rq)) => bool::from(align::ct_ge_i64(iq, rq)),
+                _ => matched.best >= score,
+            };
+            Some((
+                1,
+                arms.fusion.prob.to_bits(),
+                if ir_wins { matched.best_who } else { who },
+            ))
+        }
         Some(IrArm::Fallback) => Some((2, matched.best.to_bits(), matched.best_who)),
-        Some(IrArm::Centroid) => matched
-            .centroid
-            .map(|(score, who)| (3, score.to_bits(), who)),
+        Some(IrArm::Centroid) => matched.centroid.map(|c| (3, c.score.to_bits(), c.who)),
+        Some(IrArm::CrossSpectralBest) => matched
+            .cross_spectral_best
+            .map(|c| (4, c.score.to_bits(), c.who)),
+        Some(IrArm::CrossSpectralCentroid) => matched
+            .cross_spectral_centroid
+            .map(|c| (5, c.score.to_bits(), c.who)),
         None => None,
     };
     result
@@ -289,6 +336,8 @@ fn new_composition(ctx: &DecisionContext<'_>, en: &Enrollment, input: &LitProbe<
         LitGrant::Fusion { score, who } => (1, score.to_bits(), who.to_owned()),
         LitGrant::Fallback { score, who } => (2, score.to_bits(), who.to_owned()),
         LitGrant::Centroid { score, who } => (3, score.to_bits(), who.to_owned()),
+        LitGrant::CrossSpectralBest { score, who } => (4, score.to_bits(), who.to_owned()),
+        LitGrant::CrossSpectralCentroid { score, who } => (5, score.to_bits(), who.to_owned()),
     });
     let ir = verdict.ir.as_ref().map(|ir| {
         let mut snapshot = ir_snapshot(&ir.matched, &ir.arms, input.sequential);
@@ -298,9 +347,11 @@ fn new_composition(ctx: &DecisionContext<'_>, en: &Enrollment, input: &LitProbe<
     Snapshot {
         rgb: (
             verdict.rgb.score.to_bits(),
+            verdict.rgb.score_q30,
             verdict.rgb.who,
             verdict.rgb.templates,
             verdict.rgb.threshold.to_bits(),
+            verdict.rgb.threshold_q30,
             verdict.rgb.grants,
             verdict.rgb.deferred,
         ),
@@ -351,24 +402,34 @@ fn enrollment_shapes() -> Vec<Enrollment> {
     reflected[1] = -reflected[1];
     second.ir = Some(reflected);
     profile.scans.push(second);
-    profile.set_calib_for(
-        "test-recognizer",
-        Some(irlume_core::calib::IrCalibration {
-            m: vec![vec![0.0; 3]; 2],
-            n_rows: vec![vec![0.0; 2]; 3],
-            lambda: 0.5,
-            fitted_pairs: 3,
-        }),
-    );
+    profile.set_calib_v2_for("test-recognizer", Some(identity_v2(2)));
+    let mut cross_best = ordinary.clone();
+    cross_best.profiles[0].scans[0].ir = Some(vec![0.0, 1.0]);
+    cross_best.profiles[0].scans[0].rgb = vec![1.0, 0.0];
+    let mut cs_b2 = cross_best.profiles[0].scans[0].clone();
+    cs_b2.rgb = vec![-1.0, 0.0];
+    cross_best.profiles[0].scans.push(cs_b2);
+    cross_best.profiles[0].set_calib_v2_for("test-recognizer", Some(identity_v2(2)));
+    let mut cross_cent = ordinary.clone();
+    cross_cent.profiles[0].scans[0].ir = Some(vec![0.0, 1.0]);
+    cross_cent.profiles[0].scans[0].rgb = vec![0.5, 0.75_f32.sqrt()];
+    let mut cs_c2 = cross_cent.profiles[0].scans[0].clone();
+    cs_c2.rgb = vec![0.5, -(0.75_f32.sqrt())];
+    cross_cent.profiles[0].scans.push(cs_c2);
+    cross_cent.profiles[0].set_calib_v2_for("test-recognizer", Some(identity_v2(2)));
     let mut incompatible_calibration = ordinary.clone();
-    incompatible_calibration.profiles[0].set_calib_for(
+    incompatible_calibration.profiles[0].set_calib_v2_for(
         "test-recognizer",
-        Some(irlume_core::calib::IrCalibration {
-            m: vec![vec![0.0]],
-            n_rows: vec![vec![0.0]],
-            lambda: 0.5,
-            fitted_pairs: 3,
-        }),
+        Some(
+            irlume_core::calib::IsometricCalibration::GeodesicTransportV1 {
+                u1: vec![2.0, 0.0],
+                u2: vec![0.0, 0.0],
+                cos_theta: 1.0,
+                sin_theta: 0.0,
+                theta_rad: 0.0,
+                fitted_pairs: 3,
+            },
+        ),
     );
     vec![
         ordinary,
@@ -378,6 +439,8 @@ fn enrollment_shapes() -> Vec<Enrollment> {
         wrong_dimension,
         profiles,
         calibrated,
+        cross_best,
+        cross_cent,
         incompatible_calibration,
         Enrollment::new("empty"),
     ]
@@ -430,7 +493,7 @@ fn lit_verdict_matches_200000_generated_old_compositions() {
         f32::NAN,
         f32::INFINITY,
     ];
-    let mut grants = [0usize; 5];
+    let mut grants = [0usize; 7];
     let mut deferrals = [0usize; 2];
     for i in 0..200_000 {
         let mut ctx = context();
@@ -458,8 +521,8 @@ fn lit_verdict_matches_200000_generated_old_compositions() {
         grants[actual
             .grant
             .as_ref()
-            .map_or(4, |grant| usize::from(grant.0))] += 1;
-        deferrals[0] += usize::from(actual.rgb.5);
+            .map_or(6, |grant| usize::from(grant.0))] += 1;
+        deferrals[0] += usize::from(actual.rgb.7);
         deferrals[1] += usize::from(actual.ir.as_ref().is_some_and(|ir| ir.deferred));
     }
     assert!(

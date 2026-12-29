@@ -132,6 +132,7 @@ pub fn group_summaries_with_presence(
                             profile: scans.profile.clone(),
                             scans: scans.scans.clone(),
                             ir_calibs: scans.ir_calibs.clone(),
+                            ir_calibs_v2: views::derive_isometric_calibs(&scans.scans),
                         };
                         let readiness = view.readiness(embed_space, ir_space, ir_dim);
                         let dated = || scans.scans.iter().filter_map(|scan| scan.captured_at);
@@ -142,7 +143,12 @@ pub fn group_summaries_with_presence(
                             calibration_fittable: readiness.calibration_fittable,
                             compatible_rgb_candidates: readiness.compatible_rgb_candidates,
                             compatible_ir_pairs: readiness.compatible_ir_pairs,
-                            calibrated: scans.ir_calibs.contains_key(embed_space),
+                            calibrated: (ir_space == crate::storage::IR_RAW_SPACE
+                                && view
+                                    .ir_calibs_v2
+                                    .get(embed_space)
+                                    .is_some_and(|c| c.is_valid(ir_dim)))
+                                || scans.ir_calibs.contains_key(embed_space),
                             first_captured_at: dated().min(),
                             last_captured_at: dated().max(),
                         }
@@ -2090,5 +2096,147 @@ mod tests {
             matches!(err, SecondaryStoreError::Invalid(ref msg) if msg.contains("ir_to_rgb_registration")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn secondary_group_summaries_report_calibrated_from_in_memory_raw_v2() {
+        let mut s = store();
+        s.groups[0].profiles[0] = SecondaryProfileScans {
+            ir_calibs: Default::default(),
+            profile: "main".into(),
+            scans: vec![
+                FaceScan {
+                    name: "r0".into(),
+                    rgb: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+                FaceScan {
+                    name: "r1".into(),
+                    rgb: vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+                FaceScan {
+                    name: "r2".into(),
+                    rgb: vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+            ],
+        };
+        let primary = b"primary-bytes";
+        s.primary_snapshot_sha256 = irlume_common::sha256_hex(primary);
+        let live = s.groups[0].pair.clone();
+        let present = vec!["046d:085e:e179cb54".to_owned()];
+
+        let raw_rows = group_summaries(
+            &s,
+            Some(primary),
+            &live,
+            &present,
+            "embed:live",
+            crate::storage::IR_RAW_SPACE,
+            8,
+        );
+        assert!(raw_rows[0].profiles[0].calibrated);
+
+        let adapted_rows = group_summaries(
+            &s,
+            Some(primary),
+            &live,
+            &present,
+            "embed:live",
+            "adapter:live",
+            8,
+        );
+        assert!(!adapted_rows[0].profiles[0].calibrated);
+
+        let mut with_untagged = s;
+        with_untagged.groups[0].profiles[0].scans.push(FaceScan {
+            name: "untagged".into(),
+            rgb: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ir: Some(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            ir_space: None,
+            embed_space: Some("embed:live".into()),
+            ..scan()
+        });
+        let untagged_rows = group_summaries(
+            &with_untagged,
+            Some(primary),
+            &live,
+            &present,
+            "embed:live",
+            crate::storage::IR_RAW_SPACE,
+            8,
+        );
+        assert!(!untagged_rows[0].profiles[0].calibrated);
+    }
+
+    #[test]
+    fn secondary_group_summaries_require_matching_ir_dim_for_v2_calibration() {
+        let mut s = store();
+        s.groups[0].profiles[0] = SecondaryProfileScans {
+            ir_calibs: Default::default(),
+            profile: "main".into(),
+            scans: vec![
+                FaceScan {
+                    name: "r0".into(),
+                    rgb: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+                FaceScan {
+                    name: "r1".into(),
+                    rgb: vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+                FaceScan {
+                    name: "r2".into(),
+                    rgb: vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ir: Some(vec![0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0]),
+                    ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+                    embed_space: Some("embed:live".into()),
+                    ..scan()
+                },
+            ],
+        };
+        let primary = b"primary-bytes";
+        s.primary_snapshot_sha256 = irlume_common::sha256_hex(primary);
+        let live = s.groups[0].pair.clone();
+        let present = vec!["046d:085e:e179cb54".to_owned()];
+
+        let matching = group_summaries(
+            &s,
+            Some(primary),
+            &live,
+            &present,
+            "embed:live",
+            crate::storage::IR_RAW_SPACE,
+            8,
+        );
+        assert!(matching[0].profiles[0].calibrated);
+
+        let mismatched = group_summaries(
+            &s,
+            Some(primary),
+            &live,
+            &present,
+            "embed:live",
+            crate::storage::IR_RAW_SPACE,
+            512,
+        );
+        assert!(!mismatched[0].profiles[0].calibrated);
     }
 }

@@ -9,7 +9,7 @@ use crate::identity_arms::{dark_verdict, IrMatch, LitVerdict};
 use encoding::Writer;
 
 pub(super) const MAX_COMPOSED_CASES: usize = 1024;
-const FAMILY_COUNTS: [usize; 12] = [24, 48, 18, 24, 9, 360, 11, 12, 5, 4, 4, 8];
+const FAMILY_COUNTS: [usize; 16] = [24, 48, 18, 24, 9, 360, 11, 12, 5, 4, 4, 8, 24, 18, 12, 18];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -110,6 +110,7 @@ fn build_with_budget(budget: usize) -> Result<Vec<Record>, WitnessError> {
     cases::dark_grid(&mut collector)?;
     cases::fusion_boundaries(&mut collector)?;
     cases::scenarios(&mut collector)?;
+    cases::cross_spectral(&mut collector)?;
     validate(&collector.records)?;
     Ok(collector.records)
 }
@@ -143,7 +144,7 @@ mod tests {
         let first = build().unwrap();
         let second = build().unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.len(), 527);
+        assert_eq!(first.len(), 599);
         assert!(first.len() <= MAX_COMPOSED_CASES);
         assert!(first
             .windows(2)
@@ -153,7 +154,7 @@ mod tests {
     #[test]
     fn witness_budget_and_missing_cases_refuse_partial_success() {
         assert_eq!(
-            build_with_budget(526).unwrap_err(),
+            build_with_budget(598).unwrap_err(),
             WitnessError::BudgetExceeded
         );
         assert_eq!(

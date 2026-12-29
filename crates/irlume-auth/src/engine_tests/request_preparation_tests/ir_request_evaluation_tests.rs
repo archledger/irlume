@@ -108,10 +108,23 @@ impl AssessmentStages for Stages {
             } else {
                 1.0
             },
+            best_q30: Some(if matches!(self.case, Case::Centroid | Case::Neither) {
+                0
+            } else {
+                irlume_vision::align::Q30_SCALE
+            }),
             best_who: "private synthetic label".into(),
             n_templates: 1,
-            centroid: matches!(self.case, Case::Centroid | Case::Both)
-                .then(|| (1.0, "private centroid".into())),
+            centroid: matches!(self.case, Case::Centroid | Case::Both).then(|| {
+                crate::identity_arms::Q30Candidate {
+                    score: 1.0,
+                    score_q30: irlume_vision::align::Q30_SCALE,
+                    who: "private centroid".into(),
+                }
+            }),
+            n_rgb_templates: 0,
+            cross_spectral_best: None,
+            cross_spectral_centroid: None,
         }
     }
 }
@@ -245,6 +258,7 @@ fn child(root: &std::path::Path) {
     let ready = engine
         .evaluate_ir_request(USER, "kde", Phase::Preflight)
         .to_json();
+    assert_eq!(ready["schema"], 2, "{ready}");
     assert_eq!(ready["result"]["kind"], "ready", "{ready}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(recorder.calls().len(), before_preflight);
@@ -287,6 +301,7 @@ fn child(root: &std::path::Path) {
                 .evaluate_ir_request(USER, "kde", Phase::Evaluation)
                 .to_json();
             let success = matches!(case, Case::Best | Case::Centroid | Case::Both | Case::Retry);
+            assert_eq!(report["schema"], 2, "{secondary}/{case:?}: {report}");
             assert_eq!(
                 report["result"]["kind"] == "would_grant",
                 success,

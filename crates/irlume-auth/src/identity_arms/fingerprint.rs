@@ -82,7 +82,7 @@ fn build_checked(
     let complete = complete.map_err(FingerprintError::Threshold)?;
     let witnesses = witnesses.map_err(FingerprintError::Witness)?;
     let mut hasher = Sha256::new();
-    frame(&mut hasher, b"domain", b"irlume-decision-fingerprint/2")?;
+    frame(&mut hasher, b"domain", b"irlume-decision-fingerprint/3")?;
     frame(&mut hasher, b"legacy-arm-grid-sha256", &legacy_digest())?;
     frame(
         &mut hasher,
@@ -162,10 +162,15 @@ fn threshold_digest(set: &thresholds::ThresholdSet) -> Result<[u8; 32], Fingerpr
             thresholds::Role::LitCentroid => 2,
             thresholds::Role::DarkBest => 3,
             thresholds::Role::DarkCentroid => 4,
+            thresholds::Role::LitCrossSpectralBest => 5,
+            thresholds::Role::LitCrossSpectralCentroid => 6,
+            thresholds::Role::DarkCrossSpectralBest => 7,
+            thresholds::Role::DarkCrossSpectralCentroid => 8,
         };
         h.update([role, u8::from(*adapter)]);
         count(&mut h, *n)?;
         h.update(value.to_bits().to_le_bytes());
+        h.update(irlume_vision::align::threshold_q30(*value).to_le_bytes());
     }
     for values in [rgb, ir] {
         count(&mut h, values.len())?;
@@ -181,6 +186,7 @@ fn threshold_digest(set: &thresholds::ThresholdSet) -> Result<[u8; 32], Fingerpr
 
 fn constants_digest() -> Result<[u8; 32], FingerprintError> {
     use irlume_core::{fusion, storage};
+    use irlume_vision::align;
     let mut h = Sha256::new();
     for (name, value) in [
         ("rgb", irlume_core::RGB_MATCH_THRESHOLD),
@@ -188,6 +194,8 @@ fn constants_digest() -> Result<[u8; 32], FingerprintError> {
         ("dark", irlume_core::IR_DARK_MATCH_THRESHOLD),
         ("adapted", irlume_core::IR_ADAPTED_MATCH_THRESHOLD),
         ("fallback-margin", irlume_core::IR_FALLBACK_MARGIN),
+        ("lit-cross-spectral", irlume_core::LIT_CROSS_SPECTRAL_BASE),
+        ("dark-cross-spectral", irlume_core::DARK_CROSS_SPECTRAL_BASE),
         ("scale-step", irlume_core::TEMPLATE_SCALE_STEP),
         ("scale-cap", irlume_core::TEMPLATE_SCALE_MAX_BUMP),
         ("fusion-threshold", fusion::FUSION_PROB_THRESHOLD),
@@ -198,6 +206,12 @@ fn constants_digest() -> Result<[u8; 32], FingerprintError> {
         ("ir-platt-b", fusion::IR_PLATT_B),
     ] {
         frame(&mut h, name.as_bytes(), &value.to_bits().to_le_bytes())?;
+    }
+    for (name, value) in [
+        ("q15-scale", align::Q15_SCALE),
+        ("q30-scale", align::Q30_SCALE),
+    ] {
+        frame(&mut h, name.as_bytes(), &value.to_le_bytes())?;
     }
     for (name, value) in [
         ("max-profiles", storage::MAX_PROFILES),
@@ -287,20 +301,20 @@ mod tests {
     }
 
     #[test]
-    fn v2_is_distinct_from_the_preserved_legacy_grid() {
+    fn v3_is_distinct_from_the_preserved_legacy_grid() {
         let current = try_decision_fingerprint().unwrap();
         assert_ne!(current.as_ref(), arm_grid_fingerprint());
         assert_eq!(current.as_ref().len(), 64);
     }
 
-    // First recorded on Fedora 44 x86_64 GNU with Rust 1.88.0. The legacy
+    // First recorded on Linux x86_64 GNU with Rust 1.88.0. The legacy
     // section contains native-size/libm results; cross-host checks are required.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     #[test]
-    fn v2_fingerprint_matches_the_recorded_reference() {
+    fn v3_fingerprint_matches_the_recorded_reference() {
         assert_eq!(
             try_decision_fingerprint().unwrap().as_ref(),
-            "ea3527ae667c0c42dde5e176b9cf090f25c77f3c032d4faa6c5a104b19c006cc"
+            "5628422cd390aa6f13baf9100aef14d5ea66a965defe0ee6f945d953fc37992b"
         );
     }
 

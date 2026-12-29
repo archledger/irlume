@@ -1012,6 +1012,21 @@ fn capture_concurrent_trial(
     Ok(())
 }
 
+/// Classify an optional post-primary capture or ROI settle operation under
+/// `SEQUENTIAL_IR_BUDGET`: `Error::DeadlineExpired` cleanly truncates optional
+/// work (`Ok(None)`) so completed captures are still written to disk, whereas
+/// all other camera errors propagate.
+fn classify_optional_burst_result<T>(
+    res: irlume_common::Result<T>,
+    context: &str,
+) -> Result<Option<T>, String> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(irlume_common::Error::DeadlineExpired) => Ok(None),
+        Err(other) => Err(format!("{context}: {other}")),
+    }
+}
+
 fn capture_sequential_trial(
     args: &CliArgs,
     out_dir: &Path,
@@ -1041,54 +1056,87 @@ fn capture_sequential_trial(
             .capture_with_stats()
             .map_err(|e| format!("sequential pre-settle IR capture failed: {e}"))?;
 
-        let maybe_bbox = match detector {
-            Some(det) => detect_ir_face_norm_bbox(det, &ir_pre_frame)?,
-            None => None,
-        };
         let mut post_capture: Option<(Frame, IrCaptureStats, Vec<IrCaptureStats>)> = None;
 
-        if let Some(norm_bbox) = maybe_bbox {
-            let outcome = ir_session.apply_face_roi(norm_bbox);
-            println!("roi_apply={outcome:?}");
-            if should_settle_after_roi_apply(outcome) {
-                if let Some(settle_deadline) =
-                    sequential_roi_settle_deadline(t_ir_open, Instant::now())
-                {
-                    let settle = ir_session
-                        .drain_for_roi_settle(settle_deadline)
-                        .map_err(|e| format!("sequential IR ROI settle drain failed: {e}"))?;
-                    println!(
-                        "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
-                        settle.ir_frames, settle.lit_frames, settle.rgb_frames
-                    );
+        // Check remaining sequential IR budget before running synchronous ROI
+        // detection (and again immediately after detection, before applying
+        // ROI) so a slow detector cannot leave the IR emitter on for extra
+        // control/settle/capture steps past SEQUENTIAL_IR_BUDGET.
+        if sequential_roi_settle_deadline(t_ir_open, Instant::now()).is_none() {
+            println!("roi_detect_budget_exhausted=true skipping_post_settle=true");
+        } else {
+            let maybe_bbox = match detector {
+                Some(det) => detect_ir_face_norm_bbox(det, &ir_pre_frame)?,
+                None => None,
+            };
 
-                    if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
-                        println!("roi_post_settle_budget_exhausted=true skipping_post_settle=true");
-                    } else {
-                        let (ir_post_frame, post_primary_stats) =
-                            ir_session.capture_with_stats().map_err(|e| {
-                                format!("sequential post-settle IR capture failed: {e}")
-                            })?;
-                        let mut extra_stats = Vec::new();
-                        for _ in 1..args.chained_bursts {
-                            if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
-                                break;
-                            }
-                            let (_frame, stats) = ir_session.capture_with_stats().map_err(|e| {
-                                format!("chained sequential post-settle IR capture failed: {e}")
-                            })?;
-                            extra_stats.push(stats);
-                        }
-                        post_capture = Some((ir_post_frame, post_primary_stats, extra_stats));
-                    }
+            if let Some(norm_bbox) = maybe_bbox {
+                if sequential_roi_settle_deadline(t_ir_open, Instant::now()).is_none() {
+                    println!("roi_post_detect_budget_exhausted=true skipping_post_settle=true");
                 } else {
-                    println!("roi_settle_budget_exhausted=true skipping_post_settle=true");
+                    let outcome = ir_session.apply_face_roi(norm_bbox);
+                    println!("roi_apply={outcome:?}");
+                    if should_settle_after_roi_apply(outcome) {
+                        if let Some(settle_deadline) =
+                            sequential_roi_settle_deadline(t_ir_open, Instant::now())
+                        {
+                            if let Some(settle) = classify_optional_burst_result(
+                                ir_session.drain_for_roi_settle(settle_deadline),
+                                "sequential IR ROI settle drain failed",
+                            )? {
+                                println!(
+                                    "roi_settle ir_frames={} lit_frames={} rgb_frames={}",
+                                    settle.ir_frames, settle.lit_frames, settle.rgb_frames
+                                );
+
+                                if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
+                                    println!(
+                                        "roi_post_settle_budget_exhausted=true skipping_post_settle=true"
+                                    );
+                                } else if let Some((ir_post_frame, post_primary_stats)) =
+                                    classify_optional_burst_result(
+                                        ir_session.capture_with_stats(),
+                                        "sequential post-settle IR capture failed",
+                                    )?
+                                {
+                                    let mut extra_stats = Vec::new();
+                                    for _ in 1..args.chained_bursts {
+                                        if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
+                                            break;
+                                        }
+                                        let Some((_frame, stats)) = classify_optional_burst_result(
+                                            ir_session.capture_with_stats(),
+                                            "chained sequential post-settle IR capture failed",
+                                        )?
+                                        else {
+                                            break;
+                                        };
+                                        extra_stats.push(stats);
+                                    }
+                                    post_capture =
+                                        Some((ir_post_frame, post_primary_stats, extra_stats));
+                                } else {
+                                    println!(
+                                        "roi_post_settle_deadline_expired=true skipping_post_settle=true"
+                                    );
+                                }
+                            } else {
+                                println!(
+                                    "roi_settle_deadline_expired=true skipping_post_settle=true"
+                                );
+                            }
+                        } else {
+                            println!("roi_settle_budget_exhausted=true skipping_post_settle=true");
+                        }
+                    } else {
+                        println!(
+                            "roi_applied=false roi_outcome={outcome:?} skipping_post_settle=true"
+                        );
+                    }
                 }
             } else {
-                println!("roi_applied=false roi_outcome={outcome:?} skipping_post_settle=true");
+                println!("roi_face_detected=false skipping_post_settle=true");
             }
-        } else {
-            println!("roi_face_detected=false skipping_post_settle=true");
         }
 
         // Tear down IR stream (and restore ROI via RAII) before any disk I/O so
@@ -1144,9 +1192,13 @@ fn capture_sequential_trial(
             if t_ir_open.elapsed() >= SEQUENTIAL_IR_BUDGET {
                 break;
             }
-            let (_frame, stats) = ir_session
-                .capture_with_stats()
-                .map_err(|e| format!("chained sequential IR capture failed: {e}"))?;
+            let Some((_frame, stats)) = classify_optional_burst_result(
+                ir_session.capture_with_stats(),
+                "chained sequential IR capture failed",
+            )?
+            else {
+                break;
+            };
             extra_stats.push(stats);
         }
         drop(ir_session);
@@ -2608,6 +2660,40 @@ mod tests {
         assert!(
             err.contains("disagrees with campaign mode"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn optional_burst_classifier_preserves_completed_captures_on_deadline_and_slow_detection_skips_roi(
+    ) {
+        assert_eq!(
+            classify_optional_burst_result::<u32>(Ok(42), "ctx"),
+            Ok(Some(42))
+        );
+        assert_eq!(
+            classify_optional_burst_result::<u32>(
+                Err(irlume_common::Error::DeadlineExpired),
+                "ctx"
+            ),
+            Ok(None),
+            "DeadlineExpired during optional chained/post-settle burst must truncate cleanly"
+        );
+        let hw_err = classify_optional_burst_result::<u32>(
+            Err(irlume_common::Error::Hardware("bus reset".into())),
+            "chained sequential IR capture failed",
+        )
+        .expect_err("non-deadline hardware errors must still propagate");
+        assert!(hw_err.contains("chained sequential IR capture failed"));
+        assert!(hw_err.contains("bus reset"));
+
+        // Simulated slow detection consuming the remaining sequential IR budget
+        // leaves no ROI settle headroom, causing post-detection ROI apply/settle
+        // and post-settle capture to be skipped before tearing down the session.
+        let t_open = Instant::now();
+        let after_slow_detect = t_open + SEQUENTIAL_IR_BUDGET;
+        assert!(
+            sequential_roi_settle_deadline(t_open, after_slow_detect).is_none(),
+            "slow detection past SEQUENTIAL_IR_BUDGET must skip ROI apply/settle/post-capture"
         );
     }
 }

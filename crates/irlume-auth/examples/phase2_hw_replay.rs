@@ -1033,28 +1033,43 @@ fn frame_mean_linear(pixels: &[u8], lut: Option<&InverseCrfLut>) -> Option<f64> 
 
 fn compute_scalar_active_residuals(
     seg: &[BurstFrameManifest],
+    seg_pixels: Option<&[Vec<u8>]>,
     lut: Option<&InverseCrfLut>,
 ) -> (Option<f64>, Option<f64>) {
     let mut deltas_cs = Vec::new();
     let mut deltas_unc = Vec::new();
     let mut e_ref: Option<f64> = None;
 
-    for pair in seg.windows(2) {
-        let a = &pair[0];
-        let b = &pair[1];
+    for i in 0..seg.len().saturating_sub(1) {
+        let a = &seg[i];
+        let b = &seg[i + 1];
         if a.illumination == b.illumination {
             continue;
         }
-        let (lit, dark) = if a.illumination == BurstIllumination::Lit {
-            (a, b)
+        let ((li, lit), (di, dark)) = if a.illumination == BurstIllumination::Lit {
+            ((i, a), (i + 1, b))
         } else {
-            (b, a)
+            ((i + 1, b), (i, a))
         };
-        if !lit.mean_luma.is_finite() || !dark.mean_luma.is_finite() {
+        let lit_lin = seg_pixels
+            .and_then(|ps| ps.get(li))
+            .and_then(|px| frame_mean_linear(px, lut))
+            .or_else(|| {
+                lit.mean_luma
+                    .is_finite()
+                    .then(|| linearize_luma_code(lit.mean_luma, lut))
+            });
+        let dark_lin = seg_pixels
+            .and_then(|ps| ps.get(di))
+            .and_then(|px| frame_mean_linear(px, lut))
+            .or_else(|| {
+                dark.mean_luma
+                    .is_finite()
+                    .then(|| linearize_luma_code(dark.mean_luma, lut))
+            });
+        let (Some(lit_lin), Some(dark_lin)) = (lit_lin, dark_lin) else {
             continue;
-        }
-        let lit_lin = linearize_luma_code(lit.mean_luma, lut);
-        let dark_lin = linearize_luma_code(dark.mean_luma, lut);
+        };
         deltas_unc.push(lit_lin - dark_lin);
         if let (Some(el), Some(ed)) = (
             capture_stats_exposure(lit.capture_stats),
@@ -1175,9 +1190,10 @@ fn compute_border_only_active_residual(
 }
 
 /// Evaluate raw-index `CaptureStats` lag cross-correlation (`HW-2`) with optional
-/// inverse-CRF linearization for active-signal residuals.
-fn evaluate_capture_stats_lag_with_lut(
+/// per-frame pixel buffers and inverse-CRF linearization for active-signal residuals.
+fn evaluate_capture_stats_lag_with_pixels(
     frames: &[BurstFrameManifest],
+    burst_pixels: Option<&[Vec<u8>]>,
     lut: Option<&InverseCrfLut>,
 ) -> CaptureStatsLagSummary {
     let segments = split_contiguous_segments(frames);
@@ -1214,6 +1230,7 @@ fn evaluate_capture_stats_lag_with_lut(
         return empty;
     };
 
+    let seg_pixels = burst_pixels.and_then(|ps| ps.get(best_range.clone()));
     let seg = &frames[best_range];
     let lit_frames: Vec<&BurstFrameManifest> = seg
         .iter()
@@ -1238,7 +1255,7 @@ fn evaluate_capture_stats_lag_with_lut(
     };
 
     let (active_residual_capture_stats, active_residual_uncompensated) =
-        compute_scalar_active_residuals(seg, lut);
+        compute_scalar_active_residuals(seg, seg_pixels, lut);
 
     if lit_frames.len() < 6 {
         return CaptureStatsLagSummary {
@@ -1342,8 +1359,16 @@ fn evaluate_capture_stats_lag_with_lut(
 }
 
 #[cfg(test)]
+fn evaluate_capture_stats_lag_with_lut(
+    frames: &[BurstFrameManifest],
+    lut: Option<&InverseCrfLut>,
+) -> CaptureStatsLagSummary {
+    evaluate_capture_stats_lag_with_pixels(frames, None, lut)
+}
+
+#[cfg(test)]
 fn evaluate_capture_stats_lag(frames: &[BurstFrameManifest]) -> CaptureStatsLagSummary {
-    evaluate_capture_stats_lag_with_lut(frames, None)
+    evaluate_capture_stats_lag_with_pixels(frames, None, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,6 +1454,19 @@ fn select_primary_stereo<'a>(
         StereoFrontendChoice::RgbMasterNgfEpipolar => ngf,
         StereoFrontendChoice::DualFaceMesh => dual,
         StereoFrontendChoice::SubThresholdBaseline => None,
+    }
+}
+
+fn select_primary_photometry<'a>(
+    mode: CaptureMode,
+    choice: StereoFrontendChoice,
+    phot_ngf: Option<&'a MeshPhotometryMetrics>,
+    phot_ir_native: Option<&'a MeshPhotometryMetrics>,
+) -> Option<&'a MeshPhotometryMetrics> {
+    if mode == CaptureMode::Concurrent && choice == StereoFrontendChoice::RgbMasterNgfEpipolar {
+        phot_ngf
+    } else {
+        phot_ir_native
     }
 }
 
@@ -2167,7 +2205,6 @@ struct TrialIntermediate {
     phot_ngf: Option<MeshPhotometryMetrics>,
     phot_homog: Option<MeshPhotometryMetrics>,
     bulk_eval: Option<BulkScaleEvaluation>,
-    led_offset_err_cm: Option<f64>,
     latency_rad_n3_ms: Option<f64>,
     latency_rad_n8_ms: Option<f64>,
     latency_phot_ms: Option<f64>,
@@ -2670,7 +2707,11 @@ fn evaluate_campaign_hw2(
             continue;
         }
         ae_sync_trials += 1;
-        let mut summary = evaluate_capture_stats_lag_with_lut(&trial.manifest.burst_frames, lut);
+        let mut summary = evaluate_capture_stats_lag_with_pixels(
+            &trial.manifest.burst_frames,
+            Some(&trial.burst_pixels),
+            lut,
+        );
         summary.active_residual_border_only = compute_border_only_active_residual(
             &trial.manifest.burst_frames,
             &trial.burst_pixels,
@@ -3531,7 +3572,6 @@ fn analyze_campaign(
             phot_ngf: None,
             phot_homog: None,
             bulk_eval: None,
-            led_offset_err_cm: None,
             latency_rad_n3_ms: if args.profile_latency {
                 None
             } else {
@@ -3628,15 +3668,8 @@ fn analyze_campaign(
     stereo_calib.enroll_baseline_dual = median_f64(&enroll_dual_sr);
 
     // Pass 3: Out-of-sample evaluation (stereo duel, concurrent Track 2.2 sampling variants,
-    // LED offset error, bulk scale, scoped moving-burst LK probe, and optional HW-6 latency).
+    // bulk scale, scoped moving-burst LK probe, and optional HW-6 latency).
     for (trial, it) in trials.iter().zip(intermediates.iter_mut()) {
-        if let (Some(anchor), Some(led)) = (
-            enroll_led_anchor,
-            it.phot_ir_native.as_ref().and_then(|p| p.led_pos_cm),
-        ) {
-            it.led_offset_err_cm = led_offset_err_cm(led, anchor);
-        }
-
         let iod_ir = it.ir_det.as_ref().map(|id| {
             f64::from(
                 (id.landmarks[1].0 - id.landmarks[0].0)
@@ -3670,9 +3703,9 @@ fn analyze_campaign(
             }
 
             // On concurrent rigs, also evaluate Track 2.2 under NgfRefinedVertices
-            // and HomographyPlusParallax side-by-side with IrNativeMesh.
+            // (using RGB pose only so the NGF pipeline has zero IR FaceMesh
+            // dependency) and HomographyPlusParallax side-by-side with IrNativeMesh.
             if trial.manifest.mode == CaptureMode::Concurrent {
-                let phot_pose = it.ir_pose.as_ref().or(it.rgb_pose.as_ref());
                 let eye_box = it
                     .ir_det
                     .as_ref()
@@ -3681,7 +3714,7 @@ fn analyze_campaign(
                     eye_union_box_ir: eye_box,
                     ..MeshPhotometryConfig::default()
                 };
-                if let (Some(r), Some(p)) = (it.rad.as_ref(), phot_pose) {
+                if let (Some(r), Some(p_rgb)) = (it.rad.as_ref(), it.rgb_pose.as_ref()) {
                     let ngf_pairs: Vec<(u16, (f32, f32))> = it
                         .ngf_matches
                         .iter()
@@ -3695,7 +3728,7 @@ fn analyze_campaign(
                         let t_phot_ngf = Instant::now();
                         it.phot_ngf = Some(evaluate_mesh_photometry(
                             r,
-                            p,
+                            p_rgb,
                             IrSamplingSource::NgfRefinedVertices(&ngf_pairs),
                             &phot_cfg,
                         ));
@@ -3703,6 +3736,9 @@ fn analyze_campaign(
                             it.latency_phot_ngf_ms = Some(t_phot_ngf.elapsed().as_secs_f64() * 1e3);
                         }
                     }
+                }
+                let phot_pose = it.ir_pose.as_ref().or(it.rgb_pose.as_ref());
+                if let (Some(r), Some(p)) = (it.rad.as_ref(), phot_pose) {
                     if let (Some(rm), Some(h_mat), Some(beta)) = (
                         it.rgb_mesh.as_deref(),
                         s_ngf.homography_rgb_to_ir.or(s_dual.homography_rgb_to_ir),
@@ -3824,15 +3860,15 @@ fn analyze_campaign(
                         ));
                     }));
                 }
-                if let (Some(rad), Some(pose)) = (
-                    it.rad.as_ref(),
-                    it.ir_pose.as_ref().or(it.rgb_pose.as_ref()),
-                ) {
+                if let Some(rad) = it.rad.as_ref() {
                     let cfg = MeshPhotometryConfig {
                         eye_union_box_ir: eye_union_box_from_5pt(&det.landmarks),
                         ..MeshPhotometryConfig::default()
                     };
-                    if let Some(im) = it.ir_mesh.as_deref() {
+                    if let (Some(pose), Some(im)) = (
+                        it.ir_pose.as_ref().or(it.rgb_pose.as_ref()),
+                        it.ir_mesh.as_deref(),
+                    ) {
                         it.latency_phot_ms = Some(measure_median_ms(|| {
                             let _ = std::hint::black_box(evaluate_mesh_photometry(
                                 rad,
@@ -3843,31 +3879,37 @@ fn analyze_campaign(
                         }));
                     }
                     // For Concurrent NGF total latency, time NgfRefinedVertices
-                    // photometry (uses RGB mesh + NGF matches, no IR FaceMesh).
-                    // For Sequential mode, primary photometry requires IrNativeMesh,
-                    // so include the IR FaceMesh inference once in latency_phot_ngf_ms
-                    // while Dual counts IR FaceMesh once inside latency_stereo_dual_ms.
+                    // photometry using RGB pose only (RGB mesh + NGF matches,
+                    // zero IR FaceMesh inference). For Sequential mode, primary
+                    // photometry requires IrNativeMesh, so include IR FaceMesh
+                    // inference once in latency_phot_ngf_ms while Dual counts
+                    // IR FaceMesh once inside latency_stereo_dual_ms.
                     if trial.manifest.mode == CaptureMode::Concurrent {
-                        let ngf_pairs: Vec<(u16, (f32, f32))> = it
-                            .ngf_matches
-                            .iter()
-                            .filter_map(|m| {
-                                let vid = m.vertex_id?;
-                                (m.ir_xy[0].is_finite() && m.ir_xy[1].is_finite())
-                                    .then_some((vid, (m.ir_xy[0] as f32, m.ir_xy[1] as f32)))
-                            })
-                            .collect();
-                        if !ngf_pairs.is_empty() {
-                            it.latency_phot_ngf_ms = Some(measure_median_ms(|| {
-                                let _ = std::hint::black_box(evaluate_mesh_photometry(
-                                    rad,
-                                    pose,
-                                    IrSamplingSource::NgfRefinedVertices(&ngf_pairs),
-                                    &cfg,
-                                ));
-                            }));
+                        if let Some(rgb_pose) = it.rgb_pose.as_ref() {
+                            let ngf_pairs: Vec<(u16, (f32, f32))> = it
+                                .ngf_matches
+                                .iter()
+                                .filter_map(|m| {
+                                    let vid = m.vertex_id?;
+                                    (m.ir_xy[0].is_finite() && m.ir_xy[1].is_finite())
+                                        .then_some((vid, (m.ir_xy[0] as f32, m.ir_xy[1] as f32)))
+                                })
+                                .collect();
+                            if !ngf_pairs.is_empty() {
+                                it.latency_phot_ngf_ms = Some(measure_median_ms(|| {
+                                    let _ = std::hint::black_box(evaluate_mesh_photometry(
+                                        rad,
+                                        rgb_pose,
+                                        IrSamplingSource::NgfRefinedVertices(&ngf_pairs),
+                                        &cfg,
+                                    ));
+                                }));
+                            }
                         }
-                    } else if let Some(im) = it.ir_mesh.as_deref() {
+                    } else if let (Some(pose), Some(im)) = (
+                        it.ir_pose.as_ref().or(it.rgb_pose.as_ref()),
+                        it.ir_mesh.as_deref(),
+                    ) {
                         let ir_rgb3 = grey_to_rgb3(&trial.ir_gate);
                         let ir_view = RgbView {
                             data: &ir_rgb3,
@@ -4162,6 +4204,21 @@ fn analyze_campaign(
     let mut roi_pre_bright: BTreeMap<u32, f32> = BTreeMap::new();
     let mut roi_post_bright: BTreeMap<u32, f32> = BTreeMap::new();
 
+    let enroll_leds_ngf: Vec<[f32; 2]> = trials
+        .iter()
+        .zip(intermediates.iter())
+        .filter(|(t, _)| t.manifest.stratum == Stratum::EnrollPool)
+        .filter_map(|(_, it)| it.phot_ngf.as_ref().and_then(|p| p.led_pos_cm))
+        .collect();
+    let enroll_led_anchor_ngf = compute_enroll_led_anchor(&enroll_leds_ngf);
+    let enroll_led_anchor_primary = if campaign.mode == CaptureMode::Concurrent
+        && hw5_selection == StereoFrontendChoice::RgbMasterNgfEpipolar
+    {
+        enroll_led_anchor_ngf
+    } else {
+        enroll_led_anchor
+    };
+
     for (trial, it) in trials.iter().zip(intermediates.iter()) {
         let m = &trial.manifest;
         let _dir_label = trial.trial_dir_name.as_str();
@@ -4186,11 +4243,24 @@ fn analyze_campaign(
             it.stereo_ngf.as_ref(),
             it.stereo_dual.as_ref(),
         );
+        let phot_primary = select_primary_photometry(
+            m.mode,
+            hw5_selection,
+            it.phot_ngf.as_ref(),
+            it.phot_ir_native.as_ref(),
+        );
+        let trial_led_offset_err_cm = match (
+            enroll_led_anchor_primary,
+            phot_primary.and_then(|p| p.led_pos_cm),
+        ) {
+            (Some(anchor), Some(led)) => led_offset_err_cm(led, anchor),
+            _ => None,
+        };
         let phase2_verdict = evaluate_phase2_verdict(
             m.mode,
             it.ir_det.is_some(),
             it.rad.as_ref(),
-            it.phot_ir_native.as_ref(),
+            phot_primary,
             stereo_primary,
             it.bulk_eval.as_ref(),
         );
@@ -4224,7 +4294,7 @@ fn analyze_campaign(
 
         if is_attack_stratum(m.stratum) {
             record_hw3_attack_verdict(&mut hw3_counts, m.stratum, phase2_verdict);
-            if let Some(dr2) = it.phot_ir_native.as_ref().and_then(|p| p.delta_r2_quad) {
+            if let Some(dr2) = phot_primary.and_then(|p| p.delta_r2_quad) {
                 attack_dr2.push(f64::from(dr2));
                 if m.stratum == Stratum::VinylFlat {
                     vinyl_flat_dr2.push(f64::from(dr2));
@@ -4263,10 +4333,10 @@ fn analyze_campaign(
                     hw4_noglasses_spoofs += 1;
                 }
             }
-            if let Some(err) = it.led_offset_err_cm {
+            if let Some(err) = trial_led_offset_err_cm {
                 hw4_led_errs.push(err);
             }
-            if let Some(dr2) = it.phot_ir_native.as_ref().and_then(|p| p.delta_r2_quad) {
+            if let Some(dr2) = phot_primary.and_then(|p| p.delta_r2_quad) {
                 bonafide_dr2.push(f64::from(dr2));
             }
             if m.stratum == Stratum::BonafideFrontal {
@@ -4483,7 +4553,7 @@ fn analyze_campaign(
                 .and_then(|p| p.abstain_reason.map(|a| mesh_abstain_str(a).to_string())),
             phot_ngf_delta_r2_quad: it.phot_ngf.as_ref().and_then(|p| p.delta_r2_quad),
             phot_homog_delta_r2_quad: it.phot_homog.as_ref().and_then(|p| p.delta_r2_quad),
-            led_offset_err_cm: it.led_offset_err_cm,
+            led_offset_err_cm: trial_led_offset_err_cm,
             cross_spec_rho_iqr: it.cross_spec.and_then(|c| c.rho_rel_skin_iqr),
             cross_spec_brow_contrast: it.cross_spec.and_then(|c| c.rho_rel_brow_contrast),
             stereo_ngf_matches: it.ngf_matches.len(),
@@ -7836,5 +7906,128 @@ mod tests {
             .expect("share-safe export with USER=alice must redact tag and pass audit");
         assert!(!jsonl.to_ascii_lowercase().contains("alice"));
         assert!(!md.to_ascii_lowercase().contains("alice"));
+    }
+
+    #[test]
+    fn hw2_linearizes_nonuniform_srgb_pixels_before_averaging_and_routes_ngf_photometry() {
+        // Spatially nonuniform equal-area sRGB frames: dark [0.0, 0.01], lit [0.0, 0.05]
+        // across exposures [0.25, 0.50, 1.00, 1.50, 2.00]. Linearizing pixels before
+        // averaging keeps the CaptureStats active residual well below 5%, whereas
+        // linearizing mean_luma inflates CV above 10%.
+        let srgb_lut =
+            InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0);
+        let exposures = [0.25_f64, 0.50, 1.00, 1.50, 2.00];
+        let mut frames = Vec::new();
+        let mut pixels = Vec::new();
+        let mut idx = 0usize;
+        for &e in &exposures {
+            for (illum, bright_lin) in [
+                (BurstIllumination::Lit, 0.05_f64),
+                (BurstIllumination::Dark, 0.01_f64),
+            ] {
+                let dark_code =
+                    encode_synthetic_u8(0.0, InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255)
+                        .round() as u8;
+                let bright_code = encode_synthetic_u8(
+                    e * bright_lin,
+                    InverseCrfModel::SrgbPiecewise,
+                    CodeRange::Full0To255,
+                )
+                .round() as u8;
+                let mut buf = vec![dark_code; 128];
+                buf.extend(std::iter::repeat_n(bright_code, 128));
+                let mean_luma = buf.iter().map(|&p| f64::from(p)).sum::<f64>() / (buf.len() as f64);
+                frames.push(BurstFrameManifest {
+                    index: idx,
+                    sub_burst_index: 0,
+                    file: format!("ir_burst/frame_{idx:02}.pgm"),
+                    illumination: illum,
+                    capture_stats: Some(CaptureStatsManifest {
+                        exposure_time_100ns: Some((e * 100_000.0).round() as u64),
+                        iso_speed: Some(100),
+                        sensor_framerate_num: Some(30),
+                        sensor_framerate_den: Some(1),
+                    }),
+                    timestamp_us: 10_000 + (idx as u64) * 33_333,
+                    clock: "Monotonic".to_string(),
+                    source: "EndOfFrame".to_string(),
+                    stream_epoch: 0,
+                    discontinuity: false,
+                    mean_luma,
+                    is_gate_frame: idx == 0,
+                });
+                pixels.push(buf);
+                idx += 1;
+            }
+        }
+
+        let (cv_px, _) = compute_scalar_active_residuals(&frames, Some(&pixels), Some(&srgb_lut));
+        let (cv_mean, _) = compute_scalar_active_residuals(&frames, None, Some(&srgb_lut));
+        let cv_px = cv_px.expect("pixel-linearized CaptureStats CV");
+        let cv_mean = cv_mean.expect("mean-first CaptureStats CV");
+        assert!(
+            cv_px < 0.02,
+            "pixel-first inverse-CRF linearization must stay < 2% CV, got {cv_px}"
+        );
+        assert!(
+            cv_mean > 0.08,
+            "mean-first linearization on nonuniform sRGB should exceed 8% CV, got {cv_mean}"
+        );
+
+        // Verify select_primary_photometry aligns verdict/AUC photometry with the
+        // selected stereo front-end and capture mode.
+        let mk_phot = |dr2: f32| MeshPhotometryMetrics {
+            valid_vertices: 100,
+            forehead_count: 20,
+            nose_bridge_count: 15,
+            nasal_left_count: 15,
+            nasal_right_count: 15,
+            cheek_left_count: 18,
+            cheek_right_count: 17,
+            nasal_parallax_uncompensated: false,
+            flat_active_field: false,
+            led_pos_cm: Some([1.0, 2.0]),
+            flux_phi: Some(1.0),
+            pedestal_frac: Some(0.01),
+            r2_3d: Some(0.85),
+            r2_2d_lin: Some(0.20),
+            r2_2d_quad: Some(0.85 - dr2),
+            delta_r2_lin: Some(0.65),
+            delta_r2_quad: Some(dr2),
+            huber_loss_ratio_quad_over_3d: Some(1.5),
+            shared_huber_delta: Some(0.01),
+            nasal_err_ratio_2d_over_3d: Some(1.4),
+            i3d_corr: Some(0.7),
+            abstain_reason: None,
+        };
+        let p_ngf = mk_phot(0.31);
+        let p_nat = mk_phot(0.77);
+        assert_eq!(
+            select_primary_photometry(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                Some(&p_ngf),
+                Some(&p_nat),
+            )
+            .and_then(|p| p.delta_r2_quad),
+            Some(0.31)
+        );
+        for (mode, choice) in [
+            (CaptureMode::Concurrent, StereoFrontendChoice::DualFaceMesh),
+            (
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::SubThresholdBaseline,
+            ),
+            (
+                CaptureMode::Sequential,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+            ),
+        ] {
+            assert_eq!(
+                select_primary_photometry(mode, choice, Some(&p_ngf), Some(&p_nat))
+                    .and_then(|p| p.delta_r2_quad),
+                Some(0.77)
+            );
+        }
     }
 }

@@ -89,8 +89,8 @@ separation.
 ## At-scale control: LFW, 13,233 images, 5,749 identities
 
 Same degenerate mode (warp route), every LFW crop scored
-(`flxc_lfw_score.py`, per-frame CSV in
-[`2026-08-21-flxc-lfw-scores.csv`](2026-08-21-flxc-lfw-scores.csv); the mn3
+(`flxc_lfw_score.py`, raw per-frame `2026-08-21-flxc-lfw-scores.csv` later
+pruned from Git, summary stats below; the mn3
 evaluation used this corpus as its sanity control, so the precedent is
 standing):
 

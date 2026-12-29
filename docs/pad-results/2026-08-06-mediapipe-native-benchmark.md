@@ -124,7 +124,9 @@ over the Kaggle LFW dataset (`jessicali9530/lfw-dataset`, deep-funneled
 `2026-08-06-lfw-corpus.sha256`. The harnesses ran in their external-corpus
 mode: every frame still verified against the manifest, agreement bounds
 still enforced, only the stage-3 count pins replaced by the manifest total.
-Per-frame evidence in the three `2026-08-06-lfw-*.csv` files.
+Per-frame evidence was originally recorded in the three
+`2026-08-06-lfw-*.csv` files and `2026-08-06-lfw-corpus.sha256` (later pruned
+from Git; summary metrics are recorded below).
 
 - **Short-range parity got stronger, not weaker**: 13,233/13,233 frames,
   mean IoU 1.000000, minimum 0.999999, max score delta 5.364e-7, zero

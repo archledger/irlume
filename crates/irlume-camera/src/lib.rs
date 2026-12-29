@@ -877,6 +877,12 @@ fn phase2_shadow_telemetry_enabled() -> bool {
         .unwrap_or(false)
 }
 
+fn phase4_shadow_telemetry_enabled() -> bool {
+    std::env::var("IRLUME_PHASE4_SHADOW_TELEMETRY")
+        .map(|v| irlume_common::config::truthy(&v))
+        .unwrap_or(false)
+}
+
 fn adjacent_dark_partner_index(
     frames: &[Vec<u8>],
     means: &[f64],
@@ -17119,7 +17125,9 @@ impl IrSession<'_> {
         let dbglog_on = irlume_common::dbglog::on();
         let subtract = irlume_common::settings::ir_ambient_subtract_enabled();
         let phase2_shadow = phase2_shadow_telemetry_enabled();
-        let retain_phase2_burst = should_retain_phase2_burst(dbglog_on, subtract, phase2_shadow);
+        let phase4_shadow = phase4_shadow_telemetry_enabled();
+        let retain_phase2_burst =
+            should_retain_phase2_burst(dbglog_on, subtract, phase2_shadow || phase4_shadow);
         let retain_raw_snapshot = dbglog_on || retain_phase2_burst;
         let (raw_pixel, raw_stride, needs_raw_burst, raw_plane_cap) = raw_burst_snapshot_layout(
             retain_raw_snapshot,
@@ -24912,6 +24920,37 @@ mod tests {
                     phase2_shadow_telemetry_enabled(),
                     "{val:?} must enable shadow telemetry"
                 );
+            }
+            {
+                let _g2 = testenv::EnvGuard::unset("IRLUME_PHASE2_SHADOW_TELEMETRY");
+                let _g4 = testenv::EnvGuard::unset("IRLUME_PHASE4_SHADOW_TELEMETRY");
+                assert!(!phase4_shadow_telemetry_enabled());
+                assert!(!should_retain_phase2_burst(
+                    false,
+                    false,
+                    phase2_shadow_telemetry_enabled() || phase4_shadow_telemetry_enabled()
+                ));
+            }
+            for val in ["", "0", "false", "no", "off", "random"] {
+                let _g2 = testenv::EnvGuard::unset("IRLUME_PHASE2_SHADOW_TELEMETRY");
+                let _g4 = testenv::EnvGuard::set("IRLUME_PHASE4_SHADOW_TELEMETRY", val);
+                assert!(
+                    !phase4_shadow_telemetry_enabled(),
+                    "phase4 {val:?} must stay disabled"
+                );
+            }
+            for val in ["1", "true", "TRUE", "yes", " on "] {
+                let _g2 = testenv::EnvGuard::unset("IRLUME_PHASE2_SHADOW_TELEMETRY");
+                let _g4 = testenv::EnvGuard::set("IRLUME_PHASE4_SHADOW_TELEMETRY", val);
+                assert!(
+                    phase4_shadow_telemetry_enabled(),
+                    "phase4 {val:?} must enable paired IR artifact retention"
+                );
+                assert!(should_retain_phase2_burst(
+                    false,
+                    false,
+                    phase2_shadow_telemetry_enabled() || phase4_shadow_telemetry_enabled()
+                ));
             }
         }
 

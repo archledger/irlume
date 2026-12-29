@@ -2419,7 +2419,7 @@ fn sample_bilinear_vec2_f32(
     (gx.is_finite() && gy.is_finite()).then_some([gx, gy])
 }
 
-fn compute_sobel_roi_f32(
+pub(crate) fn compute_sobel_roi_f32(
     img: &[f32],
     in_valid: &[bool],
     w: usize,
@@ -2514,7 +2514,7 @@ fn compute_sobel_strided_f32(
     (grad, out_valid, mags_sq)
 }
 
-fn p90_value_from_sq_f32(mags_sq: &mut [f32]) -> f64 {
+pub(crate) fn p90_value_from_sq_f32(mags_sq: &mut [f32]) -> f64 {
     if mags_sq.is_empty() {
         return 0.0;
     }
@@ -2523,7 +2523,7 @@ fn p90_value_from_sq_f32(mags_sq: &mut [f32]) -> f64 {
     f64::from((*val).max(0.0)).sqrt()
 }
 
-fn normalize_ngf_f32(grad: &[[f32; 2]], valid: &[bool], eta: f64) -> Vec<[f32; 2]> {
+pub(crate) fn normalize_ngf_f32(grad: &[[f32; 2]], valid: &[bool], eta: f64) -> Vec<[f32; 2]> {
     let eta_sq = (eta * eta) as f32;
     grad.iter()
         .zip(valid)

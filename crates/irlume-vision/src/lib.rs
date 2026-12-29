@@ -38,6 +38,7 @@ pub mod stereo;
 pub mod swap_guards;
 #[cfg(feature = "tflite")]
 pub mod tflite;
+pub mod tier2_photometry;
 #[cfg(any(feature = "onnx", feature = "tflite"))]
 pub(crate) mod trusted_lib;
 

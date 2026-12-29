@@ -201,11 +201,11 @@ pub(crate) const OFIQ_FACE_OVAL: [usize; 36] = [
     148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
 ];
 /// 16-vertex MediaPipe image-left eye contour loop.
-const OFIQ_LEFT_EYE: [usize; 16] = [
+pub(crate) const OFIQ_LEFT_EYE: [usize; 16] = [
     33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
 ];
 /// 16-vertex MediaPipe image-right eye contour loop.
-const OFIQ_RIGHT_EYE: [usize; 16] = [
+pub(crate) const OFIQ_RIGHT_EYE: [usize; 16] = [
     362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398,
 ];
 /// 20-vertex MediaPipe inner-lip contour loop.

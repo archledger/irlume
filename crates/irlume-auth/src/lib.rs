@@ -17,6 +17,7 @@ mod account_selection;
 mod camera_diagnostics;
 pub use camera_diagnostics::{camera_diagnostics, camera_diagnostics_with_options};
 mod split_runtime;
+pub mod tier2_shadow;
 
 /// Current-thread assessment fixtures for downstream tests; absent by default.
 #[cfg(feature = "test-support")]

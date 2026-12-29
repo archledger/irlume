@@ -253,7 +253,10 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
     }
     let data_off = read_le_u32(bytes, 10)? as usize;
     let dib_size = read_le_u32(bytes, 14)? as usize;
-    if dib_size < 40 || 14usize.saturating_add(dib_size) > bytes.len() {
+    let header_end = 14usize
+        .checked_add(dib_size)
+        .ok_or("BMP header size overflow")?;
+    if dib_size < 40 || header_end > bytes.len() {
         return Err(format!("unsupported BMP DIB header size {dib_size}"));
     }
     let raw_w = read_le_i32(bytes, 18)?;
@@ -267,14 +270,14 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
     let top_down = raw_h < 0;
     let w = usize::try_from(raw_w).map_err(|_| "BMP width overflow".to_string())?;
     let h = usize::try_from(raw_h.unsigned_abs()).map_err(|_| "BMP height overflow".to_string())?;
+    let width_u32 = u32::try_from(w).map_err(|_| "BMP width u32 overflow".to_string())?;
+    let height_u32 = u32::try_from(h).map_err(|_| "BMP height u32 overflow".to_string())?;
     let npix = w.checked_mul(h).ok_or("BMP pixel count overflow")?;
-    let mut rgb = vec![0u8; npix.checked_mul(3).ok_or("BMP RGB size overflow")?];
+    let rgb_len = npix.checked_mul(3).ok_or("BMP RGB size overflow")?;
 
-    match bpp {
+    let mut rgb = match bpp {
         8 => {
-            let pal_start = 14usize
-                .checked_add(dib_size)
-                .ok_or("BMP palette start overflow")?;
+            let pal_start = header_end;
             let pal_raw = read_le_u32(bytes, 46)? as usize;
             let pal_entries = if pal_raw == 0 { 256 } else { pal_raw.min(256) };
             let pal_end = pal_start
@@ -292,6 +295,7 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 8-bit payload truncated".to_string());
             }
+            let mut buf = vec![0u8; rgb_len];
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src_start = data_off + row * row_stride;
@@ -303,38 +307,49 @@ fn decode_bmp(bytes: &[u8]) -> Result<LoadedImage, String> {
                     }
                     let po = pal_start + idx * 4;
                     let pi = (dst_y * w + x) * 3;
-                    rgb[pi] = bytes[po + 2];
-                    rgb[pi + 1] = bytes[po + 1];
-                    rgb[pi + 2] = bytes[po];
+                    buf[pi] = bytes[po + 2];
+                    buf[pi + 1] = bytes[po + 1];
+                    buf[pi + 2] = bytes[po];
                 }
             }
+            buf
         }
         24 => {
+            if data_off < header_end {
+                return Err("BMP 24-bit data offset precedes DIB header".to_string());
+            }
             let row_bytes = w.checked_mul(3).ok_or("BMP row bytes overflow")?;
             let row_stride = row_bytes.checked_add(3).ok_or("BMP row stride overflow")? & !3;
             let need = row_stride.checked_mul(h).ok_or("BMP stride overflow")?;
             if data_off.checked_add(need).is_none_or(|e| e > bytes.len()) {
                 return Err("BMP 24-bit payload truncated".to_string());
             }
+            let mut buf = vec![0u8; rgb_len];
             for row in 0..h {
                 let dst_y = if top_down { row } else { h - 1 - row };
                 let src_start = data_off + row * row_stride;
                 let src = &bytes[src_start..src_start + row_bytes];
                 for x in 0..w {
                     let pi = (dst_y * w + x) * 3;
-                    rgb[pi] = src[x * 3 + 2];
-                    rgb[pi + 1] = src[x * 3 + 1];
-                    rgb[pi + 2] = src[x * 3];
+                    buf[pi] = src[x * 3 + 2];
+                    buf[pi + 1] = src[x * 3 + 1];
+                    buf[pi + 2] = src[x * 3];
                 }
             }
+            buf
         }
         other => return Err(format!("unsupported BMP bit depth {other}")),
+    };
+
+    // Ensure buffer matches validated geometry length.
+    if rgb.len() != rgb_len {
+        rgb.truncate(rgb_len);
     }
 
     Ok(LoadedImage {
         rgb,
-        width: u32::try_from(w).map_err(|_| "BMP width u32 overflow".to_string())?,
-        height: u32::try_from(h).map_err(|_| "BMP height u32 overflow".to_string())?,
+        width: width_u32,
+        height: height_u32,
     })
 }
 
@@ -385,7 +400,7 @@ fn parse_p6_at(data: &[u8], start_pos: usize) -> Result<(LoadedImage, usize), St
         .ok_or("missing maxval")?
         .parse()
         .map_err(|e| format!("bad P6 maxval: {e}"))?;
-    if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
+    if w == 0 || h == 0 || maxval != 255 {
         return Err("invalid P6 dimensions or maxval".to_string());
     }
     let need = usize::try_from(w)
@@ -429,7 +444,13 @@ fn load_image_single(path: &Path) -> Result<LoadedImage, String> {
         ));
     }
     parse_p6_at(&out.stdout, 0)
-        .map(|(img, _)| img)
+        .and_then(|(img, end)| {
+            if out.stdout[end..].iter().all(u8::is_ascii_whitespace) {
+                Ok(img)
+            } else {
+                Err("trailing non-whitespace bytes after P6 payload".to_string())
+            }
+        })
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -474,7 +495,10 @@ fn load_images_chunked(paths: &[PathBuf], chunk_size: usize) -> Vec<Result<Loade
                         }
                     }
                 }
-                if ok && parsed.len() == chunk.len() {
+                if ok
+                    && parsed.len() == chunk.len()
+                    && out.stdout[pos..].iter().all(u8::is_ascii_whitespace)
+                {
                     for ((idx, _), img) in chunk.iter().zip(parsed.into_iter()) {
                         results[*idx] = Some(Ok(img));
                     }
@@ -592,6 +616,9 @@ fn parse_wflw_line(line: &str) -> Result<WflwRecord, String> {
     let by0 = parse_f64(197)? as f32;
     let bx1 = parse_f64(198)? as f32;
     let by1 = parse_f64(199)? as f32;
+    if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()) {
+        return Err("WFLW gt_bbox overflowed f32".to_string());
+    }
     if !(bx1 > bx0 && by1 > by0) {
         return Err("degenerate WFLW gt_bbox".to_string());
     }
@@ -1527,13 +1554,17 @@ struct UnifiedRgbFixture {
     torn_rgb: Vec<u8>,
 }
 
-fn build_unified_live_rgb_fixture() -> Result<UnifiedRgbFixture, String> {
-    let width = 320u32;
-    let height = 240u32;
+fn build_unified_live_rgb_fixture(width: u32, height: u32) -> Result<UnifiedRgbFixture, String> {
     let w = width as usize;
     let h = height as usize;
     let pose = make_pose(0.0, 0.0, 45.0);
-    let (lm, bbox) = build_synthetic_landmarks(width, height, &pose, TIER2_MESH_N_IRIS, 0.30, 7.0)?;
+    let r_iris = if width >= 640 && height >= 480 {
+        9.0
+    } else {
+        7.0
+    };
+    let (lm, bbox) =
+        build_synthetic_landmarks(width, height, &pose, TIER2_MESH_N_IRIS, 0.30, r_iris)?;
 
     let rho_skin = 0.45_f64;
     let e_amb = 0.30_f64;
@@ -2246,7 +2277,7 @@ fn run_gate_5_1_safety_fsm(_cli: &Cli) -> Result<Value, String> {
     let backwards_start_ok = sched_edge.begin_run(1_020, SplitPolarity::PosXFirst, 100)
         == Err(SafetyRejection::NonMonotonicStartTime);
 
-    let fx = build_unified_live_rgb_fixture()?;
+    let fx = build_unified_live_rgb_fixture(320, 240)?;
     let eval_cfg = Tier2EvaluationConfig {
         policy: Tier2SafetyPolicy {
             enabled: true,
@@ -2793,6 +2824,7 @@ fn run_gate_5_2_clr(
         && dark_mst10_abstain_snr == trials_per_bin
         && dark_overall_false_spoof_rate <= 0.02
         && eq_overall_false_spoof_rate <= 0.02
+        && (cfg!(debug_assertions) || eq_max_bin_false_spoof_rate <= 0.02)
         && bright_abstain_ok
         && ae_pump_ok;
 
@@ -3514,6 +3546,7 @@ fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value
 
     let mut print_total = 0usize;
     let mut print_sd_spoof_flat = 0usize;
+    let mut print_sd_spoof_no_cornea = 0usize;
     let mut print_sd_dir_amb_abstain = 0usize;
     let mut print_sd_other_abstain = 0usize;
     let mut print_sd_false_live = 0usize;
@@ -3796,16 +3829,20 @@ fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value
         print_total += 1;
         match sd_rep.status {
             SpecDiffStatus::SpoofFlatDiffuse => print_sd_spoof_flat += 1,
+            SpecDiffStatus::SpoofNoCornealCompactness => print_sd_spoof_no_cornea += 1,
             SpecDiffStatus::Abstain(PhotometryCueAbstain::DirectionalAmbientUnsupported) => {
                 print_sd_dir_amb_abstain += 1;
-                if clr_rep.status == ClrStatus::SpoofPlanarOrCylinder {
+                if matches!(
+                    clr_rep.status,
+                    ClrStatus::SpoofPlanarOrCylinder | ClrStatus::SpoofGlossyMirrorStep
+                ) {
                     print_dir_amb_clr_spoof += 1;
                 } else if clr_rep.status == ClrStatus::LiveConsistent {
                     print_dir_amb_clr_false_live += 1;
                 }
             }
             SpecDiffStatus::LiveConsistent => print_sd_false_live += 1,
-            SpecDiffStatus::SpoofNoCornealCompactness | SpecDiffStatus::Abstain(_) => {
+            SpecDiffStatus::Abstain(_) => {
                 print_sd_other_abstain += 1;
             }
         }
@@ -3840,6 +3877,7 @@ fn eval_fairface_specdiff_real(composites: &[RealFaceComposite]) -> Result<Value
         "raw_fairface_224_bg_unavailable_rate": raw_224_unavail_rate,
         "printed_fairface_total": print_total,
         "specdiff_spoof_flat_diffuse": print_sd_spoof_flat,
+        "specdiff_spoof_no_corneal_compactness": print_sd_spoof_no_cornea,
         "specdiff_directional_ambient_abstain": print_sd_dir_amb_abstain,
         "specdiff_directional_ambient_frac": print_sd_dir_amb_abstain as f64 / print_total.max(1) as f64,
         "specdiff_other_abstain": print_sd_other_abstain,
@@ -3920,6 +3958,7 @@ fn eval_oulu_npu_fullframe_specdiff(
     let mut bg_available = 0usize;
     let mut bg_gain_err_abs = Vec::new();
     let mut flat_spoof = 0usize;
+    let mut corneal_spoof = 0usize;
     let mut dir_amb_abstain = 0usize;
     let mut other_abstain = 0usize;
     let mut false_live = 0usize;
@@ -3996,11 +4035,12 @@ fn eval_oulu_npu_fullframe_specdiff(
             }
             match rep.status {
                 SpecDiffStatus::SpoofFlatDiffuse => flat_spoof += 1,
+                SpecDiffStatus::SpoofNoCornealCompactness => corneal_spoof += 1,
                 SpecDiffStatus::Abstain(PhotometryCueAbstain::DirectionalAmbientUnsupported) => {
                     dir_amb_abstain += 1;
                 }
                 SpecDiffStatus::LiveConsistent => false_live += 1,
-                SpecDiffStatus::SpoofNoCornealCompactness | SpecDiffStatus::Abstain(_) => {
+                SpecDiffStatus::Abstain(_) => {
                     other_abstain += 1;
                 }
             }
@@ -4019,6 +4059,7 @@ fn eval_oulu_npu_fullframe_specdiff(
         "bg_available_rate": bg_avail_rate,
         "bg_gain_rescue_median_abs_err": json_opt(err_med),
         "flat_spoof": flat_spoof,
+        "corneal_spoof": corneal_spoof,
         "dir_amb_abstain": dir_amb_abstain,
         "other_abstain": other_abstain,
         "false_live": false_live,
@@ -4674,7 +4715,7 @@ fn eval_wflw_real(
     } else if cli.quick {
         25
     } else {
-        cli.max_samples / 4
+        (cli.max_samples / 4).max(1)
     };
 
     let mut normal_idx = Vec::new();
@@ -5136,6 +5177,7 @@ fn eval_cbsr_nir_real(
     let ng_eyes_total = ng_eyes_valid + ng_eyes_glare + ng_eyes_other_abstain;
     let pass = ng_eyes_valid > 0
         && g_total > 0
+        && g_glare_triggered_eyes > 0
         && g_glare_abstained_eyes == g_glare_triggered_eyes
         && (ng_eyes_valid as f64 / ng_eyes_total.max(1) as f64) >= 0.70;
 
@@ -5275,7 +5317,9 @@ fn eval_oulu_casia_nir_real(
         );
     }
 
-    let pass = total_evaluated_frames > 0 && total_small_abstained == total_small_open_eyes;
+    let pass = total_evaluated_frames > 0
+        && total_small_open_eyes > 0
+        && total_small_abstained == total_small_open_eyes;
 
     Ok(json!({
         "frames_sampled_total": total_evaluated_frames,
@@ -5295,67 +5339,189 @@ fn eval_oulu_casia_nir_real(
 // Gate 5.5: Combiner, Hygiene, PAM Isolation & Release-Mode CPU Latency
 // ---------------------------------------------------------------------------
 
-/// Counts standalone Rust `unsafe` keyword tokens outside comments (`//`, `/* */`)
-/// and double-quoted string literals.
-fn count_unsafe_code_keywords(src: &str) -> usize {
+/// Strips Rust comments (`//`, nested `/* */`), normal/byte/c string literals,
+/// raw string literals (`r#"..."#`, `br#"..."#`, `cr#"..."#`), and char/byte-char
+/// literals (`'"'`, `b'"'`, `'\''`) while preserving lifetimes (`'a`) and line breaks.
+fn strip_rust_comments_and_literals(src: &str) -> String {
     let bytes = src.as_bytes();
     let n = bytes.len();
+    let mut cleaned = String::with_capacity(n);
     let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_line_comment = false;
-    let mut in_string = false;
-    let mut count = 0usize;
-
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
 
     while i < n {
         let b = bytes[i];
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < n && b == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
-            } else {
-                if b == b'"' {
-                    in_string = false;
-                }
-                i += 1;
-            }
-            continue;
-        }
+        // 1. Line comments `// ...`
         if i + 1 < n && b == b'/' && bytes[i + 1] == b'/' {
-            in_line_comment = true;
             i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < n {
+                cleaned.push('\n');
+                i += 1;
+            }
             continue;
         }
+        // 2. Nested block comments `/* ... */`
         if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
+            let mut depth = 1usize;
             i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            cleaned.push(' ');
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
+
+        let prev_non_ident = i == 0 || !is_ident(bytes[i - 1]);
+
+        // 3. Raw strings: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if prev_non_ident {
+            let prefix_len = if b == b'r' {
+                1usize
+            } else if i + 1 < n && (b == b'b' || b == b'c') && bytes[i + 1] == b'r' {
+                2usize
+            } else {
+                0usize
+            };
+            if prefix_len > 0 {
+                let mut j = i + prefix_len;
+                let mut hashes = 0usize;
+                while j < n && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < n {
+                        if bytes[i] == b'"' {
+                            let mut matched = 0usize;
+                            while matched < hashes && i + 1 + matched < n {
+                                if bytes[i + 1 + matched] == b'#' {
+                                    matched += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if matched == hashes {
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        if bytes[i] == b'\n' {
+                            cleaned.push('\n');
+                        }
+                        i += 1;
+                    }
+                    cleaned.push(' ');
+                    continue;
+                }
+            }
+        }
+
+        // 4. Normal / byte / c double-quoted strings: `"..."`, `b"..."`, `c"..."`
+        let str_open_len = if b == b'"' {
+            1usize
+        } else if prev_non_ident && i + 1 < n && (b == b'b' || b == b'c') && bytes[i + 1] == b'"' {
+            2usize
+        } else {
+            0usize
+        };
+        if str_open_len > 0 {
+            i += str_open_len;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        cleaned.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            cleaned.push(' ');
             continue;
         }
-        if i + 6 <= n && &bytes[i..i + 6] == b"unsafe" {
+
+        // 5. Byte char literal: `b'...'`
+        if prev_non_ident && i + 1 < n && b == b'b' && bytes[i + 1] == b'\'' {
+            i += 2;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            cleaned.push(' ');
+            continue;
+        }
+
+        // 6. Char literal `'...'` (distinct from lifetimes `'a`, `'static`)
+        if b == b'\'' && i + 1 < n {
+            if bytes[i + 1] == b'\\' && i + 2 < n {
+                let mut j = i + 3;
+                while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'\'' {
+                    i = j + 1;
+                    cleaned.push(' ');
+                    continue;
+                }
+            } else if let Some(ch) = src[i + 1..].chars().next() {
+                if ch != '\'' && ch != '\n' && ch != '\r' {
+                    let close = i + 1 + ch.len_utf8();
+                    if close < n && bytes[close] == b'\'' {
+                        i = close + 1;
+                        cleaned.push(' ');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+    cleaned
+}
+
+/// Counts standalone Rust `unsafe` keyword tokens outside comments, strings,
+/// raw strings, and char/byte-char literals.
+fn count_unsafe_code_keywords(src: &str) -> usize {
+    let cleaned = strip_rust_comments_and_literals(src);
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i + 6 <= n {
+        if &bytes[i..i + 6] == b"unsafe" {
             let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
             let next_ok = i + 6 == n || !is_ident(bytes[i + 6]);
             if prev_ok && next_ok {
@@ -5369,7 +5535,7 @@ fn count_unsafe_code_keywords(src: &str) -> usize {
     count
 }
 
-/// Strips comments and string literals from production Rust code before `#[cfg(test)]`.
+/// Strips comments and string/char literals from production Rust code before `#[cfg(test)]`.
 fn strip_prod_comments_and_strings(src: &str) -> String {
     let mut prod_end = src.len();
     let mut offset = 0usize;
@@ -5380,77 +5546,22 @@ fn strip_prod_comments_and_strings(src: &str) -> String {
         }
         offset += line.len();
     }
-    let prod = &src[..prod_end];
-    let mut cleaned = String::with_capacity(prod.len());
-    let bytes = prod.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_line_comment = false;
-    let mut in_string = false;
-
-    while i < n {
-        let b = bytes[i];
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-                cleaned.push('\n');
-            }
-            i += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < n && b == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if b == b'\\' && i + 1 < n {
-                i += 2;
-            } else {
-                if b == b'"' {
-                    in_string = false;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < n && b == b'/' && bytes[i + 1] == b'/' {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        cleaned.push(char::from(b));
-        i += 1;
-    }
-    cleaned
+    strip_rust_comments_and_literals(&src[..prod_end])
 }
 
-/// Counts occurrences of forbidden non-test tokens (`.unwrap(`, `.expect(`, `panic!(`, `#[allow(`)
-/// in production code before `#[cfg(test)]`, outside comments and string literals.
+/// Counts occurrences of forbidden non-test tokens (`.unwrap(`, `.expect(`, `panic!(`,
+/// `todo!(`, `unimplemented!(`, `#[allow(`, `#![allow(`, `#[expect(`) in production
+/// code before `#[cfg(test)]`, outside comments and string/char literals.
 fn count_prod_forbidden_patterns(src: &str) -> usize {
     let cleaned = strip_prod_comments_and_strings(src);
     cleaned.matches(".unwrap(").count()
         + cleaned.matches(".expect(").count()
         + cleaned.matches("panic!(").count()
+        + cleaned.matches("todo!(").count()
+        + cleaned.matches("unimplemented!(").count()
         + cleaned.matches("#[allow(").count()
+        + cleaned.matches("#![allow(").count()
+        + cleaned.matches("#[expect(").count()
 }
 
 fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
@@ -5813,9 +5924,9 @@ fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
     }
     let adr0008_ok = adr0008_violations == 0 && max_line_bytes < 384;
 
-    // 4. Release-mode CPU latency benchmark: BOTH per-frame incremental (< 3.0 ms) AND
-    //    full-challenge sequence (< 5.0 ms).
-    let fx = build_unified_live_rgb_fixture()?;
+    // 4. Release-mode CPU latency benchmark at full 640x480 RGB (14 frames) + 640x480 NIR
+    //    (11 frames): BOTH per-frame incremental (< 3.0 ms) AND full-challenge (< 5.0 ms).
+    let fx = build_unified_live_rgb_fixture(640, 480)?;
     let iris_pair = validate_iris_geometry(&fx.landmarks, fx.width, fx.height)
         .map_err(|e| format!("bench iris invalid: {e:?}"))?;
     let onset_ms = 1_100u64;
@@ -5833,7 +5944,7 @@ fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
             } else {
                 ((off - 150) as f64 / 700.0).clamp(0.0, 1.0)
             };
-            let d = 6.0 - 1.7 * u;
+            let d = 7.6 - 2.2 * u;
             let buf = render_nir_eye_frame(
                 &iris_pair,
                 &NirRenderParams {
@@ -6204,6 +6315,10 @@ fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
         },
         "cpu_latency_ms": {
             "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "frame_width": fx.width,
+            "frame_height": fx.height,
+            "rgb_frames": rgb_timeline.len(),
+            "nir_frames": nir_frames.len(),
             "warmup_iters": n_warmup,
             "measured_iters": n_meas,
             "bench_verdict_live_corroborated": bench_verdict_live,
@@ -6335,19 +6450,25 @@ where
             }
             "--max-per-group" => {
                 let raw = args.next().ok_or("--max-per-group requires an integer")?;
-                max_per_group_opt = Some(
-                    raw.as_ref()
-                        .parse::<usize>()
-                        .map_err(|e| format!("invalid --max-per-group '{}': {e}", raw.as_ref()))?,
-                );
+                let n = raw
+                    .as_ref()
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-per-group '{}': {e}", raw.as_ref()))?;
+                if n == 0 {
+                    return Err("--max-per-group must be >= 1".to_string());
+                }
+                max_per_group_opt = Some(n);
             }
             "--max-samples" => {
                 let raw = args.next().ok_or("--max-samples requires an integer")?;
-                max_samples_opt = Some(
-                    raw.as_ref()
-                        .parse::<usize>()
-                        .map_err(|e| format!("invalid --max-samples '{}': {e}", raw.as_ref()))?,
-                );
+                let n = raw
+                    .as_ref()
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-samples '{}': {e}", raw.as_ref()))?;
+                if n == 0 {
+                    return Err("--max-samples must be >= 1".to_string());
+                }
+                max_samples_opt = Some(n);
             }
             "--json" => {
                 let v = args.next().ok_or("--json requires a path")?;
@@ -6355,10 +6476,14 @@ where
             }
             "--seed" => {
                 let raw = args.next().ok_or("--seed requires an integer")?;
-                seed = raw
-                    .as_ref()
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --seed '{}': {e}", raw.as_ref()))?;
+                let s = raw.as_ref();
+                seed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|e| format!("invalid hex --seed '{s}': {e}"))?
+                } else {
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --seed '{s}': {e}"))?
+                };
             }
             other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
@@ -6702,9 +6827,21 @@ mod tests {
         assert_eq!(f.max_samples, usize::MAX);
         assert_eq!(f.seed, 77);
 
+        let hex_lo = parse_args_from(["--seed", "0x5a00202612280001"])
+            .expect("hex seed")
+            .expect("not help");
+        assert_eq!(hex_lo.seed, 0x5a00_2026_1228_0001);
+        let hex_hi = parse_args_from(["--seed", "0XdeadBEEF"])
+            .expect("hex upper seed")
+            .expect("not help");
+        assert_eq!(hex_hi.seed, 0xdead_beef);
+
         assert!(parse_args_from(["--help"]).expect("help").is_none());
         assert!(parse_args_from(["--quick", "--full"]).is_err());
         assert!(parse_args_from(["--gate", "5.9"]).is_err());
+        assert!(parse_args_from(["--max-per-group", "0"]).is_err());
+        assert!(parse_args_from(["--max-samples", "0"]).is_err());
+        assert!(parse_args_from(["--seed", "0xZZZ"]).is_err());
         assert!(parse_args_from(["--unknown-flag"]).is_err());
     }
 
@@ -6740,6 +6877,23 @@ mod tests {
         let mut bad_bpp = build_test_bmp(4, 2, 24, false);
         bad_bpp[28..30].copy_from_slice(&16u16.to_le_bytes());
         assert!(decode_bmp(&bad_bpp).is_err());
+
+        // Crafted 54-byte header claiming 100,000 x 100,000 must fail before any RGB allocation.
+        let mut huge_hdr = vec![0u8; 54];
+        huge_hdr[0] = b'B';
+        huge_hdr[1] = b'M';
+        huge_hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+        huge_hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+        huge_hdr[18..22].copy_from_slice(&100_000i32.to_le_bytes());
+        huge_hdr[22..26].copy_from_slice(&100_000i32.to_le_bytes());
+        huge_hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+        huge_hdr[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(decode_bmp(&huge_hdr).is_err());
+
+        // 24-bit BMP with data_off = 0 (preceding DIB header) must fail even with ample bytes.
+        let mut bad_off = build_test_bmp(4, 2, 24, false);
+        bad_off[10..14].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_bmp(&bad_off).is_err());
     }
 
     #[test]
@@ -6767,6 +6921,9 @@ mod tests {
         let mut bad_nan = tokens.clone();
         bad_nan[192] = "NaN".to_string();
         assert!(parse_wflw_line(&bad_nan.join(" ")).is_err());
+        let mut bad_f32_overflow = tokens.clone();
+        bad_f32_overflow[198] = "1e300".to_string();
+        assert!(parse_wflw_line(&bad_f32_overflow.join(" ")).is_err());
         let mut bad_flag = tokens;
         bad_flag[202] = "2".to_string();
         assert!(parse_wflw_line(&bad_flag.join(" ")).is_err());
@@ -6808,6 +6965,8 @@ mod tests {
         assert!(log_audit["max_line_bytes"].as_u64().unwrap_or(999) < 384);
 
         let lat = &report["gates"]["gate_5_5_combiner_hygiene_latency"]["cpu_latency_ms"];
+        assert_eq!(lat["frame_width"].as_u64(), Some(640));
+        assert_eq!(lat["frame_height"].as_u64(), Some(480));
         let pf_p50 = lat["per_frame_median_ms"].as_f64().unwrap_or(f64::NAN);
         let pf_p95 = lat["per_frame_p95_ms"].as_f64().unwrap_or(f64::NAN);
         let fc_p50 = lat["full_challenge_median_ms"].as_f64().unwrap_or(f64::NAN);
@@ -6836,24 +6995,38 @@ mod tests {
         let failing_report = json!({ "all_pass": false });
         assert_eq!(exit_code_for_report(&failing_report), ExitCode::from(2));
 
-        let clean = r#"
+        let clean = r###"
             // unsafe { comment } .unwrap() panic!("nope") #[allow(all)]
             /* unsafe fn x() {} */
             let s = "unsafe .expect(\"x\")";
-            fn safe_unsafe_helper() {}
+            let q = '"';
+            let bq = b'"';
+            let sq = '\'';
+            let raw = r#"unsafe .unwrap() todo!() #[expect(dead_code)]"#;
+            let braw = br#"panic!("x") unimplemented!() #![allow(unused)]"#;
+            fn safe_unsafe_helper<'a>(x: &'a str) -> &'a str { x }
             #[cfg(test)]
             mod tests {
                 fn t() { Some(1).unwrap(); }
             }
-        "#;
+        "###;
         assert_eq!(count_unsafe_code_keywords(clean), 0);
         assert_eq!(count_prod_forbidden_patterns(clean), 0);
 
-        let dirty = r#"
+        let dirty = r###"
+            #![allow(clippy::all)]
             #[allow(dead_code)]
-            unsafe fn bad() { Some(1).unwrap(); panic!("boom"); }
-        "#;
+            #[expect(unused)]
+            let q = '"';
+            unsafe fn bad() {
+                Some(1).unwrap();
+                Some(2).expect("x");
+                panic!("boom");
+                todo!("later");
+                unimplemented!();
+            }
+        "###;
         assert_eq!(count_unsafe_code_keywords(dirty), 1);
-        assert_eq!(count_prod_forbidden_patterns(dirty), 3);
+        assert_eq!(count_prod_forbidden_patterns(dirty), 8);
     }
 }

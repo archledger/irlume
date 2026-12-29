@@ -124,8 +124,5 @@ fn pinned_mesh_reaches_c_api_without_rewriting() {
 #[test]
 #[ignore = "requires packaged TFLite, pinned full-range model, and a C compiler"]
 fn pinned_full_range_reaches_c_api_without_rewriting() {
-    real_runtime_buffer_check(
-        "IRLUME_TFLITE_TEST_MODEL",
-        crate::blaze_full::FULL_RANGE_BLAZE_SHA256,
-    );
+    real_runtime_buffer_check("IRLUME_TFLITE_TEST_MODEL", super::FULL_RANGE_BLAZE_SHA256);
 }

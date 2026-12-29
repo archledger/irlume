@@ -6,8 +6,7 @@
 //! Commercially-clean, GPL-3.0-compatible bill of materials (all permissive):
 //!   * Detection:   YuNet  (MIT)      `face_detection_yunet_2023mar.onnx`
 //!     bbox + 5 landmarks; runs at the fixed 640x640 letterbox (INPUT_SIZE in
-//!     detect.rs); see the `mp_latency_bench` example in `irlume-auth` for
-//!     current numbers.
+//!     detect.rs).
 //!   * Recognition: AuraFace (Apache) `glintr100.onnx`, ResNet100/ArcFace,
 //!     512-D embedding, 112x112 input, standard 5-point alignment.
 //!
@@ -18,8 +17,6 @@
 //! are non-commercial, which CONFLICTS with GPL's downstream-commercial freedom.
 
 pub mod align;
-#[cfg(feature = "tflite")]
-pub mod blaze_full;
 pub mod detect;
 pub mod forensics;
 pub mod light;

@@ -702,16 +702,6 @@ impl Enrollment {
             .count()
     }
 
-    /// Retired migration, retained as a no-op for source compatibility.
-    ///
-    /// Old releases shipped raw and adapted IR before tags existed (ADR-0004).
-    /// Neither the live pipeline nor the vector dimension proves which one
-    /// produced an untagged scan. Never invent that provenance: preserve all
-    /// data and return zero. Fresh enrollment captures carry an explicit tag.
-    pub fn retag_untagged_ir(&mut self, _space: &str, _dim: usize) -> usize {
-        0
-    }
-
     /// Per-user floor on the IR center/edge brightness ratio for the
     /// anti-screen/photo gate: 75% of the weakest ratio this user enrolled with.
     /// Needs ≥2 IR scans. RATIO ONLY; the former per-user IR *brightness* floor
@@ -3622,30 +3612,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         std::env::remove_var("IRLUME_STATE_DIR");
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn unknown_ir_retag_preserves_all_scan_data_in_every_live_space() {
-        let mut enr = Enrollment::new("u");
-        enr.profiles.push(FaceProfile {
-            name: "p".into(),
-            ir_calib: None,
-            ir_calibs: Default::default(),
-            scans: vec![
-                scan_in_space("legacy", 4, None),
-                scan_in_space("tagged", 4, Some("raw")),
-                scan_in_space("adapter", 4, Some("adapter:old")),
-                scan_in_space("old-dimension", 2, None),
-            ],
-            ir_calibs_v2: Default::default(),
-        });
-        let before = serde_json::to_value(&enr).unwrap();
-        for space in ["adapter:new", IR_RAW_SPACE] {
-            for dim in [2, 4, 512] {
-                assert_eq!(enr.retag_untagged_ir(space, dim), 0);
-                assert_eq!(serde_json::to_value(&enr).unwrap(), before);
-            }
-        }
     }
 
     #[test]

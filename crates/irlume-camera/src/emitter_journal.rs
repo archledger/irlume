@@ -261,14 +261,6 @@ pub(crate) fn trace(event: &str) {
     }
 }
 
-/// Only referenced by a mutation-test variant that reinstates the serde default
-/// this type deliberately does not have. Never used in production.
-#[cfg(test)]
-#[allow(dead_code)]
-fn schema_version_one() -> u32 {
-    1
-}
-
 /// Where journal records live. One file per camera, under the state root.
 ///
 /// A directory rather than a single file because a machine can have more than

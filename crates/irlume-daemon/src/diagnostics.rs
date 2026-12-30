@@ -10,7 +10,7 @@ use irlume_common::diagnostics::{
     TraceWarning, UnavailableReason, CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION,
     MAX_HISTORY_MS, MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION,
     V3_TRACE_SCHEMA_VERSION, V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION,
-    V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION,
+    V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION, V8_TRACE_SCHEMA_VERSION,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -448,6 +448,7 @@ impl DiagnosticState {
                 | V5_TRACE_SCHEMA_VERSION
                 | V6_TRACE_SCHEMA_VERSION
                 | V7_TRACE_SCHEMA_VERSION
+                | V8_TRACE_SCHEMA_VERSION
                 | CURRENT_TRACE_SCHEMA_VERSION
         ) {
             return Err(TraceSubscribeError::UnsupportedSchema);
@@ -2987,5 +2988,58 @@ mod tests {
                 .events_truncated_by_cap(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn schema_9_speculative_identity_delivers_to_v9_and_omits_for_v8_without_drop_or_seq_drift() {
+        use irlume_common::diagnostics::{SpeculativeIdentityOutcome, TraceStage};
+        let stage_ev = TraceEventKind::StageTiming {
+            stage: TraceStage::SpeculativeIdentityInference,
+            elapsed_us: 20_000,
+        };
+        let consumed_ev = TraceEventKind::SpeculativeIdentity {
+            outcome: SpeculativeIdentityOutcome::Consumed,
+        };
+
+        // Schema 9 delivers both in monotonic sequence order.
+        let state9 = DiagnosticState::default();
+        let sub9 = state9
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op9 = state9.begin(OperationClass::Authentication);
+        op9.emit_trace(stage_ev.clone());
+        op9.emit_trace(consumed_ev.clone());
+        let mut records9: Vec<_> = sub9.receiver.try_iter().collect();
+        records9.extend(sub9.finish(CategoricalOutcome::Completed));
+        assert!(records9
+            .iter()
+            .all(|r| r.trace_schema == CURRENT_TRACE_SCHEMA_VERSION));
+        assert_eq!(records9[1].event, stage_ev);
+        assert_eq!(records9[2].event, consumed_ev);
+        assert!(records9[1].monotonic_us <= records9[2].monotonic_us);
+        assert_eq!(records9[0].sequence, 0);
+        assert_eq!(records9[1].sequence, 1);
+        assert_eq!(records9[2].sequence, 2);
+        assert_eq!(records9[3].sequence, 3);
+
+        // Schema 8 omits both before backpressure: zero drops, sequence stays contiguous.
+        let state8 = DiagnosticState::default();
+        let sub8 = state8
+            .subscribe_trace_with_capacity(0, 60_000, Some(V8_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op8 = state8.begin(OperationClass::Authentication);
+        op8.emit_trace(stage_ev.clone());
+        op8.emit_trace(consumed_ev.clone());
+        let mut records8: Vec<_> = sub8.receiver.try_iter().collect();
+        records8.extend(sub8.finish(CategoricalOutcome::Completed));
+        assert!(records8
+            .iter()
+            .all(|r| r.trace_schema == V8_TRACE_SCHEMA_VERSION));
+        assert!(!records8
+            .iter()
+            .any(|r| matches!(r.event, TraceEventKind::EventsDropped { .. })));
+        assert_eq!(records8.len(), 2);
+        assert_eq!(records8[0].sequence, 0);
+        assert_eq!(records8[1].sequence, 1);
     }
 }

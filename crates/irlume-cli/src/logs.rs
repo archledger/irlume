@@ -39,19 +39,264 @@ fn debug_state_at(dropin: &Path) -> Option<bool> {
     dropin.try_exists().ok()
 }
 
+/// Effective debug-logging state observed from the running daemon via
+/// `Response::Health { debug_logging_active, .. }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DaemonDebugObservation {
+    /// Running daemon confirmed `dbglog::on() == true`.
+    Active,
+    /// Running daemon confirmed `dbglog::on() == false`.
+    Inactive,
+    /// No daemon is listening (`NotFound` / `ConnectionRefused`).
+    NotRunning,
+    /// Daemon answered `Health`, but predates `debug_logging_active`.
+    OlderDaemon,
+    /// Socket connection was refused with `PermissionDenied` (`EACCES`).
+    AccessDenied,
+    /// Daemon reply did not establish runtime state (starting, timeout, or error).
+    Unobserved,
+}
+
+/// Classify a `Request::Health` response into the daemon's effective debug state.
+pub(crate) fn classify_daemon_debug(
+    reply: &std::io::Result<irlume_common::Response>,
+) -> DaemonDebugObservation {
+    match reply {
+        Ok(irlume_common::Response::Health {
+            debug_logging_active: Some(true),
+            ..
+        }) => DaemonDebugObservation::Active,
+        Ok(irlume_common::Response::Health {
+            debug_logging_active: Some(false),
+            ..
+        }) => DaemonDebugObservation::Inactive,
+        Ok(irlume_common::Response::Health {
+            debug_logging_active: None,
+            ..
+        }) => DaemonDebugObservation::OlderDaemon,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            DaemonDebugObservation::AccessDenied
+        }
+        Err(error) if irlume_common::client::proves_daemon_absent(error) => {
+            DaemonDebugObservation::NotRunning
+        }
+        _ => DaemonDebugObservation::Unobserved,
+    }
+}
+
+/// Query the daemon's effective debug-logging state over the configured socket
+/// (matching `doctor` and `status`).
+///
+/// Connecting to `/run/irlume.sock` on a socket-activated host where
+/// `irlumed.socket` is listening can activate `irlumed.service` rather than
+/// spawning `systemctl` (which `logs debug status` never runs), while still
+/// detecting running older daemons that predate the passive backend-status
+/// endpoint and remaining read-only with respect to unit files and drop-ins.
+pub(crate) fn observe_daemon_debug() -> DaemonDebugObservation {
+    classify_daemon_debug(&irlume_common::client::request_poll(
+        &irlume_common::Request::Health,
+    ))
+}
+
 /// What doctor and `irlume status` say when the drop-in cannot be checked.
 pub(crate) const DEBUG_UNKNOWN_DETAIL: &str = "this user cannot read \
-    /etc/systemd/system/irlumed.service.d; `sudo irlume doctor` tells whether the daemon logs \
-    exact scores and liveness measurements to the system journal";
+    /etc/systemd/system/irlumed.service.d; `sudo irlume doctor` tells whether a persistent \
+    drop-in is present and whether the daemon logs exact scores and liveness measurements to \
+    the system journal";
 
 /// What doctor and `irlume status` say while the drop-in is active.
 pub(crate) const DEBUG_ACTIVE_DETAIL: &str = "the daemon logs exact scores and liveness \
     measurements to the system journal until `sudo irlume logs debug off`; the drop-in \
     survives reboots";
 
+/// Doctor's `debug-tracing` assessment combining the managed drop-in file and
+/// the running daemon's observed effective state. Warnings stay visible until
+/// both the drop-in and the running daemon are confirmed off.
+pub(crate) fn assess_debug_tracing(
+    dropin: Option<bool>,
+    daemon: DaemonDebugObservation,
+) -> (crate::doctor_report::State, Option<String>) {
+    use crate::doctor_report::State;
+    match (dropin, daemon) {
+        (Some(true), DaemonDebugObservation::Active) => (
+            State::Warn,
+            Some(format!(
+                "managed drop-in present and running daemon has debug tracing active; {DEBUG_ACTIVE_DETAIL}"
+            )),
+        ),
+        (Some(true), DaemonDebugObservation::Inactive) => (
+            State::Warn,
+            Some(
+                "managed drop-in present (survives reboots and enables debug tracing on the next \
+                 daemon start), although the running daemon currently reports debug tracing \
+                 inactive; remove with `sudo irlume logs debug off`"
+                    .to_owned(),
+            ),
+        ),
+        (Some(true), DaemonDebugObservation::NotRunning) => (
+            State::Warn,
+            Some(format!(
+                "managed drop-in present (daemon not running; activates on next start); {DEBUG_ACTIVE_DETAIL}"
+            )),
+        ),
+        (
+            Some(true),
+            DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => (
+            State::Warn,
+            Some(format!(
+                "managed drop-in present (running daemon debug state unobserved); {DEBUG_ACTIVE_DETAIL}"
+            )),
+        ),
+        (Some(false), DaemonDebugObservation::Active) => (
+            State::Warn,
+            Some(
+                "managed drop-in is absent, but the running daemon still has debug tracing active \
+                 (for example, a restart did not complete after removal or another environment \
+                 override sets IRLUME_LOG=debug); exact scores and liveness measurements are \
+                 logged until restarted without it (`sudo irlume logs debug off`)"
+                    .to_owned(),
+            ),
+        ),
+        (Some(false), DaemonDebugObservation::Inactive | DaemonDebugObservation::NotRunning) => {
+            (State::Pass, None)
+        }
+        (Some(false), DaemonDebugObservation::OlderDaemon) => (
+            State::Unknown,
+            Some(
+                "managed drop-in is absent, but this older daemon does not report its effective \
+                 debug-tracing state; runtime tracing is unconfirmed"
+                    .to_owned(),
+            ),
+        ),
+        (Some(false), DaemonDebugObservation::AccessDenied) => (
+            State::Unknown,
+            Some(
+                "managed drop-in is absent, but socket access was denied so the running daemon's \
+                 effective debug-tracing state could not be observed"
+                    .to_owned(),
+            ),
+        ),
+        (Some(false), DaemonDebugObservation::Unobserved) => (
+            State::Unknown,
+            Some(
+                "managed drop-in is absent, but the running daemon's effective debug-tracing \
+                 state could not be observed"
+                    .to_owned(),
+            ),
+        ),
+        (None, DaemonDebugObservation::Active) => (
+            State::Warn,
+            Some(format!(
+                "managed drop-in directory is unreadable, and the running daemon currently has \
+                 debug tracing active; {DEBUG_ACTIVE_DETAIL}"
+            )),
+        ),
+        (None, DaemonDebugObservation::Inactive) => (
+            State::Unknown,
+            Some(
+                "running daemon currently reports debug tracing inactive, but this user cannot \
+                 read /etc/systemd/system/irlumed.service.d; `sudo irlume doctor` checks whether \
+                 a persistent drop-in is present"
+                    .to_owned(),
+            ),
+        ),
+        (
+            None,
+            DaemonDebugObservation::NotRunning
+            | DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => (State::Unknown, Some(DEBUG_UNKNOWN_DETAIL.to_owned())),
+    }
+}
+
+/// Human `irlume status` line for debug tracing, or `None` only when both the
+/// managed drop-in and the running daemon are confirmed off (or daemon stopped).
+pub(crate) fn status_debug_tracing_line(
+    dropin: Option<bool>,
+    daemon: DaemonDebugObservation,
+) -> Option<String> {
+    const WARN: &str = "\u{26a0}";
+    match (dropin, daemon) {
+        (Some(false), DaemonDebugObservation::Inactive | DaemonDebugObservation::NotRunning) => {
+            None
+        }
+        (Some(true), DaemonDebugObservation::Active) => Some(format!(
+            "ON (running daemon active; managed drop-in present) {WARN} ({DEBUG_ACTIVE_DETAIL})"
+        )),
+        (Some(true), DaemonDebugObservation::Inactive) => Some(format!(
+            "ON on next start (managed drop-in present; running daemon inactive) {WARN} (remove with `sudo irlume logs debug off`)"
+        )),
+        (Some(true), DaemonDebugObservation::NotRunning) => Some(format!(
+            "ON (managed drop-in present; daemon not running) {WARN} ({DEBUG_ACTIVE_DETAIL})"
+        )),
+        (
+            Some(true),
+            DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => Some(format!(
+            "ON (managed drop-in present; running daemon state unknown) {WARN} ({DEBUG_ACTIVE_DETAIL})"
+        )),
+        (Some(false), DaemonDebugObservation::Active) => Some(format!(
+            "ON (running daemon active; managed drop-in absent) {WARN} (restart needed or alternate IRLUME_LOG=debug override active; run `sudo irlume logs debug off`)"
+        )),
+        (Some(false), DaemonDebugObservation::OlderDaemon) => Some(format!(
+            "unknown (managed drop-in absent; older daemon does not report effective debug state) {WARN}"
+        )),
+        (Some(false), DaemonDebugObservation::AccessDenied) => Some(format!(
+            "unknown (managed drop-in absent; socket access denied) {WARN}"
+        )),
+        (Some(false), DaemonDebugObservation::Unobserved) => Some(format!(
+            "unknown (managed drop-in absent; running daemon state unobserved) {WARN}"
+        )),
+        (None, DaemonDebugObservation::Active) => Some(format!(
+            "ON (running daemon active; managed drop-in unreadable) {WARN} ({DEBUG_ACTIVE_DETAIL})"
+        )),
+        (None, DaemonDebugObservation::Inactive) => Some(format!(
+            "unknown (running daemon inactive; managed drop-in unreadable) {WARN} ({DEBUG_UNKNOWN_DETAIL})"
+        )),
+        (
+            None,
+            DaemonDebugObservation::NotRunning
+            | DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => Some(format!("unknown {WARN} ({DEBUG_UNKNOWN_DETAIL})")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DebugAction {
+    Status,
+    On,
+    Off,
+}
+
+fn parse_debug_action(args: &[String]) -> Result<DebugAction, String> {
+    match args {
+        [] => Ok(DebugAction::Status),
+        [action] => match action.as_str() {
+            "status" => Ok(DebugAction::Status),
+            "on" => Ok(DebugAction::On),
+            "off" => Ok(DebugAction::Off),
+            other => Err(format!(
+                "[logs] unknown: 'debug {other}' (use: debug [status|on|off])"
+            )),
+        },
+        [first, rest @ ..] => Err(format!(
+            "[logs] unexpected extra argument(s) for 'debug {first}': '{}' (use: debug [status|on|off])",
+            rest.join(" ")
+        )),
+    }
+}
+
 pub fn run(sub: Option<&str>, args: &[String]) -> ExitCode {
     match sub {
-        Some("debug") => debug(args.get(2).map(String::as_str)),
+        Some("debug") => debug_args(args.get(2..).unwrap_or(&[])),
         _ => view(&args[1..]),
     }
 }
@@ -207,28 +452,141 @@ fn failure_hint(argv: &[String]) -> Option<String> {
     Some(since_hint(&argv[pos + 1]))
 }
 
-fn debug(action: Option<&str>) -> ExitCode {
-    match action {
-        None | Some("status") => {
-            let on = match debug_state() {
-                Some(on) => on,
-                None => {
-                    println!("[logs] daemon diagnostic tracing: unknown");
-                    println!("[logs] cannot inspect the tracing drop-in; check with: sudo irlume logs debug status");
-                    return ExitCode::FAILURE;
-                }
-            };
-            println!(
-                "[logs] daemon diagnostic tracing: {}",
-                if on { "ON (drop-in present)" } else { "off" }
-            );
-            println!(
-                "[logs] toggle: sudo irlume logs debug {}",
-                if on { "off" } else { "on" }
-            );
-            ExitCode::SUCCESS
+fn format_debug_status(
+    dropin: Option<bool>,
+    daemon: DaemonDebugObservation,
+) -> (Vec<String>, ExitCode) {
+    let summary = match (dropin, daemon) {
+        (Some(true), DaemonDebugObservation::Active) => {
+            "ON (drop-in present); running daemon active"
         }
-        Some("on") => {
+        (Some(true), DaemonDebugObservation::Inactive) => {
+            "ON (drop-in present); running daemon currently inactive (activates on next start)"
+        }
+        (Some(true), DaemonDebugObservation::NotRunning) => {
+            "ON (drop-in present); daemon not running (activates on next start)"
+        }
+        (
+            Some(true),
+            DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => "ON (drop-in present); running daemon state unknown",
+        (Some(false), DaemonDebugObservation::Active) => {
+            "ON (running daemon active; managed drop-in absent)"
+        }
+        (Some(false), DaemonDebugObservation::Inactive) => {
+            "off (managed drop-in absent; running daemon confirmed inactive)"
+        }
+        (Some(false), DaemonDebugObservation::NotRunning) => {
+            "off (managed drop-in absent; daemon not running)"
+        }
+        (Some(false), DaemonDebugObservation::OlderDaemon) => {
+            "unknown (managed drop-in absent; older daemon does not report effective state)"
+        }
+        (Some(false), DaemonDebugObservation::AccessDenied) => {
+            "unknown (managed drop-in absent; socket access denied)"
+        }
+        (Some(false), DaemonDebugObservation::Unobserved) => {
+            "unknown (managed drop-in absent; running daemon state unobserved)"
+        }
+        (None, DaemonDebugObservation::Active) => {
+            "ON (running daemon active; managed drop-in unreadable)"
+        }
+        (None, DaemonDebugObservation::Inactive) => {
+            "unknown (running daemon inactive; managed drop-in unreadable)"
+        }
+        (
+            None,
+            DaemonDebugObservation::NotRunning
+            | DaemonDebugObservation::OlderDaemon
+            | DaemonDebugObservation::AccessDenied
+            | DaemonDebugObservation::Unobserved,
+        ) => "unknown (managed drop-in unreadable; running daemon state not confirmed)",
+    };
+    let dropin_line = match dropin {
+        Some(true) => format!("[logs] managed drop-in ({DROPIN}): present"),
+        Some(false) => format!("[logs] managed drop-in ({DROPIN}): absent"),
+        None => format!(
+            "[logs] managed drop-in ({DROPIN}): unreadable (check with: sudo irlume logs debug status)"
+        ),
+    };
+    let daemon_line = match daemon {
+        DaemonDebugObservation::Active => {
+            "[logs] running daemon effective state: active (IRLUME_LOG=debug)"
+        }
+        DaemonDebugObservation::Inactive => "[logs] running daemon effective state: inactive",
+        DaemonDebugObservation::NotRunning => {
+            "[logs] running daemon effective state: daemon not running"
+        }
+        DaemonDebugObservation::OlderDaemon => {
+            "[logs] running daemon effective state: unknown (older daemon does not report effective debug state)"
+        }
+        DaemonDebugObservation::AccessDenied => {
+            "[logs] running daemon effective state: unknown (socket access denied)"
+        }
+        DaemonDebugObservation::Unobserved => {
+            "[logs] running daemon effective state: unknown (daemon did not report health)"
+        }
+    };
+    let mut lines = vec![
+        format!("[logs] daemon diagnostic tracing: {summary}"),
+        dropin_line,
+        daemon_line.to_owned(),
+        "[logs] note: current status reflects this observation only and does not certify what earlier journal entries contain".to_owned(),
+    ];
+    match (dropin, daemon) {
+        (Some(false), DaemonDebugObservation::Inactive | DaemonDebugObservation::NotRunning) => {
+            lines.push("[logs] toggle: sudo irlume logs debug on".to_owned());
+        }
+        (Some(false), DaemonDebugObservation::Active) => {
+            lines.push(
+                "[logs] warning: the managed drop-in is absent, so a failed restart or another unit/environment override is keeping IRLUME_LOG=debug active; run `sudo irlume logs debug off` and check `systemctl cat irlumed`".to_owned(),
+            );
+        }
+        (Some(true), _) | (None, DaemonDebugObservation::Active) => {
+            lines.push("[logs] toggle: sudo irlume logs debug off".to_owned());
+        }
+        (Some(false), _) => {
+            lines.push(
+                "[logs] warning: effective runtime tracing is not confirmed off; verify daemon access or run `sudo irlume logs debug off`".to_owned(),
+            );
+        }
+        (None, _) => {
+            lines.push(
+                "[logs] cannot inspect the tracing drop-in; check with: sudo irlume logs debug status".to_owned(),
+            );
+        }
+    }
+    let code = if dropin.is_none() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    (lines, code)
+}
+
+fn debug_args(args: &[String]) -> ExitCode {
+    let action = match parse_debug_action(args) {
+        Ok(action) => action,
+        Err(msg) => {
+            // 2, not 1: this is a usage error, the convention the rest of the CLI
+            // follows (and that `logs`'s own option handler a few lines above
+            // already returns). FAILURE here told a script the command had run
+            // and failed, when it had not run at all.
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    match action {
+        DebugAction::Status => {
+            let (lines, code) = format_debug_status(debug_state(), observe_daemon_debug());
+            for line in lines {
+                println!("{line}");
+            }
+            code
+        }
+        DebugAction::On => {
             if !is_root() {
                 eprintln!("[logs] needs root: sudo irlume logs debug on");
                 return ExitCode::FAILURE;
@@ -259,7 +617,7 @@ fn debug(action: Option<&str>) -> ExitCode {
             println!("[logs] watch live with:  irlume logs -f    ·   turn off with:  sudo irlume logs debug off");
             ExitCode::SUCCESS
         }
-        Some("off") => {
+        DebugAction::Off => {
             if !is_root() {
                 eprintln!("[logs] needs root: sudo irlume logs debug off");
                 return ExitCode::FAILURE;
@@ -283,16 +641,8 @@ fn debug(action: Option<&str>) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            println!("[logs] tracing off");
+            println!("[logs] managed tracing drop-in removed and irlumed restarted; run `irlume logs debug status` to verify effective runtime tracing");
             ExitCode::SUCCESS
-        }
-        Some(other) => {
-            // 2, not 1: this is a usage error, the convention the rest of the CLI
-            // follows (and that `logs`'s own option handler a few lines above
-            // already returns). FAILURE here told a script the command had run
-            // and failed, when it had not run at all.
-            eprintln!("[logs] unknown: 'debug {other}' (use: debug [on|off])");
-            ExitCode::from(2)
         }
     }
 }
@@ -772,5 +1122,158 @@ mod tests {
             Ok(std::path::PathBuf::from("/usr/bin/systemctl")),
         )
         .expect("already-absent drop-in remains idempotent");
+    }
+
+    #[test]
+    fn parse_debug_action_rejects_extra_or_contradictory_arguments() {
+        assert_eq!(parse_debug_action(&[]), Ok(DebugAction::Status));
+        assert_eq!(
+            parse_debug_action(&opts(&["status"])),
+            Ok(DebugAction::Status)
+        );
+        assert_eq!(parse_debug_action(&opts(&["on"])), Ok(DebugAction::On));
+        assert_eq!(parse_debug_action(&opts(&["off"])), Ok(DebugAction::Off));
+
+        for bad in [
+            &["status", "off"][..],
+            &["on", "off"][..],
+            &["off", "--extra"][..],
+            &["status", "--bogus"][..],
+            &["--bogus"][..],
+        ] {
+            assert!(
+                parse_debug_action(&opts(bad)).is_err(),
+                "expected usage error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_status_and_doctor_separate_dropin_from_running_daemon_state() {
+        use crate::doctor_report::State;
+
+        // Absent drop-in + active daemon (failed restart or alternate override):
+        // never claims "off", warns in doctor and status, and keeps historic-journal disclaimer.
+        let (state, detail) = assess_debug_tracing(Some(false), DaemonDebugObservation::Active);
+        assert_eq!(state, State::Warn);
+        let detail = detail.expect("warn detail");
+        assert!(detail.contains("managed drop-in is absent"), "{detail}");
+        assert!(
+            detail.contains("still has debug tracing active"),
+            "{detail}"
+        );
+        let (lines, code) = format_debug_status(Some(false), DaemonDebugObservation::Active);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let rendered = lines.join("\n");
+        assert!(
+            rendered.contains("ON (running daemon active; managed drop-in absent)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("managed drop-in"), "{rendered}");
+        assert!(
+            rendered.contains("running daemon effective state: active"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("does not certify what earlier journal entries contain"),
+            "{rendered}"
+        );
+        assert!(
+            status_debug_tracing_line(Some(false), DaemonDebugObservation::Active)
+                .expect("status warns")
+                .contains("running daemon active")
+        );
+
+        // Present drop-in + inactive running daemon: still warns because reboot/restart enables it.
+        let (state, detail) = assess_debug_tracing(Some(true), DaemonDebugObservation::Inactive);
+        assert_eq!(state, State::Warn);
+        assert!(detail.unwrap().contains("next daemon start"));
+        let (lines, _) = format_debug_status(Some(true), DaemonDebugObservation::Inactive);
+        assert!(
+            lines[0].contains("ON (drop-in present); running daemon currently inactive"),
+            "{}",
+            lines[0]
+        );
+
+        // Absent drop-in + older daemon / access denied / unobserved: never Pass or plain "off".
+        for obs in [
+            DaemonDebugObservation::OlderDaemon,
+            DaemonDebugObservation::AccessDenied,
+            DaemonDebugObservation::Unobserved,
+        ] {
+            let (state, detail) = assess_debug_tracing(Some(false), obs);
+            assert_eq!(state, State::Unknown, "{obs:?}");
+            assert!(detail.is_some(), "{obs:?}");
+            let (lines, _) = format_debug_status(Some(false), obs);
+            assert!(lines[0].contains("unknown"), "{obs:?}: {}", lines[0]);
+            assert!(!lines[0].contains(": off"), "{obs:?}: {}", lines[0]);
+            assert!(
+                status_debug_tracing_line(Some(false), obs)
+                    .expect("status warns on unconfirmed runtime")
+                    .contains("unknown"),
+                "{obs:?}"
+            );
+        }
+
+        // Absent drop-in + confirmed inactive or stopped daemon: Pass and silent in status.
+        for obs in [
+            DaemonDebugObservation::Inactive,
+            DaemonDebugObservation::NotRunning,
+        ] {
+            assert_eq!(assess_debug_tracing(Some(false), obs), (State::Pass, None));
+            assert_eq!(status_debug_tracing_line(Some(false), obs), None);
+            let (lines, code) = format_debug_status(Some(false), obs);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(lines[0].contains(": off ("), "{obs:?}: {}", lines[0]);
+        }
+
+        // Unreadable drop-in + active daemon: Warn (do not downgrade active daemon to Unknown).
+        let (state, _) = assess_debug_tracing(None, DaemonDebugObservation::Active);
+        assert_eq!(state, State::Warn);
+        let (_, code) = format_debug_status(None, DaemonDebugObservation::Inactive);
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // Health response classification covers Some(true), Some(false), None (older), EACCES, absent.
+        let health = |debug_logging_active| {
+            Ok(irlume_common::Response::Health {
+                tier: "none".into(),
+                rgb_dev: None,
+                ir_dev: None,
+                mesh: false,
+                adapter: false,
+                rgb_pad: None,
+                ir_pad: None,
+                version: "0.22.0".into(),
+                apparmor: None,
+                split_trust: None,
+                model_cache: None,
+                capture_blocked: None,
+                debug_logging_active,
+            })
+        };
+        assert_eq!(
+            classify_daemon_debug(&health(Some(true))),
+            DaemonDebugObservation::Active
+        );
+        assert_eq!(
+            classify_daemon_debug(&health(Some(false))),
+            DaemonDebugObservation::Inactive
+        );
+        assert_eq!(
+            classify_daemon_debug(&health(None)),
+            DaemonDebugObservation::OlderDaemon
+        );
+        assert_eq!(
+            classify_daemon_debug(&Err(std::io::ErrorKind::PermissionDenied.into())),
+            DaemonDebugObservation::AccessDenied
+        );
+        assert_eq!(
+            classify_daemon_debug(&Err(std::io::ErrorKind::NotFound.into())),
+            DaemonDebugObservation::NotRunning
+        );
+        assert_eq!(
+            classify_daemon_debug(&Err(std::io::ErrorKind::TimedOut.into())),
+            DaemonDebugObservation::Unobserved
+        );
     }
 }

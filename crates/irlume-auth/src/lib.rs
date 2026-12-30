@@ -15733,10 +15733,12 @@ impl Engine {
     /// Managed concurrent sample preparation honoring all 8 invariants of ADR-0020
     /// amendment 2026-12-19: stashes Vote 4's clean candidate on `RgbPadPending`,
     /// consumes Vote 4's overlapped identity result on a matching tight-pair Live
-    /// Vote 5 (emitting its `TraceStage::IdentityInference` duration), falls back
-    /// seamlessly to Vote-5 materialization on face shift or speculative error, and
-    /// discards speculative results fail-closed on every refusal, retry, or dark
-    /// sample without altering terminal precedence.
+    /// Vote 5 (recording `SpeculativeIdentity { outcome: Consumed }`; the worker
+    /// itself already emitted `SpeculativeIdentityInference` at completion),
+    /// falls back seamlessly to Vote-5 materialization on face shift or
+    /// speculative error (recording `Discarded`), and discards speculative
+    /// results fail-closed on every refusal, retry, or dark sample without
+    /// altering terminal precedence.
     #[expect(
         clippy::too_many_arguments,
         reason = "managed sample preparation wires request-local speculative state and materializer"
@@ -15754,7 +15756,16 @@ impl Engine {
             DeferredAssessment<PairIdentity>,
         ) -> irlume_common::Result<Assessment>,
     ) -> irlume_common::Result<PreparedPairAuthentication> {
-        self.check_request_active()?;
+        if let Err(err) = self.check_request_active() {
+            if speculative_result.is_some() {
+                diagnostics.emit_trace(
+                    irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                        outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                    },
+                );
+            }
+            return Err(err);
+        }
         let raw_rgb_pad = evidence.assessment.rgb_pad;
         let qualified_before_identity =
             evidence.identity.0.is_some() && evidence.assessment.verdict == Verdict::Live;
@@ -15792,6 +15803,14 @@ impl Engine {
                         }
                     }
                 }
+                if speculative_result.is_some() {
+                    diagnostics.emit_trace(
+                        irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                            outcome:
+                                irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                        },
+                    );
+                }
                 drop(speculative_result);
                 self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
                 self.last_sample_brightness =
@@ -15807,6 +15826,13 @@ impl Engine {
             evidence.identity.1.is_some(),
         ) {
             *speculative_candidate = None;
+            if speculative_result.is_some() {
+                diagnostics.emit_trace(
+                    irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                        outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                    },
+                );
+            }
             drop(speculative_result);
             self.qualify_rgb_pad_evidence(&mut evidence.assessment);
             self.last_attempt_facts = AttemptFacts::from_assessment(&evidence.assessment);
@@ -15837,12 +15863,17 @@ impl Engine {
                     ) {
                         match spec.outcome {
                             Ok((rgb_emb, ir_emb)) => {
-                                self.check_request_active()?;
+                                if let Err(err) = self.check_request_active() {
+                                    diagnostics.emit_trace(
+                                        irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                                            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                                        },
+                                    );
+                                    return Err(err);
+                                }
                                 diagnostics.emit_trace(
-                                    irlume_common::diagnostics::TraceEventKind::StageTiming {
-                                        stage:
-                                            irlume_common::diagnostics::TraceStage::IdentityInference,
-                                        elapsed_us: spec.elapsed_us,
+                                    irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                                        outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Consumed,
                                     },
                                 );
                                 irlume_common::dlog!(
@@ -15908,6 +15939,11 @@ impl Engine {
                                 return Ok(PreparedPairAuthentication::Ready(Box::new(assessment)));
                             }
                             Err(err) => {
+                                diagnostics.emit_trace(
+                                    irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                                        outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                                    },
+                                );
                                 if matches!(
                                     err,
                                     irlume_common::Error::Preempted(_)
@@ -15922,17 +15958,36 @@ impl Engine {
                             }
                         }
                     } else {
+                        diagnostics.emit_trace(
+                            irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                                outcome:
+                                    irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                            },
+                        );
                         irlume_common::dlog!(
                             "[managed-pad] discarded Vote-4 speculative identity (face shift or sequential posture); materializing Vote 5"
                         );
                     }
                 } else {
+                    diagnostics.emit_trace(
+                        irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                            outcome:
+                                irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                        },
+                    );
                     irlume_common::dlog!(
                         "[managed-pad] discarded Vote-4 speculative identity (missing or degenerate Vote-5 bbox); materializing Vote 5"
                     );
                 }
             }
         } else {
+            if speculative_result.is_some() {
+                diagnostics.emit_trace(
+                    irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                        outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                    },
+                );
+            }
             drop(speculative_result);
         }
         let mut assessment = materialize(self, evidence)?;

@@ -3257,6 +3257,7 @@ fn pr4_sheet_copy_feedback_renders_inline_and_survives_toast_expiry() {
         id: "daemon_service",
         state: DoctorState::Fail,
         detail: Some("irlumed stopped; run `sudo systemctl restart irlumed`".into()),
+        reason: None,
     })];
     app.doctor_sheet = Some(DoctorSheet::from_checks("alice", rows));
     app.on_key(KeyCode::Char('y'));
@@ -3533,11 +3534,13 @@ fn pr4_review_palette_enter_never_executes_vanished_fallback_and_sheet_clicks_cl
             id: "daemon_service",
             state: DoctorState::Fail,
             detail: Some("stopped".into()),
+            reason: None,
         }),
         DoctorCheckRow::from_report_check(DoctorCheck {
             id: "platform_os",
             state: DoctorState::Pass,
             detail: Some("Arch".into()),
+            reason: None,
         }),
     ];
     let mut doc = DoctorSheet::from_checks("alice", rows);
@@ -3746,6 +3749,7 @@ fn pr4_sheet_scroll_feedback_palette_notice_row_and_support_poll_clear() {
                     "row {i}: long detail line repeated to force detail pane overflow {}",
                     "extra detail text ".repeat(30)
                 )),
+                reason: None,
             })
         })
         .collect();

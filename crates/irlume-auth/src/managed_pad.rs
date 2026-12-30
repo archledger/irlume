@@ -811,11 +811,16 @@ pub(super) fn vote5_accepts_speculative(
 /// Execute Vote 4's paired ArcFace alignment, batched TTA embedding, and
 /// optional IR adapter on disjoint borrows of `Engine::emb` and
 /// `Engine::ir_adapter` during Vote 5's `capture_pair_with` V4L2 I/O wait.
+///
+/// Emits `TraceStage::SpeculativeIdentityInference` immediately upon worker
+/// completion so the trace timestamp reflects actual worker execution rather
+/// than later Vote-5 consumption time.
 pub(super) fn run_speculative_pair_identity(
     emb: &mut irlume_vision::Embedder,
     ir_adapter: &mut Option<irlume_vision::Adapter>,
     candidate: SpeculativeIdentityCandidate,
     active: &SpeculativeActiveCheck,
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
 ) -> SpeculativeIdentityResult {
     let started = Instant::now();
     let SpeculativeIdentityCandidate {
@@ -855,6 +860,10 @@ pub(super) fn run_speculative_pair_identity(
         Ok((rgb_emb, ir_emb))
     })();
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
+        stage: irlume_common::diagnostics::TraceStage::SpeculativeIdentityInference,
+        elapsed_us,
+    });
     SpeculativeIdentityResult {
         rgb_norm_bbox,
         ir_norm_bbox,
@@ -862,6 +871,50 @@ pub(super) fn run_speculative_pair_identity(
         rgb_pre_norm,
         ir_pre_norm,
         elapsed_us,
+    }
+}
+
+/// RAII guard for a completed Vote-4 speculative identity result.
+///
+/// Once the worker emits `TraceStage::SpeculativeIdentityInference`, every
+/// exit path before handoff to `prepare_pair_authentication_with_speculative`
+/// (cancellation, deadline, capture/drain error, contract violation, or
+/// detection/assessment failure) must still pair that timing with
+/// `TraceEventKind::SpeculativeIdentity { outcome: Discarded }`.
+pub(super) struct SpeculativeResultGuard<'a> {
+    result: Option<SpeculativeIdentityResult>,
+    diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
+}
+
+impl<'a> SpeculativeResultGuard<'a> {
+    pub(super) fn new(
+        result: Option<SpeculativeIdentityResult>,
+        diagnostics: &'a dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> Self {
+        Self {
+            result,
+            diagnostics,
+        }
+    }
+
+    pub(super) fn set(&mut self, result: Option<SpeculativeIdentityResult>) {
+        self.result = result;
+    }
+
+    pub(super) fn take(&mut self) -> Option<SpeculativeIdentityResult> {
+        self.result.take()
+    }
+}
+
+impl Drop for SpeculativeResultGuard<'_> {
+    fn drop(&mut self) {
+        if self.result.take().is_some() {
+            self.diagnostics.emit_trace(
+                irlume_common::diagnostics::TraceEventKind::SpeculativeIdentity {
+                    outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+                },
+            );
+        }
     }
 }
 
@@ -2044,7 +2097,7 @@ impl Engine {
             *speculative_candidate = None;
             None
         };
-        let mut speculative_result: Option<SpeculativeIdentityResult> = None;
+        let mut speculative_result = SpeculativeResultGuard::new(None, diagnostics);
         let mut join_drain_error: Option<irlume_common::Error> = None;
         let (rgb_result, ir_result) = std::thread::scope(|scope| {
             let worker = pending_speculative.map(|candidate| {
@@ -2055,7 +2108,7 @@ impl Engine {
                 let emb = &mut self.emb;
                 let ir_adapter = &mut self.ir_adapter;
                 scope.spawn(move || {
-                    run_speculative_pair_identity(emb, ir_adapter, candidate, &active)
+                    run_speculative_pair_identity(emb, ir_adapter, candidate, &active, diagnostics)
                 })
             });
             let (rgb_result, ir_result) = irlume_camera::capture_pair_with(
@@ -2105,7 +2158,7 @@ impl Engine {
                 rgb_result.is_ok() && ir_result.is_ok(),
                 |join_once| irlume_camera::process_pair_while_draining(rgb, ir, join_once),
             );
-            speculative_result = joined_result;
+            speculative_result.set(joined_result);
             join_drain_error = joined_drain_error;
             (rgb_result, ir_result)
         });
@@ -2251,7 +2304,7 @@ impl Engine {
                 ir_cer_floor,
                 speculative_enabled,
                 speculative_candidate,
-                speculative_result,
+                speculative_result.take(),
                 diagnostics,
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
             )?;

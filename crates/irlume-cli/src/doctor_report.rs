@@ -43,6 +43,16 @@ pub enum State {
     Info,
 }
 
+/// Typed cause for a check outcome when a consumer needs to branch on it
+/// without parsing English `detail` text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckReason {
+    /// The check could not run because the daemon or kernel refused access to
+    /// an unprivileged caller (re-running as administrator can verify it).
+    RequiresAdmin,
+}
+
 #[derive(Serialize)]
 pub struct Check {
     /// Stable identifier. PUBLIC API from the moment it ships: a consumer keys
@@ -56,6 +66,10 @@ pub struct Check {
     /// branches on this text has reintroduced the problem this API removes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Optional typed cause for consumers that classify outcomes without
+    /// parsing `detail`. Emitted only when a specific typed reason applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CheckReason>,
 }
 
 /// A human `dout!` line recorded during [`Report::new_collecting_notes`] with
@@ -120,6 +134,7 @@ impl Report {
             id,
             state,
             detail: None,
+            reason: None,
         });
     }
 
@@ -129,10 +144,39 @@ impl Report {
     /// (`without_camera_nodes`). The human report prints its own lines
     /// through `dout!` and keeps the paths.
     pub fn check_detail(&mut self, id: &'static str, state: State, detail: impl Into<String>) {
+        self.check_detail_with_reason(id, state, detail, None);
+    }
+
+    /// Record one check with elaboration and an optional typed [`CheckReason`].
+    pub fn check_detail_with_reason(
+        &mut self,
+        id: &'static str,
+        state: State,
+        detail: impl Into<String>,
+        reason: Option<CheckReason>,
+    ) {
         self.checks.push(Check {
             id,
             state,
             detail: Some(without_camera_nodes(&detail.into())),
+            reason,
+        });
+    }
+
+    /// Record one check with optional elaboration and an optional typed
+    /// [`CheckReason`].
+    pub fn check_opt_detail_with_reason(
+        &mut self,
+        id: &'static str,
+        state: State,
+        detail: Option<String>,
+        reason: Option<CheckReason>,
+    ) {
+        self.checks.push(Check {
+            id,
+            state,
+            detail: detail.map(|text| without_camera_nodes(&text)),
+            reason,
         });
     }
 
@@ -380,5 +424,23 @@ mod tests {
             .check_exit_code(),
             2
         );
+    }
+
+    #[test]
+    fn reason_serializes_only_when_present() {
+        let mut r = Report::new(Mode::Collect);
+        r.check("plain", State::Pass);
+        r.check_detail("timed-out", State::Unknown, "irlumed did not answer");
+        r.check_detail_with_reason(
+            "admin-only",
+            State::Unknown,
+            "requires root",
+            Some(CheckReason::RequiresAdmin),
+        );
+        let checks = r.into_checks();
+        let json = serde_json::to_value(&checks).expect("serialize checks");
+        assert!(json[0].get("reason").is_none(), "{}", json[0]);
+        assert!(json[1].get("reason").is_none(), "{}", json[1]);
+        assert_eq!(json[2]["reason"], "requires_admin", "{}", json[2]);
     }
 }

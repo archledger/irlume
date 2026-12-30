@@ -2845,6 +2845,10 @@ pub enum Response {
         /// `None` for older daemons. A connected device may still be blocked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture_blocked: Option<bool>,
+        /// Whether the running daemon's effective debug tracing predicate
+        /// (`dbglog::on()`) is enabled. `None` when the daemon predates this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debug_logging_active: Option<bool>,
     },
     /// A framing-guide sample (`PositionSample`).
     Position(PositionReport),
@@ -6201,6 +6205,39 @@ mod tests {
     }
 
     #[test]
+    fn health_preserves_debug_logging_active_and_defaults_none_for_old_daemons() {
+        let mut wire = serde_json::json!({"Health": {
+            "tier": "secure", "rgb_dev": null, "ir_dev": null, "mesh": false, "adapter": false
+        }});
+        let legacy: Response = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            legacy,
+            Response::Health {
+                debug_logging_active: None,
+                ..
+            }
+        ));
+        assert!(serde_json::to_value(legacy).unwrap()["Health"]
+            .get("debug_logging_active")
+            .is_none());
+        for active in [true, false] {
+            wire["Health"]["debug_logging_active"] = serde_json::json!(active);
+            let response: Response = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(
+                response,
+                Response::Health {
+                    debug_logging_active: Some(got),
+                    ..
+                } if got == active
+            ));
+            assert_eq!(
+                serde_json::to_value(response).unwrap()["Health"]["debug_logging_active"],
+                active
+            );
+        }
+    }
+
+    #[test]
     fn health_model_cache_status_round_trips_and_defaults_none_for_old_daemons() {
         let old: Response = serde_json::from_str(
             r#"{"Health":{"tier":"secure","rgb_dev":null,"ir_dev":null,"mesh":true,"adapter":false}}"#,
@@ -6238,6 +6275,7 @@ mod tests {
                 split_trust: Some(false),
                 model_cache: Some(status.clone()),
                 capture_blocked: None,
+                debug_logging_active: None,
             };
             let wire = serde_json::to_string(&msg).unwrap();
             let back: Response = serde_json::from_str(&wire).unwrap();

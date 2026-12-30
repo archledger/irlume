@@ -134,6 +134,24 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Improve `trace`, `doctor`, `deps`, `status`, and `logs debug` diagnostic
+  accuracy: retain and report the actual loaded TFLite library path in
+  `doctor`, distinguish active LiteRT from Hybrid fallback ONNX assets in
+  `deps` and `doctor`, add trace schema 9 (`speculative_identity_inference` and
+  `speculative_identity` with RAII discard pairing on early exits and schema-8
+  omission before queue/drop/sequence accounting), stop labeling drained IR
+  Face-AE ROI frames as settled or dropped-event gaps as untested, enforce
+  unique leading `TraceStarted` and terminal `Finished` trace framing, classify
+  daemon store/permission/starting/busy/unsupported query failures and `/dev`
+  listing failures as `unknown` without leaking account names or raw error
+  prose, separate managed debug-logging drop-ins from running daemon
+  `Health.debug_logging_active`, passively enumerate all numeric `/dev/video*`
+  nodes in `deps`, report socket `EACCES` as unknown readiness in human
+  `status` without follow-up RPCs, validate full `doctor` and `logs debug`
+  arguments and single inline `trace` flag prefixes, distinguish unanswered
+  daemon TPM state from absent TPMs in `doctor`, and expose optional typed
+  `reason: "requires_admin"` on privilege-refused `doctor --json` checks.
+
 - Harden `support-report` capture provenance, readiness/environment summaries,
   and strict machine-API schema coverage (`#1755`): isolate failed or
   unavailable probes from retained historical capture context with coarse age

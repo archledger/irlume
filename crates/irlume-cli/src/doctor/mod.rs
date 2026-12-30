@@ -377,8 +377,70 @@ pub(crate) fn report_polkit_sandbox(report: &mut crate::doctor_report::Report) {
 }
 
 /// `--check` turns the report into a scriptable verdict; see `Summary`.
+#[cfg(test)]
 pub(crate) fn doctor_wants_check(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--check")
+}
+
+/// Validate the full argument list for human `irlume doctor` before running
+/// any probes or daemon requests (DIAG-BUG-019). Accepts an optional leading
+/// `"doctor"`, at most one `--check`, and at most one `--user <name>` or
+/// `--user=<name>`.
+pub(crate) fn parse_doctor_args(args: &[String]) -> Result<bool, String> {
+    let mut slice = args;
+    if slice.first().map(String::as_str) == Some("doctor") {
+        slice = &slice[1..];
+    }
+    let mut wants_check = false;
+    let mut saw_user = false;
+    let mut idx = 0;
+    while idx < slice.len() {
+        let arg = slice[idx].as_str();
+        match arg {
+            "--check" => {
+                if wants_check {
+                    return Err(
+                        "[doctor] duplicate option '--check' (usage: irlume doctor [--check] [--user <user>])"
+                            .to_owned(),
+                    );
+                }
+                wants_check = true;
+                idx += 1;
+            }
+            "--user" => {
+                if saw_user {
+                    return Err(
+                        "[doctor] duplicate option '--user' (usage: irlume doctor [--check] [--user <user>])"
+                            .to_owned(),
+                    );
+                }
+                let Some(val) = slice.get(idx + 1) else {
+                    return Err("irlume: --user requires a username".to_owned());
+                };
+                if val.starts_with('-') {
+                    return Err("irlume: --user requires a username".to_owned());
+                }
+                saw_user = true;
+                idx += 2;
+            }
+            other if other.starts_with("--user=") => {
+                if saw_user {
+                    return Err(
+                        "[doctor] duplicate option '--user' (usage: irlume doctor [--check] [--user <user>])"
+                            .to_owned(),
+                    );
+                }
+                saw_user = true;
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "[doctor] unknown argument '{other}' (usage: irlume doctor [--check] [--user <user>])"
+                ));
+            }
+        }
+    }
+    Ok(wants_check)
 }
 
 /// The end of a human doctor run with at least one warning or failure: the
@@ -397,7 +459,13 @@ pub(crate) fn doctor_closing(summary: crate::doctor_report::Summary) -> Option<S
 }
 
 pub(crate) fn doctor(args: &[String]) -> std::process::ExitCode {
-    let wants_check = doctor_wants_check(args);
+    let wants_check = match parse_doctor_args(args) {
+        Ok(wants_check) => wants_check,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Human);
     let run = doctor_run(&mut report, args);
     let summary = report.summary();
@@ -426,21 +494,290 @@ pub(crate) fn hardened_ir_node_present(
         && access == irlume_camera::node_access::NodeAccess::Hardened
 }
 
-/// The `camera-nodes` verdict: a classified IR node passes, as does a
-/// deliberately hardened one (the daemon opens it as root); nothing readable
-/// at all fails; some cameras but no IR warns.
+/// The `camera-nodes` verdict when `/dev` listing succeeded: a classified IR
+/// node passes, as does a deliberately hardened one (the daemon opens it as
+/// root); nothing readable at all fails; some cameras but no IR warns.
+#[cfg(test)]
 pub(crate) fn camera_nodes_state(
     has_ir: bool,
     nothing_classified: bool,
     hardened_ir_present: bool,
 ) -> crate::doctor_report::State {
+    camera_nodes_check(has_ir, nothing_classified, hardened_ir_present, false).0
+}
+
+/// The `camera-nodes` verdict taking `/dev` listing failure into account
+/// (DIAG-BUG-013): positive IR evidence still passes, while an incomplete or
+/// failed listing with no positive IR evidence is `Unknown` instead of `Fail`
+/// or `Warn`.
+pub(crate) fn camera_nodes_check(
+    has_ir: bool,
+    nothing_classified: bool,
+    hardened_ir_present: bool,
+    listing_error_present: bool,
+) -> (crate::doctor_report::State, Option<&'static str>) {
     use crate::doctor_report::State;
     if has_ir || hardened_ir_present {
-        State::Pass
+        (State::Pass, None)
+    } else if listing_error_present {
+        (
+            State::Unknown,
+            Some("camera device listing was incomplete or failed; IR camera presence is unknown"),
+        )
     } else if nothing_classified {
-        State::Fail
+        (State::Fail, None)
     } else {
-        State::Warn
+        (State::Warn, None)
+    }
+}
+
+/// The `ir-node-access` verdict taking `/dev` listing failure into account
+/// (DIAG-BUG-013): never claim no affected IR camera is present when listing
+/// failed, while keeping positive warnings observed on listed devices.
+pub(crate) fn ir_node_access_check(
+    rows: &[(crate::doctor_report::State, String)],
+    listing_error_present: bool,
+) -> (crate::doctor_report::State, String) {
+    use crate::doctor_report::State;
+    if rows.is_empty() {
+        if listing_error_present {
+            (
+                State::Unknown,
+                "camera device listing was incomplete or failed; whether a descriptor-attested \
+                 YUYV IR camera without per-frame illumination records is present is unknown"
+                    .to_owned(),
+            )
+        } else {
+            (
+                State::Info,
+                "no descriptor-attested YUYV IR camera without per-frame illumination \
+                 records on this machine"
+                    .to_owned(),
+            )
+        }
+    } else {
+        let worst = ir_node_access_worst(rows);
+        let mut detail = rows
+            .iter()
+            .map(|(_, detail)| detail.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if listing_error_present {
+            detail.push_str(
+                "; camera device listing was incomplete, so additional cameras could not be checked",
+            );
+            let state = match worst {
+                State::Warn | State::Fail => worst,
+                State::Pass | State::Info | State::Unknown => State::Unknown,
+            };
+            (state, detail)
+        } else {
+            (worst, detail)
+        }
+    }
+}
+
+/// Whether an unreadable emitter store error string is an actual permission
+/// refusal (as opposed to an I/O or non-directory error).
+pub(crate) fn emitter_unreadable_reason(why: &str) -> Option<crate::doctor_report::CheckReason> {
+    let lower = why.to_ascii_lowercase();
+    (lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("(os error 13)")
+        || lower.contains("(os error 1)"))
+    .then_some(crate::doctor_report::CheckReason::RequiresAdmin)
+}
+
+/// Classification of a failed daemon query in `doctor` (DIAG-BUG-012) so store,
+/// permission, startup, busy, or older-daemon failures are never mistaken for
+/// a stopped daemon or empty account, and machine JSON never embeds account
+/// names or raw error prose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DaemonQueryFailure {
+    Unreachable,
+    SocketAccessDenied,
+    PermissionRefused,
+    DaemonStarting,
+    DaemonBusy,
+    DaemonUnsupported,
+    StoreError,
+    TransportError,
+}
+
+pub(crate) fn classify_daemon_query_failure(
+    reply: &std::io::Result<irlume_common::Response>,
+) -> DaemonQueryFailure {
+    use irlume_common::{OperationErrorCode, OutcomeCause, Response};
+    match reply {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            DaemonQueryFailure::SocketAccessDenied
+        }
+        Err(error) if irlume_common::client::proves_daemon_absent(error) => {
+            DaemonQueryFailure::Unreachable
+        }
+        Err(_) => DaemonQueryFailure::TransportError,
+        Ok(Response::OperationError {
+            code: OperationErrorCode::NotAuthorized,
+            ..
+        }) => DaemonQueryFailure::PermissionRefused,
+        Ok(Response::OperationError {
+            cause: Some(OutcomeCause::DaemonStarting),
+            ..
+        }) => DaemonQueryFailure::DaemonStarting,
+        Ok(Response::OperationError { .. }) => DaemonQueryFailure::StoreError,
+        Ok(Response::Error(msg)) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower == "bad request" || lower.contains("unknown request") {
+                DaemonQueryFailure::DaemonUnsupported
+            } else if lower.contains("still starting") {
+                DaemonQueryFailure::DaemonStarting
+            } else if lower.contains("daemon busy") {
+                DaemonQueryFailure::DaemonBusy
+            } else if lower.contains("not authorized")
+                || lower.contains("requires root")
+                || lower.contains("permission denied")
+            {
+                DaemonQueryFailure::PermissionRefused
+            } else {
+                DaemonQueryFailure::StoreError
+            }
+        }
+        Ok(_) => DaemonQueryFailure::TransportError,
+    }
+}
+
+/// Known vs unknown enrollment observation for `ir-calibration` and
+/// `login-wiring` (DIAG-BUG-012).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EnrollmentObservation {
+    Known {
+        enrolled: bool,
+        ir_ratio_calibrated: bool,
+        camera_groups: Vec<irlume_common::CameraGroupSummary>,
+        camera_store_error: Option<String>,
+    },
+    Unknown(DaemonQueryFailure),
+}
+
+pub(crate) fn enrollment_unknown_detail(failure: DaemonQueryFailure) -> &'static str {
+    match failure {
+        DaemonQueryFailure::Unreachable => {
+            "enrollment state unknown because daemon is not reachable"
+        }
+        DaemonQueryFailure::SocketAccessDenied => {
+            "enrollment state unknown because daemon socket access was denied"
+        }
+        DaemonQueryFailure::PermissionRefused => {
+            "enrollment state unknown because daemon refused access for this account"
+        }
+        DaemonQueryFailure::DaemonStarting => {
+            "enrollment state unknown because daemon is still starting"
+        }
+        DaemonQueryFailure::DaemonBusy => "enrollment state unknown because daemon is busy",
+        DaemonQueryFailure::DaemonUnsupported => {
+            "enrollment state unknown because running daemon predates this query"
+        }
+        DaemonQueryFailure::StoreError => {
+            "enrollment state unknown because daemon reported an enrollment store or metadata error"
+        }
+        DaemonQueryFailure::TransportError => {
+            "enrollment state unknown because daemon query failed"
+        }
+    }
+}
+
+pub(crate) fn recovery_unknown_lines(
+    user: &str,
+    failure: DaemonQueryFailure,
+) -> (String, &'static str) {
+    match failure {
+        DaemonQueryFailure::Unreachable => (
+            format!(
+                "[doctor] templates ({user}): unknown (daemon not reachable; run `irlume recovery status`)"
+            ),
+            "daemon not reachable",
+        ),
+        DaemonQueryFailure::SocketAccessDenied => (
+            format!("[doctor] templates ({user}): unknown (socket access denied)"),
+            "daemon socket access denied",
+        ),
+        DaemonQueryFailure::PermissionRefused => (
+            format!(
+                "[doctor] templates ({user}): unknown (daemon refused access for this account)"
+            ),
+            "daemon refused access to template status for this account",
+        ),
+        DaemonQueryFailure::DaemonStarting => (
+            format!("[doctor] templates ({user}): unknown (daemon is still starting; retry shortly)"),
+            "daemon is still starting",
+        ),
+        DaemonQueryFailure::DaemonBusy => (
+            format!("[doctor] templates ({user}): unknown (daemon is busy; retry shortly)"),
+            "daemon is busy",
+        ),
+        DaemonQueryFailure::DaemonUnsupported => (
+            format!("[doctor] templates ({user}): unknown (running daemon predates this query)"),
+            "running daemon predates this query",
+        ),
+        DaemonQueryFailure::StoreError => (
+            format!(
+                "[doctor] templates ({user}): unknown (daemon reported a template store or metadata error; run `irlume recovery status`)"
+            ),
+            "daemon reported a template store or metadata error",
+        ),
+        DaemonQueryFailure::TransportError => (
+            format!(
+                "[doctor] templates ({user}): unknown (daemon query failed; run `irlume recovery status`)"
+            ),
+            "daemon query failed",
+        ),
+    }
+}
+
+pub(crate) fn ir_calibration_check(
+    enrollment: &EnrollmentObservation,
+    ir_pair: bool,
+) -> (crate::doctor_report::State, Option<&'static str>) {
+    use crate::doctor_report::State;
+    if !ir_pair {
+        return (State::Info, None);
+    }
+    match enrollment {
+        EnrollmentObservation::Known {
+            enrolled: false, ..
+        } => (State::Info, None),
+        EnrollmentObservation::Known {
+            enrolled: true,
+            ir_ratio_calibrated: true,
+            ..
+        } => (State::Pass, None),
+        EnrollmentObservation::Known {
+            enrolled: true,
+            ir_ratio_calibrated: false,
+            ..
+        } => (State::Warn, None),
+        EnrollmentObservation::Unknown(failure) => {
+            (State::Unknown, Some(enrollment_unknown_detail(*failure)))
+        }
+    }
+}
+
+pub(crate) fn login_wiring_check(
+    login_ok: bool,
+    enrollment: &EnrollmentObservation,
+) -> (crate::doctor_report::State, Option<&'static str>) {
+    use crate::doctor_report::State;
+    if login_ok {
+        return (State::Pass, None);
+    }
+    match enrollment {
+        EnrollmentObservation::Known { enrolled: true, .. } => (State::Warn, None),
+        EnrollmentObservation::Known {
+            enrolled: false, ..
+        } => (State::Info, None),
+        EnrollmentObservation::Unknown(failure) => {
+            (State::Unknown, Some(enrollment_unknown_detail(*failure)))
+        }
     }
 }
 
@@ -1608,12 +1945,177 @@ pub(crate) fn polkit_unwired_line(bitwarden_action: bool, nixos: bool) -> &'stat
     }
 }
 
-pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Report) {
+/// Format and record doctor's `tflite-runtime` check from the cached winning
+/// path returned by `irlume-vision` (DIAG-BUG-006), never recomputing the first
+/// existing candidate on disk.
+pub(crate) fn report_tflite_runtime_outcome(
+    report: &mut crate::doctor_report::Report,
+    loaded: Result<Option<&std::path::Path>, &irlume_vision::tflite::TfliteUnavailable>,
+) {
     use crate::doctor_report::State;
+    use irlume_vision::tflite::TfliteUnavailable;
+    match loaded {
+        Ok(path) => {
+            let display = path.map_or_else(
+                || "loaded, path unknown".to_owned(),
+                |p| p.display().to_string(),
+            );
+            report.check_detail("tflite-runtime", State::Pass, &display);
+            dout!(report, "[doctor] TFLite runtime: {display} ✓");
+        }
+        // A visible override error is an operator mistake THIS shell can
+        // see: Fail. A plain not-found is a guess about the daemon's env
+        // (the unit may set IRLUME_TFLITE_LIB), so Warn, matching the
+        // ONNX fallback row's reasoning.
+        Err(
+            e @ (TfliteUnavailable::OverrideInvalid { .. }
+            | TfliteUnavailable::OverrideFailed { .. }),
+        ) => {
+            report.check_detail("tflite-runtime", State::Fail, e.to_string());
+            dout!(
+                report,
+                "[doctor] TFLite runtime: UNUSABLE ✗ ({e}); fix or unset \
+                 IRLUME_TFLITE_LIB (the resolver refuses to fall through a \
+                 broken override)"
+            );
+        }
+        Err(e @ TfliteUnavailable::NotFound { .. }) => {
+            report.check_detail("tflite-runtime", State::Warn, e.to_string());
+            dout!(
+                report,
+                "[doctor] TFLite runtime: not loadable from this shell ⚠ ({e}). \
+                 The mesh is a .tflite, so a daemon without it does not start; \
+                 install the irlume package's runtime \
+                 (/usr/share/irlume/tflite/libtensorflowlite_c.so) or set \
+                 IRLUME_TFLITE_LIB in the irlumed unit"
+            );
+        }
+    }
+}
+
+/// Evaluate doctor's `onnxruntime` check state and lines for a given confirmed
+/// active backend (DIAG-BUG-007).
+pub(crate) fn onnxruntime_check_outcome(
+    source: &str,
+    verdict: &Result<String, String>,
+    active_backend: Option<irlume_common::backend::Backend>,
+) -> (crate::doctor_report::State, String, String) {
+    use crate::doctor_report::State;
+    use irlume_common::backend::Backend;
+    match verdict {
+        Ok(version) => {
+            let detail = format!("{source} ({version})");
+            let human = format!("[doctor] ONNX Runtime: {detail} ✓");
+            (State::Pass, detail, human)
+        }
+        Err(why) if active_backend == Some(Backend::LiteRt) => {
+            let detail = format!(
+                "{source}: not usable in this shell ({why}); unused while LiteRT is confirmed \
+                 active (Hybrid fallback only)"
+            );
+            let human = format!("[doctor] ONNX Runtime: {detail}");
+            (State::Info, detail, human)
+        }
+        Err(why) => {
+            let detail = format!("{source}: {why}");
+            let human = format!(
+                "[doctor] ONNX Runtime: {source} UNUSABLE ✗ ({why}). The daemon \
+                 cannot load Hybrid ONNX models from this; if a packaged path above is a \
+                 leftover from a previous install, remove it"
+            );
+            (State::Fail, detail, human)
+        }
+    }
+}
+
+/// Evaluate one file-backed pipeline stage check taking the confirmed active
+/// backend into account (DIAG-BUG-007).
+pub(crate) fn stage_model_check(
+    stage: &models::StageStatus,
+    file: &str,
+    active_backend: Option<irlume_common::backend::Backend>,
+) -> (crate::doctor_report::State, String) {
+    use crate::doctor_report::State;
+    use irlume_common::backend::Backend;
+    let litert_onnx_unused = active_backend == Some(Backend::LiteRt) && file.ends_with(".onnx");
+    match &stage.resolved {
+        Some(c) if c.readable => {
+            if litert_onnx_unused {
+                (
+                    State::Pass,
+                    format!(
+                        "{file} - {} ({}) (Hybrid fallback asset; LiteRT is active)",
+                        c.origin,
+                        c.path.display()
+                    ),
+                )
+            } else {
+                (
+                    State::Pass,
+                    format!("{file} - {} ({})", c.origin, c.path.display()),
+                )
+            }
+        }
+        // Present but not readable as a regular file: the daemon's
+        // fs::read of this same candidate would fail, so this is at
+        // least as bad as absent and must not report Pass.
+        Some(c) if litert_onnx_unused => (
+            State::Info,
+            format!(
+                "{file} - {} ({}) is not readable in this shell; unused while LiteRT is confirmed \
+                 active (Hybrid fallback only)",
+                c.origin,
+                c.path.display()
+            ),
+        ),
+        Some(c) => (
+            if stage.required {
+                State::Fail
+            } else {
+                State::Warn
+            },
+            format!(
+                "{file} - {} ({}) exists but is NOT readable as a model file; \
+                 the daemon's load of it would fail",
+                c.origin,
+                c.path.display()
+            ),
+        ),
+        None if litert_onnx_unused => (
+            State::Info,
+            format!(
+                "{file} - not installed in this shell; unused while LiteRT is confirmed active \
+                 (Hybrid fallback only)"
+            ),
+        ),
+        None if stage.required => (
+            State::Fail,
+            format!("{file} - NOT FOUND; the daemon cannot start Hybrid inference without it"),
+        ),
+        None => (
+            State::Warn,
+            format!("{file} - not found; detection-rescue alignment is disabled"),
+        ),
+    }
+}
+
+pub(crate) fn report_model_runtime_checks_for_backend(
+    report: &mut crate::doctor_report::Report,
+    active_backend: Option<irlume_common::backend::Backend>,
+) {
+    use crate::doctor_report::State;
+    use irlume_common::backend::Backend;
 
     dout!(report, "[doctor] models:");
     if commands::daemon_models_loaded() == Some(true) {
-        dout!(report, "  loaded by the daemon ✓");
+        if active_backend == Some(Backend::LiteRt) {
+            dout!(report, "  loaded by the daemon (LiteRT active) ✓");
+        } else {
+            dout!(report, "  loaded by the daemon ✓");
+        }
+        report.check("models", State::Pass);
+    } else if active_backend == Some(Backend::LiteRt) {
+        dout!(report, "  active LiteRT daemon confirmed ✓");
         report.check("models", State::Pass);
     } else {
         report.check(
@@ -1675,74 +2177,19 @@ pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Rep
             Some(path) => path.display().to_string(),
             None => "system libonnxruntime.so".to_string(),
         };
-        match verdict {
-            Ok(version) => {
-                let detail = format!("{source} ({version})");
-                report.check_detail("onnxruntime", State::Pass, &detail);
-                dout!(report, "[doctor] ONNX Runtime: {detail} ✓");
-            }
-            Err(why) => {
-                report.check_detail("onnxruntime", State::Fail, format!("{source}: {why}"));
-                dout!(
-                    report,
-                    "[doctor] ONNX Runtime: {source} UNUSABLE ✗ ({why}). The daemon \
-                     cannot load models from this; if a packaged path above is a \
-                     leftover from a previous install, remove it"
-                );
-            }
-        }
+        let (state, detail, human) = onnxruntime_check_outcome(&source, &verdict, active_backend);
+        report.check_detail("onnxruntime", state, detail);
+        dout!(report, "{human}");
     }
     report_daemon_health(report);
     // The TFLite runtime the mesh runs on, probed the same way the ONNX row
-    // is: a real load in this shell, naming what resolved. The mesh has been
-    // a .tflite since #295 and a packaged daemon refuses to start without
-    // the runtime, yet no surface reported it (found by the 2026-08-12
-    // release audit through the Repair tab's same gap). The caveat both
-    // rows share: this shell is unconfined, so a load that succeeds here
-    // can still fail under the daemon's AppArmor profile.
+    // is: a real load in this shell, reporting the exact winning library path
+    // retained by `irlume-vision` (DIAG-BUG-006).
     {
-        use irlume_vision::tflite::{tflite_lib_candidates, tflite_runtime, TfliteUnavailable};
-        match tflite_runtime() {
-            Ok(_) => {
-                let path = tflite_lib_candidates(
-                    std::env::var(irlume_vision::tflite::TFLITE_LIB_ENV)
-                        .ok()
-                        .as_deref(),
-                    |p| p.exists(),
-                )
-                .first()
-                .map_or_else(|| "resolved".to_string(), |p| p.display().to_string());
-                report.check_detail("tflite-runtime", State::Pass, &path);
-                dout!(report, "[doctor] TFLite runtime: {path} ✓");
-            }
-            // A visible override error is an operator mistake THIS shell can
-            // see: Fail. A plain not-found is a guess about the daemon's env
-            // (the unit may set IRLUME_TFLITE_LIB), so Warn, matching the
-            // ONNX fallback row's reasoning.
-            Err(
-                e @ (TfliteUnavailable::OverrideInvalid { .. }
-                | TfliteUnavailable::OverrideFailed { .. }),
-            ) => {
-                report.check_detail("tflite-runtime", State::Fail, e.to_string());
-                dout!(
-                    report,
-                    "[doctor] TFLite runtime: UNUSABLE ✗ ({e}); fix or unset \
-                     IRLUME_TFLITE_LIB (the resolver refuses to fall through a \
-                     broken override)"
-                );
-            }
-            Err(e @ TfliteUnavailable::NotFound { .. }) => {
-                report.check_detail("tflite-runtime", State::Warn, e.to_string());
-                dout!(
-                    report,
-                    "[doctor] TFLite runtime: not loadable from this shell ⚠ ({e}). \
-                     The mesh is a .tflite, so a daemon without it does not start; \
-                     install the irlume package's runtime \
-                     (/usr/share/irlume/tflite/libtensorflowlite_c.so) or set \
-                     IRLUME_TFLITE_LIB in the irlumed unit"
-                );
-            }
-        }
+        use irlume_vision::tflite::{loaded_tflite_library_path, tflite_runtime};
+        let runtime = tflite_runtime();
+        let outcome = runtime.as_ref().map(|_| loaded_tflite_library_path());
+        report_tflite_runtime_outcome(report, outcome);
     }
 }
 
@@ -1863,79 +2310,87 @@ fn doctor_run_inner(
     let origin_detail = commands::origin_detail(&origin);
     dout!(report, "[doctor] install origin: {origin_detail}");
     report.check_detail("install-origin", State::Info, origin_detail);
-    // `irlume logs debug on` persists across reboots, and while it is on the
-    // journal gets exact scores and liveness measurements.
-    match logs::debug_state() {
-        Some(true) => {
-            dout!(
-                report,
-                "[doctor] \u{26a0} debug tracing is on: {}",
-                logs::DEBUG_ACTIVE_DETAIL
-            );
-            report.check_detail("debug-tracing", State::Warn, logs::DEBUG_ACTIVE_DETAIL);
+    // `irlume logs debug on` persists across reboots, and while active the
+    // journal gets exact scores and liveness measurements (DIAG-BUG-015).
+    let (debug_state, debug_detail) =
+        logs::assess_debug_tracing(logs::debug_state(), logs::observe_daemon_debug());
+    match (debug_state, debug_detail) {
+        (State::Warn, Some(detail)) => {
+            dout!(report, "[doctor] \u{26a0} debug tracing: {detail}");
+            report.check_detail("debug-tracing", State::Warn, detail);
         }
-        Some(false) => report.check("debug-tracing", State::Pass),
-        None => {
-            dout!(
-                report,
-                "[doctor] debug tracing: unknown: {}",
-                logs::DEBUG_UNKNOWN_DETAIL
-            );
-            report.check_detail("debug-tracing", State::Unknown, logs::DEBUG_UNKNOWN_DETAIL);
+        (State::Pass, None) => report.check("debug-tracing", State::Pass),
+        (state, Some(detail)) => {
+            dout!(report, "[doctor] debug tracing: unknown: {detail}");
+            report.check_detail("debug-tracing", state, detail);
         }
+        (state, None) => report.check("debug-tracing", state),
     }
     // What irlumed reads about its TPM: the CLI never opens it (irlumed alone
     // owns the TPM), and the daemon reads with its own TPM and PCR settings.
     // Asked once: the `tpm` check reads it too.
     let readiness = irlume_common::client::request(&irlume_common::Request::TpmReadiness);
-    let (state, line) = tpm_check(
+    let (tpm_state, tpm_line, tpm_detail, tpm_reason) = tpm_check_report(
         tpm_device(),
         &user_arg(args),
         &readiness,
         irlume_common::client::request,
     );
-    dout!(report, "{line}");
-    report.check("tpm", state);
+    dout!(report, "{tpm_line}");
+    report.check_opt_detail_with_reason("tpm", tpm_state, tpm_detail, tpm_reason);
     let tpm = tpm_readiness(move |_| readiness);
-    for (id, (state, detail)) in [
+    let tpm_admin_reason = tpm
+        .privilege_refused
+        .then_some(crate::doctor_report::CheckReason::RequiresAdmin);
+    let with_tpm_reason = |(state, detail): (State, String)| {
+        let reason = if state == State::Unknown {
+            tpm_admin_reason
+        } else {
+            None
+        };
+        (state, detail, reason)
+    };
+    let (cert_state, cert_detail) = certificate_rollover_check(&secureboot::certificate_rollover());
+    let (shim_state, shim_detail) = shim_validation_check(secureboot::shim_validation());
+    for (id, (state, detail, reason)) in [
         (
             "tpm-firmware",
-            tpm_firmware_report(
+            with_tpm_reason(tpm_firmware_report(
                 &tpm.identity,
                 &tpm.storage_key,
                 &tpm.storage_keys,
                 &tpm.da_exempt_key,
-            ),
+            )),
         ),
-        ("tpm-pcr-bank", pcr_bank_check(&tpm.pcr_bank)),
+        (
+            "tpm-pcr-bank",
+            with_tpm_reason(pcr_bank_check(&tpm.pcr_bank)),
+        ),
         (
             "tpm-lockout",
-            tpm_lockout_check(&tpm.lockout, &tpm.da_exempt_key),
+            with_tpm_reason(tpm_lockout_check(&tpm.lockout, &tpm.da_exempt_key)),
         ),
         (
             "tpm-storage-keys",
-            tpm_storage_keys_check(&tpm.da_exempt_key),
+            with_tpm_reason(tpm_storage_keys_check(&tpm.da_exempt_key)),
         ),
         // ADR-0036: irlumed's root-only TpmEndorsement request, with a
         // budget of its own, since deriving an EK can take seconds.
         (
             "tpm-endorsement",
-            endorsement_check::check(
-                &endorsement_check::from_irlumed(),
+            endorsement_check::check_with_reason(
+                &endorsement_check::from_irlumed_classified(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs()),
             ),
         ),
+        ("secure-boot-certificates", (cert_state, cert_detail, None)),
+        ("shim-validation", (shim_state, shim_detail, None)),
         (
-            "secure-boot-certificates",
-            certificate_rollover_check(&secureboot::certificate_rollover()),
+            "pcr7-binding",
+            pcr7_binding_check_with_reason(&read_event_log()),
         ),
-        (
-            "shim-validation",
-            shim_validation_check(secureboot::shim_validation()),
-        ),
-        ("pcr7-binding", pcr7_binding_check(&read_event_log())),
     ] {
         let mark = match state {
             State::Pass => " ✓",
@@ -1944,7 +2399,7 @@ fn doctor_run_inner(
             State::Unknown | State::Info => "",
         };
         dout!(report, "[doctor] {id}: {detail}{mark}");
-        report.check_detail(id, state, detail);
+        report.check_detail_with_reason(id, state, detail, reason);
     }
     if !secureboot::secure_boot_present() {
         dout!(report, "[doctor] Secure Boot: unknown (not a UEFI boot?)");
@@ -1997,9 +2452,11 @@ fn doctor_run_inner(
             report.check_detail("emitter-undo-pending", State::Warn, entries.join("; "));
         }
         irlume_camera::emitter_journal::PendingSummary::Unreadable(why) => {
-            // Root-only by design, so an ordinary run lands here. Unknown, not
-            // Pass: nobody checked.
-            report.check_detail("emitter-undo-pending", State::Unknown, why);
+            // Root-only by design, so an ordinary run lands here. Emit
+            // `requires_admin` only on actual permission refusal, never on I/O
+            // or non-directory errors (DIAG-BUG-022).
+            let reason = emitter_unreadable_reason(&why);
+            report.check_detail_with_reason("emitter-undo-pending", State::Unknown, why, reason);
         }
     }
     // The stream store is the OTHER emitter ledger: per-stream writes whose
@@ -2035,7 +2492,8 @@ fn doctor_run_inner(
         }
         irlume_camera::emitter_journal::PendingSummary::Unreadable(why) => {
             // Root-only by design, same as the journal store above.
-            report.check_detail("emitter-stream-pending", State::Unknown, why);
+            let reason = emitter_unreadable_reason(&why);
+            report.check_detail_with_reason("emitter-stream-pending", State::Unknown, why, reason);
         }
     }
     // Which capture strategy this camera pair runs, and whether it was measured
@@ -2141,13 +2599,17 @@ fn doctor_run_inner(
                 irlume_camera::node_access::node_access(std::path::Path::new(&u.path)),
             )
         });
-        report.check(
+        let (camera_nodes_state, camera_nodes_detail) = camera_nodes_check(
+            nodes.iter().any(|(_, r)| *r == irlume_camera::Role::Ir),
+            nodes.is_empty(),
+            hardened_ir_present,
+            scan.listing_error.is_some(),
+        );
+        report.check_opt_detail_with_reason(
             "camera-nodes",
-            camera_nodes_state(
-                nodes.iter().any(|(_, r)| *r == irlume_camera::Role::Ir),
-                nodes.is_empty(),
-                hardened_ir_present,
-            ),
+            camera_nodes_state,
+            camera_nodes_detail.map(str::to_owned),
+            None,
         );
         // "Could not look" is not "nothing there". Reporting a /dev that would not
         // list as a machine with no cameras is the same mistake at one level up.
@@ -2221,22 +2683,7 @@ fn doctor_run_inner(
             for (_, detail) in &rows {
                 dout!(report, "[doctor] IR node access: {detail}");
             }
-            let (state, detail) = if rows.is_empty() {
-                (
-                    State::Info,
-                    "no descriptor-attested YUYV IR camera without per-frame illumination \
-                     records on this machine"
-                        .to_string(),
-                )
-            } else {
-                (
-                    ir_node_access_worst(&rows),
-                    rows.iter()
-                        .map(|(_, detail)| detail.clone())
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                )
-            };
+            let (state, detail) = ir_node_access_check(&rows, scan.listing_error.is_some());
             report.check_detail("ir-node-access", state, detail);
         }
 
@@ -2252,7 +2699,10 @@ fn doctor_run_inner(
         }
     }
 
-    report_model_runtime_checks(report);
+    let active_backend = crate::backend_control::read_backend_observation()
+        .active
+        .map(|selection| selection.backend);
+    report_model_runtime_checks_for_backend(report, active_backend);
 
     // --- pipeline stages (#276) -----------------------------------------
     // Each stage's model CANDIDATE from this process's search order. A
@@ -2271,32 +2721,7 @@ fn doctor_run_inner(
             "recognition" => "stage-recognition-model",
             other => unreachable!("file-backed stage without a check id: {other}"),
         };
-        let (state, line) = match &s.resolved {
-            Some(c) if c.readable => (
-                State::Pass,
-                format!("{file} — {} ({})", c.origin, c.path.display()),
-            ),
-            // Present but not readable as a regular file: the daemon's
-            // fs::read of this same candidate would fail, so this is at
-            // least as bad as absent and must not report Pass.
-            Some(c) => (
-                if s.required { State::Fail } else { State::Warn },
-                format!(
-                    "{file} — {} ({}) exists but is NOT readable as a model file; \
-                     the daemon's load of it would fail",
-                    c.origin,
-                    c.path.display()
-                ),
-            ),
-            None if s.required => (
-                State::Fail,
-                format!("{file} — NOT FOUND; the daemon cannot start without it"),
-            ),
-            None => (
-                State::Warn,
-                format!("{file} — not found; detection-rescue alignment is disabled"),
-            ),
-        };
+        let (state, line) = stage_model_check(&s, file, active_backend);
         dout!(report, "  {}: {line}", s.stage);
         report.check_detail(id, state, line);
     }
@@ -2380,14 +2805,18 @@ fn doctor_run_inner(
     // pushed the user to the password, a mistype or two can escalate into
     // what looks like a broken password (live incident, 2026-09-17).
     report_faillock_state(report, &user);
-    let recovery = daemon_request(&irlume_common::Request::RecoveryStatus { user: user.clone() });
-    match recovery {
+    let recovery_io = irlume_common::client::request(&irlume_common::Request::RecoveryStatus {
+        user: user.clone(),
+    });
+    match &recovery_io {
         Ok(irlume_common::Response::RecoveryStatus {
             encrypted,
             recovery_set,
             key_present,
             tpm_present,
         }) => {
+            let (encrypted, recovery_set, key_present, tpm_present) =
+                (*encrypted, *recovery_set, *key_present, *tpm_present);
             dout!(
                 report,
                 "[doctor] templates ({user}): {} · recovery passphrase {}",
@@ -2441,14 +2870,17 @@ fn doctor_run_inner(
             );
         }
         _ => {
-            dout!(report, "[doctor] templates ({user}): unknown (daemon not reachable; run `irlume recovery status`)");
-            // Unknown, not failing: the store is root-only, so an unreachable
-            // daemon means we did not look, which is different from looking and
-            // finding plaintext.
-            report.check("templates", State::Unknown);
-            report.check("recovery-passphrase", State::Unknown);
+            let failure = classify_daemon_query_failure(&recovery_io);
+            let (human_line, machine_detail) = recovery_unknown_lines(&user, failure);
+            dout!(report, "{human_line}");
+            // Unknown, not failing: distinguish unreachable daemon, socket
+            // access denial, permission refusal, and store/metadata errors
+            // without leaking account names or raw error prose into JSON.
+            report.check_detail("templates", State::Unknown, machine_detail);
+            report.check_detail("recovery-passphrase", State::Unknown, machine_detail);
         }
     }
+    let recovery = recovery_io.map_err(|error| error.to_string());
     // What protects the sealed secrets at rest: the keyring secret (with its
     // policy) and the template key, against the storage irlumed reports with
     // `SealedStorage` for its keyring and template-key directories and `/`,
@@ -2546,82 +2978,103 @@ fn doctor_run_inner(
     // pam-auth-update on Debian) and dropped irlume's lines. Face still falls
     // back to the password, so this is not a lockout, but face login silently
     // stopped working. Surface it with the one-command fix.
-    let (enrolled, ir_ratio_calibrated, camera_groups, camera_store_error) =
-        match daemon_request(&irlume_common::Request::ListProfiles {
-            user: user.clone(),
-            structured_errors: false,
-            handles: false,
-            report_backend_generation: false,
-        }) {
-            Ok(irlume_common::Response::Enrollment {
-                ref profiles,
-                ir_ratio_calibrated,
-                ref camera_groups,
-                ref camera_store_error,
-                ..
-            }) => (
-                !profiles.is_empty(),
-                ir_ratio_calibrated,
-                camera_groups.clone(),
-                camera_store_error.clone(),
-            ),
-            _ => (false, false, Vec::new(), None),
-        };
+    // Carry enrollment as known vs unknown (DIAG-BUG-012) instead of collapsing
+    // ListProfiles errors to an empty account.
+    let profiles_reply = irlume_common::client::request(&irlume_common::Request::ListProfiles {
+        user: user.clone(),
+        structured_errors: false,
+        handles: false,
+        report_backend_generation: false,
+    });
+    let enrollment = match &profiles_reply {
+        Ok(irlume_common::Response::Enrollment {
+            profiles,
+            ir_ratio_calibrated,
+            camera_groups,
+            camera_store_error,
+            ..
+        }) => EnrollmentObservation::Known {
+            enrolled: !profiles.is_empty(),
+            ir_ratio_calibrated: *ir_ratio_calibrated,
+            camera_groups: camera_groups.clone(),
+            camera_store_error: camera_store_error.clone(),
+        },
+        _ => EnrollmentObservation::Unknown(classify_daemon_query_failure(&profiles_reply)),
+    };
     // Secondary camera groups (ADR-0024): a store that cannot be summarized
     // or a stale/disconnected group is a Warn, never a silent absence.
-    if let Some(error) = &camera_store_error {
-        dout!(report, "[doctor] camera groups unusable: {error}");
-        report.check("camera-groups", State::Warn);
-    } else if !camera_groups.is_empty() {
-        for group in &camera_groups {
-            let mut problems = Vec::new();
-            if group.stale {
-                problems.push("stale (primary changed; re-add the camera)");
+    if let EnrollmentObservation::Known {
+        camera_groups,
+        camera_store_error,
+        ..
+    } = &enrollment
+    {
+        if let Some(error) = camera_store_error {
+            dout!(report, "[doctor] camera groups unusable: {error}");
+            report.check("camera-groups", State::Warn);
+        } else if !camera_groups.is_empty() {
+            for group in camera_groups {
+                let mut problems = Vec::new();
+                if group.stale {
+                    problems.push("stale (primary changed; re-add the camera)");
+                }
+                if !group.connected {
+                    problems.push("disconnected");
+                }
+                if problems.is_empty() {
+                    dout!(report, "[doctor] camera group {} is healthy", group.id);
+                } else {
+                    dout!(
+                        report,
+                        "[doctor] camera group {}: {}",
+                        group.id,
+                        problems.join(", ")
+                    );
+                }
             }
-            if !group.connected {
-                problems.push("disconnected");
-            }
-            if problems.is_empty() {
-                dout!(report, "[doctor] camera group {} is healthy", group.id);
-            } else {
-                dout!(
-                    report,
-                    "[doctor] camera group {}: {}",
-                    group.id,
-                    problems.join(", ")
-                );
-            }
+            let unhealthy = camera_groups.iter().any(|g| g.stale || !g.connected);
+            report.check(
+                "camera-groups",
+                if unhealthy { State::Warn } else { State::Pass },
+            );
         }
-        let unhealthy = camera_groups.iter().any(|g| g.stale || !g.connected);
-        report.check(
-            "camera-groups",
-            if unhealthy { State::Warn } else { State::Pass },
-        );
     }
     // An IR enrollment made before the per-user center/edge floor existed carries
     // no recorded ratio, so the personalized anti-print check never engages (new
     // IR enrollments fit it automatically). Nudge a re-enroll to activate it.
     // Secure/IR hardware only, and only when actually enrolled.
     let ir_pair = passive_ir_pair.unwrap_or_else(|| crate::caps().ir_pair);
-    report.check(
+    let (ir_cal_state, ir_cal_detail) = ir_calibration_check(&enrollment, ir_pair);
+    report.check_opt_detail_with_reason(
         "ir-calibration",
-        if !enrolled || !ir_pair {
-            // Not applicable on this machine or for this account; reported so a
-            // consumer sees the check ran rather than silently vanishing.
-            State::Info
-        } else if ir_ratio_calibrated {
-            State::Pass
-        } else {
-            State::Warn
-        },
+        ir_cal_state,
+        ir_cal_detail.map(str::to_owned),
+        None,
     );
-    if enrolled && !ir_ratio_calibrated && ir_pair {
-        dout!(
-            report,
-            "[doctor] {user}'s face enrollment predates the per-user IR center/edge floor\n     \
-             (an anti-print check that new IR enrollments fit automatically).\n     \
-             Re-enroll to activate it: the TUI Profiles tab, or `sudo irlume enroll`."
-        );
+    match (&enrollment, ir_pair) {
+        (
+            EnrollmentObservation::Known {
+                enrolled: true,
+                ir_ratio_calibrated: false,
+                ..
+            },
+            true,
+        ) => {
+            dout!(
+                report,
+                "[doctor] {user}'s face enrollment predates the per-user IR center/edge floor\n     \
+                 (an anti-print check that new IR enrollments fit automatically).\n     \
+                 Re-enroll to activate it: the TUI Profiles tab, or `sudo irlume enroll`."
+            );
+        }
+        (EnrollmentObservation::Unknown(failure), true) => {
+            dout!(
+                report,
+                "[doctor] IR calibration ({user}): unknown ({})",
+                enrollment_unknown_detail(*failure)
+            );
+        }
+        _ => {}
     }
     // The greeter the ACTIVE display manager consults, not any-of. `login_wired`
     // is true when ANY greeter, the lock screen, or the fingerprint-keyring
@@ -2634,27 +3087,38 @@ fn doctor_run_inner(
     // remote login screens) authenticates nothing, though reconcile counts
     // it as intact.
     let login_ok = crate::pamwire::active_login_wired_by_mode();
-    report.check(
+    let (login_state, login_detail) = login_wiring_check(login_ok, &enrollment);
+    report.check_opt_detail_with_reason(
         "login-wiring",
-        if login_ok {
-            State::Pass
-        } else if enrolled {
-            State::Warn
-        } else {
-            State::Info
-        },
+        login_state,
+        login_detail.map(str::to_owned),
+        None,
     );
     // A login screen irlume deliberately leaves unwired (a LightDM serving
     // XDMCP or VNC login screens to remote users); the display-manager check
     // below reports it.
     let unwired = crate::pamwire::active_dm_face_blocked();
-    if enrolled && !login_ok {
-        let nixos = crate::nixos::host_is_nixos();
-        let line = match &unwired {
-            Some((dm, _)) if !nixos => face_kept_off_login_line(&user, dm),
-            _ => unwired_login_line(&user, nixos),
-        };
-        dout!(report, "{line}");
+    if !login_ok {
+        match &enrollment {
+            EnrollmentObservation::Known { enrolled: true, .. } => {
+                let nixos = crate::nixos::host_is_nixos();
+                let line = match &unwired {
+                    Some((dm, _)) if !nixos => face_kept_off_login_line(&user, dm),
+                    _ => unwired_login_line(&user, nixos),
+                };
+                dout!(report, "{line}");
+            }
+            EnrollmentObservation::Unknown(failure) => {
+                dout!(
+                    report,
+                    "[doctor] login wiring ({user}): active greeter is not wired for face login; {}",
+                    enrollment_unknown_detail(*failure)
+                );
+            }
+            EnrollmentObservation::Known {
+                enrolled: false, ..
+            } => {}
+        }
     }
     // irlume's own /etc copies of vendor PAM files: whether each is in step
     // with its vendor copy. Emitted on every run; `pass` covers a machine with

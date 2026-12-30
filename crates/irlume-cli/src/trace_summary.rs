@@ -10,8 +10,8 @@ use irlume_common::diagnostics::{
     CameraRoleLabel, CaptureSchedule, CaptureScheduleSource, CategoricalOutcome,
     EmitterTraceOutcome, ExactFraction, ExactStreamContract, IrFaceRoiTraceOutcome, OperationClass,
     QualificationReason, QualificationState, RateEvidenceDecision, RuntimeViolationLabel,
-    ShareSafeEventKind, TraceEventKind, TraceRecord, TraceRefusalReason, TraceStage,
-    V5_TRACE_SCHEMA_VERSION,
+    ShareSafeEventKind, SpeculativeIdentityOutcome, TraceEventKind, TraceRecord,
+    TraceRefusalReason, TraceStage, V5_TRACE_SCHEMA_VERSION,
 };
 
 use crate::trace::{
@@ -63,7 +63,8 @@ pub(crate) fn summarize_records(records: &[TraceRecord]) -> Result<String, Strin
             | TraceEventKind::DetectorCount { .. }
             | TraceEventKind::RateEvidence { .. }
             | TraceEventKind::Decision { .. }
-            | TraceEventKind::AuthenticationRefusal { .. } => {}
+            | TraceEventKind::AuthenticationRefusal { .. }
+            | TraceEventKind::SpeculativeIdentity { .. } => {}
         }
     }
 
@@ -144,7 +145,8 @@ const fn is_control_event(event: &TraceEventKind) -> bool {
         | TraceEventKind::DetectorCount { .. }
         | TraceEventKind::RateEvidence { .. }
         | TraceEventKind::Decision { .. }
-        | TraceEventKind::AuthenticationRefusal { .. } => false,
+        | TraceEventKind::AuthenticationRefusal { .. }
+        | TraceEventKind::SpeculativeIdentity { .. } => false,
     }
 }
 
@@ -402,6 +404,7 @@ struct OperationAccumulator {
     ir_streams: RoleStreamTracker,
     intervals: Vec<StageInterval>,
     stages: Vec<StageStats>,
+    speculative_identity: Vec<(SpeculativeIdentityOutcome, u64)>,
     emitters: Vec<(EmitterTraceOutcome, u64)>,
     ir_face_roi: Vec<IrFaceRoiSummaryEntry>,
     rgb_detections: Option<CountStats>,
@@ -523,6 +526,15 @@ impl OperationAccumulator {
                         total_us: *elapsed_us,
                     });
                 }
+            }
+            TraceEventKind::SpeculativeIdentity { outcome } => {
+                if let Some((last, count)) = self.speculative_identity.last_mut() {
+                    if *last == *outcome {
+                        *count = count.saturating_add(1);
+                        return;
+                    }
+                }
+                self.speculative_identity.push((*outcome, 1));
             }
             TraceEventKind::Emitter { outcome } => {
                 if let Some((last, count)) = self.emitters.last_mut() {
@@ -820,6 +832,21 @@ fn render_operation(
         }
     }
 
+    if !acc.speculative_identity.is_empty() {
+        let items: Vec<String> = acc
+            .speculative_identity
+            .iter()
+            .map(|(outcome, count)| {
+                if *count == 1 {
+                    format!("{outcome:?}")
+                } else {
+                    format!("{outcome:?} x{count}")
+                }
+            })
+            .collect();
+        writeln!(output, "  speculative-identity: {}", items.join(", ")).unwrap();
+    }
+
     if !acc.emitters.is_empty() {
         let items: Vec<String> = acc
             .emitters
@@ -842,7 +869,10 @@ fn render_operation(
             .map(|entry| {
                 let base = match entry.settle_frames {
                     Some((ir, lit, rgb)) => {
-                        format!("{:?} ({lit}/{ir} lit/ir, {rgb} rgb settled)", entry.outcome)
+                        format!(
+                            "{:?} (drained {ir} IR, {lit} lit, {rgb} RGB; convergence unknown)",
+                            entry.outcome
+                        )
                     }
                     None if entry.proactive => {
                         format!("{:?} (proactive)", entry.outcome)
@@ -888,7 +918,7 @@ fn render_operation(
             | OperationClass::Enrollment
             | OperationClass::Identification
     ) {
-        let exposure_suffix = ir_washout_exposure_suffix(operation_records);
+        let exposure_suffix = ir_washout_exposure_suffix(operation_records, dropped);
         if dropped > 0 {
             let observed_above = operation_records
                 .iter()
@@ -1835,7 +1865,7 @@ mod tests {
         assert!(out.contains("observed stages (incomplete):"), "{out}");
         assert!(
             out.contains(
-                "ir-washout: inconclusive (events dropped before recording); exposure response not tested"
+                "ir-washout: inconclusive (events dropped before recording); exposure response unknown (events dropped before recording)"
             ),
             "{out}"
         );
@@ -1855,7 +1885,7 @@ mod tests {
         let out_above = summarize_records(&above_limit).unwrap();
         assert!(
             out_above.contains(
-                "ir-washout: saturation observed above the recorded limit; exposure response not tested"
+                "ir-washout: saturation observed above the recorded limit; exposure response unknown (events dropped before recording)"
             ),
             "{out_above}"
         );
@@ -3196,7 +3226,7 @@ mod tests {
         assert!(out.contains("IrFaceRoiSettle 1.201 s"), "{out}");
         assert!(
             out.contains(
-                "  ir-face-roi: Applied (12/24 lit/ir, 9 rgb settled), Rejected x2, Applied (settle incomplete)\n"
+                "  ir-face-roi: Applied (drained 24 IR, 12 lit, 9 RGB; convergence unknown), Rejected x2, Applied (settle incomplete)\n"
             ),
             "{out}"
         );
@@ -3226,7 +3256,7 @@ mod tests {
         );
         assert!(
             out_dropped.contains(
-                "  ir-face-roi: Applied (12/24 lit/ir, 9 rgb settled), Rejected x2, Applied (settle incomplete)\n"
+                "  ir-face-roi: Applied (drained 24 IR, 12 lit, 9 RGB; convergence unknown), Rejected x2, Applied (settle incomplete)\n"
             ),
             "{out_dropped}"
         );
@@ -3378,7 +3408,7 @@ mod tests {
         );
         assert!(
             out.contains(
-                "  ir-face-roi: Unsupported (proactive), Applied (proactive), Applied (7/14 lit/ir, 5 rgb settled), Applied (settle incomplete)\n"
+                "  ir-face-roi: Unsupported (proactive), Applied (proactive), Applied (drained 14 IR, 7 lit, 5 RGB; convergence unknown), Applied (settle incomplete)\n"
             ),
             "reactive interrupted settles must still render as settle incomplete: {out}"
         );
@@ -3549,18 +3579,21 @@ mod tests {
             .collect();
         assert_eq!(washout_lines.len(), 4, "{out}");
         assert!(
-            washout_lines[0].ends_with("; IR Face-AE ROI applied and settled"),
-            "settled Face-AE ROI must not claim exposure response not tested: {:?}",
+            washout_lines[0].ends_with(
+                "; IR Face-AE ROI applied; drained 24 IR, 12 lit, 9 RGB; convergence unknown"
+            ),
+            "drained Face-AE ROI must report counts with convergence unknown and never settled: {:?}",
             washout_lines[0]
         );
         assert!(
-            !washout_lines[0].contains("exposure response not tested"),
+            !washout_lines[0].contains("settled")
+                && !washout_lines[0].contains("exposure response not tested"),
             "{:?}",
             washout_lines[0]
         );
         assert!(
-            washout_lines[1].ends_with("; IR Face-AE ROI applied"),
-            "proactive Face-AE ROI must not claim exposure response not tested: {:?}",
+            washout_lines[1].ends_with("; IR Face-AE ROI applied; convergence unknown"),
+            "proactive Face-AE ROI must report convergence unknown: {:?}",
             washout_lines[1]
         );
         assert!(
@@ -3569,8 +3602,10 @@ mod tests {
             washout_lines[1]
         );
         assert!(
-            washout_lines[2].ends_with("; IR Face-AE ROI applied"),
-            "zero settle_ir_frames must not claim settled: {:?}",
+            washout_lines[2].ends_with(
+                "; IR Face-AE ROI applied; drained 0 IR, 0 lit, 0 RGB; convergence unknown"
+            ),
+            "zero settle_ir_frames must report counts with convergence unknown: {:?}",
             washout_lines[2]
         );
         assert!(
@@ -3602,19 +3637,191 @@ mod tests {
             .collect();
         assert_eq!(dropped_washout.len(), 4, "{out_dropped}");
         assert!(
-            dropped_washout[0].ends_with("; IR Face-AE ROI applied and settled"),
+            dropped_washout[0].ends_with(
+                "; IR Face-AE ROI applied; drained 24 IR, 12 lit, 9 RGB; convergence unknown"
+            ),
             "{:?}",
             dropped_washout[0]
         );
         assert!(
-            dropped_washout[2].ends_with("; IR Face-AE ROI applied"),
+            dropped_washout[2].ends_with(
+                "; IR Face-AE ROI applied; drained 0 IR, 0 lit, 0 RGB; convergence unknown"
+            ),
             "{:?}",
             dropped_washout[2]
         );
         assert!(
-            dropped_washout[3].ends_with("; exposure response not tested"),
-            "{:?}",
             dropped_washout[3]
+                .ends_with("; exposure response unknown (events dropped before recording)"),
+            "dropped events must not produce categorical 'exposure response not tested': {:?}",
+            dropped_washout[3]
+        );
+    }
+
+    #[test]
+    fn summary_unlit_1_0_0_never_claims_settled_and_renders_speculative_identity() {
+        let ctrl = [0x00; 16];
+        let op_accepted = [0x91; 16];
+        let op_discarded = [0x92; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                30_000,
+                op_accepted,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 20_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                45_000,
+                op_accepted,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::RgbCapture,
+                    elapsed_us: 35_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                70_000,
+                op_accepted,
+                OperationClass::Authentication,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                72_000,
+                op_accepted,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: Some(1),
+                    settle_lit_frames: Some(0),
+                    settle_rgb_frames: Some(0),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                75_000,
+                op_accepted,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                130_000,
+                op_discarded,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 20_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                170_000,
+                op_discarded,
+                OperationClass::Authentication,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Discarded,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                8,
+                190_000,
+                op_discarded,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IdentityInference,
+                    elapsed_us: 20_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                9,
+                195_000,
+                op_discarded,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                10,
+                200_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            !out.contains("settled"),
+            "1/0/0 must never say settled: {out}"
+        );
+        assert!(
+            out.contains("Applied (drained 1 IR, 0 lit, 0 RGB; convergence unknown)"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "; IR Face-AE ROI applied; drained 1 IR, 0 lit, 0 RGB; convergence unknown"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("  speculative-identity: Consumed\n"), "{out}");
+        assert!(out.contains("  speculative-identity: Discarded\n"), "{out}");
+        assert!(
+            out.contains("stages: 35.0 ms, residual: 30.0 ms"),
+            "overlapped worker [10..30ms] inside capture [10..45ms] keeps stage union 35.0 ms (span 65.0 ms): {out}"
         );
     }
 }

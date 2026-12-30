@@ -1051,6 +1051,7 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
             backend_generation: None,
@@ -1120,6 +1121,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
             backend_generation: None,
@@ -1173,6 +1175,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
             backend_generation: None,
@@ -1266,6 +1269,7 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         Request::ListProfiles { .. } => Response::Error("store metadata unreadable".into()),
         Request::Enroll { .. } => {
@@ -1843,6 +1847,209 @@ fn trace_summary_warns_on_stderr_when_parent_sync_fails_while_keeping_success() 
         assert!(
             stderr.contains("irlume trace summary: durability warning:"),
             "non-root parent fsync EACCES must warn on stderr; got stderr={stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_and_logs_debug_reject_unknown_or_contradictory_args_before_rpc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let sb = Sandbox::new("arg-validation-no-rpc");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    serve(&sb.sock(), move |_| {
+        hits_server.fetch_add(1, Ordering::Relaxed);
+        Response::Pong
+    });
+
+    for argv in [
+        &["doctor", "--chek"][..],
+        &["doctor", "--check", "--check"][..],
+        &["doctor", "--user"][..],
+        &["doctor", "stray"][..],
+        &["logs", "debug", "status", "off"][..],
+        &["logs", "debug", "on", "off"][..],
+        &["logs", "debug", "off", "--extra"][..],
+        &["logs", "debug", "--bogus"][..],
+    ] {
+        let (code, _, stderr) = run(&mut sb.cmd(argv), "invalid argv");
+        assert_eq!(code, 2, "expected exit 2 for {argv:?}; stderr={stderr}");
+    }
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        0,
+        "invalid doctor or logs debug invocations must not send any daemon RPC"
+    );
+}
+
+#[test]
+fn status_on_socket_eacces_reports_readiness_unknown_and_skips_followup_rpcs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if is_root() {
+        return;
+    }
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let sb = Sandbox::new("status-eacces");
+    let locked_dir = sb.path("locked-sock-dir");
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    let _restore = RestoreDirMode(locked_dir.clone());
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut cmd = sb.cmd(&["status", "--user", "tester"]);
+    cmd.env("IRLUME_SOCKET", locked_dir.join("irlume.sock"));
+    let (code, stdout, stderr) = run(&mut cmd, "status with EACCES socket");
+    drop(_restore);
+
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("daemon        : socket access denied; readiness unknown"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("daemon        : running"),
+        "EACCES must never claim daemon is running: {stdout}"
+    );
+    assert!(
+        stdout.contains("enrollment    : unknown (socket access denied)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("keyring unlock: unknown (socket access denied)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("preferences   : local observation; daemon socket access denied"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("daemon unreachable"),
+        "dependent observations must reuse socket access denied cause: {stdout}"
+    );
+}
+
+#[test]
+fn doctor_store_errors_and_tpm_requires_admin_reason_in_json() {
+    let sb = Sandbox::new("doctor-store-and-admin");
+    serve(&sb.sock(), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::Health => Response::Health {
+            tier: "none".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: false,
+            adapter: false,
+            rgb_pad: None,
+            ir_pad: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+            model_cache: None,
+            capture_blocked: None,
+            debug_logging_active: Some(false),
+        },
+        Request::RecoveryStatus { .. } => {
+            Response::Error("template metadata store unreadable: sqlite page error".into())
+        }
+        Request::ListProfiles { .. } => {
+            Response::Error("enrollment store corrupt for secret-user-xyz".into())
+        }
+        Request::TpmReadiness => {
+            Response::Error("TPM readiness requires root (peer uid 1000)".into())
+        }
+        Request::TpmEndorsement => {
+            Response::Error("TPM endorsement requires root (peer uid 1000)".into())
+        }
+        _ => Response::Error("bad request".into()),
+    });
+
+    // Human report must NOT misreport a store error as "daemon not reachable".
+    let (code, human, err) = run(
+        &mut sb.cmd(&["doctor", "--user", "secret-user-xyz"]),
+        "doctor human store error",
+    );
+    assert_eq!(code, 0, "{human}\n{err}");
+    let templates_line = human
+        .lines()
+        .find(|line| line.starts_with("[doctor] templates (secret-user-xyz):"))
+        .unwrap_or_else(|| panic!("missing templates line: {human}"));
+    assert!(
+        templates_line.contains("store or metadata error"),
+        "{templates_line}"
+    );
+    assert!(
+        !templates_line.contains("daemon not reachable"),
+        "{templates_line}"
+    );
+
+    // Machine JSON must mark templates/recovery-passphrase unknown without leaking
+    // account names or raw store error prose, and emit `requires_admin` on actual
+    // root-privilege TPM refusals.
+    let (code, raw_json, err) = run(&mut sb.cmd(&["doctor", "--json"]), "doctor json");
+    assert_eq!(code, 0, "{raw_json}\n{err}");
+    let doc: serde_json::Value = serde_json::from_str(&raw_json).expect("valid doctor json");
+    let checks = doc["data"]["checks"].as_array().expect("checks array");
+    let find = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id}: {raw_json}"))
+    };
+
+    assert_eq!(find("templates")["state"], "unknown");
+    assert_eq!(find("recovery-passphrase")["state"], "unknown");
+    assert!(
+        !raw_json.contains("sqlite page error"),
+        "raw store error prose must not leak into JSON: {raw_json}"
+    );
+    assert!(
+        !raw_json.contains("secret-user-xyz"),
+        "account name must not leak into JSON: {raw_json}"
+    );
+
+    for admin_id in [
+        "tpm-firmware",
+        "tpm-pcr-bank",
+        "tpm-lockout",
+        "tpm-storage-keys",
+        "tpm-endorsement",
+    ] {
+        let check = find(admin_id);
+        assert_eq!(check["state"], "unknown", "{admin_id}: {check}");
+        assert_eq!(
+            check["reason"], "requires_admin",
+            "{admin_id} must expose typed requires_admin reason: {check}"
+        );
+    }
+
+    // With no daemon at all, none of the TPM checks may emit `requires_admin`.
+    let sb_down = Sandbox::new("doctor-down-no-admin-reason");
+    let (code, down_json, err) = run(&mut sb_down.cmd(&["doctor", "--json"]), "doctor json down");
+    assert_eq!(code, 0, "{down_json}\n{err}");
+    let down_doc: serde_json::Value = serde_json::from_str(&down_json).expect("valid json");
+    let down_checks = down_doc["data"]["checks"].as_array().expect("checks");
+    for id in [
+        "tpm",
+        "tpm-firmware",
+        "tpm-pcr-bank",
+        "tpm-lockout",
+        "tpm-storage-keys",
+        "tpm-endorsement",
+    ] {
+        let check = down_checks
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(
+            check.get("reason").is_none(),
+            "daemon-down {id} must NOT emit requires_admin: {check}"
         );
     }
 }

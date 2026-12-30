@@ -22,31 +22,106 @@ pub(crate) fn tpm_device() -> Option<&'static str> {
 /// had (another caller than root, an older or absent irlumed), `ask` gets
 /// `RecoveryStatus` for `user`, whose `tpm_present` says only that a TPM is
 /// configured: unknown when it is, a failure when it is not.
-pub(crate) fn tpm_check(
+/// Whether a `Request::TpmReadiness` reply is an actual root-privilege refusal.
+pub(crate) fn readiness_privilege_refused(
+    reply: &std::io::Result<irlume_common::Response>,
+) -> bool {
+    matches!(
+        reply,
+        Ok(irlume_common::Response::Error(error))
+            if crate::endorsement_check::is_root_privilege_refusal(error)
+    )
+}
+
+/// Structured result for doctor's `tpm` check: state, human line, sanitized
+/// machine detail (`None` only for a local device node pass), and optional
+/// typed [`crate::doctor_report::CheckReason`].
+pub(crate) fn tpm_check_report(
     device: Option<&'static str>,
     user: &str,
     readiness: &std::io::Result<irlume_common::Response>,
     ask: impl FnOnce(&irlume_common::Request) -> std::io::Result<irlume_common::Response>,
-) -> (crate::doctor_report::State, String) {
-    use crate::doctor_report::State;
+) -> (
+    crate::doctor_report::State,
+    String,
+    Option<String>,
+    Option<crate::doctor_report::CheckReason>,
+) {
+    use crate::doctor_report::{CheckReason, State};
     use crate::tpm_presence::TpmPresence;
     match crate::tpm_presence::classify(device, user, readiness, ask) {
-        TpmPresence::DeviceNode(d) => (State::Pass, format!("[doctor] TPM 2.0: {d} ✓")),
-        TpmPresence::ReadByDaemon => (State::Pass, TPM_READ_BY_IRLUMED_LINE.to_owned()),
+        TpmPresence::DeviceNode(d) => (State::Pass, format!("[doctor] TPM 2.0: {d} ✓"), None, None),
+        TpmPresence::ReadByDaemon => (
+            State::Pass,
+            TPM_READ_BY_IRLUMED_LINE.to_owned(),
+            Some("read by irlumed with no local device node".to_owned()),
+            None,
+        ),
         TpmPresence::Unreadable(reason) => (
             State::Fail,
             format!(
                 "[doctor] TPM 2.0: no device node here, and irlumed could not read its \
                  TPM ({reason}) ✗; required for sealing"
             ),
+            Some(
+                "no local TPM device node, and irlumed could not read its configured TPM"
+                    .to_owned(),
+            ),
+            None,
         ),
-        TpmPresence::ConfiguredUnverified => {
-            (State::Unknown, TPM_CONFIGURED_UNVERIFIED_LINE.to_owned())
+        TpmPresence::ConfiguredUnverified => (
+            State::Unknown,
+            TPM_CONFIGURED_UNVERIFIED_LINE.to_owned(),
+            Some(
+                "no local TPM device node; irlumed reports a TPM configured, but this caller \
+                 could not verify it"
+                    .to_owned(),
+            ),
+            readiness_privilege_refused(readiness).then_some(CheckReason::RequiresAdmin),
+        ),
+        TpmPresence::Absent => (
+            State::Fail,
+            TPM_NONE_LINE.to_owned(),
+            Some("no local TPM device node, and irlumed reports no TPM configured".to_owned()),
+            None,
+        ),
+        // Preserve the legacy failing exit contribution when irlumed gives no
+        // answer, but give it a distinct human line and sanitized machine
+        // detail instead of asserting "none" (DIAG-BUG-021).
+        TpmPresence::Unanswered(reason) => {
+            let machine_detail = if reason == "irlumed is not running" {
+                "no local TPM device node, and irlumed is not running; a daemon-side TPM \
+                 transport is not ruled out"
+            } else if reason.contains("not authorized") || reason.contains("NotAuthorized") {
+                "no local TPM device node, and irlumed refused the status query; a daemon-side \
+                 TPM transport is not ruled out"
+            } else {
+                "no local TPM device node, and irlumed gave no TPM answer; a daemon-side TPM \
+                 transport is not ruled out"
+            };
+            (
+                State::Fail,
+                format!(
+                    "[doctor] TPM 2.0: no device node here, and irlumed gave no TPM answer \
+                     ({reason}) ✗; a TPM irlumed reaches another way (an IRLUME_TCTI transport, \
+                     for example) is not ruled out"
+                ),
+                Some(machine_detail.to_owned()),
+                None,
+            )
         }
-        // The doctor keeps its long-standing failure when irlumed gives no
-        // answer; `irlume diag`, `deps` and the support report name it.
-        TpmPresence::Absent | TpmPresence::Unanswered(_) => (State::Fail, TPM_NONE_LINE.to_owned()),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn tpm_check(
+    device: Option<&'static str>,
+    user: &str,
+    readiness: &std::io::Result<irlume_common::Response>,
+    ask: impl FnOnce(&irlume_common::Request) -> std::io::Result<irlume_common::Response>,
+) -> (crate::doctor_report::State, String) {
+    let (state, line, _, _) = tpm_check_report(device, user, readiness, ask);
+    (state, line)
 }
 
 /// The doctor's `tpm` line when irlumed read a TPM this process has no
@@ -75,6 +150,9 @@ pub(crate) struct TpmReport {
     pub(crate) lockout: Result<irlume_common::tpm_readiness::TpmLockout, String>,
     pub(crate) da_exempt_key: Result<irlume_common::tpm_readiness::DaExemptKey, String>,
     pub(crate) storage_keys: Result<Vec<irlume_common::tpm_readiness::StorageKeyEntry>, String>,
+    /// True only when `Request::TpmReadiness` returned an actual root-privilege
+    /// refusal from irlumed, never on timeouts, absent daemons, or older builds.
+    pub(crate) privilege_refused: bool,
 }
 
 /// Ask irlumed for its TPM readiness. Every way of getting no report (an
@@ -84,7 +162,7 @@ pub(crate) fn tpm_readiness(
     ask: impl FnOnce(&irlume_common::Request) -> std::io::Result<irlume_common::Response>,
 ) -> TpmReport {
     use irlume_common::Response;
-    let reason = match ask(&irlume_common::Request::TpmReadiness) {
+    let (reason, privilege_refused) = match ask(&irlume_common::Request::TpmReadiness) {
         Ok(Response::TpmReadiness {
             identity,
             pcr_bank,
@@ -100,17 +178,22 @@ pub(crate) fn tpm_readiness(
                 lockout,
                 da_exempt_key,
                 storage_keys,
+                privilege_refused: false,
             }
         }
-        Ok(Response::Error(error)) if error == "bad request" => {
-            "this irlumed predates the TPM readiness report".to_owned()
+        Ok(Response::Error(error)) if error == "bad request" => (
+            "this irlumed predates the TPM readiness report".to_owned(),
+            false,
+        ),
+        Ok(Response::Error(error)) => {
+            let refused = crate::endorsement_check::is_root_privilege_refusal(&error);
+            (format!("irlumed: {error}"), refused)
         }
-        Ok(Response::Error(error)) => format!("irlumed: {error}"),
         Err(error) if irlume_common::client::proves_daemon_absent(&error) => {
-            "irlumed is not running".to_owned()
+            ("irlumed is not running".to_owned(), false)
         }
-        Err(error) => format!("irlumed's reply could not be read: {error}"),
-        Ok(_) => "irlumed returned an unexpected reply".to_owned(),
+        Err(error) => (format!("irlumed's reply could not be read: {error}"), false),
+        Ok(_) => ("irlumed returned an unexpected reply".to_owned(), false),
     };
     TpmReport {
         identity: Err(reason.clone()),
@@ -119,6 +202,7 @@ pub(crate) fn tpm_readiness(
         lockout: Err(reason.clone()),
         da_exempt_key: Err(reason.clone()),
         storage_keys: Err(reason),
+        privilege_refused,
     }
 }
 
@@ -1094,6 +1178,21 @@ pub(crate) fn firmware_text(text: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// The `pcr7-binding` check with a typed [`crate::doctor_report::CheckReason`]
+/// emitted only when the firmware event log returned `PermissionDenied` (`NotRoot`).
+pub(crate) fn pcr7_binding_check_with_reason(
+    read: &EventLogRead,
+) -> (
+    crate::doctor_report::State,
+    String,
+    Option<crate::doctor_report::CheckReason>,
+) {
+    let (state, detail) = pcr7_binding_check(read);
+    let reason = matches!(read, EventLogRead::NotRoot)
+        .then_some(crate::doctor_report::CheckReason::RequiresAdmin);
+    (state, detail, reason)
 }
 
 /// The `pcr7-binding` check: what PCR 7 bound in this boot, from the

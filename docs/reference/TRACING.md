@@ -1,6 +1,6 @@
 # Logs, pipeline tracing, and deep diagnostics
 
-This reference documents daemon journal messages, `irlume-gkr-unlock` delivery logs, per-stage pipeline tracing (schemas 1 through 8), persistent debug logging, local PAM testing, SELinux/KWallet checks, camera role classification, YUYV-IR descriptor rules, cue tuning variables, and developer benchmarks.
+This reference documents daemon journal messages, `irlume-gkr-unlock` delivery logs, per-stage pipeline tracing (schemas 1 through 9), persistent debug logging, local PAM testing, SELinux/KWallet checks, camera role classification, YUYV-IR descriptor rules, cue tuning variables, and developer benchmarks.
 
 For symptom-first fixes, start with [Troubleshooting](../user/DEBUGGING.md). All traces record numbers and status lines only, never camera frames, embeddings, credentials, or reusable biometric data.
 
@@ -71,7 +71,7 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 
 | Command | Intended audience | What it renders |
 |---|---|---|
-| `irlume trace summary FILE.jsonl [--output FILE.txt]` | Public issues (inspect first) | Chronological per-operation summary of capture schedule, stream contracts, rate establishment, segmented delivered rates and drops, per-stage timings, emitter outcomes, IR Face-AE ROI outcomes, detection counts, refusal categories, and fixed categorical IR washout prose. Structurally omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` hex values. Works on schemas 1 through 8. |
+| `irlume trace summary FILE.jsonl [--output FILE.txt]` | Public issues (inspect first) | Chronological per-operation summary of capture schedule, stream contracts, rate establishment, segmented delivered rates and drops, per-stage timings, emitter outcomes, IR Face-AE ROI outcomes, speculative identity outcomes, detection counts, refusal categories, and fixed categorical IR washout prose. Structurally omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` hex values. Works on schemas 1 through 9. |
 | `irlume trace explain FILE.jsonl [--output FILE.txt]` | Local privileged inspection only | Complete validated event timeline, including exact `Decision` liveness scores, match cosines, and thresholds. Never paste publicly ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md)). |
 | `irlume trace analyze FILE.jsonl [--output FILE.txt]` | Local or issue timing triage | Merged wall-clock stage intervals (`span_us`, `stage_union_us`, `residual_us`, blocks, gaps, sequential envelope, `Finalization` pairing; requires schema 5+). |
 
@@ -85,9 +85,9 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 - Output files are created as regular mode-`0600` files owned by their creator inside a private, searchable local directory (for example mode `0700`). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
 - `--duration` bounds new observations on the daemon's monotonic clock (not when a slow reader consumes each line). `irlumed` admits one collecting trace and can drain an expired trace while its replacement collects. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
 
-### Trace schema versions (1 through 8)
+### Trace schema versions (1 through 9)
 
-The recorder requests schema 8 (current daemons honor schemas 1 through 8; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
+The recorder requests schema 9 (current daemons honor schemas 1 through 9; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
 
 #### Schema 4: `capture_setup` and `finalization`
 
@@ -136,6 +136,14 @@ Schema 8 adds one stage timing (`ir_face_roi_settle`) and one share-safe event (
 - `ir_face_roi_settle`: wall-clock duration of `drain_pair_for_roi_settle` after an `Applied` ROI write or a post-proactive `SettleExisting` settle drain on concurrent authentication or enrollment paths, emitted whether the drain completes or exits early on error or cancellation.
 - `ir_face_roi`: closed `outcome` enum (`applied`, `disabled`, `unsupported`, `rejected`, `contended`, `circuit_broken`) recorded for each `apply_face_roi` attempt and for a post-proactive `SettleExisting` settle drain (which emits a reactive `applied` event carrying settle counts without issuing a second V4L2 write, so up to 3 `applied` events can appear across a 2-write attempt; `circuit_broken` reports hardware/store breaker outcomes returned by `apply_face_roi`, not session-level optical no-op skips in `IrWashoutRoiSession`), an optional `proactive: true` flag (omitted when false) for fire-and-forget Round-1 proactive writes that intentionally skip settling ([ADR-0048](../architecture/adr/0048-washout-only-ir-face-roi.md#amendment-2026-12-25-proactive-round-1-native-ir-face-ae-roi)), and optional settle frame counts (`settle_ir_frames`, `settle_lit_frames`, `settle_rgb_frames`, populated together on every non-error `drain_pair_for_roi_settle` return for reactive `applied` events, including drains bounded by the settle deadline or 28-frame ceiling, and omitted on proactive events or when a reactive settle exits via error, cancellation, or unwind). Carries zero face coordinates, brightness readings, or biometric scores. `irlume trace summary` renders an `ir-face-roi:` line when present (`Applied (proactive)` or `<Outcome> (proactive)` for proactive attempts, and `Applied (settle incomplete)` when reactive settle counts are omitted).
 - **Backward compatibility:** Schema-7 and older subscribers omit both `ir_face_roi_settle` and `ir_face_roi` before backpressure accounting while preserving contiguous sequence numbers. Offline readers refuse both in files labeled schema 7 or older.
+
+#### Schema 9: speculative Vote-4 identity timing and outcome
+
+Schema 9 adds one stage timing (`speculative_identity_inference`) and one share-safe event (`speculative_identity`) so Vote-4 speculative pair-identity worker execution is attributed at worker completion rather than misplaced at Vote-5 consumption time:
+
+- `speculative_identity_inference`: wall-clock duration emitted immediately when the Vote-4 speculative identity worker completes, preserving monotonic sequence timestamps without colliding with or duplicating Vote-5 `identity_inference`.
+- `speculative_identity`: closed `outcome` enum (`consumed` or `discarded`) emitted when Vote-5 preparation accepts or rejects the completed speculative result, or via an RAII drop guard when an early exit (cancellation, deadline, capture/drain fault, contract violation, or assessment error) drops a completed worker result before Vote-5 preparation. `irlume trace summary` renders a `speculative-identity:` line (`Consumed` or `Discarded`) when present.
+- **Backward compatibility:** Schema-8 and older subscribers omit both `speculative_identity_inference` and `speculative_identity` before queue, drop, and sequence accounting while preserving contiguous sequence numbers. Offline readers refuse both in files labeled schema 8 or older.
 
 ## Persistent debug logging (`irlume logs debug`)
 

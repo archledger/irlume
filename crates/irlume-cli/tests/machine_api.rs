@@ -589,6 +589,7 @@ fn support_report_json_treats_invalid_daemon_reply_as_collection_failed_and_coll
         split_trust: Some(false),
         model_cache: None,
         capture_blocked: Some(false),
+        debug_logging_active: None,
     })
     .unwrap();
 
@@ -1233,6 +1234,7 @@ fn doctor_model_cache_check_renders_daemon_health_summary() {
                                 apparmor: None,
                                 split_trust: Some(false),
                                 capture_blocked: Some(true),
+                                debug_logging_active: None,
                                 model_cache: Some(irlume_common::ModelCacheStatus::Active {
                                     cached_roles: vec!["recognizer".into(), "rgb_pad".into()],
                                     fsverity_active: true,
@@ -3577,6 +3579,7 @@ impl MachineLoginFixture {
                         split_trust: None,
                         model_cache: None,
                         capture_blocked: None,
+                        debug_logging_active: None,
                     },
                     _ => irlume_common::Response::Error("unexpected request".into()),
                 };

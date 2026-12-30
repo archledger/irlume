@@ -34,6 +34,29 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Activate Phase 2 Track 2.2 deny-only near-field 3D-mesh NIR photometry
+  (`IrSamplingSource::IrNativeMesh`) across paired RGB+IR (evaluated once on
+  settled Vote 5 in multi-vote authentication and immediately on 1-shot
+  `identify`, `assess`, `liveness_selftest`, enrollment, and
+  `IRLUME_GRACE_MS=0`) and SecureDark IR-only paths (`settle_dark_liveness_and_trace`,
+  `grouped_evidence_refusal`, and `assess_prepared` non-retry guard), denying
+  flat and curved 2D spoofs only under joint L2 + robust Huber agreement
+  (`delta_r2_quad < -0.45 && huber_loss_ratio_quad_over_3d < 0.42`) while
+  keeping every abstention fail-neutral; add the single shared rollback valve
+  `irlume_common::config::phase2_photometry_enabled()` (`IRLUME_PHASE2_PHOTOMETRY=0`
+  disables both gating and default-on bounded strobe burst retention); add
+  fd-bound Logitech BRIO (`046d:085e`) `250` ISP white-level rail capping in
+  `irlume-camera` while preserving ADR-0031 unknown-rail fail-closed contracts;
+  add compiled per-camera-class IR inverse-CRF lookup (`PowerGamma(2.2)` for
+  8-bit IR, `Linear` for `Grey16`, preserving `CodeRange::Limited16To235` on
+  `white_level == Some(235)`), unknown-rail-only `flat_cross` washout
+  abstention (`tight_bright_frac > 0.15`), one-sided bilateral yaw support, and
+  the in-frame forehead hair/bangs occlusion guard (`fh_med < 0.70 * mf_med`
+  dropping to 3-zone mid-face support); and update `phase2_hw_capture`,
+  `phase2_hw_replay`, and `phase2_ablation` harnesses with qualification report
+  `docs/pad-results/2026-12-29-phase2b-photometry-qualification.md` (ADR-0050,
+  ADR-0001 amendment 2026-12-29).
+
 - Activate Phase 1B constant-time Q15/Q30 production face matching and exact
   `SO(512)` isometric IR-to-RGB cross-spectral rescue (`best_rgb` and
   `ir_match_in` in `crates/irlume-auth/src/identity_arms.rs`, eliminating

@@ -20,6 +20,13 @@
 > warrantable-training-data requirement below still governs grant-capable
 > models unchanged.
 
+> **Amended by ADR-0050 (2026-12-29):** [ADR-0050](0050-phase2-nir-lockin-and-nearfield-photometry.md)
+> activates pure-Rust, zero-weights Phase 2 Track 2.2 near-field 3D-mesh NIR
+> photometry (`IrNativeMesh`, deny-only) alongside the existing built-in IR
+> liveness gate and shipped PAD models, closing the large-format flat and
+> curved glossy print bypass without adding ML weights. See the dated amendment
+> below.
+
 ## Context
 
 Presentation Attack Detection (PAD) can be approached two ways: single-frame
@@ -189,3 +196,42 @@ users now inherit that false-rejection risk; every such failure falls back to
 the password, which is why the trade is acceptable, and widening the evidence
 beyond one subject remains the thing that would justify shipping rather than
 offering.
+
+## Amendment 2026-12-29: Phase 2 Track 2.2 pure-physics near-field 3D-mesh NIR photometry
+
+Amended by [ADR-0050](0050-phase2-nir-lockin-and-nearfield-photometry.md).
+
+The historical 2026-06-30 bypass (`69/70 = 98.6%` APCER on a life-size glossy
+vinyl banner) stemmed from evaluating IR shading with a single scalar
+center/edge brightness ratio that a large planar near-field reflector can
+reproduce. [ADR-0050](0050-phase2-nir-lockin-and-nearfield-photometry.md)
+activates a pure-Rust, zero-ML-weights deny-only physical liveness layer
+(Phase 2 Track 2.2): linearized strobe lock-in radiometry (`PowerGamma(2.2)`
+for 8-bit UVC IR, `Linear` for `Grey16`) coupled with near-field 3D canonical
+skull-mesh Lambertian vs 2D quadratic shading regression over native IR
+`FaceMesh` landmarks (`IrSamplingSource::IrNativeMesh`), denying flat and
+curved surfaces only when squared-error and robust Huber fits jointly agree
+(`delta_r2_quad < -0.45 && huber_loss_ratio_quad_over_3d < 0.42`) while keeping
+every abstention strictly fail-neutral.
+
+Across 5 independent active-IR cameras (568 evaluated live frames across 278
+humans and 90 flat/tilted/curved/on-actor 2D spoof attempts, of which 76
+reached Track 2.2 after 14 upstream BRIO `face_in_ir` rejections: 72
+non-abstaining evaluations and 4 fail-neutral abstentions; see
+[`2026-12-29-phase2b-photometry-qualification.md`](../../pad-results/2026-12-29-phase2b-photometry-qualification.md)),
+the unified gate achieved `1/568` (`0.18%` BPCER, 95% CI `[0.00%, 0.98%]`)
+while catching `71/76` (`93.4%`, 95% CI `[85.31%, 97.83%]`) of all Track
+2.2-eligible 2D/curved prints (counting the 4 fail-neutral abstentions as
+uncaught: `9/10` on ASUS UX5406S vinyl with `1` abstention and `2/6` on
+Logitech BRIO vinyl with `3` abstentions; `71/72 = 98.6%`, 95% CI
+`[92.50%, 99.96%]` conditional on non-abstention; `85/90 = 94.4%`, 95% CI
+`[87.51%, 98.17%]` overall when including the 14 upstream BRIO `face_in_ir`
+rejections). Rollback uses `IRLUME_PHASE2_PHOTOMETRY=0` via a systemd override
+and `irlumed` restart, with no enrollment or schema changes.
+
+**Retained residual risks:** 3D physical masks (including 3D cutouts with a
+live actor's nose protruding, caught at only `5/20 = 25.0%`), extreme direct
+sunlight washout (where Track 2.1/2.2 abstains fail-neutral), and active
+IR-emitting spoofs remain documented residual risks outside single-emitter
+near-field shading. Clean-BOM rules for grant-capable models and shipped PAD
+models ([ADR-0013](0013-ship-pad-models-default-on.md)) remain unchanged.

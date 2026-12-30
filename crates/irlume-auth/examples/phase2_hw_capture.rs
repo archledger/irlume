@@ -654,6 +654,7 @@ struct TrialCaptureInput<'a> {
     campaign_t0: Instant,
     trial_index: u32,
     roi_phase: RoiPhase,
+    roi_apply_outcome: Option<&'a str>,
     rgb: &'a Frame,
     ir: &'a Frame,
     primary_stats: &'a IrCaptureStats,
@@ -724,6 +725,7 @@ fn build_trial_bundle_data(input: &TrialCaptureInput<'_>) -> (TrialManifest, Vec
         stratum: args.stratum,
         trial_index: input.trial_index,
         roi_phase: input.roi_phase,
+        roi_apply_outcome: input.roi_apply_outcome.map(ToString::to_string),
         chained_bursts,
         crf_meta: args.crf_meta.clone(),
         mode: args.mode,
@@ -833,6 +835,25 @@ fn should_settle_after_roi_apply(outcome: RoiApplyOutcome) -> bool {
     outcome == RoiApplyOutcome::Applied
 }
 
+fn pre_trial_roi_phase(outcome: Option<RoiApplyOutcome>) -> RoiPhase {
+    if outcome.is_some_and(should_settle_after_roi_apply) {
+        RoiPhase::PreSettle
+    } else {
+        RoiPhase::None
+    }
+}
+
+fn roi_apply_outcome_label(outcome: RoiApplyOutcome) -> String {
+    match outcome {
+        RoiApplyOutcome::Applied => "applied".to_string(),
+        RoiApplyOutcome::Disabled => "disabled".to_string(),
+        RoiApplyOutcome::Unsupported => "unsupported".to_string(),
+        RoiApplyOutcome::Rejected => "rejected".to_string(),
+        RoiApplyOutcome::Contended => "contended".to_string(),
+        RoiApplyOutcome::CircuitBroken(reason) => format!("circuit_broken:{reason}"),
+    }
+}
+
 fn sequential_roi_settle_deadline(t_ir_open: Instant, now: Instant) -> Option<Instant> {
     let settle_deadline = t_ir_open
         .checked_add(SEQUENTIAL_IR_BUDGET.saturating_sub(SEQUENTIAL_POST_BURST_HEADROOM))?;
@@ -869,6 +890,7 @@ fn capture_concurrent_trial(
     struct PendingWrite {
         dir_name: String,
         roi_phase: RoiPhase,
+        roi_apply_outcome: Option<String>,
         rgb: Frame,
         ir: Frame,
         primary_stats: IrCaptureStats,
@@ -894,8 +916,9 @@ fn capture_concurrent_trial(
                 None => None,
             };
             let mut writes = vec![PendingWrite {
-                dir_name: format!("trial_{trial_index:03}_pre"),
-                roi_phase: RoiPhase::PreSettle,
+                dir_name: format!("trial_{trial_index:03}"),
+                roi_phase: RoiPhase::None,
+                roi_apply_outcome: None,
                 rgb: rgb_frame,
                 ir: ir_frame,
                 primary_stats,
@@ -905,6 +928,13 @@ fn capture_concurrent_trial(
             if let Some(norm_bbox) = maybe_bbox {
                 let outcome = ir_session.apply_face_roi(norm_bbox);
                 println!("roi_apply={outcome:?}");
+                let outcome_label = roi_apply_outcome_label(outcome);
+                let pre_phase = pre_trial_roi_phase(Some(outcome));
+                writes[0].roi_phase = pre_phase;
+                writes[0].roi_apply_outcome = Some(outcome_label.clone());
+                if pre_phase == RoiPhase::PreSettle {
+                    writes[0].dir_name = format!("trial_{trial_index:03}_pre");
+                }
                 if should_settle_after_roi_apply(outcome) {
                     let settle = drain_pair_for_roi_settle(
                         &mut rgb_session,
@@ -945,6 +975,7 @@ fn capture_concurrent_trial(
                     writes.push(PendingWrite {
                         dir_name: format!("trial_{trial_index:03}_post"),
                         roi_phase: RoiPhase::PostSettle,
+                        roi_apply_outcome: Some(outcome_label),
                         rgb: post_rgb,
                         ir: post_ir,
                         primary_stats: post_primary_stats,
@@ -975,6 +1006,7 @@ fn capture_concurrent_trial(
             Ok(vec![PendingWrite {
                 dir_name: format!("trial_{trial_index:03}"),
                 roi_phase: RoiPhase::None,
+                roi_apply_outcome: None,
                 rgb: rgb_frame,
                 ir: ir_frame,
                 primary_stats,
@@ -995,6 +1027,7 @@ fn capture_concurrent_trial(
             campaign_t0,
             trial_index,
             roi_phase: item.roi_phase,
+            roi_apply_outcome: item.roi_apply_outcome.as_deref(),
             rgb: &item.rgb,
             ir: &item.ir,
             primary_stats: &item.primary_stats,
@@ -1057,6 +1090,8 @@ fn capture_sequential_trial(
             .map_err(|e| format!("sequential pre-settle IR capture failed: {e}"))?;
 
         let mut post_capture: Option<(Frame, IrCaptureStats, Vec<IrCaptureStats>)> = None;
+        let mut pre_roi_phase = RoiPhase::None;
+        let mut roi_apply_outcome: Option<String> = None;
 
         // Check remaining sequential IR budget before running synchronous ROI
         // detection (and again immediately after detection, before applying
@@ -1076,6 +1111,8 @@ fn capture_sequential_trial(
                 } else {
                     let outcome = ir_session.apply_face_roi(norm_bbox);
                     println!("roi_apply={outcome:?}");
+                    roi_apply_outcome = Some(roi_apply_outcome_label(outcome));
+                    pre_roi_phase = pre_trial_roi_phase(Some(outcome));
                     if should_settle_after_roi_apply(outcome) {
                         if let Some(settle_deadline) =
                             sequential_roi_settle_deadline(t_ir_open, Instant::now())
@@ -1148,14 +1185,20 @@ fn capture_sequential_trial(
             args,
             campaign_t0,
             trial_index,
-            roi_phase: RoiPhase::PreSettle,
+            roi_phase: pre_roi_phase,
+            roi_apply_outcome: roi_apply_outcome.as_deref(),
             rgb: &rgb_frame,
             ir: &ir_pre_frame,
             primary_stats: &pre_stats,
             extra_stats: &[],
         });
+        let pre_dir_name = if pre_roi_phase == RoiPhase::PreSettle {
+            format!("trial_{trial_index:03}_pre")
+        } else {
+            format!("trial_{trial_index:03}")
+        };
         write_and_report_trial(
-            &stratum_dir.join(format!("trial_{trial_index:03}_pre")),
+            &stratum_dir.join(pre_dir_name),
             &pre_manifest,
             &rgb_frame,
             &ir_pre_frame,
@@ -1169,6 +1212,7 @@ fn capture_sequential_trial(
                 campaign_t0,
                 trial_index,
                 roi_phase: RoiPhase::PostSettle,
+                roi_apply_outcome: roi_apply_outcome.as_deref(),
                 rgb: &rgb_frame,
                 ir: &ir_post_frame,
                 primary_stats: &post_primary_stats,
@@ -1209,6 +1253,7 @@ fn capture_sequential_trial(
             campaign_t0,
             trial_index,
             roi_phase: RoiPhase::None,
+            roi_apply_outcome: None,
             rgb: &rgb_frame,
             ir: &ir_frame,
             primary_stats: &primary_stats,
@@ -1858,6 +1903,7 @@ mod tests {
                 stratum: c.stratum,
                 trial_index: c.trial_index,
                 roi_phase: c.roi_phase,
+                roi_apply_outcome: None,
                 chained_bursts: 1,
                 crf_meta,
                 mode: CaptureMode::Concurrent,
@@ -1998,6 +2044,39 @@ mod tests {
 
         let manifest_path = second_trial_dir.join(MANIFEST_FILE);
         let manifest_text = fs::read_to_string(&manifest_path).expect("read manifest.json");
+        // Legacy pre-fix manifests omitting "roi_apply_outcome" must load as None,
+        // while non-string "roi_apply_outcome" values must fail closed.
+        let mut legacy_val: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("parse manifest json");
+        legacy_val
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("roi_apply_outcome");
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy_val).expect("serialize legacy manifest"),
+        )
+        .expect("write legacy manifest");
+        let reloaded_legacy =
+            read_trial_bundle(second_trial_dir).expect("legacy manifest without roi_apply_outcome");
+        assert_eq!(reloaded_legacy.manifest.roi_apply_outcome, None);
+
+        let mut bad_outcome_val = legacy_val;
+        bad_outcome_val
+            .as_object_mut()
+            .expect("manifest object")
+            .insert("roi_apply_outcome".to_string(), serde_json::json!(42));
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&bad_outcome_val).expect("serialize bad outcome manifest"),
+        )
+        .expect("write bad outcome manifest");
+        assert!(
+            read_trial_bundle(second_trial_dir).is_err(),
+            "non-string roi_apply_outcome must fail closed"
+        );
+        fs::write(&manifest_path, &manifest_text).expect("restore valid manifest");
+
         let bad_stride = manifest_text.replace(
             &format!(
                 "\"stride_bytes\": {}",
@@ -2258,6 +2337,7 @@ mod tests {
             stratum: Stratum::BonafideFrontal,
             trial_index: 1,
             roi_phase: RoiPhase::None,
+            roi_apply_outcome: None,
             chained_bursts: 3,
             crf_meta: None,
             mode: CaptureMode::Concurrent,
@@ -2320,6 +2400,11 @@ mod tests {
     fn roi_apply_gate_and_sequential_settle_headroom_contracts() {
         // Only RoiApplyOutcome::Applied authorizes ROI settle draining and post_settle recording.
         assert!(should_settle_after_roi_apply(RoiApplyOutcome::Applied));
+        assert_eq!(
+            pre_trial_roi_phase(Some(RoiApplyOutcome::Applied)),
+            RoiPhase::PreSettle
+        );
+        assert_eq!(pre_trial_roi_phase(None), RoiPhase::None);
         for non_applied in [
             RoiApplyOutcome::Disabled,
             RoiApplyOutcome::Unsupported,
@@ -2330,6 +2415,11 @@ mod tests {
             assert!(
                 !should_settle_after_roi_apply(non_applied),
                 "non-Applied outcome must skip settle and post_settle: {non_applied:?}"
+            );
+            assert_eq!(
+                pre_trial_roi_phase(Some(non_applied)),
+                RoiPhase::None,
+                "non-Applied outcome must keep pre-trial roi_phase as None: {non_applied:?}"
             );
         }
 
@@ -2420,6 +2510,7 @@ mod tests {
             stratum: Stratum::BonafideFrontal,
             trial_index: 1,
             roi_phase: RoiPhase::None,
+            roi_apply_outcome: None,
             chained_bursts: 1,
             crf_meta: None,
             mode: CaptureMode::Sequential,
@@ -2586,6 +2677,7 @@ mod tests {
             stratum: Stratum::EnrollPool,
             trial_index: 0,
             roi_phase: RoiPhase::None,
+            roi_apply_outcome: None,
             chained_bursts: 1,
             crf_meta: None,
             mode: CaptureMode::Sequential,

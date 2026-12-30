@@ -437,6 +437,7 @@ pub fn write_trial_bundle(
         "stratum": manifest.stratum.as_str(),
         "trial_index": manifest.trial_index,
         "roi_phase": manifest.roi_phase.as_str(),
+        "roi_apply_outcome": manifest.roi_apply_outcome,
         "chained_bursts": manifest.chained_bursts,
         "crf_meta": crf_json,
         "mode": manifest.mode.as_str(),

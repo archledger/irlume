@@ -33,15 +33,17 @@ use irlume_camera::flat_cross::{
 use irlume_camera::sensor_mount::SensorRotation;
 use irlume_vision::align::{estimate_similarity, Affine2, RgbView};
 use irlume_vision::photometry::{
-    evaluate_cross_spectral_material, evaluate_mesh_photometry, CrossSpectralMaterialMetrics,
-    IrSamplingSource, MeshPhotometryAbstainReason, MeshPhotometryConfig, MeshPhotometryMetrics,
+    evaluate_cross_spectral_material, evaluate_mesh_photometry, is_photometry_flat_spoof,
+    CrossSpectralMaterialMetrics, IrSamplingSource, MeshPhotometryAbstainReason,
+    MeshPhotometryConfig, MeshPhotometryMetrics, TRACK22_DENY_MAX_DELTA_R2_QUAD,
+    TRACK22_DENY_MAX_HUBER_RATIO,
 };
 use irlume_vision::pnp::{solve_odlt_lost, CameraIntrinsics, Pose3D};
 use irlume_vision::radiometry::{
-    align_burst_frame_same_phase, demodulate_strobe_burst, BurstCaptureStats, BurstFrameInput,
-    BurstIllumination, CodeRange, ExposureNormSource, InverseCrfLut, InverseCrfModel,
-    LinearLockInResult, LockInKernel, PhotometryAbstainReason, StrobeDemodContext,
-    DEFAULT_MAX_BRACKET_SPAN_US,
+    align_burst_frame_same_phase, demodulate_strobe_burst, should_apply_flat_cross_washout_abstain,
+    BurstCaptureStats, BurstFrameInput, BurstIllumination, CodeRange, ExposureNormSource,
+    InverseCrfLut, InverseCrfModel, LinearLockInResult, LockInKernel, PhotometryAbstainReason,
+    StrobeDemodContext, DEFAULT_MAX_BRACKET_SPAN_US,
 };
 use irlume_vision::stereo::{
     compute_bulk_disparity_px, evaluate_bulk_scale, evaluate_plane_plus_parallax,
@@ -64,12 +66,6 @@ const MESH_MARGIN: f32 = 0.25;
 const IR_SATURATED_FRAC_MAX: f32 = 0.10;
 const TOTAL_PLATEAU_FRAC_FLOOR: f32 = 0.90;
 const TOTAL_PLATEAU_MIN_LUMA: f64 = 20.0;
-/// Replay Track 2.2 deny-only `delta_r2_quad` threshold calibrated at the
-/// center of the `[-0.106, -0.489]` bare+glasses live vs glossy vinyl gap
-/// observed on the 189-trial 2026-12-28 two-camera dev set (Logitech BRIO
-/// `046d:085e` + ASUS UX5406S `3277:0059`). Requires a fresh held-out
-/// evaluation campaign before PR 2B production activation.
-const TRACK22_DELTA_R2_QUAD_DENY_THRESH: f32 = -0.30;
 const HW2_LAG_DELTAS: [isize; 5] = [-2, -1, 0, 1, 2];
 const LATENCY_WARMUP_ITERS: usize = 2;
 const LATENCY_MEASURE_ITERS: usize = 10;
@@ -2773,6 +2769,8 @@ struct TrialScalarRecord {
     rad_strobe_cov_slope: Option<f32>,
     rad_emissive_anomaly: Option<bool>,
     phot_ir_native_delta_r2_quad: Option<f32>,
+    phot_ir_native_huber: Option<f32>,
+    phot_ir_native_nasal: Option<f32>,
     phot_ir_native_abstain: Option<String>,
     phot_ngf_delta_r2_quad: Option<f32>,
     phot_homog_delta_r2_quad: Option<f32>,
@@ -3518,12 +3516,8 @@ fn evaluate_phase2_verdict(
         }
     }
     if let Some(p) = phot {
-        if p.abstain_reason.is_none() {
-            if let Some(dr2) = p.delta_r2_quad {
-                if dr2 < TRACK22_DELTA_R2_QUAD_DENY_THRESH {
-                    return "spoof";
-                }
-            }
+        if is_photometry_flat_spoof(p) {
+            return "spoof";
         }
     }
     // Enforce HW-5 auto-abstention: when baseline stereo falls back to
@@ -3698,7 +3692,10 @@ fn analyze_campaign(
                 det.bbox,
                 ir_lut,
                 effective_white_level,
-                flat_cross.is_some_and(|fc| fc.tight_washout_flagged),
+                should_apply_flat_cross_washout_abstain(
+                    effective_white_level,
+                    flat_cross.map_or(0.0, |fc| fc.tight_bright_frac),
+                ),
                 None,
             )
         });
@@ -4079,8 +4076,11 @@ fn analyze_campaign(
         // Optional HW-6 release-mode CPU latency profiler (2 warmup + 10 measured iters).
         if args.profile_latency {
             if let Some(det) = it.ir_det.as_ref() {
-                let fc_washout = it.flat_cross.is_some_and(|fc| fc.tight_washout_flagged);
                 let eff_wl = it.effective_white_level;
+                let fc_washout = should_apply_flat_cross_washout_abstain(
+                    eff_wl,
+                    it.flat_cross.map_or(0.0, |fc| fc.tight_bright_frac),
+                );
                 // Measure the exact full-burst window evaluated in Pass 1 (`None`)
                 // for pipeline totals so HW-5/HW-6 latency matches the evaluated
                 // radiometry path, while keeping N=3 and N=8 stage timings separate.
@@ -4809,6 +4809,14 @@ fn analyze_campaign(
             rad_strobe_cov_slope: it.rad.as_ref().map(|r| r.quality.strobe_cov_slope),
             rad_emissive_anomaly: it.rad.as_ref().map(|r| r.quality.emissive_display_anomaly),
             phot_ir_native_delta_r2_quad: it.phot_ir_native.as_ref().and_then(|p| p.delta_r2_quad),
+            phot_ir_native_huber: it
+                .phot_ir_native
+                .as_ref()
+                .and_then(|p| p.huber_loss_ratio_quad_over_3d),
+            phot_ir_native_nasal: it
+                .phot_ir_native
+                .as_ref()
+                .and_then(|p| p.nasal_err_ratio_2d_over_3d),
             phot_ir_native_abstain: it
                 .phot_ir_native
                 .as_ref()
@@ -5384,6 +5392,8 @@ fn build_share_safe_exports(
             "phot_ir_native_delta_r2_quad",
             json_opt_f32(r.phot_ir_native_delta_r2_quad),
         );
+        put("phot_ir_native_huber", json_opt_f32(r.phot_ir_native_huber));
+        put("phot_ir_native_nasal", json_opt_f32(r.phot_ir_native_nasal));
         put("phot_ir_native_abstain", json!(r.phot_ir_native_abstain));
         put(
             "phot_ngf_delta_r2_quad",
@@ -5633,7 +5643,7 @@ fn build_share_safe_exports(
     );
     let _ = writeln!(
         md,
-        "- **Track 2.2 Replay Threshold Disclosure:** `delta_r2_quad < {TRACK22_DELTA_R2_QUAD_DENY_THRESH:.2}` (dev-calibrated on the 189-trial 2026-12-28 two-camera set across bare/glasses live `[-0.106..+0.430]` vs vinyl `[-0.777..-0.489]`; requires fresh held-out evaluation before PR 2B production activation).",
+        "- **Track 2.2 Active Joint Deny Rule (ADR-0050):** `delta_r2_quad < {TRACK22_DENY_MAX_DELTA_R2_QUAD:.2} && huber_loss_ratio_quad_over_3d < {TRACK22_DENY_MAX_HUBER_RATIO:.2}` (qualified across 5 active-IR cameras / 568 live frames / 72 flat+curved spoofs; fail-neutral on abstention).",
     );
     let _ = writeln!(
         md,
@@ -6390,6 +6400,7 @@ mod tests {
                 stratum: Stratum::AeSync,
                 trial_index: 1,
                 roi_phase: RoiPhase::None,
+                roi_apply_outcome: None,
                 chained_bursts: 1,
                 crf_meta: None,
                 mode: CaptureMode::Concurrent,
@@ -6648,6 +6659,7 @@ mod tests {
             stratum: Stratum::Moving,
             trial_index: 1,
             roi_phase: RoiPhase::None,
+            roi_apply_outcome: None,
             chained_bursts: 3,
             crf_meta: None,
             mode: CaptureMode::Concurrent,
@@ -7030,6 +7042,8 @@ mod tests {
                 rad_strobe_cov_slope: Some(0.92),
                 rad_emissive_anomaly: Some(false),
                 phot_ir_native_delta_r2_quad: Some(0.18),
+                phot_ir_native_huber: Some(2.4),
+                phot_ir_native_nasal: Some(2.1),
                 phot_ir_native_abstain: None,
                 phot_ngf_delta_r2_quad: None,
                 phot_homog_delta_r2_quad: None,
@@ -7539,6 +7553,7 @@ mod tests {
                     stratum: Stratum::AeSync,
                     trial_index,
                     roi_phase: RoiPhase::None,
+                    roi_apply_outcome: None,
                     chained_bursts: 4,
                     crf_meta: None,
                     mode: CaptureMode::Concurrent,
@@ -7931,6 +7946,7 @@ mod tests {
                 stratum,
                 trial_index: 1,
                 roi_phase: RoiPhase::None,
+                roi_apply_outcome: None,
                 chained_bursts: 1,
                 crf_meta: None,
                 mode: CaptureMode::Concurrent,
@@ -8101,6 +8117,7 @@ mod tests {
                     stratum: Stratum::CrfStrobe,
                     trial_index: idx as u32,
                     roi_phase: RoiPhase::None,
+                    roi_apply_outcome: None,
                     chained_bursts: 1,
                     crf_meta: Some(crate::phase2_hw_common::CrfSweepMeta {
                         method: CrfMethod::StrobeSuperposition,
@@ -8359,6 +8376,7 @@ mod tests {
             cheek_right_count: 17,
             nasal_parallax_uncompensated: false,
             flat_active_field: false,
+            forehead_occluded_dropped: false,
             led_pos_cm: Some([1.0, 2.0]),
             flux_phi: Some(1.0),
             pedestal_frac: Some(0.01),
@@ -8497,6 +8515,7 @@ mod tests {
                     stratum: Stratum::CrfStrobe,
                     trial_index: k as u32,
                     roi_phase: RoiPhase::None,
+                    roi_apply_outcome: None,
                     chained_bursts: 1,
                     crf_meta: Some(crate::phase2_hw_common::CrfSweepMeta {
                         method: CrfMethod::StrobeSuperposition,
@@ -8622,7 +8641,7 @@ mod tests {
                 abstain_reason: None,
             },
         };
-        let make_phot = |dr2: f32| MeshPhotometryMetrics {
+        let make_phot = |dr2: f32, huber: f32| MeshPhotometryMetrics {
             valid_vertices: 180,
             forehead_count: 40,
             nose_bridge_count: 20,
@@ -8632,6 +8651,7 @@ mod tests {
             cheek_right_count: 40,
             nasal_parallax_uncompensated: false,
             flat_active_field: false,
+            forehead_occluded_dropped: false,
             led_pos_cm: Some([1.0, -0.5]),
             flux_phi: Some(100.0),
             pedestal_frac: Some(0.02),
@@ -8640,14 +8660,15 @@ mod tests {
             r2_2d_quad: Some(0.50 - dr2),
             delta_r2_lin: Some(0.20),
             delta_r2_quad: Some(dr2),
-            huber_loss_ratio_quad_over_3d: Some(1.0),
+            huber_loss_ratio_quad_over_3d: Some(huber),
             shared_huber_delta: Some(0.01),
             nasal_err_ratio_2d_over_3d: Some(1.0),
             i3d_corr: None,
             abstain_reason: None,
         };
-        let glasses_live = make_phot(-0.10);
-        let vinyl_spoof = make_phot(-0.50);
+        let glasses_live = make_phot(-0.10, 1.0);
+        let glare_outlier_live = make_phot(-0.50, 0.80);
+        let vinyl_spoof = make_phot(-0.50, 0.25);
         let noisy_stereo = StereoReliefMetrics {
             match_count: 180,
             ref_plane_count: 120,
@@ -8675,7 +8696,7 @@ mod tests {
             depth_extrapolated: false,
         };
 
-        // Glasses-on delta_r2_quad = -0.10 stays live under the calibrated -0.30 deny threshold.
+        // Glasses-on live and single-metric glare outlier stay live under the joint rule.
         assert_eq!(
             evaluate_phase2_verdict(
                 CaptureMode::Concurrent,
@@ -8688,7 +8709,19 @@ mod tests {
             ),
             "live"
         );
-        // Glossy vinyl delta_r2_quad = -0.50 is denied as spoof.
+        assert_eq!(
+            evaluate_phase2_verdict(
+                CaptureMode::Concurrent,
+                StereoFrontendChoice::RgbMasterNgfEpipolar,
+                true,
+                Some(&valid_rad),
+                Some(&glare_outlier_live),
+                None,
+                None,
+            ),
+            "live"
+        );
+        // Glossy vinyl meeting joint L2+Huber thresholds (dr2 < -0.45 && huber < 0.42) is denied.
         assert_eq!(
             evaluate_phase2_verdict(
                 CaptureMode::Concurrent,

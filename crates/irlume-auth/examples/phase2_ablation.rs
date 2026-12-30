@@ -30,7 +30,7 @@ use irlume_camera::sensor_mount::SensorRotation;
 use irlume_vision::align::{estimate_similarity, Affine2, RgbView};
 use irlume_vision::photometry::{
     evaluate_mesh_photometry, IrSamplingSource, MeshPhotometryConfig, MeshPhotometryMetrics,
-    PHOTOMETRY_SKIN_MESH, PHOTOMETRY_SKIN_VERTEX_COUNT,
+    MIN_MIDFACE_TOTAL_VERTICES, PHOTOMETRY_SKIN_MESH, PHOTOMETRY_SKIN_VERTEX_COUNT,
 };
 use irlume_vision::pnp::{solve_odlt_lost, CameraIntrinsics, OfiqHeadPoseQuality, Pose3D};
 use irlume_vision::radiometry::{
@@ -864,13 +864,17 @@ fn eval_single_nir_frame(
         let cfg = MeshPhotometryConfig::default();
         let pm = evaluate_mesh_photometry(&rad, p, IrSamplingSource::IrNativeMesh(lm), &cfg);
         phot_valid_verts = pm.valid_vertices;
-        phot_zones_ok = pm.forehead_count >= cfg.min_zone_vertices
-            && pm.nose_bridge_count >= cfg.min_zone_vertices
-            && pm.nasal_left_count >= cfg.min_zone_vertices
-            && pm.nasal_right_count >= cfg.min_zone_vertices
-            && pm.cheek_left_count >= cfg.min_zone_vertices
-            && pm.cheek_right_count >= cfg.min_zone_vertices
-            && pm.valid_vertices >= cfg.min_total_vertices;
+        let min_z = cfg.min_zone_vertices;
+        let min_total = if pm.forehead_occluded_dropped {
+            MIN_MIDFACE_TOTAL_VERTICES.min(cfg.min_total_vertices)
+        } else {
+            cfg.min_total_vertices
+        };
+        phot_zones_ok = pm.forehead_count >= min_z
+            && pm.nose_bridge_count >= min_z
+            && (pm.nasal_left_count >= min_z || pm.nasal_right_count >= min_z)
+            && (pm.cheek_left_count >= min_z || pm.cheek_right_count >= min_z)
+            && pm.valid_vertices >= min_total;
         phot_abstain = pm.abstain_reason.map(|r| format!("{r:?}"));
     }
 

@@ -304,6 +304,7 @@ pub struct TrialManifest {
     pub stratum: Stratum,
     pub trial_index: u32,
     pub roi_phase: RoiPhase,
+    pub roi_apply_outcome: Option<String>,
     pub chained_bursts: u32,
     pub crf_meta: Option<CrfSweepMeta>,
     pub mode: CaptureMode,

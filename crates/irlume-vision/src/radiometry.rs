@@ -20,6 +20,68 @@ use crate::align::{Affine2, FaceCentroids3};
 /// `irlume_camera::MAX_AMBIENT_BRACKET_SPAN_US`).
 pub const DEFAULT_MAX_BRACKET_SPAN_US: u64 = 300_000;
 
+/// Maximum flat-cross tight bright-plateau fraction before unknown-rail
+/// (`white_level == None`) radiometry abstains (matches `MAX_SAT_FRAC_ABSTAIN = 0.15`,
+/// ADR-0050).
+pub const FLAT_CROSS_UNKNOWN_RAIL_ABSTAIN_FRAC: f32 = 0.15;
+
+/// Compiled per-camera-class IR inverse-CRF model selector (ADR-0050).
+///
+/// Auth-safety radiometric curves stay compiled in Rust rather than in
+/// `cameras.d/` (preserving ADR-0023). Linear 16-bit (`Grey16`) streams use
+/// [`InverseCrfModel::Linear`]; 8-bit UVC IR cameras (`Grey8` and 8-bit luma)
+/// use `PowerGamma { gamma: 2.2 }`.
+#[must_use]
+pub fn default_ir_inverse_crf_model(
+    is_linear_16bit: bool,
+    _vid_pid: Option<(u16, u16)>,
+) -> InverseCrfModel {
+    if is_linear_16bit {
+        InverseCrfModel::Linear
+    } else {
+        InverseCrfModel::PowerGamma { gamma: 2.2 }
+    }
+}
+
+/// Builds the compiled IR inverse-CRF LUT for an IR stream, preserving
+/// [`CodeRange::Limited16To235`] whenever the negotiated format reports
+/// limited-range white level `Some(235)` (ADR-0050).
+#[must_use]
+pub fn default_ir_inverse_crf_lut(
+    is_linear_16bit: bool,
+    white_level: Option<u8>,
+    vid_pid: Option<(u16, u16)>,
+) -> InverseCrfLut {
+    let code_range = if white_level == Some(235) {
+        CodeRange::Limited16To235
+    } else {
+        CodeRange::Full0To255
+    };
+    InverseCrfLut::new(
+        default_ir_inverse_crf_model(is_linear_16bit, vid_pid),
+        code_range,
+        0.0,
+    )
+}
+
+/// Returns `true` only when `flat_cross` tight bright-plateau saturation should
+/// trigger radiometric `ExcessSaturation` abstention (ADR-0050).
+///
+/// Restricted strictly to unknown-rail (`white_level.is_none()`) sensors above
+/// [`FLAT_CROSS_UNKNOWN_RAIL_ABSTAIN_FRAC`] (`0.15`): when `white_level` is
+/// known, `demodulate_strobe_burst` measures sensor clipping directly against
+/// `white_level`, preventing both indoor early-AE false abstains and unclipped
+/// matte-paper plateau bypasses.
+#[must_use]
+pub fn should_apply_flat_cross_washout_abstain(
+    white_level: Option<u8>,
+    tight_bright_frac: f32,
+) -> bool {
+    white_level.is_none()
+        && tight_bright_frac.is_finite()
+        && tight_bright_frac > FLAT_CROSS_UNKNOWN_RAIL_ABSTAIN_FRAC
+}
+
 const MIN_EXPOSURE_RATIO: f64 = 0.25;
 const MAX_EXPOSURE_RATIO: f64 = 4.0;
 const MIN_TRIPLET_ALPHA: f64 = 0.05;
@@ -7827,5 +7889,51 @@ mod tests {
             Some(PhotometryAbstainReason::SunlightWashoutLowSnr),
             "PaddedRoi border median must preserve shared Lit validity support"
         );
+    }
+
+    #[test]
+    fn default_ir_crf_lut_and_flat_cross_unknown_rail_guard() {
+        assert_eq!(
+            default_ir_inverse_crf_model(false, None),
+            InverseCrfModel::PowerGamma { gamma: 2.2 }
+        );
+        assert_eq!(
+            default_ir_inverse_crf_model(false, Some((0x046d, 0x085e))),
+            InverseCrfModel::PowerGamma { gamma: 2.2 }
+        );
+        assert_eq!(
+            default_ir_inverse_crf_model(true, None),
+            InverseCrfModel::Linear
+        );
+
+        let lut_full = default_ir_inverse_crf_lut(false, Some(255), None);
+        let lut_brio = default_ir_inverse_crf_lut(false, Some(250), Some((0x046d, 0x085e)));
+        let lut_lim = default_ir_inverse_crf_lut(false, Some(235), None);
+        let lut_lin = default_ir_inverse_crf_lut(true, None, None);
+        assert!((lut_full.lookup(128) - lut_brio.lookup(128)).abs() < 1e-6);
+        assert!(
+            (lut_lim.lookup(235) - 1.0).abs() < 1e-6 && lut_lim.lookup(16) == 0.0,
+            "Some(235) must preserve CodeRange::Limited16To235"
+        );
+        assert!(
+            lut_full.lookup(128) < 0.30 && lut_lin.lookup(128) > 0.49,
+            "8-bit default uses gamma 2.2 while 16-bit uses Linear"
+        );
+
+        // Known-rail cameras never delegate washout abstention to flat_cross
+        // (closes unclipped matte-paper plateau bypass & 2% indoor false abstains).
+        assert!(!should_apply_flat_cross_washout_abstain(Some(255), 0.30));
+        assert!(!should_apply_flat_cross_washout_abstain(Some(250), 0.50));
+        assert!(!should_apply_flat_cross_washout_abstain(Some(235), 0.99));
+        // Unknown-rail cameras abstain only above 0.15 finite plateau fraction.
+        assert!(!should_apply_flat_cross_washout_abstain(None, 0.025));
+        assert!(!should_apply_flat_cross_washout_abstain(None, 0.15));
+        assert!(should_apply_flat_cross_washout_abstain(None, 0.151));
+        assert!(should_apply_flat_cross_washout_abstain(None, 0.40));
+        assert!(!should_apply_flat_cross_washout_abstain(None, f32::NAN));
+        assert!(!should_apply_flat_cross_washout_abstain(
+            None,
+            f32::INFINITY
+        ));
     }
 }

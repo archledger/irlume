@@ -1944,6 +1944,23 @@ pub fn truthy(v: &str) -> bool {
     )
 }
 
+/// Whether Phase 2 Track 2.2 deny-only near-field NIR photometry (and its
+/// bounded in-memory strobe burst retention in `irlume-camera`) is enabled
+/// (ADR-0050).
+///
+/// Default ON; disabled only when `IRLUME_PHASE2_PHOTOMETRY` is explicitly
+/// falsy (`0`, `false`, `no`, `off`). Read through [`crate::client::secure_env`]
+/// so setuid/PAM callers cannot spoof policy, and non-UTF-8, empty, or
+/// unrecognized values keep the protection enabled (fail-safe toward
+/// protection).
+#[must_use]
+pub fn phase2_photometry_enabled() -> bool {
+    crate::client::secure_env("IRLUME_PHASE2_PHOTOMETRY")
+        .and_then(|v| v.into_string().ok())
+        .map(|v| !falsy(&v))
+        .unwrap_or(true)
+}
+
 /// Observed state of a strict boolean security-policy key in `settings.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrictBoolFile {
@@ -4409,5 +4426,50 @@ mod split_conf_tests {
         let _ = std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o600));
         let _ = std::fs::set_permissions(&nix_store, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase2_photometry_rollback_valve_defaults_on_and_disables_only_on_falsy() {
+        let _g = crate::testenv::lock();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE2_PHOTOMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE2_PHOTOMETRY"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("IRLUME_PHASE2_PHOTOMETRY"));
+
+        std::env::remove_var("IRLUME_PHASE2_PHOTOMETRY");
+        assert!(super::phase2_photometry_enabled(), "unset must default ON");
+
+        for val in ["0", "false", "FALSE", " no ", "off", "Off"] {
+            std::env::set_var("IRLUME_PHASE2_PHOTOMETRY", val);
+            assert!(
+                !super::phase2_photometry_enabled(),
+                "falsy {val:?} must disable phase2 photometry"
+            );
+        }
+
+        for val in ["", "1", "true", "yes", "on", "unknown"] {
+            std::env::set_var("IRLUME_PHASE2_PHOTOMETRY", val);
+            assert!(
+                super::phase2_photometry_enabled(),
+                "non-falsy {val:?} must keep phase2 photometry enabled"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::env::set_var("IRLUME_PHASE2_PHOTOMETRY", &non_utf8);
+            assert!(
+                super::phase2_photometry_enabled(),
+                "non-UTF-8 IRLUME_PHASE2_PHOTOMETRY must fail closed to enabled"
+            );
+        }
     }
 }

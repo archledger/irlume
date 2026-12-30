@@ -3586,12 +3586,21 @@ fn restore_manual_capture_lock_with(
 
     let mut all_ok = true;
 
-    let exposure_auto_still_ours = state.exposure_auto.is_none_or(|(applied, _)| {
+    let has_exposure_abs = state
+        .companions
+        .iter()
+        .any(|c| c.id == V4L2_CID_EXPOSURE_ABSOLUTE);
+    let exposure_auto_still_ours = if state.exposure_auto.is_some() || has_exposure_abs {
+        let expected = state
+            .exposure_auto
+            .map_or(V4L2_EXPOSURE_MANUAL_VAL, |(applied, _)| applied);
         matches!(
             read_ctrl(V4L2_CID_EXPOSURE_AUTO).ok().map(|c| c.value),
-            Some(v4l::control::Value::Integer(now)) if now == applied
+            Some(v4l::control::Value::Integer(now)) if now == expected
         )
-    });
+    } else {
+        true
+    };
 
     for change in state.companions.iter().rev() {
         if change.id == V4L2_CID_EXPOSURE_ABSOLUTE && !exposure_auto_still_ours {
@@ -42574,6 +42583,42 @@ mod tests {
         assert_eq!(
             *restore_writes.borrow(),
             vec!["wb:0x9a0903=true", "wb:0x98090c=true"]
+        );
+
+        // 5c. Already-manual acquisition (state.exposure_auto == None) with EXPOSURE_ABSOLUTE
+        // change also skips restoring EXPOSURE_ABSOLUTE if another writer flipped EXPOSURE_AUTO
+        // back to auto before drop.
+        let pre_manual_state = ManualCaptureLockState {
+            auto_priority: None,
+            exposure_auto: None,
+            wb_auto: None,
+            companions: vec![ManualIntChange {
+                id: V4L2_CID_EXPOSURE_ABSOLUTE,
+                applied: 100,
+                displaced: 250,
+            }],
+        };
+        restore_writes.borrow_mut().clear();
+        ints.borrow_mut().insert(V4L2_CID_EXPOSURE_AUTO, 3);
+        ints.borrow_mut().insert(V4L2_CID_EXPOSURE_ABSOLUTE, 100);
+        assert!(restore_manual_capture_lock_with(
+            Some(&producer),
+            ctx,
+            &pre_manual_state,
+            |id| int_ctrl(id, *ints.borrow().get(&id).unwrap_or(&0)),
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(())
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        ));
+        assert!(
+            restore_writes.borrow().is_empty(),
+            "already-manual lock must skip INACTIVE EXPOSURE_ABSOLUTE when EXPOSURE_AUTO left manual: {:?}",
+            *restore_writes.borrow()
         );
 
         // 6. dlog! hygiene check on the new manual lock helpers.

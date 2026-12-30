@@ -22,7 +22,11 @@ impl App {
     pub(super) fn on_key_event(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let log_seq = self.log_seq;
         let toast_seq = self.toast_seq;
+        let prev_layer = self.top_layer();
         self.on_key_inner(code, modifiers);
+        if self.top_layer() != prev_layer {
+            self.cancel_active_drag();
+        }
         self.surface_hidden_activity_feedback(log_seq, toast_seq);
         self.flush_pending_toast();
     }
@@ -77,6 +81,41 @@ impl App {
         }
     }
 
+    /// Handle dialog reading keys (`Up`/`Down`/`PgUp`/`PgDn`/`Home`/`End`)
+    /// for the active scrollable modal layer. Returns `true` when consumed.
+    fn handle_dialog_scroll_key(
+        &self,
+        layer: TopLayer,
+        code: KeyCode,
+        ctrl: bool,
+        alt: bool,
+        consume_when_zero: bool,
+    ) -> bool {
+        if ctrl || alt {
+            return false;
+        }
+        let (bounds, max) = self.dialog_view.get();
+        let step = match code {
+            KeyCode::Up => Some(-1),
+            KeyCode::Down => Some(1),
+            KeyCode::PageUp => Some(-i32::from(bounds.height.saturating_sub(4).max(1))),
+            KeyCode::PageDown => Some(i32::from(bounds.height.saturating_sub(4).max(1))),
+            KeyCode::Home if max > 0 => Some(-i32::from(max)),
+            KeyCode::End if max > 0 => Some(i32::from(max)),
+            _ => None,
+        };
+        let Some(step) = step.filter(|_| max > 0 || consume_when_zero) else {
+            return false;
+        };
+        self.sync_dialog_scroll_layer(layer);
+        let next = (i32::from(self.dialog_scroll.get()) + step).clamp(0, i32::from(max)) as u16;
+        self.dialog_scroll.set(next);
+        if layer == TopLayer::Help {
+            self.help_scroll.set(next);
+        }
+        true
+    }
+
     fn on_key_inner(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         // A key between two clicks ends a double click and clears pointer hover.
         self.repair_click = None;
@@ -89,42 +128,263 @@ impl App {
         let alt = modifiers.contains(KeyModifiers::ALT);
         let shift = modifiers.contains(KeyModifiers::SHIFT);
 
-        if matches!(code, KeyCode::Enter | KeyCode::Esc)
-            && !ctrl
-            && !alt
-            && self.enrollment_result_is_exposed()
-            && self.enrollment_result.take().is_some()
-        {
-            return;
-        }
+        // Resolve the single topmost layer once so blocking dialogs own every
+        // key exclusively and read-only overlays (Help, F2, F3, F4) cannot
+        // intercept or leak behind them.
+        let top = self.top_layer();
 
-        // Quit-while-running confirmation must stay answerable even while an
-        // enrollment or foreground daemon operation is active behind it, but
-        // never ahead of a visible Problem error modal rendered above it.
-        if self.error.is_none() && matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) {
-            match code {
-                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
-                    self.confirm = None;
-                    if let Some(e) = &self.enroll {
-                        e.stop.store(true, Ordering::Relaxed);
-                    }
-                    self.close_active_sheets();
-                    self.quit = true;
+        // ---- Blocking modal tier (exclusive ownership) ---------------------
+        match top {
+            TopLayer::Error => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, false) {
+                    return;
                 }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
-                    self.confirm = None;
-                }
-                _ => {}
+                self.error = None;
+                return;
             }
+            TopLayer::Input => {
+                let mut hit_limit = false;
+                if let Some((_, buf, pending)) = self.input.as_mut() {
+                    match code {
+                        KeyCode::Esc if !ctrl && !alt => {
+                            // Wipe a half-typed password/passphrase on cancel.
+                            if pending.masked() {
+                                use zeroize::Zeroize;
+                                buf.zeroize();
+                            }
+                            self.input_reveal = false;
+                            self.input_cursor.set(TextCursor::default());
+                            self.input = None;
+                        }
+                        KeyCode::Tab if !ctrl && !alt && pending.masked() => {
+                            self.input_reveal = !self.input_reveal;
+                        }
+                        KeyCode::Enter if !ctrl && !alt => {
+                            self.input_reveal = false;
+                            self.input_cursor.set(TextCursor::default());
+                            self.submit_input();
+                        }
+                        _ => {
+                            let mut cursor = self.input_cursor.get();
+                            let outcome = cursor.handle_key(buf, code, modifiers, 512);
+                            self.input_cursor.set(cursor);
+                            if outcome == widgets::text_input::EditOutcome::LimitReached {
+                                hit_limit = true;
+                            }
+                        }
+                    }
+                }
+                if hit_limit {
+                    self.set_error(
+                        "input reached the 512-byte limit; extra characters were not added",
+                    );
+                }
+                return;
+            }
+            TopLayer::Confirm => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, true) {
+                    return;
+                }
+                if matches!(self.confirm, Some((_, _, ConfirmAct::Quit))) {
+                    match code {
+                        KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
+                            self.confirm = None;
+                            if let Some(e) = &self.enroll {
+                                e.stop.store(true, Ordering::Relaxed);
+                            }
+                            self.close_active_sheets();
+                            self.quit = true;
+                        }
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
+                            self.confirm = None;
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
+                        let Some((_, _, act)) = self.confirm.take() else {
+                            return;
+                        };
+                        if matches!(
+                            &act,
+                            ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
+                        ) && !self
+                            .camera_confirmation
+                            .as_ref()
+                            .is_some_and(|choice| self.camera_choice_current(choice))
+                        {
+                            self.camera_confirmation = None;
+                            self.set_error("Current camera connection could not be confirmed. Select the camera again.");
+                            return;
+                        }
+                        self.camera_confirmation = None;
+                        if self.capture_blocked()
+                            && matches!(
+                                &act,
+                                ConfirmAct::Sus(Suspend::EnrollAddCamera(..))
+                                    | ConfirmAct::ImproveProfile { .. }
+                                    | ConfirmAct::TestRecognition
+                            )
+                        {
+                            self.set_error(crate::CAPTURE_BLOCKED);
+                            return;
+                        }
+                        match act {
+                            ConfirmAct::Quit => {}
+                            ConfirmAct::Daemon(req) => {
+                                let is_refresh_scan = matches!(
+                                    &req,
+                                    Request::RefreshScan { .. }
+                                        | Request::BackendProfileMutation {
+                                            mutation:
+                                                irlume_common::BackendProfileMutation::RefreshScan { .. },
+                                            ..
+                                        }
+                                );
+                                if is_refresh_scan && self.capture_blocked() {
+                                    self.set_error(crate::CAPTURE_BLOCKED);
+                                    return;
+                                }
+                                let group = match &req {
+                                    Request::RemoveCameraGroup { group, .. }
+                                    | Request::BackendProfileMutation {
+                                        mutation:
+                                            irlume_common::BackendProfileMutation::RemoveCameraGroup {
+                                                group,
+                                                ..
+                                            },
+                                        ..
+                                    } => Some(group.clone()),
+                                    _ => None,
+                                };
+                                if let Some(group) = group {
+                                    self.start_async_observed(
+                                        "Remove Added Camera",
+                                        OpTag::Generic,
+                                        req,
+                                        move |resp| map_camera_removed(resp, &group),
+                                    );
+                                } else if is_refresh_scan {
+                                    self.start_async_observed(
+                                        "Refresh Scans",
+                                        OpTag::Generic,
+                                        req,
+                                        map_refresh_scan,
+                                    );
+                                } else {
+                                    self.start_async_observed(
+                                        "(confirmed)",
+                                        OpTag::Generic,
+                                        req,
+                                        map_confirm,
+                                    );
+                                }
+                            }
+                            ConfirmAct::Sus(Suspend::BackendSwitch(target))
+                                if self.backend.target(self.now()) != Ok(target) =>
+                            {
+                                self.log('·', "Backend status changed or expired. Check it before confirming again.");
+                            }
+                            ConfirmAct::Sus(s) => self.suspend = Some(s),
+                            ConfirmAct::CameraQualification => self.refresh_qualification(),
+                            ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
+                            ConfirmAct::ImproveProfile {
+                                profile,
+                                generation,
+                            } => {
+                                if generation != self.profile_generation {
+                                    self.set_error(
+                                        "The face store changed while the confirmation was open. Refresh Faces and try again.",
+                                    );
+                                } else {
+                                    self.start_enroll(Some(profile));
+                                }
+                            }
+                            ConfirmAct::TestRecognition => self.test_recognition(),
+                            ConfirmAct::CameraDiagnostics => self.start_camera_diag_sheet(),
+                            ConfirmAct::SupportReport => self.start_support_report_sheet(),
+                            ConfirmAct::AuthTest => self.start_auth_test_sheet(),
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
+                        self.confirm = None;
+                        self.camera_confirmation = None;
+                        self.cancel_parked_enrollment(None);
+                    }
+                    _ => {} // ignore stray keys
+                }
+                return;
+            }
+            TopLayer::SessionMerge => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, true) {
+                    return;
+                }
+                match code {
+                    KeyCode::Char('y') => {
+                        if let Some(e) = &mut self.enroll {
+                            if let Some(prompt) = e.session_merge.take() {
+                                let _ = prompt.answer.send(true);
+                            }
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => {
+                        if let Some(e) = self.enroll.take() {
+                            self.enrollment_result = Some(e.result_view("Cancellation requested"));
+                            if let Some(prompt) = e.session_merge {
+                                let _ = prompt.answer.send(false);
+                            }
+                            e.stop.store(true, Ordering::Relaxed);
+                        }
+                        self.log(
+                            '·',
+                            "enrollment cancellation requested; refreshing saved profiles",
+                        );
+                        self.refresh_profiles();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            TopLayer::EnrollMerge => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, true) {
+                    return;
+                }
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
+                        if let Some(mc) = self.enroll_merge.take() {
+                            self.confirm_enroll_merge(mc);
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
+                        if let Some(mc) = self.enroll_merge.take() {
+                            self.cancel_enroll_merge(mc);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // ---- Global shortcuts when no blocking modal is open ---------------
+        // Global Ctrl+Q quit shortcut (opens Quit confirmation on top of any
+        // dismissible overlay when a background task or support report runs).
+        if ctrl && !alt && matches!(code, KeyCode::Char('q' | 'Q')) {
+            self.request_quit();
             return;
         }
 
-        // Global Ctrl+K Command Palette toggle (when no blocking modal, sheet,
-        // enrollment result, or active daemon/enrollment flow owns the screen).
+        // Global Ctrl+K Command Palette toggle (not while Help, F4, History,
+        // sheets, enrollment, or an active daemon flow owns the screen).
         if ctrl
             && !alt
             && matches!(code, KeyCode::Char('k' | 'K'))
-            && !self.blocking_modal_open()
+            && !self.show_help
+            && !self.show_live
+            && !self.activity_history_open
             && !self.active_sheet_open()
             && !self.daemon_task_running()
             && self.enroll.is_none()
@@ -145,81 +405,301 @@ impl App {
             return;
         }
 
-        // Global Ctrl+Q quit shortcut (respects running-op confirmation and
-        // never bypasses a safety-locked modal).
-        if ctrl && !alt && matches!(code, KeyCode::Char('q' | 'Q')) {
-            if !self.blocking_modal_open() {
-                self.request_quit();
-            }
-            return;
-        }
-
-        // A long dialog owns its reading keys. They never dismiss/approve the
-        // dialog or scroll the Activity behind it. Text-entry keeps its keys,
-        // unless an error modal is rendered on top of it.
-        if (self.error.is_some() || self.input.is_none()) && self.dialog_open() {
-            let (bounds, max) = self.dialog_view.get();
-            let step = if !ctrl && !alt {
-                match code {
-                    KeyCode::Up => Some(-1),
-                    KeyCode::Down => Some(1),
-                    KeyCode::PageUp => Some(-i32::from(bounds.height.saturating_sub(4).max(1))),
-                    KeyCode::PageDown => Some(i32::from(bounds.height.saturating_sub(4).max(1))),
-                    KeyCode::Home if max > 0 => Some(-i32::from(max)),
-                    KeyCode::End if max > 0 => Some(i32::from(max)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(step) = step.filter(|_| max > 0 || self.error.is_none()) {
-                self.dialog_scroll.set(
-                    (i32::from(self.dialog_scroll.get()) + step).clamp(0, i32::from(max)) as u16,
-                );
-                return;
-            }
-        }
-        if let Some(selected) = self.sections.filter(|_| self.error.is_none()) {
-            match code {
-                KeyCode::Esc | KeyCode::F(3) => self.sections = None,
-                KeyCode::Up => self.sections = Some(selected.saturating_sub(1)),
-                KeyCode::Down => {
-                    self.sections = Some((selected + 1).min(self.visible.len().saturating_sub(1)))
-                }
-                KeyCode::Home => self.sections = Some(0),
-                KeyCode::End => self.sections = Some(self.visible.len().saturating_sub(1)),
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.sections = None;
-                    if let Some(&screen) = self.visible.get(selected) {
-                        self.enter_screen(screen);
+        // ---- Non-blocking overlay tier (sole input owner while open) -------
+        match top {
+            TopLayer::Sections => {
+                if let Some(selected) = self.sections {
+                    match code {
+                        KeyCode::Esc | KeyCode::F(3) => self.sections = None,
+                        KeyCode::Up => self.sections = Some(selected.saturating_sub(1)),
+                        KeyCode::Down => {
+                            self.sections =
+                                Some((selected + 1).min(self.visible.len().saturating_sub(1)))
+                        }
+                        KeyCode::Home => self.sections = Some(0),
+                        KeyCode::End => self.sections = Some(self.visible.len().saturating_sub(1)),
+                        KeyCode::Enter | KeyCode::Char(' ') => {
+                            self.sections = None;
+                            if let Some(&screen) = self.visible.get(selected) {
+                                self.enter_screen(screen);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                return;
             }
-            return;
-        }
-        self.dialog_scroll.set(0);
-        // Reading keys were handled above. Every other key dismisses an error
-        // before it can reach background controls or Activity.
-        if self.error.is_some() {
-            self.error = None;
-            return;
-        }
-        if self.live_overlay_visible() {
-            if matches!(code, KeyCode::Esc | KeyCode::F(4)) {
-                self.show_live = false;
+            TopLayer::Help => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, true) {
+                    return;
+                }
+                if !ctrl && !alt {
+                    match code {
+                        KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => {
+                            self.show_help = false;
+                            self.help_scroll.set(0);
+                            self.clear_dialog_scroll_layer();
+                        }
+                        KeyCode::Char('M') => {
+                            self.toggle_mouse();
+                        }
+                        _ => {}
+                    }
+                }
+                return;
             }
-            return;
+            TopLayer::LiveOverlay => {
+                if self.handle_dialog_scroll_key(top, code, ctrl, alt, true) {
+                    return;
+                }
+                if !ctrl && !alt && matches!(code, KeyCode::Esc | KeyCode::F(4)) {
+                    self.show_live = false;
+                    self.clear_dialog_scroll_layer();
+                }
+                return;
+            }
+            TopLayer::MoreActions => {
+                if let Some((query, selected)) = self.more_actions.as_mut() {
+                    let matches_len = actions::matching(query).len();
+                    let page_step = self.more_actions_page_h.get().max(1);
+                    let mut cursor = self.more_actions_cursor.get();
+                    match code {
+                        KeyCode::Esc | KeyCode::F(2) if !ctrl && !alt => {
+                            self.more_actions = None;
+                            self.more_actions_scroll.set(0);
+                            return;
+                        }
+                        KeyCode::Up if !ctrl && !alt => {
+                            *selected = selected.saturating_sub(1);
+                            return;
+                        }
+                        KeyCode::Down if !ctrl && !alt => {
+                            *selected = (*selected + 1).min(matches_len.saturating_sub(1));
+                            return;
+                        }
+                        KeyCode::PageUp if !ctrl && !alt => {
+                            *selected = selected.saturating_sub(page_step);
+                            return;
+                        }
+                        KeyCode::PageDown if !ctrl && !alt => {
+                            *selected = selected
+                                .saturating_add(page_step)
+                                .min(matches_len.saturating_sub(1));
+                            return;
+                        }
+                        KeyCode::Home
+                            if !ctrl
+                                && !alt
+                                && (query.is_empty() || cursor.byte_pos(query) == 0) =>
+                        {
+                            *selected = 0;
+                            return;
+                        }
+                        KeyCode::End
+                            if !ctrl
+                                && !alt
+                                && (query.is_empty() || cursor.byte_pos(query) == query.len()) =>
+                        {
+                            *selected = matches_len.saturating_sub(1);
+                            return;
+                        }
+                        KeyCode::Enter if !ctrl && !alt => {
+                            let chosen = actions::matching(query).get(*selected).copied();
+                            if let Some(action) = chosen {
+                                self.more_actions = None;
+                                self.more_actions_scroll.set(0);
+                                self.prepare_action(actions::Invocation {
+                                    action,
+                                    values: Vec::new(),
+                                });
+                            }
+                            return;
+                        }
+                        _ => {
+                            let outcome = cursor.handle_key(query, code, modifiers, 128);
+                            self.more_actions_cursor.set(cursor);
+                            if outcome == widgets::text_input::EditOutcome::Changed {
+                                *selected = 0;
+                                self.more_actions_scroll.set(0);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            TopLayer::Palette => {
+                match code {
+                    KeyCode::Esc if !ctrl && !alt => self.palette = None,
+                    KeyCode::Up if !ctrl && !alt => {
+                        if let Some(pal) = self.palette.as_mut() {
+                            pal.selected = pal.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down if !ctrl && !alt => {
+                        let count = self
+                            .palette
+                            .as_ref()
+                            .map_or(0, |p| self.palette_entries(&p.query).len());
+                        if let Some(pal) = self.palette.as_mut() {
+                            pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::PageUp if !ctrl && !alt => {
+                        let step = self.palette_page_h.get().max(1);
+                        if let Some(pal) = self.palette.as_mut() {
+                            pal.selected = pal.selected.saturating_sub(step);
+                        }
+                    }
+                    KeyCode::PageDown if !ctrl && !alt => {
+                        let step = self.palette_page_h.get().max(1);
+                        let count = self
+                            .palette
+                            .as_ref()
+                            .map_or(0, |p| self.palette_entries(&p.query).len());
+                        if let Some(pal) = self.palette.as_mut() {
+                            pal.selected = pal
+                                .selected
+                                .saturating_add(step)
+                                .min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter if !ctrl && !alt => {
+                        let chosen = self.palette.as_ref().and_then(|p| {
+                            let entries = self.palette_entries(&p.query);
+                            entries
+                                .get(p.selected.min(entries.len().saturating_sub(1)))
+                                .map(|(_, _, action)| *action)
+                        });
+                        if let Some(action) = chosen {
+                            self.execute_palette_action(action);
+                        }
+                    }
+                    _ => {
+                        if let Some(pal) = self.palette.as_mut() {
+                            let mut cursor = self.palette_cursor.get();
+                            let outcome = cursor.handle_key(&mut pal.query, code, modifiers, 128);
+                            self.palette_cursor.set(cursor);
+                            if outcome == widgets::text_input::EditOutcome::Changed {
+                                pal.selected = 0;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            TopLayer::ContextMenu => {
+                match code {
+                    KeyCode::Esc => self.context_menu = None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(menu) = self.context_menu.as_mut() {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(menu) = self.context_menu.as_mut() {
+                            menu.selected = (menu.selected + 1).min(2);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(menu) = self.context_menu {
+                            self.execute_context_menu_item(menu.selected);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            TopLayer::PageContextMenu => {
+                let count = self.page_context_menu.as_ref().map_or(0, |m| m.items.len());
+                match code {
+                    KeyCode::Esc => self.page_context_menu = None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(menu) = self.page_context_menu.as_mut() {
+                            menu.selected = menu.selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(menu) = self.page_context_menu.as_mut() {
+                            menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(selected) = self.page_context_menu.as_ref().map(|m| m.selected)
+                        {
+                            self.execute_page_context_menu_item(selected);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            TopLayer::DoctorSheet => {
+                self.handle_doctor_sheet_key(code, modifiers);
+                return;
+            }
+            TopLayer::CameraDiagSheet => {
+                if !ctrl && !alt {
+                    self.handle_camera_diag_sheet_key(code);
+                }
+                return;
+            }
+            TopLayer::SupportReportSheet => {
+                if !ctrl && !alt {
+                    self.handle_support_report_sheet_key(code);
+                }
+                return;
+            }
+            TopLayer::LogsDrawer => {
+                self.handle_logs_drawer_key(code, modifiers);
+                return;
+            }
+            TopLayer::AuthTestSheet => {
+                if !ctrl && !alt {
+                    self.handle_auth_test_sheet_key(code);
+                }
+                return;
+            }
+            TopLayer::ActivityHistory => {
+                if code == KeyCode::F(4) && !ctrl && !alt {
+                    if self.confirm.is_none() && self.suspend.is_none() {
+                        self.cancel_parked_enrollment(Some(
+                            "paused enrollment cancelled: opened live status details",
+                        ));
+                    }
+                    self.show_live = true;
+                    return;
+                }
+                if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) {
+                    self.activity_history_open = false;
+                    return;
+                }
+                match code {
+                    KeyCode::Esc | KeyCode::Char('L') if !ctrl && !alt => {
+                        self.activity_history_open = false;
+                    }
+                    key if !ctrl && !alt => self.activity.scroll(key),
+                    _ => {}
+                }
+                return;
+            }
+            TopLayer::Page
+            | TopLayer::Error
+            | TopLayer::Input
+            | TopLayer::Confirm
+            | TopLayer::SessionMerge
+            | TopLayer::EnrollMerge => {}
         }
-        if code == KeyCode::F(4)
-            && !self.dialog_open()
-            && self.sections.is_none()
-            && self.more_actions.is_none()
-            && self.palette.is_none()
-            && self.context_menu.is_none()
-            && self.page_context_menu.is_none()
-            && !self.active_sheet_open()
+
+        // ---- Page tier -----------------------------------------------------
+        if matches!(code, KeyCode::Enter | KeyCode::Esc)
+            && !ctrl
+            && !alt
+            && self.enrollment_result_is_exposed()
+            && self.enrollment_result.take().is_some()
         {
+            return;
+        }
+        if code == KeyCode::F(4) && !ctrl && !alt {
             if self.confirm.is_none() && self.suspend.is_none() {
                 self.cancel_parked_enrollment(Some(
                     "paused enrollment cancelled: opened live status details",
@@ -228,239 +708,25 @@ impl App {
             self.show_live = true;
             return;
         }
-        if self.activity_history_open && !self.dialog_open() {
-            if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) {
-                self.activity_history_open = false;
+        // Keyboard scrolling for wide master-detail InspectorPane (`Alt+Up`/`Alt+Down`).
+        // Start from the clamped rendered offset and keep `inspector_view`
+        // in sync so consecutive key/wheel events before redraw accumulate.
+        if alt && !ctrl && matches!(code, KeyCode::Up | KeyCode::Down) {
+            let (screen, bounds, scroll, max) = self.inspector_view.get();
+            if screen == self.screen && max > 0 {
+                let next = if code == KeyCode::Up {
+                    scroll.saturating_sub(1)
+                } else {
+                    scroll.saturating_add(1).min(max)
+                };
+                self.inspector_scroll = next;
+                self.inspector_view.set((screen, bounds, next, max));
                 return;
-            }
-            match code {
-                KeyCode::Esc | KeyCode::Char('L') if !ctrl && !alt => {
-                    self.activity_history_open = false
-                }
-                key if !ctrl && !alt => self.activity.scroll(key),
-                _ => {}
-            }
-            return;
-        }
-        if let Some((query, selected)) = self.more_actions.as_mut() {
-            let matches_len = actions::matching(query).len();
-            let page_step = self.more_actions_page_h.get().max(1);
-            let mut cursor = self.more_actions_cursor.get();
-            match code {
-                KeyCode::Esc | KeyCode::F(2) if !ctrl && !alt => {
-                    self.more_actions = None;
-                    self.more_actions_scroll.set(0);
-                    return;
-                }
-                KeyCode::Up if !ctrl && !alt => {
-                    *selected = selected.saturating_sub(1);
-                    return;
-                }
-                KeyCode::Down if !ctrl && !alt => {
-                    *selected = (*selected + 1).min(matches_len.saturating_sub(1));
-                    return;
-                }
-                KeyCode::PageUp if !ctrl && !alt => {
-                    *selected = selected.saturating_sub(page_step);
-                    return;
-                }
-                KeyCode::PageDown if !ctrl && !alt => {
-                    *selected = selected
-                        .saturating_add(page_step)
-                        .min(matches_len.saturating_sub(1));
-                    return;
-                }
-                KeyCode::Home
-                    if !ctrl && !alt && (query.is_empty() || cursor.byte_pos(query) == 0) =>
-                {
-                    *selected = 0;
-                    return;
-                }
-                KeyCode::End
-                    if !ctrl
-                        && !alt
-                        && (query.is_empty() || cursor.byte_pos(query) == query.len()) =>
-                {
-                    *selected = matches_len.saturating_sub(1);
-                    return;
-                }
-                KeyCode::Enter if !ctrl && !alt => {
-                    let chosen = actions::matching(query).get(*selected).copied();
-                    if let Some(action) = chosen {
-                        self.more_actions = None;
-                        self.more_actions_scroll.set(0);
-                        self.prepare_action(actions::Invocation {
-                            action,
-                            values: Vec::new(),
-                        });
-                    }
-                    return;
-                }
-                _ => {
-                    let outcome = cursor.handle_key(query, code, modifiers, 128);
-                    self.more_actions_cursor.set(cursor);
-                    if outcome == widgets::text_input::EditOutcome::Changed {
-                        *selected = 0;
-                        self.more_actions_scroll.set(0);
-                    }
-                }
-            }
-            return;
-        }
-        if self.palette.is_some() && !self.dialog_open() {
-            match code {
-                KeyCode::Esc if !ctrl && !alt => self.palette = None,
-                KeyCode::Up if !ctrl && !alt => {
-                    if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = pal.selected.saturating_sub(1);
-                    }
-                }
-                KeyCode::Down if !ctrl && !alt => {
-                    let count = self
-                        .palette
-                        .as_ref()
-                        .map_or(0, |p| self.palette_entries(&p.query).len());
-                    if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
-                    }
-                }
-                KeyCode::PageUp if !ctrl && !alt => {
-                    let step = self.palette_page_h.get().max(1);
-                    if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = pal.selected.saturating_sub(step);
-                    }
-                }
-                KeyCode::PageDown if !ctrl && !alt => {
-                    let step = self.palette_page_h.get().max(1);
-                    let count = self
-                        .palette
-                        .as_ref()
-                        .map_or(0, |p| self.palette_entries(&p.query).len());
-                    if let Some(pal) = self.palette.as_mut() {
-                        pal.selected = pal
-                            .selected
-                            .saturating_add(step)
-                            .min(count.saturating_sub(1));
-                    }
-                }
-                KeyCode::Enter if !ctrl && !alt => {
-                    let chosen = self.palette.as_ref().and_then(|p| {
-                        let entries = self.palette_entries(&p.query);
-                        entries
-                            .get(p.selected.min(entries.len().saturating_sub(1)))
-                            .map(|(_, _, action)| *action)
-                    });
-                    if let Some(action) = chosen {
-                        self.execute_palette_action(action);
-                    }
-                }
-                _ => {
-                    if let Some(pal) = self.palette.as_mut() {
-                        let mut cursor = self.palette_cursor.get();
-                        let outcome = cursor.handle_key(&mut pal.query, code, modifiers, 128);
-                        self.palette_cursor.set(cursor);
-                        if outcome == widgets::text_input::EditOutcome::Changed {
-                            pal.selected = 0;
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        if self.context_menu.is_some() && !self.dialog_open() {
-            match code {
-                KeyCode::Esc => self.context_menu = None,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if let Some(menu) = self.context_menu.as_mut() {
-                        menu.selected = menu.selected.saturating_sub(1);
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if let Some(menu) = self.context_menu.as_mut() {
-                        menu.selected = (menu.selected + 1).min(2);
-                    }
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(menu) = self.context_menu {
-                        self.execute_context_menu_item(menu.selected);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        if self.page_context_menu.is_some() && !self.dialog_open() {
-            let count = self.page_context_menu.as_ref().map_or(0, |m| m.items.len());
-            match code {
-                KeyCode::Esc => self.page_context_menu = None,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if let Some(menu) = self.page_context_menu.as_mut() {
-                        menu.selected = menu.selected.saturating_sub(1);
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if let Some(menu) = self.page_context_menu.as_mut() {
-                        menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
-                    }
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Some(selected) = self.page_context_menu.as_ref().map(|m| m.selected) {
-                        self.execute_page_context_menu_item(selected);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        // Wave 3 in-TUI sheets own keyboard input while open (below blocking modals).
-        if !self.dialog_open() {
-            if self.doctor_sheet.is_some() {
-                self.handle_doctor_sheet_key(code, modifiers);
-                return;
-            }
-            if self.camera_diag_sheet.is_some() {
-                if !ctrl && !alt {
-                    self.handle_camera_diag_sheet_key(code);
-                }
-                return;
-            }
-            if self.support_report_sheet.is_some() {
-                if !ctrl && !alt {
-                    self.handle_support_report_sheet_key(code);
-                }
-                return;
-            }
-            if self.logs_drawer.is_some() {
-                self.handle_logs_drawer_key(code, modifiers);
-                return;
-            }
-            if self.auth_test_sheet.is_some() {
-                if !ctrl && !alt {
-                    self.handle_auth_test_sheet_key(code);
-                }
-                return;
-            }
-            // Keyboard scrolling for wide master-detail InspectorPane (`Alt+Up`/`Alt+Down`).
-            // Start from the clamped rendered offset and keep `inspector_view`
-            // in sync so consecutive key/wheel events before redraw accumulate.
-            if alt && !ctrl && matches!(code, KeyCode::Up | KeyCode::Down) {
-                let (screen, bounds, scroll, max) = self.inspector_view.get();
-                if screen == self.screen && max > 0 {
-                    let next = if code == KeyCode::Up {
-                        scroll.saturating_sub(1)
-                    } else {
-                        scroll.saturating_add(1).min(max)
-                    };
-                    self.inspector_scroll = next;
-                    self.inspector_view.set((screen, bounds, next, max));
-                    return;
-                }
             }
         }
         // Explicit page focus owns page reading. Without it, keep Activity's
         // established PgUp/PgDn contract, including during a running operation.
         if self.focused_action().is_some()
-            && !self.dialog_open()
             && self.op.is_none()
             && self.enroll.is_none()
             && !self.filter_bar_editing()
@@ -479,12 +745,10 @@ impl App {
                 }
             }
         }
-        // Activity history scroll works in every state except text entry:
-        // mid-enroll and mid-op, when lines stream fastest, is exactly when
-        // the user wants to read back. Handled before the state gates below
-        // so those can't swallow it.
-        if self.input.is_none() && !self.filter_bar_editing() {
-            if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) && !self.dialog_open() {
+        // Activity history scroll works on the page even mid-enroll and mid-op,
+        // when lines stream fastest, as long as an inline filter isn't editing.
+        if !self.filter_bar_editing() {
+            if ctrl && !alt && matches!(code, KeyCode::Char('l' | 'L')) {
                 if self.confirm.is_none() && self.suspend.is_none() {
                     self.cancel_parked_enrollment(Some(
                         "paused enrollment cancelled: opened activity history",
@@ -496,7 +760,7 @@ impl App {
             }
             if !ctrl && !alt {
                 match code {
-                    KeyCode::Char('L') if !self.dialog_open() => {
+                    KeyCode::Char('L') => {
                         if self.confirm.is_none() && self.suspend.is_none() {
                             self.cancel_parked_enrollment(Some(
                                 "paused enrollment cancelled: opened activity history",
@@ -526,37 +790,6 @@ impl App {
                 }
             }
         }
-        if self
-            .enroll
-            .as_ref()
-            .is_some_and(|e| e.session_merge.is_some())
-        {
-            match code {
-                KeyCode::Char('y') => {
-                    if let Some(e) = &mut self.enroll {
-                        if let Some(prompt) = e.session_merge.take() {
-                            let _ = prompt.answer.send(true);
-                        }
-                    }
-                }
-                KeyCode::Char('n') | KeyCode::Esc => {
-                    if let Some(e) = self.enroll.take() {
-                        self.enrollment_result = Some(e.result_view("Cancellation requested"));
-                        if let Some(prompt) = e.session_merge {
-                            let _ = prompt.answer.send(false);
-                        }
-                        e.stop.store(true, Ordering::Relaxed);
-                    }
-                    self.log(
-                        '·',
-                        "enrollment cancellation requested; refreshing saved profiles",
-                    );
-                    self.refresh_profiles();
-                }
-                _ => {}
-            }
-            return;
-        }
         // Guided enroll: Esc cancels immediately; q asks for quit confirmation.
         if let Some(e) = &self.enroll {
             if matches!(code, KeyCode::Esc) && !ctrl && !alt {
@@ -582,199 +815,6 @@ impl App {
                 self.request_quit();
             } else if code == KeyCode::Esc && !ctrl && !alt {
                 self.log('·', "a task is running; q quits, other keys wait for it");
-            }
-            return;
-        }
-        if self.input.is_some() {
-            let mut hit_limit = false;
-            if let Some((_, buf, pending)) = self.input.as_mut() {
-                match code {
-                    KeyCode::Esc if !ctrl && !alt => {
-                        // Wipe a half-typed password/passphrase on cancel.
-                        if pending.masked() {
-                            use zeroize::Zeroize;
-                            buf.zeroize();
-                        }
-                        self.input_reveal = false;
-                        self.input_cursor.set(TextCursor::default());
-                        self.input = None;
-                    }
-                    KeyCode::Tab if !ctrl && !alt && pending.masked() => {
-                        self.input_reveal = !self.input_reveal;
-                    }
-                    KeyCode::Enter if !ctrl && !alt => {
-                        self.input_reveal = false;
-                        self.input_cursor.set(TextCursor::default());
-                        self.submit_input();
-                    }
-                    _ => {
-                        let mut cursor = self.input_cursor.get();
-                        let outcome = cursor.handle_key(buf, code, modifiers, 512);
-                        self.input_cursor.set(cursor);
-                        if outcome == widgets::text_input::EditOutcome::LimitReached {
-                            hit_limit = true;
-                        }
-                    }
-                }
-            }
-            if hit_limit {
-                self.set_error("input reached the 512-byte limit; extra characters were not added");
-            }
-            return;
-        }
-        // Generic confirm (delete scan/profile, recovery-forget, keyring-forget):
-        // [y] confirms, [n]/Esc cancels, any other key is ignored so a stray
-        // keypress can't confirm OR cancel a destructive action.
-        if self.confirm.is_some() {
-            match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
-                    let Some((_, _, act)) = self.confirm.take() else {
-                        return;
-                    };
-                    if matches!(
-                        &act,
-                        ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
-                    ) && !self
-                        .camera_confirmation
-                        .as_ref()
-                        .is_some_and(|choice| self.camera_choice_current(choice))
-                    {
-                        self.camera_confirmation = None;
-                        self.set_error("Current camera connection could not be confirmed. Select the camera again.");
-                        return;
-                    }
-                    self.camera_confirmation = None;
-                    if self.capture_blocked()
-                        && matches!(
-                            &act,
-                            ConfirmAct::Sus(Suspend::EnrollAddCamera(..))
-                                | ConfirmAct::ImproveProfile { .. }
-                                | ConfirmAct::TestRecognition
-                        )
-                    {
-                        self.set_error(crate::CAPTURE_BLOCKED);
-                        return;
-                    }
-                    match act {
-                        // Handled ahead of the running-op gate at the top of `on_key_inner`.
-                        ConfirmAct::Quit => {}
-                        // Async so the UI keeps animating; poll() logs the
-                        // result (✓/error banner) and refreshes. map_confirm
-                        // handles the Ok acks and PasswordForgotten.
-                        // Its replies name the group by id, which never shows.
-                        ConfirmAct::Daemon(req) => {
-                            let is_refresh_scan = matches!(
-                                &req,
-                                Request::RefreshScan { .. }
-                                    | Request::BackendProfileMutation {
-                                        mutation:
-                                            irlume_common::BackendProfileMutation::RefreshScan { .. },
-                                        ..
-                                    }
-                            );
-                            if is_refresh_scan && self.capture_blocked() {
-                                self.set_error(crate::CAPTURE_BLOCKED);
-                                return;
-                            }
-                            let group = match &req {
-                                Request::RemoveCameraGroup { group, .. }
-                                | Request::BackendProfileMutation {
-                                    mutation:
-                                        irlume_common::BackendProfileMutation::RemoveCameraGroup {
-                                            group,
-                                            ..
-                                        },
-                                    ..
-                                } => Some(group.clone()),
-                                _ => None,
-                            };
-                            if let Some(group) = group {
-                                self.start_async_observed(
-                                    "Remove Added Camera",
-                                    OpTag::Generic,
-                                    req,
-                                    move |resp| map_camera_removed(resp, &group),
-                                );
-                            } else if is_refresh_scan {
-                                self.start_async_observed(
-                                    "Refresh Scans",
-                                    OpTag::Generic,
-                                    req,
-                                    map_refresh_scan,
-                                );
-                            } else {
-                                self.start_async_observed(
-                                    "(confirmed)",
-                                    OpTag::Generic,
-                                    req,
-                                    map_confirm,
-                                );
-                            }
-                        }
-                        // Root op: leave the alt-screen and run it under sudo.
-                        ConfirmAct::Sus(Suspend::BackendSwitch(target))
-                            if self.backend.target(self.now()) != Ok(target) =>
-                        {
-                            self.log('·', "Backend status changed or expired. Check it before confirming again.");
-                        }
-                        ConfirmAct::Sus(s) => self.suspend = Some(s),
-                        ConfirmAct::CameraQualification => self.refresh_qualification(),
-                        ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
-                        ConfirmAct::ImproveProfile {
-                            profile,
-                            generation,
-                        } => {
-                            if generation != self.profile_generation {
-                                self.set_error(
-                                    "The face store changed while the confirmation was open. Refresh Faces and try again.",
-                                );
-                            } else {
-                                self.start_enroll(Some(profile));
-                            }
-                        }
-                        ConfirmAct::TestRecognition => self.test_recognition(),
-                        ConfirmAct::CameraDiagnostics => self.start_camera_diag_sheet(),
-                        ConfirmAct::SupportReport => self.start_support_report_sheet(),
-                        ConfirmAct::AuthTest => self.start_auth_test_sheet(),
-                    }
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
-                    self.confirm = None;
-                    self.camera_confirmation = None;
-                    self.cancel_parked_enrollment(None);
-                }
-                _ => {} // ignore stray keys
-            }
-            return;
-        }
-        // Merge confirm: scan 1 of a "new profile" enroll matched an existing
-        // identity. [y] adds the rest of the scans to that profile, [n]/Esc
-        // cancels (removing the one merged scan). Any other key is ignored so a
-        // stray keypress can't silently cancel the enroll.
-        if self.enroll_merge.is_some() {
-            match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => {
-                    if let Some(mc) = self.enroll_merge.take() {
-                        self.confirm_enroll_merge(mc);
-                    }
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
-                    if let Some(mc) = self.enroll_merge.take() {
-                        self.cancel_enroll_merge(mc);
-                    }
-                }
-                _ => {} // ignore stray keys; the modal stays up
-            }
-            return;
-        }
-        if self.show_help {
-            // Any of the closers dismisses; other keys are ignored so the
-            // overlay can't trigger actions the user can't see.
-            if !ctrl
-                && !alt
-                && matches!(code, KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q'))
-            {
-                self.show_help = false;
             }
             return;
         }
@@ -1179,7 +1219,7 @@ impl App {
         self.close_active_sheets();
         self.filter_bar = None;
         self.filter_bar_scroll.set(0);
-        self.active_drag = None;
+        self.cancel_active_drag();
         self.inspector_scroll = 0;
         self.camera_refresh_requested = false;
         self.screen = screen;
@@ -3177,211 +3217,222 @@ impl App {
     }
 
     /// Handle bracketed paste (`Event::Paste`) into active text fields while
-    /// respecting overlay/flow priority, stripping control/bidi characters, and
-    /// bounding length.
+    /// respecting exclusive top-layer ownership, stripping control/bidi
+    /// characters, and bounding length.
     pub(super) fn on_paste(&mut self, text: &str) {
-        if self.error.is_some() {
-            return;
-        }
-        if self.input.is_some() {
-            const INPUT_MAX_BYTES: usize = 512;
-            self.pointer = None;
-            self.dialog_lock_hint = false;
-            let added_bytes: usize = text
-                .chars()
-                .filter(|&c| !widgets::text_input::is_disallowed_input_char(c))
-                .map(char::len_utf8)
-                .sum();
-            let current_bytes = self.input.as_ref().map_or(0, |(_, buf, _)| buf.len());
-            if current_bytes.saturating_add(added_bytes) > INPUT_MAX_BYTES {
-                self.set_error("pasted text exceeds the 512-byte input limit; input unchanged");
-                return;
-            }
-            if let Some((_, buf, _)) = self.input.as_mut() {
-                let mut cursor = self.input_cursor.get();
-                let _ = cursor.paste(buf, text, INPUT_MAX_BYTES);
-                self.input_cursor.set(cursor);
-            }
-            return;
-        }
-        if self.dialog_open()
-            || self.activity_history_open
-            || self.sections.is_some()
-            || self.context_menu.is_some()
-            || self.page_context_menu.is_some()
-            || self.enroll.is_some()
-            || self.daemon_task_running()
-        {
-            return;
-        }
-        if let Some(drawer) = self.logs_drawer.as_mut() {
-            if drawer.filter_active {
+        match self.top_layer() {
+            TopLayer::Input => {
+                const INPUT_MAX_BYTES: usize = 512;
                 self.pointer = None;
-                let mut cur = drawer.filter_cursor.get();
-                let changed = cur.paste(&mut drawer.filter_query, text, 128);
-                drawer.filter_cursor.set(cur);
-                if changed {
-                    drawer.clamp_view();
+                self.dialog_lock_hint = false;
+                let added_bytes: usize = text
+                    .chars()
+                    .filter(|&c| !widgets::text_input::is_disallowed_input_char(c))
+                    .map(char::len_utf8)
+                    .sum();
+                let current_bytes = self.input.as_ref().map_or(0, |(_, buf, _)| buf.len());
+                if current_bytes.saturating_add(added_bytes) > INPUT_MAX_BYTES {
+                    self.set_error("pasted text exceeds the 512-byte input limit; input unchanged");
+                    return;
+                }
+                if let Some((_, buf, _)) = self.input.as_mut() {
+                    let mut cursor = self.input_cursor.get();
+                    let _ = cursor.paste(buf, text, INPUT_MAX_BYTES);
+                    self.input_cursor.set(cursor);
                 }
             }
-            return;
-        }
-        if self.active_sheet_open() {
-            return;
-        }
-        if let Some(pal) = self.palette.as_mut() {
-            self.pointer = None;
-            let mut cursor = self.palette_cursor.get();
-            if cursor.paste(&mut pal.query, text, 128) {
-                pal.selected = 0;
+            TopLayer::LogsDrawer => {
+                if self.enroll.is_some() || self.daemon_task_running() {
+                    return;
+                }
+                if let Some(drawer) = self.logs_drawer.as_mut() {
+                    if drawer.filter_active {
+                        self.pointer = None;
+                        let mut cur = drawer.filter_cursor.get();
+                        let changed = cur.paste(&mut drawer.filter_query, text, 128);
+                        drawer.filter_cursor.set(cur);
+                        if changed {
+                            drawer.clamp_view();
+                        }
+                    }
+                }
             }
-            self.palette_cursor.set(cursor);
-            return;
-        }
-        if let Some((query, selected)) = self.more_actions.as_mut() {
-            self.pointer = None;
-            let mut cursor = self.more_actions_cursor.get();
-            let query_changed = cursor.paste(query, text, 128);
-            if query_changed {
-                *selected = 0;
-                self.more_actions_scroll.set(0);
+            TopLayer::Palette => {
+                if self.enroll.is_some() || self.daemon_task_running() {
+                    return;
+                }
+                if let Some(pal) = self.palette.as_mut() {
+                    self.pointer = None;
+                    let mut cursor = self.palette_cursor.get();
+                    if cursor.paste(&mut pal.query, text, 128) {
+                        pal.selected = 0;
+                    }
+                    self.palette_cursor.set(cursor);
+                }
             }
-            self.more_actions_cursor.set(cursor);
-            if query_changed {
-                self.action_click = None;
+            TopLayer::MoreActions => {
+                if self.enroll.is_some() || self.daemon_task_running() {
+                    return;
+                }
+                if let Some((query, selected)) = self.more_actions.as_mut() {
+                    self.pointer = None;
+                    let mut cursor = self.more_actions_cursor.get();
+                    let query_changed = cursor.paste(query, text, 128);
+                    if query_changed {
+                        *selected = 0;
+                        self.more_actions_scroll.set(0);
+                    }
+                    self.more_actions_cursor.set(cursor);
+                    if query_changed {
+                        self.action_click = None;
+                    }
+                }
             }
-            return;
-        }
-        if self.filter_bar_editing() {
-            self.pointer = None;
-            let changed = self
-                .filter_bar
-                .as_mut()
-                .is_some_and(|fb| fb.input.paste(text));
-            if changed {
-                self.clamp_selection_to_filter();
+            TopLayer::Page => {
+                if self.enroll.is_some() || self.daemon_task_running() {
+                    return;
+                }
+                if self.filter_bar_editing() {
+                    self.pointer = None;
+                    let changed = self
+                        .filter_bar
+                        .as_mut()
+                        .is_some_and(|fb| fb.input.paste(text));
+                    if changed {
+                        self.clamp_selection_to_filter();
+                    }
+                }
             }
+            _ => {}
         }
     }
 
     pub(super) fn on_scroll(&mut self, col: u16, row: u16, area: Rect, direction: i32) {
-        if self.activity_history_open && !self.dialog_open() {
-            self.activity.scroll(if direction < 0 {
-                KeyCode::Up
-            } else {
-                KeyCode::Down
-            });
-            return;
-        }
-        if self.sections.is_some() && !self.dialog_open() {
-            if Self::sections_rect(self.modal_bounds(area)).contains((col, row).into()) {
-                self.on_key(if direction < 0 {
+        let top = self.top_layer();
+        match top {
+            TopLayer::ActivityHistory => {
+                self.activity.scroll(if direction < 0 {
                     KeyCode::Up
                 } else {
                     KeyCode::Down
                 });
+                return;
             }
-            return;
-        }
-        if self.dialog_open() {
-            let (bounds, max) = self.dialog_view.get();
-            if bounds.contains((col, row).into()) {
-                let scroll = self.dialog_scroll.get();
-                self.dialog_scroll.set(
-                    if direction < 0 {
+            TopLayer::Sections => {
+                if Self::sections_rect(self.modal_bounds(area)).contains((col, row).into()) {
+                    self.on_key(if direction < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    });
+                }
+                return;
+            }
+            TopLayer::Error
+            | TopLayer::Input
+            | TopLayer::Confirm
+            | TopLayer::SessionMerge
+            | TopLayer::EnrollMerge
+            | TopLayer::Help
+            | TopLayer::LiveOverlay => {
+                let (bounds, max) = self.dialog_view.get();
+                if bounds.contains((col, row).into()) {
+                    self.sync_dialog_scroll_layer(top);
+                    let scroll = self.dialog_scroll.get();
+                    let next = if direction < 0 {
                         scroll.saturating_sub(1)
                     } else {
                         scroll.saturating_add(1)
                     }
-                    .min(max),
-                );
-            }
-            return;
-        }
-        if self.more_actions.is_some() {
-            if Self::more_actions_rect(self.modal_bounds(area)).contains((col, row).into()) {
-                self.on_key(if direction < 0 {
-                    KeyCode::Up
-                } else {
-                    KeyCode::Down
-                });
-            }
-            return;
-        }
-        if self.palette.is_some() {
-            if self
-                .overlay_rect
-                .get()
-                .is_some_and(|rect| rect.contains((col, row).into()))
-            {
-                self.on_key(if direction < 0 {
-                    KeyCode::Up
-                } else {
-                    KeyCode::Down
-                });
-            }
-            return;
-        }
-        if self.context_menu.is_some() || self.page_context_menu.is_some() {
-            return;
-        }
-        if self.doctor_sheet.is_some() {
-            if self
-                .overlay_rect
-                .get()
-                .is_some_and(|r| r.contains((col, row).into()))
-            {
-                if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    let step = if direction < 0 { -1 } else { 1 };
-                    if sheet.detail_rect.get().contains((col, row).into())
-                        && sheet.detail_max_scroll.get() > 0
-                    {
-                        sheet.scroll_detail_by(step);
-                    } else {
-                        sheet.scroll_by(step);
+                    .min(max);
+                    self.dialog_scroll.set(next);
+                    if top == TopLayer::Help {
+                        self.help_scroll.set(next);
                     }
                 }
+                return;
             }
-            return;
-        }
-        if self.camera_diag_sheet.is_some() {
-            if self
-                .overlay_rect
-                .get()
-                .is_some_and(|r| r.contains((col, row).into()))
-            {
-                if let Some(sheet) = self.camera_diag_sheet.as_mut() {
-                    sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+            TopLayer::ContextMenu | TopLayer::PageContextMenu | TopLayer::AuthTestSheet => return,
+            TopLayer::MoreActions => {
+                if Self::more_actions_rect(self.modal_bounds(area)).contains((col, row).into()) {
+                    self.on_key(if direction < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    });
                 }
+                return;
             }
-            return;
-        }
-        if self.support_report_sheet.is_some() {
-            if self
-                .overlay_rect
-                .get()
-                .is_some_and(|r| r.contains((col, row).into()))
-            {
-                if let Some(sheet) = self.support_report_sheet.as_mut() {
-                    sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+            TopLayer::Palette => {
+                if self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|rect| rect.contains((col, row).into()))
+                {
+                    self.on_key(if direction < 0 {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    });
                 }
+                return;
             }
-            return;
-        }
-        if self.logs_drawer.is_some() {
-            if self
-                .overlay_rect
-                .get()
-                .is_some_and(|r| r.contains((col, row).into()))
-            {
-                if let Some(drawer) = self.logs_drawer.as_mut() {
-                    drawer.scroll_by(if direction < 0 { -1 } else { 1 });
+            TopLayer::DoctorSheet => {
+                if self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        let step = if direction < 0 { -1 } else { 1 };
+                        if sheet.detail_rect.get().contains((col, row).into()) {
+                            if sheet.detail_max_scroll.get() > 0 {
+                                sheet.scroll_detail_by(step);
+                            }
+                        } else {
+                            sheet.scroll_by(step);
+                        }
+                    }
                 }
+                return;
             }
-            return;
-        }
-        if self.auth_test_sheet.is_some() {
-            return;
+            TopLayer::CameraDiagSheet => {
+                if self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                        sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+                    }
+                }
+                return;
+            }
+            TopLayer::SupportReportSheet => {
+                if self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    if let Some(sheet) = self.support_report_sheet.as_mut() {
+                        sheet.scroll_by(if direction < 0 { -1 } else { 1 });
+                    }
+                }
+                return;
+            }
+            TopLayer::LogsDrawer => {
+                if self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.scroll_by(if direction < 0 { -1 } else { 1 });
+                    }
+                }
+                return;
+            }
+            TopLayer::Page => {}
         }
         let [_, _, body, activity, _] = self.frame_rows(area);
         if activity.contains((col, row).into()) {
@@ -3403,17 +3454,26 @@ impl App {
         if !content.contains((col, row).into()) {
             return;
         }
+        // Pane-local wheel ownership: resolve inspector containment BEFORE
+        // checking overflow so wheel over a fitting inspector (or a fixed
+        // bottom V4L2 subpanel) never falls through to move the left list.
         let (insp_screen, insp_bounds, insp_scroll, insp_max) = self.inspector_view.get();
-        if insp_screen == self.screen && insp_max > 0 && insp_bounds.contains((col, row).into()) {
-            let next = if direction < 0 {
-                insp_scroll.saturating_sub(1)
-            } else {
-                insp_scroll.saturating_add(1)
+        if insp_screen == self.screen && insp_bounds.contains((col, row).into()) {
+            if insp_max > 0 {
+                let next = if direction < 0 {
+                    insp_scroll.saturating_sub(1)
+                } else {
+                    insp_scroll.saturating_add(1)
+                }
+                .min(insp_max);
+                self.inspector_scroll = next;
+                self.inspector_view
+                    .set((insp_screen, insp_bounds, next, insp_max));
             }
-            .min(insp_max);
-            self.inspector_scroll = next;
-            self.inspector_view
-                .set((insp_screen, insp_bounds, next, insp_max));
+            return;
+        }
+        let (pane_screen, pane_bounds) = self.inspector_pane_rect.get();
+        if pane_screen == self.screen && pane_bounds.contains((col, row).into()) {
             return;
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
@@ -3480,9 +3540,155 @@ impl App {
         }
     }
 
+    /// Current scroll position corresponding to `kind` for thumb-grab anchoring.
+    fn scrollbar_current_pos(&self, kind: ScrollbarKind) -> usize {
+        match kind {
+            ScrollbarKind::Page => usize::from(self.page_view.get().2),
+            ScrollbarKind::Dialog => usize::from(self.dialog_scroll.get()),
+            ScrollbarKind::MoreActions => self.more_actions_scroll.get(),
+            ScrollbarKind::ActivityHistory => self.activity.scroll_metrics().0,
+            ScrollbarKind::CameraControls => self.cam_ctrl_scroll.get(),
+            ScrollbarKind::CamerasList => self
+                .filtered_camera_indices()
+                .iter()
+                .position(|&idx| idx == self.cam_sel)
+                .unwrap_or(0),
+            ScrollbarKind::FacesList => self
+                .filtered_face_row_indices()
+                .iter()
+                .position(|&idx| idx == self.sel)
+                .unwrap_or(0),
+            ScrollbarKind::Inspector => usize::from(self.inspector_view.get().2),
+            ScrollbarKind::DoctorSheet => self.doctor_sheet.as_ref().map_or(0, |s| s.scroll.get()),
+            ScrollbarKind::DoctorDetail => self
+                .doctor_sheet
+                .as_ref()
+                .map_or(0, |s| usize::from(s.detail_scroll)),
+            ScrollbarKind::CameraDiagSheet => self
+                .camera_diag_sheet
+                .as_ref()
+                .map_or(0, |s| usize::from(s.scroll)),
+            ScrollbarKind::SupportReportSheet => self
+                .support_report_sheet
+                .as_ref()
+                .map_or(0, |s| usize::from(s.scroll)),
+            ScrollbarKind::LogsDrawer => self.logs_drawer.as_ref().map_or(0, |d| d.scroll),
+            ScrollbarKind::CommandPalette => self.palette_scroll.get(),
+        }
+    }
+
+    /// Resolve the painted thumb interval `(thumb_start_rel, thumb_len)` for
+    /// `track`, preferring the exact cell scan captured during `draw()` and
+    /// falling back to `ratatui-widgets`'s rounding formula when drawn directly.
+    fn scrollbar_thumb_for(&self, kind: ScrollbarKind, track: Rect, max: usize) -> (usize, usize) {
+        if let Some((_, start_rel, len)) = self
+            .drag_thumbs
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(rect, _, _)| *rect == track)
+            .copied()
+        {
+            return (start_rel, len);
+        }
+        render::ratatui_scrollbar_thumb(
+            usize::from(track.height),
+            self.scrollbar_current_pos(kind),
+            max,
+        )
+    }
+
+    /// Map a pointer drag `row` relative to a grab-anchored scrollbar thumb so
+    /// grabbing any thumb cell preserves `anchor.start_pos` without jumping,
+    /// dragging maps monotonically over thumb travel, and both `0` and `max`
+    /// endpoints stay reachable inside the track.
+    pub(super) fn anchored_scrollbar_pos(
+        anchor: ScrollbarDragAnchor,
+        track: Rect,
+        row: u16,
+    ) -> usize {
+        if anchor.max == 0 || track.height <= 1 {
+            return anchor.start_pos.min(anchor.max);
+        }
+        let delta = i32::from(row) - i32::from(anchor.grab_row);
+        if delta == 0 {
+            return anchor.start_pos.min(anchor.max);
+        }
+        let track_len = usize::from(track.height);
+        let thumb_travel = track_len.saturating_sub(anchor.thumb_len);
+        if thumb_travel == 0 {
+            return anchor.start_pos.min(anchor.max);
+        }
+        let rounding_divide = |num: usize, den: usize| (num + den / 2) / den;
+        let start = anchor.start_pos.min(anchor.max);
+        if delta > 0 {
+            let remain_travel = thumb_travel.saturating_sub(anchor.thumb_start_rel);
+            if remain_travel == 0 {
+                return anchor.max;
+            }
+            let step = (delta as usize).min(remain_travel);
+            let remain_pos = anchor.max.saturating_sub(start);
+            start
+                .saturating_add(rounding_divide(
+                    step.saturating_mul(remain_pos),
+                    remain_travel,
+                ))
+                .min(anchor.max)
+        } else {
+            let remain_travel = anchor.thumb_start_rel;
+            if remain_travel == 0 {
+                return 0;
+            }
+            let step = (delta.unsigned_abs() as usize).min(remain_travel);
+            start.saturating_sub(rounding_divide(step.saturating_mul(start), remain_travel))
+        }
+    }
+
+    /// True when `target` belongs to the currently active top interaction
+    /// layer so stale drag geometry from a covered page or retired modal can
+    /// never be mutated after an asynchronous layer change.
+    fn drag_target_matches_top_layer(&self, target: DragTarget) -> bool {
+        let top = self.top_layer();
+        match target {
+            DragTarget::SplitDivider { .. } => top == TopLayer::Page,
+            DragTarget::PageScrollbar { kind, .. } | DragTarget::ModalScrollbar { kind, .. } => {
+                match kind {
+                    ScrollbarKind::Page
+                    | ScrollbarKind::CameraControls
+                    | ScrollbarKind::CamerasList
+                    | ScrollbarKind::FacesList
+                    | ScrollbarKind::Inspector => top == TopLayer::Page,
+                    ScrollbarKind::Dialog => matches!(
+                        top,
+                        TopLayer::Error
+                            | TopLayer::Input
+                            | TopLayer::Confirm
+                            | TopLayer::SessionMerge
+                            | TopLayer::EnrollMerge
+                            | TopLayer::Help
+                            | TopLayer::LiveOverlay
+                    ),
+                    ScrollbarKind::MoreActions => top == TopLayer::MoreActions,
+                    ScrollbarKind::ActivityHistory => top == TopLayer::ActivityHistory,
+                    ScrollbarKind::DoctorSheet | ScrollbarKind::DoctorDetail => {
+                        top == TopLayer::DoctorSheet
+                    }
+                    ScrollbarKind::CameraDiagSheet => top == TopLayer::CameraDiagSheet,
+                    ScrollbarKind::SupportReportSheet => top == TopLayer::SupportReportSheet,
+                    ScrollbarKind::LogsDrawer => top == TopLayer::LogsDrawer,
+                    ScrollbarKind::CommandPalette => top == TopLayer::Palette,
+                }
+            }
+        }
+    }
+
     /// Begin a left-button drag on a scrollbar track or wide split divider, or
     /// fall through to an ordinary click.
     pub(super) fn on_mouse_down(&mut self, col: u16, row: u16, area: Rect) {
+        if self.mouse_select {
+            self.cancel_active_drag();
+            return;
+        }
         let log_seq = self.log_seq;
         let toast_seq = self.toast_seq;
         let drag_hit = self
@@ -3490,7 +3696,9 @@ impl App {
             .borrow()
             .iter()
             .rev()
-            .find(|(rect, _)| rect.contains((col, row).into()))
+            .find(|(rect, target)| {
+                rect.contains((col, row).into()) && self.drag_target_matches_top_layer(*target)
+            })
             .map(|(_, target)| *target);
         if let Some(target) = drag_hit {
             match target {
@@ -3503,20 +3711,63 @@ impl App {
                     });
                     if is_double {
                         self.split_ratio_pct = None;
-                        let _ = self.persist_ui_prefs();
-                        self.active_drag = None;
-                        self.show_toast("Split pane reset to default width", false);
+                        self.cancel_active_drag();
+                        self.persist_split_layout(Some("Split pane reset to default width"));
                         self.surface_hidden_activity_feedback(log_seq, toast_seq);
                         self.flush_pending_toast();
                         return;
                     }
                     self.split_divider_click = Some((col, row, self.now()));
                     self.active_drag = Some(target);
+                    self.active_drag_anchor = None;
+                    self.split_drag_moved = false;
                     return;
                 }
-                DragTarget::PageScrollbar { .. } | DragTarget::ModalScrollbar { .. } => {
-                    self.active_drag = Some(target);
-                    self.apply_drag_position(target, col, row);
+                DragTarget::PageScrollbar { kind, track, max }
+                | DragTarget::ModalScrollbar { kind, track, max } => {
+                    if max == 0 || track.height == 0 {
+                        self.active_drag = None;
+                        self.active_drag_anchor = None;
+                        return;
+                    }
+                    let (thumb_start_rel, thumb_len) = self.scrollbar_thumb_for(kind, track, max);
+                    let thumb_top = track.y.saturating_add(thumb_start_rel as u16);
+                    let thumb_bottom = thumb_top.saturating_add(thumb_len as u16);
+                    let current_pos = self.scrollbar_current_pos(kind).min(max);
+                    if row >= thumb_top && row < thumb_bottom {
+                        // Pressing directly on the painted thumb anchors the
+                        // drag without jumping the viewport.
+                        self.active_drag = Some(target);
+                        self.active_drag_anchor = Some(ScrollbarDragAnchor {
+                            grab_row: row,
+                            start_pos: current_pos,
+                            thumb_start_rel,
+                            thumb_len,
+                            max,
+                        });
+                    } else {
+                        // Clicking the track outside the thumb jumps cleanly
+                        // to the clicked position and anchors any follow-up drag.
+                        let clamped_row = row.clamp(track.y, track.bottom().saturating_sub(1));
+                        let rel = usize::from(clamped_row.saturating_sub(track.y));
+                        let span = usize::from(track.height.saturating_sub(1));
+                        let pos = rel
+                            .saturating_mul(max)
+                            .checked_div(span)
+                            .unwrap_or(0)
+                            .min(max);
+                        self.apply_scrollbar_position(kind, pos, max);
+                        let (new_thumb_start, new_thumb_len) =
+                            render::ratatui_scrollbar_thumb(usize::from(track.height), pos, max);
+                        self.active_drag = Some(target);
+                        self.active_drag_anchor = Some(ScrollbarDragAnchor {
+                            grab_row: clamped_row,
+                            start_pos: pos,
+                            thumb_start_rel: new_thumb_start,
+                            thumb_len: new_thumb_len,
+                            max,
+                        });
+                    }
                     self.surface_hidden_activity_feedback(log_seq, toast_seq);
                     self.flush_pending_toast();
                     return;
@@ -3524,21 +3775,41 @@ impl App {
             }
         }
         self.active_drag = None;
+        self.active_drag_anchor = None;
+        self.split_drag_moved = false;
         self.on_click(col, row, area);
     }
 
     /// Continue an active scrollbar or split-divider drag gesture.
     pub(super) fn on_mouse_drag(&mut self, col: u16, row: u16, _area: Rect) {
+        if self.mouse_select {
+            self.cancel_active_drag();
+            return;
+        }
         if let Some(target) = self.active_drag {
+            if !self.drag_target_matches_top_layer(target) {
+                self.cancel_active_drag();
+                return;
+            }
             self.apply_drag_position(target, col, row);
         }
     }
 
     /// Complete an active drag gesture, persisting split-pane ratio changes.
     pub(super) fn on_mouse_up(&mut self, _col: u16, _row: u16, _area: Rect) {
+        let moved = self.split_drag_moved;
+        self.active_drag_anchor = None;
+        self.split_drag_moved = false;
         if let Some(target) = self.active_drag.take() {
-            if matches!(target, DragTarget::SplitDivider { .. }) {
-                let _ = self.persist_ui_prefs();
+            if moved
+                && matches!(target, DragTarget::SplitDivider { .. })
+                && self.drag_target_matches_top_layer(target)
+            {
+                let log_seq = self.log_seq;
+                let toast_seq = self.toast_seq;
+                self.persist_split_layout(None);
+                self.surface_hidden_activity_feedback(log_seq, toast_seq);
+                self.flush_pending_toast();
             }
         }
     }
@@ -3550,126 +3821,18 @@ impl App {
                 if max == 0 || track.height == 0 {
                     return;
                 }
-                let clamped_row = row.clamp(track.y, track.bottom().saturating_sub(1));
-                let rel = usize::from(clamped_row.saturating_sub(track.y));
-                let span = usize::from(track.height.saturating_sub(1));
-                let pos = rel
-                    .saturating_mul(max)
-                    .checked_div(span)
-                    .unwrap_or(0)
-                    .min(max);
-                match kind {
-                    ScrollbarKind::Page => {
-                        let (screen, bounds, _, page_max) = self.page_view.get();
-                        if screen == self.screen && page_max > 0 {
-                            let next = u16::try_from(pos).unwrap_or(u16::MAX).min(page_max);
-                            self.page_view.set((screen, bounds, next, page_max));
-                            self.action_reveal.set(false);
-                        }
-                    }
-                    ScrollbarKind::Dialog => {
-                        let (_, dialog_max) = self.dialog_view.get();
-                        let next = u16::try_from(pos).unwrap_or(u16::MAX).min(dialog_max);
-                        self.dialog_scroll.set(next);
-                        self.dialog_lock_hint = false;
-                    }
-                    ScrollbarKind::MoreActions => {
-                        if let Some((query, selected)) = self.more_actions.as_mut() {
-                            let len = actions::matching(query).len();
-                            if len > 0 {
-                                let page_h = self.more_actions_page_h.get().max(1);
-                                let max_off = len.saturating_sub(page_h);
-                                let off = pos.min(max_off);
-                                self.more_actions_scroll.set(off);
-                                *selected = off.min(len.saturating_sub(1));
-                            }
-                        }
-                    }
-                    ScrollbarKind::ActivityHistory => {
-                        self.activity.scroll_to(pos);
-                    }
-                    ScrollbarKind::CameraControls => {
-                        let total = self.camera_controls_row_count();
-                        if total > 0 {
-                            let next = pos.min(total.saturating_sub(1));
-                            self.cam_ctrl_scroll.set(pos.min(max));
-                            if self.cam_ctrl_sel != next {
-                                self.cam_ctrl_sel = next;
-                                self.inspector_scroll = 0;
-                            }
-                        }
-                    }
-                    ScrollbarKind::CamerasList => {
-                        let visible = self.filtered_camera_indices();
-                        if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            if self.cam_sel != real {
-                                self.cam_sel = real;
-                                self.inspector_scroll = 0;
-                            }
-                        }
-                    }
-                    ScrollbarKind::FacesList => {
-                        let visible = self.filtered_face_row_indices();
-                        if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
-                            if self.sel != real {
-                                self.sel = real;
-                                self.inspector_scroll = 0;
-                            }
-                        }
-                    }
-                    ScrollbarKind::Inspector => {
-                        let (screen, bounds, _, insp_max) = self.inspector_view.get();
-                        if screen == self.screen {
-                            let next = u16::try_from(pos).unwrap_or(u16::MAX).min(insp_max);
-                            self.inspector_scroll = next;
-                            self.inspector_view.set((screen, bounds, next, insp_max));
-                        }
-                    }
-                    ScrollbarKind::DoctorSheet => {
-                        if let Some(sheet) = self.doctor_sheet.as_mut() {
-                            let prev = sheet.selected;
-                            let next = pos.min(max);
-                            sheet.scroll.set(next);
-                            sheet.selected = next;
-                            sheet.clamp_selection();
-                            if sheet.selected != prev {
-                                sheet.detail_scroll = 0;
-                            }
-                        }
-                    }
-                    ScrollbarKind::DoctorDetail => {
-                        if let Some(sheet) = self.doctor_sheet.as_mut() {
-                            sheet.detail_scroll = u16::try_from(pos)
-                                .unwrap_or(u16::MAX)
-                                .min(sheet.detail_max_scroll.get());
-                        }
-                    }
-                    ScrollbarKind::CameraDiagSheet => {
-                        if let Some(sheet) = self.camera_diag_sheet.as_mut() {
-                            sheet.scroll = u16::try_from(pos)
-                                .unwrap_or(u16::MAX)
-                                .min(sheet.max_scroll.get());
-                        }
-                    }
-                    ScrollbarKind::SupportReportSheet => {
-                        if let Some(sheet) = self.support_report_sheet.as_mut() {
-                            sheet.scroll = u16::try_from(pos)
-                                .unwrap_or(u16::MAX)
-                                .min(sheet.max_scroll.get());
-                        }
-                    }
-                    ScrollbarKind::LogsDrawer => {
-                        if let Some(drawer) = self.logs_drawer.as_mut() {
-                            drawer.following = pos >= max;
-                            drawer.scroll = pos.min(max);
-                            drawer.selected = drawer.scroll;
-                            drawer.clamp_view();
-                        }
-                    }
-                    ScrollbarKind::CommandPalette => {
-                        self.scroll_command_palette_to(pos.min(max));
-                    }
-                }
+                let pos = if let Some(anchor) = self.active_drag_anchor {
+                    Self::anchored_scrollbar_pos(anchor, track, row)
+                } else {
+                    let clamped_row = row.clamp(track.y, track.bottom().saturating_sub(1));
+                    let rel = usize::from(clamped_row.saturating_sub(track.y));
+                    let span = usize::from(track.height.saturating_sub(1));
+                    rel.saturating_mul(max)
+                        .checked_div(span)
+                        .unwrap_or(0)
+                        .min(max)
+                };
+                self.apply_scrollbar_position(kind, pos, max);
             }
             DragTarget::SplitDivider { container, .. } => {
                 if container.width < 20 {
@@ -3681,6 +3844,128 @@ impl App {
                     u32::from(ui_prefs::SPLIT_RATIO_MAX_PCT),
                 ) as u8;
                 self.split_ratio_pct = Some(pct);
+                self.split_drag_moved = true;
+            }
+        }
+    }
+
+    fn apply_scrollbar_position(&mut self, kind: ScrollbarKind, pos: usize, max: usize) {
+        let pos = pos.min(max);
+        match kind {
+            ScrollbarKind::Page => {
+                let (screen, bounds, _, page_max) = self.page_view.get();
+                if screen == self.screen && page_max > 0 {
+                    let next = u16::try_from(pos).unwrap_or(u16::MAX).min(page_max);
+                    self.page_view.set((screen, bounds, next, page_max));
+                    self.action_reveal.set(false);
+                }
+            }
+            ScrollbarKind::Dialog => {
+                let (_, dialog_max) = self.dialog_view.get();
+                let top = self.top_layer();
+                self.sync_dialog_scroll_layer(top);
+                let next = u16::try_from(pos).unwrap_or(u16::MAX).min(dialog_max);
+                self.dialog_scroll.set(next);
+                if top == TopLayer::Help {
+                    self.help_scroll.set(next);
+                }
+                self.dialog_lock_hint = false;
+            }
+            ScrollbarKind::MoreActions => {
+                if let Some((query, selected)) = self.more_actions.as_mut() {
+                    let len = actions::matching(query).len();
+                    if len > 0 {
+                        let page_h = self.more_actions_page_h.get().max(1);
+                        let max_off = len.saturating_sub(page_h);
+                        let off = pos.min(max_off);
+                        self.more_actions_scroll.set(off);
+                        *selected = off.min(len.saturating_sub(1));
+                    }
+                }
+            }
+            ScrollbarKind::ActivityHistory => {
+                self.activity.scroll_to(pos);
+            }
+            ScrollbarKind::CameraControls => {
+                let total = self.camera_controls_row_count();
+                if total > 0 {
+                    let next = pos.min(total.saturating_sub(1));
+                    self.cam_ctrl_scroll.set(pos.min(max));
+                    if self.cam_ctrl_sel != next {
+                        self.cam_ctrl_sel = next;
+                        self.inspector_scroll = 0;
+                    }
+                }
+            }
+            ScrollbarKind::CamerasList => {
+                let visible = self.filtered_camera_indices();
+                if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
+                    if self.cam_sel != real {
+                        self.cam_sel = real;
+                        self.inspector_scroll = 0;
+                    }
+                }
+            }
+            ScrollbarKind::FacesList => {
+                let visible = self.filtered_face_row_indices();
+                if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
+                    if self.sel != real {
+                        self.sel = real;
+                        self.inspector_scroll = 0;
+                    }
+                }
+            }
+            ScrollbarKind::Inspector => {
+                let (screen, bounds, _, insp_max) = self.inspector_view.get();
+                if screen == self.screen {
+                    let next = u16::try_from(pos).unwrap_or(u16::MAX).min(insp_max);
+                    self.inspector_scroll = next;
+                    self.inspector_view.set((screen, bounds, next, insp_max));
+                }
+            }
+            ScrollbarKind::DoctorSheet => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    let prev = sheet.selected;
+                    let next = pos.min(max);
+                    sheet.scroll.set(next);
+                    sheet.selected = next;
+                    sheet.clamp_selection();
+                    if sheet.selected != prev {
+                        sheet.detail_scroll = 0;
+                    }
+                }
+            }
+            ScrollbarKind::DoctorDetail => {
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.detail_scroll = u16::try_from(pos)
+                        .unwrap_or(u16::MAX)
+                        .min(sheet.detail_max_scroll.get());
+                }
+            }
+            ScrollbarKind::CameraDiagSheet => {
+                if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                    sheet.scroll = u16::try_from(pos)
+                        .unwrap_or(u16::MAX)
+                        .min(sheet.max_scroll.get());
+                }
+            }
+            ScrollbarKind::SupportReportSheet => {
+                if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.scroll = u16::try_from(pos)
+                        .unwrap_or(u16::MAX)
+                        .min(sheet.max_scroll.get());
+                }
+            }
+            ScrollbarKind::LogsDrawer => {
+                if let Some(drawer) = self.logs_drawer.as_mut() {
+                    drawer.following = pos >= max;
+                    drawer.scroll = pos.min(max);
+                    drawer.selected = drawer.scroll;
+                    drawer.clamp_view();
+                }
+            }
+            ScrollbarKind::CommandPalette => {
+                self.scroll_command_palette_to(pos.min(max));
             }
         }
     }
@@ -4153,7 +4438,11 @@ impl App {
     pub(super) fn on_click(&mut self, col: u16, row: u16, area: Rect) {
         let log_seq = self.log_seq;
         let toast_seq = self.toast_seq;
+        let prev_layer = self.top_layer();
         self.on_click_inner(col, row, area);
+        if self.top_layer() != prev_layer {
+            self.cancel_active_drag();
+        }
         self.surface_hidden_activity_feedback(log_seq, toast_seq);
         self.flush_pending_toast();
     }
@@ -4161,7 +4450,8 @@ impl App {
     fn on_click_inner(&mut self, col: u16, row: u16, area: Rect) {
         let last_click = self.repair_click.take();
         let last_action_click = self.action_click.take();
-        if self.activity_history_open && !self.dialog_open() {
+        let top = self.top_layer();
+        if top == TopLayer::ActivityHistory {
             let hit = self
                 .click_targets
                 .borrow()
@@ -4174,17 +4464,58 @@ impl App {
             }
             return;
         }
-        // Only the top overlay registers targets; safety-locked modals never
-        // dismiss or act behind the backdrop, while non-destructive overlays
-        // (`?`, `F2`, `F3`, `F4`, `Ctrl+K`, context menus) dismiss cleanly on outside click.
-        if self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.palette.is_some()
-            || self.context_menu.is_some()
-            || self.page_context_menu.is_some()
-            || self.active_sheet_open()
-        {
+        // Blocking modals own pointer clicks exclusively: never fire underlying
+        // overlay actions and never dismiss on outside clicks.
+        if self.blocking_modal_open() {
+            let target = self
+                .click_targets
+                .borrow()
+                .iter()
+                .find_map(|(r, c)| r.contains((col, row).into()).then_some(*c));
+            match target {
+                Some(Click::DialogKey(key)) => {
+                    self.dialog_lock_hint = false;
+                    self.on_key(key);
+                }
+                Some(Click::TextField {
+                    kind: TextFieldKind::ModalInput,
+                    origin_x,
+                    scroll_cols,
+                }) if top == TopLayer::Input => {
+                    self.dialog_lock_hint = false;
+                    self.handle_text_field_click(
+                        TextFieldKind::ModalInput,
+                        origin_x,
+                        scroll_cols,
+                        col,
+                    );
+                }
+                Some(Click::ToggleInputReveal) if top == TopLayer::Input => {
+                    if self.input.as_ref().is_some_and(|(_, _, p)| p.masked()) {
+                        self.input_reveal = !self.input_reveal;
+                        self.dialog_lock_hint = false;
+                    }
+                }
+                Some(Click::ScrollDialog(pos)) => {
+                    let (_, max) = self.dialog_view.get();
+                    self.sync_dialog_scroll_layer(top);
+                    self.dialog_scroll.set(pos.min(max));
+                    self.dialog_lock_hint = false;
+                }
+                _ => {
+                    let outside = self
+                        .overlay_rect
+                        .get()
+                        .is_some_and(|rect| !rect.contains((col, row).into()));
+                    if outside {
+                        self.dialog_lock_hint = true;
+                    }
+                }
+            }
+            return;
+        }
+        // Non-blocking overlay tier: only the single top overlay owns clicks.
+        if top != TopLayer::Page {
             let target = self
                 .click_targets
                 .borrow()
@@ -4200,12 +4531,12 @@ impl App {
                         self.close_active_sheets();
                     }
                 }
-                Some(Click::DoctorFilter(filter)) if !self.dialog_open() => {
+                Some(Click::DoctorFilter(filter)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         sheet.set_filter(filter);
                     }
                 }
-                Some(Click::DoctorRow(idx)) if !self.dialog_open() => {
+                Some(Click::DoctorRow(idx)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         if sheet.selected == idx {
                             sheet.toggle_expanded();
@@ -4216,7 +4547,7 @@ impl App {
                         }
                     }
                 }
-                Some(Click::ScrollDoctorSheet(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollDoctorSheet(pos)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         let prev = sheet.selected;
                         sheet.scroll.set(pos);
@@ -4227,45 +4558,47 @@ impl App {
                         }
                     }
                 }
-                Some(Click::ScrollDoctorDetail(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollDoctorDetail(pos)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
                         sheet.detail_scroll = pos.min(sheet.detail_max_scroll.get());
                     }
                 }
-                Some(Click::ScrollCameraDiagSheet(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollCameraDiagSheet(pos)) if top == TopLayer::CameraDiagSheet => {
                     if let Some(sheet) = self.camera_diag_sheet.as_mut() {
                         sheet.scroll = pos.min(sheet.max_scroll.get());
                     }
                 }
-                Some(Click::ScrollSupportReportSheet(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollSupportReportSheet(pos))
+                    if top == TopLayer::SupportReportSheet =>
+                {
                     if let Some(sheet) = self.support_report_sheet.as_mut() {
                         sheet.scroll = pos.min(sheet.max_scroll.get());
                     }
                 }
-                Some(Click::SupportReportCopyPath) if !self.dialog_open() => {
+                Some(Click::SupportReportCopyPath) if top == TopLayer::SupportReportSheet => {
                     self.handle_support_report_sheet_key(KeyCode::Char('y'));
                 }
-                Some(Click::LogsLevel(level)) if !self.dialog_open() => {
+                Some(Click::LogsLevel(level)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
                         drawer.set_level_filter(level);
                     }
                 }
-                Some(Click::LogsRow(idx)) if !self.dialog_open() => {
+                Some(Click::LogsRow(idx)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
                         drawer.following = false;
                         drawer.selected = idx;
                         drawer.clamp_view();
                     }
                 }
-                Some(Click::LogsToggleFollow) if !self.dialog_open() => {
+                Some(Click::LogsToggleFollow) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
                         drawer.toggle_follow();
                     }
                 }
-                Some(Click::LogsSudoHandoff) if !self.dialog_open() => {
+                Some(Click::LogsSudoHandoff) if top == TopLayer::LogsDrawer => {
                     self.prompt_sudo_logs_handoff();
                 }
-                Some(Click::ScrollLogsDrawer(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollLogsDrawer(pos)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
                         drawer.following = false;
                         drawer.scroll = pos;
@@ -4273,7 +4606,7 @@ impl App {
                         drawer.clamp_view();
                     }
                 }
-                Some(Click::ScrollCommandPalette(pos)) if !self.dialog_open() => {
+                Some(Click::ScrollCommandPalette(pos)) if top == TopLayer::Palette => {
                     self.scroll_command_palette_to(pos);
                 }
                 Some(Click::DialogKey(key)) => {
@@ -4288,7 +4621,7 @@ impl App {
                     self.dialog_lock_hint = false;
                     self.handle_text_field_click(kind, origin_x, scroll_cols, col);
                 }
-                Some(Click::PaletteRow(index)) if !self.dialog_open() => {
+                Some(Click::PaletteRow(index)) if top == TopLayer::Palette => {
                     let chosen = self.palette.as_ref().and_then(|p| {
                         self.palette_entries(&p.query)
                             .get(index)
@@ -4298,24 +4631,25 @@ impl App {
                         self.execute_palette_action(action);
                     }
                 }
-                Some(Click::ContextMenuItem(index)) if !self.dialog_open() => {
+                Some(Click::ContextMenuItem(index)) if top == TopLayer::ContextMenu => {
                     self.execute_context_menu_item(index);
                 }
-                Some(Click::PageContextMenuItem(index)) if !self.dialog_open() => {
+                Some(Click::PageContextMenuItem(index)) if top == TopLayer::PageContextMenu => {
                     self.execute_page_context_menu_item(index);
                 }
-                Some(Click::ToggleInputReveal) => {
-                    if self.input.as_ref().is_some_and(|(_, _, p)| p.masked()) {
-                        self.input_reveal = !self.input_reveal;
-                        self.dialog_lock_hint = false;
-                    }
-                }
-                Some(Click::ScrollDialog(pos)) if self.dialog_open() => {
+                Some(Click::ScrollDialog(pos))
+                    if matches!(top, TopLayer::Help | TopLayer::LiveOverlay) =>
+                {
                     let (_, max) = self.dialog_view.get();
-                    self.dialog_scroll.set(pos.min(max));
+                    let next = pos.min(max);
+                    self.sync_dialog_scroll_layer(top);
+                    self.dialog_scroll.set(next);
+                    if top == TopLayer::Help {
+                        self.help_scroll.set(next);
+                    }
                     self.dialog_lock_hint = false;
                 }
-                Some(Click::ScrollMoreActions(pos)) if self.more_actions.is_some() => {
+                Some(Click::ScrollMoreActions(pos)) if top == TopLayer::MoreActions => {
                     if let Some((query, selected)) = self.more_actions.as_mut() {
                         let len = actions::matching(query).len();
                         if len > 0 {
@@ -4326,7 +4660,7 @@ impl App {
                         }
                     }
                 }
-                Some(Click::ActionRow(index)) => {
+                Some(Click::ActionRow(index)) if top == TopLayer::MoreActions => {
                     let is_double_click = last_action_click.is_some_and(|(prev, at)| {
                         prev == index
                             && self.now().saturating_duration_since(at)
@@ -4347,7 +4681,7 @@ impl App {
                         }
                     }
                 }
-                Some(Click::SectionRow(index)) if !self.dialog_open() => {
+                Some(Click::SectionRow(index)) if top == TopLayer::Sections => {
                     if let Some(&screen) = self.visible.get(index) {
                         self.sections = None;
                         self.enter_screen(screen);
@@ -4361,8 +4695,6 @@ impl App {
                     if outside && self.dismissible_overlay_open() {
                         self.action_click = None;
                         self.on_key(KeyCode::Esc);
-                    } else if outside && self.blocking_modal_open() {
-                        self.dialog_lock_hint = true;
                     }
                 }
             }

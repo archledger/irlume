@@ -1387,8 +1387,7 @@ impl App {
             PaletteAction::ResetSplitRatio => {
                 self.record_palette_recent(action);
                 self.split_ratio_pct = None;
-                let _ = self.persist_ui_prefs();
-                self.show_toast("Split layout reset to default", false);
+                self.persist_split_layout(Some("Split layout reset to default"));
             }
             PaletteAction::RefreshStatus => {
                 self.record_palette_recent(action);
@@ -1654,7 +1653,7 @@ impl App {
                 let mut val_style = theme.muted_style();
                 if let Some(bg) = row_bg {
                     badge_style = badge_style.bg(bg);
-                    key_style = key_style.bg(bg);
+                    key_style = key_style.fg(theme.fg_primary).bg(bg);
                     val_style = val_style.bg(bg);
                 }
                 let lead = if is_selected {
@@ -1684,7 +1683,7 @@ impl App {
                     usize::from(row_rect.width),
                 );
                 if let Some(bg) = row_bg {
-                    line = line.style(Style::new().bg(bg));
+                    line = line.style(theme.surface_style(bg));
                 } else if is_hovered && !is_selected {
                     line = line.style(hover_style());
                 }
@@ -2001,7 +2000,7 @@ impl App {
             Style::new().add_modifier(Modifier::BOLD)
         };
         if let Some(bg) = row_bg {
-            label_style = label_style.bg(bg);
+            label_style = label_style.fg(theme.fg_primary).bg(bg);
         }
 
         let mut spans = vec![lead, Span::styled(label, label_style)];
@@ -2034,7 +2033,7 @@ impl App {
 
         let mut line1 = clip_line(Line::from(spans), width);
         if let Some(bg) = row_bg {
-            line1 = line1.style(Style::new().bg(bg));
+            line1 = line1.style(theme.surface_style(bg));
         } else if is_hovered && !is_selected {
             line1 = line1.style(hover_style());
         }
@@ -3056,7 +3055,7 @@ impl App {
                 let mut val_style = muted;
                 if let Some(bg) = row_bg {
                     badge_style = badge_style.bg(bg);
-                    key_style = key_style.bg(bg);
+                    key_style = key_style.fg(theme.fg_primary).bg(bg);
                     val_style = val_style.bg(bg);
                 }
                 let lead = if is_sel {
@@ -3086,7 +3085,7 @@ impl App {
                     usize::from(main_area.width),
                 );
                 if let Some(bg) = row_bg {
-                    line = line.style(Style::new().bg(bg));
+                    line = line.style(theme.surface_style(bg));
                 }
                 lines.push(line);
                 inline_targets.push(PageTarget::whole(row, Click::SettingSelect(idx)));
@@ -3273,7 +3272,7 @@ impl App {
             Style::new().add_modifier(Modifier::BOLD)
         };
         if let Some(bg) = row_bg {
-            lbl_style = lbl_style.bg(bg);
+            lbl_style = lbl_style.fg(theme.fg_primary).bg(bg);
         }
         let mut spans = vec![
             lead,
@@ -3313,7 +3312,7 @@ impl App {
 
         let mut line1 = clip_line(Line::from(spans), w);
         if let Some(bg) = row_bg {
-            line1 = line1.style(Style::new().bg(bg));
+            line1 = line1.style(theme.surface_style(bg));
         }
 
         // Line 2: concise subtitle matching Camera Controls' 2-line row rhythm,
@@ -3403,7 +3402,7 @@ impl App {
             w,
         );
         if let Some(bg) = row_bg {
-            line2 = line2.style(Style::new().bg(bg));
+            line2 = line2.style(theme.surface_style(bg));
         }
 
         let clicks = ctrl_clicks
@@ -3460,7 +3459,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
+            block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -3477,7 +3476,7 @@ impl App {
             } else if hovered {
                 hover_style()
             } else {
-                Style::new()
+                theme.card_surface_style()
             };
             let prefix = if idx == menu.selected {
                 if theme.uses_surface_elevation() {

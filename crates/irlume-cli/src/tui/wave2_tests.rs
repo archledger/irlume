@@ -2294,3 +2294,132 @@ fn diagnostics_refresh_dispatches_camera_listing_after_live_snapshot_arrives() {
     );
     drain_loads(&mut app);
 }
+
+#[test]
+fn p0_split_layout_persistence_reports_io_failure_and_keeps_session_layout() {
+    let _sock = dead_socket();
+    let dir = std::env::temp_dir().join(format!(
+        "irlume-tui-split-fail-{}-{}",
+        std::process::id(),
+        app_unique_tag()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    // Place a regular file where the parent directory would be so saving
+    // `<file>/tui.toml` fails cleanly with a real I/O error while leaving
+    // existing content untouched.
+    let blocking_file = dir.join("not-a-dir");
+    std::fs::write(&blocking_file, "keep-existing-data").expect("write blocking file");
+    let failing_cfg = blocking_file.join("tui.toml");
+
+    let mut app = test_app();
+    let t0 = Instant::now();
+    app.clock_override = Some(t0);
+    app.advanced = true;
+    app.ui_prefs_path = Some(failing_cfg);
+    app.recompute_visible();
+    app.screen = SC_REPAIR;
+    app.repair = vec![Check {
+        label: "Daemon".into(),
+        sev: Sev::Ok,
+        detail: "running".into(),
+        fix: Fix::None,
+    }];
+    let area = Rect::new(0, 0, 120, 30);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+
+    let (div_rect, container) = app
+        .drag_regions
+        .borrow()
+        .iter()
+        .find_map(|(r, t)| match *t {
+            DragTarget::SplitDivider { container, .. } => Some((*r, container)),
+            _ => None,
+        })
+        .expect("split divider");
+
+    // 1. Dragging the split divider keeps the new session ratio and reports
+    //    the non-blocking save-failure notice.
+    let drag_x = container.x + (container.width * 45) / 100;
+    app.on_mouse_down(div_rect.x, div_rect.y, area);
+    app.on_mouse_drag(drag_x, div_rect.y, area);
+    app.on_mouse_up(drag_x, div_rect.y, area);
+    assert!(app.split_ratio_pct.is_some());
+    assert!(
+        app.visible_toasts()
+            .iter()
+            .any(|t| t.message == "Layout changed for this session. Could not save preferences."),
+        "failed split drag save must surface non-blocking feedback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&blocking_file).unwrap(),
+        "keep-existing-data",
+        "existing file must stay intact on failed save"
+    );
+
+    // 2. Double-clicking to reset also reports the save failure while resetting
+    //    for this session.
+    app.toasts.clear();
+    term.draw(|f| app.draw(f)).unwrap();
+    let new_div = app
+        .drag_regions
+        .borrow()
+        .iter()
+        .find_map(|(r, t)| matches!(*t, DragTarget::SplitDivider { .. }).then_some(*r))
+        .expect("split divider after drag");
+    app.clock_override = Some(t0 + Duration::from_secs(2));
+    app.on_mouse_down(new_div.x, new_div.y, area);
+    app.on_mouse_up(new_div.x, new_div.y, area);
+    app.clock_override = Some(t0 + Duration::from_millis(2150));
+    app.on_mouse_down(new_div.x, new_div.y, area);
+    assert_eq!(app.split_ratio_pct, None);
+    assert!(
+        app.visible_toasts()
+            .iter()
+            .any(|t| t.message == "Layout changed for this session. Could not save preferences."),
+        "failed split reset save must surface non-blocking feedback"
+    );
+
+    // 3. Command palette `ResetSplitRatio` also reports save failure while
+    //    resetting the session split ratio.
+    app.split_ratio_pct = Some(48);
+    app.toasts.clear();
+    app.execute_palette_action(PaletteAction::ResetSplitRatio);
+    assert_eq!(app.split_ratio_pct, None);
+    assert!(
+        app.visible_toasts()
+            .iter()
+            .any(|t| t.message == "Layout changed for this session. Could not save preferences."),
+        "failed PaletteAction::ResetSplitRatio save must surface non-blocking feedback"
+    );
+    assert!(
+        !app.visible_toasts()
+            .iter()
+            .any(|t| t.message == "Split layout reset to default"),
+        "failed palette reset must not claim default save succeeded"
+    );
+
+    // 4. Session-only config (`ui_prefs_path = None`) emits no error notice.
+    app.ui_prefs_path = None;
+    app.toasts.clear();
+    app.on_mouse_down(new_div.x, new_div.y, area);
+    app.on_mouse_drag(drag_x, new_div.y, area);
+    app.on_mouse_up(drag_x, new_div.y, area);
+    assert!(
+        !app.visible_toasts()
+            .iter()
+            .any(|t| t.message.contains("Could not save preferences")),
+        "session-only config must not report a save error"
+    );
+    app.toasts.clear();
+    app.execute_palette_action(PaletteAction::ResetSplitRatio);
+    assert_eq!(app.split_ratio_pct, None);
+    assert!(
+        app.visible_toasts()
+            .iter()
+            .any(|t| t.message == "Split layout reset to default"),
+        "session-only palette reset should show success toast"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

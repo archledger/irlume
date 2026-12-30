@@ -30,7 +30,7 @@ impl CardTone {
     pub(in crate::tui) fn glyph(self) -> &'static str {
         match self {
             Self::Ok | Self::Accent => "●",
-            Self::Warn => "▲",
+            Self::Warn => "⚠",
             Self::Err => "✕",
             Self::Neutral => "◐",
         }
@@ -48,10 +48,10 @@ impl CardTone {
     }
 }
 
-/// Build a single-layer rounded status card block (no colored left stripe, no
-/// nested box-in-box). Uses `bg_elevated`/`bg_hover`/`bg_selected` fills when
-/// surface elevation is supported and degrades cleanly to crisp borders on
-/// `Ansi16`, `NO_COLOR=1`, and `--high-contrast`.
+/// Build a single-layer status card block (no colored left stripe, no nested
+/// box-in-box). Uses `bg_elevated`/`bg_hover`/`bg_selected` fills when surface
+/// elevation is supported and degrades cleanly to crisp borders on `Ansi16`,
+/// `TERM=linux`, `NO_COLOR=1`, and `--high-contrast`.
 pub(in crate::tui) fn status_card_block(
     title: Option<&str>,
     tone: CardTone,
@@ -74,7 +74,7 @@ pub(in crate::tui) fn status_card_block(
         }
     };
     let mut blk = Block::bordered()
-        .border_type(BorderType::Rounded)
+        .border_type(theme.border_type())
         .border_style(border_style);
     if let Some(title) = title {
         let title_style = if theme.high_contrast {
@@ -99,13 +99,13 @@ pub(in crate::tui) fn status_card_block(
         } else {
             theme.bg_elevated
         };
-        blk = blk.style(Style::new().bg(bg));
+        blk = blk.style(theme.surface_style(bg));
     }
     blk
 }
 
-/// Leading semantic status badge span (`● Ready`, `▲ Setup Needed`, `✕ Action Needed`,
-/// `◐ Checking`). Never emits `Modifier::DIM` in `--high-contrast`.
+/// Leading semantic status badge span (`● Ready`, `⚠ Setup Needed`, `✕ Action Needed`,
+/// `◐ Checking`). Never emits `Modifier::DIM` in `--high-contrast` or on `TERM=linux`.
 pub(in crate::tui) fn status_badge_span(tone: CardTone, label: &str) -> Span<'static> {
     let theme = th();
     let text = format!("{} {label}", tone.glyph());
@@ -169,9 +169,10 @@ pub(in crate::tui) fn proportional_segments(counts: [usize; 4], width: usize) ->
 }
 
 /// Build a proportional segmented health summary bar from real check counts
-/// (`ok`, `warn`, `fail`, `unknown`). Uses color-coded `━` segments in color
-/// mode and distinct high-contrast/monochrome glyphs (`█`, `▓`, `✕`, `░`)
-/// when color is disabled so every category stays distinguishable.
+/// (`ok`, `warn`, `fail`, `unknown`). Uses distinct patterns per category
+/// (`█`, `▓`, `✕`, `░`, or ASCII `#`, `=`, `x`, `.` on `TERM=linux`) in both
+/// color and monochrome/high-contrast modes so adjacent buckets stay
+/// distinguishable even without color separation.
 pub(in crate::tui) fn segmented_health_bar_line(
     ok: usize,
     warn: usize,
@@ -185,15 +186,21 @@ pub(in crate::tui) fn segmented_health_bar_line(
     let theme = th();
     let total = ok + warn + fail + unknown;
     if total == 0 {
-        return Line::from(Span::styled("─".repeat(width), theme.muted_style()));
+        let empty = if theme.linux_console { "-" } else { "─" };
+        return Line::from(Span::styled(empty.repeat(width), theme.muted_style()));
     }
     let segs = proportional_segments([ok, warn, fail, unknown], width);
     let plain = theme.depth == theme::ColorDepth::Monochrome || theme.high_contrast;
+    let glyphs = if theme.linux_console {
+        ["#", "=", "x", "."]
+    } else {
+        ["█", "▓", "✕", "░"]
+    };
     let specs: [(usize, &str, Color); 4] = [
-        (segs[0], if plain { "█" } else { "━" }, theme.ok),
-        (segs[1], if plain { "▓" } else { "━" }, theme.warn),
-        (segs[2], if plain { "✕" } else { "━" }, theme.err),
-        (segs[3], if plain { "░" } else { "─" }, theme.muted),
+        (segs[0], glyphs[0], theme.ok),
+        (segs[1], glyphs[1], theme.warn),
+        (segs[2], glyphs[2], theme.err),
+        (segs[3], glyphs[3], theme.muted),
     ];
     let mut spans = Vec::with_capacity(4);
     for (len, glyph, color) in specs {
@@ -236,12 +243,17 @@ pub(in crate::tui) fn qualitative_gauge_spans(
             .add_modifier(Modifier::BOLD)
     };
     let empty_style = theme.muted_style();
+    let (fill_glyph, empty_glyph) = if theme.linux_console {
+        ("=", "-")
+    } else {
+        ("━", "─")
+    };
     let mut spans = Vec::with_capacity(3);
     if filled > 0 {
-        spans.push(Span::styled("━".repeat(filled), fill_style));
+        spans.push(Span::styled(fill_glyph.repeat(filled), fill_style));
     }
     if empty > 0 {
-        spans.push(Span::styled("─".repeat(empty), empty_style));
+        spans.push(Span::styled(empty_glyph.repeat(empty), empty_style));
     }
     if !status_label.is_empty() {
         spans.push(Span::styled(format!("  {status_label}"), fill_style));

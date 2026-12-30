@@ -1542,3 +1542,232 @@ fn hub_selection_and_enter_jump_to_the_picked_screen() {
     assert_eq!(app.hub_sel, app.hub_rows().len() - 1);
     drain_loads(&mut app);
 }
+
+#[test]
+fn p0_resize_and_focus_preserve_pending_launch_destination() {
+    let _sock = dead_socket();
+    let mut app = test_app();
+    inert_workers(&mut app);
+    app.launch_destination = Some((SC_WELCOME, SC_PROFILES));
+    let area = Rect::new(0, 0, 80, 24);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw_window(f)).unwrap();
+
+    // Window resize and focus events must keep pending `--page` intact.
+    app.on_window_event(Event::Resize(90, 24), Rect::new(0, 0, 90, 24));
+    app.on_window_event(Event::FocusLost, Rect::new(0, 0, 90, 24));
+    app.on_window_event(Event::FocusGained, Rect::new(0, 0, 90, 24));
+    assert_eq!(
+        app.launch_destination,
+        Some((SC_WELCOME, SC_PROFILES)),
+        "resize and focus events must not cancel pending --page destination"
+    );
+
+    // Once camera capability lands, the pending destination still resolves.
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.recompute_visible();
+    assert_eq!(app.screen, SC_PROFILES);
+    assert!(app.launch_destination.is_none());
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections() {
+    let _sock = dead_socket();
+
+    // Helper: start like `App::new` with optimistic caps and UNOBSERVED sources.
+    let make_unsettled_app = |dest: usize| {
+        let mut app = App::new("testuser".into());
+        inert_workers(&mut app);
+        app.live_load = None;
+        app.light_load = None;
+        app.probes_load = None;
+        if App::is_advanced_only_screen(dest) && !app.advanced {
+            app.enable_session_advanced();
+        }
+        let start = app.screen;
+        app.launch_destination = Some((start, dest));
+        app.recompute_visible();
+        app
+    };
+
+    // 1. Faces & Recovery on camera-free host (testing both reply orders:
+    //    Live-before-Light AND Light-before-Live).
+    for (dest, expected_name) in [(SC_PROFILES, "Faces"), (SC_RECOVERY, "Recovery")] {
+        for live_first in [true, false] {
+            let mut app = make_unsettled_app(dest);
+            // Must stay on Overview while observations have not settled (never flash dest!).
+            assert_eq!(app.screen, SC_WELCOME);
+            assert_eq!(app.launch_destination, Some((SC_WELCOME, dest)));
+
+            let now = app.now();
+            let mut empty_live = live_test_snapshot();
+            empty_live.cameras.candidates.clear();
+            let mut no_cam_health = live_test_health();
+            no_cam_health.tier = "none".into();
+            no_cam_health.rgb_dev = None;
+            no_cam_health.ir_dev = None;
+
+            if live_first {
+                let (tx, rx) = mpsc::channel();
+                app.live_load = Some(rx);
+                app.freshness.cycle_mut(Worker::Live).begin();
+                let _ = tx.send(Ok(empty_live));
+                app.poll();
+                // Health has not arrived yet: still pending on Overview!
+                assert_eq!(app.screen, SC_WELCOME);
+                assert_eq!(app.launch_destination, Some((SC_WELCOME, dest)));
+
+                let (tx, rx) = mpsc::channel();
+                app.light_load = Some(rx);
+                app.freshness.cycle_mut(Worker::Light).begin();
+                let _ = tx.send(LightState {
+                    daemon_up: true,
+                    reach: crate::commands::DaemonReach::Running,
+                    capture_blocked: Some(false),
+                    health: Some(no_cam_health),
+                    preferences: None,
+                    keyring_armed: Some(false),
+                    keyring_policy: None,
+                    keyring_kind: None,
+                    recovery: None,
+                    observed_at: [Some(now), None, None, None],
+                });
+                app.poll();
+            } else {
+                let (tx, rx) = mpsc::channel();
+                app.light_load = Some(rx);
+                app.freshness.cycle_mut(Worker::Light).begin();
+                let _ = tx.send(LightState {
+                    daemon_up: true,
+                    reach: crate::commands::DaemonReach::Running,
+                    capture_blocked: Some(false),
+                    health: Some(no_cam_health),
+                    preferences: None,
+                    keyring_armed: Some(false),
+                    keyring_policy: None,
+                    keyring_kind: None,
+                    recovery: None,
+                    observed_at: [Some(now), None, None, None],
+                });
+                app.poll();
+                // Live inventory has not arrived yet: still pending on Overview!
+                assert_eq!(app.screen, SC_WELCOME);
+                assert_eq!(app.launch_destination, Some((SC_WELCOME, dest)));
+
+                let (tx, rx) = mpsc::channel();
+                app.live_load = Some(rx);
+                app.freshness.cycle_mut(Worker::Live).begin();
+                let _ = tx.send(Ok(empty_live));
+                app.poll();
+            }
+
+            // Once settled unavailable: stay on Overview (never silently jump to
+            // Cameras or Login & Apps) and explain why in Activity + toast, using
+            // the current mode's label for SC_REPAIR (`Health & Help` vs `Diagnostics`).
+            let expected_repair = if app.advanced {
+                "Diagnostics (6)"
+            } else {
+                "Health & Help (6)"
+            };
+            assert_eq!(app.screen, SC_WELCOME);
+            assert!(app.launch_destination.is_none());
+            assert!(
+                app.activity.iter().any(|(_, m)| m.contains(expected_name)
+                    && m.contains("no camera was found")
+                    && m.contains(expected_repair)),
+                "activity must explain unavailable {expected_name} referencing {expected_repair}"
+            );
+            assert!(
+                app.visible_toasts()
+                    .iter()
+                    .any(|t| t.message.contains(expected_name)
+                        && t.message.contains("no camera was found")
+                        && t.message.contains(expected_repair)),
+                "toast must explain unavailable {expected_name} referencing {expected_repair}"
+            );
+        }
+    }
+
+    // 2. Password Wallet waits for BOTH camera AND fingerprint probes before
+    //    declaring unavailable, and lands immediately if fingerprint is found.
+    let mut wallet_app = make_unsettled_app(SC_KEYRING);
+    let now = wallet_app.now();
+    // Settle camera as absent first (Live then Light so the first live
+    // snapshot does not invalidate an in-flight Light reply).
+    let (ltx, lrx) = mpsc::channel();
+    wallet_app.live_load = Some(lrx);
+    wallet_app.freshness.cycle_mut(Worker::Live).begin();
+    let mut wallet_empty_live = live_test_snapshot();
+    wallet_empty_live.cameras.candidates.clear();
+    let _ = ltx.send(Ok(wallet_empty_live));
+    wallet_app.poll();
+
+    let (tx, rx) = mpsc::channel();
+    wallet_app.light_load = Some(rx);
+    wallet_app.freshness.cycle_mut(Worker::Light).begin();
+    let mut wallet_no_cam_health = live_test_health();
+    wallet_no_cam_health.tier = "none".into();
+    wallet_no_cam_health.rgb_dev = None;
+    wallet_no_cam_health.ir_dev = None;
+    let _ = tx.send(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: Some(wallet_no_cam_health),
+        preferences: None,
+        keyring_armed: Some(false),
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [Some(now), None, None, None],
+    });
+    wallet_app.poll();
+    // Fingerprint has not settled yet: Wallet stays pending!
+    assert_eq!(wallet_app.screen, SC_WELCOME);
+    assert_eq!(
+        wallet_app.launch_destination,
+        Some((SC_WELCOME, SC_KEYRING))
+    );
+
+    // Settle fingerprint as absent.
+    let (ptx, prx) = mpsc::channel();
+    wallet_app.probes_load = Some(prx);
+    wallet_app.freshness.cycle_mut(Worker::Machine).begin();
+    let no_fp = Probes {
+        fp_present: Some(false),
+        ..Default::default()
+    };
+    let _ = ptx.send(no_fp);
+    wallet_app.poll();
+
+    assert_eq!(wallet_app.screen, SC_WELCOME);
+    assert!(wallet_app.launch_destination.is_none());
+    assert!(
+        wallet_app
+            .activity
+            .iter()
+            .any(|(_, m)| m.contains("Password Wallet")
+                && m.contains("IR camera pair or a fingerprint reader")),
+        "activity must explain why Password Wallet is unavailable"
+    );
+
+    // 3. Fingerprint lands cleanly when a reader IS observed.
+    let mut fp_app = make_unsettled_app(SC_FINGERPRINT);
+    assert_eq!(fp_app.screen, SC_WELCOME);
+    let (ptx, prx) = mpsc::channel();
+    fp_app.probes_load = Some(prx);
+    fp_app.freshness.cycle_mut(Worker::Machine).begin();
+    let has_fp = Probes {
+        fp_present: Some(true),
+        ..Default::default()
+    };
+    let _ = ptx.send(has_fp);
+    fp_app.poll();
+    assert_eq!(fp_app.screen, SC_FINGERPRINT);
+    assert!(fp_app.launch_destination.is_none());
+    drain_loads(&mut fp_app);
+}

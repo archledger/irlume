@@ -134,6 +134,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Unify `irlume tui` overlay rendering and input dispatch under a single
+  authoritative `TopLayer` z-order (keeping blocking confirmations and inputs
+  above dismissible overlays, isolating Help keys without losing scroll,
+  preserving overflowing Input scrolling, and tightening Session History
+  `[F4]` hit-testing); fix pointer physics across inspectors, scrollbar thumb
+  drags, drag cancellation on focus/resize/async overlay transitions, and
+  split-layout save error reporting; wait for initial startup observations
+  before settling deferred `--page` launches with active-mode explanations;
+  and upgrade header account middle-ellipsis budgeting, WCAG 2.2 linear
+  contrast polarity, `TERM=linux` console-safe rendering, unified advisory
+  warning glyphs, and Simple/Advanced toast coalescing (#1752).
+
 - Bound PAM `wait`-mode primary `try_verify` and `try_unseal` replies to the
   shared wait deadline so delayed daemon replies return to password within the
   wait budget; invalidate affected per-recognizer v2 and legacy IR-to-RGB

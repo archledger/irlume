@@ -1251,3 +1251,371 @@ fn wave1_modal_bounds_clamps_on_80x20_and_tiny_20x1() {
         app.show_help = false;
     }
 }
+
+#[test]
+fn p0_health_bar_uses_distinct_patterns_in_color_and_unifies_warn_glyph() {
+    use theme::{with_test_theme, ColorDepth, Theme, ThemePolarity};
+    use widgets::{status_badge_span, CardTone};
+
+    assert_eq!(CardTone::Warn.glyph(), "⚠");
+    let badge = status_badge_span(CardTone::Warn, "Setup Needed").content.into_owned();
+    assert!(badge.contains("⚠ Setup Needed") && !badge.contains('▲'), "{badge}");
+
+    // Even in TrueColor mode, a single failure/warning/unknown beside many
+    // passes uses distinct non-identical segment glyphs (not uniform `━`).
+    for theme in [
+        Theme::resolve(ThemePolarity::Dark, ColorDepth::TrueColor, false),
+        Theme::resolve(ThemePolarity::Light, ColorDepth::TrueColor, false),
+        Theme::resolve(ThemePolarity::Dark, ColorDepth::Monochrome, false),
+        Theme::resolve(ThemePolarity::Dark, ColorDepth::TrueColor, true),
+    ] {
+        with_test_theme(theme, || {
+            let line = widgets::segmented_health_bar_line(15, 1, 1, 1, 20).to_string();
+            assert_eq!(line.chars().count(), 20);
+            assert!(line.contains('█'), "ok segment pattern missing: {line}");
+            assert!(line.contains('▓'), "warn segment pattern missing: {line}");
+            assert!(line.contains('✕'), "fail segment pattern missing: {line}");
+            assert!(line.contains('░'), "unknown segment pattern missing: {line}");
+            assert!(!line.contains('━'), "identical color-only strokes must not be used: {line}");
+
+            let empty = widgets::segmented_health_bar_line(0, 0, 0, 0, 12).to_string();
+            assert_eq!(empty, "─".repeat(12));
+        });
+    }
+
+    // Rendered Diagnostics frame uses unified `⚠` (not `▲`) for advisory totals.
+    let mut diag_app = live_test_app();
+    diag_app.advanced = true;
+    diag_app.recompute_visible();
+    diag_app.screen = SC_REPAIR;
+    diag_app.repair = vec![
+        Check {
+            label: "Daemon".into(),
+            sev: Sev::Ok,
+            detail: "running".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "Policy".into(),
+            sev: Sev::Warn,
+            detail: "advisory".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "Camera".into(),
+            sev: Sev::Fail,
+            detail: "missing".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "TPM".into(),
+            sev: Sev::Unknown,
+            detail: "unobserved".into(),
+            fix: Fix::None,
+        },
+    ];
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| diag_app.draw(f)).unwrap();
+    let diag_text = rendered(&term);
+    assert!(
+        diag_text.contains("⚠ 1 advisory") && !diag_text.contains("▲ 1 advisory"),
+        "Diagnostics advisory legend must use unified ⚠ glyph:\n{diag_text}"
+    );
+}
+
+#[test]
+fn p0_linux_console_render_avoids_dim_low_contrast_colors_and_missing_vga_glyphs() {
+    use theme::{with_test_theme, ColorDepth, Theme};
+
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.recompute_visible();
+    app.repair = vec![
+        Check {
+            label: "Daemon".into(),
+            sev: Sev::Ok,
+            detail: "running".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "Policy".into(),
+            sev: Sev::Warn,
+            detail: "advisory • ≤ ≠ ▏".into(),
+            fix: Fix::None,
+        },
+        Check {
+            label: "Camera".into(),
+            sev: Sev::Fail,
+            detail: "missing".into(),
+            fix: Fix::None,
+        },
+    ];
+    app.repair_sel = 1;
+    app.repair_expanded = true;
+
+    let console = Theme::resolve_linux_console(ColorDepth::Ansi16, false);
+    with_test_theme(console, || {
+        for (screen, show_help) in [(SC_WELCOME, false), (SC_REPAIR, false), (SC_WELCOME, true)] {
+            app.screen = screen;
+            app.show_help = show_help;
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| app.draw_window(f)).unwrap();
+            let text = rendered(&term);
+            assert!(
+                text.contains('┌') && text.contains('┘'),
+                "TERM=linux must render CP437 plain box corners:\n{text}"
+            );
+            if screen == SC_REPAIR && !show_help {
+                assert!(
+                    text.contains("advisory * < ! |"),
+                    "TERM=linux must map • ≤ ≠ ▏ to console-safe ASCII:\n{text}"
+                );
+            }
+            for cell in &term.backend().buffer().content {
+                assert!(
+                    !cell.modifier.contains(Modifier::DIM),
+                    "TERM=linux must never emit Modifier::DIM (renders #555555 on VGA)"
+                );
+                assert!(
+                    !matches!(
+                        cell.fg,
+                        Color::DarkGray | Color::Yellow | Color::Red | Color::Blue
+                    ),
+                    "TERM=linux must avoid low-contrast VGA colors, saw {:?}",
+                    cell.fg
+                );
+                assert!(
+                    !matches!(
+                        cell.symbol(),
+                        "╭" | "╮"
+                            | "╰"
+                            | "╯"
+                            | "ℹ"
+                            | "●"
+                            | "○"
+                            | "◐"
+                            | "✕"
+                            | "⚠"
+                            | "…"
+                            | "▏"
+                            | "•"
+                            | "≤"
+                            | "≠"
+                    ),
+                    "TERM=linux must avoid glyphs missing on stock VGA console fonts, saw {:?}",
+                    cell.symbol()
+                );
+            }
+        }
+    });
+
+    // NO_COLOR + TERM=linux emits zero color SGR and zero DIM.
+    let mono_console = Theme::resolve_linux_console(ColorDepth::Monochrome, false);
+    with_test_theme(mono_console, || {
+        app.screen = SC_WELCOME;
+        app.show_help = false;
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| app.draw_window(f)).unwrap();
+        for cell in &term.backend().buffer().content {
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, Color::Reset);
+            assert!(!cell.modifier.contains(Modifier::DIM));
+        }
+    });
+}
+
+#[test]
+fn p0_mode_toggle_coalesces_opposite_toasts_while_preserving_warnings_and_history() {
+    let mut app = test_app();
+    let t0 = Instant::now();
+    app.clock_override = Some(t0);
+    app.show_toast_kind("Unrelated warning notice", ToastKind::Warn);
+
+    app.set_advanced(true, false);
+    assert_eq!(app.visible_toasts().len(), 2);
+    assert!(app
+        .visible_toasts()
+        .iter()
+        .any(|t| t.message.contains("Advanced mode enabled")));
+
+    // Toggle back to Simple 1.2s later (well within 3.5s TTL).
+    app.clock_override = Some(t0 + Duration::from_millis(1200));
+    app.set_advanced(false, false);
+
+    let toasts = app.visible_toasts();
+    assert_eq!(
+        toasts.len(),
+        2,
+        "opposite mode toasts must coalesce rather than stack: {toasts:?}"
+    );
+    assert!(
+        toasts
+            .iter()
+            .any(|t| t.message.contains("Unrelated warning notice")),
+        "coalescing mode toasts must preserve unrelated warnings"
+    );
+    assert!(
+        toasts
+            .iter()
+            .any(|t| t.message.contains("Simple mode enabled")),
+        "latest mode toast must be visible"
+    );
+    assert!(
+        !toasts
+            .iter()
+            .any(|t| t.message.contains("Advanced mode enabled")),
+        "superseded opposite mode toast must be replaced"
+    );
+    // Both mode transitions remain preserved in Session history.
+    assert!(app
+        .activity
+        .iter()
+        .any(|(_, m)| m.contains("Advanced mode enabled")));
+    assert!(app
+        .activity
+        .iter()
+        .any(|(_, m)| m.contains("Simple mode enabled")));
+}
+
+#[test]
+fn p0_elevated_and_selected_surfaces_emit_explicit_contrasting_fg_on_mid_gray() {
+    use theme::{
+        classify_rgb_polarity, theme_color_to_rgb, wcag_contrast_rgb, with_test_theme, ColorDepth,
+        Theme, ThemePolarity,
+    };
+
+    let mid_gray = (0x77, 0x77, 0x77);
+    assert_eq!(classify_rgb_polarity(mid_gray), ThemePolarity::Light);
+
+    let is_border_glyph = |sym: &str| {
+        matches!(
+            sym,
+            "─" | "│" | "┌" | "┐" | "└" | "┘" | "╭" | "╮" | "╰" | "╯" | "├" | "┤" | "┬" | "┴" | "┼"
+        )
+    };
+
+    for (depth_name, depth) in [
+        ("TrueColor", ColorDepth::TrueColor),
+        ("Ansi256", ColorDepth::Ansi256),
+    ] {
+        let palette = Theme::resolve_with_bg(ThemePolarity::Light, depth, false, Some(mid_gray));
+        assert_eq!(palette.polarity, ThemePolarity::Light);
+        assert_ne!(palette.fg_primary, Color::Reset);
+
+        with_test_theme(palette, || {
+            let mut app = live_test_app();
+            app.advanced = true;
+            app.daemon_up = true;
+            app.caps = irlume_camera::Caps {
+                ir_pair: true,
+                rgb: true,
+            };
+            app.reported_caps = app.caps;
+            app.pairs = vec![live_test_pair()];
+            app.pairs_known = true;
+            app.classified_epoch = app.camera_epoch.clone();
+            app.roles_epoch = app.camera_epoch.clone();
+            app.settings_snapshot = Some(synthetic_settings_snapshot());
+            app.recompute_visible();
+
+            let check_surface_contrast = |label: &str, term: &Terminal<TestBackend>| {
+                let buf = term.backend().buffer();
+                let mut elevated_text_cells = 0usize;
+                for cell in &buf.content {
+                    let is_elevated_bg = cell.bg == palette.bg_elevated
+                        || cell.bg == palette.bg_selected
+                        || cell.bg == palette.bg_hover;
+                    if !is_elevated_bg || cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    assert_ne!(
+                        cell.fg,
+                        Color::Reset,
+                        "{depth_name} {label}: cell {:?} on elevated/selected bg {:?} must not inherit Color::Reset fg",
+                        cell.symbol(),
+                        cell.bg
+                    );
+                    let fg_rgb = theme_color_to_rgb(cell.fg).unwrap_or_else(|| {
+                        panic!("{depth_name} {label}: non-RGB fg {:?} on {:?}", cell.fg, cell.bg)
+                    });
+                    let bg_rgb = theme_color_to_rgb(cell.bg).expect("elevated bg RGB");
+                    let ratio = wcag_contrast_rgb(fg_rgb, bg_rgb);
+                    let min_ratio = if is_border_glyph(cell.symbol()) {
+                        3.0
+                    } else {
+                        elevated_text_cells += 1;
+                        4.5
+                    };
+                    assert!(
+                        ratio >= min_ratio,
+                        "{depth_name} {label}: glyph {:?} fg {:?} on bg {:?} contrast {ratio:.2}:1 < {min_ratio:.1}:1",
+                        cell.symbol(),
+                        cell.fg,
+                        cell.bg
+                    );
+                }
+                assert!(
+                    elevated_text_cells > 0,
+                    "{depth_name} {label}: expected at least one elevated/selected text cell"
+                );
+            };
+
+            let mut term = Terminal::new(TestBackend::new(120, 34)).expect("term");
+
+            // 1. Overview cards + elevated toast.
+            app.screen = SC_WELCOME;
+            app.show_toast_kind("Toast body on mid-gray", ToastKind::Info);
+            term.draw(|f| app.draw(f)).expect("draw overview + toast");
+            check_surface_contrast("overview+toast", &term);
+            app.toasts.clear();
+
+            // 2. Selected Cameras list row (`list_selection_style`).
+            app.screen = SC_CAMERAS;
+            term.draw(|f| app.draw(f)).expect("draw cameras");
+            check_surface_contrast("cameras-selected", &term);
+
+            // 3. Selected Settings row (`row_bg`).
+            app.screen = SC_SETTINGS;
+            term.draw(|f| app.draw(f)).expect("draw settings");
+            check_surface_contrast("settings-selected", &term);
+
+            // 4. Confirm modal (`modal_with_clicks`).
+            app.confirm = Some((
+                "Confirm body text must stay dark on white modal surface.".into(),
+                "Confirm",
+                ConfirmAct::Sus(Suspend::LoginEnable),
+            ));
+            term.draw(|f| app.draw(f)).expect("draw confirm modal");
+            check_surface_contrast("confirm-modal", &term);
+            app.confirm = None;
+
+            // 5. Input modal (`draw_input_modal`).
+            app.input = Some((
+                "Enter profile name on mid-gray background.".into(),
+                "alex".into(),
+                Pending::EnrollName,
+            ));
+            app.input_cursor.set(TextCursor::end_of("alex"));
+            term.draw(|f| app.draw(f)).expect("draw input modal");
+            check_surface_contrast("input-modal", &term);
+            app.input = None;
+
+            // 6. Help modal (`modal_with_clicks`).
+            app.show_help = true;
+            term.draw(|f| app.draw(f)).expect("draw help modal");
+            check_surface_contrast("help-modal", &term);
+            app.show_help = false;
+
+            // 7. More actions (`F2`) and Sections (`F3`).
+            app.more_actions = Some(("enroll".into(), 0));
+            term.draw(|f| app.draw(f)).expect("draw more actions");
+            check_surface_contrast("more-actions", &term);
+            app.more_actions = None;
+
+            app.sections = Some(0);
+            term.draw(|f| app.draw(f)).expect("draw sections");
+            check_surface_contrast("sections", &term);
+            app.sections = None;
+        });
+    }
+}

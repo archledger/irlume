@@ -222,6 +222,8 @@ impl App {
 
     pub(super) fn poll(&mut self) {
         let now = self.now();
+        let prev_layer = self.top_layer();
+        let prev_screen = self.screen;
         self.backend.poll(now);
         self.poll_live_apps_and_cameras(now);
         if let Some(result) = receive_finished(&self.qualification_load) {
@@ -955,6 +957,12 @@ impl App {
         self.apply_pending_handoff();
         self.poll_reconnect(now);
         self.expire_observations(now);
+        if self.launch_destination.is_some() {
+            self.recompute_visible();
+        }
+        if self.top_layer() != prev_layer || self.screen != prev_screen {
+            self.cancel_active_drag();
+        }
         self.prune_expired_toasts();
     }
 
@@ -1244,12 +1252,14 @@ impl App {
     /// has been drawn. Internal page handlers retain their ordinary behavior.
     pub(super) fn on_window_event(&mut self, input: Event, area: Rect) {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
-        // Window focus events apply regardless of viewport size and never
-        // cancel a pending launch deep link.
+        // Window focus and resize events are neutral layout/lifecycle signals:
+        // they never cancel a pending launch deep link, while focus loss and
+        // resize cleanly cancel any in-flight drag gesture and stale menus.
         match input {
             Event::FocusLost => {
                 self.window_focused = false;
-                self.active_drag = None;
+                self.cancel_active_drag();
+                self.pointer = None;
                 return;
             }
             Event::FocusGained => {
@@ -1259,22 +1269,33 @@ impl App {
                 }
                 return;
             }
+            Event::Resize(_, _) => {
+                self.cancel_active_drag();
+                self.pointer = None;
+                self.context_menu = None;
+                self.page_context_menu = None;
+                self.click_targets.borrow_mut().clear();
+                self.drag_regions.borrow_mut().clear();
+                self.drag_thumbs.borrow_mut().clear();
+                return;
+            }
             _ => {}
         }
-        // Passive pointer motion updates hover highlights without cancelling a
-        // pending launch deep link; every intentional input cancels it.
-        let is_passive_move = matches!(
+        // Passive pointer motion and non-Press key events never cancel a
+        // pending launch deep link; intentional user input cancels it.
+        let is_neutral = matches!(
             input,
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
-        );
-        if !is_passive_move {
+        ) || matches!(input, Event::Key(key) if key.kind != KeyEventKind::Press);
+        if !is_neutral {
             self.launch_destination = None;
         }
         if !window_fits(area) || self.window_area.get() != Some(area) {
             self.click_targets.borrow_mut().clear();
             self.drag_regions.borrow_mut().clear();
+            self.drag_thumbs.borrow_mut().clear();
             self.pointer = None;
-            self.active_drag = None;
+            self.cancel_active_drag();
             self.context_menu = None;
             self.page_context_menu = None;
             if let Event::Key(key) = input {
@@ -1351,6 +1372,10 @@ impl App {
     /// `TerminalModes::sync_mouse_capture` so teardown always matches.
     pub(super) fn toggle_mouse(&mut self) {
         self.mouse_select = !self.mouse_select;
+        // Release/re-enable always clears any active drag or pending
+        // double-click so `mouse_select == true` and `active_drag.is_some()`
+        // can never coexist, and a mouse-up lost outside capture cannot stick.
+        self.cancel_active_drag();
         if self.mouse_select {
             self.pointer = None;
             #[cfg(test)]

@@ -73,7 +73,7 @@ pub(in crate::tui) fn render_sheet_frame(
         .padding(ratatui::widgets::Padding::horizontal(1))
         .shadow(theme.modal_shadow());
     if theme.uses_surface_elevation() {
-        blk = blk.style(Style::new().bg(theme.bg_elevated));
+        blk = blk.style(theme.card_surface_style());
     }
     let inner = blk.inner(rect);
     f.render_widget(blk, rect);

@@ -1221,7 +1221,10 @@ impl App {
             Line::from(bar_spans),
             Line::from(vec![
                 Span::styled(format!("  ● {ok} ok"), Style::new().fg(theme.ok)),
-                Span::styled(format!("   ▲ {warn} advisory"), Style::new().fg(theme.warn)),
+                Span::styled(
+                    format!("   {} {warn} advisory", widgets::CardTone::Warn.glyph()),
+                    Style::new().fg(theme.warn),
+                ),
                 Span::styled(format!("   ✕ {fail} fail"), Style::new().fg(theme.err)),
                 Span::styled(
                     format!("   ◐ {unknown} unknown"),

@@ -530,3 +530,91 @@ fn overview_diagnostics_badge_distinguishes_starting_from_stopped() {
         "DaemonReach::Down without live snapshot should show daemon stopped:\n{text}"
     );
 }
+
+#[test]
+fn p0_header_budgets_managed_account_and_uses_middle_ellipsis_when_truncated() {
+    // Pure helper checks: exact fit, middle-ellipsis keeping both ends, wide CJK.
+    assert_eq!(render::middle_ellipsis_columns("alice", 10), "alice");
+    assert_eq!(render::middle_ellipsis_columns("abc123456", 7), "abc…456");
+    let cjk = render::middle_ellipsis_columns("日本語ユーザー名太郎", 9);
+    assert!(cjk.contains('…') && Line::raw(cjk.as_str()).width() <= 9, "{cjk}");
+
+    // Two 32-char accounts sharing the same 26-char prefix must stay
+    // distinguishable in the 80x24 Camera Controls header and never silently
+    // chop the tail without an ellipsis.
+    let acct_a = "abcdefghijklmnopqrstuvwxyz123456";
+    let acct_b = "abcdefghijklmnopqrstuvwxyz654321";
+
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let mut app_a = test_app();
+        app_a.advanced = true;
+        app_a.caps = irlume_camera::Caps {
+            ir_pair: true,
+            rgb: true,
+        };
+        app_a.recompute_visible();
+        app_a.screen = SC_CAMERA_CONTROLS;
+        app_a.user = acct_a.into();
+
+        let mut app_b = test_app();
+        app_b.advanced = true;
+        app_b.caps = irlume_camera::Caps {
+            ir_pair: true,
+            rgb: true,
+        };
+        app_b.recompute_visible();
+        app_b.screen = SC_CAMERA_CONTROLS;
+        app_b.user = acct_b.into();
+
+        let mut term_a = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term_a.draw(|f| app_a.draw(f)).unwrap();
+        let hdr_a = rendered(&term_a).lines().next().unwrap().to_string();
+
+        let mut term_b = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term_b.draw(|f| app_b.draw(f)).unwrap();
+        let hdr_b = rendered(&term_b).lines().next().unwrap().to_string();
+
+        assert!(
+            hdr_a.contains("123456") && hdr_b.contains("654321"),
+            "{w}x{h}: trailing distinguishing characters must stay visible:\nA: {hdr_a}\nB: {hdr_b}"
+        );
+        assert_ne!(hdr_a, hdr_b, "{w}x{h}: shared-prefix accounts must differ");
+        if !hdr_a.contains(acct_a) {
+            assert!(
+                hdr_a.contains('…'),
+                "{w}x{h}: truncated header account must carry middle ellipsis:\n{hdr_a}"
+            );
+        }
+        assert!(hdr_a.contains("Camera Controls") && hdr_a.contains("Exit (q)"));
+
+        // Mode toggle and Exit hit rects stay non-overlapping inside row 0.
+        let header_hits: Vec<Rect> = app_a
+            .click_targets
+            .borrow()
+            .iter()
+            .filter_map(|(r, c)| {
+                (r.y == 0
+                    && matches!(
+                        c,
+                        Click::SetMode(_) | Click::Key(KeyCode::Char('q'))
+                    ))
+                .then_some(*r)
+            })
+            .collect();
+        assert_eq!(header_hits.len(), 3, "{w}x{h}: expected Simple, Advanced, Exit hits");
+        for i in 0..header_hits.len() {
+            assert!(header_hits[i].right() <= w);
+            for j in (i + 1)..header_hits.len() {
+                assert!(
+                    header_hits[i].intersection(header_hits[j]).is_empty(),
+                    "{w}x{h}: header hit rects overlapped: {:?} vs {:?}",
+                    header_hits[i],
+                    header_hits[j]
+                );
+            }
+        }
+
+        // F4 Current observations exposes the full untruncated account name.
+        assert!(app_a.live_details().contains(&format!("Managed account: {acct_a}")));
+    }
+}

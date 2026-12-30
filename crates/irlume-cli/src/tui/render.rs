@@ -65,7 +65,7 @@ impl App {
             Style::new().fg(theme.accent)
         };
         let mut block = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .title(format!(
                 " More actions ({} / {}) ",
                 matches.len(),
@@ -76,7 +76,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
+            block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -101,7 +101,7 @@ impl App {
             query,
             false,
             field_w,
-            Style::default(),
+            theme.card_surface_style(),
             Style::new().fg(theme.accent),
         );
         self.more_actions_cursor.set(cursor);
@@ -293,14 +293,14 @@ impl App {
             Style::new().fg(theme.accent)
         };
         let mut block = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .title(" Choose section ")
             .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
+            block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -442,18 +442,46 @@ impl App {
                 area.height.saturating_sub(offset),
             ),
         );
+        if th().linux_console {
+            sanitize_linux_console_buffer(f);
+        }
     }
 
     pub(super) fn draw(&self, f: &mut Frame) {
         self.click_targets.borrow_mut().clear();
         self.drag_regions.borrow_mut().clear();
+        self.drag_thumbs.borrow_mut().clear();
         self.setting_row_hits.borrow_mut().clear();
         self.page_row_hits.borrow_mut().clear();
         self.overlay_rect.set(None);
         // Clear inspector hit geometry every frame so shrinking out of a wide
         // split never leaves stale inspector bounds intercepting page scroll.
         self.inspector_view.set((usize::MAX, Rect::default(), 0, 0));
-        if self.activity_history_open && !self.dialog_open() {
+        self.inspector_pane_rect.set((usize::MAX, Rect::default()));
+
+        let top = self.top_layer();
+        if !matches!(
+            top,
+            TopLayer::Error
+                | TopLayer::Input
+                | TopLayer::Confirm
+                | TopLayer::SessionMerge
+                | TopLayer::EnrollMerge
+                | TopLayer::Help
+                | TopLayer::LiveOverlay
+        ) {
+            self.clear_dialog_scroll_layer();
+        }
+
+        self.draw_layers(f, top);
+        self.record_painted_scrollbar_thumbs(f);
+        if th().linux_console {
+            sanitize_linux_console_buffer(f);
+        }
+    }
+
+    fn draw_layers(&self, f: &mut Frame, top: TopLayer) {
+        if top == TopLayer::ActivityHistory {
             self.draw_activity_history(f);
             return;
         }
@@ -484,112 +512,167 @@ impl App {
             self.draw_activity(f, activity);
         }
         self.draw_footer(f, footer);
-        let has_overlay = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.palette.is_some()
-            || self.context_menu.is_some()
-            || self.page_context_menu.is_some()
-            || self.active_sheet_open();
-        if !has_overlay {
-            self.draw_toast(f, main_pane);
+        // Paint ONLY the single resolved top layer so blocking confirmations
+        // always render last and retain exclusive hit-map and scroll ownership.
+        match top {
+            TopLayer::Page => self.draw_toast(f, main_pane),
+            TopLayer::Error => {
+                if let Some(err) = &self.error {
+                    self.error_modal(f, err);
+                }
+            }
+            TopLayer::Input => {
+                if let Some((prompt, buf, pending)) = &self.input {
+                    let prompt =
+                        self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
+                    self.draw_input_modal(
+                        f,
+                        &prompt,
+                        buf,
+                        pending.masked(),
+                        matches!(pending, Pending::EnrollName),
+                    );
+                }
+            }
+            TopLayer::Confirm => {
+                if let Some((what, verb, act)) = &self.confirm {
+                    // Question in the body so a long target name isn't clipped by the
+                    // single-line border title.
+                    let face_setup = match act {
+                        ConfirmAct::Sus(
+                            Suspend::LoginEnable
+                            | Suspend::LoginEnableSudo
+                            | Suspend::LoginEnablePolkit,
+                        ) => true,
+                        ConfirmAct::Sus(Suspend::MoreAction(invocation)) => matches!(
+                            invocation.action.args,
+                            ["enroll"]
+                                | ["enroll", "--reset"]
+                                | ["login", "enable", "--with-sudo", "--with-polkit", "--apply"]
+                        ),
+                        _ => false,
+                    };
+                    let what = self.webcam_setup_copy(face_setup, what);
+                    self.modal(
+                        f,
+                        "Confirm",
+                        &what,
+                        &[
+                            ("[Esc] Cancel", KeyCode::Esc),
+                            (&format!("[y] {verb}"), KeyCode::Char('y')),
+                        ],
+                    );
+                }
+            }
+            TopLayer::SessionMerge => {
+                if let Some(prompt) = self.enroll.as_ref().and_then(|e| e.session_merge.as_ref()) {
+                    self.modal(
+                        f,
+                        "Already enrolled",
+                        &format!(
+                            "This capture matches '{}'. Improve Recognition for this person?\n\nNo scans have been saved. Continue with up to {} more scans, then save the completed capture.",
+                            prompt.profile, prompt.remaining
+                        ),
+                        &[
+                            ("[Esc] Cancel", KeyCode::Esc),
+                            ("[y] Continue", KeyCode::Char('y')),
+                        ],
+                    );
+                }
+            }
+            TopLayer::EnrollMerge => {
+                if let Some(mc) = &self.enroll_merge {
+                    // Keep the message in the wrapping body, not the border title (which
+                    // is a single line clamped to the box width and would truncate).
+                    let body = format!(
+                        "This capture matches '{}' on this account. Improve Recognition for this person instead of creating another profile?\n\nOne scan has been added; [y] keeps it and captures up to {} more. [n]/Esc cancels and removes that scan.",
+                        mc.profile, mc.remaining
+                    );
+                    self.modal(
+                        f,
+                        "Already enrolled",
+                        &body,
+                        &[
+                            ("[Esc] Cancel", KeyCode::Esc),
+                            ("[y] add scans", KeyCode::Char('y')),
+                        ],
+                    );
+                }
+            }
+            TopLayer::Sections => {
+                if let Some(selected) = self.sections {
+                    self.draw_sections(f, selected);
+                }
+            }
+            TopLayer::Help => {
+                self.modal(
+                    f,
+                    "Keyboard and mouse",
+                    &self.help_body(),
+                    &[("[Esc] Close", KeyCode::Esc)],
+                );
+            }
+            TopLayer::LiveOverlay => {
+                self.modal(
+                    f,
+                    "Current observations",
+                    &self.live_details(),
+                    &[("[Esc / F4] Close", KeyCode::Esc)],
+                );
+            }
+            TopLayer::MoreActions => {
+                if let Some((query, selected)) = &self.more_actions {
+                    self.draw_more_actions(f, query, *selected);
+                }
+            }
+            TopLayer::Palette => self.draw_command_palette(f),
+            TopLayer::ContextMenu => self.draw_context_menu(f),
+            TopLayer::PageContextMenu => self.draw_page_context_menu(f),
+            TopLayer::DoctorSheet => self.draw_doctor_sheet(f),
+            TopLayer::CameraDiagSheet => self.draw_camera_diag_sheet(f),
+            TopLayer::SupportReportSheet => self.draw_support_report_sheet(f),
+            TopLayer::LogsDrawer => self.draw_logs_drawer(f),
+            TopLayer::AuthTestSheet => self.draw_auth_test_sheet(f),
+            TopLayer::ActivityHistory => {}
         }
-        if let Some(err) = &self.error {
-            self.error_modal(f, err);
-        } else if let Some((prompt, buf, pending)) = &self.input {
-            let prompt = self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
-            self.draw_input_modal(
-                f,
-                &prompt,
-                buf,
-                pending.masked(),
-                matches!(pending, Pending::EnrollName),
-            );
-        } else if let Some((what, verb, act)) = &self.confirm {
-            // Question in the body so a long target name isn't clipped by the
-            // single-line border title.
-            let face_setup = match act {
-                ConfirmAct::Sus(
-                    Suspend::LoginEnable | Suspend::LoginEnableSudo | Suspend::LoginEnablePolkit,
-                ) => true,
-                ConfirmAct::Sus(Suspend::MoreAction(invocation)) => matches!(
-                    invocation.action.args,
-                    ["enroll"]
-                        | ["enroll", "--reset"]
-                        | ["login", "enable", "--with-sudo", "--with-polkit", "--apply"]
-                ),
-                _ => false,
+    }
+
+    /// Capture the exact painted thumb interval `(track, start_rel, len)` from
+    /// the rendered buffer for every registered vertical scrollbar track.
+    fn record_painted_scrollbar_thumbs(&self, f: &mut Frame) {
+        let buf = f.buffer_mut();
+        let area = buf.area;
+        let regions = self.drag_regions.borrow();
+        let mut thumbs = self.drag_thumbs.borrow_mut();
+        for &(_, target) in regions.iter() {
+            let (DragTarget::PageScrollbar { track, .. }
+            | DragTarget::ModalScrollbar { track, .. }) = target
+            else {
+                continue;
             };
-            let what = self.webcam_setup_copy(face_setup, what);
-            self.modal(
-                f,
-                "Confirm",
-                &what,
-                &[
-                    ("[Esc] Cancel", KeyCode::Esc),
-                    (&format!("[y] {verb}"), KeyCode::Char('y')),
-                ],
-            );
-        } else if let Some(prompt) = self.enroll.as_ref().and_then(|e| e.session_merge.as_ref()) {
-            self.modal(f, "Already enrolled", &format!(
-                "This capture matches '{}'. Improve Recognition for this person?\n\nNo scans have been saved. Continue with up to {} more scans, then save the completed capture.", prompt.profile, prompt.remaining), &[("[Esc] Cancel", KeyCode::Esc), ("[y] Continue", KeyCode::Char('y'))]);
-        } else if let Some(mc) = &self.enroll_merge {
-            // Keep the message in the wrapping body, not the border title (which
-            // is a single line clamped to the box width and would truncate).
-            let body = format!(
-                "This capture matches '{}' on this account. Improve Recognition for this person instead of creating another profile?\n\nOne scan has been added; [y] keeps it and captures up to {} more. [n]/Esc cancels and removes that scan.",
-                mc.profile, mc.remaining
-            );
-            self.modal(
-                f,
-                "Already enrolled",
-                &body,
-                &[
-                    ("[Esc] Cancel", KeyCode::Esc),
-                    ("[y] add scans", KeyCode::Char('y')),
-                ],
-            );
-        }
-        if self.live_overlay_visible() {
-            self.modal(
-                f,
-                "Current observations",
-                &self.live_details(),
-                &[("[Esc / F4] Close", KeyCode::Esc)],
-            );
-        }
-        // Tier two of the key-disclosure ladder; drawn last so it sits above
-        // everything except nothing (help is always answerable).
-        if let Some((query, selected)) = &self.more_actions {
-            self.draw_more_actions(f, query, *selected);
-        }
-        if self.show_help {
-            self.modal(
-                f,
-                "Keyboard and mouse",
-                &self.help_body(),
-                &[("[Esc] Close", KeyCode::Esc)],
-            );
-        }
-        if let Some(selected) = self.sections.filter(|_| self.error.is_none()) {
-            self.draw_sections(f, selected);
-        }
-        if self.palette.is_some() && !self.dialog_open() {
-            self.draw_command_palette(f);
-        } else if self.context_menu.is_some() && !self.dialog_open() {
-            self.draw_context_menu(f);
-        } else if self.page_context_menu.is_some() && !self.dialog_open() {
-            self.draw_page_context_menu(f);
-        } else if self.doctor_sheet.is_some() && !self.dialog_open() {
-            self.draw_doctor_sheet(f);
-        } else if self.camera_diag_sheet.is_some() && !self.dialog_open() {
-            self.draw_camera_diag_sheet(f);
-        } else if self.support_report_sheet.is_some() && !self.dialog_open() {
-            self.draw_support_report_sheet(f);
-        } else if self.logs_drawer.is_some() && !self.dialog_open() {
-            self.draw_logs_drawer(f);
-        } else if self.auth_test_sheet.is_some() && !self.dialog_open() {
-            self.draw_auth_test_sheet(f);
+            if track.width == 0 || track.height == 0 || track.x < area.x || track.x >= area.right()
+            {
+                continue;
+            }
+            let mut first: Option<usize> = None;
+            let mut len = 0usize;
+            for rel in 0..usize::from(track.height) {
+                let y = track.y.saturating_add(rel as u16);
+                if y < area.y || y >= area.bottom() {
+                    break;
+                }
+                if buf[(track.x, y)].symbol() == "█" {
+                    if first.is_none() {
+                        first = Some(rel);
+                    }
+                    len += 1;
+                } else if first.is_some() {
+                    break;
+                }
+            }
+            if let Some(start_rel) = first {
+                thumbs.push((track, start_rel, len.max(1)));
+            }
         }
     }
 
@@ -637,12 +720,12 @@ impl App {
         };
         let mut blk = Block::bordered()
             .title(modal_title)
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .border_style(theme.active_border_style())
             .padding(ratatui::widgets::Padding::horizontal(1))
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
@@ -670,11 +753,13 @@ impl App {
         ])
         .areas(inner);
         let max_scroll = prompt_lines.saturating_sub(prompt_area.height);
+        self.sync_dialog_scroll_layer(TopLayer::Input);
         self.dialog_view.set((rect, max_scroll));
         let scroll = self.dialog_scroll.get().min(max_scroll);
         self.dialog_scroll.set(scroll);
         f.render_widget(
             Paragraph::new(prompt)
+                .style(theme.card_surface_style())
                 .wrap(Wrap { trim: true })
                 .scroll((scroll, 0)),
             prompt_area,
@@ -695,7 +780,7 @@ impl App {
             buf,
             hide_chars,
             usize::from(input_area.width).max(1),
-            Style::default(),
+            theme.card_surface_style(),
             Style::new().fg(theme.accent),
         );
         self.input_cursor.set(cursor);
@@ -798,7 +883,7 @@ impl App {
         f.render_widget(Clear, rect);
         let theme = th();
         let mut blk = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .title(format!(
                 " {} ",
                 clip_columns(&menu.title, usize::from(width.saturating_sub(4)))
@@ -806,7 +891,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
@@ -824,7 +909,7 @@ impl App {
             } else if self.is_hovered(row_rect) {
                 hover_style()
             } else {
-                Style::default()
+                theme.card_surface_style()
             };
             let hint_text = item
                 .shortcut_hint
@@ -883,7 +968,7 @@ impl App {
             } else {
                 " F6 controls · wheel to read "
             })
-            .border_type(BorderType::Rounded)
+            .border_type(th().border_type())
             .border_style(self.focus_border_style())
             .padding(ratatui::widgets::Padding::new(
                 hpad,
@@ -1010,7 +1095,7 @@ impl App {
 
     pub(super) fn draw_sidebar(&self, f: &mut Frame, area: Rect) {
         let blk = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(th().border_type())
             .border_style(th().inactive_border_style());
         let inner = blk.inner(area);
         let offset = self.sidebar_offset(inner.height);
@@ -1105,11 +1190,13 @@ impl App {
     }
 
     /// Active pane border style: subtly dimmed when the terminal window loses
-    /// focus (`Event::FocusLost`), preserving zero ANSI color escapes under `NO_COLOR=1`.
+    /// focus (`Event::FocusLost`), preserving zero ANSI color escapes under
+    /// `NO_COLOR=1` and avoiding `Modifier::DIM` on `TERM=linux` and `--high-contrast`.
     pub(super) fn focus_border_style(&self) -> Style {
+        let theme = th();
         if self.window_focused {
-            th().active_border_style()
-        } else if th().high_contrast {
+            theme.active_border_style()
+        } else if theme.high_contrast || theme.linux_console {
             Style::new()
         } else {
             Style::new().dim()
@@ -1140,15 +1227,10 @@ impl App {
 
     pub(super) fn live_overlay_visible(&self) -> bool {
         self.show_live
-            && self.error.is_none()
-            && self.input.is_none()
-            && self.confirm.is_none()
-            && self.enroll_merge.is_none()
+            && !self.blocking_modal_open()
             && !self.show_help
-            && self
-                .enroll
-                .as_ref()
-                .is_none_or(|enroll| enroll.session_merge.is_none())
+            && self.sections.is_none()
+            && self.more_actions.is_none()
     }
 
     pub(super) fn dialog_open(&self) -> bool {
@@ -1170,32 +1252,35 @@ impl App {
 
     pub(super) fn draw_header(&self, f: &mut Frame, area: Rect) {
         // Slim one-line title bar. On a wide terminal the sidebar shows position;
-        // on a narrow terminal a compact N/M location keeps orientation without
-        // presenting the persistent settings app as a wizard.
+        // on a narrow terminal a compact N/M location keeps orientation when the
+        // managed account name also fits cleanly.
         let theme = th();
-        let mut left = vec![
-            Span::styled(" irlume ", theme.chrome_pill_style()),
-            Span::raw("  "),
-        ];
-        if (60..SIDEBAR_MIN_COLS).contains(&area.width) {
-            left.push(Span::styled(
-                format!(
-                    "{}/{} · ",
-                    self.visible
-                        .iter()
-                        .position(|&s| s == self.screen)
-                        .map_or(1, |p| p + 1),
-                    self.visible.len()
-                ),
-                theme.muted_style(),
+        let build_title = |include_step: bool| {
+            let mut spans = vec![
+                Span::styled(" irlume ", theme.chrome_pill_style()),
+                Span::raw("  "),
+            ];
+            if include_step {
+                spans.push(Span::styled(
+                    format!(
+                        "{}/{} · ",
+                        self.visible
+                            .iter()
+                            .position(|&s| s == self.screen)
+                            .map_or(1, |p| p + 1),
+                        self.visible.len()
+                    ),
+                    theme.muted_style(),
+                ));
+            }
+            spans.push(Span::styled(
+                self.screen_title(self.screen),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ));
-        }
-        left.push(Span::styled(
-            self.screen_title(self.screen),
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ));
+            Line::from(spans)
+        };
         let overlay_open = self.any_overlay_open();
-        // Give the page title, mode toggle pill, account name, and Exit
+        // Give the page title, managed account, mode toggle pill, and Exit
         // separate rectangles so nothing overwrites on compact terminals.
         let exit_span = Span::styled(" ✕ Exit (q) ", theme.chrome_pill_style());
         let exit_width = (exit_span.width() as u16).min(area.width);
@@ -1205,18 +1290,76 @@ impl App {
             exit_width,
             area.height,
         );
-        let title = Line::from(left);
-        let title_w = (title.width().min(u16::MAX as usize) as u16).saturating_add(1);
+        let avail = exit.x.saturating_sub(area.x);
+        let want_step = (60..SIDEBAR_MIN_COLS).contains(&area.width);
+        let full_title = build_title(want_step);
+        let full_title_w = (full_title.width().min(u16::MAX as usize) as u16).saturating_add(1);
+        let compact_title = build_title(false);
+        let compact_title_w =
+            (compact_title.width().min(u16::MAX as usize) as u16).saturating_add(1);
+
+        const FULL_SIMPLE: &str = " Simple ";
+        const FULL_ADV: &str = " Advanced ";
+        const SHORT_SIMPLE: &str = " Sim ";
+        const SHORT_ADV: &str = " Adv ";
+        let full_mode_w = (FULL_SIMPLE.len() + 1 + FULL_ADV.len() + 2) as u16;
+        let short_mode_w = (SHORT_SIMPLE.len() + 1 + SHORT_ADV.len() + 2) as u16;
+        let user_full_w = (Span::raw(&self.user).width().min(u16::MAX as usize) as u16)
+            .saturating_add(u16::from(!self.user.is_empty()));
+        // Budget the managed account name before optional chrome (step counter
+        // and full-width mode labels) so long account names retain room for
+        // distinguishable head + tail characters.
+        let min_account_w = user_full_w.min(10);
+        let (title, title_w, mode_labels) = if area.width >= 60 {
+            if avail
+                >= full_title_w
+                    .saturating_add(full_mode_w)
+                    .saturating_add(user_full_w)
+            {
+                (
+                    full_title,
+                    full_title_w,
+                    Some((FULL_SIMPLE, FULL_ADV, full_mode_w)),
+                )
+            } else if avail
+                >= compact_title_w
+                    .saturating_add(full_mode_w)
+                    .saturating_add(user_full_w)
+            {
+                (
+                    compact_title,
+                    compact_title_w,
+                    Some((FULL_SIMPLE, FULL_ADV, full_mode_w)),
+                )
+            } else if avail
+                >= compact_title_w
+                    .saturating_add(short_mode_w)
+                    .saturating_add(min_account_w)
+            {
+                (
+                    compact_title,
+                    compact_title_w,
+                    Some((SHORT_SIMPLE, SHORT_ADV, short_mode_w)),
+                )
+            } else if avail >= full_title_w.saturating_add(full_mode_w) {
+                (
+                    full_title,
+                    full_title_w,
+                    Some((FULL_SIMPLE, FULL_ADV, full_mode_w)),
+                )
+            } else {
+                (compact_title, compact_title_w, None)
+            }
+        } else {
+            (compact_title, compact_title_w, None)
+        };
+
         let mut right_edge = exit.x;
-        // Visible, clickable `[ Simple | Advanced ]` segmented mode toggle.
-        const SIMPLE_LBL: &str = " Simple ";
-        const ADV_LBL: &str = " Advanced ";
-        let mode_w = (SIMPLE_LBL.len() + 1 + ADV_LBL.len() + 2) as u16;
-        if area.width >= 60 && right_edge.saturating_sub(area.x) >= title_w.saturating_add(mode_w) {
+        if let Some((simple_lbl, adv_lbl, mode_w)) = mode_labels {
             let pill_x = right_edge.saturating_sub(mode_w);
-            let simple_rect = Rect::new(pill_x, area.y, SIMPLE_LBL.len() as u16, area.height);
+            let simple_rect = Rect::new(pill_x, area.y, simple_lbl.len() as u16, area.height);
             let sep_rect = Rect::new(simple_rect.right(), area.y, 1, area.height);
-            let adv_rect = Rect::new(sep_rect.right(), area.y, ADV_LBL.len() as u16, area.height);
+            let adv_rect = Rect::new(sep_rect.right(), area.y, adv_lbl.len() as u16, area.height);
             let simple_style = if !self.advanced {
                 theme.chrome_pill_active_style()
             } else if !overlay_open && self.is_hovered(simple_rect) {
@@ -1232,22 +1375,21 @@ impl App {
                 theme.muted_style()
             };
             f.render_widget(
-                Paragraph::new(Span::styled(SIMPLE_LBL, simple_style)),
+                Paragraph::new(Span::styled(simple_lbl, simple_style)),
                 simple_rect,
             );
             f.render_widget(
                 Paragraph::new(Span::styled("│", theme.muted_style())),
                 sep_rect,
             );
-            f.render_widget(Paragraph::new(Span::styled(ADV_LBL, adv_style)), adv_rect);
+            f.render_widget(Paragraph::new(Span::styled(adv_lbl, adv_style)), adv_rect);
             self.hit(simple_rect, Click::SetMode(false));
             self.hit(adv_rect, Click::SetMode(true));
             right_edge = pill_x;
         }
         let remaining = right_edge.saturating_sub(area.x);
-        let account = format!("{} ", self.user);
-        let account_width = (Span::raw(&account).width().min(u16::MAX as usize) as u16)
-            .min(remaining.saturating_sub(title_w));
+        let account_room = remaining.saturating_sub(title_w);
+        let account_width = user_full_w.min(account_room);
         let title_area = Rect::new(
             area.x,
             area.y,
@@ -1256,12 +1398,15 @@ impl App {
         );
         let account_area = Rect::new(title_area.right(), area.y, account_width, area.height);
         f.render_widget(Paragraph::new(title), title_area);
-        f.render_widget(
-            Paragraph::new(account)
-                .style(theme.muted_style())
-                .right_aligned(),
-            account_area,
-        );
+        if account_width > 1 {
+            let fitted = middle_ellipsis_columns(&self.user, usize::from(account_width - 1));
+            f.render_widget(
+                Paragraph::new(format!("{fitted} "))
+                    .style(theme.muted_style())
+                    .right_aligned(),
+                account_area,
+            );
+        }
         let exit_style = if !overlay_open && self.is_hovered(exit) {
             theme.chrome_pill_hover_style()
         } else {
@@ -1366,7 +1511,7 @@ impl App {
         let (screen, _, scroll, max) = self.page_view.get();
         self.page_view.set((screen, Rect::default(), scroll, max));
         let blk = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(th().border_type())
             .border_style(self.focus_border_style())
             // Breathing room (whitespace over chrome): content never touches
             // the frame.
@@ -1833,6 +1978,7 @@ impl App {
             (l, r)
         };
         if right.width > 0 && right.height > 0 {
+            self.inspector_pane_rect.set((self.screen, right));
             let divider = Rect::new(right.x, right.y, 1, right.height);
             self.register_drag(
                 divider,
@@ -1999,7 +2145,7 @@ impl App {
         });
         let blk = Block::bordered()
             .title(title)
-            .border_type(BorderType::Rounded)
+            .border_type(th().border_type())
             .border_style(Style::new().fg(if scrolled { th().accent } else { th().blue }));
         let inner = blk.inner(area);
         f.render_widget(blk, area);
@@ -2066,26 +2212,32 @@ impl App {
         } else {
             Style::new().fg(th().accent)
         };
+        const TITLE: &str = " Session history · [F4] Current status ";
         let block = Block::bordered()
-            .title(" Session history · [F4] Current status ")
+            .title(TITLE)
             .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
-            .border_type(BorderType::Rounded)
+            .border_type(th().border_type())
             .border_style(Style::new().fg(th().accent));
         let inner = block.inner(area);
         f.render_widget(block, area);
         if let Some(cr) = close_rect {
             self.hit(cr, Click::DialogKey(KeyCode::Esc));
         }
-        let f4_right = close_rect
-            .map_or(area.right().saturating_sub(1), |cr| cr.x)
-            .saturating_sub(area.x.saturating_add(1));
-        self.hit(
-            Rect::new(
-                area.x.saturating_add(1),
+        // Register only `[F4] Current status` (clamped before `[×]`) so blank
+        // border cells remain inert.
+        let f4_area = match close_rect {
+            Some(cr) => Rect::new(
+                area.x,
                 area.y,
-                f4_right,
-                u16::from(area.height > 0),
+                cr.x.saturating_sub(area.x).saturating_add(1),
+                area.height,
             ),
+            None => area,
+        };
+        self.hit_border_text(
+            f4_area,
+            TITLE,
+            "[F4] Current status",
             Click::DialogKey(KeyCode::F(4)),
         );
         let descriptions = [
@@ -2237,7 +2389,7 @@ impl App {
                 }),
             ]);
             let block = Block::bordered()
-                .border_type(BorderType::Rounded)
+                .border_type(theme.border_type())
                 .border_style(theme.inactive_border_style());
             let inner = block.inner(area);
             let width = (line.width().min(u16::MAX as usize) as u16).min(inner.width);
@@ -2249,7 +2401,7 @@ impl App {
             return;
         }
         let block = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .border_style(theme.inactive_border_style());
         let inner = block.inner(area);
         let narrow = area.width < SIDEBAR_MIN_COLS;
@@ -2469,12 +2621,12 @@ impl App {
         };
         let mut blk = Block::bordered()
             .title(format!(" {title} "))
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .border_style(border_style)
             .padding(ratatui::widgets::Padding::horizontal(1))
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         if let Some(cr) = close_rect {
             let close_style = if self.is_hovered(cr) {
@@ -2495,12 +2647,18 @@ impl App {
             Constraint::Length(u16::from(!buttons.is_empty())),
         ])
         .areas(inner);
+        let top = self.top_layer();
+        self.sync_dialog_scroll_layer(top);
         let max_scroll = lines.saturating_sub(body_area.height);
         self.dialog_view.set((rect, max_scroll));
         let scroll = self.dialog_scroll.get().min(max_scroll);
         self.dialog_scroll.set(scroll);
+        if top == TopLayer::Help {
+            self.help_scroll.set(scroll);
+        }
         f.render_widget(
             Paragraph::new(body.to_string())
+                .style(theme.card_surface_style())
                 .wrap(Wrap { trim: true })
                 .scroll((scroll, 0)),
             body_area,
@@ -2685,7 +2843,10 @@ impl App {
                             .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{trimmed} "), Style::new().bg(bg)),
+                    Span::styled(
+                        format!("{trimmed} "),
+                        Style::new().fg(theme.fg_primary).bg(bg),
+                    ),
                     Span::styled(" [×] ", close_style),
                 ])
             } else {
@@ -2924,6 +3085,161 @@ pub(super) fn fit_columns(text: &str, width: usize) -> String {
     let used = Span::raw(out.clone()).width();
     out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
     out
+}
+
+/// Truncate `text` to fit within `max_width` display columns using a visible
+/// middle ellipsis (`abc…456`) so both leading and trailing distinguishing
+/// characters stay visible when shortening long managed account names.
+pub(super) fn middle_ellipsis_columns(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let char_width = |ch: char| {
+        let mut buf = [0u8; 4];
+        Span::raw(&*ch.encode_utf8(&mut buf)).width()
+    };
+    let budget = max_width - 1;
+    let mut head_budget = budget / 2;
+    let mut tail_budget = budget - head_budget;
+    if head_budget == 0 {
+        // Prefer at least one leading cell when max_width == 2.
+        head_budget = 1;
+        tail_budget = 0;
+    }
+
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    let mut head_count = 0usize;
+    for ch in text.chars() {
+        let cw = char_width(ch);
+        if head_w + cw > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_w += cw;
+        head_count += 1;
+    }
+    // Reclaim any unused head cells (e.g. before a 2-cell CJK char) for tail.
+    tail_budget += head_budget.saturating_sub(head_w);
+
+    let total_chars = text.chars().count();
+    let mut tail_rev: Vec<char> = Vec::new();
+    let mut tail_w = 0usize;
+    for ch in text
+        .chars()
+        .rev()
+        .take(total_chars.saturating_sub(head_count))
+    {
+        let cw = char_width(ch);
+        if tail_w + cw > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_w += cw;
+    }
+    tail_rev.reverse();
+
+    let mut out = String::with_capacity(head.len() + 3 + tail_rev.len() * 4);
+    out.push_str(&head);
+    out.push('…');
+    for ch in tail_rev {
+        out.push(ch);
+    }
+    out
+}
+
+/// Exact `ratatui-widgets` vertical scrollbar thumb interval `(thumb_start_rel, thumb_len)`
+/// for a track with `begin_symbol(None)`, `end_symbol(None)`, `content_length = max + 1`,
+/// and default viewport length equal to `track_len`.
+pub(super) fn ratatui_scrollbar_thumb(track_len: usize, pos: usize, max: usize) -> (usize, usize) {
+    if track_len == 0 {
+        return (0, 0);
+    }
+    let rounding_divide = |num: usize, den: usize| (num + den / 2) / den;
+    let start_position = pos.min(max);
+    let max_viewport_position = max.saturating_add(track_len);
+    if max_viewport_position == 0 {
+        return (0, track_len);
+    }
+    let thumb_len = rounding_divide(track_len.saturating_mul(track_len), max_viewport_position)
+        .clamp(1, track_len);
+    let thumb_start = rounding_divide(
+        start_position.saturating_mul(track_len),
+        max_viewport_position,
+    )
+    .clamp(0, track_len.saturating_sub(thumb_len));
+    (thumb_start, thumb_len)
+}
+
+/// Rewrite rendered buffer cells on bare Linux virtual consoles (`TERM=linux`)
+/// so stock VGA console fonts never substitute solid replacement blocks for
+/// rounded corners or geometric marks, and never render low-contrast `DIM`
+/// (`#555555`), `DarkGray`, brown `Yellow` (`#AA5500`), or dark `Red`/`Blue`.
+pub(super) fn sanitize_linux_console_buffer(f: &mut Frame) {
+    let theme = th();
+    let keep_no_color = theme.depth == theme::ColorDepth::Monochrome || theme.high_contrast;
+    let area = f.area();
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.modifier.remove(Modifier::DIM);
+            if !keep_no_color {
+                match cell.fg {
+                    Color::DarkGray => {
+                        cell.set_fg(Color::Reset);
+                    }
+                    Color::Yellow => {
+                        cell.set_fg(Color::LightYellow);
+                    }
+                    Color::Red => {
+                        cell.set_fg(Color::LightRed);
+                    }
+                    Color::Blue => {
+                        cell.set_fg(Color::Cyan);
+                    }
+                    _ => {}
+                }
+            }
+            let replacement = match cell.symbol() {
+                "╭" => Some("┌"),
+                "╮" => Some("┐"),
+                "╰" => Some("└"),
+                "╯" => Some("┘"),
+                "ℹ" => Some("i"),
+                "●" | "•" => Some("*"),
+                "○" => Some("o"),
+                "◐" | "⠋" | "⠙" | "⠹" | "⠸" | "⠼" | "⠴" | "⠦" | "⠧" | "⠇" | "⠏" => {
+                    Some("~")
+                }
+                "✕" | "✗" | "×" => Some("x"),
+                "⚠" | "≠" => Some("!"),
+                "✓" => Some("+"),
+                "▏" => Some("|"),
+                "▎" | "›" | "▸" | "→" | "↳" | "▶" => Some(">"),
+                "←" | "≤" => Some("<"),
+                "▾" | "▼" | "↓" => Some("v"),
+                "▲" | "↑" => Some("^"),
+                "…" => Some("."),
+                "·" => Some("-"),
+                "━" | "▓" => Some("="),
+                "█" => Some("#"),
+                "▒" => Some("+"),
+                "░" => Some("."),
+                "▪" | "◆" => Some("*"),
+                _ => None,
+            };
+            if let Some(sym) = replacement {
+                cell.set_symbol(sym);
+            }
+        }
+    }
 }
 
 /// Device-supplied text for a screen: control characters blanked so a

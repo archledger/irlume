@@ -1111,8 +1111,12 @@ impl App {
     }
 
     pub(super) fn live_details(&self) -> String {
-        let mut lines = vec![self.live_summary(), self.source_status(Source::Live),
-            "This observes Irlume's worker and known automatic tasks, not every application or physical camera power.".into()];
+        let mut lines = vec![
+            self.live_summary(),
+            self.source_status(Source::Live),
+            "This observes Irlume's worker and known automatic tasks, not every application or physical camera power.".into(),
+            format!("Managed account: {}", self.user),
+        ];
         if let Some(live) = self
             .live
             .as_ref()

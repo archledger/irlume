@@ -180,6 +180,14 @@ pub(super) enum ToastKind {
     Error,
 }
 
+/// Coalescing category for replacement-style status toasts so opposite state
+/// transitions (such as toggling Simple vs Advanced mode) never stack together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastTag {
+    ViewMode,
+    SplitLayout,
+}
+
 /// One queued non-blocking notification rendered inside the main pane corner.
 #[derive(Clone, Debug)]
 pub(super) struct Toast {
@@ -187,6 +195,43 @@ pub(super) struct Toast {
     pub(super) message: String,
     pub(super) created_at: Instant,
     pub(super) kind: ToastKind,
+    pub(super) tag: Option<ToastTag>,
+}
+
+/// Single authoritative top-layer overlay resolution shared by rendering,
+/// keyboard dispatch, mouse clicks, wheel scrolling, and bracketed paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TopLayer {
+    Error,
+    Input,
+    Confirm,
+    SessionMerge,
+    EnrollMerge,
+    Sections,
+    Help,
+    LiveOverlay,
+    MoreActions,
+    Palette,
+    ContextMenu,
+    PageContextMenu,
+    DoctorSheet,
+    CameraDiagSheet,
+    SupportReportSheet,
+    LogsDrawer,
+    AuthTestSheet,
+    ActivityHistory,
+    Page,
+}
+
+/// Anchored scrollbar thumb drag state recorded on mouse-down so grabbing any
+/// cell of a painted thumb preserves the viewport without jumping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScrollbarDragAnchor {
+    pub(super) grab_row: u16,
+    pub(super) start_pos: usize,
+    pub(super) thumb_start_rel: usize,
+    pub(super) thumb_len: usize,
+    pub(super) max: usize,
 }
 
 const MAX_PROFILES: usize = irlume_core::storage::MAX_PROFILES;
@@ -1934,8 +1979,19 @@ struct App {
     split_divider_click: Option<(u16, u16, Instant)>,
     /// Active left-button drag gesture (scrollbar or split divider).
     active_drag: Option<DragTarget>,
+    /// Grab anchor for an active scrollbar thumb drag.
+    active_drag_anchor: Option<ScrollbarDragAnchor>,
+    /// True once an active `SplitDivider` drag actually moved the split ratio.
+    split_drag_moved: bool,
     /// Interactive drag tracks recorded each frame (scrollbars + split dividers).
     drag_regions: std::cell::RefCell<Vec<(Rect, DragTarget)>>,
+    /// Painted vertical scrollbar thumb intervals `(track, thumb_start_rel, thumb_len)`
+    /// captured from the rendered frame buffer each draw pass.
+    drag_thumbs: std::cell::RefCell<Vec<(Rect, usize, usize)>>,
+    /// Scrollable modal layer that currently owns `dialog_scroll`.
+    dialog_scroll_layer: std::cell::Cell<Option<TopLayer>>,
+    /// Preserved reading offset for the Help overlay across suspended blocking modals.
+    help_scroll: std::cell::Cell<u16>,
     /// Cursor and horizontal scroll state for modal text entry (`self.input`).
     input_cursor: std::cell::Cell<TextCursor>,
     /// Cursor and horizontal scroll state for `F2` More actions search.
@@ -1953,6 +2009,10 @@ struct App {
     /// Wide master-detail right-hand InspectorPane scroll offset & last rendered bounds.
     inspector_scroll: u16,
     inspector_view: std::cell::Cell<(usize, Rect, u16, u16)>,
+    /// Full right-hand inspector pane bounds (including any fixed subpanel such
+    /// as the V4L2 panel on Camera Controls) so wheel events never fall through
+    /// to move the left list selection.
+    inspector_pane_rect: std::cell::Cell<(usize, Rect)>,
     /// Off-thread read-only PAM plan preview for wide Login & Apps Inspector.
     pam_plan: Option<crate::pamwire::PamPlanPreview>,
     pam_plan_load: Option<mpsc::Receiver<crate::pamwire::PamPlanPreview>>,
@@ -2124,11 +2184,12 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
         if App::is_advanced_only_screen(page) && !app.advanced {
             app.enable_session_advanced();
         }
-        // Applied by recompute_visible once the screen is visible (a
-        // capability-gated page waits instead of being snapped away), and
-        // cancelled by any user input.
+        // Applied by recompute_visible once prerequisites settle and the screen
+        // is visible (a capability-gated page waits instead of flashing and
+        // snapping away), and cancelled by intentional user input.
         let start = app.screen;
         app.launch_destination = Some((start, page));
+        app.recompute_visible();
     }
     app.log('·', format!("irlume: managing '{}' (live)", app.user));
     app.refresh();
@@ -2327,7 +2388,12 @@ impl App {
             split_ratio_pct: prefs.split_ratio_pct,
             split_divider_click: None,
             active_drag: None,
+            active_drag_anchor: None,
+            split_drag_moved: false,
             drag_regions: std::cell::RefCell::new(Vec::new()),
+            drag_thumbs: std::cell::RefCell::new(Vec::new()),
+            dialog_scroll_layer: std::cell::Cell::new(None),
+            help_scroll: std::cell::Cell::new(0),
             input_cursor: std::cell::Cell::new(TextCursor::default()),
             more_actions_cursor: std::cell::Cell::new(TextCursor::default()),
             more_actions_scroll: std::cell::Cell::new(0),
@@ -2338,6 +2404,7 @@ impl App {
             palette_recent: Vec::new(),
             inspector_scroll: 0,
             inspector_view: std::cell::Cell::new((usize::MAX, Rect::default(), 0, 0)),
+            inspector_pane_rect: std::cell::Cell::new((usize::MAX, Rect::default())),
             pam_plan: None,
             pam_plan_load: None,
             is_nixos: crate::nixos::host_is_nixos(),
@@ -2497,13 +2564,77 @@ impl App {
         if rows > 0 && self.hub_sel >= rows {
             self.hub_sel = rows - 1;
         }
-        // A launch deep link lands as soon as its screen is visible and the
-        // user has not navigated anywhere in the meantime.
+        // A launch deep link waits until its hardware/capability observations
+        // have settled, lands once visible, or explains why the requested
+        // section is unavailable instead of silently snapping to another page.
         if let Some((start, dest)) = self.launch_destination {
-            if self.screen == start && self.visible.contains(&dest) {
-                self.launch_destination = None;
-                self.enter_screen(dest);
+            if self.screen == start && self.launch_prereqs_observed(dest) {
+                if self.visible.contains(&dest) {
+                    self.launch_destination = None;
+                    self.enter_screen(dest);
+                } else if self.launch_prereqs_settled_unavailable(dest) {
+                    self.launch_destination = None;
+                    let reason = self.hidden_section_reason(dest);
+                    let repair_title = self.screen_title(SC_REPAIR);
+                    let msg = format!(
+                        "{} is unavailable: {reason}. Open {repair_title} (6) for details.",
+                        self.screen_title(dest)
+                    );
+                    self.log('·', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                }
             }
+        }
+    }
+
+    /// True once the initial hardware/capability observations gating `dest`
+    /// have landed (so `App::new`'s optimistic defaults cannot cause a
+    /// transient jump to a missing hardware screen before observations settle).
+    fn launch_prereqs_observed(&self, dest: usize) -> bool {
+        let camera_observed = {
+            let health = self.freshness.observation(Source::Health);
+            let live = self.freshness.observation(Source::Live);
+            (health.last_success.is_some() || health.last_request_failed())
+                && (live.last_success.is_some() || live.last_request_failed())
+        };
+        let fp_observed = {
+            let fp = self.freshness.observation(Source::FingerprintReader);
+            let machine = self.freshness.observation(Source::Machine);
+            self.fp_known
+                || fp.last_success.is_some()
+                || fp.last_request_failed()
+                || machine.last_request_failed()
+        };
+        match dest {
+            SC_PROFILES | SC_RECOVERY => camera_observed,
+            SC_FINGERPRINT => fp_observed,
+            SC_KEYRING => {
+                let confirmed_ir =
+                    camera_observed && (self.caps.ir_pair || self.reported_caps.ir_pair);
+                let confirmed_fp = fp_observed && self.fp_present;
+                confirmed_ir || confirmed_fp || (camera_observed && fp_observed)
+            }
+            _ => true,
+        }
+    }
+
+    /// True when the startup workers that could satisfy `dest` have actually
+    /// completed a real poll cycle and confirmed `dest` is unavailable.
+    fn launch_prereqs_settled_unavailable(&self, dest: usize) -> bool {
+        let camera_settled = self.light_load.is_none()
+            && self.live_load.is_none()
+            && !self.freshness.cycle(Worker::Light).pending()
+            && !self.freshness.cycle(Worker::Live).pending()
+            && self.freshness.cycle(Worker::Light).completed.is_some()
+            && self.freshness.cycle(Worker::Live).completed.is_some();
+        let fp_settled = self.probes_load.is_none()
+            && !self.freshness.cycle(Worker::Machine).pending()
+            && self.freshness.cycle(Worker::Machine).completed.is_some();
+        match dest {
+            SC_PROFILES | SC_RECOVERY => camera_settled,
+            SC_FINGERPRINT => fp_settled,
+            SC_KEYRING => camera_settled && fp_settled,
+            _ => false,
         }
     }
 
@@ -2656,13 +2787,32 @@ impl App {
 
     /// Push a typed toast onto the bounded non-blocking notification stack.
     pub(super) fn show_toast_kind(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.push_toast_inner(None, msg, kind);
+    }
+
+    /// Push a coalescing toast that replaces any prior unexpired toast with the
+    /// same `tag` while preserving all unrelated warnings and notices.
+    pub(super) fn show_tagged_toast(
+        &mut self,
+        tag: ToastTag,
+        msg: impl Into<String>,
+        kind: ToastKind,
+    ) {
+        self.push_toast_inner(Some(tag), msg, kind);
+    }
+
+    fn push_toast_inner(&mut self, tag: Option<ToastTag>, msg: impl Into<String>, kind: ToastKind) {
         self.prune_expired_toasts();
+        if let Some(t) = tag {
+            self.toasts.retain(|toast| toast.tag != Some(t));
+        }
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toasts.push_back(Toast {
             id: self.toast_seq,
             message: msg.into(),
             created_at: self.now(),
             kind,
+            tag,
         });
         while self.toasts.len() > MAX_VISIBLE_TOASTS {
             self.toasts.pop_front();
@@ -2750,6 +2900,118 @@ impl App {
     pub(super) fn is_hovered(&self, rect: Rect) -> bool {
         self.pointer
             .is_some_and(|(col, row)| rect.contains((col, row).into()))
+    }
+
+    /// Resolve the single topmost visible layer that owns painting, hit maps,
+    /// keyboard, pointer, wheel, and paste events. Blocking modals strictly
+    /// outrank every read-only or navigation overlay so a confirmation can
+    /// never be painted over or have its targets replaced.
+    pub(super) fn top_layer(&self) -> TopLayer {
+        if self.error.is_some() {
+            TopLayer::Error
+        } else if self.input.is_some() {
+            TopLayer::Input
+        } else if self.confirm.is_some() {
+            TopLayer::Confirm
+        } else if self
+            .enroll
+            .as_ref()
+            .is_some_and(|e| e.session_merge.is_some())
+        {
+            TopLayer::SessionMerge
+        } else if self.enroll_merge.is_some() {
+            TopLayer::EnrollMerge
+        } else if self.sections.is_some() {
+            TopLayer::Sections
+        } else if self.show_help {
+            TopLayer::Help
+        } else if self.live_overlay_visible() {
+            TopLayer::LiveOverlay
+        } else if self.more_actions.is_some() {
+            TopLayer::MoreActions
+        } else if self.palette.is_some() {
+            TopLayer::Palette
+        } else if self.context_menu.is_some() {
+            TopLayer::ContextMenu
+        } else if self.page_context_menu.is_some() {
+            TopLayer::PageContextMenu
+        } else if self.doctor_sheet.is_some() {
+            TopLayer::DoctorSheet
+        } else if self.camera_diag_sheet.is_some() {
+            TopLayer::CameraDiagSheet
+        } else if self.support_report_sheet.is_some() {
+            TopLayer::SupportReportSheet
+        } else if self.logs_drawer.is_some() {
+            TopLayer::LogsDrawer
+        } else if self.auth_test_sheet.is_some() {
+            TopLayer::AuthTestSheet
+        } else if self.activity_history_open {
+            TopLayer::ActivityHistory
+        } else {
+            TopLayer::Page
+        }
+    }
+
+    /// Synchronize `dialog_scroll` when switching between scrollable modal
+    /// layers, preserving Help's reading position while a blocking dialog
+    /// (such as a quit confirmation) temporarily sits above it.
+    pub(super) fn sync_dialog_scroll_layer(&self, layer: TopLayer) {
+        let prev = self.dialog_scroll_layer.get();
+        if prev == Some(layer) {
+            return;
+        }
+        if prev == Some(TopLayer::Help) && self.show_help {
+            self.help_scroll.set(self.dialog_scroll.get());
+        }
+        let next = if layer == TopLayer::Help {
+            self.help_scroll.get()
+        } else {
+            0
+        };
+        self.dialog_scroll.set(next);
+        self.dialog_scroll_layer.set(Some(layer));
+    }
+
+    /// Clear modal scroll ownership once no scrollable modal layer is active.
+    pub(super) fn clear_dialog_scroll_layer(&self) {
+        let prev = self.dialog_scroll_layer.get();
+        if prev == Some(TopLayer::Help) && self.show_help {
+            self.help_scroll.set(self.dialog_scroll.get());
+        } else if !self.show_help {
+            self.help_scroll.set(0);
+        }
+        self.dialog_scroll.set(0);
+        self.dialog_scroll_layer.set(None);
+    }
+
+    /// Cleanly cancel any in-flight drag gesture and clear pending double-click
+    /// trackers (called on mouse-capture release, focus loss, resize, and
+    /// screen/overlay transitions).
+    pub(super) fn cancel_active_drag(&mut self) {
+        self.active_drag = None;
+        self.active_drag_anchor = None;
+        self.split_drag_moved = false;
+        self.split_divider_click = None;
+        self.repair_click = None;
+        self.action_click = None;
+    }
+
+    /// Persist a split-layout change to `tui.toml`, surfacing a non-blocking
+    /// notice on I/O failure while keeping the session layout intact.
+    pub(super) fn persist_split_layout(&mut self, success_toast: Option<&str>) {
+        if let Err(err) = self.persist_ui_prefs() {
+            self.log(
+                '⚠',
+                format!("Layout changed for this session. Could not save preferences: {err}"),
+            );
+            self.show_tagged_toast(
+                ToastTag::SplitLayout,
+                "Layout changed for this session. Could not save preferences.",
+                ToastKind::Warn,
+            );
+        } else if let Some(msg) = success_toast {
+            self.show_tagged_toast(ToastTag::SplitLayout, msg, ToastKind::Info);
+        }
     }
 
     /// Safety-locked dialogs that must never dismiss on a stray backdrop click
@@ -2913,9 +3175,10 @@ impl App {
                 '⚠',
                 format!("{mode_label} enabled (session only; could not save preferences: {err})"),
             );
-            self.show_toast(
+            self.show_tagged_toast(
+                ToastTag::ViewMode,
                 format!("{mode_label} (session only; could not save preferences)"),
-                true,
+                ToastKind::Error,
             );
         } else {
             let msg = if self.advanced {
@@ -2930,13 +3193,14 @@ impl App {
                 )
             };
             self.log('·', msg);
-            self.show_toast(
+            self.show_tagged_toast(
+                ToastTag::ViewMode,
                 if self.advanced {
                     "Advanced mode enabled (press v for Simple)"
                 } else {
                     "Simple mode enabled (press v for Advanced)"
                 },
-                false,
+                ToastKind::Info,
             );
         }
     }

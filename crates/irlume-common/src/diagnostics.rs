@@ -780,14 +780,22 @@ impl SupportSnapshot {
     /// Attach the effective query window and visible-ring capacity truncation
     /// evidence produced by the daemon.
     #[must_use]
-    pub fn with_query_metadata(
+    pub fn with_query_metadata(self, queried_since_ms: u64, events_truncated_by_cap: bool) -> Self {
+        self.with_query_metadata_opt(queried_since_ms, Some(events_truncated_by_cap))
+    }
+
+    /// Attach the effective query window and optional visible-ring capacity
+    /// truncation evidence (`None` when bounded watermark overflow prevents
+    /// proving a reader's history was untruncated).
+    #[must_use]
+    pub fn with_query_metadata_opt(
         mut self,
         queried_since_ms: u64,
-        events_truncated_by_cap: bool,
+        events_truncated_by_cap: Option<bool>,
     ) -> Self {
         self.queried_since_ms = Some(queried_since_ms.min(MAX_HISTORY_MS));
         self.max_events = u32::try_from(MAX_SHARE_SAFE_EVENTS).ok();
-        self.events_truncated_by_cap = Some(events_truncated_by_cap);
+        self.events_truncated_by_cap = events_truncated_by_cap;
         self
     }
 

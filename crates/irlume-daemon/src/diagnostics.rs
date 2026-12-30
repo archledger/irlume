@@ -115,6 +115,11 @@ struct Inner {
     /// that uid's ring was displaced by [`MAX_ACCOUNT_RINGS`]. Bounded to
     /// [`MAX_EVICTED_ACCOUNT_WATERMARKS`] entries and pruned on retention expiry.
     evicted_account_watermarks: BTreeMap<u32, u64>,
+    /// Most recent evicted timestamp dropped when [`Inner::evicted_account_watermarks`]
+    /// reached [`MAX_EVICTED_ACCOUNT_WATERMARKS`]. While within the queried window,
+    /// a non-root owner without a surviving active ring in-window cannot be proved
+    /// untruncated, so the snapshot omits `events_truncated_by_cap` (`None`).
+    evicted_watermark_overflow_ms: Option<u64>,
     /// Numbers every event in the order recorded, across all rings.
     next_sequence: u64,
     capture: Option<CaptureStatus>,
@@ -300,6 +305,18 @@ impl DiagnosticState {
                 .get(&peer_uid)
                 .is_some_and(|evicted_ms| now_ms.saturating_sub(*evicted_ms) <= since_ms)
         };
+        let has_active_account_ring_in_window = peer_uid != 0
+            && inner
+                .rings
+                .get(&Owner::Account(peer_uid))
+                .is_some_and(|ring| {
+                    ring.iter()
+                        .any(|event| now_ms.saturating_sub(event.recorded_ms) <= since_ms)
+                });
+        let watermark_overflow_in_window = peer_uid != 0
+            && inner
+                .evicted_watermark_overflow_ms
+                .is_some_and(|evicted_ms| now_ms.saturating_sub(evicted_ms) <= since_ms);
         let capture = inner.capture.clone().map(|mut capture| {
             let from_current_probe =
                 current_operation.is_some() && inner.context_operation_id == current_operation;
@@ -336,6 +353,18 @@ impl DiagnosticState {
                 reason: UnavailableReason::NotAuthorized,
             }]
         };
+        let truncated_known_true =
+            ring_evicted_in_window || account_evicted_in_window || merge_truncated;
+        let events_truncated_by_cap = if truncated_known_true {
+            Some(true)
+        } else if peer_uid != 0
+            && !has_active_account_ring_in_window
+            && watermark_overflow_in_window
+        {
+            None
+        } else {
+            Some(false)
+        };
         SupportSnapshot::bounded(
             now_ms,
             MAX_HISTORY_MS,
@@ -344,10 +373,7 @@ impl DiagnosticState {
             events,
             unavailable,
         )
-        .with_query_metadata(
-            since_ms,
-            ring_evicted_in_window || account_evicted_in_window || merge_truncated,
-        )
+        .with_query_metadata_opt(since_ms, events_truncated_by_cap)
     }
 
     fn publish_support_context(
@@ -855,13 +881,18 @@ fn make_room_for_an_account(inner: &mut Inner) {
                 if !inner.evicted_account_watermarks.contains_key(&uid)
                     && inner.evicted_account_watermarks.len() >= MAX_EVICTED_ACCOUNT_WATERMARKS
                 {
-                    if let Some(oldest_uid) = inner
+                    if let Some((oldest_uid, dropped_ts)) = inner
                         .evicted_account_watermarks
                         .iter()
                         .min_by_key(|(_, evicted_ts)| **evicted_ts)
-                        .map(|(&u, _)| u)
+                        .map(|(&u, &evicted_ts)| (u, evicted_ts))
                     {
                         inner.evicted_account_watermarks.remove(&oldest_uid);
+                        inner.evicted_watermark_overflow_ms = Some(
+                            inner
+                                .evicted_watermark_overflow_ms
+                                .map_or(dropped_ts, |prev| prev.max(dropped_ts)),
+                        );
                     }
                 }
                 inner
@@ -1206,6 +1237,12 @@ fn prune_expired(inner: &mut Inner, now_ms: u64) {
         .is_some_and(|evicted_ms| evicted_ms < cutoff)
     {
         inner.account_ring_evicted_ms = None;
+    }
+    if inner
+        .evicted_watermark_overflow_ms
+        .is_some_and(|evicted_ms| evicted_ms < cutoff)
+    {
+        inner.evicted_watermark_overflow_ms = None;
     }
 }
 
@@ -2811,6 +2848,80 @@ mod tests {
                 .events_truncated_by_cap(),
             Some(false)
         );
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(30 * 60), 1_000)
+                .events_truncated_by_cap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn evicted_watermark_overflow_reports_unknown_instead_of_false_for_displaced_account() {
+        let clock = Arc::new(FakeClock::default());
+        let state = DiagnosticState::with_clock(Arc::clone(&clock));
+
+        // Account 1000 records an event at t = 0.
+        let op_oldest = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        op_oldest.emit(selected());
+
+        // At t = 5m, activate MAX_EVICTED_ACCOUNT_WATERMARKS (256) additional
+        // accounts (1001..=1256), pushing 1000 into evicted_account_watermarks.
+        clock.advance(Duration::from_secs(5 * 60));
+        let mid_end = 1_000_u32 + u32::try_from(MAX_EVICTED_ACCOUNT_WATERMARKS).unwrap();
+        for uid in 1_001_u32..=mid_end {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(uid));
+            op.emit(selected());
+        }
+
+        // At t = 20m, activate MAX_ACCOUNT_RINGS (32) more accounts so all 256
+        // mid-batch accounts enter evicted_account_watermarks and displace
+        // account 1000's t = 0 watermark into evicted_watermark_overflow_ms.
+        clock.advance(Duration::from_secs(15 * 60));
+        let active_start = mid_end + 1;
+        let active_end = mid_end + u32::try_from(MAX_ACCOUNT_RINGS).unwrap();
+        for uid in active_start..=active_end {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(uid));
+            op.emit(selected());
+        }
+
+        // Displaced oldest account 1000 has no surviving ring and its t = 0
+        // watermark overflowed; for a 30m window spanning t = 0 it must get
+        // None (coverage unknown), never a false Some(false).
+        let displaced_full = state.snapshot_for(Duration::from_secs(30 * 60), 1_000);
+        assert!(displaced_full.events().is_empty());
+        assert_eq!(displaced_full.events_truncated_by_cap(), None);
+
+        // For a 10s window that does not span t = 0 (20m ago), Some(false) holds.
+        let displaced_short = state.snapshot_for(Duration::from_secs(10), 1_000);
+        assert_eq!(displaced_short.events_truncated_by_cap(), Some(false));
+
+        // A still-tracked evicted mid-batch account reports Some(true).
+        let tracked_evicted = state.snapshot_for(Duration::from_secs(30 * 60), mid_end);
+        assert_eq!(tracked_evicted.events_truncated_by_cap(), Some(true));
+
+        // A surviving active account with its own in-window ring reports
+        // Some(false) and does not learn about other accounts' evictions.
+        let surviving = state.snapshot_for(Duration::from_secs(30 * 60), active_end);
+        assert_eq!(surviving.events().len(), 1);
+        assert_eq!(surviving.events_truncated_by_cap(), Some(false));
+
+        // Root always observes accurate truncation via account_ring_evicted_ms.
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(30 * 60), 0)
+                .events_truncated_by_cap(),
+            Some(true)
+        );
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(10), 0)
+                .events_truncated_by_cap(),
+            Some(false)
+        );
+
+        // Once the t = 0 overflow watermark ages past 30m, pruning clears it.
+        clock.advance(Duration::from_secs(11 * 60));
         assert_eq!(
             state
                 .snapshot_for(Duration::from_secs(30 * 60), 1_000)

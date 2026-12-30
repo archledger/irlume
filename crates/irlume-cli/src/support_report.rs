@@ -675,11 +675,12 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         },
     ];
     let since_ms = window.effective_ms;
-    let response = crate::daemon_request(&if probe {
+    let request = if probe {
         Request::SupportProbe { since_ms }
     } else {
         Request::SupportSnapshot { since_ms }
-    });
+    };
+    let response = support_daemon_request(&request);
     // One key for every context token of this report, before a probe
     // result's snapshot is copied, so both copies carry the same values;
     // the key is a local of `collect_window` and is not kept.
@@ -762,8 +763,28 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DaemonRequestError {
+    Transport,
+    InvalidReply,
+}
+
+fn classify_daemon_request_error(error: &std::io::Error) -> DaemonRequestError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        DaemonRequestError::InvalidReply
+    } else {
+        DaemonRequestError::Transport
+    }
+}
+
+fn support_daemon_request(req: &Request) -> Result<Response, DaemonRequestError> {
+    let timeout = Duration::from_secs(crate::daemon_client::request_timeout_secs(req));
+    irlume_common::client::request_with_timeout(req, timeout)
+        .map_err(|error| classify_daemon_request_error(&error))
+}
+
 fn classify_daemon_response(
-    response: Result<Response, String>,
+    response: Result<Response, DaemonRequestError>,
     probe: bool,
 ) -> (
     Option<SupportSnapshot>,
@@ -804,7 +825,7 @@ fn classify_daemon_response(
             CheckState::Pass,
             true,
         ),
-        Ok(_) => (
+        Ok(_) | Err(DaemonRequestError::InvalidReply) => (
             None,
             None,
             vec![SupportUnavailable {
@@ -814,7 +835,7 @@ fn classify_daemon_response(
             CheckState::Pass,
             true,
         ),
-        Err(_) => (
+        Err(DaemonRequestError::Transport) => (
             None,
             None,
             vec![SupportUnavailable {
@@ -4915,9 +4936,24 @@ mod tests {
                 assert!(!json.contains(secret_prose), "{json}");
             }
 
+            // Invalid/corrupt protocol replies prove the daemon answered on the
+            // socket: keep reachability Pass and record CollectionFailed so
+            // independent Health collection can still run.
+            let (d, p, unavail, reach, responded) =
+                classify_daemon_response(Err(DaemonRequestError::InvalidReply), probe);
+            assert!(d.is_none() && p.is_none() && responded);
+            assert!(matches!(reach, CheckState::Pass));
+            assert_eq!(
+                unavail,
+                vec![SupportUnavailable {
+                    section: expected_section,
+                    reason: UnavailableReason::CollectionFailed,
+                }]
+            );
+
             // Transport failure alone produces daemon_unavailable + Unknown reachability.
             let (d, p, unavail, reach, responded) =
-                classify_daemon_response(Err(secret_prose.into()), probe);
+                classify_daemon_response(Err(DaemonRequestError::Transport), probe);
             assert!(d.is_none() && p.is_none() && !responded);
             assert!(matches!(reach, CheckState::Unknown));
             assert_eq!(
@@ -4926,6 +4962,26 @@ mod tests {
                     section: SupportSection::Daemon,
                     reason: UnavailableReason::DaemonUnavailable,
                 }]
+            );
+        }
+
+        // Verify io::ErrorKind -> DaemonRequestError mapping directly.
+        assert_eq!(
+            classify_daemon_request_error(&std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad json"
+            )),
+            DaemonRequestError::InvalidReply
+        );
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_daemon_request_error(&std::io::Error::new(kind, "transport")),
+                DaemonRequestError::Transport
             );
         }
     }

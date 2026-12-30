@@ -17,7 +17,7 @@ Every irlume command on one page. `irlume help` prints the short synopsis in the
 | Command | What it does |
 |---|---|
 | `irlume tui [--page P] [--new] [--high-contrast]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `camera-controls`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard; `--high-contrast` uses bold/underlined monochrome focus styling). |
-| `irlume setup` | Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring. |
+| `irlume setup` | Guided onboarding across six numbered steps: preflight (daemon readiness and camera check), face enrollment (Y/n when unenrolled, y/N to re-enroll), keyring unlock (Y/n), and explicit manual follow-up steps for recovery passphrase (`irlume recovery setup`), optional fingerprint (`irlume fingerprint`), and PAM login wiring (desktop-aware guidance; check `irlume login status` for the active trigger mode). Piped stdin applies each prompt's documented default. Exits non-zero with a partial-completion summary when preflight fails or any requested action fails. |
 | `irlume status [--json]` | Health dashboard covering daemon, enrollment, keyring, preferences, and cameras (`--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume detect` | Script-friendly probe: exit `0` ready, `10` partial, `20` absent. |
 | `irlume doctor [--check]` / `irlume doctor --json` | Full platform audit: TPM endorsement/firmware/DA-lockout/key-retirement, Secure Boot PCR 7 & 2023 certs, cameras, models, polkit app prompts, login keyring lock/provider (`ksecretd`/`kwalletd`/`gnome-keyring`/`oo7-daemon`) and Fedora 43/44 token-upgrade notice, PAM reconcile guard, `pam_faillock` tally (root-only), dm-crypt + PCR 4 sealed-storage posture, camera groups, and install hygiene. Warnings/failures print where to report problems; `--check` sets scriptable exit codes (`1` warnings, `2` failures) on the human report; `--json` uses [Machine API](MACHINE-API.md) and does not combine with `--check`. |
@@ -251,7 +251,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 94791e6e937e74647706d8b6feda14231ddee3a16c1d963ba8b87b2108326a52 -->
+<!-- parser option inventory sha256: 645276827ca6b8eeae97cca86e5658579655fc690ab3527801313e0966ec6132 -->
 
 ```text
 irlume - local face authentication

@@ -317,11 +317,13 @@ pub(crate) fn split_request(args: &[String]) -> Result<Request, &'static str> {
                 .get(2)
                 .map(String::as_str)
                 .ok_or("select needs a pair key or --clear")?;
-            // `--clear` selects nothing; the empty pair text clears.
+            // `--clear` selects nothing; the empty pair text clears. Blank
+            // positional keys (for example a quoted unset shell variable) are
+            // rejected rather than silently clearing the selection.
             let pair = if key == "--clear" {
                 String::new()
-            } else if key.starts_with('-') {
-                return Err("select needs a pair key or --clear");
+            } else if key.trim().is_empty() || key.starts_with('-') {
+                return Err("select needs a non-empty pair key or --clear");
             } else {
                 key.to_owned()
             };
@@ -1073,14 +1075,22 @@ mod tests {
     }
 
     #[test]
-    fn review_select_rejects_option_like_keys_before_dispatch() {
+    fn review_select_rejects_option_like_and_blank_keys_before_dispatch() {
         let guard = r#"{"supervisor_id":"0123456789abcdef0123456789abcdef","revision":7,"rgb":{"instance_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":1,"endpoint":"/dev/video0"},"ir":{"instance_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","generation":2,"endpoint":"/dev/video1"}}"#;
-        for key in ["--json", "--contract=1", "--unknown"] {
-            assert!(split_request(&argv(&["split", "select", key, "--guard", guard])).is_err());
+        for key in ["--json", "--contract=1", "--unknown", "", "   ", "\t\n"] {
+            assert!(
+                split_request(&argv(&["split", "select", key, "--guard", guard])).is_err(),
+                "select must reject {key:?} before dispatch"
+            );
         }
         assert!(matches!(
             split_request(&argv(&["split", "select", "--clear", "--guard", guard])),
             Ok(Request::SelectSplitPair { pair, .. }) if pair.is_empty()
+        ));
+        let canonical = "usb:046d:085e@0000:00:14.0/1-2+usb:3277:0059@0000:00:14.0/1-4";
+        assert!(matches!(
+            split_request(&argv(&["split", "select", canonical, "--guard", guard])),
+            Ok(Request::SelectSplitPair { pair, .. }) if pair == canonical
         ));
     }
 

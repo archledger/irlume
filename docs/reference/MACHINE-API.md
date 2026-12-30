@@ -210,6 +210,22 @@ from the recovery envelope; when it is false, re-enrollment is the only path. A 
 `true`, which is the only safe default for a field whose false value means data
 loss.
 
+`recovery.tpm_present` and `recovery.recovery_setup_available` are optional
+additive booleans inside `recovery` when `recovery.known` is `true`.
+`tpm_present` reports whether `irlumed` has a TPM device node or explicit
+`IRLUME_TCTI` transport configured to seal template keys with (configuration
+only, not proof that the TPM answers). `recovery_setup_available` reports
+whether observed status prerequisites for `irlume recovery setup` are met:
+`tpm_present: true` is required alongside either `templates: "encrypted"` with
+`key_present: true`, or `templates: "plaintext"` with at least one enrolled
+profile (`profiles > 0`). It is `false` whenever `tpm_present` is `false`,
+when templates are encrypted with `key_present: false`, or when plaintext
+templates have zero enrolled profiles, and is omitted when plaintext enrollment
+count could not be determined or on older contract-1 producers. Consumers
+should avoid recommending recovery setup when `recovery_setup_available` is
+`false` or `tpm_present` is `false`, and use neutral wording when both optional
+fields are absent on a plaintext status reply.
+
 ### `irlume doctor --json`
 
 Capability: `doctor-json`.
@@ -306,7 +322,7 @@ reused for a different meaning. The registry as of this contract:
 | `keyring-secrets` | the login keyring's lock state and provider |
 | `keyring-os-upgrade` | whether the armed keyring secret survives the next upgrade of this release. `warn`, with the step in `detail`, when the account has a GNOME keyring token armed on a release whose upgrade does not carry it over (Fedora 43 or 44, before Fedora 45: the detail says to retain the sealed token and postpone the migration, since GNOME token disarm is unavailable); `pass` for any other kind, or nothing armed, on such a release; `unknown` when the daemon does not answer its metadata query or does not report the kind, or when the release cannot be determined (no readable os-release, or an `ID` or `VERSION_ID` that is missing, empty or unbalanced in its quoting); `info` on every other release |
 | `camera-groups` | enrolled secondary-camera groups (ADR-0024): present and healthy, stale, or the secondary store unreadable. Conditionally present: emitted only when groups exist or the store cannot be read |
-| `pam-faillock` | the `pam_faillock` tally for the target account (the OS-level lockout counter, distinct from irlume's own retry throttle): quiet when clean, `warn` with the count and the `faillock --reset` remedy at/above the threshold. Conditionally present: root-only and requires the `faillock` binary |
+| `pam-faillock` | advisory observation of the `pam_faillock` tally for the target account (the OS-level lockout counter, distinct from irlume's own retry throttle): `pass` when zero valid (`V`) failure rows are recorded; `warn` for any positive count of valid failure rows without evaluating the configured `pam_faillock` deny threshold (so a warning does not by itself prove an active lockout). Emits no JSON `detail` (the account-specific failure count and `faillock --user <user> --reset` remedy are printed only in human `irlume doctor` output). Conditionally present: emitted only when running as root and `faillock --user` is installed and succeeds (omitted for non-root callers, absent binary, or refused reads) |
 
 The `tpm-endorsement` check's `detail` also classifies the TPM answering on
 irlumed's transport as hardware, software, or unknown. Hardware requires

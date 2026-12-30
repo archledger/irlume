@@ -1030,7 +1030,8 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
 // ------------------------------------------------------------------ setup arms
 
 // The already-enrolled branch (re-enroll prompt defaults to no on a non-tty),
-// and the keyring-arm step reporting a daemon error. setup always exits 0.
+// and the keyring-arm step reporting a daemon error (exits non-zero with
+// partial-completion summary).
 #[test]
 fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
     let sb = Sandbox::new("setupenrolled");
@@ -1069,12 +1070,25 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
         "pw\n",
         "setup",
     );
-    assert_eq!(code, 0);
+    assert_eq!(
+        code, 1,
+        "a failed keyring arm during setup must exit non-zero: out={out} err={err}"
+    );
     assert!(out.contains("already enrolled."), "{out}");
-    assert!(out.contains("[7/7] PAM login wiring"), "{out}");
     assert!(
-        err.contains("arm failed: tpm busy") && !err.contains("Error("),
-        "the SealPassword error must surface as its text: {err}"
+        out.contains("[6/6] PAM login wiring (manual step)"),
+        "{out}"
+    );
+    assert!(out.contains("[failed] Keyring unlock"), "{out}");
+    assert!(
+        !out.contains("setup complete"),
+        "failed setup must not print setup complete: {out}"
+    );
+    assert!(
+        err.contains("arm failed: tpm busy")
+            && !err.contains("Error(")
+            && err.contains("setup incomplete"),
+        "the SealPassword error and incomplete verdict must surface cleanly: {err}"
     );
 }
 
@@ -1084,6 +1098,7 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
 #[test]
 fn setup_enroll_merge_and_enroll_failure_paths() {
     let sb = Sandbox::new("setupmerge");
+    sb.fake_tester_home_without_keyring();
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -1123,8 +1138,12 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
     });
-    let (code, out, _) = run_stdin(&mut sb.cmd(&["setup", "--user", "tester"]), "pw\n", "setup");
-    assert_eq!(code, 0);
+    let (code, out, err) = run_stdin(
+        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        "pw\n",
+        "setup",
+    );
+    assert_eq!(code, 0, "stdout={out} stderr={err}");
     assert!(
         out.contains("this face is already enrolled as 'Face Profile 1'"),
         "the merge arm names the existing profile: {out}"
@@ -1132,6 +1151,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
     assert!(out.contains("8 total"), "{out}");
 
     let sb2 = Sandbox::new("setupfail");
+    sb2.fake_tester_home_without_keyring();
     serve(&sb2.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::Health => Response::Health {
@@ -1162,13 +1182,115 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
     });
-    let (code, _, err) = run_stdin(
-        &mut sb2.cmd(&["setup", "--user", "tester"]),
+    let (code, out, err) = run_stdin(
+        &mut sb2.cmd_with_fakes(&["setup", "--user", "tester"]),
         "pw\n",
         "setup",
     );
-    assert_eq!(code, 0);
-    assert!(err.contains("enroll failed"), "{err}");
+    assert_eq!(
+        code, 1,
+        "failed enrollment during setup must exit non-zero: out={out} err={err}"
+    );
+    assert!(
+        err.contains("enroll failed: camera busy") && err.contains("setup incomplete"),
+        "{err}"
+    );
+    assert!(
+        out.contains("[failed] Face enrollment") && !out.contains("setup complete"),
+        "failed enrollment must report partial completion, not setup complete: {out}"
+    );
+}
+
+#[test]
+fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
+    use std::sync::{Arc, Mutex};
+
+    // 1. A starting daemon stops at preflight with wait/retry guidance and sends
+    // zero enrollment or profile-listing requests.
+    let sb_start = Sandbox::new("setupstarting");
+    let seen_start: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_start = Arc::clone(&seen_start);
+    serve(&sb_start.sock(), move |req| match req {
+        Request::Ping => {
+            log_start.lock().unwrap().push("Ping");
+            Response::Ok("starting".into())
+        }
+        Request::ListProfiles { .. } => {
+            log_start.lock().unwrap().push("ListProfiles");
+            Response::Error("unexpected".into())
+        }
+        Request::Enroll { .. } => {
+            log_start.lock().unwrap().push("Enroll");
+            Response::Error("unexpected".into())
+        }
+        _ => Response::Error("unexpected".into()),
+    });
+    let (code, out, err) = run(&mut sb_start.cmd(&["setup", "--user", "tester"]), "setup");
+    assert_eq!(code, 1, "starting daemon must fail preflight: {out} {err}");
+    assert!(
+        err.contains("still starting") && !err.contains("systemctl enable --now"),
+        "starting daemon must advise waiting rather than enabling unit: {err}"
+    );
+    assert_eq!(
+        *seen_start.lock().unwrap(),
+        vec!["Ping"],
+        "no enrollment or listing requests may fire before daemon readiness"
+    );
+
+    // 2. A failed `ListProfiles` keeps enrollment unknown instead of assuming
+    // not-enrolled and firing a blind `Enroll`, and exits non-zero.
+    let sb_unk = Sandbox::new("setupunk");
+    sb_unk.fake_tester_home_without_keyring();
+    let saw_enroll = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_enroll_srv = Arc::clone(&saw_enroll);
+    serve(&sb_unk.sock(), move |req| match req {
+        Request::Ping => Response::Pong,
+        Request::Health => Response::Health {
+            tier: "secure".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: false,
+            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+            model_cache: None,
+            capture_blocked: None,
+        },
+        Request::ListProfiles { .. } => Response::Error("store metadata unreadable".into()),
+        Request::Enroll { .. } => {
+            saw_enroll_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            Response::Error("must not enroll when listing failed".into())
+        }
+        Request::SealPassword { .. } => Response::PasswordSealed,
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(
+        &mut sb_unk.cmd_with_fakes(&["setup", "--user", "tester"]),
+        "pw\n",
+        "setup",
+    );
+    assert_eq!(
+        code, 1,
+        "unknown enrollment check must exit non-zero: {out} {err}"
+    );
+    assert!(
+        !saw_enroll.load(std::sync::atomic::Ordering::SeqCst),
+        "setup must not treat a failed ListProfiles as empty enrollment"
+    );
+    assert!(
+        err.contains("could not check enrollment status: store metadata unreadable")
+            && err.contains("setup incomplete"),
+        "{err}"
+    );
+    assert!(
+        out.contains("enrollment status is unknown")
+            && out.contains("[failed] Face enrollment")
+            && !out.contains("setup complete"),
+        "{out}"
+    );
 }
 
 // ------------------------------------------------ per-command daemon-error arms

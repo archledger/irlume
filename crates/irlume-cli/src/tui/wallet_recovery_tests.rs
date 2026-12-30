@@ -483,6 +483,7 @@ fn the_pam_screen_renders_cached_state_and_the_handoff_warning() {
         selinux: None,
         apparmor_enabled: false,
         apparmor_profiled: false,
+        apparmor_profile: observations::AppArmorProfilePresence::Absent,
         handoffs: vec![crate::pamwire::HandoffWarning {
             service: "/etc/pam.d/plasmalogin",
             auth_only: None,

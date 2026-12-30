@@ -112,6 +112,41 @@ KCMUtils.SimpleKCM {
         && root.status.recovery.passphrase_set === true
     readonly property bool templateKeyMissing: !!root.status && root.status.templates === "encrypted"
         && !!root.status.recovery && root.status.recovery.key_present === false
+    readonly property string recoverySetupState: {
+        const s = root.status;
+        if (!s || !s.recovery || s.recovery.known !== true) {
+            return "unknown";
+        }
+        const r = s.recovery;
+        if (r.recovery_setup_available === true) {
+            return "yes";
+        }
+        if (r.recovery_setup_available === false) {
+            return "no";
+        }
+        if (r.tpm_present === false) {
+            return "no";
+        }
+        if (s.templates === "encrypted") {
+            if (r.key_present === false) {
+                return "no";
+            }
+            if (r.key_present === true) {
+                return "yes";
+            }
+            return "unknown";
+        }
+        if (s.templates === "plaintext") {
+            if (r.tpm_present === true) {
+                if (s.enrollment && s.enrollment.known === true) {
+                    return (s.enrollment.profiles || 0) > 0 ? "yes" : "no";
+                }
+                return "unknown";
+            }
+            return "unknown";
+        }
+        return "unknown";
+    }
     readonly property var templatesRow: {
         const s = root.status || {};
         const r = s.recovery || {};
@@ -125,6 +160,10 @@ KCMUtils.SimpleKCM {
             }
             return {level: L.GOOD, value: "encrypted", hint: ""};
         case "plaintext":
+            if (r.tpm_present === false) {
+                return {level: L.NEUTRAL, value: "not encrypted (no TPM found)",
+                        hint: "irlume finds no TPM on this host to seal a template key."};
+            }
             return {level: L.ATTENTION, value: "not encrypted yet", hint: ""};
         default:
             return {level: L.UNKNOWN,
@@ -133,14 +172,59 @@ KCMUtils.SimpleKCM {
         }
     }
     readonly property var recoveryRow: {
-        const r = (root.status && root.status.recovery) || {};
+        const s = root.status || {};
+        const r = s.recovery || {};
         if (r.passphrase_set === true) {
-            return {level: L.GOOD, value: "set"};
+            return {level: L.GOOD, value: "set", hint: ""};
         }
         if (r.passphrase_set === false) {
-            return {level: L.ATTENTION, value: "not set"};
+            if (root.templateKeyMissing) {
+                return {
+                    level: L.NEUTRAL,
+                    value: "not set",
+                    hint: "Enroll again before setting a recovery passphrase (the sealed template key is missing)."
+                };
+            }
+            if (root.recoverySetupState === "yes") {
+                return {level: L.ATTENTION, value: "not set", hint: ""};
+            }
+            if (root.recoverySetupState === "no") {
+                if (r.tpm_present === false) {
+                    return {
+                        level: L.NEUTRAL,
+                        value: "not available (no TPM)",
+                        hint: "No TPM is available on this host to seal or back up a template key."
+                    };
+                }
+                return {
+                    level: L.NEUTRAL,
+                    value: "not set",
+                    hint: "Enroll a face first so a template key exists to back up."
+                };
+            }
+            return {
+                level: L.NEUTRAL,
+                value: "not set",
+                hint: "Recovery setup requires an encrypted template key or a TPM. Open irlume to check."
+            };
         }
-        return {level: L.UNKNOWN, value: "not determined"};
+        return {level: L.UNKNOWN, value: "not determined", hint: ""};
+    }
+    readonly property string recoveryActionText: {
+        if (root.templateKeyMissing) {
+            return root.passphraseSet ? "Restore recovery key" : "";
+        }
+        if (root.passphraseSet) {
+            return "Change recovery passphrase";
+        }
+        if (root.recoverySetupState === "yes") {
+            return "Set recovery passphrase";
+        }
+        if (root.recoverySetupState === "unknown" && root.status && root.status.recovery
+                && root.status.recovery.known === true) {
+            return "Open recovery";
+        }
+        return "";
     }
     readonly property var sensorsRow: {
         const s = root.status || {};
@@ -152,7 +236,7 @@ KCMUtils.SimpleKCM {
             return {
                 level: L.PROBLEM,
                 value: "capture blocked",
-                hint: "The daemon could not confirm a camera stream stopped and refuses further capture. Check Diagnostics or restart irlumed."
+                hint: "The daemon could not confirm a camera stream stopped and refuses further capture. Disconnect the camera if possible, keep your session open, and use your password. After checking that no sign-in is underway (see the troubleshooting guide for integrated cameras), inspect Diagnostics and restart irlumed."
             };
         }
         if (cam.known === true) {
@@ -314,7 +398,7 @@ KCMUtils.SimpleKCM {
                 return {
                     level: L.PROBLEM,
                     title: "Camera capture is blocked",
-                    detail: "The daemon could not confirm a camera stream stopped and refuses further face capture. Inspect diagnostics or restart irlumed. Your password still works.",
+                    detail: "The daemon could not confirm a camera stream stopped and refuses further face capture. Disconnect the camera if possible, keep your session open, and use your password. After checking that no sign-in is underway (see the troubleshooting guide for integrated cameras), inspect diagnostics and restart irlumed.",
                     primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
                     primaryTarget: hasDiag ? "" : "diagnostics",
                     primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
@@ -696,8 +780,9 @@ KCMUtils.SimpleKCM {
                 label: "Recovery passphrase"
                 level: root.recoveryRow.level
                 value: root.recoveryRow.value
+                hint: root.recoveryRow.hint
                 actionObjectName: "recoveryButton"
-                actionText: root.passphraseSet ? "Change recovery passphrase" : "Set recovery passphrase"
+                actionText: root.recoveryActionText
                 onActionTriggered: root.launch("recovery")
             }
             StatusRow {

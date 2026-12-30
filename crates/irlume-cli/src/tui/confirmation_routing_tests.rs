@@ -1062,7 +1062,7 @@ fn map_identify_names_the_profile_or_the_cause_and_never_the_score() {
     for (cause, expected) in [
         (
             C::RetryThrottled,
-            "refused: too many attempts; wait a moment",
+            "refused: Face attempt limited; use your password. Check irlume retry status.",
         ),
         (
             C::MethodNotAvailable,

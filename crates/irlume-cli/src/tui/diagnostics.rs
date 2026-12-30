@@ -905,21 +905,54 @@ impl App {
         // is still present. Only fall back to the file heuristic for an older
         // daemon that doesn't report the field.
         let aa = self.health.as_ref().and_then(|h| h.apparmor.as_deref());
-        let aa_reload =
-            "reinstall the package, or: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed";
+        let aa_profile = self.probes.pam_cache.observed_apparmor_profile();
         match aa {
-            Some(label) if label.contains("unconfined") => v.push(mk(
-                "AppArmor",
-                Sev::Warn,
-                "daemon running UNCONFINED; the profile is installed but not loaded".into(),
-                Fix::Manual(aa_reload.into()),
-            )),
-            Some(label) if label.contains("(complain)") => v.push(mk(
-                "AppArmor",
-                Sev::Warn,
-                format!("profile loaded in COMPLAIN mode, not enforcing ({label})"),
-                Fix::Manual("enforce it: sudo aa-enforce /etc/apparmor.d/usr.bin.irlumed".into()),
-            )),
+            Some(label) if label.contains("unconfined") => {
+                let (detail, fix) = match aa_profile {
+                    observations::AppArmorProfilePresence::Present(path) => (
+                        format!(
+                            "daemon running unconfined ({label}); profile file present at {path} but not loaded"
+                        ),
+                        Fix::Manual(format!("fix: sudo apparmor_parser -r {path}")),
+                    ),
+                    observations::AppArmorProfilePresence::Absent => (
+                        format!(
+                            "daemon running unconfined ({label}); no irlume AppArmor profile file found on disk"
+                        ),
+                        Fix::Manual(
+                            "reinstall the irlume package or install the AppArmor profile from packaging/apparmor/"
+                                .into(),
+                        ),
+                    ),
+                    observations::AppArmorProfilePresence::Unknown => (
+                        format!(
+                            "daemon running unconfined ({label}); profile file presence on disk could not be verified"
+                        ),
+                        Fix::Manual(
+                            "check /etc/apparmor.d/ for an irlume profile, or reinstall the irlume package"
+                                .into(),
+                        ),
+                    ),
+                };
+                v.push(mk("AppArmor", Sev::Warn, detail, fix));
+            }
+            Some(label) if label.contains("(complain)") => {
+                let fix = match aa_profile {
+                    observations::AppArmorProfilePresence::Present(path) => {
+                        Fix::Manual(format!("enforce it: sudo aa-enforce {path}"))
+                    }
+                    observations::AppArmorProfilePresence::Absent
+                    | observations::AppArmorProfilePresence::Unknown => Fix::Manual(
+                        "enforce the loaded irlume AppArmor profile with aa-enforce".into(),
+                    ),
+                };
+                v.push(mk(
+                    "AppArmor",
+                    Sev::Warn,
+                    format!("profile loaded in COMPLAIN mode, not enforcing ({label})"),
+                    fix,
+                ));
+            }
             Some(label) => v.push(mk(
                 "AppArmor",
                 Sev::Ok,
@@ -927,26 +960,57 @@ impl App {
                 Fix::None,
             )),
             None => {
-                // Older daemon (no field). Fall back to the off-thread probe
-                // collected in `Probes::gather` (covers both /usr/bin and
-                // /usr/local/bin profiles without sync UI-thread fs I/O).
+                // No live confinement label: either `Health` came from an older
+                // daemon predating `Health.apparmor` or `Health` is currently
+                // unavailable. Fall back to the off-thread probe collected in
+                // `Probes::gather` (covers both /usr/bin and /usr/local/bin
+                // profiles without sync UI-thread fs I/O) and keep this
+                // installation heuristic visibly distinct from live confinement.
                 if self.probes.pam_cache.apparmor_enabled {
-                    let profiled = self.probes.pam_cache.apparmor_profiled;
-                    v.push(mk(
-                        "AppArmor",
-                        if profiled { Sev::Ok } else { Sev::Warn },
-                        if profiled {
-                            "irlume profile installed (update the daemon to confirm it is loaded)"
-                                .into()
-                        } else {
-                            "daemon unconfined; the AppArmor hardening profile is not loaded".into()
-                        },
-                        if profiled {
-                            Fix::None
-                        } else {
-                            Fix::Manual(aa_reload.into())
-                        },
-                    ));
+                    let health_present = self.health.is_some();
+                    let unknown_cause = if health_present {
+                        "older daemon"
+                    } else {
+                        "daemon health unavailable"
+                    };
+                    match aa_profile {
+                        observations::AppArmorProfilePresence::Present(path) => v.push(mk(
+                            "AppArmor",
+                            Sev::Ok,
+                            if health_present {
+                                format!(
+                                    "runtime confinement unknown ({unknown_cause}); irlume profile installed at {path} (update the daemon to confirm it is loaded)"
+                                )
+                            } else {
+                                format!(
+                                    "runtime confinement unknown ({unknown_cause}); irlume profile installed at {path}"
+                                )
+                            },
+                            Fix::None,
+                        )),
+                        observations::AppArmorProfilePresence::Absent => v.push(mk(
+                            "AppArmor",
+                            Sev::Warn,
+                            format!(
+                                "runtime confinement unknown ({unknown_cause}); no irlume AppArmor profile file found on disk (likely unconfined)"
+                            ),
+                            Fix::Manual(
+                                "reinstall the irlume package or install the AppArmor profile from packaging/apparmor/"
+                                    .into(),
+                            ),
+                        )),
+                        observations::AppArmorProfilePresence::Unknown => v.push(mk(
+                            "AppArmor",
+                            Sev::Warn,
+                            format!(
+                                "runtime confinement unknown ({unknown_cause}); profile file presence on disk could not be verified (may be unconfined)"
+                            ),
+                            Fix::Manual(
+                                "check /etc/apparmor.d/ for an irlume profile, or reinstall the irlume package"
+                                    .into(),
+                            ),
+                        )),
+                    }
                 }
             }
         }

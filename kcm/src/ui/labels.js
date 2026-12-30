@@ -194,7 +194,7 @@ var checkTitles = {
 var hiddenChecks = ["credential-release-challenge"];
 
 // Checks that read a root-only store: `unknown` for every run that is not
-// root, by contract.
+// root, by contract (legacy fallback for engines that do not emit `reason`).
 var rootOnlyChecks = ["emitter-undo-pending", "emitter-stream-pending"];
 
 function checkTitle(id) {
@@ -207,7 +207,14 @@ function checkHidden(id) {
 }
 
 function checkNeedsAdmin(check) {
-    return check.state === "unknown" && rootOnlyChecks.indexOf(check.id) >= 0;
+    if (!check || check.state !== "unknown") {
+        return false;
+    }
+    const reason = text(check.reason).trim();
+    if (reason.length > 0) {
+        return reason === "requires_admin";
+    }
+    return rootOnlyChecks.indexOf(check.id) >= 0;
 }
 
 // Section order: problems first.

@@ -291,6 +291,99 @@ pub(crate) fn seal_storage_advice(user: &str) -> Option<seal_storage::SealAdvice
     seal_storage::state_dir_guidance(&sealed)
 }
 
+/// Format `irlume keyring status` output for an armed envelope, surfacing PCR
+/// drift state and secret-kind provenance without falsely promising delivery or
+/// attributing an unknown kind solely to daemon age.
+fn format_armed_keyring_status(
+    user: &str,
+    policy: Option<&str>,
+    drifted: Option<bool>,
+    kind: Option<irlume_common::KeyringSecretKind>,
+) -> Vec<String> {
+    use irlume_common::KeyringSecretKind as K;
+    let kind_label = match kind {
+        Some(K::LoginPassword) => "login password",
+        Some(K::KdeWalletKey) => "KDE wallet key",
+        Some(K::GnomeKeyringToken) => "GNOME keyring token",
+        None => "kind unknown (older irlumed or unreadable envelope)",
+    };
+    let tier = policy.map(|p| format!(", {p}")).unwrap_or_default();
+    let mut lines = Vec::new();
+    match drifted {
+        Some(true) => {
+            lines.push(format!(
+                "[keyring] '{user}': ARMED ({kind_label}{tier}) - PCR DRIFT \u{26a0}"
+            ));
+            let drift_remedy = match kind {
+                Some(K::LoginPassword | K::KdeWalletKey) => {
+                    "[keyring] PCR DRIFT detected: TPM PCRs changed since sealing, so automatic \
+                     wallet unlock may fail until re-bound. Run `sudo irlume reseal` (or re-arm \
+                     with `irlume keyring arm`); see docs/user/KEYRING.md."
+                }
+                Some(K::GnomeKeyringToken) => {
+                    "[keyring] PCR DRIFT detected: TPM PCRs changed since sealing, so automatic \
+                     keyring unlock may fail until re-bound. Sign in once with your typed password \
+                     at the wired login screen so the token re-binds from its password wrap \
+                     (`sudo irlume reseal` does not re-bind token arms; keep the token envelope; \
+                     see docs/user/KEYRING.md)."
+                }
+                None => {
+                    "[keyring] PCR DRIFT detected: TPM PCRs changed since sealing, so automatic \
+                     wallet unlock may fail until re-bound. Run `irlume diag` and check \
+                     docs/user/KEYRING.md before repairing (do not erase an unidentified envelope)."
+                }
+            };
+            lines.push(drift_remedy.into());
+        }
+        Some(false) => {
+            lines.push(format!(
+                "[keyring] '{user}': ARMED \u{2705} ({kind_label}{tier}; PCRs match seal)"
+            ));
+        }
+        None => {
+            lines.push(format!(
+                "[keyring] '{user}': ARMED ({kind_label}{tier}; PCR drift unverified)"
+            ));
+        }
+    }
+
+    match kind {
+        Some(K::LoginPassword) => {
+            if drifted != Some(true) {
+                lines.push(
+                    "[keyring] Sealed secret is your login password; a wired face or fingerprint \
+                     login releases it for wallet unlock when the seal opens (see docs/user/KEYRING.md)."
+                        .into(),
+                );
+            }
+        }
+        Some(K::KdeWalletKey) => {
+            lines.push(
+                "[keyring] Sealed secret is the key ksecretd opens the wallet with, not your \
+                 password; a typed password still opens it too (see docs/user/KEYRING.md)."
+                    .into(),
+            );
+        }
+        Some(K::GnomeKeyringToken) => {
+            lines.push(
+                "[keyring] irlume holds a random token for your login keyring. After a completed \
+                 arm, your password alone does not open that keyring; after an arm that ended with \
+                 its re-key not verified, the keyring may still be on your password. Token disarm \
+                 is currently unavailable, so keep its envelope (see docs/user/KEYRING.md)."
+                    .into(),
+            );
+        }
+        None => {
+            lines.push(
+                "[keyring] Could not identify the sealed secret kind: the daemon may predate kind \
+                 reporting, or the envelope could not be parsed."
+                    .into(),
+            );
+        }
+    }
+    lines
+}
+
 /// `irlume keyring <arm|status|forget>`: manage the TPM-sealed login password
 /// that lets a face login unlock the GNOME-keyring / KWallet. Talks to `irlumed`
 /// over the socket (the daemon owns the TPM + the root-only sealed store).
@@ -457,38 +550,18 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
             // something to leave them to discover.
             match daemon_request(&irlume_common::Request::KeyringInfo { user: user.clone() }) {
                 Ok(irlume_common::Response::KeyringInfo {
-                    armed: true, kind, ..
+                    armed: true,
+                    policy,
+                    drifted,
+                    kind,
+                    ..
                 }) => {
-                    use irlume_common::KeyringSecretKind as K;
-                    match kind {
-                        Some(K::LoginPassword) => println!(
-                            "[keyring] '{user}': ARMED \u{2705} (login password). A face or \
-                             fingerprint login releases it so your wallet unlocks."
-                        ),
-                        Some(K::KdeWalletKey) => println!(
-                            "[keyring] '{user}': ARMED \u{2705} (KDE wallet key). The sealed \
-                             secret is the key ksecretd opens the wallet with, not your \
-                             password; a typed password still opens it too."
-                        ),
-                        Some(K::GnomeKeyringToken) => {
-                            println!(
-                                "[keyring] '{user}': ARMED \u{2705} (GNOME keyring token). \
-                                 irlume holds a random secret for your login keyring and \
-                                 releases it on every login."
-                            );
-                            println!(
-                                "[keyring] After a completed arm, your password alone does not \
-                                 open that keyring; after an arm that ended with its re-key not \
-                                 verified, the keyring may still be on your password. Token \
-                                 disarm is currently unavailable, so keep its envelope."
-                            );
-                            print_token_upgrade_notice(&user);
-                        }
-                        // An older daemon does not report the kind.
-                        None => println!(
-                            "[keyring] '{user}': ARMED \u{2705} (this irlumed does not report \
-                             what kind)"
-                        ),
+                    for line in format_armed_keyring_status(&user, policy.as_deref(), drifted, kind)
+                    {
+                        println!("{line}");
+                    }
+                    if kind == Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) {
+                        print_token_upgrade_notice(&user);
                     }
                     std::process::ExitCode::SUCCESS
                 }
@@ -501,7 +574,11 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 Ok(irlume_common::Response::HasPassword(armed)) => {
                     println!(
                         "[keyring] '{user}': keyring unlock is {}",
-                        if armed { "ARMED \u{2705}" } else { "not armed" }
+                        if armed {
+                            "ARMED (kind and PCR drift unverified)"
+                        } else {
+                            "not armed"
+                        }
                     );
                     std::process::ExitCode::SUCCESS
                 }
@@ -602,6 +679,81 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                  \x20          unavailable), with or without --force"
             );
             std::process::ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyring_status_tests {
+    use super::format_armed_keyring_status;
+    use irlume_common::KeyringSecretKind as K;
+
+    #[test]
+    fn keyring_status_surfaces_pcr_drift_and_distinguishes_kind_and_verification() {
+        let kinds = [
+            Some(K::LoginPassword),
+            Some(K::KdeWalletKey),
+            Some(K::GnomeKeyringToken),
+            None,
+        ];
+        for kind in kinds {
+            // 1. Drift detected: must show PCR DRIFT warning, never an
+            // unqualified green checkmark, and give kind-appropriate guidance.
+            let drifted =
+                format_armed_keyring_status("alice", Some("Tier 2"), Some(true), kind).join("\n");
+            assert!(
+                drifted.contains("ARMED") && drifted.contains("PCR DRIFT"),
+                "kind={kind:?}: {drifted}"
+            );
+            assert!(
+                !drifted.contains('\u{2705}'),
+                "drifted status must not print a green check mark (kind={kind:?}): {drifted}"
+            );
+            match kind {
+                Some(K::LoginPassword | K::KdeWalletKey) => {
+                    assert!(
+                        drifted.contains("sudo irlume reseal")
+                            && drifted.contains("docs/user/KEYRING.md"),
+                        "kind={kind:?}: {drifted}"
+                    );
+                }
+                Some(K::GnomeKeyringToken) => {
+                    assert!(
+                        drifted.contains("typed password")
+                            && drifted.contains("does not re-bind token arms")
+                            && drifted.contains("keep the token envelope"),
+                        "{drifted}"
+                    );
+                }
+                None => {
+                    assert!(
+                        drifted.contains("older irlumed or unreadable envelope")
+                            && drifted.contains("do not erase an unidentified envelope")
+                            && !drifted.contains("this irlumed does not report what kind"),
+                        "{drifted}"
+                    );
+                }
+            }
+
+            // 2. Drift checked and clear: checkmark and explicit match notice.
+            let clean =
+                format_armed_keyring_status("alice", Some("Tier 2"), Some(false), kind).join("\n");
+            assert!(
+                clean.contains("ARMED \u{2705}")
+                    && clean.contains("PCRs match seal")
+                    && !clean.contains("PCR DRIFT"),
+                "kind={kind:?}: {clean}"
+            );
+
+            // 3. Drift unverified: no green checkmark, explicitly says unverified.
+            let unverified = format_armed_keyring_status("alice", None, None, kind).join("\n");
+            assert!(
+                unverified.contains("ARMED")
+                    && unverified.contains("PCR drift unverified")
+                    && !unverified.contains("PCR DRIFT")
+                    && !unverified.contains('\u{2705}'),
+                "kind={kind:?}: {unverified}"
+            );
         }
     }
 }

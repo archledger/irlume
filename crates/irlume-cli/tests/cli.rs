@@ -8404,22 +8404,30 @@ fn setup_walks_every_step_noninteractively() {
         "pw\n",
     );
     assert_eq!(code, 0);
-    assert!(out.contains("[1/7] Preflight"), "{out}");
+    assert!(out.contains("[1/6] Preflight"), "{out}");
     // The third-party offer step is REMOVED (ADR-0015: shipped cues are
     // default-on), so setup must neither fetch external weights nor print the
-    // old offer.
+    // old offer or skipped step numbers.
     assert!(!out.contains("[3/7] Anti-spoof model"), "{out}");
     assert!(!out.contains("models enable"), "{out}");
     assert!(
-        out.contains("[2/7]") && out.contains("[4/7]"),
-        "setup must still walk its steps: {out}"
+        out.contains("[2/6]")
+            && out.contains("[3/6]")
+            && out.contains("[4/6] Recovery passphrase (manual step")
+            && !out.contains("Set a recovery passphrase now?"),
+        "setup must number steps cleanly and mark manual follow-ups honestly: {out}"
     );
     assert!(
         out.contains("enrolled 'Face Profile 1' with 6 scans"),
         "{out}"
     );
     assert!(out.contains("armed"), "{out}");
-    assert!(out.contains("[7/7] PAM login wiring"), "{out}");
+    assert!(
+        out.contains("[6/6] PAM login wiring (manual step)"),
+        "{out}"
+    );
+    assert!(out.contains("[manual] Recovery passphrase"), "{out}");
+    assert!(out.contains("irlume login status"), "{out}");
     assert!(out.contains("setup complete"), "{out}");
 }
 

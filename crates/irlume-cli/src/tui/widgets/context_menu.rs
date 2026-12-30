@@ -175,6 +175,18 @@ pub(in crate::tui) fn format_osc52_sequence(text: &str) -> Option<String> {
     Some(format!("\x1b]52;c;{encoded}\x07"))
 }
 
+/// Result of a gated OSC 52 clipboard copy attempt so originating sheets can
+/// surface inline status without relying on toasts hidden behind the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum CopyOutcome {
+    /// OSC 52 sequence was written to the terminal (clipboard contents cannot be verified).
+    SentToClipboard,
+    /// OSC 52 was unavailable; safe text was echoed into Session Activity as fallback.
+    FallbackLogged,
+    /// OSC 52 was unavailable and raw text was intentionally not echoed.
+    Unavailable,
+}
+
 /// Attempt to copy `text` via OSC 52 if the current terminal environment and
 /// interactive TTY support it cleanly. Returns the emitted OSC 52 sequence on
 /// success (so test harnesses can record it without duplicating formatting),

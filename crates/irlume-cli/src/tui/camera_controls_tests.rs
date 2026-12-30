@@ -3166,3 +3166,529 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
         "non-Daemon settings_origin must not preserve stale file_value on overridden EnforceBiopolicy"
     );
 }
+
+#[test]
+fn pr4_preferences_compact_backend_reveal_and_offscreen_space_guard() {
+    use irlume_common::settings::SettingKey;
+
+    let _guard = dead_socket();
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+
+    // VM-VIS-001: At 80x24 and 90x24, Preferences shows compact backend summary
+    // AND immediately displays actionable settings above the fold on entry.
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let frame = draw_text_at(&app, w, h);
+        assert!(
+            frame.contains("Inference backend") && frame.contains("Face Sensor Policy"),
+            "{w}x{h} Preferences must show backend summary and first actionable setting on entry:\n{frame}"
+        );
+    }
+
+    // TUI-BUG-009: Select the bottom row (`ModelCache`), navigate away and return,
+    // resize from 160x45 to 80x24, and toggle Activity: selected row is revealed.
+    let keys = app.settings_section_keys();
+    let mc_idx = keys
+        .iter()
+        .position(|&k| k == SettingKey::ModelCache)
+        .expect("ModelCache present");
+    app.settings_sel = mc_idx;
+    let _ = draw_text_at(&app, 160, 45);
+    app.enter_screen(SC_REPAIR);
+    app.enter_screen(SC_SETTINGS);
+    let returned = draw_text_at(&app, 80, 24);
+    assert!(
+        returned.contains("Model Cache"),
+        "returning to Preferences at 80x24 must reveal selected Model Cache:\n{returned}"
+    );
+
+    // Resize from 160x45 to 80x24 reveals selected bottom row automatically.
+    let _ = draw_text_at(&app, 160, 45);
+    let shrunk = draw_text_at(&app, 80, 24);
+    assert!(
+        shrunk.contains("Model Cache"),
+        "shrinking Preferences from 160x45 to 80x24 must reveal selected Model Cache:\n{shrunk}"
+    );
+
+    // Manual scroll away from selected row stays respected on ordinary refresh,
+    // and Space while offscreen reveals the row first without opening Confirm.
+    let (_, bounds, _, max) = app.page_view.get();
+    assert!(max > 0);
+    app.page_view.set((SC_SETTINGS, bounds, 0, max));
+    app.settings_reveal.set(false);
+    let scrolled_top = draw_text_at(&app, 80, 24);
+    assert!(
+        !scrolled_top.contains("Model Cache"),
+        "manual scroll to top must stay at top on ordinary redraw:\n{scrolled_top}"
+    );
+    app.confirm = None;
+    app.on_key(KeyCode::Char(' '));
+    assert!(
+        app.confirm.is_none(),
+        "Space while selected row is offscreen must reveal first, never propose toggle blindly"
+    );
+    let revealed = draw_text_at(&app, 80, 24);
+    assert!(
+        revealed.contains("Model Cache"),
+        "first Space must reveal the offscreen selected row:\n{revealed}"
+    );
+    // Second Space now that the row is visible opens the confirmation dialog.
+    app.on_key(KeyCode::Char(' '));
+    assert!(
+        app.confirm.is_some(),
+        "second Space on visible selected row must open confirmation modal"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_settings_filter_clear_and_tab_switch_preserve_selected_setting_key() {
+    use irlume_common::settings::SettingKey;
+
+    let _guard = dead_socket();
+    // 1. Preferences: select ModelCache (`G`), filter "cache", clear via Esc,
+    //    Click::ClearFilter, Backspace, zero-match "cachez" -> Backspace/Esc, and tab switch.
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+    app.on_key(KeyCode::Char('G'));
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+
+    // Filter "cache" -> Esc clears filter and preserves ModelCache.
+    app.open_filter_bar();
+    for ch in "cache".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+    app.on_key(KeyCode::Esc);
+    assert!(app.active_filter_query().is_none());
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::ModelCache),
+        "Esc clearing Preferences filter must preserve ModelCache instead of jumping to index 0"
+    );
+
+    // Filter "cache" -> Click::ClearFilter preserves ModelCache.
+    app.open_filter_bar();
+    for ch in "cache".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    app.clear_filter_bar();
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::ModelCache),
+        "ClearFilter must preserve ModelCache"
+    );
+
+    // Filter "cachez" (0 matches) -> Backspace back to "cache" -> Esc preserves ModelCache.
+    app.open_filter_bar();
+    for ch in "cachez".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    assert!(app.settings_section_keys().is_empty());
+    app.on_key(KeyCode::Backspace);
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+    app.on_key(KeyCode::Esc);
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+
+    // Tab switch All -> PerformanceCache -> All preserves ModelCache.
+    app.on_key(KeyCode::Char('f'));
+    app.on_key(KeyCode::Char('f'));
+    assert_eq!(app.settings_tab, SettingsControlsTab::PerformanceCache);
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::ModelCache),
+        "switching to Performance & Cache tab must keep ModelCache selected"
+    );
+    app.on_key(KeyCode::Char('f'));
+    assert_eq!(app.settings_tab, SettingsControlsTab::All);
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+
+    // 2. Camera Controls: select IgnoreLidState (`G`), filter "lid", Esc preserves it.
+    app.enter_screen(SC_CAMERA_CONTROLS);
+    app.on_key(KeyCode::Char('G'));
+    let last_cam_key = app.selected_setting_key().expect("last camera control key");
+    app.open_filter_bar();
+    for ch in last_cam_key.as_str().chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    assert_eq!(app.selected_setting_key(), Some(last_cam_key));
+    app.on_key(KeyCode::Esc);
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(last_cam_key),
+        "clearing Camera Controls filter must preserve selected SettingKey"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_preferences_filter_badge_counts_visible_backend_matches() {
+    let _guard = dead_socket();
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+
+    // Search "litert" on All: backend matches, 0/7 settings -> "Backend + 0/7 settings".
+    app.open_filter_bar();
+    for ch in "litert".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let litert_all = draw_text_at(&app, 80, 24);
+    assert!(
+        litert_all.contains("Backend + 0/7 settings"),
+        "searching 'litert' on Preferences All must count visible backend match:\n{litert_all}"
+    );
+    assert!(litert_all.contains("Inference backend"), "{litert_all}");
+
+    // Search "onnx" on PerformanceCache tab: matches BOTH backend AND Prepacked ONNX Model Cache!
+    app.clear_filter_bar();
+    app.settings_tab = SettingsControlsTab::PerformanceCache;
+    app.open_filter_bar();
+    for ch in "onnx".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let onnx_perf = draw_text_at(&app, 80, 24);
+    assert!(
+        onnx_perf.contains("Backend + 1/2 settings"),
+        "searching 'onnx' on Performance & Cache tab must count backend + 1/2 settings:\n{onnx_perf}"
+    );
+
+    // Search "litert" on PerformanceCache tab: matches backend + 0/2 settings.
+    app.clear_filter_bar();
+    app.open_filter_bar();
+    for ch in "litert".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let litert_perf = draw_text_at(&app, 80, 24);
+    assert!(
+        litert_perf.contains("Backend + 0/2 settings"),
+        "searching 'litert' on Performance & Cache tab must count backend + 0/2 settings:\n{litert_perf}"
+    );
+
+    // On GeneralSecurity tab, backend section is hidden, so "litert" shows plain 0/N without "Backend +".
+    app.clear_filter_bar();
+    app.settings_tab = SettingsControlsTab::GeneralSecurity;
+    app.open_filter_bar();
+    for ch in "litert".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let litert_sec = draw_text_at(&app, 80, 24);
+    assert!(
+        !litert_sec.contains("Backend +"),
+        "General & Security tab hides backend section so badge must not claim Backend match:\n{litert_sec}"
+    );
+
+    // Search "cache" on All: matches setting without backend -> plain 1/7.
+    app.clear_filter_bar();
+    app.settings_tab = SettingsControlsTab::All;
+    app.open_filter_bar();
+    for ch in "cache".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let cache_all = draw_text_at(&app, 80, 24);
+    assert!(
+        cache_all.contains("1/7") && !cache_all.contains("Backend +"),
+        "searching 'cache' should report plain 1/7:\n{cache_all}"
+    );
+
+    // Zero matches ("zzzz") reports 0/7 without "Backend +".
+    app.clear_filter_bar();
+    app.open_filter_bar();
+    for ch in "zzzz".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let zero_all = draw_text_at(&app, 80, 24);
+    assert!(
+        zero_all.contains("0/7") && !zero_all.contains("Backend +"),
+        "zero-match query must report plain 0/7:\n{zero_all}"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_settings_right_click_clears_f6_and_filter_editing() {
+    use irlume_common::settings::SettingKey;
+
+    let _guard = dead_socket();
+    for (screen, query, expected_key) in [
+        (SC_SETTINGS, "cache", SettingKey::ModelCache),
+        (SC_CAMERA_CONTROLS, "blc", SettingKey::RgbBlc),
+    ] {
+        let mut app = camera_controls_app();
+        app.enter_screen(screen);
+        app.on_key(KeyCode::F(6));
+        assert!(app.action_focus.is_some());
+        app.open_filter_bar();
+        for ch in query.chars() {
+            app.on_key(KeyCode::Char(ch));
+        }
+        assert!(app.filter_bar_editing());
+
+        let area = Rect::new(0, 0, 120, 34);
+        let _ = draw_text_at(&app, area.width, area.height);
+        let (row_rect, _, _) = app
+            .setting_row_hits
+            .borrow()
+            .iter()
+            .copied()
+            .find(|(_, k, _)| *k == expected_key)
+            .expect("filtered setting row hitbox");
+
+        app.on_right_click(row_rect.x + 2, row_rect.y, area);
+        assert_eq!(app.context_menu.map(|m| m.key), Some(expected_key));
+        assert!(
+            app.action_focus.is_none(),
+            "right-clicking setting row must clear F6 action focus"
+        );
+        assert!(
+            !app.filter_bar_editing(),
+            "right-clicking setting row must end filter editing"
+        );
+        assert_eq!(
+            app.active_filter_query(),
+            Some(query),
+            "right-clicking setting row must preserve the active filter query"
+        );
+
+        // Esc dismisses menu and returns keyboard control cleanly to the clicked row.
+        app.on_key(KeyCode::Esc);
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.selected_setting_key(), Some(expected_key));
+        drain_loads(&mut app);
+        wait_live_done(&mut app);
+    }
+}
+
+#[test]
+fn pr4_preferences_sensor_policy_and_readiness_labels_match_everywhere() {
+    let _guard = dead_socket();
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+
+    let frame = draw_text_at(&app, 140, 56);
+    assert!(
+        frame.contains("[o] Sensor Policy") && frame.contains("[c] Readiness"),
+        "Preferences buttons must use unified Sensor Policy / Readiness labels:\n{frame}"
+    );
+    assert!(
+        !frame.contains("[o] IR-only") && !frame.contains("[c] Policy checks"),
+        "Preferences buttons must not retain mismatched IR-only / Policy checks wording:\n{frame}"
+    );
+
+    let actions = app.screen_actions();
+    assert!(actions.iter().any(|(k, l)| *k == "o" && l.contains("Sensor Policy")));
+    assert!(actions.iter().any(|(k, l)| *k == "c" && l.contains("Readiness")));
+
+    let help = app.help_body();
+    assert!(
+        help.contains("Sensor Policy") && help.contains("Readiness") && !help.contains("IR-only"),
+        "Preferences Help must match unified Sensor Policy / Readiness labels:\n{help}"
+    );
+
+    // F6 focus caption uses the same label.
+    app.on_key(KeyCode::F(6));
+    let f6_frame = draw_text_at(&app, 140, 38);
+    assert!(
+        f6_frame.contains("Sensor Policy"),
+        "F6 focus caption on Preferences must match Sensor Policy:\n{f6_frame}"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_context_menus_render_and_click_corner_close_at_all_edges() {
+    use irlume_common::settings::SettingKey;
+
+    let _guard = dead_socket();
+    let area = Rect::new(0, 0, 100, 30);
+    let edges = [(0u16, 0u16), (99, 0), (0, 29), (99, 29)];
+
+    for (ax, ay) in edges {
+        // 1. Settings context menu at all four edges.
+        let mut app = camera_controls_app();
+        app.screen = SC_CAMERA_CONTROLS;
+        app.context_menu = Some(ContextMenuState {
+            key: SettingKey::RgbBlc,
+            anchor_x: ax,
+            anchor_y: ay,
+            selected: 0,
+        });
+        let text = draw_text_at(&app, area.width, area.height);
+        assert!(
+            text.contains("[×]"),
+            "settings context menu at ({ax},{ay}) must render [×]:\n{text}"
+        );
+        let close_rect = target_rect(&app, |c| matches!(c, Click::DialogKey(KeyCode::Esc)))
+            .expect("settings context menu must register corner [×] close hitbox");
+        app.on_click(close_rect.x + 1, close_rect.y, area);
+        assert!(
+            app.context_menu.is_none(),
+            "clicking [×] on settings context menu at ({ax},{ay}) must dismiss it"
+        );
+
+        // 2. Page context menu at all four edges.
+        app.page_context_menu = Some(PageContextMenu {
+            title: "Alice".into(),
+            anchor_x: ax,
+            anchor_y: ay,
+            selected: 0,
+            items: vec![PageContextMenuItem::key("Rename", "n", 'n')],
+        });
+        let ptext = draw_text_at(&app, area.width, area.height);
+        assert!(
+            ptext.contains("[×]"),
+            "page context menu at ({ax},{ay}) must render [×]:\n{ptext}"
+        );
+        let pclose = target_rect(&app, |c| matches!(c, Click::DialogKey(KeyCode::Esc)))
+            .expect("page context menu must register corner [×] close hitbox");
+        app.on_click(pclose.x + 1, pclose.y, area);
+        assert!(
+            app.page_context_menu.is_none(),
+            "clicking [×] on page context menu at ({ax},{ay}) must dismiss it"
+        );
+        drain_loads(&mut app);
+    }
+}
+
+#[test]
+fn pr4_review_filter_anchor_preserves_surviving_selection_and_primary_row_space_guard() {
+    use irlume_common::settings::SettingKey;
+
+    let _guard = dead_socket();
+
+    // 1. Repro: start on FaceSensorPolicy (row 0), type /cache -> Enter -> Esc.
+    //    Clearing the filter MUST keep ModelCache selected instead of snapping
+    //    back to stale FaceSensorPolicy!
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::FaceSensorPolicy)
+    );
+    app.open_filter_bar();
+    for ch in "cache".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    assert_eq!(app.selected_setting_key(), Some(SettingKey::ModelCache));
+    app.on_key(KeyCode::Enter);
+    assert!(!app.filter_bar_editing());
+    app.on_key(KeyCode::Esc);
+    assert!(app.active_filter_query().is_none());
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::ModelCache),
+        "/cache -> Enter -> Esc must keep ModelCache selected"
+    );
+
+    // 2. Repro: filter "m" -> right-click ModelCache -> Esc (menu) -> Esc (filter)
+    //    must keep ModelCache selected.
+    app.enter_screen(SC_SETTINGS);
+    app.settings_sel = 0;
+    app.open_filter_bar();
+    app.on_key(KeyCode::Char('m'));
+    let area = Rect::new(0, 0, 120, 34);
+    let _ = draw_text_at(&app, area.width, area.height);
+    let (mc_rect, _, _) = app
+        .setting_row_hits
+        .borrow()
+        .iter()
+        .copied()
+        .find(|(_, k, _)| *k == SettingKey::ModelCache)
+        .expect("ModelCache hitbox while filtering 'm'");
+    app.on_right_click(mc_rect.x + 2, mc_rect.y, area);
+    assert_eq!(app.context_menu.map(|m| m.key), Some(SettingKey::ModelCache));
+    assert!(app.settings_filter_anchor.is_none());
+    app.on_key(KeyCode::Esc); // close context menu
+    assert!(app.context_menu.is_none());
+    app.on_key(KeyCode::Esc); // clear filter
+    assert!(app.active_filter_query().is_none());
+    assert_eq!(
+        app.selected_setting_key(),
+        Some(SettingKey::ModelCache),
+        "right-click ModelCache under filter 'm' -> Esc -> Esc must stay on ModelCache"
+    );
+
+    // 3. Repro: Enter closing an empty filter bar clears settings_filter_anchor,
+    //    and CameraControls scrollbar drag clears settings_filter_anchor.
+    app.open_filter_bar();
+    app.settings_filter_anchor = Some(views::settings_controls::SettingRowId::Key(
+        SettingKey::FaceSensorPolicy,
+    ));
+    app.on_key(KeyCode::Enter);
+    assert!(app.filter_bar.is_none());
+    assert!(app.settings_filter_anchor.is_none());
+
+    app.enter_screen(SC_CAMERA_CONTROLS);
+    app.settings_filter_anchor = Some(views::settings_controls::SettingRowId::Key(
+        SettingKey::RgbBlc,
+    ));
+    let cam_area = Rect::new(0, 0, 80, 24);
+    let _ = draw_text_at(&app, cam_area.width, cam_area.height);
+    let drag_track = app
+        .drag_regions
+        .borrow()
+        .iter()
+        .copied()
+        .find(|(_, t)| {
+            matches!(
+                t,
+                DragTarget::PageScrollbar {
+                    kind: ScrollbarKind::CameraControls,
+                    ..
+                }
+            )
+        });
+    let (track, _) = drag_track.expect("CameraControls scrollbar track at 80x24");
+    app.on_mouse_down(track.x, track.bottom().saturating_sub(1), cam_area);
+    app.on_mouse_up(track.x, track.bottom().saturating_sub(1), cam_area);
+    assert!(
+        app.settings_filter_anchor.is_none(),
+        "CameraControls scrollbar drag must clear settings_filter_anchor"
+    );
+
+    // 4. 1-row offscreen seam: scroll Preferences so line 1 (label + pill) of
+    //    FaceSensorPolicy is scrolled offscreen while its line 2 description is
+    //    still on screen; pressing Space must reveal rather than proposing toggle.
+    app.enter_screen(SC_SETTINGS);
+    app.settings_sel = 0;
+    app.settings_reveal.set(false);
+    let s_area = Rect::new(0, 0, 80, 24);
+    let _ = draw_text_at(&app, s_area.width, s_area.height);
+    let (sc, bounds, _, max) = app.page_view.get();
+    assert_eq!(sc, SC_SETTINGS);
+    assert!(max > 0);
+    // Walk scroll from 0..=max to find the exact 1-row seam where line 2 of
+    // FaceSensorPolicy is still in `setting_row_hits` while its primary line is offscreen.
+    let mut tested_seam = false;
+    for offset in 1..=max {
+        app.page_view.set((SC_SETTINGS, bounds, offset, max));
+        app.settings_reveal.set(false);
+        let _ = draw_text_at(&app, s_area.width, s_area.height);
+        let has_hit = app
+            .setting_row_hits
+            .borrow()
+            .iter()
+            .any(|(_, k, _)| *k == SettingKey::FaceSensorPolicy);
+        let primary_vis = app.settings_selected_primary_visible.get();
+        if has_hit && !primary_vis {
+            tested_seam = true;
+            app.confirm = None;
+            app.on_key(KeyCode::Char(' '));
+            assert!(
+                app.confirm.is_none(),
+                "Space when only description line is visible (primary line offscreen) must reveal first"
+            );
+            assert!(app.settings_reveal.get());
+            break;
+        }
+    }
+    assert!(
+        tested_seam,
+        "expected to hit the 1-row offscreen primary-line seam while scrolling Preferences at 80x24"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

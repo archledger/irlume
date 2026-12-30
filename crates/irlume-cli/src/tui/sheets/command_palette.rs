@@ -37,13 +37,25 @@ impl PaletteCategory {
     }
 }
 
+/// Page-scoped or global shortcut metadata displayed in the Command Palette
+/// preview only when that shortcut applies in the current view/capability set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum PaletteShortcut {
+    Global(&'static str),
+    Screen {
+        screen: usize,
+        key: &'static str,
+        advanced_only: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::tui) struct PaletteItem {
     pub category: PaletteCategory,
     pub title: String,
     pub keywords: String,
     pub preview: String,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<PaletteShortcut>,
     pub badge: Option<&'static str>,
     pub action: PaletteAction,
 }
@@ -175,7 +187,11 @@ impl App {
             keywords: "doctor diagnostics health checks platform repair".into(),
             preview: "Run full read-only platform diagnostics in an interactive filterable sheet."
                 .into(),
-            shortcut: Some("d"),
+            shortcut: Some(PaletteShortcut::Screen {
+                screen: SC_REPAIR,
+                key: "d",
+                advanced_only: true,
+            }),
             badge: Some("in-TUI"),
             action: PaletteAction::OpenDoctorSheet,
         });
@@ -185,7 +201,11 @@ impl App {
             keywords: "logs journalctl watch stream debug pam keyring".into(),
             preview: "Stream live irlume/PAM/keyring journal entries with level and text filters."
                 .into(),
-            shortcut: Some("w"),
+            shortcut: Some(PaletteShortcut::Screen {
+                screen: SC_REPAIR,
+                key: "w",
+                advanced_only: true,
+            }),
             badge: Some("in-TUI"),
             action: PaletteAction::OpenLogsDrawer,
         });
@@ -196,7 +216,11 @@ impl App {
             preview:
                 "Write a camera-free share-safe support report and preview it in-TUI (asks first)."
                     .into(),
-            shortcut: Some("s"),
+            shortcut: Some(PaletteShortcut::Screen {
+                screen: SC_REPAIR,
+                key: "s",
+                advanced_only: false,
+            }),
             badge: Some("in-TUI"),
             action: PaletteAction::OpenSupportReportSheet,
         });
@@ -207,7 +231,11 @@ impl App {
                 keywords: "auth test verify policy coaching viewfinder".into(),
                 preview: "Open the live verification coaching overlay honoring your login sensor policy (asks first)."
                     .into(),
-                shortcut: Some("t"),
+                shortcut: Some(PaletteShortcut::Screen {
+                    screen: SC_PROFILES,
+                    key: "t",
+                    advanced_only: false,
+                }),
                 badge: Some("camera"),
                 action: PaletteAction::OpenAuthTestSheet,
             });
@@ -217,7 +245,11 @@ impl App {
                 keywords: "camera diagnostics fps format skew warmup v4l2 controls".into(),
                 preview: "Measure negotiated RGB/IR format, delivered FPS, warmup, skew, and RGB controls (asks first)."
                     .into(),
-                shortcut: Some("d"),
+                shortcut: Some(PaletteShortcut::Screen {
+                    screen: SC_CAMERAS,
+                    key: "d",
+                    advanced_only: true,
+                }),
                 badge: Some("camera"),
                 action: PaletteAction::OpenCameraDiagSheet,
             });
@@ -229,7 +261,11 @@ impl App {
                 keywords: "inspect v4l2 rgb controls probe camera diagnostics".into(),
                 preview: "Probe live RGB V4L2 control values via camera diagnostics (asks first; restores on close)."
                     .into(),
-                shortcut: Some("p"),
+                shortcut: Some(PaletteShortcut::Screen {
+                    screen: SC_CAMERA_CONTROLS,
+                    key: "p",
+                    advanced_only: true,
+                }),
                 badge: Some("camera"),
                 action: PaletteAction::InspectV4l2,
             });
@@ -296,7 +332,7 @@ impl App {
             keywords: "refresh reload status poll daemon".into(),
             preview: "Trigger a fresh non-blocking read of daemon status, profiles, and checks."
                 .into(),
-            shortcut: Some("r"),
+            shortcut: Some(PaletteShortcut::Global("r")),
             badge: Some("in-TUI"),
             action: PaletteAction::RefreshStatus,
         });
@@ -438,6 +474,233 @@ impl App {
         self.palette_recent.truncate(4);
     }
 
+    /// Format a page-scoped shortcut hint (e.g. `Diagnostics: d`, `Cameras: d`)
+    /// only when that shortcut is active for the current visibility and mode.
+    pub(in crate::tui) fn palette_shortcut_hint(&self, sc: PaletteShortcut) -> Option<String> {
+        match sc {
+            PaletteShortcut::Global(key) => Some(format!("Global: {key}")),
+            PaletteShortcut::Screen {
+                screen,
+                key,
+                advanced_only,
+            } => {
+                if advanced_only && !self.advanced {
+                    return None;
+                }
+                if !self.visible.contains(&screen) {
+                    return None;
+                }
+                Some(format!("{}: {key}", self.screen_title(screen)))
+            }
+        }
+    }
+
+    /// Resolve effective selection index for `pal` against `matches`, preferring
+    /// `pal.selected_action` when present so hardware capability changes keep
+    /// the highlighted command anchored.
+    fn resolve_palette_selected(pal: &CommandPaletteState, matches: &[PaletteMatch]) -> usize {
+        if matches.is_empty() {
+            return 0;
+        }
+        if let Some(target) = pal.selected_action {
+            if let Some(pos) = matches.iter().position(|m| m.item.action == target) {
+                return pos;
+            }
+        }
+        pal.selected.min(matches.len().saturating_sub(1))
+    }
+
+    /// Reconcile `self.palette`'s stored selection against the current catalog
+    /// by stable `PaletteAction`, clamping `selected` when the catalog shrinks
+    /// and surfacing a visible fallback notice when the tracked item vanished.
+    /// Returns `true` when the previously tracked action is no longer present.
+    pub(in crate::tui) fn reconcile_palette_selection(&mut self) -> bool {
+        let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else {
+            return false;
+        };
+        let (matches, _) = self.palette_matches(&query);
+        let Some(pal) = self.palette.as_mut() else {
+            return false;
+        };
+        if matches.is_empty() {
+            let vanished = pal.selected_action.is_some();
+            pal.selected = 0;
+            self.palette_scroll.set(0);
+            if vanished {
+                pal.vanished_notice =
+                    Some("Previous command became unavailable; no matching command.".into());
+            }
+            return vanished;
+        }
+        let max_idx = matches.len().saturating_sub(1);
+        if let Some(target) = pal.selected_action {
+            if let Some(pos) = matches.iter().position(|m| m.item.action == target) {
+                pal.selected = pos;
+                pal.vanished_notice = None;
+                false
+            } else {
+                // Keep `selected_action` pointing at the vanished action until
+                // the user explicitly moves or presses Enter once, so Enter
+                // never silently executes a substituted fallback command.
+                pal.selected = pal.selected.min(max_idx);
+                pal.vanished_notice = Some(
+                    "Previous command became unavailable; press Enter again to run nearest match."
+                        .into(),
+                );
+                true
+            }
+        } else {
+            pal.selected = pal.selected.min(max_idx);
+            pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+            false
+        }
+    }
+
+    /// Handle keyboard input while `Ctrl+K` Command Palette is active.
+    pub(in crate::tui) fn handle_palette_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        match code {
+            KeyCode::Esc if !ctrl && !alt => self.palette = None,
+            KeyCode::Up if !ctrl && !alt => {
+                self.reconcile_palette_selection();
+                let query = self
+                    .palette
+                    .as_ref()
+                    .map(|p| p.query.clone())
+                    .unwrap_or_default();
+                let (matches, _) = self.palette_matches(&query);
+                if let Some(pal) = self.palette.as_mut() {
+                    pal.selected = pal.selected.saturating_sub(1);
+                    pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+                    pal.vanished_notice = None;
+                }
+            }
+            KeyCode::Down if !ctrl && !alt => {
+                self.reconcile_palette_selection();
+                let query = self
+                    .palette
+                    .as_ref()
+                    .map(|p| p.query.clone())
+                    .unwrap_or_default();
+                let (matches, _) = self.palette_matches(&query);
+                if let Some(pal) = self.palette.as_mut() {
+                    pal.selected = (pal.selected + 1).min(matches.len().saturating_sub(1));
+                    pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+                    pal.vanished_notice = None;
+                }
+            }
+            KeyCode::PageUp if !ctrl && !alt => {
+                self.reconcile_palette_selection();
+                let step = self.palette_page_h.get().max(1);
+                let query = self
+                    .palette
+                    .as_ref()
+                    .map(|p| p.query.clone())
+                    .unwrap_or_default();
+                let (matches, _) = self.palette_matches(&query);
+                if let Some(pal) = self.palette.as_mut() {
+                    pal.selected = pal.selected.saturating_sub(step);
+                    pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+                    pal.vanished_notice = None;
+                }
+            }
+            KeyCode::PageDown if !ctrl && !alt => {
+                self.reconcile_palette_selection();
+                let step = self.palette_page_h.get().max(1);
+                let query = self
+                    .palette
+                    .as_ref()
+                    .map(|p| p.query.clone())
+                    .unwrap_or_default();
+                let (matches, _) = self.palette_matches(&query);
+                if let Some(pal) = self.palette.as_mut() {
+                    pal.selected = pal
+                        .selected
+                        .saturating_add(step)
+                        .min(matches.len().saturating_sub(1));
+                    pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+                    pal.vanished_notice = None;
+                }
+            }
+            KeyCode::Enter if !ctrl && !alt => {
+                if self.reconcile_palette_selection() {
+                    // Acknowledge the substituted fallback row without executing
+                    // it so a second explicit Enter (or navigation) confirms it.
+                    let query = self
+                        .palette
+                        .as_ref()
+                        .map(|p| p.query.clone())
+                        .unwrap_or_default();
+                    let (matches, _) = self.palette_matches(&query);
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected_action = matches.get(pal.selected).map(|m| m.item.action);
+                    }
+                    return;
+                }
+                let chosen = self.palette.as_ref().and_then(|p| {
+                    let (matches, _) = self.palette_matches(&p.query);
+                    let idx = Self::resolve_palette_selected(p, &matches);
+                    matches.get(idx).map(|m| m.item.action)
+                });
+                if let Some(action) = chosen {
+                    self.execute_palette_action(action);
+                }
+            }
+            _ => {
+                let mut changed = false;
+                if let Some(pal) = self.palette.as_mut() {
+                    let mut cursor = self.palette_cursor.get();
+                    let outcome = cursor.handle_key(&mut pal.query, code, modifiers, 128);
+                    self.palette_cursor.set(cursor);
+                    if outcome == widgets::text_input::EditOutcome::Changed {
+                        pal.selected = 0;
+                        pal.vanished_notice = None;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let query = self
+                        .palette
+                        .as_ref()
+                        .map(|p| p.query.clone())
+                        .unwrap_or_default();
+                    let (matches, _) = self.palette_matches(&query);
+                    if let Some(pal) = self.palette.as_mut() {
+                        pal.selected_action = matches.first().map(|m| m.item.action);
+                    }
+                    self.palette_scroll.set(0);
+                }
+            }
+        }
+    }
+
+    /// Handle bracketed paste while `Ctrl+K` Command Palette is active.
+    pub(in crate::tui) fn paste_palette(&mut self, text: &str) {
+        let mut changed = false;
+        if let Some(pal) = self.palette.as_mut() {
+            let mut cursor = self.palette_cursor.get();
+            if cursor.paste(&mut pal.query, text, 128) {
+                pal.selected = 0;
+                pal.vanished_notice = None;
+                changed = true;
+            }
+            self.palette_cursor.set(cursor);
+        }
+        if changed {
+            let query = self
+                .palette
+                .as_ref()
+                .map(|p| p.query.clone())
+                .unwrap_or_default();
+            let (matches, _) = self.palette_matches(&query);
+            if let Some(pal) = self.palette.as_mut() {
+                pal.selected_action = matches.first().map(|m| m.item.action);
+            }
+            self.palette_scroll.set(0);
+        }
+    }
+
     /// Scroll Command Palette display rows to `pos` (from scrollbar click/drag)
     /// and clamp `pal.selected` into the newly visible viewport so the next
     /// draw never snaps the scrollbar back to the old selection.
@@ -479,6 +742,8 @@ impl App {
             });
         if let (Some(pal), Some(sel)) = (self.palette.as_mut(), visible_item) {
             pal.selected = sel;
+            pal.selected_action = matches.get(sel).map(|m| m.item.action);
+            pal.vanished_notice = None;
         }
     }
 
@@ -582,6 +847,7 @@ impl App {
                     kind: TextFieldKind::Palette,
                     origin_x: field_rect.x,
                     scroll_cols: rendered.scroll_cols,
+                    painted_caret_col: Some(rendered.caret_col),
                 },
             );
         }
@@ -598,7 +864,7 @@ impl App {
                 list_area,
             );
         } else {
-            let selected = pal.selected.min(matches.len().saturating_sub(1));
+            let selected = Self::resolve_palette_selected(pal, &matches);
             let sel_disp = item_to_display.get(selected).copied().unwrap_or(0);
             let max_off = rows.len().saturating_sub(list_h);
             let mut offset = self.palette_scroll.get().min(max_off);
@@ -643,16 +909,11 @@ impl App {
                         } else {
                             "  "
                         };
-                        let mut right_tag = String::new();
-                        if let Some(badge) = m.item.badge {
-                            right_tag.push_str(&format!("[{badge}]"));
-                        }
-                        if let Some(sc) = m.item.shortcut {
-                            if !right_tag.is_empty() {
-                                right_tag.push(' ');
-                            }
-                            right_tag.push_str(&format!("({sc})"));
-                        }
+                        let right_tag = m
+                            .item
+                            .badge
+                            .map(|badge| format!("[{badge}]"))
+                            .unwrap_or_default();
                         let right_w = Line::raw(right_tag.as_str()).width();
                         let title_budget = text_w
                             .saturating_sub(2)
@@ -734,7 +995,8 @@ impl App {
                 }
             }
 
-            // 2-line wrapped preview footer for the selected item.
+            // 2-line wrapped preview footer for the selected item, including
+            // any applicable page-scoped shortcut hint (e.g. `Diagnostics: d`).
             if show_preview {
                 let sel_item = &matches[selected].item;
                 let sep = Block::new()
@@ -742,12 +1004,25 @@ impl App {
                     .border_style(theme.muted_style());
                 let p_inner = sep.inner(preview_area);
                 f.render_widget(sep, preview_area);
+                let mut preview_spans: Vec<Span<'static>> = Vec::new();
+                if let Some(notice) = &pal.vanished_notice {
+                    preview_spans.push(Span::styled(
+                        format!("{notice} "),
+                        Style::new().fg(theme.warn),
+                    ));
+                }
+                preview_spans.push(Span::styled(sel_item.preview.clone(), theme.muted_style()));
+                if let Some(sc_hint) = sel_item
+                    .shortcut
+                    .and_then(|sc| self.palette_shortcut_hint(sc))
+                {
+                    preview_spans.push(Span::styled(
+                        format!("  [{sc_hint}]"),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ));
+                }
                 f.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        sel_item.preview.clone(),
-                        theme.muted_style(),
-                    )))
-                    .wrap(Wrap { trim: true }),
+                    Paragraph::new(Line::from(preview_spans)).wrap(Wrap { trim: true }),
                     p_inner,
                 );
             }

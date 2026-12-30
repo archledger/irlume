@@ -367,6 +367,96 @@ pub(super) fn block(
     }
 }
 
+/// Fit Overview attempt banner lines to `width` terminal cells without losing
+/// the plain-word outcome/cause at narrow sidebar widths (e.g. `90x24` with 62
+/// inner cells). Returns `(line, is_primary)` tuples:
+/// - If line 0 already fits `width`, keep it unchanged.
+/// - Otherwise first drop the redundant `"Last "` prefix (e.g. `"  Last login"`
+///   -> `"  Login"`).
+/// - If it still exceeds `width`, place the outcome/cause (`refused: ...`,
+///   `did not complete: ...`, or `granted`) on its own word-wrapped primary
+///   line(s) so every cause in [`cause_phrase`] stays complete.
+pub(super) fn fit_banner_lines(lines: Vec<String>, width: usize) -> Vec<(String, bool)> {
+    let mut out = Vec::with_capacity(lines.len().saturating_add(1));
+    let mut iter = lines.into_iter();
+    if let Some(first) = iter.next() {
+        if cells(&first) <= width || width < 16 {
+            out.push((first, true));
+        } else {
+            let shortened = shorten_last_prefix(&first);
+            if cells(&shortened) <= width {
+                out.push((shortened, true));
+            } else if let Some((head, result)) = split_attempt_result(&shortened) {
+                out.push((head.to_string(), true));
+                for wrapped in wrap_indented(result, "    ", width) {
+                    out.push((wrapped, true));
+                }
+            } else {
+                out.push((shortened, true));
+            }
+        }
+    }
+    for extra in iter {
+        out.push((extra, false));
+    }
+    out
+}
+
+fn shorten_last_prefix(line: &str) -> String {
+    const PREFIXES: [(&str, &str); 6] = [
+        ("  Last recognition test", "  Recognition test"),
+        ("  Last authentication", "  Authentication"),
+        ("  Last admin prompt", "  Admin prompt"),
+        ("  Last app sign-in", "  App sign-in"),
+        ("  Last unlock", "  Unlock"),
+        ("  Last login", "  Login"),
+    ];
+    for (long, short) in PREFIXES {
+        if let Some(rest) = line.strip_prefix(long) {
+            return format!("{short}{rest}");
+        }
+    }
+    line.to_string()
+}
+
+fn split_attempt_result(line: &str) -> Option<(&str, &str)> {
+    for marker in [" · refused:", " · did not complete:", " · granted"] {
+        if let Some(pos) = line.find(marker) {
+            let head = &line[..pos];
+            let result = &line[pos + " · ".len()..];
+            return Some((head, result));
+        }
+    }
+    None
+}
+
+fn wrap_indented(text: &str, indent: &str, width: usize) -> Vec<String> {
+    let indent_w = cells(indent);
+    let avail = width.saturating_sub(indent_w).max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for word in text.split_whitespace() {
+        let ww = cells(word);
+        if cur.is_empty() {
+            cur.push_str(word);
+            cur_w = ww;
+        } else if cur_w + 1 + ww <= avail {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_w += 1 + ww;
+        } else {
+            out.push(format!("{indent}{cur}"));
+            cur = word.to_string();
+            cur_w = ww;
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(format!("{indent}{cur}"));
+    }
+    out
+}
+
 fn unavailable() -> Vec<String> {
     vec!["  Last attempt: unavailable (daemon not answering)".into()]
 }

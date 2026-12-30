@@ -330,14 +330,14 @@ fn footer_lists_each_screens_action_keys() {
     // the [?] overlay must list EVERY action of the screen.
     let cases: [(usize, &str, &str); 10] = [
         (SC_WELCOME, "Enroll Face", "Uninstall"),
-        (SC_REPAIR, "Fix Selected Issue", "Toggle Debug Logs"),
-        (SC_CAMERAS, "Camera Details", "Use This Camera"),
+        (SC_REPAIR, "Recheck", "Toggle Debug Logs"),
+        (SC_CAMERAS, "Refresh Cameras", "List Units"),
         (SC_PROFILES, "Enroll Face", "Test Recognition"),
         (SC_KEYRING, "Connect Wallet", "Forget"),
         (SC_RECOVERY, "Set Recovery", "Forget"),
         (SC_FINGERPRINT, "Enroll Finger", "Reset"),
         (SC_PAM, "Connect Login", "Disconnect"),
-        (SC_SETTINGS, "IR-only", "Biopolicy"),
+        (SC_SETTINGS, "Sensor Policy", "Biopolicy"),
         (SC_CAMERA_CONTROLS, "Toggle Setting", "Inspect V4L2"),
     ];
     for (screen, primary, in_overlay) in cases {

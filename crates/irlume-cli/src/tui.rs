@@ -336,6 +336,7 @@ enum Click {
         kind: TextFieldKind,
         origin_x: u16,
         scroll_cols: usize,
+        painted_caret_col: Option<usize>,
     },
     /// Clear and close the active inline `/` / `Ctrl+F` filter bar.
     ClearFilter,
@@ -812,6 +813,8 @@ pub(super) enum V4l2InspectState {
 pub(super) struct CommandPaletteState {
     pub(super) query: String,
     pub(super) selected: usize,
+    pub(super) selected_action: Option<PaletteAction>,
+    pub(super) vanished_notice: Option<String>,
 }
 
 /// Action executed when a `Ctrl+K` Command Palette entry is chosen.
@@ -1944,6 +1947,13 @@ struct App {
     settings_sel: usize,
     /// Reveal the newly selected Settings row once on keyboard navigation.
     settings_reveal: std::cell::Cell<bool>,
+    /// Last rendered Preferences body `(width, height)` for resize reveal.
+    settings_last_area: std::cell::Cell<(u16, u16)>,
+    /// True when the selected Preferences row's primary line (label + pill) was
+    /// visible on the last drawn frame.
+    settings_selected_primary_visible: std::cell::Cell<bool>,
+    /// Stable row anchor across zero-match filter edits on Preferences / Camera Controls.
+    settings_filter_anchor: Option<views::settings_controls::SettingRowId>,
     /// Narrow-viewport inline detail expansion toggle on Settings (`Enter`).
     settings_details_expanded: bool,
     /// On-demand read-only live RGB V4L2 controls snapshot state.
@@ -1999,6 +2009,15 @@ struct App {
     /// Current scroll offset and visible page height of `F2` More actions list.
     more_actions_scroll: std::cell::Cell<usize>,
     more_actions_page_h: std::cell::Cell<usize>,
+    /// Description preview scroll offset and max scroll for `F2` More actions.
+    more_actions_desc_scroll: std::cell::Cell<u16>,
+    more_actions_desc_max: std::cell::Cell<u16>,
+    /// Separate Cameras summary vs details mode/selection scroll state.
+    cam_page_mode: std::cell::Cell<(bool, usize)>,
+    cam_summary_scroll: std::cell::Cell<u16>,
+    /// Read-only scroll offset and viewport `(rect, max_scroll)` for unpaired camera candidates.
+    cam_candidate_scroll: std::cell::Cell<usize>,
+    cam_candidate_view: std::cell::Cell<(Rect, usize)>,
     /// Cursor and horizontal scroll state for `Ctrl+K` Command Palette search.
     palette_cursor: std::cell::Cell<TextCursor>,
     /// Current scroll offset and visible page height of `Ctrl+K` Command Palette.
@@ -2370,6 +2389,9 @@ impl App {
             settings_tab: SettingsControlsTab::All,
             settings_sel: 0,
             settings_reveal: std::cell::Cell::new(false),
+            settings_last_area: std::cell::Cell::new((0, 0)),
+            settings_selected_primary_visible: std::cell::Cell::new(false),
+            settings_filter_anchor: None,
             settings_details_expanded: false,
             v4l2_inspect: V4l2InspectState::Idle,
             v4l2_inspect_gen: 0,
@@ -2398,6 +2420,12 @@ impl App {
             more_actions_cursor: std::cell::Cell::new(TextCursor::default()),
             more_actions_scroll: std::cell::Cell::new(0),
             more_actions_page_h: std::cell::Cell::new(8),
+            more_actions_desc_scroll: std::cell::Cell::new(0),
+            more_actions_desc_max: std::cell::Cell::new(0),
+            cam_page_mode: std::cell::Cell::new((false, 0)),
+            cam_summary_scroll: std::cell::Cell::new(0),
+            cam_candidate_scroll: std::cell::Cell::new(0),
+            cam_candidate_view: std::cell::Cell::new((Rect::default(), 0)),
             palette_cursor: std::cell::Cell::new(TextCursor::default()),
             palette_scroll: std::cell::Cell::new(0),
             palette_page_h: std::cell::Cell::new(10),
@@ -2585,6 +2613,7 @@ impl App {
                 }
             }
         }
+        self.reconcile_palette_selection();
     }
 
     /// True once the initial hardware/capability observations gating `dest`

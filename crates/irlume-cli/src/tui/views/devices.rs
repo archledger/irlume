@@ -143,10 +143,134 @@ impl App {
         lines
     }
 
+    /// Action key table for Cameras (`SC_CAMERAS`): promotes Refresh,
+    /// Diagnostics, and Camera Controls when no camera pair is present rather
+    /// than unavailable pair-only actions (`Enter`, `u`, `a`).
+    pub(in crate::tui) fn cameras_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
+        if self.has_usable_camera_pairs() {
+            &[
+                ("enter", "Camera Details"),
+                ("u", "Use This Camera…"),
+                ("a", "Add Secondary Camera…"),
+                ("r", "Refresh Cameras"),
+                ("c", "Inspect Qualification"),
+                ("d", "Camera Diagnostics…"),
+                ("s", "Set Up Emitter…"),
+                ("p", "List Units"),
+                ("t", "Tune Capture…"),
+                ("o", "Camera Controls"),
+            ]
+        } else {
+            &[
+                ("r", "Refresh Cameras"),
+                ("d", "Camera Diagnostics…"),
+                ("o", "Camera Controls"),
+                ("c", "Inspect Qualification"),
+                ("s", "Set Up Emitter…"),
+                ("p", "List Units"),
+                ("t", "Tune Capture…"),
+            ]
+        }
+    }
+
+    /// True when Cameras has a current classified pair list with at least one pair.
+    pub(in crate::tui) fn has_usable_camera_pairs(&self) -> bool {
+        self.current_inventory().is_some()
+            && self.source_usable(Source::Cameras)
+            && !self.pairs.is_empty()
+    }
+
+    /// Scroll the read-only unpaired camera candidates / advisories viewport on
+    /// `SC_CAMERAS` when no classified pairs exist. Returns `true` when consumed.
+    pub(in crate::tui) fn scroll_camera_candidates_by(&mut self, delta: i32) -> bool {
+        if self.screen != SC_CAMERAS || self.has_usable_camera_pairs() {
+            return false;
+        }
+        let (_, max_scroll) = self.cam_candidate_view.get();
+        if max_scroll == 0 {
+            return false;
+        }
+        let cur = self.cam_candidate_scroll.get().min(max_scroll);
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            cur.saturating_add(delta as usize).min(max_scroll)
+        };
+        self.cam_candidate_scroll.set(next);
+        true
+    }
+
+    /// Jump the read-only unpaired camera candidates viewport to top (`last=false`)
+    /// or bottom (`last=true`). Returns `true` when consumed.
+    pub(in crate::tui) fn scroll_camera_candidates_to_end(&mut self, last: bool) -> bool {
+        if self.screen != SC_CAMERAS || self.has_usable_camera_pairs() {
+            return false;
+        }
+        let (_, max_scroll) = self.cam_candidate_view.get();
+        if max_scroll == 0 {
+            return false;
+        }
+        self.cam_candidate_scroll
+            .set(if last { max_scroll } else { 0 });
+        true
+    }
+
+    /// Set the read-only unpaired camera candidates scroll position directly
+    /// (scrollbar drag/click). Returns `true` when consumed.
+    pub(in crate::tui) fn scroll_camera_candidates_to(&mut self, pos: usize) -> bool {
+        if self.screen != SC_CAMERAS || self.has_usable_camera_pairs() {
+            return false;
+        }
+        let (_, max_scroll) = self.cam_candidate_view.get();
+        if max_scroll == 0 {
+            return false;
+        }
+        self.cam_candidate_scroll.set(pos.min(max_scroll));
+        true
+    }
+
+    /// Split Cameras into list + details inspector while protecting a minimum
+    /// usable left list width so saved 35% splits never erase status wording,
+    /// leaving the user's persisted `split_ratio_pct` untouched.
+    fn cameras_split_layout(&self, area: Rect) -> (Rect, Option<Rect>) {
+        let min_total = Self::CAMERA_LIST_MIN_WIDTH.saturating_add(Self::DETAILS_COLUMN_WIDTH);
+        if area.width < min_total || area.width < 48 {
+            return (area, None);
+        }
+        let Some(pct) = self.split_ratio_pct else {
+            return self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
+        };
+        let default_left_w = area.width.saturating_sub(Self::DETAILS_COLUMN_WIDTH);
+        let default_pct = ((u32::from(default_left_w) * 100) / u32::from(area.width.max(1))).clamp(
+            u32::from(ui_prefs::SPLIT_RATIO_MIN_PCT),
+            u32::from(ui_prefs::SPLIT_RATIO_MAX_PCT),
+        ) as u8;
+        let clamped = pct.clamp(ui_prefs::SPLIT_RATIO_MIN_PCT, ui_prefs::SPLIT_RATIO_MAX_PCT);
+        let min_right = 24u16.min(area.width / 2);
+        let min_left = 48u16.min(area.width.saturating_sub(min_right));
+        let left_w = ((u32::from(area.width) * u32::from(clamped)) / 100).clamp(
+            u32::from(min_left),
+            u32::from(area.width.saturating_sub(min_right)),
+        ) as u16;
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(left_w), Constraint::Fill(1)]).areas(area);
+        if right.width > 0 && right.height > 0 {
+            let divider = Rect::new(right.x, right.y, 1, right.height);
+            self.register_drag(
+                divider,
+                DragTarget::SplitDivider {
+                    container: area,
+                    default_pct,
+                },
+            );
+        }
+        (left, Some(right))
+    }
+
     pub(in crate::tui) fn draw_cameras(&self, f: &mut Frame, area: Rect) {
         // Wide terminals get the selected camera's details in a right-hand
         // column, always; narrower ones keep the Enter panel below the list.
-        let (left_area, details_area) = self.details_split(area, Self::CAMERA_LIST_MIN_WIDTH);
+        let (left_area, details_area) = self.cameras_split_layout(area);
         let wide = details_area.is_some();
         let area = Self::split_left_with_gutter(left_area, wide);
         // The active pair comes from the daemon's Health, NOT from
@@ -225,6 +349,31 @@ impl App {
             }
             out
         };
+        let wrap_plain = |text: &str, max_cols: usize| -> Vec<String> {
+            let avail = max_cols.max(8);
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut cur_w = 0usize;
+            for word in text.split_whitespace() {
+                let ww = Line::raw(word).width();
+                if cur.is_empty() {
+                    cur.push_str(word);
+                    cur_w = ww;
+                } else if cur_w + 1 + ww <= avail {
+                    cur.push(' ');
+                    cur.push_str(word);
+                    cur_w += 1 + ww;
+                } else {
+                    out.push(cur);
+                    cur = word.to_string();
+                    cur_w = ww;
+                }
+            }
+            if !cur.is_empty() || out.is_empty() {
+                out.push(cur);
+            }
+            out
+        };
         let wrapped_mipi: Vec<Vec<String>> = if pairs.is_empty()
             && inventory.is_some_and(|inv| inv.candidates.is_empty())
             && !self.probes.mipi_advisories.is_empty()
@@ -238,14 +387,35 @@ impl App {
             Vec::new()
         };
         let mipi_lines: usize = wrapped_mipi.iter().map(Vec::len).sum();
+        let empty_inventory_lines: Vec<String> = if pairs.is_empty()
+            && inventory.is_none_or(|inv| inv.candidates.is_empty())
+            && wrapped_mipi.is_empty()
+        {
+            let msg = if inventory.is_some() {
+                "No UVC candidates in the current passive inventory; other camera backends are not covered."
+            } else {
+                "Current camera inventory unavailable; no hardware absence is inferred."
+            };
+            wrap_plain(msg, usize::from(area.width))
+        } else {
+            Vec::new()
+        };
+        let readonly_row_count = if pairs.is_empty() {
+            let cand_n = inventory.map_or(0, |value| value.candidates.len());
+            if cand_n > 0 {
+                cand_n
+            } else if mipi_lines > 0 {
+                mipi_lines
+            } else {
+                empty_inventory_lines.len().max(1)
+            }
+        } else {
+            0
+        };
         // Camera pairs render as 2-line topology cards (`Name [Role] ... Status`
         // + `├─ RGB /dev/videoX   └─ IR /dev/videoY · built-in`).
         let pair_card_lines = shown_count.saturating_mul(2);
-        let list_rows = pair_card_lines
-            .max(inventory.map_or(0, |value| value.candidates.len()))
-            .max(mipi_lines)
-            .max(1) as u16
-            + 1;
+        let list_rows = pair_card_lines.max(readonly_row_count).max(1) as u16 + 1;
         let max_list_h = if area.height >= 12 {
             area.height.saturating_sub(6)
         } else {
@@ -265,8 +435,15 @@ impl App {
         ])
         .areas(list_area);
         let visible_pair_slots = usize::from(rows_area.height / 2).max(1);
-        let show_scrollbar =
-            shown_count > visible_pair_slots && rows_area.width > 5 && rows_area.height >= 2;
+        let visible_ro_rows = usize::from(rows_area.height).max(1);
+        let ro_max_scroll = readonly_row_count.saturating_sub(visible_ro_rows);
+        let show_ro_scrollbar =
+            pairs.is_empty() && ro_max_scroll > 0 && rows_area.width > 5 && rows_area.height >= 2;
+        let show_scrollbar = if pairs.is_empty() {
+            show_ro_scrollbar
+        } else {
+            shown_count > visible_pair_slots && rows_area.width > 5 && rows_area.height >= 2
+        };
         let list_draw_area = if show_scrollbar {
             Rect::new(
                 rows_area.x,
@@ -283,49 +460,59 @@ impl App {
         // ---- selectable list of trusted (physical) Hello camera pairs ----
         // No pair ≠ no camera: an RGB-only device still serves the convenience
         // tier, so show what exists instead of only an error line.
+        let mut ro_scroll_offset = 0usize;
         let items: Vec<ListItem> = if pairs.is_empty() {
-            let mut v = Vec::new();
+            let mut ro_lines: Vec<Line<'static>> = Vec::new();
             if let Some(inventory) = inventory {
                 for candidate in &inventory.candidates {
-                    v.push(ListItem::new(Line::raw(format!(
-                        " ◐ {} · {}",
-                        if self.camera_load.is_some() {
-                            "Inspecting"
-                        } else {
-                            "Attached; inspect roles"
-                        },
-                        candidate.endpoint_paths.join(" + ")
-                    ))));
+                    ro_lines.push(clip_line(
+                        Line::raw(format!(
+                            " ◐ {} · {}",
+                            if self.camera_load.is_some() {
+                                "Inspecting"
+                            } else {
+                                "Attached; inspect roles"
+                            },
+                            candidate.endpoint_paths.join(" + ")
+                        )),
+                        row_width,
+                    ));
                 }
             }
-            if v.is_empty() {
+            if ro_lines.is_empty() {
                 if !wrapped_mipi.is_empty() {
                     let warn_style = Style::new().fg(theme.warn);
-                    for adv_lines in &wrapped_mipi {
-                        let text: Vec<Line<'static>> = adv_lines
-                            .iter()
-                            .map(|line| Line::from(Span::styled(line.clone(), warn_style)))
-                            .collect();
-                        v.push(ListItem::new(text));
+                    for adv in &self.probes.mipi_advisories {
+                        for line in wrap_advisory(adv, row_width) {
+                            ro_lines.push(Line::from(Span::styled(line, warn_style)));
+                        }
                     }
                 } else {
-                    v.push(ListItem::new(Span::styled(
-                        if inventory.is_some() {
-                            "No UVC candidates in the current passive inventory; other camera backends are not covered."
-                        } else {
-                            "Current camera inventory unavailable; no hardware absence is inferred."
-                        },
-                        theme.muted_style(),
-                    )));
+                    let msg = if inventory.is_some() {
+                        "No UVC candidates in the current passive inventory; other camera backends are not covered."
+                    } else {
+                        "Current camera inventory unavailable; no hardware absence is inferred."
+                    };
+                    for line in wrap_plain(msg, row_width) {
+                        ro_lines.push(Line::from(Span::styled(line, theme.muted_style())));
+                    }
                 }
             }
-            v
+            let max_ro = ro_lines.len().saturating_sub(visible_ro_rows);
+            ro_scroll_offset = self.cam_candidate_scroll.get().min(max_ro);
+            self.cam_candidate_scroll.set(ro_scroll_offset);
+            self.cam_candidate_view.set((rows_area, max_ro));
+            ro_lines.into_iter().map(ListItem::new).collect()
         } else if filtered_indices.is_empty() {
+            self.cam_candidate_scroll.set(0);
+            self.cam_candidate_view.set((Rect::default(), 0));
             vec![ListItem::new(Span::styled(
                 "No cameras match the active filter (press Esc to clear).",
                 theme.muted_style(),
             ))]
         } else {
+            self.cam_candidate_scroll.set(0);
+            self.cam_candidate_view.set((Rect::default(), 0));
             // 2-line Camera Pair Topology Cards:
             // Line 1: `● Built-in Camera  [Primary]` + right-aligned status pill
             // Line 2: `  ├─ RGB /dev/video0   └─ IR /dev/video2  · built-in`
@@ -345,6 +532,12 @@ impl App {
                         CameraRole::Secondary(index) => format!("[Added camera #{index}]"),
                         CameraRole::Unenrolled => "[not enrolled]".to_string(),
                         CameraRole::Unknown => "[role unknown]".to_string(),
+                    };
+                    let compact_role_badge = match role {
+                        CameraRole::Primary => "[Primary]".to_string(),
+                        CameraRole::Secondary(index) => format!("[Added #{index}]"),
+                        CameraRole::Unenrolled => "[unenrolled]".to_string(),
+                        CameraRole::Unknown => "[unknown]".to_string(),
                     };
                     let stale = matches!(role, CameraRole::Secondary(index)
                         if self.camera_groups.get(index - 1).is_some_and(|group| group.stale));
@@ -389,23 +582,47 @@ impl App {
                     };
                     let status_w = status_span.width();
                     let role_w = Line::raw(&role_badge).width();
-                    let name_budget = if row_width < 60 {
-                        // On very narrow panes (< 60 cols), preserve the camera
-                        // name so the clipped status pill shows a styled `…`.
-                        row_width.saturating_sub(3 + role_w + 2 + 12).max(16)
+                    let compact_role_w = Line::raw(&compact_role_badge).width();
+                    // Protect a readable status phrase before spending room on
+                    // verbose role tags or long names on narrow split panes.
+                    let min_status_w = status_w.min(14);
+                    let (shown_role, name_budget) = if row_width >= 60 {
+                        (
+                            Some(role_badge),
+                            row_width
+                                .saturating_sub(3 + role_w + 2 + status_w + 2)
+                                .max(8),
+                        )
+                    } else if 3 + 16 + 2 + role_w + 1 + min_status_w <= row_width {
+                        (
+                            Some(role_badge),
+                            row_width.saturating_sub(3 + role_w + 2 + 12).max(16),
+                        )
+                    } else if 3 + 10 + 2 + compact_role_w + 1 + min_status_w <= row_width {
+                        let budget = row_width
+                            .saturating_sub(3 + compact_role_w + 2 + status_w + 1)
+                            .max(10)
+                            .min(
+                                row_width
+                                    .saturating_sub(3 + compact_role_w + 2 + min_status_w + 1)
+                                    .max(10),
+                            );
+                        (Some(compact_role_badge), budget)
                     } else {
-                        row_width
-                            .saturating_sub(3 + role_w + 2 + status_w + 2)
-                            .max(8)
+                        // Ultra-narrow pane: omit role tag on line 1 (still
+                        // shown in Details/Inspector) so status words stay intact.
+                        (None, row_width.saturating_sub(3 + min_status_w + 1).max(6))
                     };
                     let name_fit = clip_columns(&camera_row_name(p), name_budget);
                     let mut line1_spans = vec![
                         lead,
                         dot,
                         Span::styled(name_fit, Style::new().add_modifier(Modifier::BOLD)),
-                        Span::raw("  "),
-                        Span::styled(role_badge, role_style),
                     ];
+                    if let Some(badge) = shown_role {
+                        line1_spans.push(Span::raw("  "));
+                        line1_spans.push(Span::styled(badge, role_style));
+                    }
                     let left1_w: usize = line1_spans.iter().map(Span::width).sum();
                     let pad1 = row_width.saturating_sub(left1_w + status_w);
                     if pad1 > 0 {
@@ -440,9 +657,31 @@ impl App {
         };
         let vis_selected = filtered_indices.iter().position(|&idx| idx == self.cam_sel);
         let mut st = ListState::default().with_selected(vis_selected);
+        if pairs.is_empty() {
+            *st.offset_mut() = ro_scroll_offset;
+        }
+        let header_title = if pairs.is_empty() && show_ro_scrollbar {
+            let total_ro = items.len();
+            let first = ro_scroll_offset.saturating_add(1).min(total_ro);
+            let last = ro_scroll_offset
+                .saturating_add(visible_ro_rows)
+                .min(total_ro);
+            let noun = if inventory.is_some_and(|inv| !inv.candidates.is_empty()) {
+                "candidates"
+            } else if !wrapped_mipi.is_empty() {
+                "advisories"
+            } else {
+                "lines"
+            };
+            format!("Cameras  ({noun} {first}-{last} of {total_ro} · ↑↓ scroll)")
+        } else if pairs.is_empty() {
+            "Cameras  (r refresh · d diagnostics · o controls)".to_string()
+        } else {
+            "Cameras  (● active · ↑↓ select · Enter details · u use · a add)".to_string()
+        };
         f.render_widget(
             Paragraph::new(clip_line(
-                section("Cameras  (● active · ↑↓ select · Enter details · u use · a add)"),
+                section(&header_title),
                 usize::from(hdr_area.width),
             )),
             hdr_area,
@@ -453,9 +692,18 @@ impl App {
             &mut st,
         );
         if show_scrollbar {
-            let max_pos = filtered_indices.len().saturating_sub(visible_pair_slots);
-            let mut bar_state =
-                ScrollbarState::new(max_pos.saturating_add(1)).position(st.offset().min(max_pos));
+            let (max_pos, cur_pos, drag_max) = if pairs.is_empty() {
+                let (_, max_ro) = self.cam_candidate_view.get();
+                (max_ro, ro_scroll_offset.min(max_ro), max_ro)
+            } else {
+                let max_p = filtered_indices.len().saturating_sub(visible_pair_slots);
+                (
+                    max_p,
+                    st.offset().min(max_p),
+                    filtered_indices.len().saturating_sub(1),
+                )
+            };
+            let mut bar_state = ScrollbarState::new(max_pos.saturating_add(1)).position(cur_pos);
             let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
                 .end_symbol(None)
@@ -475,7 +723,7 @@ impl App {
                 DragTarget::PageScrollbar {
                     kind: ScrollbarKind::CamerasList,
                     track,
-                    max: filtered_indices.len().saturating_sub(1),
+                    max: drag_max,
                 },
             );
         }
@@ -506,7 +754,12 @@ impl App {
                 (true, false) => (format!("{argb} (RGB only)"), ok),
                 (false, true) => (format!("{air} (IR only)"), ok),
                 (false, false) => (
-                    "no camera reported by daemon".to_string(),
+                    if inventory.is_some_and(|inv| inv.candidates.is_empty()) {
+                        "No configured camera; passive inventory found no UVC candidates"
+                            .to_string()
+                    } else {
+                        "no camera reported by daemon".to_string()
+                    },
                     th().muted_style(),
                 ),
             }
@@ -634,6 +887,30 @@ impl App {
             );
             self.draw_inspector_pane(f, details_area, spec);
         }
+        // Keep separate scroll offsets for Cameras summary vs Camera Details
+        // so opening details starts at 0 and pressing Back restores summary.
+        let (pv_screen, pv_bounds, pv_scroll, pv_max) = self.page_view.get();
+        let (was_details, last_sel) = self.cam_page_mode.get();
+        let now_details = self.cam_details && selected_pair.is_some();
+        if pv_screen != SC_CAMERAS {
+            self.cam_summary_scroll.set(0);
+            self.cam_page_mode.set((now_details, self.cam_sel));
+        } else if now_details != was_details {
+            if now_details {
+                self.cam_summary_scroll.set(pv_scroll);
+                self.page_view.set((SC_CAMERAS, pv_bounds, 0, pv_max));
+            } else {
+                let saved = self.cam_summary_scroll.get();
+                self.page_view.set((SC_CAMERAS, pv_bounds, saved, pv_max));
+            }
+            self.cam_page_mode.set((now_details, self.cam_sel));
+        } else if now_details && self.cam_sel != last_sel {
+            self.page_view.set((SC_CAMERAS, pv_bounds, 0, pv_max));
+            self.cam_page_mode.set((now_details, self.cam_sel));
+        } else if self.cam_sel != last_sel {
+            self.cam_page_mode.set((now_details, self.cam_sel));
+        }
+
         if self.cam_details {
             if let Some(p) = selected_pair {
                 let (lines, targets) = details_for(p, true);
@@ -687,21 +964,33 @@ impl App {
         lines.push(Line::raw(""));
         let mut targets = Vec::new();
         let mut cam_buttons = Vec::new();
-        if selected_unconfigured {
-            cam_buttons.push(widgets::ActionButton::primary("u", "Use Camera"));
-            cam_buttons.push(widgets::ActionButton::secondary("o", "Camera Controls"));
+        if pairs.is_empty() {
+            cam_buttons.extend([
+                widgets::ActionButton::primary("r", "Refresh"),
+                widgets::ActionButton::secondary("d", "Diagnostics"),
+                widgets::ActionButton::secondary("o", "Camera Controls"),
+                widgets::ActionButton::secondary("c", "Qualification"),
+                widgets::ActionButton::secondary("s", "IR Emitter"),
+                widgets::ActionButton::secondary("t", "Tune Capture"),
+                widgets::ActionButton::secondary("p", "List Units"),
+            ]);
         } else {
-            cam_buttons.push(widgets::ActionButton::primary("o", "Camera Controls"));
+            if selected_unconfigured {
+                cam_buttons.push(widgets::ActionButton::primary("u", "Use Camera"));
+                cam_buttons.push(widgets::ActionButton::secondary("o", "Camera Controls"));
+            } else {
+                cam_buttons.push(widgets::ActionButton::primary("o", "Camera Controls"));
+            }
+            cam_buttons.extend([
+                widgets::ActionButton::secondary("a", "Add Secondary"),
+                widgets::ActionButton::secondary("r", "Refresh"),
+                widgets::ActionButton::secondary("c", "Qualification"),
+                widgets::ActionButton::secondary("d", "Diagnostics"),
+                widgets::ActionButton::secondary("s", "IR Emitter"),
+                widgets::ActionButton::secondary("t", "Tune Capture"),
+                widgets::ActionButton::secondary("p", "List Units"),
+            ]);
         }
-        cam_buttons.extend([
-            widgets::ActionButton::secondary("a", "Add Secondary"),
-            widgets::ActionButton::secondary("r", "Refresh"),
-            widgets::ActionButton::secondary("c", "Qualification"),
-            widgets::ActionButton::secondary("d", "Diagnostics"),
-            widgets::ActionButton::secondary("s", "IR Emitter"),
-            widgets::ActionButton::secondary("t", "Tune Capture"),
-            widgets::ActionButton::secondary("p", "List Units"),
-        ]);
         self.push_action_bar_lines(&mut lines, &mut targets, &cam_buttons, bar_w, 2, false);
         self.draw_page_paragraph(f, info_area, lines, &targets, None);
     }

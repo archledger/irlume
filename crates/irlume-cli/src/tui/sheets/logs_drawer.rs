@@ -72,6 +72,30 @@ impl LogLevelFilter {
 /// the remainder up to `\n` so a pathological single line cannot OOM the TUI.
 pub(in crate::tui) const MAX_LOG_LINE_BYTES: usize = 4096;
 
+/// Maximum raw JSON object byte length read from `journalctl -o json` before
+/// dropping the oversized record, large enough for full structured systemd metadata.
+const MAX_RAW_JSON_BYTES: usize = 16384;
+
+/// Arguments passed to `journalctl` for the in-TUI Authentication Logs drawer.
+/// Uses the shared `crate::logs::PATTERN` upstream so helper-unit records
+/// (such as `irlume: another irlume PAM operation` from `irlume-reconcile.service`
+/// and `irlume-lightdm-*` units) reach Rust's stricter `is_relevant_journal_record`
+/// filter, while `--output-fields` trims unrelated metadata before JSON parsing.
+pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
+    vec![
+        "--no-pager",
+        "-b",
+        "-f",
+        "-n",
+        "200",
+        "-o",
+        "json",
+        "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
+        "-g",
+        crate::logs::PATTERN,
+    ]
+}
+
 /// Bounded queue capacity between the `journalctl` worker and the UI thread.
 const LOG_CHANNEL_CAPACITY: usize = 512;
 
@@ -469,29 +493,231 @@ pub(in crate::tui) struct LogEntry {
     pub level: LogLevel,
 }
 
+/// Known systemd unit names belonging to irlume services, sockets, and timers.
+fn is_irlume_systemd_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "irlumed.service"
+            | "irlumed.socket"
+            | "irlume-reconcile.service"
+            | "irlume-reconcile.timer"
+            | "irlume-reconcile.path"
+            | "irlume-retry-reset.service"
+            | "irlume-lightdm-prepare.service"
+            | "irlume-lightdm-refresh.service"
+            | "irlume-lightdm-refresh.path"
+            | "irlume-lightdm-refresh.timer"
+    )
+}
+
+/// Known syslog identifiers belonging to irlume, its helpers, or keyring PAM
+/// modules that participate in face-authentication login flows.
+fn is_irlume_syslog_identifier(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "irlumed"
+            | "irlume"
+            | "pam_irlume"
+            | "pam_irlume_view"
+            | "gkr-pam"
+            | "oo7-daemon"
+            | "pam_gnome_keyring"
+            | "pam_oo7"
+    ) || lower.starts_with("irlume-")
+        || lower.starts_with("pam_kwallet")
+}
+
+/// Tokens inside a journal `MESSAGE` that indicate an irlume / PAM / keyring
+/// authentication event without matching an account name such as `irlume-qa`.
+fn message_mentions_irlume_component(message: &str) -> bool {
+    const TOKENS: [&str; 14] = [
+        "irlumed",
+        "pam_irlume",
+        "irlume-reconcile",
+        "irlume-retry-reset",
+        "irlume-lightdm",
+        "irlume-gkr",
+        "irlume-kwallet",
+        "irlume-password",
+        "irlume-fprintd",
+        "pam_kwallet",
+        "pam_gnome_keyring",
+        "gkr-pam",
+        "pam_oo7",
+        "oo7-daemon",
+    ];
+    let lower = message.to_ascii_lowercase();
+    TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+/// True when a structured systemd journal record belongs in the authentication
+/// logs drawer rather than an unrelated session line mentioning a username.
+pub(in crate::tui) fn is_relevant_journal_record(
+    systemd_unit: Option<&str>,
+    target_unit: Option<&str>,
+    syslog_identifier: Option<&str>,
+    message: &str,
+) -> bool {
+    if systemd_unit.is_some_and(is_irlume_systemd_unit)
+        || target_unit.is_some_and(is_irlume_systemd_unit)
+        || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
+    {
+        return true;
+    }
+    message_mentions_irlume_component(message)
+}
+
+/// Map a syslog/systemd numeric `PRIORITY` (`0..=7`) to [`LogLevel`]:
+/// `0..=3` (emerg..err) -> `Err`, `4` (warning) -> `Warn`, `5..=7` (notice..debug) -> `Info`.
+pub(in crate::tui) fn level_from_journal_priority(
+    priority: &serde_json::Value,
+) -> Option<LogLevel> {
+    let num = if let Some(s) = priority.as_str() {
+        s.trim().parse::<u8>().ok()?
+    } else {
+        u8::try_from(priority.as_u64()?).ok()?
+    };
+    match num {
+        0..=3 => Some(LogLevel::Err),
+        4 => Some(LogLevel::Warn),
+        5..=7 => Some(LogLevel::Info),
+        _ => None,
+    }
+}
+
+fn json_field_text(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    let arr = val.as_array()?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let b = u8::try_from(item.as_u64()?).ok()?;
+        bytes.push(b);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn format_journal_utc_hms(us_str: &str) -> Option<String> {
+    let us: u64 = us_str.trim().parse().ok()?;
+    let secs = us / 1_000_000;
+    let sod = secs % 86_400;
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s = sod % 60;
+    Some(format!("{h:02}:{m:02}:{s:02}Z"))
+}
+
+fn infer_level_from_text(clean: &str) -> LogLevel {
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains(" err ")
+        || lower.contains("[err]")
+        || lower.contains("failed")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("denied")
+    {
+        LogLevel::Err
+    } else if lower.contains("warn")
+        || lower.contains("refused")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+    {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn truncate_log_text(mut text: String) -> String {
+    if text.len() <= MAX_LOG_LINE_BYTES {
+        return text;
+    }
+    let mut end = MAX_LOG_LINE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("… (truncated)");
+    text
+}
+
 impl LogEntry {
+    /// Parse a plain-text log line, applying printable, BiDi, and biometric
+    /// redaction and falling back to keyword-based level classification.
     pub(in crate::tui) fn parse(raw: &str) -> Self {
-        let clean = redact_biometric_measurements(&strip_bidi_controls(&printable(raw)));
-        let lower = clean.to_ascii_lowercase();
-        let level = if lower.contains("error")
-            || lower.contains(" err ")
-            || lower.contains("[err]")
-            || lower.contains("failed")
-            || lower.contains("fatal")
-            || lower.contains("panic")
-            || lower.contains("denied")
-        {
-            LogLevel::Err
-        } else if lower.contains("warn")
-            || lower.contains("refused")
-            || lower.contains("timeout")
-            || lower.contains("timed out")
-        {
-            LogLevel::Warn
-        } else {
-            LogLevel::Info
-        };
+        let clean = truncate_log_text(redact_biometric_measurements(&strip_bidi_controls(
+            &printable(raw),
+        )));
+        let level = infer_level_from_text(&clean);
         Self { text: clean, level }
+    }
+
+    /// Parse one `journalctl -o json` record, using systemd's real `PRIORITY`
+    /// field when present and rejecting unrelated records (such as `runuser`
+    /// session lines matching a username). Returns `None` when filtered out or
+    /// when the record carries no message.
+    #[cfg(test)]
+    pub(in crate::tui) fn parse_journal_json(raw: &str) -> Option<Self> {
+        let obj: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::parse_journal_value(&obj)
+    }
+
+    fn parse_journal_value(obj: &serde_json::Value) -> Option<Self> {
+        let map = obj.as_object()?;
+        let message = map.get("MESSAGE").and_then(json_field_text)?;
+        let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
+        let target_unit = map.get("UNIT").and_then(|v| v.as_str());
+        let ident = map
+            .get("SYSLOG_IDENTIFIER")
+            .and_then(|v| v.as_str())
+            .or(unit);
+        if !is_relevant_journal_record(unit, target_unit, ident, &message) {
+            return None;
+        }
+        let pid = map.get("_PID").and_then(|v| v.as_str());
+        let ts = map
+            .get("__REALTIME_TIMESTAMP")
+            .and_then(|v| v.as_str())
+            .and_then(format_journal_utc_hms);
+        let mut formatted = String::new();
+        if let Some(ts) = ts {
+            formatted.push_str(&ts);
+            formatted.push(' ');
+        }
+        if let Some(ident) = ident {
+            formatted.push_str(ident);
+            if let Some(pid) = pid {
+                formatted.push('[');
+                formatted.push_str(pid);
+                formatted.push(']');
+            }
+            formatted.push_str(": ");
+        }
+        formatted.push_str(&message);
+        let clean = truncate_log_text(redact_biometric_measurements(&strip_bidi_controls(
+            &printable(&formatted),
+        )));
+        let level = map
+            .get("PRIORITY")
+            .and_then(level_from_journal_priority)
+            .unwrap_or_else(|| infer_level_from_text(&clean));
+        Some(Self { text: clean, level })
+    }
+
+    /// Parse one streamed line from `journalctl`: structured JSON lines use
+    /// real `PRIORITY` and unit/identifier filtering; oversized or malformed
+    /// JSON objects are dropped rather than dumping raw systemd metadata.
+    pub(in crate::tui) fn parse_stream_line(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('{') {
+            return serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .and_then(|obj| Self::parse_journal_value(&obj));
+        }
+        Some(Self::parse(raw))
     }
 }
 
@@ -515,6 +741,9 @@ pub(in crate::tui) struct LogsDrawer {
     pub permission_denied: Option<String>,
     pub stream_error: Option<String>,
     pub streaming: bool,
+    /// Inline feedback for drawer-local actions such as `[y]` copy so status
+    /// never expires invisibly behind the drawer.
+    pub feedback: Option<(String, bool)>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<mpsc::Receiver<LogStreamMsg>>,
@@ -551,6 +780,7 @@ impl LogsDrawer {
             permission_denied: None,
             stream_error: None,
             streaming: true,
+            feedback: None,
             stop,
             child: child_slot,
             rx: Some(rx),
@@ -572,6 +802,7 @@ impl LogsDrawer {
             permission_denied: None,
             stream_error: None,
             streaming: true,
+            feedback: None,
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             rx: Some(rx),
@@ -601,6 +832,7 @@ impl LogsDrawer {
             permission_denied: permission_denied.map(String::from),
             stream_error: None,
             streaming: false,
+            feedback: None,
             stop: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             rx: None,
@@ -752,6 +984,17 @@ impl LogsDrawer {
         }
     }
 
+    /// Paste text into the active logs filter while preserving a paused
+    /// selection's entry identity via [`Self::apply_filter_change`].
+    pub(in crate::tui) fn paste_filter(&mut self, text: &str) {
+        self.feedback = None;
+        self.apply_filter_change(|drawer| {
+            let mut cur = drawer.filter_cursor.get();
+            let _ = cur.paste(&mut drawer.filter_query, text, 128);
+            drawer.filter_cursor.set(cur);
+        });
+    }
+
     /// Apply a filter mutation while synchronizing selection: when Follow is
     /// enabled, jump selection and scroll offset to the latest matching entry;
     /// when paused, preserve the previously selected record identity if still
@@ -897,19 +1140,11 @@ fn run_journalctl_worker(
     let spawned = irlume_common::platform::SystemCommand::Journalctl
         .command()
         .and_then(|mut cmd| {
-            cmd.args([
-                "--no-pager",
-                "-b",
-                "-f",
-                "-n",
-                "200",
-                "-g",
-                crate::logs::PATTERN,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            cmd.args(journalctl_drawer_args())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
         });
 
     let mut child = match spawned {
@@ -984,12 +1219,15 @@ fn run_journalctl_worker(
     if let Some(out_pipe) = stdout {
         let mut reader = BufReader::new(out_pipe);
         while !stop.load(Ordering::Relaxed) {
-            match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+            match read_bounded_line(&mut reader, MAX_RAW_JSON_BYTES) {
                 Ok(None) | Err(_) => break,
                 Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
-                        match tx.try_send(LogStreamMsg::Line(LogEntry::parse(trimmed))) {
+                        let Some(entry) = LogEntry::parse_stream_line(trimmed) else {
+                            continue;
+                        };
+                        match tx.try_send(LogStreamMsg::Line(entry)) {
                             Ok(()) => {}
                             Err(mpsc::TrySendError::Full(_)) => {
                                 // Bounded backpressure: drop excess burst lines
@@ -1060,6 +1298,9 @@ impl App {
     pub(in crate::tui) fn handle_logs_drawer_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let filter_active = self.logs_drawer.as_ref().is_some_and(|d| d.filter_active);
         if filter_active {
+            if let Some(d) = self.logs_drawer.as_mut() {
+                d.feedback = None;
+            }
             match code {
                 KeyCode::Esc => {
                     if let Some(d) = self.logs_drawer.as_mut() {
@@ -1080,32 +1321,22 @@ impl App {
                 }
                 _ => {
                     if let Some(d) = self.logs_drawer.as_mut() {
-                        let prev_entry = (!d.following)
-                            .then(|| d.filtered_indices().get(d.selected).copied())
-                            .flatten();
-                        let mut cur = d.filter_cursor.get();
-                        let outcome = cur.handle_key(&mut d.filter_query, code, mods, 128);
-                        d.filter_cursor.set(cur);
-                        if outcome == widgets::text_input::EditOutcome::Changed {
-                            if !d.following {
-                                if let Some(entry_idx) = prev_entry {
-                                    if let Some(pos) = d
-                                        .filtered_indices()
-                                        .iter()
-                                        .position(|&idx| idx == entry_idx)
-                                    {
-                                        d.selected = pos;
-                                    }
-                                }
-                            }
-                            d.clamp_view();
-                        }
+                        d.apply_filter_change(|drawer| {
+                            let mut cur = drawer.filter_cursor.get();
+                            let _ = cur.handle_key(&mut drawer.filter_query, code, mods, 128);
+                            drawer.filter_cursor.set(cur);
+                        });
                     }
                 }
             }
             return;
         }
 
+        if !matches!(code, KeyCode::Char('y')) {
+            if let Some(d) = self.logs_drawer.as_mut() {
+                d.feedback = None;
+            }
+        }
         match code {
             KeyCode::Esc => {
                 let had_query = self
@@ -1204,10 +1435,23 @@ impl App {
                     .logs_drawer
                     .as_ref()
                     .and_then(|d| d.selected_line().map(String::from));
-                if let Some(text) = line {
-                    self.copy_text_osc52("log line", &text, false);
+                let feedback = if let Some(text) = line {
+                    match self.copy_text_osc52("log line", &text, false) {
+                        widgets::context_menu::CopyOutcome::SentToClipboard => {
+                            ("Clipboard request sent (log line)".to_string(), false)
+                        }
+                        widgets::context_menu::CopyOutcome::Unavailable
+                        | widgets::context_menu::CopyOutcome::FallbackLogged => (
+                            "Clipboard unavailable (OSC 52 unsupported or > 512 B)".to_string(),
+                            true,
+                        ),
+                    }
                 } else {
                     self.show_toast("No log line selected", false);
+                    ("No log line selected".to_string(), true)
+                };
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.feedback = Some(feedback);
                 }
             }
             KeyCode::Char('q') => {
@@ -1252,13 +1496,15 @@ impl App {
         let theme = th();
         let has_perm_banner = drawer.permission_denied.is_some();
         let has_err_banner = drawer.stream_error.is_some();
-        let [pill_row, filter_row, banner_row, err_row, list_area, footer_row] =
+        let has_feedback = drawer.feedback.is_some();
+        let [pill_row, filter_row, banner_row, err_row, list_area, feedback_row, footer_row] =
             Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(if has_perm_banner { 2 } else { 0 }),
                 Constraint::Length(if has_err_banner { 1 } else { 0 }),
                 Constraint::Min(2),
+                Constraint::Length(u16::from(has_feedback)),
                 Constraint::Length(1),
             ])
             .areas(inner);
@@ -1317,10 +1563,11 @@ impl App {
         pill_spans.push(Span::styled(follow_btn, f_style));
         f.render_widget(Paragraph::new(Line::from(pill_spans)), pill_row);
 
-        // `/` inline TextInput filter bar.
+        // `/` inline TextInput filter bar: clickable in idle, committed, and editing states.
         let prefix = "Filter (/): ";
         let prefix_w = u16::try_from(prefix.len()).unwrap_or(12);
         let field_w = usize::from(filter_row.width.saturating_sub(prefix_w)).max(1);
+        let field_origin_x = filter_row.x.saturating_add(prefix_w);
         if drawer.filter_active {
             let mut cursor = drawer.filter_cursor.get();
             let rendered = cursor.render_line(
@@ -1334,19 +1581,14 @@ impl App {
             let mut spans = vec![Span::styled(prefix, Style::new().fg(theme.accent))];
             spans.extend(rendered.line.spans);
             f.render_widget(Paragraph::new(Line::from(spans)), filter_row);
-            let field_rect = Rect::new(
-                filter_row.x.saturating_add(prefix_w),
-                filter_row.y,
-                filter_row.width.saturating_sub(prefix_w),
-                1,
-            );
-            if field_rect.width > 0 {
+            if filter_row.width > prefix_w {
                 self.hit(
-                    field_rect,
+                    filter_row,
                     Click::TextField {
                         kind: TextFieldKind::LogsFilter,
-                        origin_x: field_rect.x,
+                        origin_x: field_origin_x,
                         scroll_cols: rendered.scroll_cols,
+                        painted_caret_col: Some(rendered.caret_col),
                     },
                 );
             }
@@ -1368,6 +1610,17 @@ impl App {
                 ])),
                 filter_row,
             );
+            if filter_row.width > prefix_w {
+                self.hit(
+                    filter_row,
+                    Click::TextField {
+                        kind: TextFieldKind::LogsFilter,
+                        origin_x: field_origin_x,
+                        scroll_cols: 0,
+                        painted_caret_col: None,
+                    },
+                );
+            }
         }
 
         // Graceful sudo handoff banner ONLY on permission denied.
@@ -1504,6 +1757,22 @@ impl App {
                     );
                 }
             }
+        }
+
+        if let Some((msg, is_warn)) = &drawer.feedback {
+            let (glyph, style) = if *is_warn {
+                ("⚠ ", Style::new().fg(theme.warn))
+            } else {
+                ("● ", Style::new().fg(theme.ok))
+            };
+            let fb_line = clip_line(
+                Line::from(vec![
+                    Span::styled(glyph, style.add_modifier(Modifier::BOLD)),
+                    Span::styled(msg.clone(), style),
+                ]),
+                usize::from(feedback_row.width),
+            );
+            f.render_widget(Paragraph::new(fb_line), feedback_row);
         }
 
         let footer_text = format!(

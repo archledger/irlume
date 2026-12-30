@@ -2751,3 +2751,659 @@ fn d4_split_ratios_keep_wallet_pipeline_and_diagnostics_fix_badge_intact() {
         "clicking FixCheck(0) at 35% split must open RestartDaemon confirmation"
     );
 }
+
+#[test]
+fn pr4_text_field_click_precision_with_and_without_painted_caret() {
+    use super::widgets::text_input::TextCursor;
+
+    // 1. Unit check: start, middle, end, scrolled string, wide char, masked field.
+    let mut cur = TextCursor::default();
+    cur.click_to_place_with_caret("onnx", false, 0, None, 0);
+    assert_eq!(cur.byte_pos("onnx"), 0);
+    cur.click_to_place_with_caret("onnx", false, 0, None, 3);
+    assert_eq!(
+        cur.byte_pos("onnx"),
+        3,
+        "unpainted caret click at col 3 must place cursor at byte 3"
+    );
+    cur.click_to_place_with_caret("onnx", false, 0, None, 4);
+    assert_eq!(cur.byte_pos("onnx"), 4);
+
+    // Painted caret at col 0 shifts painted cells after it by 1 column.
+    cur.click_to_place_with_caret("onnx", false, 0, Some(0), 3);
+    assert_eq!(cur.byte_pos("onnx"), 2);
+
+    // Scrolled string without painted caret.
+    cur.click_to_place_with_caret("abcdefghij", false, 4, None, 2);
+    assert_eq!(cur.byte_pos("abcdefghij"), 6);
+
+    // Wide CJK character ("日" = 2 cols, 3 bytes) without painted caret.
+    cur.click_to_place_with_caret("a日b", false, 0, None, 3);
+    assert_eq!(cur.byte_pos("a日b"), 4);
+
+    // Masked field without painted caret.
+    cur.click_to_place_with_caret("secret", true, 0, None, 4);
+    assert_eq!(cur.byte_pos("secret"), 4);
+
+    // 2. End-to-end committed filter bar ("onnx", Home, Enter) click at col 3 -> byte 3 (not 2).
+    let _guard = dead_socket();
+    let mut app = camera_controls_app();
+    app.enter_screen(SC_SETTINGS);
+    app.open_filter_bar();
+    for ch in "onnx".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    app.on_key(KeyCode::Home);
+    app.on_key(KeyCode::Enter);
+    assert!(!app.filter_bar_editing());
+
+    let area = Rect::new(0, 0, 100, 30);
+    let _ = draw_text_at(&app, area.width, area.height);
+    let (rect, origin_x, painted) = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(r, c)| match c {
+            Click::TextField {
+                kind: TextFieldKind::FilterBar,
+                origin_x,
+                painted_caret_col,
+                ..
+            } => Some((*r, *origin_x, *painted_caret_col)),
+            _ => None,
+        })
+        .expect("committed FilterBar must register Click::TextField");
+    assert_eq!(painted, None, "committed filter bar paints no caret");
+    app.on_click(origin_x + 3, rect.y, area);
+    assert!(app.filter_bar_editing());
+    assert_eq!(
+        app.filter_bar.as_ref().map(|fb| fb.input.cursor_pos()),
+        Some(3),
+        "clicking cell 3 of committed 'onnx' must place caret at byte 3, not 2"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_logs_drawer_clickable_filter_bar_and_paused_paste_anchor() {
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    let mut drawer = LogsDrawer::from_entries(
+        &[
+            "2026-12-30T10:00:00Z host irlumed[1]: INFO alpha first",
+            "2026-12-30T10:00:01Z host irlumed[1]: INFO target-keep second",
+            "2026-12-30T10:00:02Z host irlumed[1]: INFO target-keep third",
+        ],
+        None,
+    );
+    // Pause on entry index 1 ("target-keep second").
+    drawer.following = false;
+    drawer.selected = 1;
+    app.logs_drawer = Some(drawer);
+
+    let area = Rect::new(0, 0, 100, 30);
+    // 1. Idle state registers Click::TextField(LogsFilter); click activates filter at byte 0.
+    let _ = draw_text_at(&app, area.width, area.height);
+    let (idle_rect, idle_ox, idle_painted) = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(r, c)| match c {
+            Click::TextField {
+                kind: TextFieldKind::LogsFilter,
+                origin_x,
+                painted_caret_col,
+                ..
+            } => Some((*r, *origin_x, *painted_caret_col)),
+            _ => None,
+        })
+        .expect("idle Logs drawer filter bar must register Click::TextField");
+    assert_eq!(idle_painted, None);
+    app.on_click(idle_ox + 4, idle_rect.y, area);
+    assert!(app.logs_drawer.as_ref().is_some_and(|d| d.filter_active));
+    assert_eq!(
+        app.logs_drawer
+            .as_ref()
+            .map(|d| d.filter_cursor.get().byte_pos(&d.filter_query)),
+        Some(0)
+    );
+
+    // 2. Bracketed paste routes through apply_filter_change and keeps paused selection anchored!
+    app.on_paste("target-keep");
+    {
+        let d = app.logs_drawer.as_ref().unwrap();
+        assert_eq!(d.filter_query, "target-keep");
+        assert!(!d.following);
+        assert_eq!(
+            d.selected_line(),
+            Some("2026-12-30T10:00:01Z host irlumed[1]: INFO target-keep second"),
+            "paused paste must stay anchored on the same entry"
+        );
+    }
+
+    // 3. Committed state (Enter) registers Click::TextField without painted caret; clicking col 6 -> byte 6.
+    app.on_key(KeyCode::Enter);
+    assert!(!app.logs_drawer.as_ref().unwrap().filter_active);
+    let _ = draw_text_at(&app, area.width, area.height);
+    let (comm_rect, comm_ox, comm_painted) = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(r, c)| match c {
+            Click::TextField {
+                kind: TextFieldKind::LogsFilter,
+                origin_x,
+                painted_caret_col,
+                ..
+            } => Some((*r, *origin_x, *painted_caret_col)),
+            _ => None,
+        })
+        .expect("committed Logs drawer filter bar must register Click::TextField");
+    assert_eq!(comm_painted, None);
+    app.on_click(comm_ox + 6, comm_rect.y, area);
+    assert!(app.logs_drawer.as_ref().unwrap().filter_active);
+    assert_eq!(
+        app.logs_drawer
+            .as_ref()
+            .map(|d| d.filter_cursor.get().byte_pos(&d.filter_query)),
+        Some(6)
+    );
+}
+
+#[test]
+fn pr4_command_palette_stable_selection_clamp_and_scoped_shortcuts() {
+    let _guard = dead_socket();
+    let mut app = camera_controls_app();
+    app.screen = SC_PROFILES;
+    app.toggle_command_palette();
+
+    // 1a. Move to the very last palette entry, then shrink the catalog by dropping camera caps:
+    //     stable PaletteAction keeps the surviving entry selected and clamped; 1 Up moves immediately.
+    let initial_entries = app.palette_entries("");
+    let initial_len = initial_entries.len();
+    assert!(initial_len > 20);
+    let last_action = initial_entries[initial_len - 1].2;
+    for _ in 0..initial_len {
+        app.on_key(KeyCode::Down);
+    }
+    assert_eq!(
+        app.palette.as_ref().map(|p| p.selected),
+        Some(initial_len - 1)
+    );
+    app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    let shrunk_entries = app.palette_entries("");
+    let shrunk_len = shrunk_entries.len();
+    assert!(shrunk_len < initial_len);
+    let clamped_sel = app.palette.as_ref().unwrap().selected;
+    assert!(
+        clamped_sel < shrunk_len,
+        "shrinking catalog must clamp stored palette selection immediately"
+    );
+    assert_eq!(
+        shrunk_entries[clamped_sel].2, last_action,
+        "surviving selected PaletteAction must remain tracked after catalog shrink"
+    );
+    // One single Up press moves selection immediately (no 24-press stall).
+    app.on_key(KeyCode::Up);
+    assert_eq!(
+        app.palette.as_ref().unwrap().selected,
+        clamped_sel.saturating_sub(1),
+        "single Up after catalog shrink must move selection immediately"
+    );
+
+    // 1b. Select a camera-only palette entry, then withdraw camera caps -> vanished notice appears.
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    app.palette = None;
+    app.toggle_command_palette();
+    let cam_idx = app
+        .palette_entries("")
+        .iter()
+        .position(|(_, _, a)| matches!(a, PaletteAction::InspectV4l2))
+        .expect("InspectV4l2 in catalog when cameras present");
+    for _ in 0..cam_idx {
+        app.on_key(KeyCode::Down);
+    }
+    app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    assert!(
+        app.palette.as_ref().unwrap().vanished_notice.is_some(),
+        "vanished camera palette selection must record a notice"
+    );
+
+    // 2. Scoped shortcut hints: search "Doctor" from Faces -> preview shows [Diagnostics: d],
+    //    list row does NOT show bare "(d)".
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    app.palette = None;
+    app.toggle_command_palette();
+    for ch in "Doctor".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let doc_frame = draw_text_at(&app, 100, 30);
+    assert!(
+        doc_frame.contains("[Diagnostics: d]"),
+        "Doctor preview must show scoped [Diagnostics: d]:\n{doc_frame}"
+    );
+    assert!(
+        !doc_frame.contains("(d)"),
+        "list row must not render bare '(d)':\n{doc_frame}"
+    );
+
+    // Search "Camera Diagnostics" from Faces -> preview shows [Cameras: d].
+    app.palette = None;
+    app.toggle_command_palette();
+    for ch in "Camera Diagnostics".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let cam_diag_frame = draw_text_at(&app, 100, 30);
+    assert!(
+        cam_diag_frame.contains("[Cameras: d]"),
+        "Camera Diagnostics preview must show scoped [Cameras: d]:\n{cam_diag_frame}"
+    );
+
+    // In Simple Mode, advanced-only shortcut [Diagnostics: d] is omitted from preview.
+    app.advanced = false;
+    app.recompute_visible();
+    app.palette = None;
+    app.toggle_command_palette();
+    for ch in "Doctor".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+    let simple_frame = draw_text_at(&app, 100, 30);
+    assert!(
+        !simple_frame.contains("[Diagnostics: d]"),
+        "Simple Mode must not advertise Advanced-only [Diagnostics: d]:\n{simple_frame}"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_more_actions_dynamic_description_budget_and_scroll_cue() {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut app = test_app();
+    app.activity_open = true;
+    app.on_key(KeyCode::F(2));
+    for ch in "delete all face profiles".chars() {
+        app.on_key(KeyCode::Char(ch));
+    }
+
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let frame = draw_text_at(&app, w, h);
+        let flat = frame
+            .replace(['│', '╭', '╮', '╰', '╯', '─'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains("DESTRUCTIVE: permanently deletes all face profiles")
+                && flat.contains("Password remains available"),
+            "{w}x{h} F2 with Activity open must show full destructive consequence without mid-sentence clip:\n{frame}"
+        );
+    }
+
+    // Check every ACTIONS entry at 80x24: either complete or exposes Alt+↓ scroll cue.
+    app.more_actions = Some((String::new(), 0));
+    let total = actions::ACTIONS.len();
+    for idx in 0..total {
+        app.more_actions = Some((String::new(), idx));
+        app.more_actions_desc_scroll.set(0);
+        let frame = draw_text_at(&app, 80, 24);
+        if app.more_actions_desc_max.get() > 0 {
+            assert!(
+                frame.contains("Alt+↓"),
+                "overflowing F2 description for action #{idx} must display Alt+↓ continuation cue:\n{frame}"
+            );
+            app.on_key_event(KeyCode::Down, KeyModifiers::ALT);
+            assert_eq!(app.more_actions_desc_scroll.get(), 1);
+            app.on_key_event(KeyCode::Up, KeyModifiers::ALT);
+            assert_eq!(app.more_actions_desc_scroll.get(), 0);
+        }
+    }
+}
+
+#[test]
+fn pr4_sheet_copy_feedback_renders_inline_and_survives_toast_expiry() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+    use sheets::support_report_sheet::SupportReportOutcome;
+
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&["TERM", "TMUX", "STY"]);
+    // Force clipboard unavailable so we test fallback/unavailable inline feedback deterministically.
+    std::env::set_var("TERM", "dumb");
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    let t0 = Instant::now();
+    let mut app = test_app();
+    app.advanced = true;
+    app.clock_override = Some(t0);
+
+    // 1. Doctor sheet: copy CLI command -> inline feedback survives past 3.5s toast expiry.
+    let rows = vec![DoctorCheckRow::from_report_check(DoctorCheck {
+        id: "daemon_service",
+        state: DoctorState::Fail,
+        detail: Some("irlumed stopped; run `sudo systemctl restart irlumed`".into()),
+    })];
+    app.doctor_sheet = Some(DoctorSheet::from_checks("alice", rows));
+    app.on_key(KeyCode::Char('y'));
+    app.clock_override = Some(t0 + Duration::from_secs(5));
+    app.prune_expired_toasts();
+    let doc_frame = draw_text_at(&app, 100, 28);
+    assert!(
+        doc_frame.contains("Clipboard unavailable") && doc_frame.contains("logged to Activity"),
+        "DoctorSheet must show inline copy feedback past toast expiry:\n{doc_frame}"
+    );
+    app.doctor_sheet = None;
+
+    // 2. Support report sheet: copy path -> inline feedback survives past toast expiry.
+    app.support_report_sheet = Some(SupportReportSheet::from_outcome(SupportReportOutcome {
+        display_path: "~/irlume-support-test.txt".into(),
+        copy_path: Some("/home/alice/irlume-support-test.txt".into()),
+        notice: "Support report written to ~/irlume-support-test.txt".into(),
+        after_report: String::new(),
+        durability_warning: None,
+        preview_lines: vec!["platform: arch".into()],
+    }));
+    app.on_key(KeyCode::Char('y'));
+    app.clock_override = Some(t0 + Duration::from_secs(10));
+    app.prune_expired_toasts();
+    let sr_frame = draw_text_at(&app, 100, 28);
+    assert!(
+        sr_frame.contains("Clipboard unavailable"),
+        "SupportReportSheet must show inline copy feedback past toast expiry:\n{sr_frame}"
+    );
+    app.support_report_sheet = None;
+
+    // 3. Logs drawer: unavailable clipboard never echoes raw log line; empty selection reports clearly.
+    let raw_secret = "SENSITIVE_LOG_PAYLOAD_NEVER_ECHO";
+    app.logs_drawer = Some(LogsDrawer::from_entries(
+        &[&format!("irlumed[1]: INFO {raw_secret}")],
+        None,
+    ));
+    app.on_key(KeyCode::Char('y'));
+    app.clock_override = Some(t0 + Duration::from_secs(15));
+    app.prune_expired_toasts();
+    let log_frame = draw_text_at(&app, 100, 28);
+    assert!(
+        log_frame.contains("Clipboard unavailable (OSC 52 unsupported"),
+        "LogsDrawer must show inline unavailable feedback:\n{log_frame}"
+    );
+    assert!(
+        !app.activity.iter().any(|(_, m)| m.contains(raw_secret)),
+        "LogsDrawer fallback must never leak raw log text into Activity"
+    );
+
+    // No-selection feedback when filter hides all entries.
+    app.logs_drawer = Some(LogsDrawer::from_entries(&[], None));
+    app.on_key(KeyCode::Char('y'));
+    let empty_log_frame = draw_text_at(&app, 100, 28);
+    assert!(
+        empty_log_frame.contains("No log line selected"),
+        "LogsDrawer with no selection must show inline no-selection feedback:\n{empty_log_frame}"
+    );
+
+    // OSC 52 enabled path shows "Copied ... to clipboard" inline.
+    std::env::set_var("TERM", "xterm-256color");
+    app.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed[1]: INFO hello"], None));
+    app.on_key(KeyCode::Char('y'));
+    let ok_frame = draw_text_at(&app, 100, 28);
+    assert!(
+        ok_frame.contains("Clipboard request sent (log line)"),
+        "LogsDrawer OSC 52 success must render inline feedback:\n{ok_frame}"
+    );
+}
+
+#[test]
+fn pr4_logs_drawer_journal_priority_and_unit_filtering() {
+    use super::sheets::logs_drawer::{LogEntry, LogLevel};
+
+    // 1. PRIORITY="6" (info) containing "refused" stays INF (not misclassified as WRN)
+    //    and labels its UTC timestamp explicitly with `Z`.
+    let seat_refusal = r#"{"__REALTIME_TIMESTAMP":"1767096000000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlumed","_SYSTEMD_UNIT":"irlumed.service","MESSAGE":"seat check refused active session"}"#;
+    let parsed = LogEntry::parse_journal_json(seat_refusal).expect("irlumed entry retained");
+    assert_eq!(parsed.level, LogLevel::Info);
+    assert!(
+        parsed.text.starts_with("12:00:00Z irlumed: "),
+        "UTC timestamp must carry explicit Z suffix: {}",
+        parsed.text
+    );
+
+    // 2. PRIORITY="4" (warning) without warning keywords maps to WRN.
+    let warn_json = r#"{"__REALTIME_TIMESTAMP":"1767096001000000","PRIORITY":"4","SYSLOG_IDENTIFIER":"pam_irlume","MESSAGE":"device latency elevated"}"#;
+    let parsed_warn = LogEntry::parse_journal_json(warn_json).expect("pam_irlume entry retained");
+    assert_eq!(parsed_warn.level, LogLevel::Warn);
+
+    // 3. PRIORITY="3" (err) maps to ERR.
+    let err_json = r#"{"__REALTIME_TIMESTAMP":"1767096002000000","PRIORITY":"3","_SYSTEMD_UNIT":"irlume-lightdm-refresh.service","MESSAGE":"socket failed"}"#;
+    let parsed_err = LogEntry::parse_journal_json(err_json).expect("irlume unit retained");
+    assert_eq!(parsed_err.level, LogLevel::Err);
+
+    // 4. Unrelated runuser noise mentioning username "irlume-qa" is filtered out.
+    let runuser_noise = r#"{"__REALTIME_TIMESTAMP":"1767096003000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"runuser","_COMM":"runuser","MESSAGE":"pam_unix(runuser:session): session opened for user irlume-qa"}"#;
+    assert!(
+        LogEntry::parse_journal_json(runuser_noise).is_none(),
+        "unrelated runuser lines containing 'irlume' in a username must be filtered out"
+    );
+
+    // 5. Legitimate gkr-pam message referencing irlume stays visible.
+    let gkr_line = r#"{"__REALTIME_TIMESTAMP":"1767096004000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"gkr-pam","MESSAGE":"irlume unlocked login keyring"}"#;
+    assert!(
+        LogEntry::parse_journal_json(gkr_line).is_some(),
+        "legitimate gkr-pam irlume message must stay visible"
+    );
+
+    // 6. ADR-0030 redaction still applies to parsed JSON entries (no score/threshold/similarity).
+    let score_json = r#"{"__REALTIME_TIMESTAMP":"1767096005000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlumed","MESSAGE":"match score=0.912 threshold=0.650 similarity=0.91"}"#;
+    let redacted = LogEntry::parse_journal_json(score_json).expect("irlumed entry retained");
+    assert!(
+        !redacted.text.contains("0.912") && !redacted.text.contains("0.650"),
+        "biometric scores/thresholds must stay redacted: {}",
+        redacted.text
+    );
+
+    // 7. journalctl_drawer_args() passes the broad upstream crate::logs::PATTERN so
+    //    helper-unit messages like `irlume: another irlume PAM operation` from
+    //    `irlume-reconcile.service` and all four `irlume-lightdm-*` units reach
+    //    Rust's stricter `is_relevant_journal_record` filter.
+    let argv = super::sheets::logs_drawer::journalctl_drawer_args();
+    assert!(argv.contains(&"-o") && argv.contains(&"json"), "{argv:?}");
+    let grep_pos = argv
+        .iter()
+        .position(|a| *a == "-g")
+        .expect("-g flag in journalctl_drawer_args");
+    let pattern = argv[grep_pos + 1];
+    assert_eq!(pattern, crate::logs::PATTERN);
+    assert!(
+        pattern
+            .split('|')
+            .any(|tok| "irlume: another irlume PAM operation".contains(tok)),
+        "upstream journalctl -g pattern must admit helper-unit 'irlume: ...' lines: {pattern}"
+    );
+    let reconcile_msg = r#"{"__REALTIME_TIMESTAMP":"1767096006000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlume","_SYSTEMD_UNIT":"irlume-reconcile.service","MESSAGE":"irlume: another irlume PAM operation is in progress"}"#;
+    let parsed_reconcile = LogEntry::parse_journal_json(reconcile_msg)
+        .expect("irlume-reconcile.service helper message must be retained");
+    assert_eq!(parsed_reconcile.level, LogLevel::Info);
+    for unit in [
+        "irlume-lightdm-prepare.service",
+        "irlume-lightdm-refresh.service",
+        "irlume-lightdm-refresh.path",
+        "irlume-lightdm-refresh.timer",
+    ] {
+        let systemd_unit_json = format!(
+            r#"{{"__REALTIME_TIMESTAMP":"1767096006000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"systemd","UNIT":"{unit}","MESSAGE":"Started {unit}"}}"#
+        );
+        assert!(
+            LogEntry::parse_journal_json(&systemd_unit_json).is_some(),
+            "systemd log line for {unit} must be retained"
+        );
+    }
+
+    // 8. Oversized (>16 KiB) JSON journal line truncated by read_bounded_line must NOT
+    //    fall through to plain-text parsing and dump raw systemd metadata like __CURSOR/_MACHINE_ID.
+    let huge_padding = "x".repeat(20_000);
+    let oversized_json = format!(
+        r#"{{"__CURSOR":"s=secretcursor","_MACHINE_ID":"deadbeef12345678","PRIORITY":"6","SYSLOG_IDENTIFIER":"runuser","MESSAGE":"{huge_padding}"}}"#
+    );
+    let mut reader = std::io::Cursor::new(format!("{oversized_json}\n"));
+    let bounded = super::sheets::logs_drawer::read_bounded_line(&mut reader, 16_384)
+        .unwrap()
+        .expect("bounded line read");
+    let parsed_oversized = LogEntry::parse_stream_line(bounded.trim_end_matches(['\r', '\n']));
+    assert!(
+        parsed_oversized.is_none(),
+        "truncated oversized JSON journal line must be dropped, never dumped as raw metadata: {parsed_oversized:?}"
+    );
+}
+
+#[test]
+fn pr4_review_palette_enter_never_executes_vanished_fallback_and_sheet_clicks_clear_feedback() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+
+    let _guard = dead_socket();
+    // 1. Command Palette: if the selected command vanishes before Enter, pressing Enter
+    //    must NOT execute the substituted fallback action; it stays open showing the notice
+    //    and only a second explicit Enter executes the fallback.
+    let mut app = camera_controls_app();
+    app.screen = SC_PROFILES;
+    app.toggle_command_palette();
+    let cam_idx = app
+        .palette_entries("")
+        .iter()
+        .position(|(_, _, a)| matches!(a, PaletteAction::InspectV4l2))
+        .expect("InspectV4l2 available when camera present");
+    for _ in 0..cam_idx {
+        app.on_key(KeyCode::Down);
+    }
+    // Withdraw camera capabilities (both with and without prior recompute_visible).
+    app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    app.reported_caps = app.caps;
+    app.recompute_visible();
+    let screen_before = app.screen;
+    app.on_key(KeyCode::Enter);
+    assert!(
+        app.palette.is_some(),
+        "first Enter after tracked command vanished must keep palette open instead of running fallback"
+    );
+    assert_eq!(app.screen, screen_before);
+    assert!(app.confirm.is_none());
+    assert!(
+        app.palette
+            .as_ref()
+            .and_then(|p| p.vanished_notice.as_ref())
+            .is_some(),
+        "vanished notice must remain visible after blocked Enter"
+    );
+    // Second explicit Enter confirms and executes the acknowledged fallback row.
+    app.on_key(KeyCode::Enter);
+    assert!(
+        app.palette.is_none(),
+        "second explicit Enter must execute the acknowledged fallback row"
+    );
+    if app.op.is_some() {
+        wait_op_done(&mut app);
+    }
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+
+    // 2. Pointer clicks on Doctor filter/row and Logs level/row clear stale inline feedback.
+    let mut sheet_app = test_app();
+    sheet_app.advanced = true;
+    let area = Rect::new(0, 0, 100, 28);
+    let rows = vec![
+        DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "daemon_service",
+            state: DoctorState::Fail,
+            detail: Some("stopped".into()),
+        }),
+        DoctorCheckRow::from_report_check(DoctorCheck {
+            id: "platform_os",
+            state: DoctorState::Pass,
+            detail: Some("Arch".into()),
+        }),
+    ];
+    let mut doc = DoctorSheet::from_checks("alice", rows);
+    doc.feedback = Some(("stale copy note".into(), false));
+    sheet_app.doctor_sheet = Some(doc);
+    let _ = draw_text_at(&sheet_app, area.width, area.height);
+    let fail_chip = target_rect(&sheet_app, |c| {
+        matches!(
+            c,
+            Click::DoctorFilter(sheets::doctor_sheet::DoctorFilter::Fail)
+        )
+    })
+    .expect("Doctor Fail filter chip");
+    sheet_app.on_click(fail_chip.x + 1, fail_chip.y, area);
+    assert!(
+        sheet_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+        "clicking Doctor filter chip must clear stale feedback"
+    );
+    sheet_app.doctor_sheet.as_mut().unwrap().feedback = Some(("stale copy note".into(), false));
+    let _ = draw_text_at(&sheet_app, area.width, area.height);
+    let doc_row = target_rect(&sheet_app, |c| matches!(c, Click::DoctorRow(0)))
+        .expect("Doctor row 0 hitbox");
+    sheet_app.on_click(doc_row.x + 1, doc_row.y, area);
+    assert!(
+        sheet_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+        "clicking Doctor row must clear stale feedback"
+    );
+    sheet_app.doctor_sheet = None;
+
+    let mut drawer = LogsDrawer::from_entries(
+        &[
+            "irlumed[1]: INFO first",
+            "irlumed[1]: WARN second",
+        ],
+        None,
+    );
+    drawer.feedback = Some(("stale copy note".into(), false));
+    sheet_app.logs_drawer = Some(drawer);
+    let _ = draw_text_at(&sheet_app, area.width, area.height);
+    let warn_chip = target_rect(&sheet_app, |c| {
+        matches!(
+            c,
+            Click::LogsLevel(sheets::logs_drawer::LogLevelFilter::Warn)
+        )
+    })
+    .expect("Logs WARN level chip");
+    sheet_app.on_click(warn_chip.x + 1, warn_chip.y, area);
+    assert!(
+        sheet_app.logs_drawer.as_ref().unwrap().feedback.is_none(),
+        "clicking Logs level chip must clear stale feedback"
+    );
+    sheet_app.logs_drawer.as_mut().unwrap().feedback = Some(("stale copy note".into(), false));
+    let _ = draw_text_at(&sheet_app, area.width, area.height);
+    let log_row = target_rect(&sheet_app, |c| matches!(c, Click::LogsRow(0)))
+        .expect("Logs row 0 hitbox");
+    sheet_app.on_click(log_row.x + 1, log_row.y, area);
+    assert!(
+        sheet_app.logs_drawer.as_ref().unwrap().feedback.is_none(),
+        "clicking Logs row must clear stale feedback"
+    );
+}

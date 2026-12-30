@@ -572,7 +572,7 @@ fn diagnostics_fix_action_row_is_drawn_once() {
     scroll_to_end(&mut app);
     let rows = fix_rows(&app, 120, 24);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].1.contains("[f] Fix Selected"), "{rows:?}");
+    assert!(rows[0].1.contains("[f] View instructions"), "{rows:?}");
 }
 
 /// ADR-0030 §1.4: keys are on action rows and in the bottom bar, never
@@ -1592,4 +1592,217 @@ fn camera_profiles_row_stays_ok_on_future_schema_info_and_warns_on_malformed() {
         "malformed profile must carry manual remediation"
     );
     assert!(row.detail.contains("bad.toml"), "{}", row.detail);
+}
+
+#[test]
+fn pr4_login_and_apps_preserves_full_badge_or_drops_clipped_target() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.pam_cache.rows = vec![
+        ("sddm-autologin-greeter-very-long-service-name".into(), true, false),
+        ("sudo".into(), true, true),
+    ];
+    app.recompute_visible();
+    app.enter_screen(SC_PAM);
+
+    // 122x40 across 35%, default, and 70% splits: full "[ ○ not wired ]" badge survives cleanly.
+    for split in [Some(35), None, Some(70)] {
+        app.split_ratio_pct = split;
+        let text = draw_text_at(&app, 122, 40);
+        assert!(
+            text.contains("[ ○ not wired ]"),
+            "Login & Apps at 122x40 split={split:?} must reserve full '[ ○ not wired ]' badge:\n{text}"
+        );
+        assert!(
+            !text.contains("[ ○ not wi…"),
+            "Login & Apps must never render truncated '[ ○ not wi…':\n{text}"
+        );
+    }
+
+    // Ultra-narrow viewport (28 cols) where the badge itself cannot fit drops the inline toggle target.
+    app.split_ratio_pct = None;
+    let tiny = draw_text_at(&app, 28, 24);
+    assert!(
+        !tiny.contains("[ ○ not wi…"),
+        "ultra-narrow Login & Apps must not render a truncated badge:\n{tiny}"
+    );
+    let badge_targets = app
+        .click_targets
+        .borrow()
+        .iter()
+        .filter(|(r, c)| {
+            matches!(c, Click::Key(KeyCode::Char('w'))) && r.y >= 4 && r.width < 15
+        })
+        .count();
+    assert_eq!(
+        badge_targets, 0,
+        "clipped inline badge must not register an active click target"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_diagnostics_refresh_notice_never_shifts_rows_under_pointer() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.split_ratio_pct = Some(35);
+    app.recompute_visible();
+    app.enter_screen(SC_REPAIR);
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+    app.probes_landed = true;
+    app.repair = vec![
+        check_row("Daemon (irlumed)", Sev::Fail, Fix::Root(RootFix::RestartDaemon)),
+        check_row("Login wiring", Sev::Ok, Fix::None),
+    ];
+
+    let first_row_rect = |a: &App| -> Rect {
+        let _ = draw_text_at(a, 120, 35);
+        target_rect(a, |c| matches!(c, Click::Select(0)))
+            .expect("first Diagnostics check row rect")
+    };
+
+    let before = first_row_rect(&app);
+    let (_tx, rx) = mpsc::channel();
+    app.probes_load = Some(rx);
+    let during = first_row_rect(&app);
+    app.probes_load = None;
+    let after = first_row_rect(&app);
+
+    assert_eq!(
+        before, during,
+        "refresh notice at 120x35 35% split must not shift first check row down"
+    );
+    assert_eq!(before, after);
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_diagnostics_fix_button_and_f6_match_selected_check_remedy() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.probes_landed = true;
+    app.recompute_visible();
+    app.enter_screen(SC_REPAIR);
+
+    // 1. Empty check list: no Fix Selected button, no 'f' in screen_actions/Help,
+    //    but pressing 'f' still gives explanatory fallback.
+    app.repair.clear();
+    let empty_frame = draw_text_at(&app, 90, 24);
+    assert!(!empty_frame.contains("[f] Fix Selected"), "{empty_frame}");
+    assert!(!app.screen_actions().iter().any(|(k, _)| *k == "f"));
+    let before_log = app.activity.len();
+    app.on_key(KeyCode::Char('f'));
+    assert!(app.activity.len() > before_log);
+
+    // 2. Passing Fix::None check: no Fix Selected button, no 'f' stop.
+    app.repair = vec![
+        check_row("Daemon", Sev::Ok, Fix::None),
+        check_row("Manual item", Sev::Warn, Fix::Manual("run `irlume doctor`".into())),
+        check_row("Broken item", Sev::Fail, Fix::Root(RootFix::RestartDaemon)),
+    ];
+    app.repair_sel = 0;
+    let pass_frame = draw_text_at(&app, 90, 24);
+    assert!(!pass_frame.contains("[f] Fix Selected"), "{pass_frame}");
+    assert!(!app.screen_actions().iter().any(|(k, _)| *k == "f"));
+
+    // 3. Fix::Manual check: button, screen_actions, and Help say "View instructions".
+    app.repair_sel = 1;
+    let manual_frame = draw_text_at(&app, 90, 36);
+    assert!(
+        manual_frame.contains("[f] View instructions"),
+        "Manual fix must render [f] View instructions:\n{manual_frame}"
+    );
+    assert_eq!(app.screen_actions()[0], ("f", "View instructions"));
+    assert!(app.help_body().contains("View instructions"));
+
+    // 4. Actionable Fix::Root check: button, screen_actions, and Help say "Fix Selected".
+    app.repair_sel = 2;
+    let fix_frame = draw_text_at(&app, 90, 36);
+    assert!(
+        fix_frame.contains("[f] Fix Selected"),
+        "Actionable fix must render [f] Fix Selected:\n{fix_frame}"
+    );
+    assert_eq!(app.screen_actions()[0], ("f", "Fix Selected Issue…"));
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_overview_last_attempt_cause_untruncated_at_90_cols() {
+    use irlume_common::{AttemptEntry, AttemptKind, AttemptRecord, AttemptResult, AttemptSurface};
+
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.reported_caps = app.caps;
+    app.probes_landed = true;
+    app.probes.login_wired = true;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alex", &["front"])];
+    app.recompute_visible();
+    app.enter_screen(SC_WELCOME);
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    for cause in attempts::ALL_CAUSES {
+        let phrase = attempts::cause_phrase(Some(cause));
+        app.attempts = Some(AttemptsReply::Loaded(Box::new(AttemptRecord {
+            latest_authenticate: Some(AttemptEntry {
+                at: now_unix.saturating_sub(120),
+                seq: 1,
+                kind: AttemptKind::Authenticate,
+                surface: AttemptSurface::Elevation,
+                result: AttemptResult::Refused,
+                cause: Some(cause),
+                elapsed_ms: 420,
+                capture_ms: None,
+                camera: None,
+            }),
+            ..AttemptRecord::default()
+        })));
+        for w in [89u16, 90u16, 91u16] {
+            let frame = draw_text_at(&app, w, 24);
+            let content_flat = frame
+                .lines()
+                .map(|line| {
+                    line.split_once("││")
+                        .map_or(line, |(_, right)| right)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(['│', '╭', '╮', '╰', '╯', '─'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                content_flat.contains(phrase),
+                "Overview at {w}x24 truncated cause {cause:?} ('{phrase}'):\n{frame}"
+            );
+            assert!(
+                frame.contains("Test Recognition") || frame.contains("Connect Login"),
+                "Overview at {w}x24 must keep primary CTA visible:\n{frame}"
+            );
+        }
+    }
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
 }

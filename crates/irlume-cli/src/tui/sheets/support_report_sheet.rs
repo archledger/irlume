@@ -41,6 +41,8 @@ pub(in crate::tui) struct SupportReportSheet {
     pub rx: Option<mpsc::Receiver<Result<SupportReportOutcome, String>>>,
     pub scroll: u16,
     pub max_scroll: Cell<u16>,
+    /// Inline status feedback for sheet-local actions such as `[y]` copy path.
+    pub feedback: Option<(String, bool)>,
 }
 
 impl SupportReportSheet {
@@ -64,6 +66,7 @@ impl SupportReportSheet {
             rx: Some(rx),
             scroll: 0,
             max_scroll: Cell::new(0),
+            feedback: None,
         }
     }
 
@@ -74,6 +77,7 @@ impl SupportReportSheet {
             rx: None,
             scroll: 0,
             max_scroll: Cell::new(0),
+            feedback: None,
         }
     }
 
@@ -84,6 +88,7 @@ impl SupportReportSheet {
             rx: None,
             scroll: 0,
             max_scroll: Cell::new(0),
+            feedback: None,
         }
     }
 
@@ -219,6 +224,11 @@ impl App {
     }
 
     pub(in crate::tui) fn handle_support_report_sheet_key(&mut self, code: KeyCode) {
+        if !matches!(code, KeyCode::Char('y')) {
+            if let Some(sheet) = self.support_report_sheet.as_mut() {
+                sheet.feedback = None;
+            }
+        }
         match code {
             KeyCode::Esc => {
                 self.dismiss_support_report_sheet();
@@ -247,24 +257,54 @@ impl App {
                 }
             }
             KeyCode::Char('y') => {
-                let ready_copy = self
-                    .support_report_sheet
-                    .as_ref()
-                    .and_then(|s| match &s.state {
-                        SupportReportState::Ready(out) => Some(out.copy_path.clone()),
-                        _ => None,
-                    });
-                match ready_copy {
-                    Some(Some(path)) => {
-                        self.copy_text_osc52("report path", &path, true);
+                enum CopyChoice {
+                    Path(String),
+                    NonUtf8,
+                    Generating,
+                    Failed,
+                }
+                let choice = self.support_report_sheet.as_ref().map(|s| match &s.state {
+                    SupportReportState::Ready(out) => match &out.copy_path {
+                        Some(path) => CopyChoice::Path(path.clone()),
+                        None => CopyChoice::NonUtf8,
+                    },
+                    SupportReportState::Generating { .. } => CopyChoice::Generating,
+                    SupportReportState::Failed(_) => CopyChoice::Failed,
+                });
+                let feedback = match choice {
+                    Some(CopyChoice::Path(path)) => {
+                        match self.copy_text_osc52("report path", &path, true) {
+                            widgets::context_menu::CopyOutcome::SentToClipboard => {
+                                Some(("Clipboard request sent (report path)".to_string(), false))
+                            }
+                            widgets::context_menu::CopyOutcome::FallbackLogged => Some((
+                                "Clipboard unavailable; report path logged to Activity".to_string(),
+                                true,
+                            )),
+                            widgets::context_menu::CopyOutcome::Unavailable => Some((
+                                "Clipboard unavailable (OSC 52 unsupported or > 512 B)".to_string(),
+                                true,
+                            )),
+                        }
                     }
-                    Some(None) => {
+                    Some(CopyChoice::NonUtf8) => {
                         self.show_toast(
                             "Copy path unavailable for non-UTF-8 path; copy from terminal or inspect saved path",
                             false,
                         );
+                        Some(("Copy path unavailable (non-UTF-8 path)".to_string(), true))
                     }
-                    None => {}
+                    Some(CopyChoice::Generating) => Some((
+                        "Report is still generating; wait before copying path".to_string(),
+                        true,
+                    )),
+                    Some(CopyChoice::Failed) => {
+                        Some(("No saved report path to copy".to_string(), true))
+                    }
+                    None => None,
+                };
+                if let (Some(sheet), Some(fb)) = (self.support_report_sheet.as_mut(), feedback) {
+                    sheet.feedback = Some(fb);
                 }
             }
             _ => {}
@@ -291,8 +331,29 @@ impl App {
             return;
         }
         let theme = th();
-        let [body_area, footer_row] =
-            Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
+        let feedback_h = u16::from(sheet.feedback.is_some());
+        let [body_area, feedback_row, footer_row] = Layout::vertical([
+            Constraint::Min(2),
+            Constraint::Length(feedback_h),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        if let Some((msg, is_warn)) = &sheet.feedback {
+            let (glyph, style) = if *is_warn {
+                ("⚠ ", Style::new().fg(theme.warn))
+            } else {
+                ("● ", Style::new().fg(theme.ok))
+            };
+            let fb_line = clip_line(
+                Line::from(vec![
+                    Span::styled(glyph, style.add_modifier(Modifier::BOLD)),
+                    Span::styled(msg.clone(), style),
+                ]),
+                usize::from(feedback_row.width),
+            );
+            f.render_widget(Paragraph::new(fb_line), feedback_row);
+        }
 
         match &sheet.state {
             SupportReportState::Generating { started } => {

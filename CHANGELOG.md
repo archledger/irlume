@@ -134,6 +134,30 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Polish TUI views, sheets, filters, and action consistency: compact the
+  Preferences inference-backend summary at 80x24 and 90x24 so actionable
+  settings stay visible on entry, reveal offscreen selected rows before
+  proposing a `Space` toggle, preserve the selected setting across filter
+  edits and sub-tab switches, count visible backend matches in the filter
+  badge, and clear `F6` focus and filter editing on setting-row right-clicks;
+  fix committed filter-bar click caret placement and make the Logs drawer
+  filter bar clickable in idle/committed/editing states with anchored paused
+  paste; stabilize `Ctrl+K` Command Palette selection across catalog shrinks
+  without silently running a vanished fallback on `Enter`, scope palette
+  shortcuts to their screen in the preview, and expand `F2` More actions
+  descriptions with `Alt+Up`/`Alt+Down` scrolling; split Cameras summary and
+  Details scroll offsets, protect status wording on narrow 35% splits, make
+  unpaired candidates and MIPI advisories scrollable, and wrap the
+  empty-inventory caveat cleanly; unify Simple Mode recovery/wallet labels and
+  Preferences `o` (`Sensor Policy`) / `c` (`Readiness`) labels, keep full
+  Login & Apps status badges, hold Diagnostics row layout steady during
+  refresh, omit non-actionable `Fix Selected` buttons, preserve full Overview
+  last-attempt causes at 90 columns, and show `"Loading profiles..."` in Faces
+  while profile loads are pending; and add inline sheet copy feedback, `[x]`
+  close buttons on floating context menus, explicit UTC timestamps, and
+  structured systemd journal `PRIORITY` parsing with unit-aware filtering in
+  the Logs drawer (#1753).
+
 - Unify `irlume tui` overlay rendering and input dispatch under a single
   authoritative `TopLayer` z-order (keeping blocking confirmations and inputs
   above dismissible overlays, isolating Help keys without losing scroll,

@@ -2539,3 +2539,313 @@ fn light_state_gather_preserves_daemon_split_trust_from_health() {
         assert_eq!(health.split_trust, split_trust, "case {case_idx}");
     }
 }
+
+#[test]
+fn pr4_cameras_summary_and_details_keep_independent_scroll_offsets() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.pairs = vec![
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video0".into(),
+            ir: "/dev/video2".into(),
+            id: Some("3277:0059".into()),
+            fixed: true,
+            privacy: false,
+            name: Some("Integrated Cam A".into()),
+            identity: Some("3277:0059".into()),
+            serial_present: false,
+            port_chain: Some("pci-0000:00:14.0-usb-0:1".into()),
+            descriptor_token: None,
+            handle: None,
+        },
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video4".into(),
+            ir: "/dev/video6".into(),
+            id: Some("046d:085e".into()),
+            fixed: false,
+            privacy: false,
+            name: Some("External Cam B".into()),
+            identity: Some("046d:085e".into()),
+            serial_present: false,
+            port_chain: Some("pci-0000:00:14.0-usb-0:2".into()),
+            descriptor_token: None,
+            handle: None,
+        },
+    ];
+    app.recompute_visible();
+    app.enter_screen(SC_CAMERAS);
+
+    // Narrow 80x24: scroll summary down, then press Enter to open Details.
+    let area = Rect::new(0, 0, 80, 24);
+    let _ = draw_text_at(&app, area.width, area.height);
+    let (_, bounds, _, max_sum) = app.page_view.get();
+    assert!(max_sum > 0, "Cameras summary at 80x24 should be scrollable");
+    app.page_view.set((SC_CAMERAS, bounds, max_sum, max_sum));
+    let _ = draw_text_at(&app, area.width, area.height);
+
+    // Opening Details starts cleanly at scroll 0.
+    app.on_key(KeyCode::Enter);
+    assert!(app.cam_details);
+    let details_frame = draw_text_at(&app, area.width, area.height);
+    assert_eq!(
+        app.page_view.get().2,
+        0,
+        "opening Camera Details must start at scroll offset 0:\n{details_frame}"
+    );
+    assert!(
+        details_frame.contains("Integrated Cam A") || details_frame.contains("/dev/video0"),
+        "{details_frame}"
+    );
+
+    // Scroll inside Details, then move selection to Cam B -> Details resets to 0.
+    let (_, dbounds, _, dmax) = app.page_view.get();
+    if dmax > 0 {
+        app.page_view.set((SC_CAMERAS, dbounds, dmax, dmax));
+    }
+    app.on_key(KeyCode::Down);
+    let _ = draw_text_at(&app, area.width, area.height);
+    assert_eq!(
+        app.page_view.get().2,
+        0,
+        "changing selected camera must reset Camera Details scroll to 0"
+    );
+
+    // Esc closes Details and restores the prior summary scroll offset.
+    app.on_key(KeyCode::Esc);
+    assert!(!app.cam_details);
+    let _ = draw_text_at(&app, area.width, area.height);
+    assert_eq!(
+        app.page_view.get().2,
+        max_sum,
+        "closing Camera Details must restore the prior summary scroll offset"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_cameras_unpaired_candidates_scroll_and_clear_when_pairs_arrive() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.pairs.clear();
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates = (0..8)
+        .map(|i| irlume_common::live_camera::CameraCandidate {
+            endpoint_paths: vec![format!("/dev/video{}", i * 2), format!("/dev/video{}", i * 2 + 1)],
+            ..snap.cameras.candidates[0].clone()
+        })
+        .collect();
+    let now = app.now();
+    app.apply_live_snapshot(snap, now);
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.recompute_visible();
+    app.enter_screen(SC_CAMERAS);
+
+    let area = Rect::new(0, 0, 80, 24);
+    let top_frame = draw_text_at(&app, area.width, area.height);
+    assert!(top_frame.contains("/dev/video0"), "{top_frame}");
+    assert!(
+        !app.click_targets
+            .borrow()
+            .iter()
+            .any(|(_, c)| matches!(c, Click::Select(_))),
+        "unpaired candidates must register zero pair selection targets"
+    );
+
+    // Scroll via Down / G and mouse wheel to reach candidate #8 (/dev/video14).
+    app.on_key(KeyCode::Down);
+    assert!(app.cam_candidate_scroll.get() >= 1);
+    app.on_key(KeyCode::Char('G'));
+    let bottom_frame = draw_text_at(&app, area.width, area.height);
+    assert!(
+        bottom_frame.contains("/dev/video14"),
+        "G on 8 unpaired candidates at 80x24 must reach candidate 8:\n{bottom_frame}"
+    );
+    app.on_key(KeyCode::Char('g'));
+    let reset_frame = draw_text_at(&app, area.width, area.height);
+    assert!(reset_frame.contains("/dev/video0"), "{reset_frame}");
+
+    let (cand_rect, cand_max) = app.cam_candidate_view.get();
+    assert!(cand_max > 0);
+    app.on_scroll(cand_rect.x + 2, cand_rect.y, area, 1);
+    assert_eq!(
+        app.cam_candidate_scroll.get(),
+        1,
+        "mouse wheel over candidate list must scroll candidates"
+    );
+
+    // When real pairs arrive, candidate scroll clears and normal pair selection works.
+    app.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("3277:0059".into()),
+        fixed: true,
+        privacy: false,
+        name: Some("Pair 1".into()),
+        identity: Some("3277:0059".into()),
+        serial_present: false,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    }];
+    let pair_frame = draw_text_at(&app, area.width, area.height);
+    assert_eq!(app.cam_candidate_scroll.get(), 0);
+    assert!(pair_frame.contains("Pair 1"), "{pair_frame}");
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_cameras_empty_inventory_caveat_wraps_without_midword_clip() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.pairs.clear();
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates.clear();
+    let now = app.now();
+    app.apply_live_snapshot(snap, now);
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.recompute_visible();
+    app.enter_screen(SC_CAMERAS);
+
+    for (w, h) in [(80u16, 24u16), (90u16, 24u16)] {
+        let frame = draw_text_at(&app, w, h);
+        let flat = frame
+            .replace(['│', '╭', '╮', '╰', '╯', '─'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains("other camera backends are not covered."),
+            "{w}x{h} empty-inventory caveat must wrap cleanly without mid-word clip:\n{frame}"
+        );
+    }
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn pr4_overview_and_cameras_promote_truthful_actions_without_camera() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    app.reported_caps = app.caps;
+    if let Some(h) = app.health.as_mut() {
+        h.rgb_dev = None;
+        h.ir_dev = None;
+        h.tier = "none".into();
+    }
+    app.pairs.clear();
+    app.pairs_known = true;
+    app.profiles_loaded = true;
+    app.profiles.clear();
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates.clear();
+    let now = app.now();
+    app.apply_live_snapshot(snap, now);
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.recompute_visible();
+
+    // Overview without camera must NOT promote `e Enroll Face` as primary/footer CTA.
+    app.screen = SC_WELCOME;
+    let ov_actions = app.screen_actions();
+    assert!(
+        ov_actions.first().is_some_and(|(k, _)| *k != "e"),
+        "Overview without camera must not promote Enroll Face first: {ov_actions:?}"
+    );
+    let ov_frame = draw_text_at(&app, 90, 24);
+    assert!(
+        !ov_frame.contains("e Enroll Face"),
+        "Overview footer/CTA must not advertise Enroll Face when no camera is present:\n{ov_frame}"
+    );
+
+    // Cameras with 0 pairs promotes Refresh / Diagnostics / Camera Controls, not Use This Camera.
+    app.screen = SC_CAMERAS;
+    let cam_actions = app.screen_actions();
+    assert_eq!(cam_actions[0].0, "r");
+    assert!(
+        !cam_actions.iter().any(|(k, _)| *k == "u" || *k == "enter"),
+        "Cameras with 0 pairs must not promote Use This Camera or Camera Details: {cam_actions:?}"
+    );
+    let cam_frame = draw_text_at(&app, 90, 24);
+    assert!(
+        cam_frame.contains("Refresh Cameras") && !cam_frame.contains("u Use This Camera"),
+        "Cameras with 0 pairs must promote Refresh/Diagnostics:\n{cam_frame}"
+    );
+}
+
+#[test]
+fn pr4_faces_pending_load_says_loading_profiles_not_decrypting() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.daemon_up = true;
+    app.profiles_loaded = false;
+    app.profiles.clear();
+    let (_tx, rx) = mpsc::channel();
+    app.profiles_load = Some(rx);
+    app.screen = SC_PROFILES;
+
+    let frame = draw_text_at(&app, 90, 24);
+    assert!(
+        frame.contains("Loading profiles"),
+        "Faces pending load must say 'Loading profiles…':\n{frame}"
+    );
+    assert!(
+        !frame.to_ascii_lowercase().contains("decrypting"),
+        "Faces pending load must never claim 'decrypting the enrollment under the TPM key':\n{frame}"
+    );
+}
+
+#[test]
+fn pr4_review_cameras_mipi_advisory_overflow_uses_advisories_header_noun() {
+    let _guard = dead_socket();
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.pairs.clear();
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates.clear();
+    let now = app.now();
+    app.apply_live_snapshot(snap, now);
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.probes.mipi_advisories = (0..6)
+        .map(|i| {
+            format!(
+                "MIPI IPU6 sensor advisory #{i}: requires libcamera / Intel IPU6 stack rather than UVC"
+            )
+        })
+        .collect();
+    app.recompute_visible();
+    app.enter_screen(SC_CAMERAS);
+
+    let frame = draw_text_at(&app, 80, 24);
+    assert!(
+        frame.contains("advisories 1-"),
+        "overflowing MIPI advisories header must say 'advisories', not 'candidates':\n{frame}"
+    );
+    assert!(
+        !frame.contains("candidates 1-"),
+        "overflowing MIPI advisories header must not mislabel rows as 'candidates':\n{frame}"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

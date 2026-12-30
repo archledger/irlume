@@ -277,26 +277,8 @@ for unit in irlume-reconcile.path irlume-reconcile.timer; do
         systemctl start "$unit" &>/dev/null || :
     fi
 done
-# The timer is NEW in 0.7.0 and %%systemd_post only applies presets on a FRESH
-# install, so an upgrader would never get the backstop. Arm it once, recorded by
-# a marker, leaving a later deliberate disable alone.
-# rpm-ostree runs scriptlets in a bwrap sandbox with /var read-only, and any
-# scriptlet failure aborts the whole `rpm-ostree install` transaction
-# (verified on Silverblue 44, 0.11.1: layering was impossible). Note the
-# touch below must stay `touch`: the old `: > marker` is a redirection on
-# the POSIX special builtin `:`, and a redirection failure there aborts
-# the entire /bin/sh scriptlet, which `|| :` cannot catch.
-# The marker simply stays unwritten on ostree, so this block re-runs on
-# every upgrade (the sandboxed `systemctl enable` is inert there);
-# The shared tmpfiles rule creates /var/lib/irlume privately on ordinary
-# installs; the mkdir below is the same-mode fallback and stays inert on
-# rpm-ostree's read-only /var.
-if [ ! -e /var/lib/irlume/.reconcile-timer-armed ]; then
-    systemctl enable --now irlume-reconcile.timer &>/dev/null || :
-    # /var/lib is system-owned and already exists; only the leaf is ours.
-    mkdir -p -m 0700 /var/lib/irlume 2>/dev/null || :
-    touch /var/lib/irlume/.reconcile-timer-armed 2>/dev/null || :
-fi
+# The pre-0.7.0 timer migration lives in %%triggerun below because $1 here
+# only counts installed instances and cannot tell which version is being replaced.
 if systemctl is-enabled --quiet irlume-reconcile.service &>/dev/null; then
     systemctl start irlume-reconcile.service &>/dev/null || :
 fi
@@ -305,6 +287,13 @@ fi
 # counts installed packages and cannot tell which version is being replaced.
 
 %preun
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+    # These are pulled in by LightDM, not enabled independently. Stop the
+    # triggers before their worker, but never stop the preparation unit:
+    # LightDM Requires it, so stopping it would take the greeter down too.
+    systemctl stop irlume-lightdm-refresh.path irlume-lightdm-refresh.timer &>/dev/null || :
+    systemctl stop irlume-lightdm-refresh.service &>/dev/null || :
+fi
 %systemd_preun irlumed.socket irlumed.service irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service
 
 %postun
@@ -312,6 +301,31 @@ fi
 %systemd_postun irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service
 if [ "$1" -eq 0 ] && [ -d /var/cache/irlume ]; then
     rm -rf /var/cache/irlume 2>/dev/null || :
+fi
+
+# The timer is NEW in 0.7.0 and %%systemd_post only applies presets on a FRESH
+# install, so an upgrader from before 0.7.0 would never get the backstop. This
+# has to be a versioned trigger: in %%post, $1 counts installed packages and
+# cannot tell whether the replaced package predates 0.7.0, so checking the
+# marker there undid an administrator's disable on modern upgrades whenever
+# /var/lib/irlume/.reconcile-timer-armed was absent.
+# Use %%triggerun (rpm-scriptlets(7) Example 4; the new package's timer unit is
+# already unpacked and %%post has already run) rather than a second
+# %%triggerpostun on `irlume`: RPM breaks after the first matching trigger per
+# (sense, source, target), so two %%triggerpostun hooks on `irlume` would
+# suppress the < 0.2.0 re-enroll notice below on 0.1.x upgrades.
+# Only record the marker when enablement succeeds. rpm-ostree runs scriptlets
+# in a bwrap sandbox with /var read-only, and any scriptlet failure aborts
+# `rpm-ostree install` (verified on Silverblue 44, 0.11.1). Keep `touch`
+# (never `: > marker`, whose redirection failure on the POSIX special builtin
+# aborts /bin/sh even with `|| :`).
+%triggerun -- irlume < 0.7.0
+if [ ! -e /var/lib/irlume/.reconcile-timer-armed ]; then
+    if systemctl enable --now irlume-reconcile.timer &>/dev/null; then
+        # /var/lib is system-owned and already exists; only the leaf is ours.
+        mkdir -p -m 0700 /var/lib/irlume 2>/dev/null || :
+        touch /var/lib/irlume/.reconcile-timer-armed 2>/dev/null || :
+    fi
 fi
 
 # 0.2.0 removed the IR adapter, so IR templates enrolled under 0.1.x no longer

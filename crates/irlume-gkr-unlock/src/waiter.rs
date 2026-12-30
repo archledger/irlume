@@ -234,7 +234,8 @@ impl Plan {
 /// How one wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// `CHANGE(token, token)` succeeded, and `UNLOCK(token)` followed it.
+    /// `CHANGE(token, token)` succeeded; best-effort `UNLOCK(token)` followed
+    /// when time remained before the bound and no stop was requested.
     Delivered { after_ms: u64, daemon_pid: u32 },
     /// This user's gnome-keyring, identity checked, refused
     /// `CHANGE(token, token)`: the login keyring is keyed to something else.
@@ -627,8 +628,9 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
         AfterChange::Unlock { peer_pid } => {
             // The CHANGE already unlocked the keyring; this UNLOCK only clears
             // the typed password gnome-keyring recorded as a failed login
-            // secret, so its answer changes nothing here.
-            let _ = world.send(Op::Unlock, &[token], Expect::Peer(peer_pid));
+            // secret, so its answer changes nothing here and it is skipped once
+            // stopped or past the wait deadline.
+            maybe_cleanup_unlock(world, token, plan, peer_pid);
             Attempt::Done(delivered(world, plan, owner_pid))
         }
         AfterChange::Stale { .. } => Attempt::Done(Outcome::Stale {
@@ -644,8 +646,9 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
 
 /// Without a bus nothing names the daemon or says when it is initialized, so
 /// ask it directly: `CHANGE(token, token)` records nothing when it is refused,
-/// so repeating it is harmless, and one `UNLOCK` follows its success. This
-/// unlocks eventually, but a prompt a client already put on screen stays up.
+/// so repeating it is harmless, and one best-effort `UNLOCK` follows its
+/// success when time remains and no stop was requested. This unlocks
+/// eventually, but a prompt a client already put on screen stays up.
 fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
     world.log(Event::NoBus);
     let mut waiting = false;
@@ -664,7 +667,7 @@ fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             peer_pid,
         } = world.send(Op::Change, &[token, token], Expect::AnyPeer)
         {
-            let _ = world.send(Op::Unlock, &[token], Expect::Peer(peer_pid));
+            maybe_cleanup_unlock(world, token, plan, peer_pid);
             return delivered(world, plan, peer_pid);
         }
         if !waiting {
@@ -686,6 +689,13 @@ fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
         };
         world.sleep(POLL_INTERVAL.min(remaining));
     }
+}
+
+fn maybe_cleanup_unlock(world: &mut impl World, token: &[u8], plan: &Plan, peer_pid: u32) {
+    if world.stop_requested() || world.now() >= plan.deadline() {
+        return;
+    }
+    let _ = world.send(Op::Unlock, &[token], Expect::Peer(peer_pid));
 }
 
 fn delivered(world: &impl World, plan: &Plan, daemon_pid: u32) -> Outcome {
@@ -1516,6 +1526,172 @@ mod tests {
             w.sent.is_empty(),
             "an owner arriving at the deadline must not start a new 10 s I/O attempt"
         );
+    }
+
+    #[test]
+    fn followup_unlock_checks_deadline_and_stop_on_both_routes() {
+        for use_bus in [true, false] {
+            let label = if use_bus { "bus" } else { "poll" };
+
+            // 1. First op completes strictly before the bound -> follow-up UNLOCK runs.
+            let mut w = Script::new();
+            w.send_duration = Duration::from_millis(500);
+            if use_bus {
+                w = w
+                    .change_at(5.0, Some(OWNER))
+                    .serves(OWNER, DAEMON)
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            } else {
+                w.bus_from = None;
+                w = w
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            }
+            let plan = Plan {
+                started: w.start,
+                bound: Duration::from_secs(6),
+                uid: UID,
+            };
+            let outcome = run(&mut w, TOKEN, &plan);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Delivered {
+                        daemon_pid: DAEMON,
+                        ..
+                    }
+                ),
+                "{label} before bound: {outcome:?}"
+            );
+            assert_eq!(
+                w.sent.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+                vec![Op::Change, Op::Unlock],
+                "{label}: follow-up unlock must run when budget remains"
+            );
+            assert!(
+                w.send_started_at.iter().all(|at| *at < plan.bound),
+                "{label}: every send must start strictly before bound: {:?}",
+                w.send_started_at
+            );
+
+            // 2. First op completes exactly at the bound -> Delivered, NO follow-up UNLOCK.
+            let mut w = Script::new();
+            w.send_duration = Duration::from_secs(1);
+            if use_bus {
+                w = w
+                    .change_at(5.0, Some(OWNER))
+                    .serves(OWNER, DAEMON)
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            } else {
+                w.bus_from = None;
+                w = w
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            }
+            let plan = Plan {
+                started: w.start,
+                bound: Duration::from_secs(6),
+                uid: UID,
+            };
+            let outcome = run(&mut w, TOKEN, &plan);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Delivered {
+                        daemon_pid: DAEMON,
+                        ..
+                    }
+                ),
+                "{label} at bound: {outcome:?}"
+            );
+            assert_eq!(
+                w.sent.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+                vec![Op::Change],
+                "{label}: follow-up unlock must not start at the deadline"
+            );
+            assert!(w.send_started_at.iter().all(|at| *at < plan.bound));
+
+            // 3. First op completes after the bound -> Delivered, NO follow-up UNLOCK.
+            let mut w = Script::new();
+            w.send_duration = Duration::from_millis(1_100);
+            if use_bus {
+                w = w
+                    .change_at(5.0, Some(OWNER))
+                    .serves(OWNER, DAEMON)
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            } else {
+                w.bus_from = None;
+                w = w
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            }
+            let plan = Plan {
+                started: w.start,
+                bound: Duration::from_secs(6),
+                uid: UID,
+            };
+            let outcome = run(&mut w, TOKEN, &plan);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Delivered {
+                        daemon_pid: DAEMON,
+                        ..
+                    }
+                ),
+                "{label} after bound: {outcome:?}"
+            );
+            assert_eq!(
+                w.sent.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+                vec![Op::Change],
+                "{label}: follow-up unlock must not start after expiry"
+            );
+            assert!(w.send_started_at.iter().all(|at| *at < plan.bound));
+
+            // 4. Stop requested during the first op (before bound) -> Delivered promptly,
+            //    NO follow-up UNLOCK.
+            let mut w = Script::new();
+            w.send_duration = Duration::from_millis(500);
+            if use_bus {
+                w.stop_at = Some(Duration::from_millis(5_200));
+                w = w
+                    .change_at(5.0, Some(OWNER))
+                    .serves(OWNER, DAEMON)
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            } else {
+                w.bus_from = None;
+                w.stop_at = Some(Duration::from_millis(5_200));
+                w = w
+                    .reply(answered(ControlResult::Ok))
+                    .reply(answered(ControlResult::Ok));
+            }
+            let plan = Plan {
+                started: w.start,
+                bound: Duration::from_secs(12),
+                uid: UID,
+            };
+            let outcome = run(&mut w, TOKEN, &plan);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Delivered {
+                        daemon_pid: DAEMON,
+                        ..
+                    }
+                ),
+                "{label} stop during first op: {outcome:?}"
+            );
+            assert_eq!(
+                w.sent.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+                vec![Op::Change],
+                "{label}: follow-up unlock must not start after a stop request"
+            );
+            assert!(w.send_started_at.iter().all(|at| *at < plan.bound));
+        }
     }
 
     /// The catalog carries numbers only. Reading this file's own source is

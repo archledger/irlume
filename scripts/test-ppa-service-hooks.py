@@ -25,7 +25,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DAEMON = "irlumed.service"
 SOCKET = "irlumed.socket"
 RECONCILE = ("irlume-reconcile.path", "irlume-reconcile.service", "irlume-reconcile.timer")
+LIGHTDM_REFRESH = (
+    "irlume-lightdm-refresh.path",
+    "irlume-lightdm-refresh.timer",
+    "irlume-lightdm-refresh.service",
+)
+LIGHTDM_PREPARE = "irlume-lightdm-prepare.service"
+LIGHTDM = "lightdm.service"
 UNITS = (DAEMON, SOCKET, *RECONCILE)
+SHIPPED_UNITS = (*UNITS, *LIGHTDM_REFRESH, LIGHTDM_PREPARE)
 # Where to report a problem: what the postinst prints on a first install, the
 # lines scripts/install.sh prints after a failure or for a daemon that is not
 # active.
@@ -206,8 +214,14 @@ class PpaServiceHookTests(unittest.TestCase):
             " -- Test <test@example.invalid>  Thu, 01 Jan 1970 00:00:00 +0000\n")
         units = cls.generated / "debian/irlume/usr/lib/systemd/system"
         units.mkdir(parents=True)
-        for name in UNITS:
+        for name in SHIPPED_UNITS:
             shutil.copy2(ROOT / "packaging/systemd" / name, units / name)
+        dropin = units / "lightdm.service.d"
+        dropin.mkdir()
+        shutil.copy2(
+            ROOT / "packaging/lightdm/50-irlume-pam.conf",
+            dropin / "50-irlume-pam.conf",
+        )
         tmpfiles = cls.generated / "debian/irlume/usr/lib/tmpfiles.d"
         tmpfiles.mkdir()
         shutil.copy2(ROOT / "packaging/tmpfiles.d/irlume.conf", tmpfiles / "irlume.conf")
@@ -259,6 +273,10 @@ class PpaServiceHookTests(unittest.TestCase):
                     enabled, active = "enabled", False
                 units[name] = {"enabled": enabled, "active": active,
                                "starts": 0, "restarts": 0, "stops": 0, "enable_checked": False}
+            for name in (*LIGHTDM_REFRESH, LIGHTDM_PREPARE, LIGHTDM):
+                units[name] = {"enabled": "static" if name != LIGHTDM else "enabled",
+                               "active": True, "starts": 0, "restarts": 0, "stops": 0,
+                               "enable_checked": False}
             state_path.write_text(json.dumps({"units": units, "calls": [], "errors": [],
                 "fresh": old is None, "policy": policy, "prepared": False, "profile_loaded": False,
                 "parser_fails": parser_fails, "reloads": 0, "activation_order": [], "purged": []}))
@@ -451,6 +469,35 @@ class PpaServiceHookTests(unittest.TestCase):
                     self.assert_unit(state, unit, "enabled", policy == 101, stops=int(policy == 0))
                 for unit in RECONCILE:
                     self.assertEqual(state["units"][unit]["stops"], int(policy == 0))
+                for unit in LIGHTDM_REFRESH:
+                    self.assertEqual(state["units"][unit]["active"], policy == 101, unit)
+                    self.assertEqual(state["units"][unit]["stops"], int(policy == 0), unit)
+                for unit in (LIGHTDM_PREPARE, LIGHTDM):
+                    self.assertTrue(state["units"][unit]["active"], unit)
+                    self.assertEqual(state["units"][unit]["stops"], 0, unit)
+                if policy == 0:
+                    stop_calls = [
+                        call for call in state["calls"]
+                        if call[0] == "systemctl" and "stop" in call
+                    ]
+                    triggers_idx = next(
+                        i for i, call in enumerate(stop_calls)
+                        if LIGHTDM_REFRESH[0] in call and LIGHTDM_REFRESH[1] in call
+                    )
+                    worker_idx = next(
+                        i for i, call in enumerate(stop_calls)
+                        if LIGHTDM_REFRESH[2] in call
+                    )
+                    self.assertLess(triggers_idx, worker_idx, stop_calls)
+
+    def test_remove_offline_root_or_no_systemd_leaves_lightdm_refresh_alone(self):
+        for label, extra in (("dpkg_root", {"dpkg_root": True}), ("no_systemd", {"systemd": False})):
+            with self.subTest(mode=label):
+                state = self.run_hook(("enabled", True), ("enabled", True),
+                                      hook="prerm", action="remove", **extra)
+                for unit in (*LIGHTDM_REFRESH, LIGHTDM_PREPARE, LIGHTDM):
+                    self.assertTrue(state["units"][unit]["active"], unit)
+                    self.assertEqual(state["units"][unit]["stops"], 0, unit)
 
     def test_upgrade_does_not_stop_units_before_replacement(self):
         hooks = ["prerm"] + (["preinst"] if "preinst" in self.hooks else [])

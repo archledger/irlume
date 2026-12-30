@@ -8,27 +8,30 @@ Dual RGB+IR authentication remains the default. Machine owners can explicitly op
 
 ### Inspect policy and prerequisites
 
-Check the installed policy and prerequisites without opening any camera:
+Check the currently saved and daemon-observed policy without opening any camera or changing settings:
 
 ```sh
 irlume auth sensor status
-irlume auth sensor preflight
 ```
 
-A passing preflight confirms only that the daemon found the configured IR target, its enrolled camera binding, compatible enrollment and recognizer models, and the mandatory FLIR IR PAD model. It does not guarantee that capture will finish within the service window or that login is qualified. Older daemons, unknown readiness values, and missing prerequisites fail closed to the password.
+While the default dual RGB+IR policy is active, `irlume auth sensor preflight` refuses because it validates an already-selected IR-only policy rather than probing a dual-policy host. Do not switch to IR-only solely to test readiness; verify this non-mutating prerequisite checklist before opting in:
+
+- An explicit camera pair is configured via `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` or saved `rgb`/`ir` entries in `/etc/irlume/cameras.conf` (auto-discovered pairs and legacy `capture_mode.*` keys do not qualify).
+- The IR camera uses a supported interface layout (an isolated USB IR interface, or the exact four-node shared-interface layout described below; paired-device support in `irlume doctor` or `irlume camera census` is separate from experimental IR-only readiness).
+- The account has a compatible IR enrollment bound to that configured camera (check `irlume profiles list`), and `irlume doctor` reports the required recognizer models and mandatory FLIR IR PAD model ready.
 
 ### Configure an explicit camera pair and opt in
 
-Experimental IR-only requires an explicit camera pair via `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` or saved `rgb`/`ir` entries in `/etc/irlume/cameras.conf`. Auto-discovered pairs and legacy `capture_mode.*` keys do not qualify.
+Experimental IR-only requires an explicit camera pair via `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` or saved `rgb`/`ir` entries in `/etc/irlume/cameras.conf`. After confirming the checklist above, pin the pair, opt in, and then run `irlume auth sensor preflight` to verify the selected IR-only policy without opening a camera:
 
 ```sh
 sudo irlume set-cameras RGB_NODE IR_NODE   # replace with verified image nodes, not metadata nodes
-irlume auth sensor preflight
-sudo irlume auth sensor ir-only --yes      # opt in
-sudo irlume auth sensor dual               # restore the default
+sudo irlume auth sensor ir-only --yes      # opt in (writes face_sensor_policy=ir-only-experimental)
+irlume auth sensor preflight               # verify the selected IR-only policy (camera-free)
+sudo irlume auth sensor dual               # restore the default at any time
 ```
 
-Preflight separates missing configuration, missing endpoints, unavailable identity metadata, changed targets, and unsupported interface layouts. Repeating `set-cameras` cannot fix an unsupported interface layout. Paired-device support in `irlume doctor` or `irlume camera census` is separate from experimental IR-only readiness.
+A passing preflight confirms only that IR-only is selected and that the daemon found the configured IR target, its enrolled camera binding, compatible enrollment and recognizer models, and the mandatory FLIR IR PAD model. It does not guarantee that capture will finish within the service window or that login is qualified. Older daemons, unknown readiness values, and missing prerequisites fail closed to the password. Preflight separates missing configuration, missing endpoints, unavailable identity metadata, changed targets, and unsupported interface layouts; repeating `set-cameras` cannot fix an unsupported interface layout.
 
 ### Scope and runtime behavior
 

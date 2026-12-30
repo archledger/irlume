@@ -89,7 +89,10 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 
 ### Trace schema versions (1 through 9)
 
-The recorder requests schema 9 (current daemons honor schemas 1 through 9; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
+The current recorder requests schema 9 without retrying an older schema on refusal, and each stream uses one fixed schema throughout (omitting `trace_schema` on the wire defaults to schema 1):
+
+- **Mixed-version directionality:** A `v0.21.0` daemon accepts at most schema 8, whereas a current daemon accepts schemas 1 through 9 (filtering schema-9 events out cleanly for schema-8 and older subscribers). Upgrading the CLI before restarting into a matching daemon therefore prevents recording until `irlumed` is upgraded and restarted, while a `v0.21.0` recorder can still subscribe to a newer daemon at schema 8. Keep the CLI and running daemon on matching versions when recording traces.
+- **Offline tool schema ranges:** `irlume trace summary` and `irlume trace explain` validate complete traces across schemas 1 through 9; `irlume trace analyze` requires schema 5 or newer.
 
 #### Schema 4: `capture_setup` and `finalization`
 
@@ -159,12 +162,21 @@ sudo irlume logs debug status
 ```
 
 > [!WARNING]
-> **Treat debug logging as a temporary session, not a permanent setting.** While debug logging is on, denied attempts log exact scores next to thresholds. Anyone who can read the system journal (root or `systemd-journal`) could use that as a tuning oracle, especially with face-`sudo` enabled. Turn it on, reproduce, and turn it off. With debug logging off (default), denied journal scores quantize to one decimal (`score ~0.4`) and cue values are redacted, while exact numbers still reach your own CLI/TUI session.
+> **Treat debug logging as a temporary session, not a permanent setting.** While debug logging is on, denied attempts log exact scores next to thresholds. Anyone who can read the system journal (root or `systemd-journal`) could use that as a tuning oracle, especially with face-`sudo` enabled. Turn it on, reproduce, turn it off, and verify with `irlume logs debug status`.
+
+Measurement visibility differs by surface:
+
+- **CLI (`irlume identify`):** prints your own account's exact score and reason directly in the terminal (checks all accounts as root).
+- **TUI (`irlume tui`):** deliberately excludes or redacts exact scores, thresholds, and cue measurements across Overview, Auth Test, and the Logs drawer ([ADR-0030](../architecture/adr/0030-tui-interaction-model.md) §5).
+- **System journal (`irlumed`):** with debug logging off (default), denied journal lines quantize scores to one decimal (`score ~0.4`) and redact cue numbers, while granted lines still log the score to the system journal (readable by root and `adm`, `wheel`, or `systemd-journal`). With debug logging on (`IRLUME_LOG=debug`), denied attempts log exact scores next to thresholds.
+- **Raw diagnostic trace (`irlume trace` / `trace explain`):** root-only local file holding exact liveness and match measurements; share only reviewed `irlume trace summary` output publicly.
 
 Operational details:
 
 - `on` and `off` manage a systemd drop-in, reload systemd, restart an active daemon (which may interrupt an in-flight request), and wait up to 45 seconds after `systemctl` for readiness. Inactive daemons pick up the setting on next start.
+- After `sudo irlume logs debug off`, run `irlume logs debug status` (or `sudo irlume logs debug status` if the drop-in is unreadable) and verify both `[logs] managed drop-in (...): absent` and `[logs] running daemon effective state: inactive` (or `daemon not running`). Exit code `0` confirms only that the drop-in was readable, not that the running daemon is confirmed off: if the runtime line reports `active` or `unknown`, check `systemctl cat irlumed` and restart or verify socket access.
 - Unreadable drop-ins report `unknown` and exit nonzero (never reported as off); inspect with `sudo irlume logs debug status`.
+- Current status reflects only the present observation and never certifies earlier journal entries: lines logged while debug logging was on still contain exact measurements and remain non-shareable even after disabling debug logging.
 - Sample granted IR-path lines:
 
 ```text

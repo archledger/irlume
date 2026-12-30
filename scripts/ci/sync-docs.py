@@ -4,6 +4,7 @@
 """Refresh or check the code-backed documentation; no hardware or network."""
 
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI = Path("crates/irlume-cli/src")
 COMMANDS = Path("docs/reference/COMMANDS.md")
 API = Path("docs/reference/MACHINE-API.md")
+INTEGRATION = Path("docs/reference/INTEGRATION.md")
 SCHEMAS = Path("docs/reference/SCHEMAS.md")
 CLI_MARKERS = ("<!-- cli-help:start -->", "<!-- cli-help:end -->")
 HISTORICAL_DOCS = (
@@ -558,6 +560,145 @@ def updates(root):
     }
 
 
+def integration_sandbox_problems(root):
+    """Ensure INTEGRATION.md documents fixed production paths beside the sandbox recipe."""
+    path = root / INTEGRATION
+    if not path.is_file():
+        return [f"{INTEGRATION}: file missing"]
+    text = read(path)
+    match = re.search(
+        r"^## Developing without a camera, a TPM, or a face\s*$([\s\S]*?)(?=^## |\Z)",
+        text,
+        re.M,
+    )
+    if not match:
+        return [f"{INTEGRATION}: missing 'Developing without a camera, a TPM, or a face' section"]
+    section = match.group(1)
+    problems = []
+    if re.search(r"\bevery\s+privileged\s+path\s+is\s+redirectable\b", section, re.IGNORECASE):
+        problems.append(
+            f"{INTEGRATION}: sandbox section must not claim every privileged path is redirectable"
+        )
+    required_markers = (
+        ("retry_throttle.rs", "fixed retry accounting exception (retry_throttle.rs)"),
+        ("/var/lib/irlume/retry/", "fixed retry accounting path (/var/lib/irlume/retry/)"),
+        ("backend_status.rs", "fixed passive backend status exception (backend_status.rs)"),
+        ("/run/irlume-backend-status-v1.sock", "fixed passive backend status path (/run/irlume-backend-status-v1.sock)"),
+        ("isolated root", "disposable isolated root guidance"),
+        ("VM", "disposable VM guidance"),
+    )
+    for token, label in required_markers:
+        if token not in section:
+            problems.append(f"{INTEGRATION}: sandbox section missing {label}")
+    return problems
+
+
+def _close_schema_objects(node, closable=True):
+    """Mirror machine-api-conformance.py --strict by closing described objects."""
+    conditional_keys = {"if", "then", "else", "not", "contains"}
+    if isinstance(node, dict):
+        if closable and "properties" in node and "additionalProperties" not in node:
+            node["additionalProperties"] = False
+        for key, value in node.items():
+            _close_schema_objects(value, closable and key not in conditional_keys)
+    elif isinstance(node, list):
+        for item in node:
+            _close_schema_objects(item, closable)
+
+
+def _check_closed_object(value, schema, label, problems):
+    """Pure-stdlib strict structural check against a JSON Schema object definition."""
+    expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        type_ok = any(_matches_json_type(value, t) for t in expected_type)
+    elif isinstance(expected_type, str):
+        type_ok = _matches_json_type(value, expected_type)
+    else:
+        type_ok = True
+    if not type_ok:
+        problems.append(f"{label}: expected type {expected_type!r}, got {type(value).__name__}")
+        return
+    if "enum" in schema and value not in schema["enum"]:
+        problems.append(f"{label}: value {value!r} not in enum {schema['enum']!r}")
+    if isinstance(value, dict) and "properties" in schema:
+        props = schema["properties"]
+        for req in schema.get("required", ()):
+            if req not in value:
+                problems.append(f"{label}: missing required property {req!r}")
+        for key, item in value.items():
+            if key not in props:
+                problems.append(f"{label}: unexpected property {key!r}")
+            else:
+                _check_closed_object(item, props[key], f"{label}.{key}", problems)
+
+
+def _matches_json_type(value, json_type):
+    if json_type == "object":
+        return isinstance(value, dict)
+    if json_type == "array":
+        return isinstance(value, list)
+    if json_type == "string":
+        return isinstance(value, str)
+    if json_type == "boolean":
+        return isinstance(value, bool)
+    if json_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if json_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if json_type == "null":
+        return value is None
+    return True
+
+
+def machine_api_example_problems(root):
+    """Validate the published status --json example against machine-api-v1.schema.json."""
+    api_path = root / API
+    schema_path = root / "schemas/machine-api-v1.schema.json"
+    if not api_path.is_file() or not schema_path.is_file():
+        return [f"{API}: missing MACHINE-API.md or machine-api-v1.schema.json"]
+    api_text = read(api_path)
+    section_match = re.search(
+        r"^### `irlume status --json \[--user USER\]`\s*$([\s\S]*?)(?=^#{2,3} |\Z)",
+        api_text,
+        re.M,
+    )
+    if not section_match:
+        return [f"{API}: missing `irlume status --json [--user USER]` section"]
+    block_match = re.search(r"```json\s*\n([\s\S]*?)\n```", section_match.group(1))
+    if not block_match:
+        return [f"{API}: missing json example block for `status --json`"]
+    try:
+        example_data = json.loads(block_match.group(1))
+    except json.JSONDecodeError as error:
+        return [f"{API}: invalid JSON in `status --json` example: {error}"]
+    schema = json.loads(read(schema_path))
+    status_schema = schema.get("$defs", {}).get("statusData")
+    if not isinstance(status_schema, dict):
+        return ["schemas/machine-api-v1.schema.json: missing $defs.statusData"]
+    problems = []
+    _check_closed_object(example_data, status_schema, f"{API} status.data", problems)
+    envelope = {
+        "contract_version": 1,
+        "engine_version": "0.21.0",
+        "command": "status",
+        "ok": True,
+        "data": example_data,
+    }
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError:
+        return problems
+    strict_schema = copy.deepcopy(schema)
+    _close_schema_objects(strict_schema)
+    validator = Draft202012Validator(strict_schema)
+    for err in sorted(validator.iter_errors(envelope), key=lambda e: list(e.path)):
+        where = ".".join(str(part) for part in err.path) or "<root>"
+        msg = f"{API} status envelope ({where}): {err.message}"
+        if msg not in problems:
+            problems.append(msg)
+    return problems
+
+
 def sync(root, check):
     stale = []
     for path, content in updates(root).items():
@@ -581,7 +722,13 @@ def sync(root, check):
     style = docs_style_problems(root)
     for problem in style:
         print(f"Docs style violation: {problem}", file=sys.stderr)
-    return int(bool(stale or hardware.returncode or undocumented or style))
+    sandbox = integration_sandbox_problems(root)
+    for problem in sandbox:
+        print(f"Integration sandbox guard: {problem}", file=sys.stderr)
+    examples = machine_api_example_problems(root)
+    for problem in examples:
+        print(f"Machine API example validation: {problem}", file=sys.stderr)
+    return int(bool(stale or hardware.returncode or undocumented or style or sandbox or examples))
 
 
 def missing_pr_docs(changes, labels=()):

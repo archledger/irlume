@@ -7,7 +7,7 @@ What irlume does not do, and the measurements behind each limit. The short summa
 | Area | Limitation | What happens or what to do |
 |:--|:--|:--|
 | Printed photos | Algorithmic IR liveness alone accepted a glossy print in 69 of 70 tests | Shipped default-on ViT RGB + FLIR IR PAD pair refused it (`p_fake` 0.941 to 1.000); misses fall back to password |
-| Startup camera activity | No camera opens at daemon start; stale qualification can trigger one delayed background probe | Serialized by camera lease (probe holds lease while measuring; auth waits for active holders); run `irlume camera-tune` on demand |
+| Startup camera activity | No camera opens or unprompted background emitter firing at daemon start; stale qualification falls back to conservative sequential capture | Inspect with `irlume camera-mode` and run `sudo irlume camera-tune` explicitly to requalify |
 | XFCE lock screen | `xfce4-screensaver` is unsupported by design | LightDM greeter, `sudo`, and polkit still work on XFCE |
 | Lighting extremes | Bright outdoor IR (> `~170`) or dim rooms (`ViT` median >= `0.55`) can reject genuine faces | Fails closed; move out of harsh IR, add room light, or type your password |
 | RGB-only cameras | Restricted to live-session screen unlock | Cold login, GDM lock, `sudo`, polkit, and keyring stay password-only by design |
@@ -16,11 +16,11 @@ What irlume does not do, and the measurements behind each limit. The short summa
 | Certification & trust boundary | Self-tested against ISO/IEC 30107-3 (no iBeta); root on a live host is trusted | Use full-disk encryption (unlocked by a passphrase or PIN) plus pcrlock covering PCR 4 for offline disk protection |
 | Tier-2 screen-flash & NIR PLR | Not activated: `irlumed` is headless, no real display-lit RGB or visible-step human PLR captures exist, and ambient light degrades screen-flash SNR ([ADR-0053](../architecture/adr/0053-phase5-tier2-remediation-v4l2-lock-and-hardware-prerequisites.md)) | Default-OFF (`IRLUME_PHASE5_TIER2`); zero-flash Track 2.2 near-field NIR photometry (`ADR-0050`) remains active |
 
-## No startup camera open (conditional requalification)
+## No startup camera open (conservative sequential fallback)
 
 Since `#603`, `irlumed` no longer opens the IR camera or lights the emitter at startup. Startup verification is deferred to the first authentication, and `irlumed` applies the known emitter control as part of every capture's open path, surfacing a dark emitter through auth-path diagnostics. Camera discovery and classification are query-only (no streaming, no frames, no emitter writes).
 
-One non-interactive capture path remains, and it is conditional: when stored capture qualification no longer matches the live hardware (after a kernel upgrade, USB replug, or driver update), a background requalification probe starts 60 seconds after daemon startup and measures the pair for up to one minute (with the IR emitter firing). It is serialized through the camera lease: the probe holds the lease for the duration of the measurement and does not preempt an active holder, and an authentication arriving mid-probe waits for active lease holders to finish rather than preempting the probe. You can run the same measurement manually with `irlume camera-tune`.
+Per [ADR-0007](../architecture/adr/0007-context-bound-capture-qualification.md#qualification-rules), capture qualification runs only during an explicit privileged `sudo irlume camera-tune` or the first-enrollment setup opportunity, never during authentication or via unprompted background emitter firing. When stored capture qualification no longer matches the live hardware (after a kernel upgrade, USB replug, or driver update), `irlumed` keeps the conservative sequential capture default and reports the stale qualification so you can inspect it with `irlume camera-mode` and run `sudo irlume camera-tune` explicitly.
 
 ## XFCE lock screen (`xfce4-screensaver`)
 

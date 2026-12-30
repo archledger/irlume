@@ -881,9 +881,7 @@ fn phase2_shadow_telemetry_enabled() -> bool {
 }
 
 fn phase4_shadow_telemetry_enabled() -> bool {
-    std::env::var("IRLUME_PHASE4_SHADOW_TELEMETRY")
-        .map(|v| irlume_common::config::truthy(&v))
-        .unwrap_or(false)
+    irlume_common::config::phase4_shadow_telemetry_enabled()
 }
 
 fn adjacent_dark_partner_index(

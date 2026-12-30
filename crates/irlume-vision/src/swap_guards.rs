@@ -297,11 +297,11 @@ fn compute_bezel_step_ratio(
     w: usize,
     h: usize,
     bbox: [f64; 4],
-) -> f64 {
+) -> (f64, Option<f64>) {
     const CANONICAL_BEZEL_FACE_SPAN_PX: f64 = 80.0;
 
     if w < 3 || h < 3 {
-        return 0.0;
+        return (0.0, None);
     }
     let [bx0, by0, bx1, by1] = bbox;
     let cx = 0.5 * (bx0 + bx1);
@@ -352,7 +352,7 @@ fn compute_bezel_step_ratio(
     let win_w = win_x1.saturating_sub(win_x0);
     let win_h = win_y1.saturating_sub(win_y0);
     if win_w < 3 || win_h < 3 {
-        return 0.0;
+        return (0.0, None);
     }
 
     // Normalize larger face ROIs to a fixed canonical face span (80 px) so a
@@ -453,6 +453,7 @@ fn compute_bezel_step_ratio(
     let s_outer_hy1 = map_y(outer_hy1_f).ceil().clamp(1.0, roi_hf_m1) as usize;
 
     let mut halo_mags_sq = Vec::new();
+    let mut halo_amb = Vec::new();
     for ly in s_outer_hy0..s_outer_hy1 {
         let py = (ly as f64) + 0.5;
         let row = ly * roi_w;
@@ -464,14 +465,19 @@ fn compute_bezel_step_ratio(
                 continue;
             }
             let idx = row + lx;
+            if roi_valid[idx] && roi_img[idx].is_finite() {
+                halo_amb.push(f64::from(roi_img[idx]));
+            }
             if g_valid[idx] {
                 let g = grad[idx];
                 halo_mags_sq.push(g[0] * g[0] + g[1] * g[1]);
             }
         }
     }
+    halo_amb.sort_unstable_by(f64::total_cmp);
+    let outer_halo_p10 = quantile_sorted_f64(&halo_amb, 0.10);
     if halo_mags_sq.is_empty() {
-        return 0.0;
+        return (0.0, outer_halo_p10);
     }
 
     let s_int_x0 = map_x(int_x0_f).floor().clamp(1.0, roi_wf_m1) as usize;
@@ -492,13 +498,16 @@ fn compute_bezel_step_ratio(
         }
     }
 
+    if int_mags.len() < MIN_VALID_FACE_PIXELS {
+        return (0.0, outer_halo_p10);
+    }
     let halo_p90 = p90_value_from_sq_f32(&mut halo_mags_sq);
     let int_p50 = median_f64(&mut int_mags).unwrap_or(0.0);
     let ratio = halo_p90 / int_p50.max(1e-4);
     if ratio.is_finite() {
-        ratio
+        (ratio, outer_halo_p10)
     } else {
-        0.0
+        (0.0, outer_halo_p10)
     }
 }
 
@@ -553,12 +562,18 @@ pub fn compute_bayer_purple_excess(
     }
 
     let lut = srgb_lut();
-    let cap = (x1 - x0) * (y1 - y0);
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let mut stride = 1usize;
+    while rw.div_ceil(stride).saturating_mul(rh.div_ceil(stride)) > 16_384 {
+        stride += 1;
+    }
+    let cap = rw.div_ceil(stride).saturating_mul(rh.div_ceil(stride));
     let mut purple = Vec::with_capacity(cap);
     let mut luma = Vec::with_capacity(cap);
-    for y in y0..y1 {
+    for y in (y0..y1).step_by(stride) {
         let row = y * w;
-        for x in x0..x1 {
+        for x in (x0..x1).step_by(stride) {
             let off = (row + x) * 3;
             let rl = f64::from(lut.lookup(rgb[off]));
             let gl = f64::from(lut.lookup(rgb[off + 1]));
@@ -646,11 +661,24 @@ pub fn evaluate_tightened_emitter_off_guard(
 
     let roi_w = x1 - x0;
     let roi_h = y1 - y0;
-    let mut amb_face = Vec::with_capacity(roi_w * roi_h);
-    let mut act_face = Vec::with_capacity(roi_w * roi_h);
-    for y in y0..y1 {
+    const EMITTER_OFF_MAX_FACE_SAMPLES: usize = 16_384;
+    let roi_area = roi_w.saturating_mul(roi_h);
+    let stride = if roi_area > EMITTER_OFF_MAX_FACE_SAMPLES {
+        ((roi_area as f64 / EMITTER_OFF_MAX_FACE_SAMPLES as f64)
+            .sqrt()
+            .ceil() as usize)
+            .max(1)
+    } else {
+        1
+    };
+    let cap = roi_w
+        .div_ceil(stride)
+        .saturating_mul(roi_h.div_ceil(stride));
+    let mut amb_face = Vec::with_capacity(cap);
+    let mut act_face = Vec::with_capacity(cap);
+    for y in (y0..y1).step_by(stride) {
         let row = y * w;
-        for x in x0..x1 {
+        for x in (x0..x1).step_by(stride) {
             let idx = row + x;
             if rad.valid_mask[idx] != 0 {
                 let a = f64::from(rad.ambient_l[idx]);
@@ -680,11 +708,13 @@ pub fn evaluate_tightened_emitter_off_guard(
     };
     let p99_to_p50_ratio = amb_p99 / amb_p50.max(1e-3);
 
-    // Outer 1.05x..1.45x display-search halo bezel metric.
-    let bezel_step_ratio =
+    // Outer 1.05x..1.45x display-search halo bezel metric with dark-outer-drop check
+    // so sunlit glasses/window-frame edges do not override Step 2 washout abstention.
+    let (bezel_step_ratio, outer_halo_p10) =
         compute_bezel_step_ratio(&rad.ambient_l, &rad.valid_mask, w, h, [bx0, by0, bx1, by1]);
-    let has_display_geom = p99_to_p50_ratio >= GEOM_P99_TO_P50_MIN
-        || bezel_step_ratio >= GEOM_BEZEL_STEP_MIN
+    let has_display_geom = (bezel_step_ratio >= GEOM_BEZEL_STEP_MIN
+        && outer_halo_p10.is_some_and(|p10| p10 <= 0.50 * amb_p50))
+        || p99_to_p50_ratio >= GEOM_P99_TO_P50_MIN
         || emitter_off_kurtosis >= GEOM_KURTOSIS_MIN;
 
     // Optional hybrid glass-reflection NGF delta on ir_bbox ROI.
@@ -718,8 +748,9 @@ pub fn evaluate_tightened_emitter_off_guard(
             let (s_dark, _) =
                 compute_squared_ngf_on_grid(&dark_roi, &rgb_roi, &valid_roi, roi_w, roi_h, false);
             if let Some(sd) = s_dark {
-                let (s_act, _) =
-                    compute_squared_ngf_on_grid(&act_roi, &rgb_roi, &valid_roi, roi_w, roi_h, true);
+                let (s_act, _) = compute_squared_ngf_on_grid(
+                    &act_roi, &rgb_roi, &valid_roi, roi_w, roi_h, false,
+                );
                 if let Some(sa) = s_act {
                     s_ngf_act_opt = Some(sa);
                     glass_ngf_delta = Some(sd - sa);
@@ -1565,5 +1596,68 @@ mod tests {
             &lm_ir,
         );
         assert_eq!(rep_trunc.status, NgfConsistencyStatus::AbstainInvalidInput);
+    }
+
+    #[test]
+    fn phase4b_sunlit_halo_keeps_washout_abstention_and_small_bezel_returns_zero() {
+        let (w, h) = (200u32, 200u32);
+        let (wu, hu) = (w as usize, h as usize);
+        let bbox = [60.0_f32, 60.0, 140.0, 140.0];
+
+        // Sunlit glasses/window edge inside halo: high outer ambient (outer_halo_p10 > 0.50 * amb_p50)
+        // plus strong edge gradient must NOT override Step 2 sunlight washout abstention.
+        let mut amb_sunlit_edge = vec![0.35_f32; wu * hu];
+        let act_sunlit = vec![0.02_f32; wu * hu];
+        for y in 48..152 {
+            for x in 48..152 {
+                amb_sunlit_edge[y * wu + x] = 0.36;
+            }
+        }
+        for y in 46..154 {
+            amb_sunlit_edge[y * wu + 47] = 0.90;
+            amb_sunlit_edge[y * wu + 153] = 0.90;
+        }
+        let rad_sun = make_rad_fixture(RadFixtureSpec {
+            w,
+            h,
+            ambient_l: amb_sunlit_edge,
+            active_delta_l: act_sunlit,
+            ambient_median: 0.36,
+            active_median: 0.02,
+            eta: 0.055,
+            emva_snr_est: 1.4,
+            strobe_cov_slope: 0.05,
+            emissive_display_anomaly: false,
+            abstain_reason: None,
+        });
+        let rep_sun = evaluate_tightened_emitter_off_guard(&rad_sun, &bbox, None, None);
+        assert_eq!(
+            rep_sun.verdict,
+            EmitterOffVerdict::AbstainSunlightWashoutLowSnr,
+            "bright outer halo edge must preserve washout abstention: {rep_sun:?}"
+        );
+
+        // Insufficient valid interior pixels returns bezel_step_ratio == 0.0.
+        let mut valid_tiny = vec![1u8; wu * hu];
+        for y in 60..140 {
+            for x in 60..140 {
+                valid_tiny[y * wu + x] = 0;
+            }
+        }
+        let (ratio_tiny, _) = compute_bezel_step_ratio(
+            &rad_sun.ambient_l,
+            &valid_tiny,
+            wu,
+            hu,
+            [60.0, 60.0, 140.0, 140.0],
+        );
+        assert_eq!(ratio_tiny, 0.0);
+
+        // Large 1920x1080 Bayer purple excess stays deterministic via stride bound.
+        let (lw, lh) = (1920u32, 1080u32);
+        let big_rgb = vec![140u8; (lw as usize) * (lh as usize) * 3];
+        let big_bbox = [200.0_f32, 100.0, 1600.0, 980.0];
+        let p = compute_bayer_purple_excess(&big_rgb, lw, lh, &big_bbox).expect("1080p purple");
+        assert!(p.abs() < 1e-6);
     }
 }

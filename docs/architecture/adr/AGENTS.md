@@ -41,6 +41,9 @@ decoding), 0048 (washout-only native-IR UVC 1.50 Face-AE ROI), 0050
 (Phase 2 NIR lock-in radiometry and deny-only near-field 3D-mesh photometry)
 and 0051 (exact algebraic 3-of-5 RGB ViT early-spoof short-circuit and Phase
 3A shadow remediation);
+before Phase 4 forensics, relighting, swap-guard, or shadow-telemetry work,
+read ADR-0052 (remediation, shared rollback controls, bounded non-denying
+diagnostic activation, and deferral record);
 before self-test or verification-tier work, ADR-0046 (tier-aware
 `Request::VerifyTest`); before inference backend or runtime work, ADR-0043
 (machine-wide backend selection), ADR-0044 (bundled ONNX Runtime built without

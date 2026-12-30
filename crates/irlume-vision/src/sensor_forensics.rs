@@ -895,9 +895,21 @@ fn select_prnu_crop_side(width: usize, height: usize) -> Option<usize> {
     }
 }
 
-fn extract_centered_crop_f64(frame: &[u8], w: usize, h: usize, side: usize) -> Vec<f64> {
-    let x0 = (w - side) / 2;
-    let y0 = (h - side) / 2;
+fn extract_centered_crop_f64(
+    frame: &[u8],
+    w: usize,
+    h: usize,
+    side: usize,
+    whiten_16x16: bool,
+) -> Vec<f64> {
+    let align_mask = if whiten_16x16 && w.saturating_sub(side) >= 16 && h.saturating_sub(side) >= 16
+    {
+        !15usize
+    } else {
+        !7usize
+    };
+    let x0 = ((w - side) / 2) & align_mask;
+    let y0 = ((h - side) / 2) & align_mask;
     let mut out = Vec::with_capacity(side * side);
     for y in 0..side {
         let row = (y0 + y) * w + x0;
@@ -1220,7 +1232,7 @@ pub fn fit_prnu_fingerprint(
     let mut zero_ac_fracs = Vec::with_capacity(frames_luma.len());
 
     for (idx, frame) in frames_luma.iter().enumerate() {
-        let crop = extract_centered_crop_f64(frame, w, h, crop_side);
+        let crop = extract_centered_crop_f64(frame, w, h, crop_side, whiten_16x16);
         zero_ac_fracs.push(flat_block_zero_ac_fraction_crop(&crop, crop_side));
 
         let mut resid = wiener_residual_3x3(&crop, crop_side);
@@ -1400,7 +1412,7 @@ pub fn probe_prnu_pce(
     }
 
     let side = fingerprint.crop_side;
-    let crop = extract_centered_crop_f64(frame_luma, w, h, side);
+    let crop = extract_centered_crop_f64(frame_luma, w, h, side, whiten_16x16);
     let flat_frac = flat_block_zero_ac_fraction_crop(&crop, side);
 
     let mut sum_luma = 0.0_f64;
@@ -2419,5 +2431,39 @@ mod tests {
         ] {
             assert_adr0008_clean(s.log_tag());
         }
+    }
+
+    #[test]
+    fn extract_centered_crop_aligns_to_mcu_boundaries() {
+        let mark_origin = |w: usize, h: usize| -> Vec<u8> {
+            let mut img = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    img[y * w + x] = ((x & 0x0F) | ((y & 0x0F) << 4)) as u8;
+                }
+            }
+            img
+        };
+
+        // 290x290 -> 256 with whiten_16x16=true aligns (x0=16, y0=16).
+        let img290 = mark_origin(290, 290);
+        let c16 = extract_centered_crop_f64(&img290, 290, 290, 256, true);
+        assert_eq!(c16[0] as u8, 0, "expected 16x16-aligned origin on 290x290");
+
+        // 272x264 -> 256 with whiten_16x16=true falls back cleanly to 8x8 alignment (x0=8, y0=0).
+        let img272 = mark_origin(272, 264);
+        let c_asym = extract_centered_crop_f64(&img272, 272, 264, 256, true);
+        assert_eq!(
+            c_asym[0] as u8, 8,
+            "expected 8x8-aligned origin (8,0) on 272x264"
+        );
+
+        // 274x274 -> 256 with whiten_16x16=false aligns to 8x8 (x0=8, y0=8).
+        let img274 = mark_origin(274, 274);
+        let c8 = extract_centered_crop_f64(&img274, 274, 274, 256, false);
+        assert_eq!(
+            c8[0] as u8, 0x88,
+            "expected 8x8-aligned origin (8,8) on 274x274"
+        );
     }
 }

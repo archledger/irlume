@@ -27,6 +27,14 @@
 > curved glossy print bypass without adding ML weights. See the dated amendment
 > below.
 
+> **Amended by ADR-0052 (2026-12-30):** [ADR-0052](0052-phase4-forensics-relight-swap-remediation-and-deferral.md)
+> remediates Phase 4A defects and shadow-wiring seams, adds shared
+> `secure_env`-backed controls (`IRLUME_PHASE4_GUARDS`,
+> `IRLUME_PHASE4_SHADOW_TELEMETRY`), activates only the strictly non-denying
+> `tightened_emitter_off_verdict` diagnostic field (enabled by default;
+> disabled by `IRLUME_PHASE4_GUARDS=0`), and formally defers all live Phase 4
+> actuation gates. See the dated amendment below.
+
 ## Context
 
 Presentation Attack Detection (PAD) can be approached two ways: single-frame
@@ -246,6 +254,24 @@ hardware qualification
 ([`2026-12-29-phase3b-pad-fusion-and-sequential-qualification.md`](../../pad-results/2026-12-29-phase3b-pad-fusion-and-sequential-qualification.md)).
 Rollback uses `IRLUME_PHASE3_PAD=0` via a systemd override and `irlumed`
 restart, with no enrollment or schema changes.
+
+## Amendment 2026-12-30: Phase 4 remediation, bounded diagnostic guard, and deferral record
+
+Amended by [ADR-0052](0052-phase4-forensics-relight-swap-remediation-and-deferral.md).
+
+[ADR-0052](0052-phase4-forensics-relight-swap-remediation-and-deferral.md)
+remediates Phase 4A defects across `irlume-core`, `irlume-vision`, and
+`irlume-auth`, adds shared `secure_env`-backed controls
+(`IRLUME_PHASE4_GUARDS` default ON, `IRLUME_PHASE4_SHADOW_TELEMETRY` default
+OFF), isolates Phase 4 shadow telemetry from enrollment (`ADR-0017`), activates
+only the strictly non-denying `Phase2ShadowTelemetry.tightened_emitter_off_verdict`
+diagnostic field (leaving `radiometry.emissive_display_anomaly` and all live
+decisions untouched), and formally defers live SH9 relighting, passive RGB
+forensics denial, `#1155` SecureDark routing, live swap auto-reset, active
+V4L2 Smith-predictor AE writes, and active OLED PWM/PRNU bursts based on the
+real-corpus qualification in
+[`2026-12-30-phase4b-forensics-relight-and-swap-qualification.md`](../../pad-results/2026-12-30-phase4b-forensics-relight-and-swap-qualification.md).
+Rollback uses `IRLUME_PHASE4_GUARDS=0` with no enrollment or schema changes.
 
 **Retained residual risks:** 3D physical masks (including 3D cutouts with a
 live actor's nose protruding, caught at only `5/20 = 25.0%`), extreme direct

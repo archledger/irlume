@@ -33,7 +33,8 @@ const HUBER_MAD_MULT: f64 = 1.345;
 const MAD_TO_SIGMA: f64 = 1.4826;
 const IDW_SIGMA_PX: f64 = 12.0;
 const OVAL_FEATHER_PX: f64 = 6.0;
-const PERIOCULAR_DARK_LUMA_MAX: f64 = 22.0;
+const PERIOCULAR_CHEEK_RATIO_MAX: f64 = 0.55;
+const CHEEK_BAND_LUMA_MIN: f64 = 15.0;
 
 // Orthonormal real SH basis constants (l = 0, 1, 2).
 const SH_C0: f64 = 0.282_094_791_773_878_14;
@@ -51,7 +52,7 @@ pub struct ShRelightConfig {
     pub sh_lateral_ratio_trigger: f64,
     /// Albedo-invariant fitted-irradiance spread `(P90 - P10) / P50` trigger floor (default `0.65`).
     pub sh_spread_ratio_trigger: f64,
-    /// Frontal SH ratio `c2 / c0` ceiling below which bottom/rim lighting triggers (default `0.0`).
+    /// Frontal SH ratio `c2 / c0` ceiling below which bottom/rim lighting triggers (default `-0.10`).
     pub sh_negative_frontal_trigger: f64,
     /// OFIQ `under_exposure_frac` floor for severe backlight trigger (requires bg/face or periocular check).
     pub under_exposure_trigger: f64,
@@ -70,10 +71,10 @@ pub struct ShRelightConfig {
 impl Default for ShRelightConfig {
     fn default() -> Self {
         Self {
-            ofiq_uniformity_trigger: 0.72,
+            ofiq_uniformity_trigger: 0.45,
             sh_lateral_ratio_trigger: 0.35,
             sh_spread_ratio_trigger: 0.65,
-            sh_negative_frontal_trigger: 0.0,
+            sh_negative_frontal_trigger: -0.10,
             under_exposure_trigger: 0.25,
             backlight_bg_face_ratio: 2.2,
             max_beta: 0.55,
@@ -471,7 +472,7 @@ fn fit_sh9_irls(samples: &[ValidSkinSample]) -> Option<[f64; 9]> {
     let reg = [
         1e-4 * scale,
         1e-2 * scale,
-        1e-2 * scale,
+        2.5e-2 * scale,
         1e-2 * scale,
         1e-1 * scale,
         1e-1 * scale,
@@ -533,6 +534,23 @@ fn fit_sh9_irls(samples: &[ValidSkinSample]) -> Option<[f64; 9]> {
 fn periocular_median_luma(chip_rgb: &[u8]) -> Option<f64> {
     let mut vals = Vec::with_capacity((88 - 24) * (62 - 42));
     for y in 42..62 {
+        let row = y * CHIP_SIZE;
+        for x in 24..88 {
+            let off = (row + x) * 3;
+            let luma = 0.299 * f64::from(chip_rgb[off])
+                + 0.587 * f64::from(chip_rgb[off + 1])
+                + 0.114 * f64::from(chip_rgb[off + 2]);
+            vals.push(luma);
+        }
+    }
+    median_f64(&mut vals)
+}
+
+/// Disjoint lower cheek/mid-face median BT.601 luma on the aligned `112x112`
+/// RGB8 chip over `x in 24..88, y in 64..84`.
+fn cheek_band_median_luma(chip_rgb: &[u8]) -> Option<f64> {
+    let mut vals = Vec::with_capacity((88 - 24) * (84 - 64));
+    for y in 64..84 {
         let row = y * CHIP_SIZE;
         for x in 24..88 {
             let off = (row + x) * 3;
@@ -744,7 +762,8 @@ pub fn evaluate_and_relight_chip_sh9(
     }
 
     // Noise-tightened upper gain ceiling: 2.2 at sigma <= 4.0 down to 1.25 at sigma >= 13.5.
-    let sigma_flat = flat_skin_sigma.unwrap_or(0.0);
+    // Default conservatively to 8.0 (max gain 1.80) when forensics abstained.
+    let sigma_flat = flat_skin_sigma.unwrap_or(8.0);
     let gain_floor_hi = 1.25_f64.min(config.max_gain);
     let effective_max_gain = (config.max_gain - 0.10 * (sigma_flat - 4.0).max(0.0))
         .clamp(gain_floor_hi, config.max_gain);
@@ -859,7 +878,7 @@ pub fn evaluate_and_relight_chip_sh9(
         .filter(|s| s.y_lin > spec_cap_med)
         .count();
     let localized_specular = above_med_cnt * 100 <= provisional.len() * 15;
-    let samples: Vec<ValidSkinSample> = provisional
+    let mut samples: Vec<ValidSkinSample> = provisional
         .into_iter()
         .filter(|s| {
             let is_spec = s.y_lin > spec_cap_med
@@ -868,6 +887,40 @@ pub fn evaluate_and_relight_chip_sh9(
             !is_spec
         })
         .collect();
+
+    // Forehead bangs occlusion guard (ADR-0050 §3): drop forehead vertices when
+    // darker than 0.65x mid-face median and mid-face retains full support.
+    let mut fh_y: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.zone == SkinZone::Forehead)
+        .map(|s| s.y_lin)
+        .collect();
+    let mut mf_y: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.zone != SkinZone::Forehead)
+        .map(|s| s.y_lin)
+        .collect();
+    if let (Some(fh_med), Some(mf_med)) = (median_f64(&mut fh_y), median_f64(&mut mf_y)) {
+        if fh_med < 0.65 * mf_med {
+            let mut mf_zone_mask = 0u8;
+            let mut mf_count = 0usize;
+            for s in &samples {
+                if s.zone != SkinZone::Forehead {
+                    mf_count += 1;
+                    let bit = match s.zone {
+                        SkinZone::Forehead => 0u8,
+                        SkinZone::NoseBridgeAndTip => 1u8 << 1,
+                        SkinZone::NasalSidewalls => 1u8 << 2,
+                        SkinZone::UpperMalarCheeks => 1u8 << 3,
+                    };
+                    mf_zone_mask |= bit;
+                }
+            }
+            if mf_count >= MIN_VALID_SKIN_VERTICES && mf_zone_mask.count_ones() >= 2 {
+                samples.retain(|s| s.zone != SkinZone::Forehead);
+            }
+        }
+    }
 
     let valid_skin_vertices = samples.len();
     let mut zone_mask = 0u8;
@@ -977,8 +1030,15 @@ pub fn evaluate_and_relight_chip_sh9(
         Some(o) if f64::from(o.under_exposure_frac) > config.under_exposure_trigger => {
             let backlit_bg =
                 bg_to_face_luma_ratio.is_some_and(|r| r > config.backlight_bg_face_ratio);
-            let dark_periocular = periocular_median_luma(aligned_chip_rgb)
-                .is_some_and(|med| med < PERIOCULAR_DARK_LUMA_MAX);
+            let dark_periocular = match (
+                periocular_median_luma(aligned_chip_rgb),
+                cheek_band_median_luma(aligned_chip_rgb),
+            ) {
+                (Some(peri), Some(cheek)) => {
+                    cheek >= CHEEK_BAND_LUMA_MIN && peri < PERIOCULAR_CHEEK_RATIO_MAX * cheek
+                }
+                _ => false,
+            };
             if backlit_bg || dark_periocular {
                 ((f64::from(o.under_exposure_frac) - config.under_exposure_trigger) / 0.45)
                     .clamp(0.0, 1.0)
@@ -1756,7 +1816,7 @@ mod tests {
         };
         let scene = render_lambertian_scene(pose, [0.52, 0.40, 0.33], 0.30, 0.60, [0.0, 0.0, 1.0]);
 
-        let ofiq_asym = clean_ofiq(0.0, 0.50);
+        let ofiq_asym = clean_ofiq(0.0, 0.25);
         let out_asym = evaluate_and_relight_chip_sh9(
             &scene.frame_rgb,
             scene.width,
@@ -1789,7 +1849,7 @@ mod tests {
         );
         assert_eq!(out_asym, out_asym_2);
 
-        let ofiq_ok = clean_ofiq(0.0, 0.72);
+        let ofiq_ok = clean_ofiq(0.0, 0.46);
         let out_ok = evaluate_and_relight_chip_sh9(
             &scene.frame_rgb,
             scene.width,
@@ -2003,5 +2063,116 @@ mod tests {
                 "mismatch 1 ULP above thresh[{k}]"
             );
         }
+    }
+
+    #[test]
+    fn phase4b_relight_defaults_none_gain_cap_relative_periocular_and_forehead_guard() {
+        let cfg = ShRelightConfig::default();
+        assert!((cfg.ofiq_uniformity_trigger - 0.45).abs() < 1e-12);
+        assert!((cfg.sh_negative_frontal_trigger - (-0.10)).abs() < 1e-12);
+
+        let pose = frontal_pose();
+        let scene = render_lambertian_scene(pose, [0.50, 0.40, 0.32], 0.30, 0.60, [0.0, 0.0, 1.0]);
+        let ofiq_under = clean_ofiq(0.50, 0.90);
+
+        // 1. flat_skin_sigma = None caps effective_max_gain at 1.80 (conservative sigma = 8.0).
+        let out_none = evaluate_and_relight_chip_sh9(
+            &scene.frame_rgb,
+            scene.width,
+            scene.height,
+            &scene.chip_rgb,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&ofiq_under),
+            Some(2.8),
+            None,
+            &cfg,
+        );
+        assert!(
+            (out_none.diagnostics.effective_max_gain - 1.80).abs() < 1e-9,
+            "expected None sigma gain cap 1.80, got {}",
+            out_none.diagnostics.effective_max_gain
+        );
+
+        // 2. Uniform dark-skin chip (peri = 20, cheek = 20) does not trigger dark_periocular.
+        let uniform_dark_chip = vec![20u8; CHIP_SIZE * CHIP_SIZE * 3];
+        let out_dark_uniform = evaluate_and_relight_chip_sh9(
+            &scene.frame_rgb,
+            scene.width,
+            scene.height,
+            &uniform_dark_chip,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&ofiq_under),
+            None,
+            None,
+            &cfg,
+        );
+        assert_eq!(
+            out_dark_uniform.diagnostics.status,
+            RelightStatus::BypassedClean
+        );
+
+        // 3. Darkened forehead (simulating bangs occlusion < 0.65x mid-face) drops Forehead
+        //    vertices cleanly while retaining a valid fit on mid-face zones.
+        let mut bangs_frame = scene.frame_rgb.clone();
+        let wu = scene.width as usize;
+        for v in &PHOTOMETRY_SKIN_MESH {
+            if v.zone == SkinZone::Forehead {
+                let (mx, my) = scene.mesh_landmarks[usize::from(v.id)];
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let px = (mx.round() as i32 + dx).clamp(0, scene.width as i32 - 1) as usize;
+                        let py =
+                            (my.round() as i32 + dy).clamp(0, scene.height as i32 - 1) as usize;
+                        let o = (py * wu + px) * 3;
+                        bangs_frame[o..o + 3].copy_from_slice(&[28, 22, 18]);
+                    }
+                }
+            }
+        }
+        let out_no_bangs = evaluate_and_relight_chip_sh9(
+            &scene.frame_rgb,
+            scene.width,
+            scene.height,
+            &scene.chip_rgb,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&clean_ofiq(0.02, 0.90)),
+            None,
+            None,
+            &cfg,
+        );
+        let out_bangs = evaluate_and_relight_chip_sh9(
+            &bangs_frame,
+            scene.width,
+            scene.height,
+            &scene.chip_rgb,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&clean_ofiq(0.02, 0.90)),
+            None,
+            None,
+            &cfg,
+        );
+        let forehead_verts = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .filter(|v| v.zone == SkinZone::Forehead)
+            .count();
+        assert!(forehead_verts > 0);
+        assert_ne!(
+            out_bangs.diagnostics.status,
+            RelightStatus::AbstainDegenerateFit
+        );
+        assert_eq!(out_bangs.diagnostics.status, RelightStatus::BypassedClean);
+        assert_eq!(
+            out_bangs.diagnostics.valid_skin_vertices,
+            out_no_bangs.diagnostics.valid_skin_vertices - forehead_verts,
+            "forehead bangs guard must exclude exactly the forehead skin vertices"
+        );
     }
 }

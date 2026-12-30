@@ -240,7 +240,7 @@ impl OneEuroLandmarkSet {
             (Some(_), Some(prev_epoch)) if discontinuity || prev_epoch != stream_epoch => true,
             (Some(prev_ts), Some(_)) => {
                 let dt_sec = ts_sec - prev_ts;
-                if !dt_sec.is_finite() {
+                if !dt_sec.is_finite() || dt_sec < 0.0 {
                     return None;
                 }
                 if dt_sec <= ONE_EURO_MIN_DT_SEC {
@@ -816,7 +816,7 @@ impl KalmanStrobeTracker {
         let prev_ts = self.last_ts_sec?;
         let epoch_changed = self.last_stream_epoch != Some(stream_epoch);
         let dt_raw = ts_sec - prev_ts;
-        if !epoch_changed && !discontinuity && !dt_raw.is_finite() {
+        if !epoch_changed && !discontinuity && (!dt_raw.is_finite() || dt_raw < 0.0) {
             return None;
         }
 
@@ -836,10 +836,12 @@ impl KalmanStrobeTracker {
             Self::predict_step(self.x, self.p, dt_raw, &self.cfg)
         };
         let next_ts = prev_ts.max(ts_sec);
+        let pred_scale = clamp_safe(x_pred[2].exp(), MIN_FACE_SCALE_PX, MAX_FACE_SCALE_PX);
 
-        // Scale-proportional measurement noise R_k.
+        // Scale-proportional measurement noise R_k keyed to predicted scale so
+        // an untrusted spoof bbox jump cannot inflate its own gate.
         let r_pos =
-            ((self.cfg.r_pos_rel * scale_px) * (self.cfg.r_pos_rel * scale_px)).max(SPD_FLOOR);
+            ((self.cfg.r_pos_rel * pred_scale) * (self.cfg.r_pos_rel * pred_scale)).max(SPD_FLOOR);
         let r_ln_s = (self.cfg.r_scale * self.cfg.r_scale).max(SPD_FLOOR);
         let r_k = [r_pos, r_pos, r_ln_s];
 
@@ -895,7 +897,7 @@ impl KalmanStrobeTracker {
         // Hard innovation spike (d_M^2 > 16.266).
         if let Some((z_prev, t_prev, _s_prev)) = self.pending_spike {
             let dt_sp = (ts_sec - t_prev).max(1e-3);
-            let motion_pos_var = (SWAP_COH_V_MAX_REL * scale_px * dt_sp).powi(2);
+            let motion_pos_var = (SWAP_COH_V_MAX_REL * pred_scale * dt_sp).powi(2);
             let motion_ln_s_var = (SWAP_COH_V_LN_S_MAX * dt_sp).powi(2);
             let s_coh_diag = [
                 (2.0 * r_k[0] + motion_pos_var).max(SPD_FLOOR),
@@ -1114,14 +1116,18 @@ mod tests {
             );
         }
 
-        // 3. Zero/tiny/negative dt returns previous filtered landmarks unchanged.
+        // 3. Zero/tiny dt holds previous filtered landmarks unchanged; negative dt returns None
+        // without mutating filter state.
         let lm_other = base_landmarks(260.0, 210.0, 80.0);
-        for bad_ts in [11.0 * dt, 11.0 * dt + 5e-7, 10.5 * dt] {
+        for dup_ts in [11.0 * dt, 11.0 * dt + 5e-7] {
             let held = filter
-                .update(lm_other, bad_ts, 1, false)
+                .update(lm_other, dup_ts, 1, false)
                 .expect("tiny dt holds");
             assert_eq!(held, out_next);
         }
+        let snap_before_back = filter.clone();
+        assert!(filter.update(lm_other, 10.5 * dt, 1, false).is_none());
+        assert_eq!(filter, snap_before_back);
 
         // 4. Dropout (dt > 0.25), discontinuity == true, and stream_epoch change reset cleanly.
         let lm_after_drop = base_landmarks(310.0, 180.0, 80.0);
@@ -1459,6 +1465,62 @@ mod tests {
             .update_and_predict(230.0, 195.0, 140.0, 0.01, 2, false, 0.0)
             .expect("stream epoch reset");
         assert_eq!(ep.gate_status, KalmanGateStatus::DropoutReset);
+
+        // 4b. Negative dt within same epoch/no discontinuity returns None without mutation.
+        let trk_snap = trk.clone();
+        assert!(trk
+            .update_and_predict(235.0, 198.0, 140.0, 0.005, 2, false, 0.0)
+            .is_none());
+        assert_eq!(trk, trk_snap);
+
+        // 4c. Predicted-scale R_k/S_coh prevents a 3x spoof bbox jump from inflating its own gate
+        // or its 2-frame coherence covariance, while a legitimate coherent far-to-close transition
+        // still triggers TrackSwapReset.
+        let mut trk_scale = KalmanStrobeTracker::new(cfg).expect("valid tracker");
+        let mut ts = 0.0_f64;
+        for k in 0..20 {
+            ts = k as f64 * dt;
+            let _ = trk_scale
+                .update_and_predict(320.0, 240.0, 160.0, ts, 1, false, 0.0)
+                .expect("warmup");
+        }
+        // Separate position contribution d2_pos = d2(dx=22, scale=480) - d2(dx=0, scale=480):
+        // under pred_scale=160, r_pos = (r_pos_rel * 160)^2 so d2_pos > 20.0, whereas measured
+        // scale 480 would inflate r_pos by 9x and collapse d2_pos below 10.0.
+        let mut trk_scale_only = trk_scale.clone();
+        let scale_only = trk_scale_only
+            .update_and_predict(320.0, 240.0, 480.0, ts + dt, 1, false, 0.0)
+            .expect("scale-only jump");
+        let spoof_jump = trk_scale
+            .update_and_predict(342.0, 240.0, 480.0, ts + dt, 1, false, 0.0)
+            .expect("spoof jump");
+        assert_eq!(
+            spoof_jump.gate_status,
+            KalmanGateStatus::TrackerInnovationSpike
+        );
+        let d2_pos = spoof_jump.mahalanobis_sq - scale_only.mahalanobis_sq;
+        assert!(
+            d2_pos > 20.0,
+            "predicted-scale R_k must keep lateral d2_pos > 20.0 at 3x scale jump, got {d2_pos}"
+        );
+
+        // Incoherent second glitch (dz_x = 80 px at dt=1/30 s) must stay TrackerInnovationSpike
+        // under predicted-scale S_coh (~23.1 > 11.345), whereas measured-scale 480 S_coh would
+        // inflate 9x (~2.57 <= 11.345) and falsely trigger TrackSwapReset.
+        let mut trk_incoh = trk_scale.clone();
+        let incoherent_second = trk_incoh
+            .update_and_predict(422.0, 240.0, 480.0, ts + 2.0 * dt, 1, false, 0.0)
+            .expect("incoherent second glitch");
+        assert_eq!(
+            incoherent_second.gate_status,
+            KalmanGateStatus::TrackerInnovationSpike
+        );
+
+        // Coherent second frame of a far-to-close transition (near 342, 240, 480) resets cleanly.
+        let coherent_close = trk_scale
+            .update_and_predict(343.0, 240.0, 482.0, ts + 2.0 * dt, 1, false, 0.0)
+            .expect("coherent far-to-close");
+        assert_eq!(coherent_close.gate_status, KalmanGateStatus::TrackSwapReset);
 
         // 5. ADR-0008 log_tag cleanliness across all 6 variants.
         let statuses = [

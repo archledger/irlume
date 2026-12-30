@@ -1977,6 +1977,37 @@ pub fn phase3_pad_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether Phase 4 bounded diagnostic guards (tightened emitter-OFF diagnostic
+/// verdict) are enabled (ADR-0052).
+///
+/// Default ON; disabled only when `IRLUME_PHASE4_GUARDS` is explicitly falsy
+/// (`0`, `false`, `no`, `off`). Read through [`crate::client::secure_env`] so
+/// setuid/PAM callers cannot spoof policy, and non-UTF-8, empty, or
+/// unrecognized values keep the guard enabled (fail-safe toward protection).
+#[must_use]
+pub fn phase4_guards_enabled() -> bool {
+    crate::client::secure_env("IRLUME_PHASE4_GUARDS")
+        .and_then(|v| v.into_string().ok())
+        .map(|v| !falsy(&v))
+        .unwrap_or(true)
+}
+
+/// Whether Phase 4 shadow telemetry (and its paired IR burst retention in
+/// `irlume-camera`) is enabled (ADR-0052).
+///
+/// Default OFF; enabled only when `IRLUME_PHASE4_SHADOW_TELEMETRY` is
+/// explicitly truthy (`1`, `true`, `yes`, `on`). Read through
+/// [`crate::client::secure_env`] so setuid/PAM callers cannot spoof policy, and
+/// non-UTF-8, empty, or unrecognized values keep telemetry disabled (fail closed
+/// to off).
+#[must_use]
+pub fn phase4_shadow_telemetry_enabled() -> bool {
+    crate::client::secure_env("IRLUME_PHASE4_SHADOW_TELEMETRY")
+        .and_then(|v| v.into_string().ok())
+        .map(|v| truthy(&v))
+        .unwrap_or(false)
+}
+
 /// Observed state of a strict boolean security-policy key in `settings.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrictBoolFile {
@@ -4530,6 +4561,99 @@ mod split_conf_tests {
             assert!(
                 super::phase3_pad_enabled(),
                 "non-UTF-8 IRLUME_PHASE3_PAD must fail closed to enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn phase4_guards_rollback_valve_defaults_on_and_disables_only_on_falsy() {
+        let _g = crate::testenv::lock();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE4_GUARDS", v),
+                    None => std::env::remove_var("IRLUME_PHASE4_GUARDS"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("IRLUME_PHASE4_GUARDS"));
+
+        std::env::remove_var("IRLUME_PHASE4_GUARDS");
+        assert!(super::phase4_guards_enabled(), "unset must default ON");
+
+        for val in ["0", "false", "FALSE", " no ", "off", "Off"] {
+            std::env::set_var("IRLUME_PHASE4_GUARDS", val);
+            assert!(
+                !super::phase4_guards_enabled(),
+                "falsy {val:?} must disable phase4 guards"
+            );
+        }
+
+        for val in ["", "1", "true", "yes", "on", "unknown"] {
+            std::env::set_var("IRLUME_PHASE4_GUARDS", val);
+            assert!(
+                super::phase4_guards_enabled(),
+                "non-falsy {val:?} must keep phase4 guards enabled"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::env::set_var("IRLUME_PHASE4_GUARDS", &non_utf8);
+            assert!(
+                super::phase4_guards_enabled(),
+                "non-UTF-8 IRLUME_PHASE4_GUARDS must fail safe to enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn phase4_shadow_telemetry_defaults_off_and_enables_only_on_truthy() {
+        let _g = crate::testenv::lock();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("IRLUME_PHASE4_SHADOW_TELEMETRY"));
+
+        std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+        assert!(
+            !super::phase4_shadow_telemetry_enabled(),
+            "unset must default OFF"
+        );
+
+        for val in ["", "0", "false", "FALSE", " no ", "off", "unknown"] {
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", val);
+            assert!(
+                !super::phase4_shadow_telemetry_enabled(),
+                "non-truthy {val:?} must keep phase4 shadow telemetry disabled"
+            );
+        }
+
+        for val in ["1", "true", "TRUE", "yes", " on "] {
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", val);
+            assert!(
+                super::phase4_shadow_telemetry_enabled(),
+                "truthy {val:?} must enable phase4 shadow telemetry"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", &non_utf8);
+            assert!(
+                !super::phase4_shadow_telemetry_enabled(),
+                "non-UTF-8 IRLUME_PHASE4_SHADOW_TELEMETRY must fail closed to disabled"
             );
         }
     }

@@ -79,8 +79,13 @@ const DEFAULT_BOCD_HAZARD_H: f64 = 0.02;
 /// Default calibrated `DsmBocd1D` changepoint confirmation threshold `tau_cp`.
 const DEFAULT_BOCD_TAU_CP: f64 = 0.50;
 
-/// Default Channel 1 NGF baseline (`r_1 = 0.78 - S_NGF`).
-const CH1_NGF_BASELINE: f64 = 0.78;
+/// Default Channel 1 NGF baseline (`r_1 = 0.65 - S_NGF`), calibrated on
+/// matched `oulu_casia_nir` pairs (median `0.6484`, IQR `0.5797..0.7199`).
+const CH1_NGF_BASELINE: f64 = 0.65;
+
+/// Upper bound on pose norm (degrees) compensated in
+/// [`pose_compensated_anchor_id_dev`].
+const MAX_POSE_COMP_DEG: f64 = 25.0;
 
 /// Default Channel 2 expected 3-DoF chi distance (`E[chi_3] = 1.596`).
 const CH2_CHI3_MEAN: f64 = 1.596;
@@ -800,9 +805,10 @@ pub struct SwapGuardOutput {
 const fn classify_swap_alert(tracker_swap_reset: bool, cusum_mask: u8, bocd_mask: u8) -> SwapAlert {
     let cm = cusum_mask & 0x0F;
     let bm = bocd_mask & 0x0F;
-    if tracker_swap_reset || (cm | bm).count_ones() >= 2 || (cm & bm) != 0 {
+    let any_channels = cm | bm | (if tracker_swap_reset { 1u8 << 2 } else { 0 });
+    if any_channels.count_ones() >= 2 || (cm & bm) != 0 {
         SwapAlert::ConfirmedSwapResetRequired
-    } else if cm != 0 || bm != 0 {
+    } else if any_channels != 0 {
         SwapAlert::SuspectedSingleChannel
     } else {
         SwapAlert::Stationary
@@ -813,7 +819,7 @@ const fn classify_swap_alert(tracker_swap_reset: bool, cusum_mask: u8, bocd_mask
 ///
 /// Monitors four positive-oriented swap-degradation channels:
 /// - Channel 0: session-anchored pose-compensated identity deviation (`mu = 0.05, sigma = 0.04`)
-/// - Channel 1: cross-spectral squared NGF drop `0.78 - S_NGF` (`mu = 0.0, sigma = 0.06`)
+/// - Channel 1: cross-spectral squared NGF drop `0.65 - S_NGF` (`mu = 0.0, sigma = 0.10`)
 /// - Channel 2: Kalman Mahalanobis innovation `sqrt(d_M^2) - 1.596` (`mu = 0.0, sigma = 0.673`)
 /// - Channel 3: active-IR lock-in slope drop `0.80 - slope` (`mu = 0.0, sigma = 0.12`)
 ///
@@ -845,7 +851,7 @@ impl SwapChangePointGuard {
         let bocd = DsmBocd1D::default_calibrated();
         Self {
             channel_means: [0.05, 0.0, 0.0, 0.0],
-            channel_stds: [0.04, 0.06, 0.673, 0.12],
+            channel_stds: [0.04, 0.10, 0.673, 0.12],
             cusum: [cusum; SWAP_CHANNEL_COUNT],
             bocd: [bocd.clone(), bocd.clone(), bocd.clone(), bocd],
             frames_seen: 0,
@@ -1057,7 +1063,7 @@ pub fn pose_compensated_anchor_id_dev(
     let pose_norm = delta_yaw_from_anchor_deg
         .hypot(delta_pitch_from_anchor_deg)
         .hypot(delta_roll_from_anchor_deg);
-    let comp = beta_pose_per_deg * pose_norm;
+    let comp = beta_pose_per_deg * pose_norm.min(MAX_POSE_COMP_DEG);
     if !pose_norm.is_finite() || !comp.is_finite() {
         return None;
     }
@@ -1557,14 +1563,14 @@ mod tests {
                 1u8,
                 SwapObservation {
                     pose_comp_anchor_id_dev: None,
-                    cross_spectral_ngf: Some(0.82),
+                    cross_spectral_ngf: Some(0.72),
                     tracker_mahalanobis_sq: None,
                     tracker_swap_reset: false,
                     strobe_cov_slope: None,
                 },
                 SwapObservation {
                     pose_comp_anchor_id_dev: None,
-                    cross_spectral_ngf: Some(0.45),
+                    cross_spectral_ngf: Some(0.10),
                     tracker_mahalanobis_sq: None,
                     tracker_swap_reset: false,
                     strobe_cov_slope: None,
@@ -1690,16 +1696,15 @@ mod tests {
             for cusum_mask in 0u8..16 {
                 for bocd_mask in 0u8..16 {
                     let got = classify_swap_alert(tracker_reset, cusum_mask, bocd_mask);
-                    let expected = if tracker_reset
-                        || (cusum_mask | bocd_mask).count_ones() >= 2
-                        || (cusum_mask & bocd_mask) != 0
-                    {
-                        SwapAlert::ConfirmedSwapResetRequired
-                    } else if cusum_mask != 0 || bocd_mask != 0 {
-                        SwapAlert::SuspectedSingleChannel
-                    } else {
-                        SwapAlert::Stationary
-                    };
+                    let any_channels = cusum_mask | bocd_mask | (u8::from(tracker_reset) << 2);
+                    let expected =
+                        if any_channels.count_ones() >= 2 || (cusum_mask & bocd_mask) != 0 {
+                            SwapAlert::ConfirmedSwapResetRequired
+                        } else if any_channels != 0 {
+                            SwapAlert::SuspectedSingleChannel
+                        } else {
+                            SwapAlert::Stationary
+                        };
                     assert_eq!(
                         got, expected,
                         "mismatch for reset={tracker_reset} cusum={cusum_mask:#06b} bocd={bocd_mask:#06b}"
@@ -1714,8 +1719,8 @@ mod tests {
             }
         }
         assert_eq!(count_stat, 1);
-        assert_eq!(count_susp, 8);
-        assert_eq!(count_cfm, 503);
+        assert_eq!(count_susp, 11);
+        assert_eq!(count_cfm, 500);
         assert_eq!(count_anom, 0);
         assert_eq!(count_stat + count_susp + count_cfm + count_anom, 512);
 
@@ -1808,7 +1813,7 @@ mod tests {
         assert_eq!(noop_out.alert, SwapAlert::Stationary);
         assert_eq!(guard, baseline_state);
 
-        // Tracker swap reset alone triggers ConfirmedSwapResetRequired.
+        // Tracker swap reset alone is single-channel (bit 2), so it yields SuspectedSingleChannel.
         let reset_out = guard.observe(SwapObservation {
             pose_comp_anchor_id_dev: None,
             cross_spectral_ngf: None,
@@ -1816,7 +1821,7 @@ mod tests {
             tracker_swap_reset: true,
             strobe_cov_slope: None,
         });
-        assert_eq!(reset_out.alert, SwapAlert::ConfirmedSwapResetRequired);
+        assert_eq!(reset_out.alert, SwapAlert::SuspectedSingleChannel);
 
         // reset() restores exact fresh calibrated state.
         guard.reset();
@@ -1847,7 +1852,7 @@ mod tests {
         let mut guard = SwapChangePointGuard::default_calibrated();
         let baseline = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.78),
+            cross_spectral_ngf: Some(0.65),
             tracker_mahalanobis_sq: Some(1.596 * 1.596),
             tracker_swap_reset: false,
             strobe_cov_slope: None,
@@ -1857,7 +1862,7 @@ mod tests {
             assert_eq!(out.alert, SwapAlert::Stationary);
         }
 
-        // Benign live quality improvement (NGF rises 0.78 -> 0.98, d_M^2 drops to 0.0)
+        // Benign live quality improvement (NGF rises 0.65 -> 0.98, d_M^2 drops to 0.0)
         // must NOT trigger BOCD swap alarms or ConfirmedSwapResetRequired.
         let improved = SwapObservation {
             pose_comp_anchor_id_dev: None,
@@ -1880,7 +1885,7 @@ mod tests {
         let mut guard2 = SwapChangePointGuard::default_calibrated();
         let noisy = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.72),              // z = +1.0
+            cross_spectral_ngf: Some(0.55),              // z = +1.0
             tracker_mahalanobis_sq: Some(2.269 * 2.269), // z = +1.0
             tracker_swap_reset: false,
             strobe_cov_slope: None,
@@ -1890,7 +1895,7 @@ mod tests {
         }
         let calmer = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.774), // z = +0.1 (improved toward nominal)
+            cross_spectral_ngf: Some(0.64), // z = +0.1 (improved toward nominal)
             tracker_mahalanobis_sq: Some(1.663 * 1.663), // z = +0.1
             tracker_swap_reset: false,
             strobe_cov_slope: None,
@@ -1909,21 +1914,21 @@ mod tests {
         let mut guard_rec = SwapChangePointGuard::default_calibrated();
         let z0_obs = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.78), // z = 0.0
+            cross_spectral_ngf: Some(0.65), // z = 0.0
             tracker_mahalanobis_sq: None,
             tracker_swap_reset: false,
             strobe_cov_slope: None,
         };
         let z35_obs = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.78 - 3.5 * 0.06), // z = +3.5
+            cross_spectral_ngf: Some(0.65 - 3.5 * 0.10), // z = +3.5
             tracker_mahalanobis_sq: None,
             tracker_swap_reset: false,
             strobe_cov_slope: None,
         };
         let z05_obs = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.78 - 0.5 * 0.06), // z = +0.5 (recovery!)
+            cross_spectral_ngf: Some(0.65 - 0.5 * 0.10), // z = +0.5 (recovery!)
             tracker_mahalanobis_sq: None,
             tracker_swap_reset: false,
             strobe_cov_slope: None,
@@ -1954,7 +1959,7 @@ mod tests {
         }
         let swap = SwapObservation {
             pose_comp_anchor_id_dev: None,
-            cross_spectral_ngf: Some(0.42),
+            cross_spectral_ngf: Some(0.20),
             tracker_mahalanobis_sq: Some(25.0),
             tracker_swap_reset: false,
             strobe_cov_slope: None,
@@ -1969,6 +1974,19 @@ mod tests {
         assert!(
             confirmed,
             "genuine upward swap degradation must still confirm via BOCD + CUSUM"
+        );
+    }
+
+    #[test]
+    fn pose_compensated_anchor_id_dev_caps_pose_compensation_at_25_deg() {
+        let dev_25 =
+            pose_compensated_anchor_id_dev(0.5, 25.0, 0.0, 0.0, 0.01).expect("25 deg valid");
+        let dev_80 =
+            pose_compensated_anchor_id_dev(0.5, 80.0, 0.0, 0.0, 0.01).expect("80 deg valid");
+        assert!((dev_25 - 0.25).abs() < 1e-12);
+        assert!(
+            (dev_80 - dev_25).abs() < 1e-12,
+            "expected pose comp capped at 25 deg (0.25), got {dev_80}"
         );
     }
 }

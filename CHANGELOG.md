@@ -132,6 +132,22 @@ All notable changes to irlume are documented here. This project adheres to
   and `cross_spectral_centroid` `identity_acceptance` labels (ADR-0049,
   ADR-0004 amendment 2026-12-27).
 
+### Fixed
+
+- Validate all 22 classic TFLite C API symbols invoked by `edgefirst-tflite`
+  0.11.2 (`Model`, `InterpreterBuilder`, `Interpreter`, `Tensor`, `TensorMut`)
+  after `Library::from_path` and before caching `LIB` in
+  `crates/irlume-vision/src/tflite.rs`, returning `OverrideFailed` (or a
+  packaged load error) with `/proc/self/fd/` paths scrubbed and retaining
+  trusted descriptors if a rejected DSO stays resident in glibc (#1719).
+
+- Pin `packaging/debian/build-deb.sh` `--offline` and `--litert-capable`
+  builds to the signed `0.21.0` Debian donor
+  (`78de47a17a419e90ab8d92f7f33247e94e7bf682b49fc9a798ea0ad08f0372bb`),
+  updating `scripts/test-deb-container-build.sh`,
+  `packaging/debian/test-litert-backend-package.py`, and
+  `docs/security/LITERT_OPT_IN_QUALIFICATION.md`.
+
 ## [0.21.0] - 2026-12-27
 
 ### Added

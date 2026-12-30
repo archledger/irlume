@@ -17,7 +17,7 @@ export of revision `REV`, use
 and extract with `tar -xpf` to preserve modes `0644` for regular files and
 `0755` for executables.
 
-Verify `irlume_0.20.0_amd64.deb` against the signed v0.20.0 release checksums
+Verify `irlume_0.21.0_amd64.deb` against the signed v0.21.0 release checksums
 with the release key. Keep it outside the checkout, for example at
 `/private/verified-stable.deb`. Both builds check the pinned SHA-256 before
 extraction and reuse only the Hybrid `models-v2` weights and runtimes,
@@ -46,7 +46,7 @@ packaged image or payload checks. The standard base has no receipt and
 needs only to find no selector entry to use stock Hybrid.
 
 The local standard and capable builds share the public `irlume` package
-identity, version `0.20.0` and architecture `amd64`. They are private
+identity, version `0.21.0` and architecture `amd64`. They are private
 experiment artifacts, not interchangeable candidates for the same APT feed.
 Before offering the capable build outside the isolated guest, give it a
 distinct Debian package version or separately review an equivalent package

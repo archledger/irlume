@@ -34,6 +34,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Remediate Phase 4A defects and shadow-wiring seams across `irlume-common`,
+  `irlume-core`, `irlume-vision`, `irlume-camera`, and `irlume-auth`, add
+  shared `secure_env`-backed controls (`phase4_guards_enabled()` for
+  `IRLUME_PHASE4_GUARDS` default on, `phase4_shadow_telemetry_enabled()` for
+  `IRLUME_PHASE4_SHADOW_TELEMETRY` default off), activate only the strictly
+  non-denying `Phase2ShadowTelemetry.tightened_emitter_off_verdict` diagnostic
+  field (leaving `radiometry.emissive_display_anomaly` and all live decisions
+  unchanged), bound `1920x1080` Stage-B CPU shadow latency below `4.0 ms`
+  (`2.542 ms` median on textured `1080p` RGB via deterministic `div_ceil` stride bounds), isolate Phase
+  4 shadow telemetry from enrollment (`Engine::in_enrollment`, ADR-0017), reuse
+  precomputed Track 2.1 lock-in demodulation across `Phase2DeferredInputs`, and
+  publish ADR-0052 plus the Phase 4B qualification report formally deferring
+  all live Phase 4 actuation gates (ADR-0052, ADR-0001 amendment 2026-12-30).
+
 - Activate exact algebraic 3-of-5 RGB ViT early-spoof short-circuiting
   (`irlume_auth::vit_vote_early_spoof_guaranteed`, preserving
   `vit_vote_denies`, `VIT_PAD_THRESHOLD = 0.55`, and the full 5-vote

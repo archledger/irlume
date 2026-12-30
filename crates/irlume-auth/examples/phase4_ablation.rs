@@ -3173,6 +3173,19 @@ fn run_gate_4_2_relight(
             None,
             &rl_cfg,
         );
+        let o_none_sig = evaluate_and_relight_chip_sh9(
+            &scene.frame_rgb,
+            scene.width,
+            scene.height,
+            &scene.chip_rgb,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&ofiq_u),
+            Some(2.8),
+            None,
+            &rl_cfg,
+        );
         let o_bg = evaluate_and_relight_chip_sh9(
             &scene.frame_rgb,
             scene.width,
@@ -3223,6 +3236,7 @@ fn run_gate_4_2_relight(
             &rl_cfg,
         );
         o_no_bg.diagnostics.status == RelightStatus::BypassedClean
+            && (o_none_sig.diagnostics.effective_max_gain - 1.80).abs() < 1e-9
             && o_bg.diagnostics.status == RelightStatus::AppliedSoftBlend
             && (o_bg.diagnostics.effective_max_gain - 2.2).abs() < 1e-9
             && (o_noisy.diagnostics.effective_max_gain - 1.25).abs() < 1e-9
@@ -5603,8 +5617,8 @@ fn channel_obs_from_z(ch: usize, z: f64) -> f64 {
     match ch {
         // Ch0: z = (dev - 0.05) / 0.04, valid dev >= 0.0
         0 => (0.05 + 0.04 * z).max(0.0),
-        // Ch1: z = (0.78 - ngf) / 0.06, valid ngf in [0.0, 1.0]
-        1 => (0.78 - 0.06 * z).clamp(0.0, 1.0),
+        // Ch1: z = (0.65 - ngf) / 0.10, valid ngf in [0.0, 1.0]
+        1 => (0.65 - 0.10 * z).clamp(0.0, 1.0),
         // Ch2: z = (sqrt(d2) - 1.596) / 0.673, valid d2 >= 0.0
         2 => {
             let chi = (1.596 + 0.673 * z).max(0.0);
@@ -6386,16 +6400,15 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
                     last_out = Some(out);
                 }
                 if let Some(out) = last_out {
-                    let expected = if tracker_reset
-                        || (cusum_mask | bocd_mask).count_ones() >= 2
-                        || (cusum_mask & bocd_mask) != 0
-                    {
-                        SwapAlert::ConfirmedSwapResetRequired
-                    } else if cusum_mask != 0 || bocd_mask != 0 {
-                        SwapAlert::SuspectedSingleChannel
-                    } else {
-                        SwapAlert::Stationary
-                    };
+                    let any_channels = cusum_mask | bocd_mask | (u8::from(tracker_reset) << 2);
+                    let expected =
+                        if any_channels.count_ones() >= 2 || (cusum_mask & bocd_mask) != 0 {
+                            SwapAlert::ConfirmedSwapResetRequired
+                        } else if any_channels != 0 {
+                            SwapAlert::SuspectedSingleChannel
+                        } else {
+                            SwapAlert::Stationary
+                        };
                     if out.cusum_alarm_mask == cusum_mask
                         && out.bocd_alarm_mask == bocd_mask
                         && out.alert == expected
@@ -6412,7 +6425,7 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
             }
         }
     }
-    let truth_table_ok = tt_matches == 512 && tt_stat == 1 && tt_susp == 8 && tt_cfm == 503;
+    let truth_table_ok = tt_matches == 512 && tt_stat == 1 && tt_susp == 11 && tt_cfm == 500;
 
     // 5. NaN/Inf/empty/out-of-range pathology suite across all 7 Phase 4A runtime modules.
     let fg_cfg = RgbForensicsConfig::default();
@@ -6947,6 +6960,179 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
             latency_release_ok
         };
 
+    // 7b. 1920x1080 textured RGB Stage-B CPU shadow microbenchmark (verifies stride bounds in release).
+    let (hd_w, hd_h) = (1920u32, 1080u32);
+    let mut hd_rgb = vec![0u8; (hd_w as usize) * (hd_h as usize) * 3];
+    for y in 0..(hd_h as usize) {
+        let row = y * (hd_w as usize);
+        for x in 0..(hd_w as usize) {
+            let off = (row + x) * 3;
+            let base = 64u8.wrapping_add(((x * 3 + y * 5) & 0x7f) as u8);
+            hd_rgb[off] = base;
+            hd_rgb[off + 1] = base.wrapping_add(((x ^ y) & 0x1f) as u8);
+            hd_rgb[off + 2] = base.saturating_sub(((x + y * 2) & 0x1f) as u8);
+        }
+    }
+    let hd_bbox = [560.0_f32, 140.0, 1360.0, 940.0];
+    let (hd_warm, hd_meas) = if cfg!(debug_assertions) {
+        (2usize, 5usize)
+    } else {
+        (10usize, 30usize)
+    };
+    let mut hd_ms = Vec::with_capacity(hd_meas);
+    for iter in 0..(hd_warm + hd_meas) {
+        let t_hd = Instant::now();
+        let fg_hd = black_box(analyze_rgb_forensics(
+            black_box(&hd_rgb),
+            hd_w,
+            hd_h,
+            &hd_bbox,
+            &fg_cfg,
+        ));
+        let _ = black_box(compute_bayer_purple_excess(
+            black_box(&hd_rgb),
+            hd_w,
+            hd_h,
+            &hd_bbox,
+        ));
+        let _ = black_box(evaluate_and_relight_chip_sh9(
+            &bench_scene.frame_rgb,
+            bench_scene.width,
+            bench_scene.height,
+            &bench_scene.chip_rgb,
+            &bench_scene.landmarks5,
+            &bench_scene.mesh_landmarks,
+            &bench_scene.pose,
+            Some(&bench_ofiq),
+            fg_hd.and_then(|r| r.bg_to_face_luma_ratio),
+            fg_hd.and_then(|r| r.noise.map(|n| n.face_sigma_flat)),
+            &rl_cfg,
+        ));
+        let _ = black_box(evaluate_tightened_emitter_off_guard(
+            &rad_lv,
+            &bbox,
+            None,
+            Some(&rgb_on_ir),
+        ));
+        let dt_hd = t_hd.elapsed().as_secs_f64() * 1000.0;
+        if iter >= hd_warm {
+            hd_ms.push(dt_hd);
+        }
+    }
+    let hd_med_ms = median_f64(&hd_ms).unwrap_or(f64::NAN);
+    let hd_p95_ms = quantile_f64(&hd_ms, 0.95).unwrap_or(f64::NAN);
+    let hd_ok = if cfg!(debug_assertions) {
+        hd_med_ms.is_finite() && hd_med_ms >= 0.0
+    } else {
+        hd_med_ms.is_finite() && hd_med_ms < latency_budget_ms
+    };
+
+    // 7c. PR 4B synthetic remediation regression checks.
+    let phase4b_narrow_bg_ok = {
+        let (wn, hn) = (224u32, 200u32);
+        let bn = [48.0_f32, 20.0, 188.0, 180.0];
+        let mut rn = vec![120u8; (wn as usize) * (hn as usize) * 3];
+        let mut rng_n = SplitMix64::new(0x4B01);
+        for px in rn.chunks_exact_mut(3) {
+            let v = (120.0 + 4.0 * rng_n.next_normal())
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            px.copy_from_slice(&[v, v, v]);
+        }
+        analyze_rgb_forensics(&rn, wn, hn, &bn, &fg_cfg).is_some_and(|r| {
+            r.bg_available
+                && r.fft_patch_side >= irlume_vision::forensics::FORENSICS_FFT_MIN_PATCH
+                && r.moire_peak_excess_face.is_some()
+                && r.delta_moire_peak_excess.is_none()
+                && r.delta_spectral_slope.is_none()
+        })
+    };
+    let phase4b_smooth_wall_ok = {
+        let (ws, hs) = (320u32, 240u32);
+        let bs = [20.0_f32, 20.0, 180.0, 220.0];
+        let mut rs = vec![110u8; (ws as usize) * (hs as usize) * 3];
+        let mut rng_s = SplitMix64::new(0x4B02);
+        for y in 20..220usize {
+            for x in 20..180usize {
+                let v = (120.0 + 6.0 * rng_s.next_normal())
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let o = (y * (ws as usize) + x) * 3;
+                rs[o..o + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        estimate_dim_room_noise(&rs, ws, hs, &bs, &fg_cfg).is_some_and(|e| !e.noise_spray_detected)
+    };
+    let phase4b_sunlit_halo_ok = {
+        let mut rad_sun = rad_lv.clone();
+        rad_sun.ambient_l = vec![0.35_f32; rad_sun.width as usize * rad_sun.height as usize];
+        rad_sun.active_delta_l = vec![0.02_f32; rad_sun.width as usize * rad_sun.height as usize];
+        let rw_s = rad_sun.width as usize;
+        for y in 46..154.min(rad_sun.height as usize) {
+            if 47 < rw_s {
+                rad_sun.ambient_l[y * rw_s + 47] = 0.90;
+            }
+            if 153 < rw_s {
+                rad_sun.ambient_l[y * rw_s + 153] = 0.90;
+            }
+        }
+        rad_sun.quality.ambient_median = 0.36;
+        rad_sun.quality.active_median = 0.02;
+        rad_sun.quality.active_to_ambient_eta = 0.055;
+        rad_sun.quality.emva_snr_est = 1.4;
+        rad_sun.quality.strobe_cov_slope = 0.05;
+        rad_sun.quality.emissive_display_anomaly = false;
+        rad_sun.quality.abstain_reason = None;
+        evaluate_tightened_emitter_off_guard(&rad_sun, &bbox, None, None).verdict
+            == EmitterOffVerdict::AbstainSunlightWashoutLowSnr
+    };
+    let phase4b_pose_cap_ok = match (
+        pose_compensated_anchor_id_dev(0.5, 25.0, 0.0, 0.0, 0.01),
+        pose_compensated_anchor_id_dev(0.5, 80.0, 0.0, 0.0, 0.01),
+    ) {
+        (Some(d25), Some(d80)) => (d25 - 0.25).abs() < 1e-12 && (d80 - d25).abs() < 1e-12,
+        _ => false,
+    };
+    let phase4b_neg_dt_and_pred_scale_ok = {
+        let mut oe_t =
+            OneEuroLandmarkSet::new(oe_cfg).ok_or_else(|| "oe_t init failed".to_string())?;
+        let mut kf_t =
+            KalmanStrobeTracker::new(kf_cfg).ok_or_else(|| "kf_t init failed".to_string())?;
+        let oe_ok = oe_t
+            .update(bench_scene.landmarks5, 0.10, 1, false)
+            .is_some()
+            && oe_t
+                .update(bench_scene.landmarks5, 0.05, 1, false)
+                .is_none();
+        let mut warm_ok = true;
+        for k in 0..20 {
+            warm_ok &= kf_t
+                .update_and_predict(320.0, 240.0, 160.0, (k as f64) / 30.0, 1, false, 0.0)
+                .is_some();
+        }
+        let neg_ok = kf_t
+            .update_and_predict(320.0, 240.0, 160.0, 0.10, 1, false, 0.0)
+            .is_none();
+        let jump_ok = kf_t
+            .update_and_predict(342.0, 240.0, 480.0, 20.0 / 30.0, 1, false, 0.0)
+            .is_some_and(|p| p.gate_status == KalmanGateStatus::TrackerInnovationSpike);
+        oe_ok && warm_ok && neg_ok && jump_ok
+    };
+    let phase4b_prnu_align_ok = {
+        let f290 = vec![120u8; 290 * 290];
+        let s290: [&[u8]; 4] = [&f290[..]; 4];
+        let f272 = vec![120u8; 272 * 264];
+        let s272: [&[u8]; 4] = [&f272[..]; 4];
+        fit_prnu_fingerprint(&s290, 290, 290, true).is_some_and(|fp| fp.crop_side == 256)
+            && fit_prnu_fingerprint(&s272, 272, 264, true).is_some_and(|fp| fp.crop_side == 256)
+    };
+    let phase4b_regressions_ok = phase4b_narrow_bg_ok
+        && phase4b_smooth_wall_ok
+        && phase4b_sunlit_halo_ok
+        && phase4b_pose_cap_ok
+        && phase4b_neg_dt_and_pred_scale_ok
+        && phase4b_prnu_align_ok;
+
     // 8. Fail-closed repo invariants check (NEVER fail open if any file is unreadable!).
     let auth_lib_path = cli.repo_root.join("crates/irlume-auth/src/lib.rs");
     let core_toml_path = cli.repo_root.join("crates/irlume-core/Cargo.toml");
@@ -7052,6 +7238,8 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         && pathology_failures == 0
         && adr0008_ok
         && latency_ok
+        && hd_ok
+        && phase4b_regressions_ok
         && repo_invariants_ok
         && real_ok;
 
@@ -7122,6 +7310,21 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
             "budget_ms": latency_budget_ms,
             "strict_4ms_pass": latency_release_ok,
             "pass": latency_ok,
+        },
+        "hd_1080p_stage_b_latency_ms": {
+            "total_median_ms": hd_med_ms,
+            "total_p95_ms": hd_p95_ms,
+            "budget_ms": latency_budget_ms,
+            "pass": hd_ok,
+        },
+        "phase4b_regressions": {
+            "narrow_bg_face_fft_ok": phase4b_narrow_bg_ok,
+            "smooth_wall_no_spray_ok": phase4b_smooth_wall_ok,
+            "sunlit_halo_washout_ok": phase4b_sunlit_halo_ok,
+            "pose_cap_25deg_ok": phase4b_pose_cap_ok,
+            "neg_dt_and_pred_scale_ok": phase4b_neg_dt_and_pred_scale_ok,
+            "prnu_mcu_align_ok": phase4b_prnu_align_ok,
+            "pass": phase4b_regressions_ok,
         },
         "repo_invariants": {
             "rgb_ofiq_eligible_prod_calls": ofiq_count,

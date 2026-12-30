@@ -252,6 +252,17 @@ pub struct AeCommand {
     pub status: AeStatus,
 }
 
+/// Active optical exposure-response probe watch state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingAeProbe {
+    y_start: f64,
+    v_delayed_start: f64,
+    frames_elapsed: usize,
+    max_abs_dy: f64,
+    rb_t_start: Option<f64>,
+    rb_exposure_moved: bool,
+}
+
 /// Deterministic damped log-exposure Smith-predictor AE controller.
 ///
 /// Tracks post-quantization actual log-exposure `v_act = ln(t_act * g_act)` in
@@ -273,8 +284,8 @@ pub struct LogExposureSmithAe {
     last_nonzero_dv: f64,
     flip_count: u8,
     locked_quant: bool,
-    /// Active probe watch `(y_start, v_delayed_start, frames_elapsed, max_abs_dy)`.
-    pending_probe: Option<(f64, f64, usize, f64)>,
+    pending_probe: Option<PendingAeProbe>,
+    last_readback_t: Option<f64>,
     consecutive_ignored_steps: u8,
     manual_ignored_latched: bool,
     last_kp_est: Option<f64>,
@@ -306,6 +317,7 @@ impl LogExposureSmithAe {
             flip_count: 0,
             locked_quant: false,
             pending_probe: None,
+            last_readback_t: None,
             consecutive_ignored_steps: 0,
             manual_ignored_latched: false,
             last_kp_est: None,
@@ -331,6 +343,7 @@ impl LogExposureSmithAe {
         self.flip_count = 0;
         self.locked_quant = false;
         self.pending_probe = None;
+        self.last_readback_t = None;
         self.consecutive_ignored_steps = 0;
         self.manual_ignored_latched = false;
         self.last_kp_est = None;
@@ -456,32 +469,55 @@ impl LogExposureSmithAe {
         }
     }
 
+    /// Returns the current exponential moving average of `|e_k|` (Nepers).
+    #[must_use]
+    pub fn ema_abs_err(&self) -> f64 {
+        self.ema_abs_err
+    }
+
     /// Updates the cumulative-`dv` optical response probe for
     /// [`AeStatus::ManualExposureIgnored`].
-    fn update_probe(&mut self, y_k: f64, v_delayed: f64, is_censored: bool) {
+    fn update_probe(
+        &mut self,
+        y_k: f64,
+        v_delayed: f64,
+        is_censored: bool,
+        applied_readback_t: Option<f64>,
+    ) {
         if is_censored {
             self.pending_probe = None;
             return;
         }
-        let Some((y_start, v_delayed_start, frames_elapsed, max_abs_dy)) = self.pending_probe
-        else {
+        let Some(mut probe) = self.pending_probe else {
             return;
         };
 
-        let next_elapsed = frames_elapsed.saturating_add(1);
-        let dy_obs = y_k - y_start;
-        let next_max_abs_dy = max_abs_dy.max(dy_obs.abs());
-        let dv_cum = v_delayed - v_delayed_start;
+        probe.frames_elapsed = probe.frames_elapsed.saturating_add(1);
+        let dy_obs = y_k - probe.y_start;
+        probe.max_abs_dy = probe.max_abs_dy.max(dy_obs.abs());
+        let dv_cum = v_delayed - probe.v_delayed_start;
+        if let Some(t_rb) = applied_readback_t {
+            match probe.rb_t_start {
+                Some(t0) if (t_rb / t0).ln().abs() >= 0.05 => probe.rb_exposure_moved = true,
+                None => probe.rb_t_start = Some(t_rb),
+                _ => {}
+            }
+        }
 
         if dv_cum.abs() >= PROBE_MIN_STEP_NP {
             let kp = dy_obs / dv_cum;
-            if kp.is_finite() && kp >= PROBE_MIN_KP && next_max_abs_dy >= PROBE_MIN_DY_NP {
+            if kp.is_finite() && kp >= PROBE_MIN_KP && probe.max_abs_dy >= PROBE_MIN_DY_NP {
                 self.last_kp_est = Some(clamp_safe(kp, 0.25, 4.0));
                 self.consecutive_ignored_steps = 0;
                 self.pending_probe = None;
                 return;
             }
-            if next_elapsed >= AE_MAX_DEAD_TIME_FRAMES {
+            if probe.frames_elapsed >= AE_MAX_DEAD_TIME_FRAMES {
+                if probe.rb_exposure_moved {
+                    self.consecutive_ignored_steps = 0;
+                    self.pending_probe = None;
+                    return;
+                }
                 self.consecutive_ignored_steps = self.consecutive_ignored_steps.saturating_add(1);
                 self.pending_probe = None;
                 if self.consecutive_ignored_steps >= 2 {
@@ -489,22 +525,16 @@ impl LogExposureSmithAe {
                 }
                 return;
             }
-            self.pending_probe = Some((y_start, v_delayed_start, next_elapsed, next_max_abs_dy));
+            self.pending_probe = Some(probe);
             return;
         }
 
-        if next_elapsed >= AE_MAX_DEAD_TIME_FRAMES {
-            if next_max_abs_dy < PROBE_MIN_DY_NP {
-                self.consecutive_ignored_steps = self.consecutive_ignored_steps.saturating_add(1);
-                if self.consecutive_ignored_steps >= 2 {
-                    self.manual_ignored_latched = true;
-                }
-            } else {
-                self.consecutive_ignored_steps = 0;
-            }
+        if probe.frames_elapsed >= AE_MAX_DEAD_TIME_FRAMES {
+            // Subsequent command reversal cancelled the net step below PROBE_MIN_STEP_NP;
+            // do not charge it as an ignored exposure step.
             self.pending_probe = None;
         } else {
-            self.pending_probe = Some((y_start, v_delayed_start, next_elapsed, next_max_abs_dy));
+            self.pending_probe = Some(probe);
         }
     }
 
@@ -516,6 +546,24 @@ impl LogExposureSmithAe {
     /// while leaving internal controller state untouched.
     #[must_use]
     pub fn step(&mut self, meas: AeMeasurement) -> AeCommand {
+        self.step_with_readback(meas, None)
+    }
+
+    /// Executes one deterministic control step with an optional hardware
+    /// `(exposure_sec, gain_linear)` readback observed on the current frame.
+    ///
+    /// When `applied_readback` confirms exposure moved by at least `0.05`
+    /// Nepers relative to the pre-probe command (even if gain did not move or
+    /// the scene shifted concurrently), [`AeStatus::ManualExposureIgnored`] is
+    /// not falsely latched. Invalid or non-finite measurements return
+    /// [`AeStatus::InvalidMeasurement`] while leaving controller state
+    /// untouched.
+    #[must_use]
+    pub fn step_with_readback(
+        &mut self,
+        meas: AeMeasurement,
+        applied_readback: Option<(f64, f64)>,
+    ) -> AeCommand {
         let speed_valid = match meas.face_speed_px_per_sec {
             Some(v) => v.is_finite() && v >= 0.0,
             None => true,
@@ -562,7 +610,12 @@ impl LogExposureSmithAe {
         let is_dark_crushed = !is_saturated && meas.dark_crushed_frac > 0.50;
         let is_censored = is_saturated || is_dark_crushed;
 
-        self.update_probe(y_k, v_delayed, is_censored);
+        let applied_readback_t = applied_readback
+            .and_then(|(t_rb, _g_rb)| (t_rb.is_finite() && t_rb > 0.0).then_some(t_rb));
+        self.update_probe(y_k, v_delayed, is_censored, applied_readback_t);
+        if let Some(t_rb) = applied_readback_t {
+            self.last_readback_t = Some(t_rb);
+        }
         if self.manual_ignored_latched {
             self.push_ring(v_prev);
             return AeCommand {
@@ -804,7 +857,14 @@ impl LogExposureSmithAe {
         self.last_g_act = g_cand;
         self.last_nonzero_dv = step_dv;
         if self.pending_probe.is_none() && step_dv.abs() >= PROBE_MIN_STEP_NP {
-            self.pending_probe = Some((y_k, v_delayed, 0, 0.0));
+            self.pending_probe = Some(PendingAeProbe {
+                y_start: y_k,
+                v_delayed_start: v_delayed,
+                frames_elapsed: 0,
+                max_abs_dy: 0.0,
+                rb_t_start: applied_readback_t.or(self.last_readback_t),
+                rb_exposure_moved: false,
+            });
         }
         self.push_ring(v_cand);
         self.ema_abs_err = 0.7 * self.ema_abs_err + 0.3 * e_k.abs();
@@ -1943,5 +2003,83 @@ mod tests {
             face_speed_px_per_sec: None,
         });
         assert_eq!(bad.status, AeStatus::InvalidMeasurement);
+        assert!(ae.ema_abs_err().is_finite() && ae.ema_abs_err() > 0.0);
+    }
+
+    #[test]
+    fn step_with_readback_prevents_false_latch_and_reversal_cancels_probe() {
+        let cfg = default_cfg();
+
+        // 1. Hardware reports exposure moved (0.002 -> 0.004) while gain stayed 1.0 and
+        //    scene stayed dim (concurrent darkening): must NOT latch ManualExposureIgnored.
+        let mut ae_moved = LogExposureSmithAe::new(cfg, 0.002, 1.0).expect("valid ae");
+        let cmd0 = ae_moved.step_with_readback(
+            AeMeasurement {
+                roi_linear_median: 0.04,
+                saturated_frac: 0.0,
+                dark_crushed_frac: 0.0,
+                face_speed_px_per_sec: None,
+            },
+            Some((0.002, 1.0)),
+        );
+        assert!(cmd0.exposure_sec > 0.0025);
+        let mut last_t = cmd0.exposure_sec;
+        for _ in 0..10 {
+            let cmd = ae_moved.step_with_readback(
+                AeMeasurement {
+                    roi_linear_median: 0.04,
+                    saturated_frac: 0.0,
+                    dark_crushed_frac: 0.0,
+                    face_speed_px_per_sec: None,
+                },
+                Some((last_t, 1.0)),
+            );
+            assert_ne!(cmd.status, AeStatus::ManualExposureIgnored);
+            last_t = cmd.exposure_sec;
+        }
+
+        // 2. Frozen readback (0.002 throughout) with frozen luma still latches.
+        let mut ae_frozen = LogExposureSmithAe::new(cfg, 0.002, 1.0).expect("valid ae");
+        let mut latched = false;
+        for _ in 0..=10 {
+            let cmd = ae_frozen.step_with_readback(
+                AeMeasurement {
+                    roi_linear_median: 0.04,
+                    saturated_frac: 0.0,
+                    dark_crushed_frac: 0.0,
+                    face_speed_px_per_sec: None,
+                },
+                Some((0.002, 1.0)),
+            );
+            if cmd.status == AeStatus::ManualExposureIgnored {
+                latched = true;
+                break;
+            }
+        }
+        assert!(latched, "frozen exposure readback must still latch");
+
+        // 3. Reversal bringing dv_cum back below PROBE_MIN_STEP_NP clears pending_probe
+        //    without incrementing consecutive_ignored_steps.
+        let mut ae_rev = LogExposureSmithAe::new(cfg, 0.005, 1.0).expect("valid ae");
+        let _ = ae_rev.step(AeMeasurement {
+            roi_linear_median: 0.08,
+            saturated_frac: 0.0,
+            dark_crushed_frac: 0.0,
+            face_speed_px_per_sec: None,
+        });
+        let probe = ae_rev
+            .pending_probe
+            .expect("initial step must arm pending_probe");
+        for _ in 0..AE_MAX_DEAD_TIME_FRAMES {
+            // Reversal keeps net |dv_cum| = 0.10 < PROBE_MIN_STEP_NP (0.35) through
+            // AE_MAX_DEAD_TIME_FRAMES, exercising the cancellation branch directly.
+            ae_rev.update_probe(probe.y_start, probe.v_delayed_start + 0.10, false, None);
+        }
+        assert!(
+            ae_rev.pending_probe.is_none(),
+            "expired reversal probe must clear pending_probe"
+        );
+        assert_eq!(ae_rev.consecutive_ignored_steps, 0);
+        assert!(!ae_rev.manual_ignored_latched);
     }
 }

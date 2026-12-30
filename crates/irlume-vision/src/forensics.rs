@@ -724,12 +724,22 @@ fn analyze_chroma_face(
     min_valid_cells: usize,
 ) -> ChromaStats {
     let lut = srgb_lut();
-    let total_px = face.w * face.h;
+    let mut spec_stride = 1usize;
+    while face
+        .w
+        .div_ceil(spec_stride)
+        .saturating_mul(face.h.div_ceil(spec_stride))
+        > 16_384
+    {
+        spec_stride += 1;
+    }
+    let mut total_px = 0usize;
     let mut spec_px = 0usize;
-    for y in face.y0..(face.y0 + face.h) {
+    for y in (face.y0..(face.y0 + face.h)).step_by(spec_stride) {
         let row = y * frame_w;
-        for x in face.x0..(face.x0 + face.w) {
+        for x in (face.x0..(face.x0 + face.w)).step_by(spec_stride) {
             let off = (row + x) * 3;
+            total_px += 1;
             if rgb[off].max(rgb[off + 1]).max(rgb[off + 2]) >= SPECULAR_U8_MIN {
                 spec_px += 1;
             }
@@ -741,11 +751,22 @@ fn analyze_chroma_face(
         0.0
     };
 
-    // Even-aligned stride-2 (2x2 box-averaged) chroma grid matching native 4:2:0 MCU parity.
+    // Even-aligned stride-2 (2x2 box-averaged) chroma grid matching native 4:2:0 MCU parity,
+    // with integer cell stride bounding allocations on large 1080p+ face ROIs.
     let xc0 = face.x0 + (face.x0 & 1);
     let yc0 = face.y0 + (face.y0 & 1);
-    let w2 = (face.x0 + face.w).saturating_sub(xc0) / 2;
-    let h2 = (face.y0 + face.h).saturating_sub(yc0) / 2;
+    let raw_w2 = (face.x0 + face.w).saturating_sub(xc0) / 2;
+    let raw_h2 = (face.y0 + face.h).saturating_sub(yc0) / 2;
+    let mut cell_stride = 1usize;
+    while raw_w2
+        .div_ceil(cell_stride)
+        .saturating_mul(raw_h2.div_ceil(cell_stride))
+        > 6_400
+    {
+        cell_stride += 1;
+    }
+    let w2 = raw_w2.div_ceil(cell_stride);
+    let h2 = raw_h2.div_ceil(cell_stride);
     let grid_len = w2 * h2;
     if grid_len == 0 {
         return ChromaStats {
@@ -765,13 +786,13 @@ fn analyze_chroma_face(
     let mut valid_count = 0usize;
 
     for cy in 0..h2 {
-        let sy0 = yc0 + cy * 2;
+        let sy0 = yc0 + cy * cell_stride * 2;
         let sy1 = sy0 + 1;
         let row0 = sy0 * frame_w;
         let row1 = sy1 * frame_w;
         let dst_row = cy * w2;
         for cx in 0..w2 {
-            let sx0 = xc0 + cx * 2;
+            let sx0 = xc0 + cx * cell_stride * 2;
             let sx1 = sx0 + 1;
             let offs = [
                 (row0 + sx0) * 3,
@@ -979,7 +1000,7 @@ fn analyze_chroma_face(
             }
             match (median_f64(&mut shadow_b), median_f64(&mut lit_b)) {
                 (Some(ms), Some(ml)) => {
-                    let ratio = ms / (ml + 1e-4);
+                    let ratio = ((ms + 0.10) / (ml + 0.10)).clamp(0.25, 2.5);
                     ratio.is_finite().then_some(ratio)
                 }
                 _ => None,
@@ -998,10 +1019,23 @@ fn analyze_chroma_face(
 }
 
 fn rect_median_luma(rgb: &[u8], frame_w: usize, rect: Rect) -> Option<f64> {
-    let mut vals = Vec::with_capacity(rect.w * rect.h);
-    for y in rect.y0..(rect.y0 + rect.h) {
+    let mut stride = 1usize;
+    while rect
+        .w
+        .div_ceil(stride)
+        .saturating_mul(rect.h.div_ceil(stride))
+        > 16_384
+    {
+        stride += 1;
+    }
+    let cap = rect
+        .w
+        .div_ceil(stride)
+        .saturating_mul(rect.h.div_ceil(stride));
+    let mut vals = Vec::with_capacity(cap);
+    for y in (rect.y0..(rect.y0 + rect.h)).step_by(stride) {
         let row = y * frame_w;
-        for x in rect.x0..(rect.x0 + rect.w) {
+        for x in (rect.x0..(rect.x0 + rect.w)).step_by(stride) {
             let off = (row + x) * 3;
             vals.push(bt601_luma(rgb[off], rgb[off + 1], rgb[off + 2]));
         }
@@ -1011,11 +1045,21 @@ fn rect_median_luma(rgb: &[u8], frame_w: usize, rect: Rect) -> Option<f64> {
 
 fn estimate_rect_block_noise(rgb: &[u8], frame_w: usize, rect: Rect) -> Option<BlockNoiseStats> {
     let lut = srgb_lut();
-    let bx_cnt = rect.w / 8;
-    let by_cnt = rect.h / 8;
-    if bx_cnt == 0 || by_cnt == 0 {
+    let raw_bx_cnt = rect.w / 8;
+    let raw_by_cnt = rect.h / 8;
+    if raw_bx_cnt == 0 || raw_by_cnt == 0 {
         return None;
     }
+    let mut block_stride = 1usize;
+    while raw_bx_cnt
+        .div_ceil(block_stride)
+        .saturating_mul(raw_by_cnt.div_ceil(block_stride))
+        > 512
+    {
+        block_stride += 1;
+    }
+    let bx_cnt = raw_bx_cnt.div_ceil(block_stride);
+    let by_cnt = raw_by_cnt.div_ceil(block_stride);
 
     // (grad_k, block_idx, sigma_srgb, sigma_lin)
     let mut blocks: Vec<(f64, usize, f64, f64)> = Vec::with_capacity(bx_cnt * by_cnt);
@@ -1024,9 +1068,9 @@ fn estimate_rect_block_noise(rgb: &[u8], frame_w: usize, rect: Rect) -> Option<B
     let mut block_idx = 0usize;
 
     for by in 0..by_cnt {
-        let y0 = rect.y0 + by * 8;
+        let y0 = rect.y0 + by * block_stride * 8;
         for bx in 0..bx_cnt {
-            let x0 = rect.x0 + bx * 8;
+            let x0 = rect.x0 + bx * block_stride * 8;
             let cur_idx = block_idx;
             block_idx += 1;
 
@@ -1128,10 +1172,13 @@ fn compute_dim_room_noise_with_regions(
     let bg_sigma_lin = bg_stats.map(|s| s.sigma_lin_flat);
 
     // Linearized, backlit-safe anti-noise-spray cross-check (Spec Section 3.5).
-    let noise_spray_detected = match (bg_luma_p50, bg_sigma_lin) {
-        (Some(bg_p50), Some(bg_lin)) => {
-            bg_p50 >= 20.0
+    // Also excludes dark faces (< 65.0) and smooth/bokeh mid-luma walls (bg_srgb < 0.40).
+    let noise_spray_detected = match (bg_luma_p50, bg_sigma_lin, bg_sigma_flat) {
+        (Some(bg_p50), Some(bg_lin), Some(bg_srgb)) => {
+            face_luma_p50 >= 65.0
+                && bg_p50 >= 20.0
                 && bg_p50 <= 1.8 * face_luma_p50
+                && bg_srgb >= 0.40
                 && face_stats.sigma_lin_flat > 2.5 * bg_lin.max(1e-5)
         }
         _ => false,
@@ -1202,16 +1249,15 @@ pub fn analyze_rgb_forensics(
         .and_then(|bg_rect| rect_median_luma(rgb, regions.width, bg_rect));
     let bg_to_face_luma_ratio = bg_luma_p50.map(|bg_p50| bg_p50 / face_luma_p50.max(1.0));
 
-    // Native-scale 1:1 FFT patch regime (shared side across face and background).
-    let m_raw = match regions.bg {
-        Some(bg) => regions
-            .face
-            .w
-            .min(regions.face.h)
-            .min(bg.w)
-            .min(bg.h)
-            .min(FORENSICS_FFT_N),
-        None => regions.face.w.min(regions.face.h).min(FORENSICS_FFT_N),
+    // Native-scale 1:1 FFT patch regime: pair apples-to-apples when background
+    // has >= FORENSICS_FFT_MIN_PATCH side; otherwise keep face FFT and omit bg FFT.
+    let face_m_raw = regions.face.w.min(regions.face.h).min(FORENSICS_FFT_N);
+    let paired_bg = regions
+        .bg
+        .filter(|bg| bg.w.min(bg.h) >= FORENSICS_FFT_MIN_PATCH);
+    let m_raw = match paired_bg {
+        Some(bg) => face_m_raw.min(bg.w).min(bg.h),
+        None => face_m_raw,
     };
 
     let (
@@ -1229,7 +1275,7 @@ pub fn analyze_rgb_forensics(
             regime,
             config.mjpeg_mcu16_notch,
         );
-        let bg_fft = regions.bg.and_then(|bg_rect| {
+        let bg_fft = paired_bg.and_then(|bg_rect| {
             analyze_patch_fft(
                 rgb,
                 regions.width,
@@ -2032,5 +2078,49 @@ mod tests {
             "expected bg/face luma ratio ~2.0, got {ratio:.3}"
         );
         assert!(rep_top.specular_frac_face > 0.0 && rep_top.specular_frac_face < 0.02);
+
+        // 4. Narrow 36 px background flank (48 - 12 px guard margin) keeps face FFT
+        //    while leaving delta_* as None.
+        let (wn, hn) = (224u32, 200u32);
+        let bbox_narrow_bg = [48.0f32, 20.0, 188.0, 180.0];
+        let rgb_narrow = make_mode_frame(wn, hn, &bbox_narrow_bg, "clean_smooth", 6.0, 0x7777_0003);
+        let rep_narrow = analyze_rgb_forensics(&rgb_narrow, wn, hn, &bbox_narrow_bg, &cfg)
+            .expect("narrow bg forensics");
+        assert!(rep_narrow.bg_available);
+        assert!(rep_narrow.fft_patch_side >= FORENSICS_FFT_MIN_PATCH);
+        assert!(rep_narrow.moire_peak_excess_face.is_some());
+        assert!(rep_narrow.delta_moire_peak_excess.is_none());
+        assert!(rep_narrow.delta_spectral_slope.is_none());
+
+        // 5. Smooth mid-luma wall (bg_srgb < 0.40) and dark face (< 65.0) do not trigger
+        //    noise_spray_detected.
+        let (ws, hs) = (320u32, 240u32);
+        let bbox_s = [20.0f32, 20.0, 180.0, 220.0];
+        let mut rng_s = SplitMix64::new(0x7777_0004);
+        let mut rgb_smooth_wall = vec![0u8; (ws * hs * 3) as usize];
+        let mut rgb_dark_face = vec![0u8; (ws * hs * 3) as usize];
+        for y in 0..hs as usize {
+            for x in 0..ws as usize {
+                let o = (y * ws as usize + x) * 3;
+                let in_face = (20..180).contains(&x) && (20..220).contains(&y);
+                let fv_bright = (120.0 + 6.0 * rng_s.next_gaussian())
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let fv_dark = (50.0 + 6.0 * rng_s.next_gaussian())
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let bg_smooth = 110u8;
+                let wv = if in_face { fv_bright } else { bg_smooth };
+                let dv = if in_face { fv_dark } else { bg_smooth };
+                rgb_smooth_wall[o..o + 3].copy_from_slice(&[wv, wv, wv]);
+                rgb_dark_face[o..o + 3].copy_from_slice(&[dv, dv, dv]);
+            }
+        }
+        let est_smooth = estimate_dim_room_noise(&rgb_smooth_wall, ws, hs, &bbox_s, &cfg)
+            .expect("smooth wall est");
+        assert!(!est_smooth.noise_spray_detected);
+        let est_dark =
+            estimate_dim_room_noise(&rgb_dark_face, ws, hs, &bbox_s, &cfg).expect("dark face est");
+        assert!(!est_dark.noise_spray_detected);
     }
 }

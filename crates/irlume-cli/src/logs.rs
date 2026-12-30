@@ -12,7 +12,7 @@
 //!                                  drop-in + daemon restart
 //!
 //! The view greps the SYSTEM journal for the whole face-auth story in one
-//! stream: `irlumed` daemon lines (attempts, scores, gate reasons, [debug]
+//! stream: `irlumed` daemon lines (attempts, scores, gate reasons, `[debug]`
 //! pipeline traces), PAM audit records naming `pam_irlume` (what the greeter
 //! actually granted), and the keyring modules a face login is supposed to
 //! feed: `pam_kwallet*`, `pam_gnome_keyring` (whose own lines are tagged

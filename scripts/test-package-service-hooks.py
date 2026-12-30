@@ -668,6 +668,79 @@ class PackageServiceHookTests(unittest.TestCase):
                     self.assert_unit(state, "irlume-reconcile.timer", "disabled", False)
                     self.assert_unit(state, "irlume-reconcile.path", others, False)
 
+    def test_arch_timer_migration_handles_failures_masks_unwritable_state_and_modern_upgrades(self):
+        # Arch release and arch-git hooks must stay identical.
+        self.assertEqual(
+            (ROOT / "packaging/arch/irlume.install").read_text(),
+            (ROOT / "packaging/arch-git/irlume.install").read_text(),
+        )
+
+        # Pre-0.7.0 upgrade with manager failure does not create the marker and
+        # reports the failed migration once.
+        failed = self.run_hook(
+            "arch", ("enabled", True), ("enabled", True), "0.6.1-1",
+            reconcile=("disabled", False), timer_armed=False,
+            fail_systemctl=True, expect_stderr=True,
+        )
+        self.assertFalse(failed["timer_armed"])
+        self.assert_unit(failed, "irlume-reconcile.timer", "disabled", False, starts=0)
+        self.assertEqual(failed["stderr"].count("WARNING:"), 1, failed["stderr"])
+        self.assertIn("could not enable irlume-reconcile.timer", failed["stderr"])
+
+        # Pre-0.7.0 upgrade with a masked timer preserves the mask, does not
+        # create the marker, and reports the failed migration once.
+        for mask in ("masked", "masked-runtime"):
+            with self.subTest(mask=mask):
+                masked = self.run_hook(
+                    "arch", ("enabled", True), ("enabled", True), "0.6.1-1",
+                    reconcile={
+                        "irlume-reconcile.path": ("disabled", False),
+                        "irlume-reconcile.timer": (mask, False),
+                        "irlume-reconcile.service": ("disabled", False),
+                    },
+                    timer_armed=False, expect_stderr=True,
+                )
+                self.assertFalse(masked["timer_armed"])
+                self.assert_unit(masked, "irlume-reconcile.timer", mask, False, starts=0)
+                self.assertEqual(masked["stderr"].count("WARNING:"), 1, masked["stderr"])
+                self.assertIn("could not enable irlume-reconcile.timer", masked["stderr"])
+
+        # Pre-0.7.0 upgrade with an unwritable state dir still enables the timer
+        # non-fatally, leaves no marker, and warns once.
+        ro = self.run_hook(
+            "arch", ("enabled", True), ("enabled", True), "0.6.1-1",
+            reconcile=("disabled", False), timer_armed=False,
+            read_only_state=True, expect_stderr=True,
+        )
+        self.assert_unit(ro, "irlume-reconcile.timer", "enabled", True, starts=1)
+        self.assertFalse(ro["timer_armed"])
+        self.assertEqual(ro["stderr"].count("WARNING:"), 1, ro["stderr"])
+        self.assertIn("could not record timer migration marker", ro["stderr"])
+
+        # Pre-0.7.0 upgrade with an existing marker respects a disabled timer quietly.
+        already = self.run_hook(
+            "arch", ("enabled", True), ("enabled", True), "0.6.1-1",
+            reconcile=("disabled", False), timer_armed=True,
+        )
+        self.assert_unit(already, "irlume-reconcile.timer", "disabled", False, starts=0)
+        self.assertTrue(already["timer_armed"])
+
+        # Modern upgrades (>= 0.7.0) with no marker preserve disabled/masked timers quietly.
+        for old in ("0.7.0-1", "0.21.0-1"):
+            for choice in ("disabled", "masked", "masked-runtime"):
+                with self.subTest(old=old, choice=choice):
+                    modern = self.run_hook(
+                        "arch", ("enabled", True), ("enabled", True), old,
+                        reconcile={
+                            "irlume-reconcile.path": ("disabled", False),
+                            "irlume-reconcile.timer": (choice, False),
+                            "irlume-reconcile.service": ("disabled", False),
+                        },
+                        timer_armed=False,
+                    )
+                    self.assert_unit(modern, "irlume-reconcile.timer", choice, False, starts=0)
+                    self.assertFalse(modern["timer_armed"])
+
     def test_fedora_modern_upgrade_preserves_timer_without_marker_and_gates_pre_070_migration(self):
         # Modern upgrades (>= 0.7.0) must leave disabled/masked timers alone
         # whether or not .reconcile-timer-armed is present.

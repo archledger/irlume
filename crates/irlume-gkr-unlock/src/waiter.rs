@@ -152,9 +152,11 @@ pub(crate) enum Sent {
     },
     /// The listener was not the expected one; nothing was written.
     PeerMismatch { peer_pid: u32 },
-    /// No listener, a refused or reset connection, a malformed reply, or the
-    /// I/O deadline passed.
+    /// No listener or peer check failed before any request was written.
     Unreachable,
+    /// Connected to a verified listener and started the control-socket call,
+    /// but the reply was lost, malformed, or timed out (delivery uncertain).
+    TransportUncertain,
 }
 
 /// The user bus went away while the waiter was using it.
@@ -240,8 +242,12 @@ pub(crate) enum Outcome {
     /// This user's gnome-keyring, identity checked, refused
     /// `CHANGE(token, token)`: the login keyring is keyed to something else.
     Stale { daemon_pid: u32 },
-    /// gnome-keyring did not initialize within the bound.
+    /// gnome-keyring had no verified owner or reachable listener within the bound.
     GaveUp { bound_secs: u64 },
+    /// At least one control-socket attempt was answered without unlocking before timeout.
+    GaveUpRefused { bound_secs: u64, replies: u64 },
+    /// At least one control-socket call had an unconfirmed transport error before timeout.
+    GaveUpUncertain { bound_secs: u64, attempts: u64 },
     /// No gnome-keyring in this session.
     NoGnomeKeyring,
     /// `login.keyring` disappeared while waiting.
@@ -256,7 +262,10 @@ impl Outcome {
         match self {
             Outcome::Delivered { .. } => 0,
             Outcome::KeyringMissing => 1,
-            Outcome::GaveUp { .. } | Outcome::Stopped => 3,
+            Outcome::GaveUp { .. }
+            | Outcome::GaveUpRefused { .. }
+            | Outcome::GaveUpUncertain { .. }
+            | Outcome::Stopped => 3,
             Outcome::Stale { .. } => 4,
             Outcome::NoGnomeKeyring => 5,
         }
@@ -280,6 +289,20 @@ impl Outcome {
             },
             Outcome::Stale { daemon_pid } => Event::Stale { daemon_pid },
             Outcome::GaveUp { bound_secs } => Event::GaveUp { bound_secs },
+            Outcome::GaveUpRefused {
+                bound_secs,
+                replies,
+            } => Event::GaveUpRefused {
+                bound_secs,
+                replies,
+            },
+            Outcome::GaveUpUncertain {
+                bound_secs,
+                attempts,
+            } => Event::GaveUpUncertain {
+                bound_secs,
+                attempts,
+            },
             Outcome::NoGnomeKeyring => Event::NoGnomeKeyring,
             Outcome::KeyringMissing => Event::KeyringMissing,
             Outcome::Stopped => Event::Stopped,
@@ -314,6 +337,14 @@ pub(crate) enum Event {
     GaveUp {
         bound_secs: u64,
     },
+    GaveUpRefused {
+        bound_secs: u64,
+        replies: u64,
+    },
+    GaveUpUncertain {
+        bound_secs: u64,
+        attempts: u64,
+    },
     NoGnomeKeyring,
     IdentityMismatch {
         owner_pid: u32,
@@ -328,9 +359,12 @@ impl Event {
     pub(crate) fn level(self) -> Level {
         match self {
             Event::Waiting { .. } | Event::Delivered { .. } => Level::Info,
-            Event::GaveUp { .. } | Event::NoGnomeKeyring | Event::NoBus | Event::Stopped => {
-                Level::Notice
-            }
+            Event::GaveUp { .. }
+            | Event::GaveUpRefused { .. }
+            | Event::GaveUpUncertain { .. }
+            | Event::NoGnomeKeyring
+            | Event::NoBus
+            | Event::Stopped => Level::Notice,
             Event::Stale { .. } | Event::IdentityMismatch { .. } | Event::KeyringMissing => {
                 Level::Warning
             }
@@ -353,8 +387,22 @@ impl Event {
                  nothing was sent that gnome-keyring would remember. Check the keyring setup"
             ),
             Event::GaveUp { bound_secs } => format!(
-                "gnome-keyring was not initialized within {bound_secs} s (not a GNOME session?); \
-                 nothing was sent"
+                "gnome-keyring had no reachable owner within {bound_secs} s (not a GNOME session?); \
+                 delivery not confirmed before timeout"
+            ),
+            Event::GaveUpRefused {
+                bound_secs,
+                replies,
+            } => format!(
+                "gnome-keyring answered {replies} delivery attempt(s) without unlocking within {bound_secs} s; \
+                 delivery not confirmed before timeout"
+            ),
+            Event::GaveUpUncertain {
+                bound_secs,
+                attempts,
+            } => format!(
+                "control-socket reply was not received on {attempts} attempt(s) within {bound_secs} s; \
+                 delivery not confirmed before timeout"
             ),
             Event::NoGnomeKeyring => "no gnome-keyring in this session; nothing was sent. On \
                  Fedora 45 (oo7) a token arm does not carry over; keep the sealed token, \
@@ -417,7 +465,51 @@ pub(crate) fn after_change(sent: Sent) -> AfterChange {
             ..
         } => AfterChange::Retry,
         Sent::PeerMismatch { peer_pid } => AfterChange::Mismatch { peer_pid },
-        Sent::Unreachable => AfterChange::Retry,
+        Sent::Unreachable | Sent::TransportUncertain => AfterChange::Retry,
+    }
+}
+
+/// Tracks what actually happened over the control socket before the wait
+/// deadline expired so the timeout log distinguishes missing owners from
+/// answered refusals and unconfirmed transport failures.
+#[derive(Default, Clone, Copy)]
+struct TimeoutTracker {
+    refused_replies: u64,
+    uncertain_attempts: u64,
+}
+
+impl TimeoutTracker {
+    fn record(&mut self, sent: Sent) {
+        match sent {
+            Sent::Answered {
+                result: ControlResult::Ok,
+                ..
+            }
+            | Sent::PeerMismatch { .. }
+            | Sent::Unreachable => {}
+            Sent::Answered { .. } => {
+                self.refused_replies = self.refused_replies.saturating_add(1);
+            }
+            Sent::TransportUncertain => {
+                self.uncertain_attempts = self.uncertain_attempts.saturating_add(1);
+            }
+        }
+    }
+
+    fn gave_up(&self, bound_secs: u64) -> Outcome {
+        if self.uncertain_attempts > 0 {
+            Outcome::GaveUpUncertain {
+                bound_secs,
+                attempts: self.uncertain_attempts,
+            }
+        } else if self.refused_replies > 0 {
+            Outcome::GaveUpRefused {
+                bound_secs,
+                replies: self.refused_replies,
+            }
+        } else {
+            Outcome::GaveUp { bound_secs }
+        }
     }
 }
 
@@ -439,26 +531,29 @@ pub(crate) fn run(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome 
     outcome
 }
 
-fn deadline_outcome(world: &impl World, plan: &Plan) -> Result<Instant, Outcome> {
+fn deadline_outcome(
+    world: &impl World,
+    plan: &Plan,
+    tracker: &TimeoutTracker,
+) -> Result<Instant, Outcome> {
     let now = world.now();
     if now >= plan.control_deadline() && !world.control_socket_exists() {
         return Err(Outcome::NoGnomeKeyring);
     }
     if now >= plan.deadline() {
-        return Err(Outcome::GaveUp {
-            bound_secs: plan.bound_secs(),
-        });
+        return Err(tracker.gave_up(plan.bound_secs()));
     }
     Ok(now)
 }
 
 fn wait_and_deliver(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
+    let mut tracker = TimeoutTracker::default();
     loop {
         if world.stop_requested() {
             return Outcome::Stopped;
         }
         if world.connect_bus().is_ok() {
-            return on_bus(world, token, plan);
+            return on_bus(world, token, plan, &mut tracker);
         }
         let now = world.now();
         let Some(remaining) = plan
@@ -466,19 +561,24 @@ fn wait_and_deliver(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcom
             .checked_duration_since(now)
             .filter(|d| !d.is_zero())
         else {
-            return poll_control(world, token, plan);
+            return poll_control(world, token, plan, &mut tracker);
         };
         world.sleep(BUS_RETRY.min(remaining));
         if world.now() >= plan.bus_deadline() {
-            return poll_control(world, token, plan);
+            return poll_control(world, token, plan, &mut tracker);
         }
     }
 }
 
 /// Wait for `org.gnome.keyring` to gain an owner that is this user's
 /// gnome-keyring, then deliver.
-fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
-    if let Err(outcome) = deadline_outcome(world, plan) {
+fn on_bus(
+    world: &mut impl World,
+    token: &[u8],
+    plan: &Plan,
+    tracker: &mut TimeoutTracker,
+) -> Outcome {
+    if let Err(outcome) = deadline_outcome(world, plan, tracker) {
         return outcome;
     }
     // When to ask for the current owner again after a retryable failure. An
@@ -495,7 +595,7 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             retry_at = Some(world.now() + RETRY_AFTER);
             None
         }
-        Err(BusLost) => return poll_control(world, token, plan),
+        Err(BusLost) => return poll_control(world, token, plan, tracker),
     };
     let mut mismatch_logged = false;
     let mut waiting = false;
@@ -503,11 +603,11 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
         if world.stop_requested() {
             return Outcome::Stopped;
         }
-        if let Err(outcome) = deadline_outcome(world, plan) {
+        if let Err(outcome) = deadline_outcome(world, plan, tracker) {
             return outcome;
         }
         if let Some(name) = owner.take() {
-            match try_owner(world, token, &name, plan) {
+            match try_owner(world, token, &name, plan, tracker) {
                 Attempt::Done(outcome) => return outcome,
                 Attempt::Mismatch {
                     owner_pid,
@@ -532,7 +632,7 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             world.report(Status::Waiting);
             waiting = true;
         }
-        let now = match deadline_outcome(world, plan) {
+        let now = match deadline_outcome(world, plan, tracker) {
             Ok(now) => now,
             Err(outcome) => return outcome,
         };
@@ -545,7 +645,7 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
                     retry_at = Some(world.now() + RETRY_AFTER);
                     None
                 }
-                Err(BusLost) => return poll_control(world, token, plan),
+                Err(BusLost) => return poll_control(world, token, plan, tracker),
             };
             continue;
         }
@@ -554,9 +654,7 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             .checked_duration_since(now)
             .filter(|d| !d.is_zero())
         else {
-            return Outcome::GaveUp {
-                bound_secs: plan.bound_secs(),
-            };
+            return tracker.gave_up(plan.bound_secs());
         };
         let mut slice = WAIT_SLICE.min(remaining);
         if let Some(at) = retry_at {
@@ -571,18 +669,24 @@ fn on_bus(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
                 retry_at = None;
             }
             Ok(None) => {}
-            Err(BusLost) => return poll_control(world, token, plan),
+            Err(BusLost) => return poll_control(world, token, plan, tracker),
         }
     }
 }
 
-fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> Attempt {
+fn try_owner(
+    world: &mut impl World,
+    token: &[u8],
+    owner: &str,
+    plan: &Plan,
+    tracker: &mut TimeoutTracker,
+) -> Attempt {
     // The bus answers at once; gnome-keyring answers nothing before
     // INITIALIZE has returned to its main loop.
     let Some(owner_pid) = world.owner_pid(owner) else {
         return Attempt::Retry;
     };
-    if let Err(outcome) = deadline_outcome(world, plan) {
+    if let Err(outcome) = deadline_outcome(world, plan, tracker) {
         return Attempt::Done(outcome);
     }
     if !world.keyring_exists() {
@@ -596,12 +700,12 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
         // daemon, so the owner must first report this user's control
         // directory.
         Sent::PeerMismatch { .. } => {
-            if let Err(outcome) = deadline_outcome(world, plan) {
+            if let Err(outcome) = deadline_outcome(world, plan, tracker) {
                 return Attempt::Done(outcome);
             }
             match world.identify(owner) {
                 Identity::Serves { owner_pid: checked } if checked == owner_pid => {
-                    if let Err(outcome) = deadline_outcome(world, plan) {
+                    if let Err(outcome) = deadline_outcome(world, plan, tracker) {
                         return Attempt::Done(outcome);
                     }
                     world.send(
@@ -624,6 +728,7 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
         }
         sent => sent,
     };
+    tracker.record(sent);
     match after_change(sent) {
         AfterChange::Unlock { peer_pid } => {
             // The CHANGE already unlocked the keyring; this UNLOCK only clears
@@ -649,32 +754,39 @@ fn try_owner(world: &mut impl World, token: &[u8], owner: &str, plan: &Plan) -> 
 /// so repeating it is harmless, and one best-effort `UNLOCK` follows its
 /// success when time remains and no stop was requested. This unlocks
 /// eventually, but a prompt a client already put on screen stays up.
-fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
+fn poll_control(
+    world: &mut impl World,
+    token: &[u8],
+    plan: &Plan,
+    tracker: &mut TimeoutTracker,
+) -> Outcome {
     world.log(Event::NoBus);
     let mut waiting = false;
     loop {
         if world.stop_requested() {
             return Outcome::Stopped;
         }
-        if let Err(outcome) = deadline_outcome(world, plan) {
+        if let Err(outcome) = deadline_outcome(world, plan, tracker) {
             return outcome;
         }
         if !world.keyring_exists() {
             return Outcome::KeyringMissing;
         }
+        let sent = world.send(Op::Change, &[token, token], Expect::AnyPeer);
         if let Sent::Answered {
             result: ControlResult::Ok,
             peer_pid,
-        } = world.send(Op::Change, &[token, token], Expect::AnyPeer)
+        } = sent
         {
             maybe_cleanup_unlock(world, token, plan, peer_pid);
             return delivered(world, plan, peer_pid);
         }
+        tracker.record(sent);
         if !waiting {
             world.report(Status::Waiting);
             waiting = true;
         }
-        let now = match deadline_outcome(world, plan) {
+        let now = match deadline_outcome(world, plan, tracker) {
             Ok(now) => now,
             Err(outcome) => return outcome,
         };
@@ -683,9 +795,7 @@ fn poll_control(world: &mut impl World, token: &[u8], plan: &Plan) -> Outcome {
             .checked_duration_since(now)
             .filter(|d| !d.is_zero())
         else {
-            return Outcome::GaveUp {
-                bound_secs: plan.bound_secs(),
-            };
+            return tracker.gave_up(plan.bound_secs());
         };
         world.sleep(POLL_INTERVAL.min(remaining));
     }
@@ -1288,8 +1398,94 @@ mod tests {
             w.replies.push_back(answered(ControlResult::Denied));
         }
         let outcome = w.run();
-        assert!(matches!(outcome, Outcome::GaveUp { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::GaveUpRefused { replies, .. } if replies > 0),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.exit_code(), 3);
         assert!(w.ops().iter().all(|(op, _)| *op == Op::Change));
+        let text = w.logs.last().expect("terminal log event").text();
+        assert!(
+            text.contains("delivery not confirmed before timeout"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("nothing was sent"),
+            "answered refusals must not claim nothing was sent: {text}"
+        );
+    }
+
+    #[test]
+    fn timeout_event_text_distinguishes_no_owner_refusals_and_transport_uncertainty() {
+        // 1. No owner ever appeared on the bus.
+        let mut no_owner = Script::new();
+        let outcome = no_owner.run();
+        assert_eq!(
+            outcome,
+            Outcome::GaveUp {
+                bound_secs: WAITER_BOUND.as_secs()
+            }
+        );
+        let no_owner_text = no_owner.logs.last().expect("no-owner log").text();
+        assert!(
+            no_owner_text.contains("no reachable owner")
+                && no_owner_text.contains("delivery not confirmed before timeout"),
+            "{no_owner_text}"
+        );
+        assert!(
+            !no_owner_text.contains("nothing was sent"),
+            "{no_owner_text}"
+        );
+
+        // 2. Bus owner answered Failed repeatedly -> GaveUpRefused (no UNLOCK).
+        let mut refused = Script::new()
+            .change_at(1.0, Some(OWNER))
+            .serves(OWNER, DAEMON);
+        for _ in 0..500 {
+            refused.replies.push_back(answered(ControlResult::Failed));
+        }
+        let outcome = refused.run();
+        assert!(
+            matches!(outcome, Outcome::GaveUpRefused { replies, .. } if replies > 0),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.exit_code(), 3);
+        assert!(refused.ops().iter().all(|(op, _)| *op == Op::Change));
+        let refused_text = refused.logs.last().expect("refused log").text();
+        assert!(
+            refused_text.contains("answered")
+                && refused_text.contains("delivery not confirmed before timeout"),
+            "{refused_text}"
+        );
+        assert!(!refused_text.contains("nothing was sent"), "{refused_text}");
+
+        // 3. Transport uncertainty (reply lost / timed out after connecting to
+        //    verified peer) on both poll and bus routes -> GaveUpUncertain.
+        for use_bus in [false, true] {
+            let mut uncertain = Script::new();
+            if use_bus {
+                uncertain = uncertain.change_at(1.0, Some(OWNER)).serves(OWNER, DAEMON);
+            } else {
+                uncertain.bus_from = None;
+            }
+            for _ in 0..500 {
+                uncertain.replies.push_back(Sent::TransportUncertain);
+            }
+            let outcome = uncertain.run();
+            assert!(
+                matches!(outcome, Outcome::GaveUpUncertain { attempts, .. } if attempts > 0),
+                "use_bus={use_bus}: {outcome:?}"
+            );
+            assert_eq!(outcome.exit_code(), 3);
+            assert!(uncertain.ops().iter().all(|(op, _)| *op == Op::Change));
+            let text = uncertain.logs.last().expect("uncertain log").text();
+            assert!(
+                text.contains("reply was not received")
+                    && text.contains("delivery not confirmed before timeout"),
+                "{text}"
+            );
+            assert!(!text.contains("nothing was sent"), "{text}");
+        }
     }
 
     #[test]
@@ -1723,6 +1919,14 @@ mod tests {
             },
             Event::Stale { daemon_pid: 1 },
             Event::GaveUp { bound_secs: 1 },
+            Event::GaveUpRefused {
+                bound_secs: 1,
+                replies: 2,
+            },
+            Event::GaveUpUncertain {
+                bound_secs: 1,
+                attempts: 2,
+            },
             Event::NoGnomeKeyring,
             Event::IdentityMismatch {
                 owner_pid: 1,

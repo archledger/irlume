@@ -695,7 +695,14 @@ pub enum EnrollOutcome {
 struct StreamedRun {
     output: String,
     status: Option<std::process::ExitStatus>,
+    /// True when either stdout or stderr had not reached EOF before the
+    /// deadline (for example because a descendant inherited the output pipe).
+    output_incomplete: bool,
 }
+
+/// Cap on retained output from a single streamed helper run so a misbehaving
+/// helper cannot exhaust memory while still preserving normal enroll/verify logs.
+const MAX_STREAMED_OUTPUT: usize = 256 * 1024;
 
 /// How long [`spawn_retrying_etxtbsy`] keeps trying. ETXTBSY clears as soon as
 /// the writer closes its descriptor, so this only has to outlast a fork that has
@@ -736,64 +743,317 @@ fn spawn_retrying_etxtbsy(
     }
 }
 
+fn enqueue_background_reap(mut child: std::process::Child) {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Default)]
+    struct Reaper {
+        pending: Mutex<Vec<std::process::Child>>,
+        wake: Condvar,
+    }
+
+    static REAPER: Mutex<Option<Arc<Reaper>>> = Mutex::new(None);
+    let reaper = {
+        let mut slot = REAPER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            Some(Arc::clone(existing))
+        } else {
+            let candidate = Arc::new(Reaper::default());
+            let worker = Arc::clone(&candidate);
+            match std::thread::Builder::new()
+                .name("irlume-fprint-reaper".into())
+                .spawn(move || {
+                    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        while pending.is_empty() {
+                            pending = worker.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        // Retain only still-running children (`Ok(None)`). Both
+                        // reaped children (`Ok(Some(_))`) and unwaitable errors
+                        // (such as `ECHILD`) are dropped so the worker never spins.
+                        pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        pending = worker
+                            .wake
+                            .wait_timeout(pending, Duration::from_millis(10))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }) {
+                Ok(_) => {
+                    *slot = Some(Arc::clone(&candidate));
+                    Some(candidate)
+                }
+                Err(_) => None,
+            }
+        }
+    };
+    if let Some(reaper) = reaper {
+        reaper
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(child);
+        reaper.wake.notify_one();
+    } else {
+        // Thread spawn failed transiently; do not cache a worker-less reaper,
+        // and attempt one final bounded non-blocking reap before returning.
+        let _ = child.try_wait();
+    }
+}
+
+/// Kill the direct child and reap it within a short bounded window, falling
+/// back to a shared non-blocking reaper thread if the kernel has not finished
+/// exiting it yet.
+fn reap_after_kill(mut child: std::process::Child) {
+    let _ = child.kill();
+    let reap_deadline = std::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        if std::time::Instant::now() >= reap_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    enqueue_background_reap(child);
+}
+
+fn emit_and_record_line(line: &str, to_stderr: bool, captured: &mut String) {
+    if to_stderr {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+    if captured.len() < MAX_STREAMED_OUTPUT {
+        let remaining = MAX_STREAMED_OUTPUT.saturating_sub(captured.len());
+        if line.len() < remaining {
+            captured.push_str(line);
+            captured.push('\n');
+        } else if remaining > 0 {
+            let mut end = remaining.min(line.len());
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            captured.push_str(&line[..end]);
+        }
+    }
+}
+
+const MAX_CHUNKS_PER_DRAIN: usize = 16;
+
+fn drain_nonblocking_stream(
+    stream: &mut std::os::unix::net::UnixStream,
+    pending: &mut Vec<u8>,
+    eof: &mut bool,
+    to_stderr: bool,
+    captured: &mut String,
+    deadline_at: Option<std::time::Instant>,
+    max_chunks: usize,
+) -> Result<bool, String> {
+    use std::io::Read;
+
+    let mut chunk = [0u8; 4096];
+    let mut progressed = false;
+    let mut chunks_read = 0usize;
+    while chunks_read < max_chunks {
+        if deadline_at.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                *eof = true;
+                break;
+            }
+            Ok(n) => {
+                progressed = true;
+                chunks_read += 1;
+                pending.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                    let mut raw = pending.drain(..=pos).collect::<Vec<u8>>();
+                    raw.pop(); // drop '\n'
+                    if raw.last() == Some(&b'\r') {
+                        raw.pop();
+                    }
+                    let line = String::from_utf8_lossy(&raw);
+                    emit_and_record_line(&line, to_stderr, captured);
+                }
+                // Avoid unbounded memory if a helper emits huge lines with no newline.
+                if pending.len() > MAX_STREAMED_OUTPUT {
+                    let raw = std::mem::take(pending);
+                    let line = String::from_utf8_lossy(&raw);
+                    emit_and_record_line(&line, to_stderr, captured);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if deadline_at.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                *eof = true;
+                return Err(format!("read: {e}"));
+            }
+        }
+    }
+    Ok(progressed)
+}
+
+fn flush_stream_remainder(pending: &mut Vec<u8>, to_stderr: bool, captured: &mut String) {
+    if pending.is_empty() {
+        return;
+    }
+    if pending.last() == Some(&b'\r') {
+        pending.pop();
+    }
+    let line = String::from_utf8_lossy(pending);
+    emit_and_record_line(&line, to_stderr, captured);
+    pending.clear();
+}
+
 /// Spawn `cmd`, stream its stdout/stderr live (stdout to ours, stderr to ours)
-/// while capturing both, and enforce `deadline`: a child that stops making
-/// progress is killed instead of hanging the caller forever (libfprint#795 is
-/// an enroll that never returns; a stale claim can block the same way).
+/// while capturing both, and enforce one shared `deadline` across both child
+/// completion and pipe draining: a child that stops making progress is killed
+/// and reaped, and a descendant that inherits stdout or stderr cannot hold the
+/// caller past `deadline`.
 fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, String> {
-    use std::io::{BufRead, BufReader};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::process::Stdio;
-    use std::sync::{Arc, Mutex};
+
+    let (mut out_read, out_write) =
+        UnixStream::pair().map_err(|e| format!("stdout stream: {e}"))?;
+    let (mut err_read, err_write) =
+        UnixStream::pair().map_err(|e| format!("stderr stream: {e}"))?;
+    let _ = out_read.shutdown(Shutdown::Write);
+    let _ = err_read.shutdown(Shutdown::Write);
+    out_read
+        .set_nonblocking(true)
+        .map_err(|e| format!("stdout nonblocking: {e}"))?;
+    err_read
+        .set_nonblocking(true)
+        .map_err(|e| format!("stderr nonblocking: {e}"))?;
 
     let mut child = spawn_retrying_etxtbsy(
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()),
+        cmd.stdout(Stdio::from(OwnedFd::from(out_write)))
+            .stderr(Stdio::from(OwnedFd::from(err_write))),
         ETXTBSY_RETRY_BUDGET,
     )
     .map_err(|e| format!("spawn: {e}"))?;
-    let captured = Arc::new(Mutex::new(String::new()));
-    let mut readers = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let cap = Arc::clone(&captured);
-        readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(std::io::Result::ok) {
-                println!("{line}"); // live feedback for the placement prompts
-                let mut c = cap.lock().unwrap_or_else(|e| e.into_inner());
-                c.push_str(&line);
-                c.push('\n');
+    // Drop `cmd` right after spawn so the parent closes its copies of the write
+    // ends and EOF fires as soon as the child (and any writers it spawned) exits.
+    drop(cmd);
+
+    let deadline_at = std::time::Instant::now() + deadline;
+    let mut captured = String::new();
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut status = None;
+
+    loop {
+        let mut progress = false;
+        if !out_eof {
+            match drain_nonblocking_stream(
+                &mut out_read,
+                &mut out_buf,
+                &mut out_eof,
+                false,
+                &mut captured,
+                Some(deadline_at),
+                MAX_CHUNKS_PER_DRAIN,
+            ) {
+                Ok(did_read) => progress |= did_read,
+                Err(e) => {
+                    if status.is_none() {
+                        reap_after_kill(child);
+                    }
+                    return Err(e);
+                }
             }
-        }));
-    }
-    if let Some(err) = child.stderr.take() {
-        let cap = Arc::clone(&captured);
-        readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(std::io::Result::ok) {
-                eprintln!("{line}");
-                let mut c = cap.lock().unwrap_or_else(|e| e.into_inner());
-                c.push_str(&line);
-                c.push('\n');
-            }
-        }));
-    }
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if started.elapsed() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("wait: {e}")),
         }
-    };
-    for r in readers {
-        let _ = r.join();
+        if !err_eof {
+            match drain_nonblocking_stream(
+                &mut err_read,
+                &mut err_buf,
+                &mut err_eof,
+                true,
+                &mut captured,
+                Some(deadline_at),
+                MAX_CHUNKS_PER_DRAIN,
+            ) {
+                Ok(did_read) => progress |= did_read,
+                Err(e) => {
+                    if status.is_none() {
+                        reap_after_kill(child);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(s)) => {
+                    status = Some(s);
+                    progress = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    reap_after_kill(child);
+                    return Err(format!("wait: {e}"));
+                }
+            }
+        }
+        if status.is_some() && out_eof && err_eof {
+            break;
+        }
+        let remaining = deadline_at.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            if status.is_none() {
+                reap_after_kill(child);
+            }
+            if !out_eof {
+                let _ = drain_nonblocking_stream(
+                    &mut out_read,
+                    &mut out_buf,
+                    &mut out_eof,
+                    false,
+                    &mut captured,
+                    None,
+                    MAX_CHUNKS_PER_DRAIN,
+                );
+            }
+            if !err_eof {
+                let _ = drain_nonblocking_stream(
+                    &mut err_read,
+                    &mut err_buf,
+                    &mut err_eof,
+                    true,
+                    &mut captured,
+                    None,
+                    MAX_CHUNKS_PER_DRAIN,
+                );
+            }
+            break;
+        }
+        if !progress {
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
     }
-    // Poison-tolerant like the locks above: a panicked reader thread should
-    // not discard the output we did capture.
-    let output = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(StreamedRun { output, status })
+
+    flush_stream_remainder(&mut out_buf, false, &mut captured);
+    flush_stream_remainder(&mut err_buf, true, &mut captured);
+    Ok(StreamedRun {
+        output: captured,
+        status,
+        output_incomplete: !(out_eof && err_eof),
+    })
 }
 
 /// Run `fprintd-enroll -f <finger>` for `user`, streaming progress lines live so
@@ -834,6 +1094,11 @@ fn classify_enroll(run: &StreamedRun) -> EnrollOutcome {
         None => EnrollOutcome::Failed(format!(
             "no completion from the reader within {}s; the sensor or its claim may be \
              wedged; try: sudo systemctl restart fprintd, then re-run",
+            ENROLL_DEADLINE.as_secs()
+        )),
+        Some(_) if run.output_incomplete => EnrollOutcome::Failed(format!(
+            "fprintd-enroll output did not finish within {}s (an inherited process kept \
+             stdout or stderr open); check enrolled prints and retry",
             ENROLL_DEADLINE.as_secs()
         )),
         Some(s) if s.success() => EnrollOutcome::Enrolled,
@@ -902,14 +1167,21 @@ pub fn verify_once(user: &str) -> VerifyOutcome {
         Ok(r) => r,
         Err(e) => return VerifyOutcome::Error(format!("fprintd-verify: {e}")),
     };
-    if run.output.contains("verify-match") {
-        return VerifyOutcome::Match;
-    }
+    classify_verify(&run)
+}
+
+fn classify_verify(run: &StreamedRun) -> VerifyOutcome {
     match run.status {
         None => VerifyOutcome::Error(format!(
             "no verify result within {}s; try: sudo systemctl restart fprintd",
             VERIFY_DEADLINE.as_secs()
         )),
+        Some(_) if run.output_incomplete => VerifyOutcome::Error(format!(
+            "fprintd-verify output did not finish within {}s (an inherited process kept \
+             stdout or stderr open); try: sudo systemctl restart fprintd",
+            VERIFY_DEADLINE.as_secs()
+        )),
+        Some(_) if run.output.contains("verify-match") => VerifyOutcome::Match,
         Some(_) if run.output.contains("verify-no-match") => VerifyOutcome::NoMatch,
         Some(_) if claim_error(&run.output) => VerifyOutcome::Error(
             "the reader is claimed by another session; close it or run: \
@@ -1052,6 +1324,7 @@ mod tests {
         let run = |output: &str, status| StreamedRun {
             output: output.into(),
             status,
+            output_incomplete: false,
         };
         // Duplicate wins regardless of exit code.
         assert_eq!(
@@ -1062,6 +1335,26 @@ mod tests {
             classify_enroll(&run("Enroll result: enroll-completed", status_from(0))),
             EnrollOutcome::Enrolled
         );
+        // Incomplete output after a zero exit must be classified explicitly as
+        // failed rather than silently trusted as enrolled or matched.
+        let incomplete_enroll = StreamedRun {
+            output: "Enroll result: enroll-completed\n".into(),
+            status: status_from(0),
+            output_incomplete: true,
+        };
+        let EnrollOutcome::Failed(msg) = classify_enroll(&incomplete_enroll) else {
+            panic!("incomplete enroll output must be classified as failure");
+        };
+        assert!(msg.contains("output did not finish"), "{msg}");
+        let incomplete_verify = StreamedRun {
+            output: "Verify result: verify-match\n".into(),
+            status: status_from(0),
+            output_incomplete: true,
+        };
+        let VerifyOutcome::Error(msg) = classify_verify(&incomplete_verify) else {
+            panic!("incomplete verify output must be classified as error");
+        };
+        assert!(msg.contains("output did not finish"), "{msg}");
         // Deadline hit → wedged-sensor message naming the fprintd restart.
         let EnrollOutcome::Failed(msg) =
             classify_enroll(&run("Enrolling right-index-finger", None))
@@ -1089,11 +1382,116 @@ mod tests {
         let mut cmd = Command::new("/usr/bin/sleep");
         cmd.arg("30");
         let t0 = std::time::Instant::now();
-        let run = run_streamed(cmd, Duration::from_millis(300)).unwrap();
+        let run = run_streamed(cmd, Duration::from_millis(200)).unwrap();
         assert!(run.status.is_none(), "deadline must report as timed out");
         assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "must not wait for the child"
+            t0.elapsed() < Duration::from_secs(2),
+            "must not wait for the child: {:?}",
+            t0.elapsed()
+        );
+
+        // Descendant inherits both pipes while the shell waits on it: the shared
+        // deadline kills and reaps the direct child without hanging on the sleeper.
+        let mut waiting_shell = Command::new("/bin/sh");
+        waiting_shell.args(["-c", "echo live-wait; sleep 3 & wait"]);
+        let t1 = std::time::Instant::now();
+        let run = run_streamed(waiting_shell, Duration::from_millis(200)).unwrap();
+        assert!(run.status.is_none(), "timed-out shell must report None");
+        assert!(
+            run.output_incomplete,
+            "inherited sleeper kept pipes open past deadline"
+        );
+        assert!(
+            run.output.contains("live-wait"),
+            "live progress before timeout must be preserved: {:?}",
+            run.output
+        );
+        assert!(
+            t1.elapsed() < Duration::from_millis(1200),
+            "must not wait for inherited sleeper: {:?}",
+            t1.elapsed()
+        );
+
+        // Direct child exits early with status 0 while a descendant still holds
+        // both stdout and stderr open: returns at the shared deadline and marks
+        // output_incomplete instead of blocking until the sleeper finishes.
+        let mut early_exit = Command::new("/bin/sh");
+        early_exit.args(["-c", "echo parent-done; sleep 3 & exit 0"]);
+        let t2 = std::time::Instant::now();
+        let run = run_streamed(early_exit, Duration::from_millis(200)).unwrap();
+        assert!(
+            run.status.is_some_and(|s| s.success()),
+            "direct child exited cleanly: {:?}",
+            run.status
+        );
+        assert!(
+            run.output_incomplete,
+            "inherited pipes kept open after parent exit must mark output incomplete"
+        );
+        assert!(run.output.contains("parent-done"), "{:?}", run.output);
+        assert!(
+            matches!(classify_enroll(&run), EnrollOutcome::Failed(_)),
+            "incomplete output must fail enroll classification"
+        );
+        assert!(
+            matches!(classify_verify(&run), VerifyOutcome::Error(_)),
+            "incomplete output must fail verify classification"
+        );
+        assert!(
+            t2.elapsed() < Duration::from_millis(1200),
+            "must not block past deadline on inherited pipes: {:?}",
+            t2.elapsed()
+        );
+
+        // Stderr-only hold: stdout closes cleanly when parent exits, while only
+        // stderr stays inherited by a background sleeper.
+        let mut stderr_hold = Command::new("/bin/sh");
+        stderr_hold.args(["-c", "echo stdout-closed; sleep 3 >/dev/null & exit 0"]);
+        let t3 = std::time::Instant::now();
+        let run = run_streamed(stderr_hold, Duration::from_millis(200)).unwrap();
+        assert!(run.status.is_some_and(|s| s.success()));
+        assert!(
+            run.output_incomplete,
+            "stderr-only inherited writer must still mark output incomplete"
+        );
+        assert!(run.output.contains("stdout-closed"), "{:?}", run.output);
+        assert!(
+            t3.elapsed() < Duration::from_millis(1200),
+            "must not block past deadline on stderr-only hold: {:?}",
+            t3.elapsed()
+        );
+
+        // Continuous output spam from a direct child must still terminate
+        // promptly at the shared deadline rather than staying trapped inside
+        // the drain loop.
+        let mut spam_child = Command::new("/bin/sh");
+        spam_child.args(["-c", "while :; do echo spam; done"]);
+        let t4 = std::time::Instant::now();
+        let run = run_streamed(spam_child, Duration::from_millis(200)).unwrap();
+        assert!(run.status.is_none(), "spamming child must time out");
+        assert!(run.output.contains("spam"), "{:?}", run.output);
+        assert!(
+            t4.elapsed() < Duration::from_millis(1200),
+            "continuous stdout spam must not bypass deadline: {:?}",
+            t4.elapsed()
+        );
+
+        // Continuous output spam from an inherited descendant after the direct
+        // child exits must also stay bounded by the shared deadline and the
+        // post-deadline drain chunk cap.
+        let mut bg_spam = Command::new("/bin/sh");
+        bg_spam.args(["-c", "(while :; do echo bg-spam; done) & exit 0"]);
+        let t5 = std::time::Instant::now();
+        let run = run_streamed(bg_spam, Duration::from_millis(200)).unwrap();
+        assert!(run.status.is_some_and(|s| s.success()));
+        assert!(
+            run.output_incomplete,
+            "spamming descendant kept output open past deadline"
+        );
+        assert!(
+            t5.elapsed() < Duration::from_millis(1200),
+            "continuous descendant spam must not bypass deadline: {:?}",
+            t5.elapsed()
         );
     }
 

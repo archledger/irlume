@@ -504,3 +504,137 @@ fn boosted_reply_to_a_stalled_reader_ends_with_its_window() {
     let latest = state.saved().record.latest_authenticate.unwrap();
     assert_eq!(latest.result, AttemptResult::Failed);
 }
+
+#[test]
+fn last_attempts_waits_for_exposed_reply_publication_and_handles_timeout_and_write_failure() {
+    if crate::test_support::isolated(
+        "attempt_record::reply_tests::last_attempts_waits_for_exposed_reply_publication_and_handles_timeout_and_write_failure",
+    ) {
+        return;
+    }
+    let _env = crate::tests::env_lock();
+
+    // 1. Ordering across both grant (with completion/reset) and non-grant replies:
+    // the client reads the complete line while the sender is paused between
+    // socket write and filing commit; a concurrent LastAttempts load must wait
+    // until filing finishes and then observe the new record.
+    for with_completion in [true, false] {
+        let state = ReplyState::new("reply-ordering");
+        let before_seq = state.saved().next_seq;
+        let mut reply = state.reply(false);
+        if !with_completion {
+            reply.completion = None;
+        }
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let user = state.user.clone();
+        let reader_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_finished_bg = std::sync::Arc::clone(&reader_finished);
+
+        std::thread::scope(|threads| {
+            let sender = threads.spawn(move || {
+                reply.respond_after_with_post_write_hook(server, None, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            });
+
+            // Wait until the socket write has completed and the sender is gated
+            // right before retry-reset and history filing.
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+
+            // Client can already read the complete reply line off the socket.
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).unwrap();
+            let response: crate::Response = serde_json::from_str(&line).unwrap();
+            assert!(crate::is_face_grant(&response));
+
+            // Immediately issue a LastAttempts read on another thread, simulating
+            // a client refresh on a second socket right after receiving the reply.
+            let reader = threads.spawn(move || {
+                let loaded = load(&user).expect("history store must remain readable");
+                reader_finished_bg.store(true, std::sync::atomic::Ordering::Release);
+                loaded
+            });
+
+            // While the sender is still gated before filing, LastAttempts must wait
+            // rather than overtaking and returning stale history.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                !reader_finished.load(std::sync::atomic::Ordering::Acquire),
+                "LastAttempts must wait for pending publication before reading stale history"
+            );
+
+            // Release the sender so it runs retry reset + filing commit + guard drop.
+            release_tx.send(()).unwrap();
+            sender.join().unwrap().unwrap();
+            let loaded = reader.join().unwrap();
+
+            let latest = loaded
+                .latest_authenticate
+                .expect("LastAttempts must see the just-delivered attempt");
+            assert_eq!(latest.result, AttemptResult::Granted);
+            assert_eq!(latest.seq, before_seq.max(1));
+            if with_completion {
+                assert_eq!(state.budget(), 0);
+            }
+        });
+        assert!(!has_pending_publication(state.uid));
+    }
+
+    // 2. Bounded timeout: a stalled publication never blocks LastAttempts
+    // beyond its read-after-write budget, and dropping it clears the wait.
+    let timeout_state = ReplyState::new("reply-bounded-wait");
+    let guard = register_publication_for_test(timeout_state.uid);
+    assert!(has_pending_publication(timeout_state.uid));
+    let started = Instant::now();
+    let stale =
+        load_with_budget_for_test(&timeout_state.user, std::time::Duration::from_millis(80))
+            .expect("timeout must still return the readable store");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(60),
+        "reader returned too early while publication was pending: {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_millis(500),
+        "reader exceeded bounded timeout: {waited:?}"
+    );
+    assert!(stale.latest_authenticate.is_none());
+    drop(guard);
+    assert!(!has_pending_publication(timeout_state.uid));
+
+    // 3. Cleanup on write failure: if writing or admission fails, the pending
+    // registration is always resolved and the undelivered attempt is filed.
+    let fail_state = ReplyState::new("reply-write-fail");
+    let reply = fail_state.reply(false);
+    let (server, client) = UnixStream::pair().unwrap();
+    drop(client);
+    let err = reply.respond(server).unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    ));
+    assert!(
+        !has_pending_publication(fail_state.uid),
+        "write failure must clean up pending publication registration"
+    );
+    assert_eq!(fail_state.budget(), 1);
+    let after_fail =
+        load_with_budget_for_test(&fail_state.user, std::time::Duration::from_millis(200))
+            .expect("history readable after failed write");
+    let latest = after_fail
+        .latest_authenticate
+        .expect("undelivered attempt must be recorded");
+    assert_eq!(latest.result, AttemptResult::Failed);
+    assert_eq!(latest.cause, Some(OutcomeCause::Cancelled));
+}

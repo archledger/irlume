@@ -323,6 +323,61 @@ pub(crate) struct SecretVerification {
     _operation: RetryLock,
 }
 
+/// Bounded failure stage for secret-verification counter settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettlementStage {
+    Open,
+    Lock,
+    Metadata,
+    Read,
+    Clock,
+    Settle,
+    Commit,
+    SyncUncertain,
+}
+
+impl SettlementStage {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Lock => "lock",
+            Self::Metadata => "metadata",
+            Self::Read => "read",
+            Self::Clock => "clock",
+            Self::Settle => "settle",
+            Self::Commit => "commit",
+            Self::SyncUncertain => "sync-uncertain",
+        }
+    }
+}
+
+/// Format one bounded warning line when settling a secret-verification counter fails.
+pub(crate) fn format_settlement_failure(
+    operation: &'static str,
+    action: &'static str,
+    scope: SecretScope,
+    stage: SettlementStage,
+) -> String {
+    format!(
+        "irlumed: {operation}: {action} of {} verification counter failed at stage={}; check retry state",
+        scope.suffix(),
+        stage.label(),
+    )
+}
+
+/// Emit one bounded warning when settling a secret-verification counter fails.
+pub(crate) fn warn_settlement_failure(
+    operation: &'static str,
+    action: &'static str,
+    scope: SecretScope,
+    stage: SettlementStage,
+) {
+    irlume_common::jout_warn!(
+        "{}",
+        format_settlement_failure(operation, action, scope, stage)
+    );
+}
+
 impl SecretVerification {
     pub(crate) fn for_user(user: &str, scope: SecretScope) -> Result<Self, &'static str> {
         let a = account(user).map_err(|_| SECRET_UNAVAILABLE)?;
@@ -392,6 +447,20 @@ impl SecretVerification {
         }
     }
 
+    fn commit_settlement(&self, dir: &File, a: &Attempts) -> Result<(), SettlementStage> {
+        a.validate(&self.account)
+            .map_err(|_| SettlementStage::Commit)?;
+        let bytes = serde_json::to_vec(a).map_err(|_| SettlementStage::Commit)?;
+        if bytes.len() > MAX_RECORD as usize {
+            return Err(SettlementStage::Commit);
+        }
+        match (self.writer)(&self.path(dir), &bytes, 0o600) {
+            Ok(AtomicWrite::Durable) => Ok(()),
+            Ok(AtomicWrite::VisibleNotDurable(_)) => Err(SettlementStage::SyncUncertain),
+            Err(_) => Err(SettlementStage::Commit),
+        }
+    }
+
     /// Check cooldown/limit and durably charge one pending verification attempt
     /// before executing password/passphrase cryptographic verification.
     pub(crate) fn reserve_attempt(&self) -> Result<(), &'static str> {
@@ -411,41 +480,38 @@ impl SecretVerification {
 
     /// Settle a failed verification attempt, arming the 30-second cooldown once
     /// `DELAY_AFTER` failures have accumulated.
-    pub(crate) fn record_failure(&self) {
-        let Ok(dir) = self.store.lock() else {
-            return;
-        };
-        let Ok(mut a) = self.read(&dir) else {
-            return;
-        };
-        let Ok(now) = self.now() else {
-            return;
-        };
-        if let Ok(true) = a.settle(&now) {
-            let _ = self.commit(&dir, &a);
+    pub(crate) fn record_failure(&self) -> Result<(), SettlementStage> {
+        let dir = self.store.lock().map_err(|_| SettlementStage::Lock)?;
+        let mut a = self.read(&dir).map_err(|_| SettlementStage::Read)?;
+        let now = self.now().map_err(|_| SettlementStage::Clock)?;
+        if a.settle(&now).map_err(|_| SettlementStage::Settle)? {
+            self.commit_settlement(&dir, &a)?;
         }
+        Ok(())
     }
 
     /// Clear failures for this scope after cryptographic verification succeeds.
-    pub(crate) fn record_success(&self) {
-        let Ok(dir) = self.store.lock() else {
-            return;
-        };
-        let _ = self.commit(&dir, &Attempts::empty(&self.account));
+    pub(crate) fn record_success(&self) -> Result<(), SettlementStage> {
+        let dir = self.store.lock().map_err(|_| SettlementStage::Lock)?;
+        self.commit_settlement(&dir, &Attempts::empty(&self.account))
+    }
+
+    fn clear_existing(&self) -> Result<(), SettlementStage> {
+        let dir = self.store.lock().map_err(|_| SettlementStage::Lock)?;
+        let path = self.path(&dir);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(meta) if meta.is_file() => {
+                self.commit_settlement(&dir, &Attempts::empty(&self.account))
+            }
+            Ok(_) | Err(_) => Err(SettlementStage::Metadata),
+        }
     }
 
     /// Best-effort durable clear of `scope` for `user` after a privileged root
     /// completion of the corresponding operation.
-    pub(crate) fn clear_for_user(user: &str, scope: SecretScope) {
-        let Ok(gate) = Self::for_user(user, scope) else {
-            return;
-        };
-        let Ok(dir) = gate.store.lock() else {
-            return;
-        };
-        let path = gate.path(&dir);
-        if matches!(std::fs::symlink_metadata(&path), Ok(meta) if meta.is_file()) {
-            let _ = gate.commit(&dir, &Attempts::empty(&gate.account));
-        }
+    pub(crate) fn clear_for_user(user: &str, scope: SecretScope) -> Result<(), SettlementStage> {
+        let gate = Self::for_user(user, scope).map_err(|_| SettlementStage::Open)?;
+        gate.clear_existing()
     }
 }

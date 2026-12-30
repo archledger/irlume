@@ -42,8 +42,8 @@ pub use irlume_vision::litert;
 
 pub use irlume_camera::capture_qualification::{
     AttemptOutcome, CaptureQualificationRecord, InconclusiveReason, QualificationAttempt,
-    QualificationMismatch, QualificationResolution, QualificationStore, QualificationStoreError,
-    SequentialReason,
+    QualificationContext, QualificationMismatch, QualificationResolution, QualificationStore,
+    QualificationStoreError, SequentialReason,
 };
 /// The machine owner's experimental split opt-in (ADR-0032, amendment
 /// 2026-10-13), re-exported so the daemon can latch it once at startup and
@@ -7169,6 +7169,113 @@ fn probe_acquisition_failure(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RoleCaptureState {
+    #[default]
+    NotAttempted,
+    Captured,
+    Failed,
+}
+
+impl RoleCaptureState {
+    const fn to_probe_role_outcome(self) -> irlume_common::diagnostics::ProbeRoleOutcome {
+        match self {
+            Self::NotAttempted => irlume_common::diagnostics::ProbeRoleOutcome::Missing,
+            Self::Captured => irlume_common::diagnostics::ProbeRoleOutcome::Captured,
+            Self::Failed => irlume_common::diagnostics::ProbeRoleOutcome::Failed,
+        }
+    }
+}
+
+/// Tracks per-role capture attempt and completion independently from later
+/// assessment or inference errors so support probes never blame an unattempted
+/// camera or a camera whose capture succeeded.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ProbeRoleTracker {
+    rgb: RoleCaptureState,
+    ir: RoleCaptureState,
+}
+
+impl ProbeRoleTracker {
+    fn reset(&mut self) {
+        self.rgb = RoleCaptureState::NotAttempted;
+        self.ir = RoleCaptureState::NotAttempted;
+    }
+
+    fn record_rgb(&mut self, ok: bool) {
+        self.rgb = if ok {
+            RoleCaptureState::Captured
+        } else {
+            RoleCaptureState::Failed
+        };
+    }
+
+    fn record_ir(&mut self, ok: bool) {
+        self.ir = if ok {
+            RoleCaptureState::Captured
+        } else {
+            RoleCaptureState::Failed
+        };
+    }
+
+    const fn any_attempted(self) -> bool {
+        !matches!(self.rgb, RoleCaptureState::NotAttempted)
+            || !matches!(self.ir, RoleCaptureState::NotAttempted)
+    }
+
+    const fn outcomes(
+        self,
+    ) -> (
+        irlume_common::diagnostics::ProbeRoleOutcome,
+        irlume_common::diagnostics::ProbeRoleOutcome,
+        bool,
+    ) {
+        (
+            self.rgb.to_probe_role_outcome(),
+            self.ir.to_probe_role_outcome(),
+            self.any_attempted(),
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "helper isolates IR capture retry accounting and logging for unit tests"
+)]
+fn resolve_ir_capture_with_retry<T>(
+    ir_res: irlume_common::Result<Option<T>>,
+    ir_ms: &mut u128,
+    sequential: bool,
+    held_sessions: bool,
+    pair_sequential_retried: bool,
+    roles: &mut ProbeRoleTracker,
+    mut timed_capture: impl FnMut() -> (irlume_common::Result<T>, u128),
+    mut log_retry: impl FnMut(&str, &irlume_common::Error),
+) -> Result<T, CapturePathError> {
+    match ir_res {
+        Ok(Some(f)) => Ok(f),
+        Ok(None) => {
+            let (captured, elapsed_ms) = timed_capture();
+            *ir_ms = elapsed_ms;
+            roles.record_ir(captured.is_ok());
+            captured.map_err(CapturePathError::from)
+        }
+        Err(e) if !held_sessions && !pair_sequential_retried => {
+            let schedule = if sequential {
+                "sequential"
+            } else {
+                "concurrent"
+            };
+            log_retry(schedule, &e);
+            let (captured, elapsed_ms) = timed_capture();
+            *ir_ms = elapsed_ms;
+            roles.record_ir(captured.is_ok());
+            captured.map_err(CapturePathError::from)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ProbeProvenance {
     completed_route: Option<irlume_common::diagnostics::ProbeCompletedRoute>,
@@ -8121,6 +8228,204 @@ mod capture_mode_switch_tests {
         assert_eq!(result.roles_sampled, Some(true));
         assert_eq!(result.context_produced, Some(true));
         assert!(result.snapshot.events().is_empty());
+    }
+
+    #[test]
+    fn support_probe_role_tracker_separates_rgb_fault_ir_fault_and_assessment_error() {
+        use irlume_common::diagnostics::{ProbeOutcome, ProbeRoleOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Sequential RGB fault where IR is never attempted: RGB fails, IR stays Missing.
+        let mut rgb_fault_roles = ProbeRoleTracker::default();
+        let ir_calls = AtomicUsize::new(0);
+        let rgb_res: irlume_common::Result<()> =
+            Err(irlume_common::Error::Hardware("rgb capture timeout".into()));
+        rgb_fault_roles.record_rgb(rgb_res.is_ok());
+        // Sequential path skips IR when RGB fails, and RGB retry fails too.
+        if rgb_res.is_ok() {
+            ir_calls.fetch_add(1, Ordering::SeqCst);
+            rgb_fault_roles.record_ir(true);
+        }
+        rgb_fault_roles.record_rgb(false);
+        assert_eq!(ir_calls.load(Ordering::SeqCst), 0);
+        let (rgb, ir, sampled) = rgb_fault_roles.outcomes();
+        assert_eq!(
+            (rgb, ir, sampled),
+            (ProbeRoleOutcome::Failed, ProbeRoleOutcome::Missing, true)
+        );
+        let rgb_fault_probe = support_probe_result(
+            CaptureSchedule::Sequential,
+            CaptureScheduleSource::SequentialDefault,
+            ProbeOutcome::Failed,
+            None,
+            rgb,
+            ir,
+            ProbeProvenance {
+                completed_route: None,
+                acquisition_failure: None,
+                roles_sampled: sampled,
+                context_produced: true,
+            },
+        );
+        assert_eq!(rgb_fault_probe.rgb, ProbeRoleOutcome::Failed);
+        assert_eq!(rgb_fault_probe.ir, ProbeRoleOutcome::Missing);
+
+        // 2. Sequential IR-only fault: RGB captured, IR initial + retry failed.
+        let mut ir_fault_roles = ProbeRoleTracker::default();
+        ir_fault_roles.record_rgb(true);
+        ir_fault_roles.record_ir(false);
+        let mut ir_ms = 240_u128;
+        let retry_res: Result<(), CapturePathError> = resolve_ir_capture_with_retry(
+            Err(irlume_common::Error::Hardware("ir timeout".into())),
+            &mut ir_ms,
+            true,
+            false,
+            false,
+            &mut ir_fault_roles,
+            || {
+                (
+                    Err(irlume_common::Error::Hardware("ir retry timeout".into())),
+                    55,
+                )
+            },
+            |_, _| {},
+        );
+        assert!(retry_res.is_err());
+        assert_eq!(ir_ms, 55);
+        assert_eq!(
+            ir_fault_roles.outcomes(),
+            (ProbeRoleOutcome::Captured, ProbeRoleOutcome::Failed, true)
+        );
+
+        // 3. Good RGB + IR capture followed by assessment/inference failure:
+        // both cameras remain Captured while the overall probe outcome is Failed.
+        let mut assess_fault_roles = ProbeRoleTracker::default();
+        assess_fault_roles.record_rgb(true);
+        assess_fault_roles.record_ir(true);
+        let (rgb, ir, sampled) = assess_fault_roles.outcomes();
+        let assess_probe = support_probe_result(
+            CaptureSchedule::Sequential,
+            CaptureScheduleSource::SequentialDefault,
+            ProbeOutcome::Failed,
+            None,
+            rgb,
+            ir,
+            ProbeProvenance {
+                completed_route: None,
+                acquisition_failure: None,
+                roles_sampled: sampled,
+                context_produced: true,
+            },
+        );
+        assert_eq!(assess_probe.outcome, ProbeOutcome::Failed);
+        assert_eq!(assess_probe.rgb, ProbeRoleOutcome::Captured);
+        assert_eq!(assess_probe.ir, ProbeRoleOutcome::Captured);
+        assert_eq!(assess_probe.roles_sampled, Some(true));
+
+        // 4. Pre-capture failure (no role attempted): both Missing, roles_sampled=false.
+        let untouched = ProbeRoleTracker::default();
+        assert_eq!(
+            untouched.outcomes(),
+            (ProbeRoleOutcome::Missing, ProbeRoleOutcome::Missing, false)
+        );
+    }
+
+    #[test]
+    fn ir_capture_retry_updates_elapsed_ms_schedule_label_and_keeps_both_trace_intervals() {
+        use irlume_common::diagnostics::{
+            DiagnosticSink, ShareSafeEventKind, TraceEventKind, TraceStage,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingSink {
+            stages: Mutex<Vec<(TraceStage, u64)>>,
+        }
+
+        impl DiagnosticSink for RecordingSink {
+            fn emit_share_safe(&self, _kind: ShareSafeEventKind) {}
+            fn emit_trace(&self, kind: TraceEventKind) {
+                if let TraceEventKind::StageTiming { stage, elapsed_us } = kind {
+                    self.stages.lock().unwrap().push((stage, elapsed_us));
+                }
+            }
+        }
+
+        // Case A: Skipped IR leg (Ok(None), initial ir_ms = 0) followed by a
+        // successful 42 ms IR capture updates ir_ms to 42 and records its trace.
+        let sink_a = RecordingSink::default();
+        let mut ir_ms_a = 0_u128;
+        let mut roles_a = ProbeRoleTracker::default();
+        roles_a.record_rgb(true);
+        let mut retry_logs_a = Vec::new();
+        let Ok(val_a) = resolve_ir_capture_with_retry(
+            Ok(None),
+            &mut ir_ms_a,
+            true,
+            false,
+            false,
+            &mut roles_a,
+            || {
+                emit_trace_stage_ms(&sink_a, TraceStage::IrCapture, 42);
+                (Ok("ir-frame"), 42)
+            },
+            |schedule, _| retry_logs_a.push(schedule.to_owned()),
+        ) else {
+            panic!("skipped IR capture should succeed");
+        };
+        assert_eq!(val_a, "ir-frame");
+        assert_eq!(ir_ms_a, 42);
+        assert!(retry_logs_a.is_empty());
+        assert_eq!(
+            *sink_a.stages.lock().unwrap(),
+            vec![(TraceStage::IrCapture, 42_000)]
+        );
+
+        // Case B: Slow sequential IR failure (350 ms) followed by fast 18 ms
+        // successful retry updates ir_ms to 18, logs "sequential" (not
+        // "concurrent"), and preserves both trace intervals.
+        let sink_b = RecordingSink::default();
+        emit_trace_stage_ms(&sink_b, TraceStage::IrCapture, 350);
+        let mut ir_ms_b = 350_u128;
+        let mut roles_b = ProbeRoleTracker::default();
+        roles_b.record_rgb(true);
+        roles_b.record_ir(false);
+        let mut retry_logs_b = Vec::new();
+        let Ok(val_b) = resolve_ir_capture_with_retry(
+            Err(irlume_common::Error::Hardware(
+                "slow sequential ir fault".into(),
+            )),
+            &mut ir_ms_b,
+            true,
+            false,
+            false,
+            &mut roles_b,
+            || {
+                emit_trace_stage_ms(&sink_b, TraceStage::IrCapture, 18);
+                (Ok("recovered-ir"), 18)
+            },
+            |schedule, _| retry_logs_b.push(schedule.to_owned()),
+        ) else {
+            panic!("IR retry should succeed");
+        };
+        assert_eq!(val_b, "recovered-ir");
+        assert_eq!(ir_ms_b, 18);
+        assert_eq!(retry_logs_b, vec!["sequential"]);
+        assert_eq!(
+            *sink_b.stages.lock().unwrap(),
+            vec![
+                (TraceStage::IrCapture, 350_000),
+                (TraceStage::IrCapture, 18_000),
+            ]
+        );
+        assert_eq!(
+            roles_b.outcomes(),
+            (
+                irlume_common::diagnostics::ProbeRoleOutcome::Captured,
+                irlume_common::diagnostics::ProbeRoleOutcome::Captured,
+                true
+            )
+        );
     }
 
     #[test]
@@ -10866,11 +11171,17 @@ impl Engine {
                     publish_rgb_only_support_context(camera, &probe_sink);
                 }
             }
+            let mut roles = ProbeRoleTracker::default();
             let captured = Self::run_camera_operation(&operation, || {
-                self.assess_rgb_only_with_diagnostics(&probe_sink)
+                self.assess_rgb_only_tracking(&probe_sink, &(), Some(&mut roles))
                     .map(|_| ())
             });
             let failure_cause = captured.as_ref().err().map(irlume_common::Error::cause);
+            let (rgb_outcome, ir_outcome, roles_sampled) = if captured.is_ok() {
+                (ProbeRoleOutcome::Captured, ProbeRoleOutcome::Missing, true)
+            } else {
+                roles.outcomes()
+            };
             return Ok((
                 support_probe_result(
                     schedule,
@@ -10881,16 +11192,12 @@ impl Engine {
                         ProbeOutcome::Failed
                     },
                     None,
-                    if captured.is_ok() {
-                        ProbeRoleOutcome::Captured
-                    } else {
-                        ProbeRoleOutcome::Failed
-                    },
-                    ProbeRoleOutcome::Missing,
+                    rgb_outcome,
+                    ir_outcome,
                     ProbeProvenance {
                         completed_route: captured.is_ok().then_some(ProbeCompletedRoute::RgbOnly),
                         acquisition_failure: None,
-                        roles_sampled: true,
+                        roles_sampled,
                         context_produced: probe_sink.published_context(),
                     },
                 ),
@@ -10927,56 +11234,64 @@ impl Engine {
             ) {
                 Ok((mut rgb_session, mut ir_session)) => {
                     match irlume_camera::establish_pair_rate(&mut rgb_session, &mut ir_session) {
-                        Ok(()) => match self.assess_full_with_operation(
-                            Some((&mut rgb_session, &mut ir_session)),
-                            Some(&selection),
-                            &operation,
-                            &probe_sink,
-                        ) {
-                            Ok(_) => {
-                                return Ok((
-                                    support_probe_result(
-                                        selected_schedule,
-                                        selected_source,
-                                        ProbeOutcome::Captured,
-                                        probe_sink.fallback(),
-                                        ProbeRoleOutcome::Captured,
-                                        ProbeRoleOutcome::Captured,
-                                        ProbeProvenance {
-                                            completed_route: Some(ProbeCompletedRoute::Concurrent),
-                                            acquisition_failure: None,
-                                            roles_sampled: true,
-                                            context_produced: probe_sink.published_context(),
-                                        },
-                                    ),
-                                    None,
-                                ));
+                        Ok(()) => {
+                            let mut concurrent_roles = ProbeRoleTracker::default();
+                            match self.assess_full_with_operation(
+                                Some((&mut rgb_session, &mut ir_session)),
+                                Some(&selection),
+                                &operation,
+                                &probe_sink,
+                                Some(&mut concurrent_roles),
+                            ) {
+                                Ok(_) => {
+                                    return Ok((
+                                        support_probe_result(
+                                            selected_schedule,
+                                            selected_source,
+                                            ProbeOutcome::Captured,
+                                            probe_sink.fallback(),
+                                            ProbeRoleOutcome::Captured,
+                                            ProbeRoleOutcome::Captured,
+                                            ProbeProvenance {
+                                                completed_route: Some(
+                                                    ProbeCompletedRoute::Concurrent,
+                                                ),
+                                                acquisition_failure: None,
+                                                roles_sampled: true,
+                                                context_produced: probe_sink.published_context(),
+                                            },
+                                        ),
+                                        None,
+                                    ));
+                                }
+                                Err(CapturePathError::ConcurrentPair(_)) => {
+                                    drop(rgb_session);
+                                    drop(ir_session);
+                                    demote_after_concurrent_capture_failure(&mut selection);
+                                }
+                                Err(CapturePathError::Other(error)) => {
+                                    let (rgb_outcome, ir_outcome, roles_sampled) =
+                                        concurrent_roles.outcomes();
+                                    return Ok((
+                                        support_probe_result(
+                                            selected_schedule,
+                                            selected_source,
+                                            ProbeOutcome::Failed,
+                                            probe_sink.fallback(),
+                                            rgb_outcome,
+                                            ir_outcome,
+                                            ProbeProvenance {
+                                                completed_route: None,
+                                                acquisition_failure: None,
+                                                roles_sampled,
+                                                context_produced: probe_sink.published_context(),
+                                            },
+                                        ),
+                                        Some(error.cause()),
+                                    ));
+                                }
                             }
-                            Err(CapturePathError::ConcurrentPair(_)) => {
-                                drop(rgb_session);
-                                drop(ir_session);
-                                demote_after_concurrent_capture_failure(&mut selection);
-                            }
-                            Err(CapturePathError::Other(error)) => {
-                                return Ok((
-                                    support_probe_result(
-                                        selected_schedule,
-                                        selected_source,
-                                        ProbeOutcome::Failed,
-                                        probe_sink.fallback(),
-                                        ProbeRoleOutcome::Failed,
-                                        ProbeRoleOutcome::Failed,
-                                        ProbeProvenance {
-                                            completed_route: None,
-                                            acquisition_failure: None,
-                                            roles_sampled: true,
-                                            context_produced: probe_sink.published_context(),
-                                        },
-                                    ),
-                                    Some(error.cause()),
-                                ));
-                            }
-                        },
+                        }
                         Err(_) => {
                             emit_capture_fallback(
                                 RuntimeDegradation::PairRateEstablishmentFailure,
@@ -10994,10 +11309,21 @@ impl Engine {
         }
 
         drop(held_cams);
-        let captured =
-            self.assess_full_with_operation(None, Some(&selection), &operation, &probe_sink);
+        let mut sequential_roles = ProbeRoleTracker::default();
+        let captured = self.assess_full_with_operation(
+            None,
+            Some(&selection),
+            &operation,
+            &probe_sink,
+            Some(&mut sequential_roles),
+        );
         let failure_cause = captured.as_ref().err().map(CapturePathError::cause);
         let fallback_reason = probe_sink.fallback();
+        let (rgb_outcome, ir_outcome, roles_sampled) = if captured.is_ok() {
+            (ProbeRoleOutcome::Captured, ProbeRoleOutcome::Captured, true)
+        } else {
+            sequential_roles.outcomes()
+        };
         Ok((
             support_probe_result(
                 selected_schedule,
@@ -11012,20 +11338,12 @@ impl Engine {
                     ProbeOutcome::Failed
                 },
                 fallback_reason,
-                if captured.is_ok() {
-                    ProbeRoleOutcome::Captured
-                } else {
-                    ProbeRoleOutcome::Failed
-                },
-                if captured.is_ok() {
-                    ProbeRoleOutcome::Captured
-                } else {
-                    ProbeRoleOutcome::Failed
-                },
+                rgb_outcome,
+                ir_outcome,
                 ProbeProvenance {
                     completed_route: captured.is_ok().then_some(ProbeCompletedRoute::Sequential),
                     acquisition_failure: None,
-                    roles_sampled: true,
+                    roles_sampled,
                     context_produced: probe_sink.published_context(),
                 },
             ),
@@ -11049,14 +11367,31 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         observer: &dyn EnrollmentObserver,
     ) -> irlume_common::Result<Assessment> {
+        self.assess_rgb_only_tracking(diagnostics, observer, None)
+    }
+
+    fn assess_rgb_only_tracking(
+        &mut self,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        observer: &dyn EnrollmentObserver,
+        role_tracker: Option<&mut ProbeRoleTracker>,
+    ) -> irlume_common::Result<Assessment> {
         self.check_request_active()?;
         let capture_started = std::time::Instant::now();
         let rgb = match irlume_camera::capture_rgb_denoised_with_control(
             &self.rgb_dev,
             &self.capture_control(),
         ) {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                if let Some(tracker) = role_tracker {
+                    tracker.record_rgb(true);
+                }
+                frame
+            }
             Err(error) => {
+                if let Some(tracker) = role_tracker {
+                    tracker.record_rgb(false);
+                }
                 // A failed capture still spent its wall time; the timing is
                 // emitted before the error propagates (#1147 review
                 // round 18).
@@ -11536,9 +11871,19 @@ impl Engine {
         capture_mode: Option<&CaptureModeSelection>,
         operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        role_tracker: Option<&mut ProbeRoleTracker>,
     ) -> Result<Assessment, CapturePathError> {
         operation
-            .run(|| self.assess_full_with(held, capture_mode, operation, diagnostics))
+            .run(|| {
+                self.assess_full_observed_tracking(
+                    held,
+                    capture_mode,
+                    operation,
+                    diagnostics,
+                    &(),
+                    role_tracker,
+                )
+            })
             .map_err(|error| CapturePathError::Other(lease_unavailable(error)))?
     }
 
@@ -11553,7 +11898,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> Result<Assessment, CapturePathError> {
-        self.assess_full_observed(held, capture_mode, operation, diagnostics, &())
+        self.assess_full_observed_tracking(held, capture_mode, operation, diagnostics, &(), None)
     }
 
     fn assess_full_observed(
@@ -11567,6 +11912,28 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         observer: &dyn EnrollmentObserver,
     ) -> Result<Assessment, CapturePathError> {
+        self.assess_full_observed_tracking(
+            held,
+            capture_mode,
+            operation,
+            diagnostics,
+            observer,
+            None,
+        )
+    }
+
+    fn assess_full_observed_tracking(
+        &mut self,
+        held: Option<(
+            &mut irlume_camera::RgbSession<'_>,
+            &mut irlume_camera::IrSession<'_>,
+        )>,
+        capture_mode: Option<&CaptureModeSelection>,
+        operation: &irlume_camera::lease::CameraOperationSession,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        observer: &dyn EnrollmentObserver,
+        role_tracker: Option<&mut ProbeRoleTracker>,
+    ) -> Result<Assessment, CapturePathError> {
         #[cfg(feature = "test-support")]
         if held.is_none()
             && operation.lease().is_split_pair()
@@ -11577,11 +11944,12 @@ impl Engine {
                 return Ok(assessment);
             }
         }
-        self.assess_full_with_finish(
+        self.assess_full_with_finish_tracking(
             held,
             capture_mode,
             operation,
             diagnostics,
+            role_tracker,
             |engine, evidence| {
                 report_existing_rgb(observer, evidence.identity.0.as_ref());
                 engine
@@ -11602,6 +11970,30 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         finish: impl FnOnce(&mut Self, DeferredAssessment<PairIdentity>) -> Result<T, CapturePathError>,
     ) -> Result<T, CapturePathError> {
+        self.assess_full_with_finish_tracking(
+            held,
+            capture_mode,
+            operation,
+            diagnostics,
+            None,
+            finish,
+        )
+    }
+
+    fn assess_full_with_finish_tracking<T>(
+        &mut self,
+        held: Option<(
+            &mut irlume_camera::RgbSession<'_>,
+            &mut irlume_camera::IrSession<'_>,
+        )>,
+        capture_mode: Option<&CaptureModeSelection>,
+        operation: &irlume_camera::lease::CameraOperationSession,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        role_tracker: Option<&mut ProbeRoleTracker>,
+        finish: impl FnOnce(&mut Self, DeferredAssessment<PairIdentity>) -> Result<T, CapturePathError>,
+    ) -> Result<T, CapturePathError> {
+        let mut fallback_tracker = ProbeRoleTracker::default();
+        let roles = role_tracker.unwrap_or(&mut fallback_tracker);
         let ir_to_rgb_registration = self.active_registration.clone();
         if operation.lease().is_split_pair() {
             if held.is_some() {
@@ -11613,7 +12005,9 @@ impl Engine {
             // A split capability reserves both devices, never a concurrent
             // qualification. Every attempt pays complete sequential one-shots
             // under the original capability; no single-side recovery survives.
-            let captured = irlume_camera::capture_split_pair_observed(
+            let rgb_observed = std::cell::Cell::new(false);
+            let ir_observed = std::cell::Cell::new(false);
+            let captured = match irlume_camera::capture_split_pair_observed(
                 &self.rgb_dev,
                 &self.ir_dev,
                 operation,
@@ -11621,9 +12015,11 @@ impl Engine {
                 &|role, elapsed| {
                     let stage = match role {
                         irlume_camera::contracts::StreamRole::Rgb => {
+                            rgb_observed.set(true);
                             Some(irlume_common::diagnostics::TraceStage::RgbCapture)
                         }
                         irlume_camera::contracts::StreamRole::Ir => {
+                            ir_observed.set(true);
                             Some(irlume_common::diagnostics::TraceStage::IrCapture)
                         }
                         _ => None,
@@ -11632,7 +12028,22 @@ impl Engine {
                         emit_trace_stage_ms(diagnostics, stage, elapsed.as_millis());
                     }
                 },
-            )?;
+            ) {
+                Ok(captured) => {
+                    roles.record_rgb(true);
+                    roles.record_ir(true);
+                    captured
+                }
+                Err(error) => {
+                    if ir_observed.get() {
+                        roles.record_rgb(true);
+                        roles.record_ir(false);
+                    } else if rgb_observed.get() {
+                        roles.record_rgb(false);
+                    }
+                    return Err(error.into());
+                }
+            };
             captured.revalidate(operation)?;
             let detection = self.detect_rgb_assessment(captured.rgb(), None, diagnostics)?;
             let evidence = self.assess_captured_pair(
@@ -11892,6 +12303,12 @@ impl Engine {
                 (rgb, rgb_ms, ir.map(Some), ir_ms)
             })
         };
+        roles.record_rgb(rgb_res.is_ok());
+        match &ir_res {
+            Ok(Some(_)) => roles.record_ir(true),
+            Ok(None) => {}
+            Err(_) => roles.record_ir(false),
+        }
         // The deadline check follows the captures: a capture that crossed
         // the authentication deadline still spent its wall time, and the
         // operation can complete later with OperationFinished - a missing
@@ -12065,18 +12482,22 @@ impl Engine {
                     }
                 },
             );
+            roles.reset();
             match fresh_rgb {
                 Ok((frame, elapsed)) => {
+                    roles.record_rgb(true);
                     rgb_res = Ok(frame);
                     rgb_ms = elapsed;
                 }
                 Err(error) => {
+                    roles.record_rgb(false);
                     rgb_res = Err(error);
                     rgb_ms = 0;
                 }
             }
             match fresh_ir {
                 Ok(Some((fresh_ir, fresh_ir_ms))) => {
+                    roles.record_ir(true);
                     ir_res = Ok(Some(fresh_ir));
                     ir_ms = fresh_ir_ms;
                 }
@@ -12085,6 +12506,7 @@ impl Engine {
                     ir_ms = 0;
                 }
                 Err(error) => {
+                    roles.record_ir(false);
                     ir_res = Err(error);
                     ir_ms = 0;
                 }
@@ -12155,8 +12577,12 @@ impl Engine {
                 let frame =
                     match irlume_camera::capture_rgb_denoised_with_control(&self.rgb_dev, &control)
                     {
-                        Ok(frame) => frame,
+                        Ok(frame) => {
+                            roles.record_rgb(true);
+                            frame
+                        }
                         Err(error) => {
+                            roles.record_rgb(false);
                             emit_trace_stage_ms(
                                 diagnostics,
                                 irlume_common::diagnostics::TraceStage::RgbCapture,
@@ -12177,9 +12603,9 @@ impl Engine {
         };
         let (rgb_faces, rgb_top) = self.detect_rgb_assessment(&rgb, Some(rgb_ms), diagnostics)?;
 
-        // `None` = sequential mode skipped IR after an RGB fault; the RGB `?`
-        // above already returned, so reaching here with `None` is unreachable,
-        // but capture alone rather than unwrap to stay panic-free.
+        // `None` = sequential mode skipped IR after an RGB fault; if the RGB
+        // retry above succeeded, capture IR alone now and retain its actual
+        // elapsed time for the debug summary.
         let timed_ir_capture = |diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink| {
             let t = std::time::Instant::now();
             let captured = irlume_camera::capture_ir_with_stats_and_control(&self.ir_dev, &control);
@@ -12192,17 +12618,22 @@ impl Engine {
                 irlume_common::diagnostics::TraceStage::IrCapture,
                 elapsed_ms,
             );
-            captured
+            (captured, elapsed_ms)
         };
-        let (ir, ir_stats) = match ir_res {
-            Ok(Some(f)) => f,
-            Ok(None) => timed_ir_capture(diagnostics)?,
-            Err(e) if !held_sessions && !pair_sequential_retried => {
-                irlume_common::dlog!("assess: ir capture retry (concurrent failed: {e})");
-                timed_ir_capture(diagnostics)?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (ir, ir_stats) = resolve_ir_capture_with_retry(
+            ir_res,
+            &mut ir_ms,
+            sequential,
+            held_sessions,
+            pair_sequential_retried,
+            roles,
+            || timed_ir_capture(diagnostics),
+            |schedule, error| {
+                irlume_common::dlog!(
+                    "assess: ir capture retry ({schedule} capture failed: {error})"
+                );
+            },
+        )?;
         let evidence = self.assess_captured_pair(
             PairCapture::Ordinary(rgb, ir, ir_stats),
             (rgb_faces, rgb_top),

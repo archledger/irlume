@@ -1280,7 +1280,7 @@ impl ModelPrefetchWorker {
         now: Arc<dyn Fn() -> Instant + Send + Sync>,
         enabled: Arc<dyn Fn() -> bool + Send + Sync>,
         cooldown: Duration,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, std::io::ErrorKind> {
         let shared = Arc::new((
             Mutex::new(PrefetchShared {
                 files: Arc::new(Vec::new()),
@@ -1354,7 +1354,7 @@ impl ModelPrefetchWorker {
                     );
                 }
             })
-            .map_err(|_| "spawn model prefetch worker failed")?;
+            .map_err(|error| error.kind())?;
         #[cfg(not(test))]
         let _ = handle;
         Ok(Self {
@@ -1395,21 +1395,74 @@ impl Drop for ModelPrefetchWorker {
     }
 }
 
-static PREFETCH_WORKER: OnceLock<Option<ModelPrefetchWorker>> = OnceLock::new();
+struct PrefetchSlot {
+    worker: OnceLock<Option<ModelPrefetchWorker>>,
+}
 
-fn global_prefetch_worker() -> Option<&'static ModelPrefetchWorker> {
-    PREFETCH_WORKER
-        .get_or_init(|| {
-            ModelPrefetchWorker::spawn_with(
-                Arc::new(advise_fd_willneed),
-                Arc::new(read_proc_mem_available_bytes),
-                Arc::new(Instant::now),
-                Arc::new(model_prefetch_enabled),
-                PREFETCH_COOLDOWN,
-            )
-            .ok()
-        })
-        .as_ref()
+impl PrefetchSlot {
+    const fn new() -> Self {
+        Self {
+            worker: OnceLock::new(),
+        }
+    }
+
+    fn worker_with(
+        &self,
+        spawn: impl FnOnce() -> Result<ModelPrefetchWorker, std::io::ErrorKind>,
+        on_warn: impl FnOnce(String),
+    ) -> Option<&ModelPrefetchWorker> {
+        self.worker
+            .get_or_init(|| match spawn() {
+                Ok(worker) => Some(worker),
+                Err(kind) => {
+                    on_warn(format!(
+                        "irlumed: onnx_cache: model prefetch worker launch failed ({kind}); \
+                         continuing without background prefetch"
+                    ));
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    fn register_with(
+        &self,
+        files: Vec<(OwnedFd, u64)>,
+        enabled: bool,
+        spawn: impl FnOnce() -> Result<ModelPrefetchWorker, std::io::ErrorKind>,
+        on_warn: impl FnOnce(String),
+    ) {
+        if files.is_empty() || !enabled {
+            if let Some(Some(worker)) = self.worker.get() {
+                worker.set_files(Vec::new());
+            }
+            return;
+        }
+        if let Some(worker) = self.worker_with(spawn, on_warn) {
+            worker.set_files(files);
+        }
+    }
+
+    fn request_with(&self, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        if let Some(Some(worker)) = self.worker.get() {
+            worker.request();
+        }
+    }
+}
+
+static PREFETCH_SLOT: PrefetchSlot = PrefetchSlot::new();
+
+fn spawn_default_prefetch_worker() -> Result<ModelPrefetchWorker, std::io::ErrorKind> {
+    ModelPrefetchWorker::spawn_with(
+        Arc::new(advise_fd_willneed),
+        Arc::new(read_proc_mem_available_bytes),
+        Arc::new(Instant::now),
+        Arc::new(model_prefetch_enabled),
+        PREFETCH_COOLDOWN,
+    )
 }
 
 /// Register the daemon's current verified read-only `model.onnx.data`
@@ -1420,30 +1473,22 @@ fn global_prefetch_worker() -> Option<&'static ModelPrefetchWorker> {
     test,
     expect(
         dead_code,
-        reason = "production startup registers verified cache fds; unit tests exercise ModelPrefetchWorker directly"
+        reason = "production startup registers verified cache fds; unit tests exercise PrefetchSlot directly"
     )
 )]
 pub(crate) fn register_prefetch_files(files: Vec<(OwnedFd, u64)>) {
-    if files.is_empty() || !model_prefetch_enabled() {
-        if let Some(Some(worker)) = PREFETCH_WORKER.get() {
-            worker.set_files(Vec::new());
-        }
-        return;
-    }
-    if let Some(worker) = global_prefetch_worker() {
-        worker.set_files(files);
-    }
+    PREFETCH_SLOT.register_with(
+        files,
+        model_prefetch_enabled(),
+        spawn_default_prefetch_worker,
+        |msg| irlume_common::jout_warn!("{msg}"),
+    );
 }
 
 /// Request an asynchronous, RAM-headroom-gated page-cache prefetch of the
 /// registered prepacked `model.onnx.data` files. Never blocks the caller.
 pub(crate) fn request_model_prefetch() {
-    if !model_prefetch_enabled() {
-        return;
-    }
-    if let Some(Some(worker)) = PREFETCH_WORKER.get() {
-        worker.request();
-    }
+    PREFETCH_SLOT.request_with(model_prefetch_enabled());
 }
 
 fn inspect_exported_artifact(
@@ -3726,5 +3771,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefetch_slot_logs_single_warning_on_launch_failure_and_stays_quiet_when_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sample_fd = || -> (OwnedFd, u64) {
+            let file = File::open("/dev/null").unwrap();
+            (OwnedFd::from(file), 4096)
+        };
+
+        // Disabled prefetch must never spawn or emit a warning.
+        let disabled_slot = PrefetchSlot::new();
+        let disabled_spawns = AtomicUsize::new(0);
+        let mut disabled_warnings = Vec::new();
+        disabled_slot.register_with(
+            vec![sample_fd()],
+            false,
+            || {
+                disabled_spawns.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::ErrorKind::WouldBlock)
+            },
+            |msg| disabled_warnings.push(msg),
+        );
+        disabled_slot.request_with(false);
+        assert_eq!(disabled_spawns.load(Ordering::SeqCst), 0);
+        assert!(disabled_warnings.is_empty());
+
+        // Empty file list must stay quiet without spawning.
+        let empty_slot = PrefetchSlot::new();
+        let empty_spawns = AtomicUsize::new(0);
+        let mut empty_warnings = Vec::new();
+        empty_slot.register_with(
+            Vec::new(),
+            true,
+            || {
+                empty_spawns.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::ErrorKind::WouldBlock)
+            },
+            |msg| empty_warnings.push(msg),
+        );
+        assert_eq!(empty_spawns.load(Ordering::SeqCst), 0);
+        assert!(empty_warnings.is_empty());
+
+        // Failed launch emits exactly one warning and caches None so repeated
+        // registrations and prefetch requests do not retry or spam warnings.
+        let failing_slot = PrefetchSlot::new();
+        let spawns = AtomicUsize::new(0);
+        let mut fail_warnings = Vec::new();
+        failing_slot.register_with(
+            vec![sample_fd()],
+            true,
+            || {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::ErrorKind::WouldBlock)
+            },
+            |msg| fail_warnings.push(msg),
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_warnings.len(), 1);
+        assert!(
+            fail_warnings[0].contains("model prefetch worker launch failed"),
+            "{}",
+            fail_warnings[0]
+        );
+
+        // Subsequent registrations and requests stay silent and non-blocking.
+        for _ in 0..5 {
+            failing_slot.register_with(
+                vec![sample_fd()],
+                true,
+                || {
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::ErrorKind::WouldBlock)
+                },
+                |msg| fail_warnings.push(msg),
+            );
+            failing_slot.request_with(true);
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_warnings.len(), 1);
     }
 }

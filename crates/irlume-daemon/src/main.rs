@@ -1792,72 +1792,41 @@ fn main() {
                      (capture re-applies the known control)"
                 );
             }
-            // Background auto-requalification (#586 gap): when the stored
+            // Startup camera qualification freshness check: when the stored
             // qualification's context no longer matches the live cameras
-            // (kernel upgrade, USB replug, driver update), the daemon
-            // silently falls to sequential-by-default. Detect the mismatch
-            // here, where both cameras and the store are reachable, and
-            // schedule a one-shot probe after a 60s settle. The probe is
-            // the same measurement camera-tune runs, stored atomically,
-            // and yields to any auth request via the camera lease. Cloned
-            // because `build_engine` below moves the originals.
-            if !ir_dev.is_empty() && permits_background_requalification(startup_policy) {
-                let rgb_for_requalify = rgb_dev.clone();
-                let ir_for_requalify = ir_dev.clone();
-                let requalification_diagnostics = std::sync::Arc::clone(&diagnostic_state);
+            // (kernel upgrade, USB replug, driver update), the daemon falls
+            // back to the conservative sequential default (ADR-0007). Check
+            // after a 60s settle without running an unprompted replacement
+            // probe, and log clearly when qualification is stale or lookup
+            // fails. Cloned because `build_engine` below moves the originals.
+            let rgb_for_requalify = rgb_dev.clone();
+            let ir_for_requalify = ir_dev.clone();
+            let requalification_diagnostics = std::sync::Arc::clone(&diagnostic_state);
+            let _ = launch_startup_qualification_check(&ir_dev, startup_policy, move || {
                 std::thread::Builder::new()
                     .name("irlume-requalify".into())
                     .spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(60));
-                        if !permits_background_requalification(irlume_common::config::observe_face_sensor_policy()) {
+                        if !permits_background_requalification(
+                            irlume_common::config::observe_face_sensor_policy(),
+                        ) {
                             return;
                         }
                         // The lookup takes the pair lease and opens the
-                        // devices, so the watchdog covers it and the probe.
-                        with_background_progress(|progress| {
-                            match irlume_auth::stored_capture_qualification(
-                                &rgb_for_requalify,
-                                &ir_for_requalify,
-                            ) {
-                                Ok(irlume_auth::QualificationResolution::Unqualified(
-                                    irlume_auth::QualificationMismatch::ContextChanged,
-                                )) => {
-                                    jout_notice!(
-                                        "irlumed: camera context changed since the last \
-                                         qualification; running a background requalification \
-                                         (the IR emitter fires for up to a minute)"
-                                    );
-                                    // This task bypasses the request worker. Its
-                                    // separate guard begins only for actual probe
-                                    // work, and drops on success, error or unwind.
-                                    let _live_background = requalification_diagnostics.begin_background_qualification();
-                                    match run_capture_mode_probe_selected(
-                                        &rgb_for_requalify,
-                                        &ir_for_requalify,
-                                        TUNE_DEFAULT_ROUNDS,
-                                        ProbeStore::AutomaticIfAbsent,
-                                        None,
-                                        None,
-                                        tune_control(irlume_auth::CaptureControl::with_progress(progress), None),
-                                    ) {
-                                        Ok(note) => jout_notice!(
-                                            "irlumed: background requalification complete: {note}"
-                                        ),
-                                        Err(e) => jout_warn!(
-                                            "irlumed: background requalification failed ({e}); \
-                                             run `sudo irlume camera-tune` to requalify manually"
-                                        ),
-                                    }
-                                }
-                                _ => {
-                                    // Valid qualification or fresh install; the
-                                    // enrollment probe (#340) covers the latter.
-                                }
-                            }
+                        // devices, so the watchdog and live status cover it.
+                        with_background_progress(|_progress| {
+                            let _live_background = requalification_diagnostics
+                                .begin_background_qualification();
+                            let _ = report_startup_qualification_lookup(
+                                irlume_auth::stored_capture_qualification(
+                                    &rgb_for_requalify,
+                                    &ir_for_requalify,
+                                ),
+                            );
                         });
                     })
-                    .ok();
-            }
+                    .map(|_| ())
+            });
             // Legacy third-party-model keys (BYOM removed, ADR-0015): ignored
             // with a notice so an operator carrying an old selection learns why
             // the engine runs the shipped stack (a buffalo enrollment is
@@ -4061,20 +4030,34 @@ impl WorkerReply {
     /// [`Self::respond`], preceded by a nonterminal `prelude` line inside
     /// this reply's own admitted write and write budget: a reply withheld at
     /// admission sends neither line.
-    fn respond_after(
+    fn respond_after(self, stream: UnixStream, prelude: Option<&Response>) -> std::io::Result<()> {
+        self.respond_after_with_post_write_hook(stream, prelude, || {})
+    }
+
+    fn respond_after_with_post_write_hook(
         mut self,
         stream: UnixStream,
         prelude: Option<&Response>,
+        post_write: impl FnOnce(),
     ) -> std::io::Result<()> {
+        // Register pending history publication for the account BEFORE exposing
+        // any reply bytes on the socket so a peer reading the line and issuing
+        // `LastAttempts` immediately waits for this delivery result to enqueue.
+        let publication = self
+            .filing
+            .as_ref()
+            .and_then(attempt_record::Pending::register_publication);
         let Some(completion) = self
             .completion
             .take()
             .filter(|_| is_face_grant(&self.response))
         else {
             let result = respond_admitted_after(stream, prelude, &self.response, |_| Ok(()));
+            post_write();
             if let Some(filing) = self.filing.take() {
                 filing.commit();
             }
+            drop(publication);
             return result;
         };
         let result =
@@ -4110,6 +4093,7 @@ impl WorkerReply {
                     completion.window.check().map_err(expired)
                 })
             };
+        post_write();
         // A grant withheld here was already journaled as granted, where its
         // request journals decisions: say it did not reach the client.
         if let (Err(error), Some(line)) = (&result, &completion.withheld_line) {
@@ -4132,6 +4116,7 @@ impl WorkerReply {
                 Err(e) => filing.undelivered(undelivered_cause(e)).commit(),
             }
         }
+        drop(publication);
         result
     }
 }
@@ -5781,7 +5766,13 @@ fn unseal_keyring(
                 "no sealed password for '{user}': run `irlume keyring arm`"
             ));
         }
-        Err(e) => return Response::Error(e.to_string()),
+        Err(e) => {
+            jout_warn!(
+                "{}",
+                format_keyring_presence_failure("UnsealKeyring", &user, &e)
+            );
+            return Response::Error(e.to_string());
+        }
     }
     // Only a login / greeter / lock-screen context; never sudo,
     // elevation, remote, or unknown. Defence-in-depth: a direct caller
@@ -5882,7 +5873,10 @@ fn unseal_keyring(
             }
         }
         Err(e) => {
-            jout_err!("irlumed: UnsealKeyring: TPM unseal FAILED for '{user}': {e}");
+            jout_err!(
+                "{}",
+                format_keyring_release_failure("UnsealKeyring", &user, None, &e, "")
+            );
             Response::Error(e.to_string())
         }
     }
@@ -7966,9 +7960,132 @@ const TPM_PROGRESS_BEAT: std::time::Duration = std::time::Duration::from_secs(5)
 /// may start (before `deadline`) has had [`TPM_COMMAND_LIMIT`] and the
 /// flushes after it [`TPM_CLEANUP_LIMIT`]; a worker still in the check after
 /// that reads as wedged.
+/// Bounded repeat summary interval for identical TPM endorsement observations.
+const TPM_ENDORSEMENT_REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TpmEndorsementKey {
+    transport_kind: irlume_common::tpm_endorsement::TpmTransportKind,
+    state: irlume_common::tpm_endorsement::EndorsementState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TpmEndorsementLogAction {
+    EmitInitialOrChange,
+    EmitRepeatSummary { suppressed: u64 },
+    Suppress,
+}
+
+#[derive(Default)]
+struct TpmEndorsementLogState {
+    last: Option<TpmEndorsementKey>,
+    last_logged_at: Option<std::time::Instant>,
+    suppressed_since_log: u64,
+}
+
+impl TpmEndorsementLogState {
+    fn observe(
+        &mut self,
+        key: TpmEndorsementKey,
+        now: std::time::Instant,
+        repeat_interval: std::time::Duration,
+    ) -> TpmEndorsementLogAction {
+        if self.last != Some(key) {
+            self.last = Some(key);
+            self.last_logged_at = Some(now);
+            self.suppressed_since_log = 0;
+            return TpmEndorsementLogAction::EmitInitialOrChange;
+        }
+        let elapsed = self
+            .last_logged_at
+            .map_or(repeat_interval, |prev| now.saturating_duration_since(prev));
+        if elapsed < repeat_interval {
+            self.suppressed_since_log = self.suppressed_since_log.saturating_add(1);
+            return TpmEndorsementLogAction::Suppress;
+        }
+        let suppressed = self.suppressed_since_log;
+        self.last_logged_at = Some(now);
+        self.suppressed_since_log = 0;
+        TpmEndorsementLogAction::EmitRepeatSummary { suppressed }
+    }
+}
+
+fn tpm_endorsement_log_state() -> std::sync::MutexGuard<'static, TpmEndorsementLogState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<TpmEndorsementLogState>> =
+        std::sync::OnceLock::new();
+    STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn log_tpm_endorsement_with(
+    report: &irlume_common::tpm_endorsement::EndorsementReport,
+    state: &mut TpmEndorsementLogState,
+    now: std::time::Instant,
+    repeat_interval: std::time::Duration,
+    emit: impl FnOnce(irlume_common::journal_out::Level, String),
+) -> TpmEndorsementLogAction {
+    use irlume_common::journal_out::Level;
+    use irlume_common::tpm_endorsement::TpmTransportKind;
+
+    let key = TpmEndorsementKey {
+        transport_kind: report.transport_kind,
+        state: report.state,
+    };
+    let action = state.observe(key, now, repeat_interval);
+    let level = if report.transport_kind == TpmTransportKind::Software {
+        Level::Warning
+    } else {
+        Level::Info
+    };
+    match action {
+        TpmEndorsementLogAction::EmitInitialOrChange => {
+            emit(
+                level,
+                format!(
+                    "irlumed: TPM transport: {}; ADR-0036 endorsement: {}",
+                    report.transport_kind.detail(),
+                    report.state.as_str()
+                ),
+            );
+        }
+        TpmEndorsementLogAction::EmitRepeatSummary { suppressed } => {
+            let noun = if suppressed == 1 { "query" } else { "queries" };
+            emit(
+                level,
+                format!(
+                    "irlumed: TPM transport: {}; ADR-0036 endorsement: {} \
+                     (repeated; {suppressed} identical {noun} suppressed since last log)",
+                    report.transport_kind.detail(),
+                    report.state.as_str()
+                ),
+            );
+        }
+        TpmEndorsementLogAction::Suppress => {
+            irlume_common::dlog!(
+                "TPM transport: {}; ADR-0036 endorsement: {} (unchanged)",
+                report.transport_kind.detail(),
+                report.state.as_str()
+            );
+        }
+    }
+    action
+}
+
+fn log_tpm_endorsement(
+    report: &irlume_common::tpm_endorsement::EndorsementReport,
+    state: &mut TpmEndorsementLogState,
+    now: std::time::Instant,
+    repeat_interval: std::time::Duration,
+) -> TpmEndorsementLogAction {
+    log_tpm_endorsement_with(report, state, now, repeat_interval, |level, msg| {
+        irlume_common::journal_out::line(level, format_args!("{msg}"));
+    })
+}
+
 fn tpm_endorsement_report(deadline: std::time::Instant) -> Response {
-    use irlume_common::journal_out::{self, Level};
-    use irlume_common::tpm_endorsement::{EndorsementReport, TpmTransportKind};
+    use irlume_common::tpm_endorsement::EndorsementReport;
     // An explicit transport is tried even with no standard device node, as
     // for TpmReadiness.
     let report = if irlume_core::template_key::tpm_reachable() {
@@ -7989,18 +8106,12 @@ fn tpm_endorsement_report(deadline: std::time::Instant) -> Response {
     } else {
         EndorsementReport::stopped("no TPM device")
     };
-    let level = if report.transport_kind == TpmTransportKind::Software {
-        Level::Warning
-    } else {
-        Level::Info
-    };
-    journal_out::line(
-        level,
-        format_args!(
-            "irlumed: TPM transport: {}; ADR-0036 endorsement: {}",
-            report.transport_kind.detail(),
-            report.state.as_str()
-        ),
+    let mut log_state = tpm_endorsement_log_state();
+    let _ = log_tpm_endorsement(
+        &report,
+        &mut log_state,
+        std::time::Instant::now(),
+        TPM_ENDORSEMENT_REPEAT_INTERVAL,
     );
     Response::TpmEndorsement(report)
 }
@@ -9280,6 +9391,131 @@ fn tune_error(error: irlume_common::Error) -> String {
     }
 }
 
+/// Outcome of the startup one-shot camera qualification freshness check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupQualificationAction {
+    Quiet,
+    Stale,
+    LookupFailed,
+}
+
+fn launch_startup_qualification_check_with(
+    ir_dev: &str,
+    policy: irlume_common::config::FaceSensorPolicyObservation,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+    on_warn: impl FnOnce(String),
+) -> bool {
+    if ir_dev.is_empty() || !permits_background_requalification(policy) {
+        return false;
+    }
+    if let Err(error) = spawn() {
+        on_warn(format!(
+            "irlumed: startup camera qualification check launch failed: {}",
+            error.kind()
+        ));
+        return false;
+    }
+    true
+}
+
+fn launch_startup_qualification_check(
+    ir_dev: &str,
+    policy: irlume_common::config::FaceSensorPolicyObservation,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    launch_startup_qualification_check_with(ir_dev, policy, spawn, |msg| jout_warn!("{msg}"))
+}
+
+fn report_startup_qualification_lookup_with(
+    result: irlume_common::Result<irlume_auth::QualificationResolution>,
+    on_notice: impl FnOnce(String),
+    on_warn: impl FnOnce(String),
+) -> StartupQualificationAction {
+    match result {
+        Ok(irlume_auth::QualificationResolution::Unqualified(
+            irlume_auth::QualificationMismatch::ContextChanged,
+        )) => {
+            on_notice(
+                "irlumed: qualification stale; run irlume camera-tune \
+                 (keeping conservative sequential default)"
+                    .into(),
+            );
+            StartupQualificationAction::Stale
+        }
+        Ok(
+            irlume_auth::QualificationResolution::ConcurrentQualified
+            | irlume_auth::QualificationResolution::SequentialRequired(_)
+            | irlume_auth::QualificationResolution::Unqualified(
+                irlume_auth::QualificationMismatch::NoAuthority,
+            ),
+        ) => StartupQualificationAction::Quiet,
+        Err(error) => {
+            on_warn(format!(
+                "irlumed: startup camera qualification lookup failed: {}",
+                journal_prose(&error.to_string())
+            ));
+            StartupQualificationAction::LookupFailed
+        }
+    }
+}
+
+fn report_startup_qualification_lookup(
+    result: irlume_common::Result<irlume_auth::QualificationResolution>,
+) -> StartupQualificationAction {
+    report_startup_qualification_lookup_with(
+        result,
+        |msg| jout_notice!("{msg}"),
+        |msg| jout_warn!("{msg}"),
+    )
+}
+
+/// Check whether `ProbeStore::AutomaticIfAbsent` must skip measurement because
+/// an endpoint-keyed record already exists (distinguishing an exact stored
+/// qualification from a stale `ContextChanged` record without overwriting it).
+fn automatic_probe_precheck(
+    store: &irlume_auth::QualificationStore,
+    context: &irlume_auth::QualificationContext,
+) -> Result<Option<&'static str>, String> {
+    match store.load(context).map_err(|error| error.to_string())? {
+        None => Ok(None),
+        Some(existing) => match existing.resolve(context) {
+            irlume_auth::QualificationResolution::Unqualified(
+                irlume_auth::QualificationMismatch::ContextChanged,
+            ) => Ok(Some("qualification stale; run irlume camera-tune")),
+            _ => Ok(Some(
+                "a capture qualification already exists; the automatic probe cannot replace it",
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+fn run_automatic_if_absent_with(
+    store: &irlume_auth::QualificationStore,
+    context: &irlume_auth::QualificationContext,
+    measure: impl FnOnce() -> Result<irlume_auth::QualificationAttempt, String>,
+) -> Result<String, String> {
+    if let Some(skip_note) = automatic_probe_precheck(store, context)? {
+        return Ok(skip_note.into());
+    }
+    let attempt = measure()?;
+    if attempt.context() != context {
+        return Ok(
+            "the camera context changed after the automatic probe snapshot; discarding this measurement"
+                .into(),
+        );
+    }
+    match store.save_attempt(attempt, None) {
+        Ok(record) => Ok(format!("saved revision {}", record.revision())),
+        Err(irlume_auth::QualificationStoreError::StaleRevision { .. }) => Ok(
+            "capture qualification changed while the automatic probe ran; \
+             keeping the newer record and discarding this measurement"
+                .into(),
+        ),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn run_capture_mode_probe_selected(
     rgb_dev: &str,
     ir_dev: &str,
@@ -9311,15 +9547,8 @@ fn run_capture_mode_probe_selected(
             irlume_auth::current_capture_qualification_context(rgb_dev, ir_dev)
         }
         .map_err(|error| error.to_string())?;
-        if store
-            .load(&context)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Ok(
-                "a capture qualification already exists; the automatic probe cannot replace it"
-                    .into(),
-            );
+        if let Some(skip_note) = automatic_probe_precheck(&store, &context)? {
+            return Ok(skip_note.into());
         }
         Some(context)
     } else {
@@ -11528,12 +11757,25 @@ fn request_failure_line(label: &str, account: Option<&str>, response: &Response)
         Response::SupportProbe(result)
             if result.outcome == irlume_common::diagnostics::ProbeOutcome::Failed =>
         {
+            use irlume_common::diagnostics::ProbeRoleOutcome;
             let fallback = result
                 .fallback_reason
                 .map(|label| format!(", fallback {label:?}"))
                 .unwrap_or_default();
+            let detail = if result.roles_sampled == Some(false) {
+                ", roles not sampled"
+            } else if result.rgb == ProbeRoleOutcome::Captured
+                && matches!(
+                    result.ir,
+                    ProbeRoleOutcome::Captured | ProbeRoleOutcome::Missing
+                )
+            {
+                ", assessment failed after capture"
+            } else {
+                ""
+            };
             format!(
-                "probe {:?}, rgb {:?}, ir {:?}{fallback}",
+                "probe {:?}, rgb {:?}, ir {:?}{detail}{fallback}",
                 result.outcome, result.rgb, result.ir
             )
         }
@@ -12766,7 +13008,19 @@ fn dispatch_after_authorization(
                 Ok(irlume_auth::QualificationResolution::SequentialRequired(_)) => {
                     Some(irlume_auth::CaptureMode::Sequential)
                 }
-                Ok(irlume_auth::QualificationResolution::Unqualified(_)) | Err(_) => None,
+                Ok(irlume_auth::QualificationResolution::Unqualified(
+                    irlume_auth::QualificationMismatch::ContextChanged,
+                )) => {
+                    jout_notice!(
+                        "irlumed: enroll: qualification stale; run irlume camera-tune \
+                         (keeping conservative sequential default)"
+                    );
+                    Some(irlume_auth::CaptureMode::Sequential)
+                }
+                Ok(irlume_auth::QualificationResolution::Unqualified(
+                    irlume_auth::QualificationMismatch::NoAuthority,
+                ))
+                | Err(_) => None,
             };
             let probe_control = engine.qualification_control();
             enroll_with_capture_probe(
@@ -13124,7 +13378,7 @@ fn dispatch_after_authorization(
             }
             // Durable per-account secret-verification rate limit for non-root
             // callers before touching /etc/shadow or token-wrap decryption.
-            let secret_throttle = if peer.uid != 0 {
+            let mut secret_throttle = if peer.uid != 0 {
                 match retry_throttle::recovery::SecretVerification::for_user(
                     &user,
                     retry_throttle::recovery::SecretScope::Seal,
@@ -13142,8 +13396,15 @@ fn dispatch_after_authorization(
             };
             let verified = password_matches_login(&user, password.expose());
             if verified == Some(false) {
-                if let Some(gate) = secret_throttle.as_ref() {
-                    gate.record_failure();
+                if let Some(gate) = secret_throttle.take() {
+                    if let Err(stage) = gate.record_failure() {
+                        retry_throttle::recovery::warn_settlement_failure(
+                            "SealPassword",
+                            "failure-settlement",
+                            retry_throttle::recovery::SecretScope::Seal,
+                            stage,
+                        );
+                    }
                     record_refusal(peer.uid);
                 }
                 jout_notice!(
@@ -13157,8 +13418,15 @@ fn dispatch_after_authorization(
             }
             if verified.is_none() {
                 if let Some(refusal) = refuse_unverified_token_rearm(&user, &armed_kind) {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_failure();
+                    if let Some(gate) = secret_throttle.take() {
+                        if let Err(stage) = gate.record_failure() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "SealPassword",
+                                "failure-settlement",
+                                retry_throttle::recovery::SecretScope::Seal,
+                                stage,
+                            );
+                        }
                         record_refusal(peer.uid);
                     }
                     return refusal;
@@ -13171,14 +13439,28 @@ fn dispatch_after_authorization(
             if let Some(refusal) =
                 refuse_irreversible_seal(&user, &armed_kind, core_kind, forced_kind.is_some())
             {
-                if let Some(gate) = secret_throttle.as_ref() {
-                    gate.record_failure();
+                if let Some(gate) = secret_throttle.take() {
+                    if let Err(stage) = gate.record_failure() {
+                        retry_throttle::recovery::warn_settlement_failure(
+                            "SealPassword",
+                            "failure-settlement",
+                            retry_throttle::recovery::SecretScope::Seal,
+                            stage,
+                        );
+                    }
                 }
                 return refusal;
             }
             if verified == Some(true) && !already_token {
-                if let Some(gate) = secret_throttle.as_ref() {
-                    gate.record_success();
+                if let Some(gate) = secret_throttle.take() {
+                    if let Err(stage) = gate.record_success() {
+                        retry_throttle::recovery::warn_settlement_failure(
+                            "SealPassword",
+                            "clear",
+                            retry_throttle::recovery::SecretScope::Seal,
+                            stage,
+                        );
+                    }
                 }
             }
             if core_kind == irlume_core::envelope::SecretKind::GnomeKeyringToken {
@@ -13191,8 +13473,15 @@ fn dispatch_after_authorization(
                         Ok(guard) => guard,
                         Err(reason) => {
                             if verified.is_none() || already_token {
-                                if let Some(gate) = secret_throttle.as_ref() {
-                                    gate.record_failure();
+                                if let Some(gate) = secret_throttle.take() {
+                                    if let Err(stage) = gate.record_failure() {
+                                        retry_throttle::recovery::warn_settlement_failure(
+                                            "SealPassword",
+                                            "failure-settlement",
+                                            retry_throttle::recovery::SecretScope::Seal,
+                                            stage,
+                                        );
+                                    }
                                 }
                             }
                             return Response::Error(reason.into());
@@ -13200,8 +13489,15 @@ fn dispatch_after_authorization(
                     };
                 if let Some(refusal) = refuse_moved_account("SealPassword", &user) {
                     if verified.is_none() || already_token {
-                        if let Some(gate) = secret_throttle.as_ref() {
-                            gate.record_failure();
+                        if let Some(gate) = secret_throttle.take() {
+                            if let Err(stage) = gate.record_failure() {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "failure-settlement",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
                         }
                     }
                     return refusal;
@@ -13214,13 +13510,29 @@ fn dispatch_after_authorization(
                 };
                 return match armed {
                     Ok(token) => {
-                        if let Some(gate) = secret_throttle.as_ref() {
-                            gate.record_success();
+                        if let Some(gate) = secret_throttle.take() {
+                            if let Err(stage) = gate.record_success() {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "clear",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
                         } else if peer.uid == 0 {
-                            retry_throttle::recovery::SecretVerification::clear_for_user(
-                                &user,
-                                retry_throttle::recovery::SecretScope::Seal,
-                            );
+                            if let Err(stage) =
+                                retry_throttle::recovery::SecretVerification::clear_for_user(
+                                    &user,
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                )
+                            {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "admin-clear",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
                         }
                         jout_notice!(
                             "irlumed: SealPassword: sealed a GNOME keyring token for '{user}' \
@@ -13237,12 +13549,26 @@ fn dispatch_after_authorization(
                         }
                     }
                     Err(e) => {
-                        if let Some(gate) = secret_throttle.as_ref() {
+                        if let Some(gate) = secret_throttle.take() {
                             if already_token {
-                                gate.record_failure();
+                                if let Err(stage) = gate.record_failure() {
+                                    retry_throttle::recovery::warn_settlement_failure(
+                                        "SealPassword",
+                                        "failure-settlement",
+                                        retry_throttle::recovery::SecretScope::Seal,
+                                        stage,
+                                    );
+                                }
                                 record_refusal(peer.uid);
                             } else if verified.is_none() {
-                                gate.record_failure();
+                                if let Err(stage) = gate.record_failure() {
+                                    retry_throttle::recovery::warn_settlement_failure(
+                                        "SealPassword",
+                                        "failure-settlement",
+                                        retry_throttle::recovery::SecretScope::Seal,
+                                        stage,
+                                    );
+                                }
                             }
                         }
                         Response::Error(e.to_string())
@@ -13266,8 +13592,15 @@ fn dispatch_after_authorization(
                 Ok(s) => s,
                 Err(e) => {
                     if verified.is_none() {
-                        if let Some(gate) = secret_throttle.as_ref() {
-                            gate.record_failure();
+                        if let Some(gate) = secret_throttle.take() {
+                            if let Err(stage) = gate.record_failure() {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "failure-settlement",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
                         }
                     }
                     return Response::Error(e.to_string());
@@ -13275,13 +13608,29 @@ fn dispatch_after_authorization(
             };
             match irlume_core::keyring::seal_secret(&user, &secret, core_kind) {
                 Ok(()) => {
-                    if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_success();
+                    if let Some(gate) = secret_throttle.take() {
+                        if let Err(stage) = gate.record_success() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "SealPassword",
+                                "clear",
+                                retry_throttle::recovery::SecretScope::Seal,
+                                stage,
+                            );
+                        }
                     } else if peer.uid == 0 {
-                        retry_throttle::recovery::SecretVerification::clear_for_user(
-                            &user,
-                            retry_throttle::recovery::SecretScope::Seal,
-                        );
+                        if let Err(stage) =
+                            retry_throttle::recovery::SecretVerification::clear_for_user(
+                                &user,
+                                retry_throttle::recovery::SecretScope::Seal,
+                            )
+                        {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "SealPassword",
+                                "admin-clear",
+                                retry_throttle::recovery::SecretScope::Seal,
+                                stage,
+                            );
+                        }
                     }
                     jout_notice!(
                         "irlumed: SealPassword: armed keyring unlock for '{user}' ({})",
@@ -13291,8 +13640,15 @@ fn dispatch_after_authorization(
                 }
                 Err(e) => {
                     if verified.is_none() {
-                        if let Some(gate) = secret_throttle.as_ref() {
-                            gate.record_failure();
+                        if let Some(gate) = secret_throttle.take() {
+                            if let Err(stage) = gate.record_failure() {
+                                retry_throttle::recovery::warn_settlement_failure(
+                                    "SealPassword",
+                                    "failure-settlement",
+                                    retry_throttle::recovery::SecretScope::Seal,
+                                    stage,
+                                );
+                            }
                         }
                     }
                     Response::Error(e.to_string())
@@ -13464,12 +13820,28 @@ fn dispatch_after_authorization(
             match irlume_core::keyring::release_token_with_password(&user, password.expose()) {
                 Ok(token) => {
                     if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_success();
+                        if let Err(stage) = gate.record_success() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "ReleaseTokenForDisarm",
+                                "clear",
+                                retry_throttle::recovery::SecretScope::Disarm,
+                                stage,
+                            );
+                        }
                     } else if peer.uid == 0 {
-                        retry_throttle::recovery::SecretVerification::clear_for_user(
-                            &user,
-                            retry_throttle::recovery::SecretScope::Disarm,
-                        );
+                        if let Err(stage) =
+                            retry_throttle::recovery::SecretVerification::clear_for_user(
+                                &user,
+                                retry_throttle::recovery::SecretScope::Disarm,
+                            )
+                        {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "ReleaseTokenForDisarm",
+                                "admin-clear",
+                                retry_throttle::recovery::SecretScope::Disarm,
+                                stage,
+                            );
+                        }
                     }
                     jout_notice!(
                         "irlumed: ReleaseTokenForDisarm: released '{user}'s keyring token \
@@ -13482,7 +13854,14 @@ fn dispatch_after_authorization(
                 }
                 Err(e) => {
                     if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_failure();
+                        if let Err(stage) = gate.record_failure() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "ReleaseTokenForDisarm",
+                                "failure-settlement",
+                                retry_throttle::recovery::SecretScope::Disarm,
+                                stage,
+                            );
+                        }
                         record_refusal(peer.uid);
                     }
                     Response::Error(e.to_string())
@@ -13712,12 +14091,28 @@ fn dispatch_after_authorization(
             ) {
                 Ok(()) => {
                     if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_success();
+                        if let Err(stage) = gate.record_success() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "RecoveryRestore",
+                                "clear",
+                                retry_throttle::recovery::SecretScope::Recovery,
+                                stage,
+                            );
+                        }
                     } else if peer.uid == 0 {
-                        retry_throttle::recovery::SecretVerification::clear_for_user(
-                            &user,
-                            retry_throttle::recovery::SecretScope::Recovery,
-                        );
+                        if let Err(stage) =
+                            retry_throttle::recovery::SecretVerification::clear_for_user(
+                                &user,
+                                retry_throttle::recovery::SecretScope::Recovery,
+                            )
+                        {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "RecoveryRestore",
+                                "admin-clear",
+                                retry_throttle::recovery::SecretScope::Recovery,
+                                stage,
+                            );
+                        }
                     }
                     jout_notice!(
                         "irlumed: RecoveryRestore: re-sealed '{user}' template key to current PCRs"
@@ -13726,7 +14121,14 @@ fn dispatch_after_authorization(
                 }
                 Err(e) => {
                     if let Some(gate) = secret_throttle.as_ref() {
-                        gate.record_failure();
+                        if let Err(stage) = gate.record_failure() {
+                            retry_throttle::recovery::warn_settlement_failure(
+                                "RecoveryRestore",
+                                "failure-settlement",
+                                retry_throttle::recovery::SecretScope::Recovery,
+                                stage,
+                            );
+                        }
                         record_refusal(peer.uid);
                     }
                     Response::Error(e.to_string())
@@ -14429,7 +14831,19 @@ fn add_camera_group(
         Ok(irlume_auth::QualificationResolution::SequentialRequired(_)) => {
             Some(irlume_auth::CaptureMode::Sequential)
         }
-        Ok(irlume_auth::QualificationResolution::Unqualified(_)) | Err(_) => None,
+        Ok(irlume_auth::QualificationResolution::Unqualified(
+            irlume_auth::QualificationMismatch::ContextChanged,
+        )) => {
+            jout_notice!(
+                "irlumed: add-camera: qualification stale; run irlume camera-tune \
+                 (keeping conservative sequential default)"
+            );
+            Some(irlume_auth::CaptureMode::Sequential)
+        }
+        Ok(irlume_auth::QualificationResolution::Unqualified(
+            irlume_auth::QualificationMismatch::NoAuthority,
+        ))
+        | Err(_) => None,
     };
     let user = user.to_owned();
     let probe_control = engine.qualification_control();
@@ -14747,6 +15161,56 @@ fn do_unseal_password(
     )
 }
 
+/// Admit one `UnsealPassword` request (envelope presence + durable retry
+/// accounting). Pre-admission requests log only at debug level so legacy wait
+/// loops retrying against an unarmed or throttled account never spam INFO
+/// lines ahead of the rate-limited refusal notice.
+fn admit_unseal_password_request(
+    user: &str,
+    account_uid: Option<u32>,
+    limiter: &mut FailureLineLimiter,
+    now: std::time::Instant,
+) -> Result<retry_throttle::FaceAttempt, Box<Response>> {
+    irlume_common::dlog!("UnsealPassword: request for '{}'", journal_safe(user));
+    match irlume_core::keyring::sealed_password_present(user) {
+        Ok(true) => {}
+        Ok(false) => {
+            note_pre_camera(irlume_common::OutcomeCause::Configuration);
+            return Err(Box::new(Response::UnsealUnavailable {
+                reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
+            }));
+        }
+        Err(e) => {
+            jout_warn!(
+                "{}",
+                format_keyring_presence_failure("UnsealPassword", user, &e)
+            );
+            note_pre_camera(irlume_common::OutcomeCause::SetupUnavailable);
+            return Err(Box::new(Response::UnsealUnavailable {
+                reason: e.to_string(),
+            }));
+        }
+    }
+    let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
+        Ok(attempt) => attempt,
+        Err(reason) => {
+            // UnsealPassword is root-only (its posture), so its peer is uid 0.
+            journal_retry_refusal(
+                &format!("irlumed: UnsealPassword: '{user}': "),
+                "UnsealPassword",
+                0,
+                user,
+                reason,
+                limiter,
+                now,
+            );
+            return Err(Box::new(retry_unseal_refusal(reason)));
+        }
+    };
+    jout_info!("irlumed: UnsealPassword: attempt for '{user}'");
+    Ok(retry_attempt)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn do_unseal_password_scoped(
     user: &str,
@@ -14758,44 +15222,17 @@ fn do_unseal_password_scoped(
     sensor_policy: irlume_common::config::FaceSensorPolicy,
     delivery: &mut Delivery<'_>,
 ) -> Response {
-    jout_info!("irlumed: UnsealPassword: attempt for '{user}'");
     let t = std::time::Instant::now();
-    match irlume_core::keyring::sealed_password_present(user) {
-        Ok(true) => {}
-        Ok(false) => {
-            note_pre_camera(irlume_common::OutcomeCause::Configuration);
-            return Response::UnsealUnavailable {
-                reason: format!("no sealed password for '{user}': run `irlume keyring arm`"),
-            };
-        }
-        Err(e) => {
-            note_pre_camera(irlume_common::OutcomeCause::SetupUnavailable);
-            return Response::UnsealUnavailable {
-                reason: e.to_string(),
-            };
-        }
-    }
-    let window = irlume_auth::AuthenticationWindow::for_service(service);
     // `account_uid` is the uid the request was registered for, which the
     // worker holds ([`worker_account_uid`]): the enrollment, key and
     // sealed-secret loads of this request check the uid each record was
     // written for against it.
-    let retry_attempt = match retry_throttle::FaceAttempt::for_account(account_uid) {
-        Ok(attempt) => attempt,
-        Err(reason) => {
-            // UnsealPassword is root-only (its posture), so its peer is uid 0.
-            journal_retry_refusal(
-                &format!("irlumed: UnsealPassword: '{user}': "),
-                "UnsealPassword",
-                0,
-                user,
-                reason,
-                &mut failure_lines(),
-                std::time::Instant::now(),
-            );
-            return retry_unseal_refusal(reason);
-        }
-    };
+    let retry_attempt =
+        match admit_unseal_password_request(user, account_uid, &mut failure_lines(), t) {
+            Ok(attempt) => attempt,
+            Err(response) => return *response,
+        };
+    let window = irlume_auth::AuthenticationWindow::for_service(service);
     // ADR-0027, same shape as the Authenticate arm: one reply builder, run by
     // the engine's decision hook before the concurrent pair is released, or
     // by the ordinary return path. The credential itself is prepared inside
@@ -14981,27 +15418,126 @@ fn finish_unseal_password(
                 secret: irlume_common::SecretBytes::new(unsealed.secret.to_vec()),
             }
         }
-        // Face matched but the TPM could not release the secret (e.g. PCR drift
-        // after a Secure Boot config change). This is the line that explains a
-        // face login that nonetheless leaves the keyring locked.
+        // Face matched but keyring secret release failed (envelope load,
+        // account validation, or TPM unseal such as PCR drift after a Secure
+        // Boot config change). Name the actual failed stage so file/account
+        // faults are never attributed to the TPM.
         Err(e) => {
-            // Here the template key unsealed (face matched) but the PASSWORD seal
-            // did not. A PCR drift on this path is fixed by re-binding the sealed
-            // secret; `pcr_drift_hint` says how for the armed kind.
-            let hint = if is_pcr_drift(&e) {
+            let stage = classify_keyring_release_error(&e);
+            // Here the template key unsealed (face matched) but the keyring
+            // secret release failed. Reserve PCR-drift advice strictly for
+            // confirmed TPM PCR mismatch errors.
+            let hint = if stage == KeyringReleaseFailureStage::Tpm && is_pcr_drift(&e) {
                 pcr_drift_hint(irlume_core::keyring::read_sealed_kind(user).ok().flatten())
             } else {
                 ""
             };
             jout_err!(
-                "irlumed: UnsealPassword: face matched for '{user}' (score {:.4}) but TPM unseal FAILED: {e}{hint}",
-                outcome.score
+                "{}",
+                format_keyring_release_failure(
+                    "UnsealPassword",
+                    user,
+                    Some(outcome.score),
+                    &e,
+                    hint,
+                )
             );
             // The face was granted; the release failed after it. The
             // record files the typed cause of that failure (ADR-0030 §5).
             note_engine_error(&e);
             Response::Error(e.to_string())
         }
+    }
+}
+
+/// Bounded failure categories for keyring secret release (`UnsealKeyring` and
+/// `UnsealPassword`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyringReleaseFailureStage {
+    Presence,
+    Load,
+    Account,
+    Tpm,
+    Unknown,
+}
+
+impl KeyringReleaseFailureStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Presence => "keyring presence check FAILED",
+            Self::Load => "keyring envelope load FAILED",
+            Self::Account => "keyring account validation FAILED",
+            Self::Tpm => "TPM unseal FAILED",
+            Self::Unknown => "keyring release FAILED",
+        }
+    }
+}
+
+fn classify_keyring_release_error(error: &irlume_common::Error) -> KeyringReleaseFailureStage {
+    match error {
+        irlume_common::Error::Tpm(_) => KeyringReleaseFailureStage::Tpm,
+        irlume_common::Error::Io(_) | irlume_common::Error::Protocol(_) => {
+            KeyringReleaseFailureStage::Load
+        }
+        irlume_common::Error::Policy(msg) => {
+            if msg.starts_with("no sealed password") {
+                KeyringReleaseFailureStage::Presence
+            } else {
+                KeyringReleaseFailureStage::Account
+            }
+        }
+        _ => KeyringReleaseFailureStage::Unknown,
+    }
+}
+
+fn keyring_failure_sanitized_detail(
+    stage: KeyringReleaseFailureStage,
+    error: &irlume_common::Error,
+) -> String {
+    match (stage, error) {
+        // Never log serde/parser tokens from a malformed envelope file.
+        (KeyringReleaseFailureStage::Load, irlume_common::Error::Protocol(_)) => {
+            "malformed or unsupported keyring envelope".into()
+        }
+        (KeyringReleaseFailureStage::Load, irlume_common::Error::Io(_)) => {
+            "keyring envelope file read failed".into()
+        }
+        _ => journal_prose(&error.to_string()),
+    }
+}
+
+fn format_keyring_presence_failure(
+    request: &str,
+    user: &str,
+    error: &irlume_common::Error,
+) -> String {
+    format!(
+        "irlumed: {request}: {} for '{}': {}",
+        KeyringReleaseFailureStage::Presence.label(),
+        journal_safe(user),
+        journal_prose(&error.to_string()),
+    )
+}
+
+fn format_keyring_release_failure(
+    request: &str,
+    user: &str,
+    matched_score: Option<f32>,
+    error: &irlume_common::Error,
+    hint: &str,
+) -> String {
+    let stage = classify_keyring_release_error(error);
+    let detail = keyring_failure_sanitized_detail(stage, error);
+    let safe_user = journal_safe(user);
+    match matched_score {
+        Some(score) => format!(
+            "irlumed: {request}: face matched for '{safe_user}' (score {score:.4}) but {}: {detail}{hint}",
+            stage.label(),
+        ),
+        None => format!(
+            "irlumed: {request}: {} for '{safe_user}': {detail}{hint}",
+            stage.label(),
+        ),
     }
 }
 
@@ -19376,6 +19912,71 @@ mod tests {
             ),
             None,
             "a probe that captured is not a failure"
+        );
+        let make_probe = |rgb, ir, roles_sampled| {
+            Response::SupportProbe(Box::new(irlume_common::diagnostics::SupportProbeResult {
+                snapshot: irlume_common::diagnostics::SupportSnapshot::bounded(
+                    0,
+                    0,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                schedule: irlume_common::diagnostics::CaptureSchedule::Sequential,
+                source: irlume_common::diagnostics::CaptureScheduleSource::SequentialDefault,
+                outcome: irlume_common::diagnostics::ProbeOutcome::Failed,
+                fallback_reason: None,
+                rgb,
+                ir,
+                completed_route: None,
+                acquisition_failure: None,
+                roles_sampled: Some(roles_sampled),
+                context_produced: Some(true),
+            }))
+        };
+        assert_eq!(
+            request_failure_line(
+                "SupportProbe",
+                None,
+                &make_probe(
+                    irlume_common::diagnostics::ProbeRoleOutcome::Failed,
+                    irlume_common::diagnostics::ProbeRoleOutcome::Missing,
+                    true,
+                )
+            )
+            .as_deref(),
+            Some("irlumed: SupportProbe failed: probe Failed, rgb Failed, ir Missing")
+        );
+        assert_eq!(
+            request_failure_line(
+                "SupportProbe",
+                None,
+                &make_probe(
+                    irlume_common::diagnostics::ProbeRoleOutcome::Captured,
+                    irlume_common::diagnostics::ProbeRoleOutcome::Captured,
+                    true,
+                )
+            )
+            .as_deref(),
+            Some(
+                "irlumed: SupportProbe failed: probe Failed, rgb Captured, ir Captured, assessment failed after capture"
+            )
+        );
+        assert_eq!(
+            request_failure_line(
+                "SupportProbe",
+                None,
+                &make_probe(
+                    irlume_common::diagnostics::ProbeRoleOutcome::Missing,
+                    irlume_common::diagnostics::ProbeRoleOutcome::Missing,
+                    false,
+                )
+            )
+            .as_deref(),
+            Some(
+                "irlumed: SupportProbe failed: probe Failed, rgb Missing, ir Missing, roles not sampled"
+            )
         );
         for routine in [
             Response::Error(CAPTURE_EAR_MEDIAN_RETIRED.into()),
@@ -38528,6 +39129,602 @@ mod tests {
                 0,
                 "{tag} must have cleared stale runtime capture health"
             );
+        }
+    }
+
+    #[test]
+    fn automatic_qualification_policy_covers_absent_exact_stale_and_concurrent_replacement() {
+        use irlume_camera::capture_qualification::{
+            AcceptedStream, ArmEvidence, AttemptOutcome, CameraEndpoint, ConnectionContext,
+            ExactInterval, ExactRate, QualificationAttempt, QualificationContext,
+            QualificationResolution, QualificationStore, QualifiedStreamRole, RequestedStream,
+            StreamContract,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _g = env_lock();
+        let _sb = sandbox("bug002-store");
+
+        let make_endpoint = |role: QualifiedStreamRole| {
+            CameraEndpoint::new(
+                "cd".repeat(32),
+                0x046d,
+                0x085e,
+                Some("r2-bug002-serial".into()),
+                match role {
+                    QualifiedStreamRole::Rgb => 0,
+                    QualifiedStreamRole::Ir => 2,
+                },
+                "/devices/pci0000:00/0000:00:14.0/usb4/4-2".into(),
+                role,
+                ConnectionContext::new(
+                    "/devices/pci0000:00/0000:00:14.0".into(),
+                    5_000_000,
+                    "uvcvideo".into(),
+                    "v4l2-uvc".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let make_stream = |role: QualifiedStreamRole, fourcc: &str| {
+            let min_rate = match role {
+                QualifiedStreamRole::Rgb => ExactRate::new(15, 2).unwrap(),
+                QualifiedStreamRole::Ir => ExactRate::new(15, 1).unwrap(),
+            };
+            StreamContract::new(
+                role,
+                RequestedStream::new(640, 480, fourcc.into(), ExactInterval::new(1, 30).unwrap())
+                    .unwrap(),
+                AcceptedStream::new(
+                    640,
+                    480,
+                    fourcc.into(),
+                    1_280,
+                    640 * 480 * 2,
+                    0,
+                    8,
+                    1,
+                    1,
+                    0,
+                    ExactInterval::new(1, 30).unwrap(),
+                )
+                .unwrap(),
+                min_rate,
+            )
+            .unwrap()
+        };
+        let make_context = |rgb_fourcc: &str| {
+            QualificationContext::new(
+                make_endpoint(QualifiedStreamRole::Rgb),
+                make_endpoint(QualifiedStreamRole::Ir),
+                make_stream(QualifiedStreamRole::Rgb, rgb_fourcc),
+                make_stream(QualifiedStreamRole::Ir, "GREY"),
+            )
+            .unwrap()
+        };
+        let make_arm = || {
+            ArmEvidence::new(
+                6,
+                6,
+                0,
+                6,
+                6,
+                6,
+                6,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Default::default(),
+                Default::default(),
+                0,
+                140.0,
+                120.0,
+                850,
+            )
+            .unwrap()
+        };
+        let make_attempt = |ctx: QualificationContext| {
+            QualificationAttempt::new(
+                1_786_944_000,
+                ctx,
+                make_arm(),
+                make_arm(),
+                false,
+                AttemptOutcome::ConcurrentQualified,
+                None,
+            )
+            .unwrap()
+        };
+
+        let store = QualificationStore::system();
+        let yuyv_ctx = make_context("YUYV");
+        let nv12_ctx = make_context("NV12");
+
+        // 1. Absent: automatic probe runs measurement once and saves revision 1.
+        let calls = AtomicUsize::new(0);
+        let note_absent = run_automatic_if_absent_with(&store, &yuyv_ctx, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(make_attempt(yuyv_ctx.clone()))
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(note_absent.contains("saved revision 1"), "{note_absent}");
+        assert_eq!(
+            store.load(&yuyv_ctx).unwrap().unwrap().resolve(&yuyv_ctx),
+            QualificationResolution::ConcurrentQualified
+        );
+
+        // 2. Exact existing record: skips measurement completely (0 calls).
+        let note_exact = run_automatic_if_absent_with(&store, &yuyv_ctx, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(make_attempt(yuyv_ctx.clone()))
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(note_exact.contains("already exists"), "{note_exact}");
+        assert!(!note_exact.contains("complete"));
+        assert!(!note_exact.contains("emitter"));
+
+        // 3. Stale endpoint-keyed record (YUYV stored, live stream now NV12):
+        // resolves to ContextChanged, skips measurement (0 calls), preserves
+        // revision 1, and reports "qualification stale; run irlume camera-tune".
+        assert_eq!(
+            store.load(&nv12_ctx).unwrap().unwrap().resolve(&nv12_ctx),
+            QualificationResolution::Unqualified(
+                irlume_auth::QualificationMismatch::ContextChanged
+            )
+        );
+        let note_stale = run_automatic_if_absent_with(&store, &nv12_ctx, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(make_attempt(nv12_ctx.clone()))
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(note_stale, "qualification stale; run irlume camera-tune");
+        assert_eq!(store.load(&nv12_ctx).unwrap().unwrap().revision(), 1);
+
+        // 4. Concurrently replaced record: absent at precheck so measurement
+        // runs once, but an explicit writer saves revision 1 before commit.
+        // Automatic probe keeps the newer record and discards its measurement.
+        let _sb2 = sandbox("bug002-race");
+        let store2 = QualificationStore::system();
+        let race_calls = AtomicUsize::new(0);
+        let note_race = run_automatic_if_absent_with(&store2, &yuyv_ctx, || {
+            race_calls.fetch_add(1, Ordering::SeqCst);
+            // Concurrent explicit writer lands NV12 record first at revision 1.
+            store2
+                .save_attempt(make_attempt(nv12_ctx.clone()), None)
+                .unwrap();
+            Ok(make_attempt(yuyv_ctx.clone()))
+        })
+        .unwrap();
+        assert_eq!(race_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            note_race.contains("keeping the newer record"),
+            "{note_race}"
+        );
+        let winner = store2.load(&nv12_ctx).unwrap().unwrap();
+        assert_eq!(winner.revision(), 1);
+        assert_eq!(winner.last_attempt().context(), &nv12_ctx);
+    }
+
+    #[test]
+    fn startup_qualification_check_distinguishes_launch_lookup_stale_and_quiet_states() {
+        use irlume_common::config::{FaceSensorPolicy, FaceSensorPolicyObservation};
+
+        // Disabled policy or missing IR stays quiet and never invokes launcher.
+        let mut launch_warnings = Vec::new();
+        assert!(!launch_startup_qualification_check_with(
+            "",
+            FaceSensorPolicyObservation::DefaultDual,
+            || panic!("must not launch without IR device"),
+            |msg| launch_warnings.push(msg),
+        ));
+        assert!(!launch_startup_qualification_check_with(
+            "/dev/video2",
+            FaceSensorPolicyObservation::Explicit(FaceSensorPolicy::IrOnlyExperimental),
+            || panic!("must not launch under IR-only policy"),
+            |msg| launch_warnings.push(msg),
+        ));
+        assert!(launch_warnings.is_empty());
+
+        // Failed launcher emits exactly one sanitized warning without aborting.
+        assert!(!launch_startup_qualification_check_with(
+            "/dev/video2",
+            FaceSensorPolicyObservation::DefaultDual,
+            || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            |msg| launch_warnings.push(msg),
+        ));
+        assert_eq!(launch_warnings.len(), 1);
+        assert!(
+            launch_warnings[0].contains("launch failed"),
+            "{}",
+            launch_warnings[0]
+        );
+
+        // Valid and fresh-install lookups stay quiet.
+        let mut notices = Vec::new();
+        let mut warnings = Vec::new();
+        assert_eq!(
+            report_startup_qualification_lookup_with(
+                Ok(irlume_auth::QualificationResolution::ConcurrentQualified),
+                |msg| notices.push(msg),
+                |msg| warnings.push(msg),
+            ),
+            StartupQualificationAction::Quiet
+        );
+        assert_eq!(
+            report_startup_qualification_lookup_with(
+                Ok(irlume_auth::QualificationResolution::Unqualified(
+                    irlume_auth::QualificationMismatch::NoAuthority
+                )),
+                |msg| notices.push(msg),
+                |msg| warnings.push(msg),
+            ),
+            StartupQualificationAction::Quiet
+        );
+        assert!(notices.is_empty());
+        assert!(warnings.is_empty());
+
+        // Stale context logs one stale notice (no measurement/completion claim);
+        // lookup I/O error logs one warning naming lookup failure.
+        assert_eq!(
+            report_startup_qualification_lookup_with(
+                Ok(irlume_auth::QualificationResolution::Unqualified(
+                    irlume_auth::QualificationMismatch::ContextChanged
+                )),
+                |msg| notices.push(msg),
+                |msg| warnings.push(msg),
+            ),
+            StartupQualificationAction::Stale
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("qualification stale; run irlume camera-tune"),
+            "{}",
+            notices[0]
+        );
+        assert!(!notices[0].contains("complete"));
+        assert!(!notices[0].contains("emitter"));
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            report_startup_qualification_lookup_with(
+                Err(irlume_common::Error::Io("store read failed".into())),
+                |msg| notices.push(msg),
+                |msg| warnings.push(msg),
+            ),
+            StartupQualificationAction::LookupFailed
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("lookup failed"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn keyring_release_failure_names_actual_stage_without_leaking_file_contents() {
+        if crate::test_support::isolated(
+            "tests::keyring_release_failure_names_actual_stage_without_leaking_file_contents",
+        ) {
+            return;
+        }
+        let _g = env_lock();
+        let sb = sandbox("keyring-failure-stages");
+        // SAFETY: geteuid has no preconditions.
+        let me = crate::users::name_for_uid(unsafe { libc::geteuid() }).unwrap();
+
+        // 1. Missing envelope stays completely quiet on UnsealKeyring.
+        let before_missing = irlume_common::journal_out::emitted_lines();
+        let resp = unseal_keyring(
+            &me,
+            Some("login"),
+            false,
+            false,
+            &peer(0),
+            irlume_core::account::resolve_fresh,
+        );
+        assert!(matches!(resp, Response::Error(ref s) if s.contains("no sealed password")));
+        assert_eq!(
+            irlume_common::journal_out::emitted_lines() - before_missing,
+            0
+        );
+
+        // 2. Malformed envelope fixture with canary string must classify as Load,
+        // never attribute to TPM, and never echo file contents.
+        let keyring_dir = sb.dir.join("keyring");
+        std::fs::create_dir_all(&keyring_dir).unwrap();
+        let canary = "CANARY_ENVELOPE_PAYLOAD_DO_NOT_LOG";
+        std::fs::write(
+            keyring_dir.join(format!("{me}.json")),
+            format!("{{\"secret\":\"{canary}\",\"version\":99}}"),
+        )
+        .unwrap();
+        let err = match irlume_core::keyring::unseal_secret(&me) {
+            Err(err) => err,
+            Ok(_) => panic!("malformed envelope must fail to load"),
+        };
+        assert_eq!(
+            classify_keyring_release_error(&err),
+            KeyringReleaseFailureStage::Load
+        );
+        let formatted_load = format_keyring_release_failure("UnsealKeyring", &me, None, &err, "");
+        assert!(
+            formatted_load.contains("keyring envelope load FAILED"),
+            "{formatted_load}"
+        );
+        assert!(
+            !formatted_load.contains("TPM unseal FAILED"),
+            "{formatted_load}"
+        );
+        assert!(!formatted_load.contains(canary), "{formatted_load}");
+
+        // 3. Account validation error classifies as Account, not TPM.
+        let acct_err = irlume_common::Error::Policy(
+            "the sealed secret stored for 'alice' was recorded for uid 1001".into(),
+        );
+        assert_eq!(
+            classify_keyring_release_error(&acct_err),
+            KeyringReleaseFailureStage::Account
+        );
+        let formatted_acct =
+            format_keyring_release_failure("UnsealPassword", "alice", Some(0.81), &acct_err, "");
+        assert!(
+            formatted_acct.contains("keyring account validation FAILED"),
+            "{formatted_acct}"
+        );
+        assert!(
+            !formatted_acct.contains("TPM unseal FAILED"),
+            "{formatted_acct}"
+        );
+
+        // 4. Synthetic TPM error classifies as Tpm and alone says TPM unseal FAILED.
+        let tpm_err = irlume_common::Error::Tpm("TPM_RC_POLICY_FAIL: PCR mismatch".into());
+        assert_eq!(
+            classify_keyring_release_error(&tpm_err),
+            KeyringReleaseFailureStage::Tpm
+        );
+        let formatted_tpm =
+            format_keyring_release_failure("UnsealPassword", "alice", Some(0.81), &tpm_err, "");
+        assert!(
+            formatted_tpm.contains("TPM unseal FAILED"),
+            "{formatted_tpm}"
+        );
+
+        // 5. Presence metadata failure formats under Presence, not TPM.
+        let presence_err = irlume_common::Error::Io("permission denied".into());
+        let formatted_presence =
+            format_keyring_presence_failure("UnsealKeyring", "alice", &presence_err);
+        assert!(
+            formatted_presence.contains("keyring presence check FAILED"),
+            "{formatted_presence}"
+        );
+        assert!(
+            !formatted_presence.contains("TPM unseal FAILED"),
+            "{formatted_presence}"
+        );
+
+        // 6. Unrecognized error classifies as Unknown, not TPM.
+        let unknown_err = irlume_common::Error::Hardware("unexpected".into());
+        assert_eq!(
+            classify_keyring_release_error(&unknown_err),
+            KeyringReleaseFailureStage::Unknown
+        );
+    }
+
+    #[test]
+    fn tpm_endorsement_log_rate_limits_identical_sw_tpm_warnings_while_preserving_changes() {
+        use irlume_common::journal_out::Level;
+        use irlume_common::tpm_endorsement::{
+            EndorsementReport, EndorsementState, TpmTransportKind,
+        };
+
+        let mut report = EndorsementReport::stopped("synthetic");
+        report.stopped = None;
+        report.transport_kind = TpmTransportKind::Software;
+        report.state = EndorsementState::Info;
+
+        let mut state = TpmEndorsementLogState::default();
+        let t0 = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(600);
+        let mut emitted = Vec::new();
+
+        // First SW-TPM observation logs immediately at warning level.
+        assert_eq!(
+            log_tpm_endorsement_with(&report, &mut state, t0, interval, |lvl, msg| {
+                emitted.push((lvl, msg));
+            }),
+            TpmEndorsementLogAction::EmitInitialOrChange
+        );
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(emitted[0].0, Level::Warning));
+        assert!(emitted[0].1.contains("TPM transport: software"));
+
+        // Two rapid identical queries are suppressed (0 emitted lines).
+        assert_eq!(
+            log_tpm_endorsement_with(
+                &report,
+                &mut state,
+                t0 + std::time::Duration::from_secs(1),
+                interval,
+                |lvl, msg| emitted.push((lvl, msg)),
+            ),
+            TpmEndorsementLogAction::Suppress
+        );
+        assert_eq!(
+            log_tpm_endorsement_with(
+                &report,
+                &mut state,
+                t0 + std::time::Duration::from_secs(2),
+                interval,
+                |lvl, msg| emitted.push((lvl, msg)),
+            ),
+            TpmEndorsementLogAction::Suppress
+        );
+        assert_eq!(emitted.len(), 1);
+
+        // Once the repeat window elapses, emit one bounded summary carrying
+        // the suppressed count.
+        assert_eq!(
+            log_tpm_endorsement_with(&report, &mut state, t0 + interval, interval, |lvl, msg| {
+                emitted.push((lvl, msg));
+            }),
+            TpmEndorsementLogAction::EmitRepeatSummary { suppressed: 2 }
+        );
+        assert_eq!(emitted.len(), 2);
+        assert!(matches!(emitted[1].0, Level::Warning));
+        assert!(
+            emitted[1].1.contains("2 identical queries suppressed"),
+            "{}",
+            emitted[1].1
+        );
+
+        // State change emits immediately without waiting for the repeat window.
+        let mut changed = report.clone();
+        changed.state = EndorsementState::Pass;
+        assert_eq!(
+            log_tpm_endorsement_with(
+                &changed,
+                &mut state,
+                t0 + interval + std::time::Duration::from_secs(1),
+                interval,
+                |lvl, msg| emitted.push((lvl, msg)),
+            ),
+            TpmEndorsementLogAction::EmitInitialOrChange
+        );
+        assert_eq!(emitted.len(), 3);
+        assert!(emitted[2].1.ends_with("ADR-0036 endorsement: pass"));
+    }
+
+    #[test]
+    fn unseal_password_wait_loop_does_not_spam_info_start_lines_before_admission() {
+        const CHILD: &str = "IRLUME_TEST_UNSEAL_WAIT_LOG_CHILD";
+        let _g = env_lock();
+        if let Ok(mode) = std::env::var(CHILD) {
+            let sb = sandbox(&format!("unseal-wait-log-{mode}"));
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let me = crate::users::name_for_uid(uid).unwrap();
+            let keyring_dir = sb.dir.join("keyring");
+            std::fs::create_dir_all(&keyring_dir).unwrap();
+            std::fs::write(keyring_dir.join(format!("{me}.json")), b"{}").unwrap();
+            std::fs::write(keyring_dir.join("bob.json"), b"{}").unwrap();
+
+            // Exhaust retry budget for `me` so UnsealPassword is refused before camera.
+            let retry_dir = sb.dir.join("retry");
+            std::fs::create_dir_all(&retry_dir).unwrap();
+            irlume_common::restrict(&retry_dir, 0o700).unwrap();
+            let exhausted = format!(
+                "{{\"version\":2,\"uid\":{uid},\"account\":\"{me}\",\"strikes\":50,\"pending\":false,\"cooldown\":null,\"budget\":{{\"unsuccessful_requests\":50,\"pending\":false}}}}"
+            );
+            let retry_file = retry_dir.join(format!("{uid}.json"));
+            std::fs::write(&retry_file, exhausted).unwrap();
+            irlume_common::restrict(&retry_file, 0o600).unwrap();
+
+            let mut limiter = FailureLineLimiter::default();
+            let t0 = std::time::Instant::now();
+
+            // 10 refused wait-loop retries for `me` + 5 refused retries for `bob`
+            // (unresolvable account -> retry state unavailable), spaced 400 ms apart.
+            for i in 0_u64..10 {
+                let err = admit_unseal_password_request(
+                    &me,
+                    Some(uid),
+                    &mut limiter,
+                    t0 + std::time::Duration::from_millis(i * 400),
+                )
+                .err()
+                .expect("exhausted retry budget must refuse");
+                assert!(matches!(*err, Response::Error(_)));
+            }
+            for i in 0_u64..5 {
+                let err = admit_unseal_password_request(
+                    "bob",
+                    None,
+                    &mut limiter,
+                    t0 + std::time::Duration::from_millis(i * 400),
+                )
+                .err()
+                .expect("missing account uid must refuse");
+                assert!(matches!(*err, Response::Error(_)));
+            }
+
+            // Clear retry record so a later attempt for `me` passes admission
+            // and emits exactly one INFO start line.
+            std::fs::remove_file(retry_dir.join(format!("{uid}.json"))).unwrap();
+            let admitted = admit_unseal_password_request(
+                &me,
+                Some(uid),
+                &mut limiter,
+                t0 + std::time::Duration::from_secs(5),
+            );
+            assert!(admitted.is_ok(), "cleared retry record must admit");
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for (mode, debug_on) in [("off", false), ("on", true)] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "tests::unseal_password_wait_loop_does_not_spam_info_start_lines_before_admission",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, mode)
+            .env_remove("IRLUME_LOG");
+            if debug_on {
+                cmd.env("IRLUME_LOG", "debug");
+            }
+            let out = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "mode={mode} failed: {}\nstderr:\n{stderr}",
+                out.status
+            );
+            let info_starts = stderr
+                .lines()
+                .filter(|l| l.contains("irlumed: UnsealPassword: attempt for"))
+                .count();
+            let debug_starts = stderr
+                .lines()
+                .filter(|l| l.contains("irlume[debug]: UnsealPassword: request for"))
+                .count();
+            let refusal_notices = stderr
+                .lines()
+                .filter(|l| {
+                    l.contains("irlumed: UnsealPassword:")
+                        && l.contains("refused by the retry accounting")
+                        && !l.contains("irlume[debug]:")
+                })
+                .count();
+            // Exactly 1 INFO attempt line (only for the single admitted attempt
+            // after retry reset), never for the 15 refused retries.
+            assert_eq!(
+                info_starts, 1,
+                "mode={mode} expected 1 admitted INFO start line:\n{stderr}"
+            );
+            // Exactly 2 refusal notices (1 per account: `me` and `bob`).
+            assert_eq!(
+                refusal_notices, 2,
+                "mode={mode} expected 1 refusal notice per account:\n{stderr}"
+            );
+            if debug_on {
+                assert_eq!(
+                    debug_starts, 16,
+                    "debug mode should record all 16 request starts:\n{stderr}"
+                );
+            } else {
+                assert_eq!(
+                    debug_starts, 0,
+                    "debug off must emit zero debug request lines:\n{stderr}"
+                );
+            }
         }
     }
 }

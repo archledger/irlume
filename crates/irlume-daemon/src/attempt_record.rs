@@ -676,10 +676,118 @@ impl Pending {
         }
     }
 
+    /// Register that a reply for this entry's account is about to be exposed
+    /// on a socket so a concurrent `LastAttempts` reader waits (within its
+    /// bounded budget) until this delivery result is enqueued or discarded.
+    pub(crate) fn register_publication(&self) -> Option<PublicationGuard> {
+        self.0
+            .as_ref()
+            .map(|(uid, _, _)| register_publication(*uid))
+    }
+
     #[cfg(test)]
     pub(crate) fn filed(&self) -> Option<&Filed> {
         self.0.as_ref().map(|(_, _, filed)| filed)
     }
+}
+
+struct PendingPublications {
+    next_id: u64,
+    active: std::collections::BTreeMap<u32, Vec<u64>>,
+}
+
+struct PublicationTracker {
+    state: std::sync::Mutex<PendingPublications>,
+    cv: std::sync::Condvar,
+}
+
+fn publications() -> &'static PublicationTracker {
+    static TRACKER: std::sync::OnceLock<PublicationTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| PublicationTracker {
+        state: std::sync::Mutex::new(PendingPublications {
+            next_id: 1,
+            active: std::collections::BTreeMap::new(),
+        }),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+/// RAII registration held from right before a reply line is exposed on its
+/// socket until its delivery result has been enqueued or discarded.
+pub(crate) struct PublicationGuard {
+    uid: u32,
+    id: u64,
+}
+
+impl Drop for PublicationGuard {
+    fn drop(&mut self) {
+        let tracker = publications();
+        let mut state = tracker
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ids) = state.active.get_mut(&self.uid) {
+            ids.retain(|&id| id != self.id);
+            if ids.is_empty() {
+                state.active.remove(&self.uid);
+            }
+        }
+        tracker.cv.notify_all();
+    }
+}
+
+fn register_publication(uid: u32) -> PublicationGuard {
+    let tracker = publications();
+    let mut state = tracker
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let id = state.next_id;
+    state.next_id = id.wrapping_add(1).max(1);
+    state.active.entry(uid).or_default().push(id);
+    PublicationGuard { uid, id }
+}
+
+fn await_pending_publications(uid: u32, deadline: std::time::Instant) {
+    let tracker = publications();
+    let mut state = tracker
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cutoff = state.next_id;
+    while state
+        .active
+        .get(&uid)
+        .is_some_and(|ids| ids.iter().any(|&id| id < cutoff))
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_state, wait_result) = tracker
+            .cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = next_state;
+        if wait_result.timed_out() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_publication_for_test(uid: u32) -> PublicationGuard {
+    register_publication(uid)
+}
+
+#[cfg(test)]
+pub(crate) fn has_pending_publication(uid: u32) -> bool {
+    let tracker = publications();
+    let state = tracker
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.active.get(&uid).is_some_and(|ids| !ids.is_empty())
 }
 
 const WRITER_QUEUE: usize = 64;
@@ -810,8 +918,12 @@ const READ_AFTER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// The fence travels through the writer's own FIFO queue, so it cannot
 /// be satisfied before the records ahead of it, however many arrive or
 /// are dropped meanwhile.
+#[cfg(test)]
 fn await_writer() {
-    let deadline = std::time::Instant::now() + READ_AFTER_WRITE_WAIT;
+    await_writer_until(std::time::Instant::now() + READ_AFTER_WRITE_WAIT);
+}
+
+fn await_writer_until(deadline: std::time::Instant) {
     let (ack, done) = std::sync::mpsc::sync_channel::<()>(1);
     let mut fence = Job::Barrier(ack);
     // A full queue is a burst of records still being written: wait for a
@@ -840,9 +952,25 @@ fn await_writer() {
 /// the account's key is: a same-model replacement in the same port does
 /// not match a serial-bearing unit's discriminator.
 pub(crate) fn load(user: &str) -> Option<AttemptRecord> {
+    load_with_wait(user, READ_AFTER_WRITE_WAIT)
+}
+
+#[cfg(test)]
+pub(crate) fn load_with_budget_for_test(
+    user: &str,
+    budget: std::time::Duration,
+) -> Option<AttemptRecord> {
+    load_with_wait(user, budget)
+}
+
+fn load_with_wait(user: &str, budget: std::time::Duration) -> Option<AttemptRecord> {
     let uid = account_uid(user).ok()?;
+    let deadline = std::time::Instant::now() + budget;
+    // Wait for any already-exposed reply for this account to finish queueing
+    // its history update before placing the FIFO writer fence.
+    await_pending_publications(uid, deadline);
     // Read after write: a reply already delivered has its record queued.
-    await_writer();
+    await_writer_until(deadline);
     let stored = store().ok()?.read(uid, user).ok()?;
     let key_buf;
     let key: &[u8] = if stored.unit_key_hex.is_empty() {

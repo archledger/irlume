@@ -69,7 +69,6 @@ impl TrustedLibError {
 #[derive(Debug)]
 pub(crate) struct TrustedLibrary {
     file: File,
-    #[cfg(feature = "onnx")]
     dev_ino: (u64, u64),
 }
 
@@ -82,7 +81,6 @@ impl TrustedLibrary {
     }
 
     /// NUL-terminated `/proc/self/fd/<fd>` path for `libc::dlopen`.
-    #[cfg(feature = "onnx")]
     pub(crate) fn fd_cstr(&self) -> Result<CString, String> {
         let path = self.fd_path();
         CString::new(path.as_os_str().as_bytes())
@@ -90,13 +88,12 @@ impl TrustedLibrary {
     }
 
     /// `(st_dev, st_ino)` identity verified via `fstat` when opening this file.
-    #[cfg(feature = "onnx")]
     pub(crate) fn dev_ino(&self) -> (u64, u64) {
         self.dev_ino
     }
 
     /// Raw file descriptor of the pinned library, for retention tests.
-    #[cfg(all(test, feature = "onnx"))]
+    #[cfg(test)]
     pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
         self.file.as_raw_fd()
     }
@@ -561,7 +558,6 @@ pub(crate) fn open_trusted_library_in(
                     }
                     return Ok(TrustedLibrary {
                         file,
-                        #[cfg(feature = "onnx")]
                         dev_ino: (actual.dev(), actual.ino()),
                     });
                 } else {

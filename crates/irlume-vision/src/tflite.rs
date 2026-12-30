@@ -21,11 +21,44 @@
 //! so the checked buffer and the loaded buffer can never diverge (the same
 //! one-buffer rule as `Engine::load_with_recognizer_weights`).
 
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{CStr, OsStr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use edgefirst_tflite::{Delegate, Interpreter, Library, Model, TensorType};
+
+/// Classic TFLite C API symbols invoked by `edgefirst-tflite` 0.11.2's
+/// `Model`, `InterpreterBuilder`, `Interpreter`, `Tensor`, and `TensorMut`.
+///
+/// `edgefirst_tflite_sys::tensorflowlite_c::new` stores per-symbol `Result`s,
+/// so `Library::from_path` succeeds for any loadable shared object and missing
+/// symbols later panic inside the generated wrapper `.expect(...)`. Probing
+/// these up front rejects incomplete or unrelated DSOs before caching `LIB`.
+const REQUIRED_TFLITE_SYMBOLS: &[&CStr] = &[
+    c"TfLiteModelCreate",
+    c"TfLiteModelDelete",
+    c"TfLiteInterpreterOptionsCreate",
+    c"TfLiteInterpreterOptionsDelete",
+    c"TfLiteInterpreterOptionsSetNumThreads",
+    c"TfLiteInterpreterOptionsAddDelegate",
+    c"TfLiteInterpreterCreate",
+    c"TfLiteInterpreterDelete",
+    c"TfLiteInterpreterAllocateTensors",
+    c"TfLiteInterpreterResizeInputTensor",
+    c"TfLiteInterpreterInvoke",
+    c"TfLiteInterpreterGetInputTensorCount",
+    c"TfLiteInterpreterGetInputTensor",
+    c"TfLiteInterpreterGetOutputTensorCount",
+    c"TfLiteInterpreterGetOutputTensor",
+    c"TfLiteTensorType",
+    c"TfLiteTensorName",
+    c"TfLiteTensorNumDims",
+    c"TfLiteTensorDim",
+    c"TfLiteTensorByteSize",
+    c"TfLiteTensorQuantizationParams",
+    c"TfLiteTensorData",
+];
 
 /// Retains the verified [`crate::trusted_lib::TrustedLibrary`] descriptor for
 /// the lifetime of the process alongside the loaded [`Library`].
@@ -142,6 +175,152 @@ pub fn tflite_lib_candidates(
         .collect()
 }
 
+fn retained_trusted_tflite_libs(
+) -> &'static Mutex<HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>> {
+    static RETAINED: OnceLock<Mutex<HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>>> =
+        OnceLock::new();
+    RETAINED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_fd_resident(fd_cstr: &CStr) -> bool {
+    // SAFETY: `fd_cstr` is a valid NUL-terminated C string. glibc requires
+    // RTLD_NOW or RTLD_LAZY alongside RTLD_NOLOAD (omitting both fails with
+    // EINVAL). Any non-null probe handle is immediately closed.
+    let check = unsafe {
+        libc::dlopen(
+            fd_cstr.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_LOCAL,
+        )
+    };
+    if !check.is_null() {
+        // SAFETY: `check` is a live non-null handle returned by dlopen above.
+        unsafe { libc::dlclose(check) };
+        true
+    } else {
+        false
+    }
+}
+
+fn validate_tflite_symbols(library: &Library) -> Result<(), edgefirst_tflite::Error> {
+    let sys = library.as_sys();
+    for sym in REQUIRED_TFLITE_SYMBOLS {
+        // SAFETY: `sym` is a static NUL-terminated C string, `library` keeps
+        // the shared object mapped for the call, and `Option<fn()>` avoids
+        // constructing a non-null function pointer if a symbol resolves to
+        // NULL (for example an `SHN_ABS` zero symbol or NULL IFUNC resolver).
+        // The returned pointer is never invoked or dereferenced.
+        let resolved = unsafe {
+            sys.library()
+                .get::<Option<unsafe extern "C" fn()>>(sym.to_bytes_with_nul())
+        };
+        match resolved {
+            Ok(found) => {
+                if found.lift_option().is_none() {
+                    // SAFETY: interior NUL fails CString conversion in pure
+                    // Rust before `dlsym`, producing a deterministic
+                    // `libloading::Error` convertible to
+                    // `edgefirst_tflite::Error` without adding a direct
+                    // `libloading` dependency.
+                    let fallback = unsafe {
+                        sys.library()
+                            .get::<Option<unsafe extern "C" fn()>>(b"\0null_tflite_sym")
+                    };
+                    let Err(source) = fallback else {
+                        unreachable!("interior-NUL symbol lookup must return Err");
+                    };
+                    return Err(edgefirst_tflite::Error::from(source).with_context(format!(
+                        "required TFLite C API symbol {} resolved to NULL",
+                        sym.to_string_lossy()
+                    )));
+                }
+            }
+            Err(source) => {
+                return Err(edgefirst_tflite::Error::from(source).with_context(format!(
+                    "missing required TFLite C API symbol {}",
+                    sym.to_string_lossy()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scrub_fd_path(message: String, fd_path: &Path, display_path: &Path) -> String {
+    message.replace(
+        &fd_path.display().to_string(),
+        &display_path.display().to_string(),
+    )
+}
+
+/// Load and validate a root-trusted TFLite DSO without holding `retained`
+/// across `dlopen`, symbol checks, or `dlclose`.
+///
+/// Caller serialization invariant: callers sharing the same `(dev, ino)` key
+/// must serialize externally (production calls enter through `tflite_runtime`
+/// while holding `INIT`), so two threads cannot race on a cache miss for a
+/// `DF_1_NODELETE` library.
+fn load_and_validate_trusted_in(
+    retained: &Mutex<HashMap<(u64, u64), crate::trusted_lib::TrustedLibrary>>,
+    trusted: crate::trusted_lib::TrustedLibrary,
+    display_path: &Path,
+) -> Result<LoadedTflite, (String, edgefirst_tflite::Error)> {
+    let key = trusted.dev_ino();
+    let existing_fd = {
+        let map = retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key)
+            .map(crate::trusted_lib::TrustedLibrary::fd_path)
+    };
+    if let Some(fd_path) = existing_fd {
+        // Drop the duplicate descriptor before loading through the pinned one
+        // (and after releasing `retained` so constructors never run under lock).
+        drop(trusted);
+        let library = match Library::from_path(&fd_path) {
+            Ok(library) => library,
+            Err(source) => {
+                let detail = scrub_fd_path(source.to_string(), &fd_path, display_path);
+                return Err((detail, source));
+            }
+        };
+        if let Err(source) = validate_tflite_symbols(&library) {
+            let detail = scrub_fd_path(source.to_string(), &fd_path, display_path);
+            return Err((detail, source));
+        }
+        return Ok(LoadedTflite {
+            library,
+            _trusted: None,
+        });
+    }
+    let fd_path = trusted.fd_path();
+    let fd_cstr = trusted.fd_cstr().ok();
+    let library = match Library::from_path(&fd_path) {
+        Ok(library) => library,
+        Err(source) => {
+            let detail = scrub_fd_path(source.to_string(), &fd_path, display_path);
+            return Err((detail, source));
+        }
+    };
+    if let Err(source) = validate_tflite_symbols(&library) {
+        let detail = scrub_fd_path(source.to_string(), &fd_path, display_path);
+        // Drop `library` first so `is_fd_resident` sees whether glibc kept
+        // the mapping (e.g. `DF_1_NODELETE` or an already-resident DSO). If it
+        // did, retain the descriptor so FD recycling cannot alias `link_map`.
+        drop(library);
+        if fd_cstr.as_deref().is_some_and(is_fd_resident) {
+            let mut map = retained
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(key).or_insert(trusted);
+        }
+        return Err((detail, source));
+    }
+    Ok(LoadedTflite {
+        library,
+        _trusted: Some(trusted),
+    })
+}
+
 fn load_override_in(
     root: &Path,
     path: &Path,
@@ -153,21 +332,12 @@ fn load_override_in(
                 path: path.to_path_buf(),
                 reason: err.message(),
             })?;
-        let fd_path = trusted.fd_path();
-        let library = Library::from_path(&fd_path).map_err(|source| {
-            let detail = source
-                .to_string()
-                .replace(&fd_path.display().to_string(), &path.display().to_string());
-            TfliteUnavailable::OverrideFailed {
+        return load_and_validate_trusted_in(retained_trusted_tflite_libs(), trusted, path)
+            .map_err(|(detail, source)| TfliteUnavailable::OverrideFailed {
                 path: path.to_path_buf(),
                 detail,
                 source,
-            }
-        })?;
-        return Ok(LoadedTflite {
-            library,
-            _trusted: Some(trusted),
-        });
+            });
     }
     let library = Library::from_path(path).map_err(|source| {
         let detail = source.to_string();
@@ -177,6 +347,14 @@ fn load_override_in(
             source,
         }
     })?;
+    if let Err(source) = validate_tflite_symbols(&library) {
+        let detail = source.to_string();
+        return Err(TfliteUnavailable::OverrideFailed {
+            path: path.to_path_buf(),
+            detail,
+            source,
+        });
+    }
     Ok(LoadedTflite {
         library,
         _trusted: None,
@@ -196,20 +374,14 @@ fn load_packaged_in(
             }
             Err(err) => return Err(err.message()),
         };
-        let fd_path = trusted.fd_path();
-        let library = Library::from_path(&fd_path).map_err(|e| {
-            e.to_string()
-                .replace(&fd_path.display().to_string(), &path.display().to_string())
-        })?;
-        return Ok(LoadedTflite {
-            library,
-            _trusted: Some(trusted),
-        });
+        return load_and_validate_trusted_in(retained_trusted_tflite_libs(), trusted, path)
+            .map_err(|(detail, _)| detail);
     }
     if !path.exists() {
         return Err("does not exist".into());
     }
     let library = Library::from_path(path).map_err(|e| e.to_string())?;
+    validate_tflite_symbols(&library).map_err(|e| e.to_string())?;
     Ok(LoadedTflite {
         library,
         _trusted: None,
@@ -742,5 +914,137 @@ mod tests {
             load_override_in(root, &lib, None),
             Err(TfliteUnavailable::OverrideFailed { .. })
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compile_test_dso(dir: &Path, name: &str, source: &str, extra_flags: &[&str]) -> PathBuf {
+        let c_path = dir.join(format!("{name}.c"));
+        let so_path = dir.join(format!("{name}.so"));
+        std::fs::write(&c_path, source).expect("write test dso source");
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let output = std::process::Command::new(compiler)
+            .args([
+                "-shared", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            ])
+            .args(extra_flags)
+            .arg(&c_path)
+            .args(["-o"])
+            .arg(&so_path)
+            .output()
+            .expect("C compiler is required for TFLite symbol validation tests");
+        assert!(
+            output.status.success(),
+            "test dso compilation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        so_path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tflite_symbol_validation_rejects_empty_and_partial_and_accepts_complete_dso() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_so = compile_test_dso(root, "empty", "void not_tflite(void) {}\n", &[]);
+        std::fs::set_permissions(&empty_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let empty_meta = std::fs::metadata(&empty_so).unwrap();
+        let empty_key = (empty_meta.dev(), empty_meta.ino());
+        for trust in [None, Some(uid)] {
+            let err = load_override_in(root, &empty_so, trust).unwrap_err();
+            assert!(matches!(err, TfliteUnavailable::OverrideFailed { .. }));
+            let msg = err.to_string();
+            assert!(msg.contains("TfLiteModelCreate"), "{msg}");
+            assert!(!msg.contains("/proc/self/fd/"), "{msg}");
+            assert!(msg.contains(&empty_so.display().to_string()), "{msg}");
+
+            let pkg_err = load_packaged_in(root, &empty_so, trust).unwrap_err();
+            assert!(pkg_err.contains("TfLiteModelCreate"), "{pkg_err}");
+            assert!(!pkg_err.contains("/proc/self/fd/"), "{pkg_err}");
+        }
+        assert!(
+            !retained_trusted_tflite_libs()
+                .lock()
+                .unwrap()
+                .contains_key(&empty_key),
+            "ordinary rejected DSO that unloaded must not retain its FD"
+        );
+
+        let partial_so =
+            compile_test_dso(root, "partial", "void TfLiteModelCreate(void) {}\n", &[]);
+        std::fs::set_permissions(&partial_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let partial_meta = std::fs::metadata(&partial_so).unwrap();
+        let partial_key = (partial_meta.dev(), partial_meta.ino());
+        let err = load_override_in(root, &partial_so, Some(uid)).unwrap_err();
+        assert!(matches!(err, TfliteUnavailable::OverrideFailed { .. }));
+        assert!(
+            err.to_string().contains("TfLiteModelDelete"),
+            "partial DSO must name first missing symbol: {err}"
+        );
+        assert!(
+            !retained_trusted_tflite_libs()
+                .lock()
+                .unwrap()
+                .contains_key(&partial_key),
+            "ordinary partial DSO that unloaded must not retain its FD"
+        );
+
+        let mut complete_src = String::new();
+        for sym in REQUIRED_TFLITE_SYMBOLS {
+            complete_src.push_str(&format!("void {}(void) {{}}\n", sym.to_string_lossy()));
+        }
+        let complete_so = compile_test_dso(root, "complete_stub", &complete_src, &[]);
+        std::fs::set_permissions(&complete_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = load_override_in(root, &complete_so, Some(uid))
+            .expect("DSO exporting all required classic TFLite symbols should pass validation");
+        assert!(loaded._trusted.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_non_tflite_dso_retains_trusted_fd_and_reuses_it() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let nodelete_so = compile_test_dso(
+            root,
+            "resident_bad",
+            "void not_tflite(void) {}\n",
+            &["-Wl,-z,nodelete"],
+        );
+        std::fs::set_permissions(&nodelete_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Use the process-wide retention map because `-Wl,-z,nodelete` keeps
+        // this DSO mapped until process exit; dropping a local map would close
+        // `fd1` and let parallel tests recycle it onto glibc's live `link_map`.
+        let retained = retained_trusted_tflite_libs();
+        let trusted1 =
+            crate::trusted_lib::open_trusted_library_in(root, &nodelete_so, uid).unwrap();
+        let key = trusted1.dev_ino();
+        let fd1 = trusted1.raw_fd();
+        let (detail1, _) =
+            load_and_validate_trusted_in(retained, trusted1, &nodelete_so).unwrap_err();
+        assert!(detail1.contains("TfLiteModelCreate"), "{detail1}");
+        assert!(!detail1.contains("/proc/self/fd/"), "{detail1}");
+        assert!(retained.lock().unwrap().contains_key(&key));
+        assert_eq!(retained.lock().unwrap().get(&key).unwrap().raw_fd(), fd1);
+        // SAFETY: F_GETFD inspects descriptor flags without modifying state.
+        assert!(unsafe { libc::fcntl(fd1, libc::F_GETFD) } >= 0);
+
+        let trusted2 =
+            crate::trusted_lib::open_trusted_library_in(root, &nodelete_so, uid).unwrap();
+        let (detail2, _) =
+            load_and_validate_trusted_in(retained, trusted2, &nodelete_so).unwrap_err();
+        assert!(detail2.contains("TfLiteModelCreate"), "{detail2}");
+        assert!(!detail2.contains("/proc/self/fd/"), "{detail2}");
+        assert_eq!(retained.lock().unwrap().get(&key).unwrap().raw_fd(), fd1);
     }
 }

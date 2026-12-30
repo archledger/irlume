@@ -54,8 +54,8 @@ fi
 
 if [[ -n "$donor" ]]; then
     # Only the Hybrid runtime files and models-v2 weights come from the signed
-    # 0.20.0 release. Keep the donor path out of the checksum manifest.
-    readonly DONOR_SHA256=c48f82241b8f2e38598afe6773777b5c961c23f804f73310704319b51bfebb70
+    # 0.21.0 release. Keep the donor path out of the checksum manifest.
+    readonly DONOR_SHA256=78de47a17a419e90ab8d92f7f33247e94e7bf682b49fc9a798ea0ad08f0372bb
     if ! sha256sum --strict -c <(printf '%s  -\n' "$DONOR_SHA256") < "$donor"; then
         echo "refusing: expected Debian donor SHA-256 $DONOR_SHA256" >&2
         exit 1

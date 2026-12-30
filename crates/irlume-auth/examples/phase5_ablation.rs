@@ -6707,18 +6707,27 @@ fn run_gate_5_5_combiner_hygiene_latency(cli: &Cli) -> Result<Value, String> {
             == FramePhaseDisposition::AcceptSteadyWhite
         && r_sched.observe_frame(1_255, 0.50, 0.52, 0.01)
             == FramePhaseDisposition::AcceptSteadyWhite;
-    let mut ae_ramp_rejected = false;
+    let mut ae_sched =
+        Tier2StimulusScheduler::new(pol_on, Tier2ChallengeMode::SpecDiffWhite, sd_long_timing)
+            .map_err(|e| format!("phase5b ae sched init: {e:?}"))?;
+    let mut ae_ramp_ok = ae_sched
+        .begin_run(1_000, SplitPolarity::PosXFirst, 66)
+        .is_ok()
+        && ae_sched.observe_frame(1_010, 0.20, 0.20, 0.20)
+            == FramePhaseDisposition::AcceptBaselinePre
+        && ae_sched.observe_frame(1_225, 0.50, 0.50, 0.50)
+            == FramePhaseDisposition::AcceptSteadyWhite;
     let mut face_l = 0.50_f64;
-    for step in 1..=6u64 {
+    for step in 1..=4u64 {
         face_l *= 1.03;
-        if r_sched.observe_frame(1_255 + step * 30, face_l, face_l, face_l)
-            == FramePhaseDisposition::RejectRollingShutterTear
-        {
-            ae_ramp_rejected = true;
-            break;
-        }
+        ae_ramp_ok = ae_ramp_ok
+            && ae_sched.observe_frame(1_225 + step * 30, face_l, face_l, face_l)
+                == FramePhaseDisposition::AcceptSteadyWhite;
     }
-    dark_chin_ok = dark_chin_ok && ae_ramp_rejected;
+    face_l *= 1.03;
+    let ae_ramp_rejected = ae_sched.observe_frame(1_225 + 5 * 30, face_l, face_l, face_l)
+        == FramePhaseDisposition::RejectRollingShutterTear;
+    dark_chin_ok = dark_chin_ok && ae_ramp_ok && ae_ramp_rejected;
 
     let mut p_sched =
         Tier2StimulusScheduler::new(pol_on, Tier2ChallengeMode::SpecDiffWhite, sd_long_timing)

@@ -3645,21 +3645,38 @@ mod tests {
             sched.observe_frame(1_255, 0.50, 0.52, 0.01),
             FramePhaseDisposition::AcceptSteadyWhite
         );
-        // Slow AE drift: 3% per frame passes neighbor check (<= 4%), but cumulative drift
-        // from anchor 0.50 exceeds 3 * 0.04 = 0.12 on step 5.
-        let mut rejected_cumulative = false;
+        // Slow AE drift on a fresh scheduler with constant tb_ratio = 1.0: 3% per step passes
+        // neighbor check (1 - 1/1.03 = 0.0291 <= 0.04) and steps 1..=4 stay within 3 * 0.04 = 0.12
+        // of anchor 0.50 (1 - 1/1.03^4 = 0.1115), then step 5 (0.1374 > 0.12) rejects.
+        let mut ae_sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, spec_timing)
+                .expect("valid ae drift scheduler");
+        assert_eq!(
+            ae_sched.begin_run(1_000, SplitPolarity::PosXFirst, 66),
+            Ok(StimulusPhase::BaselinePre)
+        );
+        assert_eq!(
+            ae_sched.observe_frame(1_010, 0.20, 0.20, 0.20),
+            FramePhaseDisposition::AcceptBaselinePre
+        );
+        assert_eq!(
+            ae_sched.observe_frame(1_225, 0.50, 0.50, 0.50),
+            FramePhaseDisposition::AcceptSteadyWhite
+        );
         let mut face = 0.50_f64;
-        for i in 1..=6u64 {
+        for i in 1..=4u64 {
             face *= 1.03;
-            let disp = sched.observe_frame(1_255 + i * 30, face, face, face);
-            if disp == FramePhaseDisposition::RejectRollingShutterTear {
-                rejected_cumulative = true;
-                break;
-            }
+            assert_eq!(
+                ae_sched.observe_frame(1_225 + i * 30, face, face, face),
+                FramePhaseDisposition::AcceptSteadyWhite,
+                "step {i} must stay below cumulative 3x anchor drift"
+            );
         }
-        assert!(
-            rejected_cumulative,
-            "cumulative hold-anchor AE drift > 3x max_steady_luma_drift must reject"
+        face *= 1.03;
+        assert_eq!(
+            ae_sched.observe_frame(1_225 + 5 * 30, face, face, face),
+            FramePhaseDisposition::RejectRollingShutterTear,
+            "step 5 cumulative hold-anchor AE drift > 3x max_steady_luma_drift must reject"
         );
         // complete_early must fail during active hold.
         assert!(!sched.complete_early(1_400));

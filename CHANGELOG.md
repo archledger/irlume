@@ -134,6 +134,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Bound PAM `wait`-mode primary `try_verify` and `try_unseal` replies to the
+  shared wait deadline so delayed daemon replies return to password within the
+  wait budget; invalidate affected per-recognizer v2 and legacy IR-to-RGB
+  calibrations on `DeleteScan`, scope `ScopedProfileView::readiness`
+  `compatible_ir_pairs` by recognizer and width, bound best-effort post-change
+  `irlume-gkr-unlock` cleanup to deadline/stop, and propagate `irlumed` systemd
+  watchdog spawn errors; move Fedora's pre-0.7.0 `irlume-reconcile.timer`
+  migration into `%triggerun -- irlume < 0.7.0` (preserving admin-disabled
+  timers on modern upgrades and avoiding collision with `< 0.2.0`
+  `%triggerpostun`), stop `irlume-lightdm-refresh.{path,timer}` before
+  `.service` on final removal across PPA, Arch, Arch-Git, and Fedora, and skip
+  redundant `try-restart` after fresh Debian installs start `irlumed.service`
+  (#1751).
+
 - Debian packages built with nFPM report `Installed-Size` in KiB, rounding
   each file and symlink separately and counting each directory.
 

@@ -667,9 +667,10 @@ impl App {
                 "⚠ experimental (sudo irlume split status)",
                 Style::new().fg(theme.warn),
             ),
-            Some(Some(false)) => {
-                Span::styled("○ disabled (sudo irlume split setup)", theme.muted_style())
-            }
+            Some(Some(false)) => Span::styled(
+                "○ disabled (irlume split experimental)",
+                theme.muted_style(),
+            ),
             Some(None) => Span::styled("◐ unsupported (older daemon)", theme.muted_style()),
         };
         lines.push(Line::from(vec![

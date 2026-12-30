@@ -1485,7 +1485,9 @@ refusal (unplugged side, renumbered node, `forbid_external_cameras`, the
 built-in rule, revocation) arrived in under 75 ms, before any open.
 
 Supported activation, with split pairs available without the setting, stays the
-separate reviewed change tracked in #1030.
+separate reviewed change tracked in #1030. It needs the full acceptance matrix
+(cases 1 to 15) with attended evidence on hardware whose split sides are built
+in, and this ADR's move out of Proposed.
 
 ### 8. Grouped split evidence
 
@@ -1529,9 +1531,6 @@ opt-in applies and either the standing pair's stored qualification selects a
 bounded collection, as before, or split Authentication is admitted and the
 authorization store holds a record (`split_collection_possible`, a metadata
 read that reserves time only).
- It needs the full acceptance matrix
-(cases 1 to 15) with attended evidence on hardware whose split sides are built
-in, and this ADR's move out of Proposed.
 
 ## Amendment 2026-10-14: active-IR evidence for attested YUYV sides
 

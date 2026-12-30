@@ -24,10 +24,11 @@ SETUP & STATUS
   trace explain FILE.jsonl [--output FILE.txt]
   trace analyze FILE.jsonl [--output FILE.txt]
   deps                  verify runtime dependencies (onnxruntime, models, TPM)
-  split <list|status|setup|add|remove|select>
-                        split camera authorizations (`setup` is guided and
-                        interactive; `split --help` gives JSON guard/side
-                        syntax). Status and changes require root.
+  split <list|status|setup|add|remove|select|experimental>
+                        split camera authorizations and experimental opt-in
+                        (`setup` is guided and interactive; `split --help`
+                        gives JSON guard/side syntax). Changes and full
+                        status require root.
 
 ENROLLMENT & AUTH
   enroll [--name N] [--scans K] [--reset] [--add-camera]
@@ -35,7 +36,7 @@ ENROLLMENT & AUTH
                         capture a face profile (or a second camera group:
                         ADR-0024); a choice flag names a guarded ordinary
                         or authorized split pair for this operation only
-                        (split stays refused until activation)
+                        (split requires split_camera_pairs=experimental)
   enroll --improve [--profile P] [--scans K] [--refresh]
                         add coverage scans to an existing profile (default 5;
                         --refresh replaces oldest eligible scans on a full

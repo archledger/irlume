@@ -8,7 +8,10 @@
 //! control. Callers on the session hot path go through
 //! `log_rgb_control_snapshot_with_policy`, which short-circuits immediately when
 //! `irlume_common::dbglog::on()` is false so default-off runs issue zero V4L2
-//! ioctls and perform zero heap allocations.
+//! ioctls and perform zero heap allocations; when debug logging is active, it
+//! also appends read-only `V4L2_CID_SHARPNESS` (`"sharpness"`) if advertised
+//! without altering the 7-control Machine API snapshot returned by
+//! `probe_rgb_controls` and `probe_rgb_control_diagnostics`.
 
 #![forbid(unsafe_code)]
 
@@ -53,7 +56,8 @@ impl RgbControlKind {
     }
 }
 
-/// Read-only snapshot of one tuned RGB V4L2 control.
+/// Read-only snapshot of one RGB V4L2 control (tuned Machine API set or
+/// debug-only read-only sharpness metadata).
 ///
 /// Share-safe by construction: contains only static control keys, numeric
 /// bounds/values, and V4L2 control flag bits (never device paths, driver name
@@ -117,6 +121,15 @@ const RGB_SNAPSHOT_CONTROLS: [ControlSpec; 7] = [
         key: "zoom",
     },
 ];
+
+/// Debug-only read-only sharpness control appended by
+/// `log_rgb_control_snapshot_with_policy` when `IRLUME_LOG=debug` is enabled.
+/// Kept out of `RGB_SNAPSHOT_CONTROLS` so the closed 7-key Machine API schema
+/// remains unchanged.
+const RGB_DEBUG_SHARPNESS_CONTROL: ControlSpec = ControlSpec {
+    id: crate::V4L2_CID_SHARPNESS,
+    key: "sharpness",
+};
 
 /// Safe projection of `v4l2_query_ext_ctrl` for transport-injectable probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +200,33 @@ fn control_value_to_i64(ctrl: &v4l::control::Control) -> Option<i64> {
     }
 }
 
+fn probe_control_spec_with(
+    spec: ControlSpec,
+    query: &mut impl FnMut(u32) -> std::io::Result<RawControlQuery>,
+    read: &mut impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+) -> Option<RgbControlSnapshotEntry> {
+    let meta = query(spec.id).ok()?;
+    if meta.id != spec.id {
+        return None;
+    }
+    let current = if can_safely_read_value(&meta) {
+        read(spec.id).ok().as_ref().and_then(control_value_to_i64)
+    } else {
+        None
+    };
+    Some(RgbControlSnapshotEntry {
+        id: spec.id,
+        key: spec.key,
+        kind: RgbControlKind::from_v4l2_type(meta.ctrl_type),
+        current,
+        default: meta.default_value,
+        minimum: meta.minimum,
+        maximum: meta.maximum,
+        step: meta.step,
+        flags: meta.flags,
+    })
+}
+
 fn probe_rgb_controls_filtered_with(
     include_blc: bool,
     mut query: impl FnMut(u32) -> std::io::Result<RawControlQuery>,
@@ -197,30 +237,18 @@ fn probe_rgb_controls_filtered_with(
         if !include_blc && spec.id == crate::V4L2_CID_BACKLIGHT_COMPENSATION {
             continue;
         }
-        let Ok(meta) = query(spec.id) else {
-            continue;
-        };
-        if meta.id != spec.id {
-            continue;
+        if let Some(entry) = probe_control_spec_with(spec, &mut query, &mut read) {
+            entries.push(entry);
         }
-        let current = if can_safely_read_value(&meta) {
-            read(spec.id).ok().as_ref().and_then(control_value_to_i64)
-        } else {
-            None
-        };
-        entries.push(RgbControlSnapshotEntry {
-            id: spec.id,
-            key: spec.key,
-            kind: RgbControlKind::from_v4l2_type(meta.ctrl_type),
-            current,
-            default: meta.default_value,
-            minimum: meta.minimum,
-            maximum: meta.maximum,
-            step: meta.step,
-            flags: meta.flags,
-        });
     }
     entries
+}
+
+fn probe_rgb_sharpness_with(
+    mut query: impl FnMut(u32) -> std::io::Result<RawControlQuery>,
+    mut read: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+) -> Option<RgbControlSnapshotEntry> {
+    probe_control_spec_with(RGB_DEBUG_SHARPNESS_CONTROL, &mut query, &mut read)
 }
 
 fn probe_rgb_controls_with(
@@ -246,6 +274,13 @@ pub fn probe_rgb_controls(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
 pub(crate) fn probe_rgb_controls_without_blc(dev: &v4l::Device) -> Vec<RgbControlSnapshotEntry> {
     probe_rgb_controls_filtered_with(
         false,
+        |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
+        |id| dev.control(id),
+    )
+}
+
+fn probe_rgb_sharpness(dev: &v4l::Device) -> Option<RgbControlSnapshotEntry> {
+    probe_rgb_sharpness_with(
         |id| crate::query_v4l2_ext_ctrl(dev, id).map(|q| raw_query_from_v4l2(&q)),
         |id| dev.control(id),
     )
@@ -346,9 +381,7 @@ pub(crate) fn probe_rgb_control_diagnostics(
     Some(rgb_control_diagnostics(&entries))
 }
 
-/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`.
-///
-/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`
+/// Log a read-only pre-tune RGB control snapshot under `IRLUME_LOG=debug`,
 /// honoring a single pre-resolved BLC policy (used by both production sessions
 /// and diagnostic captures).
 ///
@@ -357,7 +390,9 @@ pub(crate) fn probe_rgb_control_diagnostics(
 /// When `policy` is `Keep` (from `rgb_blc=0`, explicit `rgb_blc_policy=keep`,
 /// or a matched `cameras.d` schema-v3 `preferred_rgb_blc = "keep"`), excludes
 /// `V4L2_CID_BACKLIGHT_COMPENSATION` so `Keep` issues zero BLC V4L2 ioctls
-/// during RGB sessions even with debug logging enabled.
+/// during RGB sessions even with debug logging enabled. When debug logging is
+/// active, also appends read-only `V4L2_CID_SHARPNESS` (`"sharpness"`) if
+/// advertised by the camera without altering Machine API control schemas.
 pub(crate) fn log_rgb_control_snapshot_with_policy(
     cam: &crate::RgbCamera,
     policy: irlume_common::settings::RgbBlcPolicy,
@@ -368,11 +403,14 @@ pub(crate) fn log_rgb_control_snapshot_with_policy(
     if cam.lease.require_endpoint(&cam.device).is_err() {
         return;
     }
-    let entries = if policy == irlume_common::settings::RgbBlcPolicy::Keep {
+    let mut entries = if policy == irlume_common::settings::RgbBlcPolicy::Keep {
         probe_rgb_controls_without_blc(&cam.dev)
     } else {
         probe_rgb_controls(&cam.dev)
     };
+    if let Some(sharpness) = probe_rgb_sharpness(&cam.dev) {
+        entries.push(sharpness);
+    }
     let summary = format_rgb_control_snapshot(&entries);
     irlume_common::dlog!(
         "{}: rgb controls (pre-tune): {summary}",
@@ -892,5 +930,186 @@ mod tests {
                 "policy {policy:?}"
             );
         }
+    }
+
+    #[test]
+    fn machine_api_probe_never_queries_or_emits_sharpness() {
+        let mut queried = Vec::new();
+        let entries = probe_rgb_controls_with(
+            |id| {
+                queried.push(id);
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    0,
+                ))
+            },
+            |id| {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Integer(2),
+                })
+            },
+        );
+        assert!(
+            !queried.contains(&crate::V4L2_CID_SHARPNESS),
+            "Machine API probe_rgb_controls must never query V4L2_CID_SHARPNESS: {queried:?}"
+        );
+        let diags = rgb_control_diagnostics(&entries);
+        assert_eq!(diags.len(), RGB_SNAPSHOT_CONTROLS.len());
+        assert!(diags.iter().all(|d| d.key != "sharpness"));
+    }
+
+    #[test]
+    fn probe_rgb_sharpness_reads_valid_control_and_guards_errors() {
+        assert_eq!(crate::V4L2_CID_SHARPNESS, 0x0098_091b);
+
+        let valid = probe_rgb_sharpness_with(
+            |id| {
+                assert_eq!(id, crate::V4L2_CID_SHARPNESS);
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    raw::V4L2_CTRL_FLAG_SLIDER,
+                ))
+            },
+            |id| {
+                assert_eq!(id, crate::V4L2_CID_SHARPNESS);
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Integer(3),
+                })
+            },
+        )
+        .expect("advertised sharpness control must produce an entry");
+        assert_eq!(valid.key, "sharpness");
+        assert_eq!(valid.current, Some(3));
+        assert_eq!(
+            format_rgb_control_snapshot(&[valid]),
+            "sharpness=3(def=2,0..=7)"
+        );
+
+        // Absent control (EINVAL) omits sharpness cleanly.
+        let absent = probe_rgb_sharpness_with(
+            |_| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |_| panic!("absent sharpness must not be read"),
+        );
+        assert!(absent.is_none());
+
+        // Mismatched driver-returned control id is ignored.
+        let mismatched = probe_rgb_sharpness_with(
+            |_| {
+                Ok(raw_query(
+                    crate::V4L2_CID_BACKLIGHT_COMPENSATION,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    0,
+                ))
+            },
+            |_| panic!("mismatched id must not be read"),
+        );
+        assert!(mismatched.is_none());
+
+        // Bad UTF-8 name skips v4l::Device::control read safely and yields current: None.
+        let bad_utf8 = probe_rgb_sharpness_with(
+            |id| {
+                Ok(RawControlQuery {
+                    id,
+                    ctrl_type: raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    minimum: 0,
+                    maximum: 7,
+                    step: 1,
+                    default_value: 2,
+                    flags: 0,
+                    name_safe_utf8: false,
+                })
+            },
+            |_| panic!("bad UTF-8 control must not be read"),
+        )
+        .expect("metadata still retained with current=None");
+        assert_eq!(bad_utf8.current, None);
+        assert_eq!(
+            format_rgb_control_snapshot(&[bad_utf8]),
+            "sharpness=?(def=2,0..=7)"
+        );
+
+        // Write-only sharpness skips read and records flags=wo.
+        let write_only = probe_rgb_sharpness_with(
+            |id| {
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    raw::V4L2_CTRL_FLAG_WRITE_ONLY,
+                ))
+            },
+            |_| panic!("write-only control must not be read"),
+        )
+        .expect("write-only metadata retained");
+        assert_eq!(
+            format_rgb_control_snapshot(&[write_only]),
+            "sharpness=?(def=2,0..=7,flags=wo)"
+        );
+
+        // Read EIO and non-numeric Value::String both degrade safely to current: None.
+        let eio = probe_rgb_sharpness_with(
+            |id| {
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    0,
+                ))
+            },
+            |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .expect("EIO metadata retained");
+        assert_eq!(eio.current, None);
+        assert_eq!(
+            format_rgb_control_snapshot(&[eio]),
+            "sharpness=?(def=2,0..=7)"
+        );
+
+        let string_val = probe_rgb_sharpness_with(
+            |id| {
+                Ok(raw_query(
+                    id,
+                    raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                    0,
+                    7,
+                    1,
+                    2,
+                    0,
+                ))
+            },
+            |id| {
+                Ok(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::String(String::from("SENSITIVE-STRING")),
+                })
+            },
+        )
+        .expect("string-payload metadata retained");
+        assert_eq!(string_val.current, None);
+        let formatted = format_rgb_control_snapshot(&[string_val]);
+        assert!(!formatted.contains("SENSITIVE-STRING"));
+        assert_eq!(formatted, "sharpness=?(def=2,0..=7)");
     }
 }

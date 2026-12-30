@@ -3771,6 +3771,7 @@ enum AttemptSituation {
     IrSource,
     HighBacklighting,
     TooDark,
+    SoftLighting,
     GlintBelow,
     BelowScore,
     Spoof,
@@ -3790,6 +3791,7 @@ const fn attempt_situation_label(situation: AttemptSituation) -> &'static str {
         AttemptSituation::IrSource => "IR source",
         AttemptSituation::HighBacklighting => "high backlighting",
         AttemptSituation::TooDark => "too dark",
+        AttemptSituation::SoftLighting => "soft lighting",
         AttemptSituation::GlintBelow => "glint below",
         AttemptSituation::BelowScore => "below score",
         AttemptSituation::Spoof => "spoof",
@@ -3806,6 +3808,7 @@ struct AttemptFacts {
     face_frac: f32,
     yaw_asym: f32,
     rgb_face_brightness: f32,
+    rgb_sharpness: Option<f32>,
     glint: Option<f32>,
     ir_bright: f32,
     persistent_ir_source_overwhelms: bool,
@@ -3838,6 +3841,7 @@ impl AttemptFacts {
             face_frac: a.signals.face_frac,
             yaw_asym: a.signals.head_yaw_asym,
             rgb_face_brightness: a.signals.rgb_face_brightness,
+            rgb_sharpness: a.rgb_sharpness,
             glint: a.signals.ir_eye_glint,
             ir_bright: a.ir_brightness,
             persistent_ir_source_overwhelms: a.signals.persistent_ir_source_overwhelms(),
@@ -3889,6 +3893,16 @@ fn auth_attempt_situation(kind: OutcomeKind, f: &AttemptFacts) -> AttemptSituati
     if f.rgb_face.is_some() && f.rgb_face_brightness < DIM {
         return AttemptSituation::TooDark;
     }
+    // Pure capture-quality coaching (#1672): checked before GlintBelow,
+    // BelowScore, and Spoof without branching on OutcomeKind or PAD scores,
+    // so soft failed frames never become a PAD-bypass or IR-presence oracle.
+    if !f.ir_only
+        && f.rgb_face.is_some()
+        && f.rgb_sharpness
+            .is_some_and(|s| s.is_finite() && s < SOFT_RGB_SHARPNESS_MAX)
+    {
+        return AttemptSituation::SoftLighting;
+    }
     if f.glint.is_some_and(|g| g < irlume_liveness::GLINT_MIN) {
         return AttemptSituation::GlintBelow;
     }
@@ -3928,6 +3942,16 @@ fn attempt_situation_line(kind: OutcomeKind, score: f32, f: &AttemptFacts) -> St
         },
         score,
     )
+}
+
+/// Format an optional raw RGB face brightness for debug logs, honoring the
+/// `#222` rule: missing or non-finite measurements render as `n/a` rather than
+/// a `0` sentinel.
+fn format_rgb_brightness(raw_rgb_face_brightness: Option<f32>) -> String {
+    raw_rgb_face_brightness
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:.0}"))
+        .unwrap_or_else(|| "n/a".into())
 }
 
 /// A dark IR preflight would store an RGB-only enrollment. On a pair that
@@ -12790,8 +12814,10 @@ impl Engine {
             None
         };
         irlume_common::dlog!(
-            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} sharp={} contrast={} ir_clipped={} flat_cross={} strobe_diff={} (face_frac #174, sharp/contrast, flat_cross shadow, and strobe_diff recorded only; clipped #237, refused past the limit)",
-            signals.ir_face_brightness, signals.ir_center_edge_ratio,
+            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} rgb_bright={} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} sharp={} contrast={} ir_clipped={} flat_cross={} strobe_diff={} (face_frac #174, contrast, flat_cross shadow, and strobe_diff recorded only; sharp feeds SoftLighting/enroll; rgb_bright feeds fusion weight, TooDark, and high_backlighting; clipped #237, refused past the limit)",
+            signals.ir_face_brightness,
+            format_rgb_brightness(raw_rgb_face_brightness),
+            signals.ir_center_edge_ratio,
             // Same "n/a" rule as ir_clipped: a peak that railed measured
             // nothing, and printing a number would claim otherwise (#222).
             signals
@@ -19265,6 +19291,15 @@ const CENTER_TOL: f32 = 0.18;
 /// Mean face luma (0-255 BT.601) below which the framing guide says the face
 /// is too dim; the situation line's `too dark` uses it unchanged.
 const DIM: f32 = 55.0;
+/// 3x3 Laplacian variance inside the RGB face box below which a failed RGB+IR
+/// or RGB-only attempt classifies as `soft lighting` (#1672). Calibrated from
+/// ThinkPad T480 `5986:2113` `640x480` YUYV field measurements (dim/soft ViT
+/// vetoes 21.5..48.1 vs direct-lamp grants 59.6..76.7) and cross-checked
+/// against well-lit `640x480` (min 74.6) and `800x600` (min 56.9) frames.
+/// Reporting-only on failed attempts: never gates grants, retries, or PAD.
+/// Note: `laplacian_var_bbox` is native-pixel variance, so drivers that clamp
+/// `640x480` to a higher native resolution can report lower values on denials.
+const SOFT_RGB_SHARPNESS_MAX: f32 = 50.0;
 const FRAME_PITCH_MIN: f32 = 0.28;
 const FRAME_PITCH_MAX: f32 = 0.75;
 /// Half-width of the pitch window once the user's neutral is known. Tighter than
@@ -27804,6 +27839,7 @@ mod engine_tests {
             face_frac: 0.30,
             yaw_asym: 0.10,
             rgb_face_brightness: 120.0,
+            rgb_sharpness: Some(80.0),
             glint: Some(250.0),
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
@@ -27871,6 +27907,15 @@ mod engine_tests {
         )
         .starts_with("attempt: too dark;"));
         assert!(line(
+            OutcomeKind::Spoof,
+            0.0,
+            &AttemptFacts {
+                rgb_sharpness: Some(35.0),
+                ..frontal
+            }
+        )
+        .starts_with("attempt: soft lighting;"));
+        assert!(line(
             OutcomeKind::Uncertain,
             0.0,
             &AttemptFacts {
@@ -27893,6 +27938,10 @@ mod engine_tests {
             super::attempt_situation_label(AttemptSituation::HighBacklighting),
             "high backlighting"
         );
+        assert_eq!(
+            super::attempt_situation_label(AttemptSituation::SoftLighting),
+            "soft lighting"
+        );
     }
 
     #[test]
@@ -27906,6 +27955,7 @@ mod engine_tests {
             // Below DIM (55.0) and below RGB_BACKLIGHT_FACE_MAX (65.0):
             // HighBacklighting must take precedence over TooDark on Uncertain.
             rgb_face_brightness: 40.0,
+            rgb_sharpness: None,
             glint: Some(250.0),
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
@@ -27994,6 +28044,7 @@ mod engine_tests {
             face_frac: 0.0,
             yaw_asym: 0.10,
             rgb_face_brightness: 0.0,
+            rgb_sharpness: None,
             glint: None,
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
@@ -28016,6 +28067,7 @@ mod engine_tests {
             face_frac: 0.30,
             yaw_asym: 0.52,
             rgb_face_brightness: 120.0,
+            rgb_sharpness: None,
             glint: Some(72.0),
             ir_bright: 140.0,
             persistent_ir_source_overwhelms: false,
@@ -28119,7 +28171,7 @@ mod engine_tests {
             ir_ambient_share: None,
             rgb_frame_mean: 60.0,
             head_yaw_signed: None,
-            rgb_sharpness: None,
+            rgb_sharpness: Some(42.5),
             rgb_contrast: None,
             shipped_ir_fake: None,
             rgb_pad: PadEvidence::NotApplicable,
@@ -28142,10 +28194,216 @@ mod engine_tests {
         assert_eq!(facts.face_frac, 0.22);
         assert_eq!(facts.yaw_asym, 0.42);
         assert_eq!(facts.rgb_face_brightness, 90.0);
+        assert_eq!(facts.rgb_sharpness, Some(42.5));
         assert_eq!(facts.glint, None);
         assert_eq!(facts.ir_bright, 150.0);
         assert!(!facts.persistent_ir_source_overwhelms);
         assert!(facts.high_backlighting);
+
+        let ir_only_facts = AttemptFacts::from_ir_signals(Some(&a.signals));
+        assert!(ir_only_facts.ir_only);
+        assert_eq!(ir_only_facts.rgb_sharpness, None);
+    }
+
+    #[test]
+    fn soft_lighting_precedence_boundaries_and_anti_oracle_contract() {
+        use super::{
+            attempt_situation_label, auth_attempt_situation, AttemptFacts, AttemptSituation,
+            OutcomeKind, SOFT_RGB_SHARPNESS_MAX,
+        };
+
+        let soft = AttemptFacts {
+            ir_only: false,
+            rgb_face: Some((0.5, 0.5)),
+            face_frac: 0.30,
+            yaw_asym: 0.10,
+            rgb_face_brightness: 90.0,
+            rgb_sharpness: Some(SOFT_RGB_SHARPNESS_MAX - 0.01),
+            glint: Some(250.0),
+            ir_bright: 90.0,
+            persistent_ir_source_overwhelms: false,
+            high_backlighting: false,
+        };
+
+        // 0-bit anti-oracle when high_backlighting == false: every non-operational
+        // denial kind produces identical capture-quality coaching on a soft frame.
+        for kind in [
+            OutcomeKind::Uncertain,
+            OutcomeKind::Spoof,
+            OutcomeKind::SpoofNoIrFace,
+            OutcomeKind::BelowThreshold,
+            OutcomeKind::OtherDeny,
+            OutcomeKind::RgbPadPending,
+        ] {
+            assert_eq!(
+                auth_attempt_situation(kind, &soft),
+                AttemptSituation::SoftLighting,
+                "soft frame must classify identically across {kind:?}"
+            );
+        }
+        // GlintBelow also yields to SoftLighting so soft-frame prompts never split on glint.
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    glint: Some(72.0),
+                    ..soft
+                }
+            ),
+            AttemptSituation::SoftLighting
+        );
+        assert_eq!(
+            attempt_situation_label(AttemptSituation::SoftLighting),
+            "soft lighting"
+        );
+
+        // Precedence: operational failures, framing, IR source, and TooDark beat SoftLighting.
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::DeadlineExpired, &soft),
+            AttemptSituation::TimedOut
+        );
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::RuntimeUnavailable, &soft),
+            AttemptSituation::Unavailable
+        );
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::NoFace, &soft),
+            AttemptSituation::NoFace
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    face_frac: 0.08,
+                    ..soft
+                }
+            ),
+            AttemptSituation::TooFar
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    rgb_face: Some((0.85, 0.5)),
+                    ..soft
+                }
+            ),
+            AttemptSituation::OffCenter
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    yaw_asym: 0.52,
+                    ..soft
+                }
+            ),
+            AttemptSituation::LookingAway
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    persistent_ir_source_overwhelms: true,
+                    ..soft
+                }
+            ),
+            AttemptSituation::IrSource
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    rgb_face_brightness: 40.0,
+                    ..soft
+                }
+            ),
+            AttemptSituation::TooDark
+        );
+
+        // HighBacklighting interaction (pre-existing Uncertain-only split):
+        // Uncertain keeps HighBacklighting; all non-Uncertain failures agree on SoftLighting.
+        let backlit_soft = AttemptFacts {
+            rgb_face_brightness: 60.0,
+            high_backlighting: true,
+            rgb_sharpness: Some(35.0),
+            ..soft
+        };
+        assert_eq!(
+            auth_attempt_situation(OutcomeKind::Uncertain, &backlit_soft),
+            AttemptSituation::HighBacklighting
+        );
+        for kind in [
+            OutcomeKind::Spoof,
+            OutcomeKind::SpoofNoIrFace,
+            OutcomeKind::BelowThreshold,
+            OutcomeKind::OtherDeny,
+            OutcomeKind::RgbPadPending,
+        ] {
+            assert_eq!(
+                auth_attempt_situation(kind, &backlit_soft),
+                AttemptSituation::SoftLighting,
+                "non-Uncertain backlit soft frame must agree on SoftLighting for {kind:?}"
+            );
+        }
+
+        // Strict boundary and fail-closed exclusions: at/above threshold, None, non-finite,
+        // IR-only, and missing RGB face must fall through to the underlying outcome.
+        for non_soft_sharpness in [
+            Some(SOFT_RGB_SHARPNESS_MAX),
+            Some(SOFT_RGB_SHARPNESS_MAX + 10.0),
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+        ] {
+            let f = AttemptFacts {
+                rgb_sharpness: non_soft_sharpness,
+                ..soft
+            };
+            assert_eq!(
+                auth_attempt_situation(OutcomeKind::Spoof, &f),
+                AttemptSituation::Spoof,
+                "sharpness={non_soft_sharpness:?} must not trigger SoftLighting"
+            );
+            assert_eq!(
+                auth_attempt_situation(OutcomeKind::BelowThreshold, &f),
+                AttemptSituation::BelowScore,
+                "sharpness={non_soft_sharpness:?} must preserve BelowScore"
+            );
+        }
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::Spoof,
+                &AttemptFacts {
+                    ir_only: true,
+                    ..soft
+                }
+            ),
+            AttemptSituation::Spoof
+        );
+        assert_eq!(
+            auth_attempt_situation(
+                OutcomeKind::BelowThreshold,
+                &AttemptFacts {
+                    rgb_face: None,
+                    ..soft
+                }
+            ),
+            AttemptSituation::BelowScore
+        );
+    }
+
+    #[test]
+    fn format_rgb_brightness_honors_na_rule() {
+        use super::format_rgb_brightness;
+
+        assert_eq!(format_rgb_brightness(Some(87.4)), "87");
+        assert_eq!(format_rgb_brightness(Some(0.0)), "0");
+        assert_eq!(format_rgb_brightness(None), "n/a");
+        assert_eq!(format_rgb_brightness(Some(f32::NAN)), "n/a");
+        assert_eq!(format_rgb_brightness(Some(f32::INFINITY)), "n/a");
+        assert_eq!(format_rgb_brightness(Some(f32::NEG_INFINITY)), "n/a");
     }
 
     #[test]

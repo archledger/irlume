@@ -1240,6 +1240,9 @@ fn negotiate_rgb_geometry(
 
 /// V4L2 privacy-control id (`V4L2_CID_PRIVACY`), a hardware shutter/kill switch.
 pub const V4L2_CID_PRIVACY: u32 = 0x009a_0910;
+/// `V4L2_CID_SHARPNESS`: UVC Processing Unit sharpness control (`V4L2_CID_BASE + 27`).
+/// Strictly read-only diagnostic metadata under `IRLUME_LOG=debug`; never written.
+pub const V4L2_CID_SHARPNESS: u32 = 0x0098_091b;
 /// `V4L2_CID_BACKLIGHT_COMPENSATION`: makes auto-exposure favor the (face)
 /// subject over a bright background, fixing the backlit-window case.
 pub const V4L2_CID_BACKLIGHT_COMPENSATION: u32 = 0x0098_091c;
@@ -41972,12 +41975,18 @@ mod tests {
         let dbglog_guard = log_compact
             .find("if!irlume_common::dbglog::on(){return;}")
             .expect("log_rgb_control_snapshot_with_policy must short-circuit on !dbglog::on()");
+        let lease_guard = log_compact
+            .find("ifcam.lease.require_endpoint(&cam.device).is_err(){return;}")
+            .expect("log_rgb_control_snapshot_with_policy must verify lease before probing");
         let probe_no_blc_pos = log_compact
             .find("probe_rgb_controls_without_blc(&cam.dev)")
             .expect("log_rgb_control_snapshot_with_policy must skip BLC when policy == Keep");
         let probe_pos = log_compact
             .find("probe_rgb_controls(&cam.dev)")
             .expect("log_rgb_control_snapshot_with_policy must probe controls");
+        let sharpness_probe_pos = log_compact
+            .find("probe_rgb_sharpness(&cam.dev)")
+            .expect("log_rgb_control_snapshot_with_policy must probe read-only sharpness under debug logging");
         let format_pos = log_compact
             .find("format_rgb_control_snapshot(&entries)")
             .expect("log_rgb_control_snapshot_with_policy must format snapshot");
@@ -41985,11 +41994,13 @@ mod tests {
             "log_rgb_control_snapshot_with_policy must sanitize cam.device with camera_text",
         );
         assert!(
-            dbglog_guard < probe_no_blc_pos
+            dbglog_guard < lease_guard
+                && lease_guard < probe_no_blc_pos
                 && probe_no_blc_pos < probe_pos
-                && probe_pos < format_pos
+                && probe_pos < sharpness_probe_pos
+                && sharpness_probe_pos < format_pos
                 && format_pos < sanitize_pos,
-            "dbglog::on() gate must run before probing, formatting, and camera_text allocation"
+            "dbglog::on() and lease guards must run before probing (including sharpness), formatting, and camera_text allocation"
         );
 
         let lib = include_str!("lib.rs");

@@ -5685,6 +5685,45 @@ fn pamwrap_usability_situation_prompts_one_action_line() {
     );
 }
 
+/// #1672: a denied verify whose situation is `soft lighting` puts ONE
+/// action-oriented line at the prompt and still cascades to the password.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_soft_lighting_situation_prompts_one_action_line() {
+    let Some(h) = Harness::try_new("situation-soft-lighting") else {
+        return;
+    };
+    h.write_service("irlume-lock", &[h.auth_line("required", "")]);
+    let _server = serve(&h.socket, |req| match req {
+        Request::Authenticate { .. } => Response::AuthResult {
+            granted: false,
+            score: 0.0,
+            live: false,
+            reason: "no match".into(),
+            declined_by_gesture: false,
+            refused_by_policy: false,
+            situation: "soft lighting".into(),
+            cause: None,
+            tier: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+
+    let (ok, out) = h.run("irlume-lock", &["authenticate"], "\n", None);
+    assert!(!ok, "a denial must not authenticate: {out}");
+    assert!(
+        out.contains(
+            "irlume: lighting is too dim or soft; add light on your face or use your password"
+        ),
+        "the soft-lighting wording reached the prompt: {out}"
+    );
+    assert_eq!(
+        out.matches("irlume: ").count(),
+        1,
+        "soft-lighting denial must emit exactly one irlume prompt line: {out}"
+    );
+}
+
 /// The attacker-oracle split of #616 step 3: an attack-shaped situation
 /// names NOTHING at the prompt. No cue name, no action wording, nothing a
 /// presentation attacker could tune against; the numbers live in the
@@ -5721,6 +5760,7 @@ fn pamwrap_attack_situation_stays_silent_at_the_prompt() {
         "come closer",
         "center your face",
         "add light",
+        "lighting is too dim or soft",
     ] {
         assert!(
             !out.contains(absent),

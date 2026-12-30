@@ -1557,6 +1557,9 @@ fn situation_prompt(situation: &str) -> Option<&'static str> {
         "off-center" => Some("center your face in the frame"),
         "looking away" => Some("look directly at the camera"),
         "too dark" => Some("it is too dark to see your face; add light"),
+        "soft lighting" => {
+            Some("lighting is too dim or soft; add light on your face or use your password")
+        }
         "high backlighting" => Some("too much backlight"),
         "IR source" => {
             Some("an IR-bright source is overwhelming the camera; reposition or use your password")
@@ -2998,6 +3001,10 @@ mod tests {
             Some("it is too dark to see your face; add light")
         );
         assert_eq!(
+            situation_prompt("soft lighting"),
+            Some("lighting is too dim or soft; add light on your face or use your password")
+        );
+        assert_eq!(
             situation_prompt("high backlighting"),
             Some("too much backlight")
         );
@@ -3050,6 +3057,7 @@ mod tests {
             "off-center",
             "looking away",
             "too dark",
+            "soft lighting",
             "high backlighting",
             "IR source",
         ] {

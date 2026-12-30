@@ -160,7 +160,7 @@ Operational details:
 ```text
 irlume[debug]: assess: rgb 1280x720 in 412ms, faces=1 top-det=0.93
 irlume[debug]: assess: ir 640x360 in 388ms, faces=1 top-det=0.91
-irlume[debug]: liveness(cross-spectrum): Live (...); ir_bright=142 ir_center_edge_ratio=1.31 glint=0.42 ambient=41 yaw_asym=0.08 pitch=0.51
+irlume[debug]: liveness(cross-spectrum): Live (...); ir_bright=142 rgb_bright=142 ir_center_edge_ratio=1.31 glint=0.42 ambient=41 yaw_asym=0.08 pitch=0.51
 irlume[debug]: gate(per-user IR center/edge floor): live 1.31 vs floor 1.12
 irlume[debug]: match(rgb): best 0.912 vs thr 0.574 (3 scans, best profile 'Face Profile 1')
 irlume[debug]: verify 'x' total 1843ms
@@ -169,7 +169,7 @@ irlume[debug]: verify 'x' total 1843ms
 - Dim/dark routes add `match(fusion)`, `match(ir-fallback)`, `liveness(ir-only/dark)`, and `match(ir/dark)`.
 - Set `IRLUME_SEQUENTIAL_CAPTURE=1` on `irlumed` to force RGB-then-IR capture order while isolating a camera issue regardless of stored capture qualification.
 - Presence grace retries (`grace:` lines) run up to 15 s for login/lock and 10 s for short privileged services (promoted to 15 s when `privileged_grouped_pad_evidence` runs grouped or concurrent PAD). Override with `IRLUME_GRACE_MS` or `grace_ms` in `/etc/irlume/settings.conf` (`IRLUME_GRACE_MS` > `settings.conf` `grace_ms` > defaults; `0` to `60000` ms, where `0` is one-shot and also disables the first-frame startup watchdog; out-of-range or unparseable values fall back to built-in per-service defaults). Only presence-class issues retry; hard spoof and below-threshold rejections settle immediately.
-- Grouped expiry or incomplete RGB PAD vote expiry reports `timed out` ("authentication timed out; use your password") while retaining measurements on the debug `attempt:` line. Missing/failed required PAD evidence or unmeasurable IR exposure reports `unavailable` ("face authentication unavailable; use your password"). Both count as terminal refusals.
+- Grouped expiry or incomplete RGB PAD vote expiry reports `timed out` ("authentication timed out; use your password") while retaining measurements on the debug `attempt:` line. Missing/failed required PAD evidence or unmeasurable IR exposure reports `unavailable` ("face authentication unavailable; use your password"). Failed RGB+IR or RGB-only frames softened by dim-room ISP denoising (`sharp < 50`, when not already an operational/framing failure, `IR source`, `high backlighting` on `Uncertain`, or `too dark`) report `soft lighting` ("lighting is too dim or soft; add light on your face or use your password") without disclosing PAD or match outcomes. Grouped expiry and unavailable outcomes count as terminal refusals.
 
 ## Exercising PAM locally (`pamtester`)
 

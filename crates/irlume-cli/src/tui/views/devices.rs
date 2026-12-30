@@ -669,13 +669,13 @@ impl App {
             let noun = if inventory.is_some_and(|inv| !inv.candidates.is_empty()) {
                 "candidates"
             } else if !wrapped_mipi.is_empty() {
-                "advisories"
+                "advisory lines"
             } else {
                 "lines"
             };
             format!("Cameras  ({noun} {first}-{last} of {total_ro} · ↑↓ scroll)")
         } else if pairs.is_empty() {
-            "Cameras  (r refresh · d diagnostics · o controls)".to_string()
+            "Cameras".to_string()
         } else {
             "Cameras  (● active · ↑↓ select · Enter details · u use · a add)".to_string()
         };

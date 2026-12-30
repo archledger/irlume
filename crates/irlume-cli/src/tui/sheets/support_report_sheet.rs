@@ -100,17 +100,20 @@ impl SupportReportSheet {
                 let warning = outcome.durability_warning.clone();
                 self.state = SupportReportState::Ready(outcome);
                 self.rx = None;
+                self.feedback = None;
                 Some(Ok((notice, warning)))
             }
             Ok(Err(err)) => {
                 self.state = SupportReportState::Failed(err.clone());
                 self.rx = None;
+                self.feedback = None;
                 Some(Err(err))
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 let msg = "Support report worker ended unexpectedly.".to_string();
                 self.state = SupportReportState::Failed(msg.clone());
                 self.rx = None;
+                self.feedback = None;
                 Some(Err(msg))
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -118,14 +121,18 @@ impl SupportReportSheet {
     }
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
+        let prev = self.scroll;
         let max = self.max_scroll.get();
-        let cur = self.scroll.min(max);
+        let cur = prev.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
             self.scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
             self.scroll = cur.saturating_add(step).min(max);
+        }
+        if self.scroll != prev {
+            self.feedback = None;
         }
     }
 }

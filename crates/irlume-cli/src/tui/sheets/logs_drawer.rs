@@ -73,17 +73,21 @@ impl LogLevelFilter {
 pub(in crate::tui) const MAX_LOG_LINE_BYTES: usize = 4096;
 
 /// Maximum raw JSON object byte length read from `journalctl -o json` before
-/// dropping the oversized record, large enough for full structured systemd metadata.
-const MAX_RAW_JSON_BYTES: usize = 16384;
+/// draining the remainder of the line, large enough for full structured systemd
+/// metadata and multi-kilobyte `MESSAGE` payloads while bounding memory strictly.
+pub(in crate::tui) const MAX_RAW_JSON_BYTES: usize = 65536;
 
 /// Arguments passed to `journalctl` for the in-TUI Authentication Logs drawer.
-/// Uses the shared `crate::logs::PATTERN` upstream so helper-unit records
-/// (such as `irlume: another irlume PAM operation` from `irlume-reconcile.service`
-/// and `irlume-lightdm-*` units) reach Rust's stricter `is_relevant_journal_record`
-/// filter, while `--output-fields` trims unrelated metadata before JSON parsing.
+/// Uses `--all` so systemd emits `> 4096`-byte `MESSAGE` payloads instead of
+/// `null`, uses the shared `crate::logs::PATTERN` upstream so helper-unit
+/// records (such as `irlume: another irlume PAM operation` from
+/// `irlume-reconcile.service` and `irlume-lightdm-*` units) reach Rust's
+/// stricter `is_relevant_journal_record` filter, and uses `--output-fields` to
+/// trim unrelated metadata before JSON parsing.
 pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
     vec![
         "--no-pager",
+        "--all",
         "-b",
         "-f",
         "-n",
@@ -568,13 +572,23 @@ pub(in crate::tui) fn is_relevant_journal_record(
     message_mentions_irlume_component(message)
 }
 
+fn parse_priority_str(s: &str) -> Option<LogLevel> {
+    let num = s.trim().parse::<u8>().ok()?;
+    match num {
+        0..=3 => Some(LogLevel::Err),
+        4 => Some(LogLevel::Warn),
+        5..=7 => Some(LogLevel::Info),
+        _ => None,
+    }
+}
+
 /// Map a syslog/systemd numeric `PRIORITY` (`0..=7`) to [`LogLevel`]:
 /// `0..=3` (emerg..err) -> `Err`, `4` (warning) -> `Warn`, `5..=7` (notice..debug) -> `Info`.
 pub(in crate::tui) fn level_from_journal_priority(
     priority: &serde_json::Value,
 ) -> Option<LogLevel> {
     let num = if let Some(s) = priority.as_str() {
-        s.trim().parse::<u8>().ok()?
+        return parse_priority_str(s);
     } else {
         u8::try_from(priority.as_u64()?).ok()?
     };
@@ -644,6 +658,227 @@ fn truncate_log_text(mut text: String) -> String {
     text
 }
 
+/// Bounded single-pass cursor over a truncated `journalctl -o json` object
+/// prefix so multi-kilobyte records exceeding `MAX_RAW_JSON_BYTES` still retain
+/// relevant `MESSAGE` prefixes and real `PRIORITY` without OOM or raw metadata
+/// leakage.
+struct TruncJsonCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TruncJsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn bytes(&self) -> &'a [u8] {
+        self.src.as_bytes()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_hex4(&mut self) -> Option<u16> {
+        let slice = self.src.get(self.pos..self.pos + 4)?;
+        let val = u16::from_str_radix(slice, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    /// Parse a JSON string starting at `"`, storing up to `max_out` bytes.
+    /// Returns `(decoded, closed, capped)`.
+    fn read_string(&mut self, max_out: usize) -> Option<(String, bool, bool)> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut capped = false;
+        while self.pos < self.src.len() {
+            let b = self.bytes()[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some((out, true, capped));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return Some((out, false, capped));
+                };
+                self.pos += 1;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let Some(code) = self.read_hex4() else {
+                            return Some((out, false, capped));
+                        };
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.src[self.pos..].starts_with("\\u") {
+                                self.pos += 2;
+                                let Some(low) = self.read_hex4() else {
+                                    return Some((out, false, capped));
+                                };
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + (((u32::from(code) - 0xD800) << 10)
+                                            | (u32::from(low) - 0xDC00));
+                                    char::from_u32(cp).unwrap_or('\u{FFFD}')
+                                } else {
+                                    '\u{FFFD}'
+                                }
+                            } else {
+                                '\u{FFFD}'
+                            }
+                        } else {
+                            char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}')
+                        }
+                    }
+                    _ => '\u{FFFD}',
+                };
+                if out.len().saturating_add(ch.len_utf8()) <= max_out {
+                    out.push(ch);
+                } else {
+                    capped = true;
+                }
+                continue;
+            }
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
+            self.pos += ch.len_utf8();
+            if out.len().saturating_add(ch.len_utf8()) <= max_out {
+                out.push(ch);
+            } else {
+                capped = true;
+            }
+        }
+        Some((out, false, capped))
+    }
+
+    fn skip_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while self.pos < self.src.len() {
+            let b = self.bytes()[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return true;
+            }
+            if b == b'\\' {
+                if self.pos >= self.src.len() {
+                    return false;
+                }
+                self.pos += 1;
+            }
+        }
+        false
+    }
+
+    /// Parse a JSON byte array (`[72, 101, ...]`) used by `journalctl -o json`
+    /// for non-UTF-8 `MESSAGE` fields, keeping up to `max_out` bytes.
+    fn read_byte_array(&mut self, max_out: usize) -> Option<(String, bool, bool)> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut capped = false;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None => return Some((String::from_utf8_lossy(&buf).into_owned(), false, capped)),
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some((String::from_utf8_lossy(&buf).into_owned(), true, capped));
+                }
+                Some(b'0'..=b'9') => {
+                    let start = self.pos;
+                    while let Some(b'0'..=b'9') = self.peek() {
+                        self.pos += 1;
+                    }
+                    let token = &self.src[start..self.pos];
+                    self.skip_ws();
+                    let next = self.peek();
+                    if matches!(next, Some(b',' | b']')) {
+                        if let Ok(byte) = token.parse::<u8>() {
+                            if buf.len() < max_out {
+                                buf.push(byte);
+                            } else {
+                                capped = true;
+                            }
+                        }
+                        if next == Some(b',') {
+                            self.pos += 1;
+                        }
+                    } else {
+                        return Some((String::from_utf8_lossy(&buf).into_owned(), false, capped));
+                    }
+                }
+                Some(_) => {
+                    return Some((String::from_utf8_lossy(&buf).into_owned(), false, capped))
+                }
+            }
+        }
+    }
+
+    fn skip_nested(&mut self, open: u8, close: u8) -> bool {
+        if self.peek() != Some(open) {
+            return false;
+        }
+        let mut depth = 0usize;
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                if !self.skip_string() {
+                    return false;
+                }
+                continue;
+            }
+            self.pos += 1;
+            if b == open {
+                depth += 1;
+            } else if b == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn read_scalar(&mut self) -> (&'a str, bool) {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                return (&self.src[start..self.pos], true);
+            }
+            self.pos += 1;
+        }
+        (&self.src[start..self.pos], false)
+    }
+}
+
 impl LogEntry {
     /// Parse a plain-text log line, applying printable, BiDi, and biometric
     /// redaction and falling back to keyword-based level classification.
@@ -665,23 +900,22 @@ impl LogEntry {
         Self::parse_journal_value(&obj)
     }
 
-    fn parse_journal_value(obj: &serde_json::Value) -> Option<Self> {
-        let map = obj.as_object()?;
-        let message = map.get("MESSAGE").and_then(json_field_text)?;
-        let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
-        let target_unit = map.get("UNIT").and_then(|v| v.as_str());
-        let ident = map
-            .get("SYSLOG_IDENTIFIER")
-            .and_then(|v| v.as_str())
-            .or(unit);
-        if !is_relevant_journal_record(unit, target_unit, ident, &message) {
+    #[allow(clippy::too_many_arguments)]
+    fn build_journal_entry(
+        unit: Option<&str>,
+        target_unit: Option<&str>,
+        ident: Option<&str>,
+        pid: Option<&str>,
+        realtime_ts: Option<&str>,
+        priority: Option<LogLevel>,
+        message: &str,
+        force_truncated: bool,
+    ) -> Option<Self> {
+        let ident = ident.or(unit);
+        if !is_relevant_journal_record(unit, target_unit, ident, message) {
             return None;
         }
-        let pid = map.get("_PID").and_then(|v| v.as_str());
-        let ts = map
-            .get("__REALTIME_TIMESTAMP")
-            .and_then(|v| v.as_str())
-            .and_then(format_journal_utc_hms);
+        let ts = realtime_ts.and_then(format_journal_utc_hms);
         let mut formatted = String::new();
         if let Some(ts) = ts {
             formatted.push_str(&ts);
@@ -696,26 +930,199 @@ impl LogEntry {
             }
             formatted.push_str(": ");
         }
-        formatted.push_str(&message);
-        let clean = truncate_log_text(redact_biometric_measurements(&strip_bidi_controls(
+        formatted.push_str(message);
+        let mut clean = truncate_log_text(redact_biometric_measurements(&strip_bidi_controls(
             &printable(&formatted),
         )));
-        let level = map
-            .get("PRIORITY")
-            .and_then(level_from_journal_priority)
-            .unwrap_or_else(|| infer_level_from_text(&clean));
+        if force_truncated && !clean.ends_with("… (truncated)") {
+            clean.push_str("… (truncated)");
+        }
+        let level = priority.unwrap_or_else(|| infer_level_from_text(&clean));
         Some(Self { text: clean, level })
     }
 
+    fn parse_journal_value(obj: &serde_json::Value) -> Option<Self> {
+        let map = obj.as_object()?;
+        let message = map.get("MESSAGE").and_then(json_field_text)?;
+        let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
+        let target_unit = map.get("UNIT").and_then(|v| v.as_str());
+        let ident = map.get("SYSLOG_IDENTIFIER").and_then(|v| v.as_str());
+        let pid = map.get("_PID").and_then(|v| v.as_str());
+        let realtime_ts = map.get("__REALTIME_TIMESTAMP").and_then(|v| v.as_str());
+        let priority = map.get("PRIORITY").and_then(level_from_journal_priority);
+        Self::build_journal_entry(
+            unit,
+            target_unit,
+            ident,
+            pid,
+            realtime_ts,
+            priority,
+            &message,
+            false,
+        )
+    }
+
+    /// Recover a bounded, filtered entry from an oversized `journalctl -o json`
+    /// record truncated at `MAX_RAW_JSON_BYTES`, preserving real `PRIORITY` and
+    /// relevance filtering while never dumping raw JSON metadata.
+    fn parse_truncated_journal_json(raw: &str) -> Option<Self> {
+        const META_CAP: usize = 256;
+        const MSG_CAP: usize = MAX_LOG_LINE_BYTES + 512;
+
+        let prefix = raw.strip_suffix("… (truncated)")?;
+        let mut cur = TruncJsonCursor::new(prefix);
+        cur.skip_ws();
+        if cur.peek() != Some(b'{') {
+            return None;
+        }
+        cur.pos += 1;
+
+        let mut unit: Option<String> = None;
+        let mut target_unit: Option<String> = None;
+        let mut ident: Option<String> = None;
+        let mut pid: Option<String> = None;
+        let mut realtime_ts: Option<String> = None;
+        let mut priority: Option<LogLevel> = None;
+        let mut message: Option<String> = None;
+        let mut message_truncated = false;
+
+        loop {
+            cur.skip_ws();
+            if cur.peek() != Some(b'"') {
+                break;
+            }
+            let Some((key, key_closed, key_capped)) = cur.read_string(META_CAP) else {
+                break;
+            };
+            if !key_closed || key_capped {
+                break;
+            }
+            cur.skip_ws();
+            if cur.peek() != Some(b':') {
+                break;
+            }
+            cur.pos += 1;
+            cur.skip_ws();
+
+            let completed = match (key.as_str(), cur.peek()) {
+                ("MESSAGE", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(MSG_CAP) else {
+                        break;
+                    };
+                    message = Some(val);
+                    message_truncated = !closed || capped;
+                    closed
+                }
+                ("MESSAGE", Some(b'[')) => {
+                    let Some((val, closed, capped)) = cur.read_byte_array(MSG_CAP) else {
+                        break;
+                    };
+                    message = Some(val);
+                    message_truncated = !closed || capped;
+                    closed
+                }
+                ("_SYSTEMD_UNIT", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        unit = Some(val);
+                    }
+                    closed
+                }
+                ("UNIT", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        target_unit = Some(val);
+                    }
+                    closed
+                }
+                ("SYSLOG_IDENTIFIER", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        ident = Some(val);
+                    }
+                    closed
+                }
+                ("_PID", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        pid = Some(val);
+                    }
+                    closed
+                }
+                ("__REALTIME_TIMESTAMP", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        realtime_ts = Some(val);
+                    }
+                    closed
+                }
+                ("PRIORITY", Some(b'"')) => {
+                    let Some((val, closed, capped)) = cur.read_string(META_CAP) else {
+                        break;
+                    };
+                    if closed && !capped {
+                        priority = parse_priority_str(&val);
+                    }
+                    closed
+                }
+                ("PRIORITY", Some(b'0'..=b'9')) => {
+                    let (tok, closed) = cur.read_scalar();
+                    if closed {
+                        priority = parse_priority_str(tok);
+                    }
+                    closed
+                }
+                (_, Some(b'"')) => cur.skip_string(),
+                (_, Some(b'[')) => cur.skip_nested(b'[', b']'),
+                (_, Some(b'{')) => cur.skip_nested(b'{', b'}'),
+                (_, Some(_)) => cur.read_scalar().1,
+                (_, None) => false,
+            };
+            if !completed {
+                break;
+            }
+            cur.skip_ws();
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let message = message?;
+        Self::build_journal_entry(
+            unit.as_deref(),
+            target_unit.as_deref(),
+            ident.as_deref(),
+            pid.as_deref(),
+            realtime_ts.as_deref(),
+            priority,
+            &message,
+            message_truncated,
+        )
+    }
+
     /// Parse one streamed line from `journalctl`: structured JSON lines use
-    /// real `PRIORITY` and unit/identifier filtering; oversized or malformed
-    /// JSON objects are dropped rather than dumping raw systemd metadata.
+    /// real `PRIORITY` and unit/identifier filtering; oversized truncated JSON
+    /// records recover their bounded `MESSAGE` prefix when relevant and drop
+    /// unrelated or malformed JSON objects rather than dumping raw metadata.
     pub(in crate::tui) fn parse_stream_line(raw: &str) -> Option<Self> {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('{') {
-            return serde_json::from_str::<serde_json::Value>(trimmed)
-                .ok()
-                .and_then(|obj| Self::parse_journal_value(&obj));
+            if let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                return Self::parse_journal_value(&obj);
+            }
+            return Self::parse_truncated_journal_json(trimmed);
         }
         Some(Self::parse(raw))
     }
@@ -1043,6 +1450,9 @@ impl LogsDrawer {
     }
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
+        let prev_scroll = self.scroll;
+        let prev_selected = self.selected;
+        let prev_following = self.following;
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
@@ -1062,6 +1472,12 @@ impl LogsDrawer {
             self.selected = (self.scroll + h)
                 .saturating_sub(1)
                 .min(len.saturating_sub(1));
+        }
+        if self.scroll != prev_scroll
+            || self.selected != prev_selected
+            || self.following != prev_following
+        {
+            self.feedback = None;
         }
     }
 

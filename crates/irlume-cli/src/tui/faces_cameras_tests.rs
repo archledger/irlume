@@ -2827,6 +2827,17 @@ fn pr4_review_cameras_mipi_advisory_overflow_uses_advisories_header_noun() {
     app.freshness
         .observation_mut(Source::Cameras)
         .record(true, now);
+    // 1. Non-overflowing empty Cameras header must stay key-free ("Cameras", no inline key prose).
+    app.probes.mipi_advisories.clear();
+    app.recompute_visible();
+    app.enter_screen(SC_CAMERAS);
+    let empty_frame = draw_text_at(&app, 80, 24);
+    assert!(
+        !empty_frame.contains("r refresh · d diagnostics · o controls"),
+        "empty Cameras header must stay key-free:\n{empty_frame}"
+    );
+
+    // 2. Overflowing wrapped MIPI advisories label the row-based viewport as "advisory lines".
     app.probes.mipi_advisories = (0..6)
         .map(|i| {
             format!(
@@ -2834,13 +2845,10 @@ fn pr4_review_cameras_mipi_advisory_overflow_uses_advisories_header_noun() {
             )
         })
         .collect();
-    app.recompute_visible();
-    app.enter_screen(SC_CAMERAS);
-
     let frame = draw_text_at(&app, 80, 24);
     assert!(
-        frame.contains("advisories 1-"),
-        "overflowing MIPI advisories header must say 'advisories', not 'candidates':\n{frame}"
+        frame.contains("advisory lines 1-"),
+        "overflowing MIPI advisories header must say 'advisory lines', not 'candidates':\n{frame}"
     );
     assert!(
         !frame.contains("candidates 1-"),

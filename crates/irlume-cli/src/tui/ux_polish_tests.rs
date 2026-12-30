@@ -315,7 +315,27 @@ fn login_and_apps_folds_absent_greeters_into_one_summary_line() {
 #[test]
 fn cameras_header_fits_without_silent_clipping() {
     for width in [80u16, 100u16] {
+        // Without classified pairs, the empty Cameras header stays key-free.
+        let mut empty_app = visual_fixture(SC_CAMERAS);
+        empty_app.recompute_visible();
+        let mut empty_term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        empty_term.draw(|f| empty_app.draw(f)).unwrap();
+        let empty_text = rendered(&empty_term);
+        assert!(
+            empty_text.lines().any(|line| line.contains("  Cameras  ")),
+            "missing key-free Cameras header at {width}:\n{empty_text}"
+        );
+        assert!(
+            !empty_text.contains("r refresh · d diagnostics · o controls"),
+            "empty Cameras header must not duplicate inline shortcuts at {width}:\n{empty_text}"
+        );
+
+        // With classified pairs, the parenthesized legend fits or clips with ellipsis.
         let mut app = visual_fixture(SC_CAMERAS);
+        app.pairs = vec![live_test_pair()];
+        app.pairs_known = true;
+        app.classified_epoch = app.camera_epoch.clone();
+        app.roles_epoch = app.camera_epoch.clone();
         app.recompute_visible();
         let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();

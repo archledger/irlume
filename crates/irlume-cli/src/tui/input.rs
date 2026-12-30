@@ -3938,6 +3938,7 @@ impl App {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
                     let prev = sheet.selected;
                     let next = pos.min(max);
+                    sheet.feedback = None;
                     sheet.scroll.set(next);
                     sheet.selected = next;
                     sheet.clamp_selection();
@@ -3948,6 +3949,7 @@ impl App {
             }
             ScrollbarKind::DoctorDetail => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.feedback = None;
                     sheet.detail_scroll = u16::try_from(pos)
                         .unwrap_or(u16::MAX)
                         .min(sheet.detail_max_scroll.get());
@@ -3962,6 +3964,7 @@ impl App {
             }
             ScrollbarKind::SupportReportSheet => {
                 if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.feedback = None;
                     sheet.scroll = u16::try_from(pos)
                         .unwrap_or(u16::MAX)
                         .min(sheet.max_scroll.get());
@@ -3969,6 +3972,7 @@ impl App {
             }
             ScrollbarKind::LogsDrawer => {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
+                    drawer.feedback = None;
                     drawer.following = pos >= max;
                     drawer.scroll = pos.min(max);
                     drawer.selected = drawer.scroll;
@@ -4621,6 +4625,7 @@ impl App {
                     if top == TopLayer::SupportReportSheet =>
                 {
                     if let Some(sheet) = self.support_report_sheet.as_mut() {
+                        sheet.feedback = None;
                         sheet.scroll = pos.min(sheet.max_scroll.get());
                     }
                 }

@@ -3224,11 +3224,13 @@ fn pr4_logs_drawer_journal_priority_and_unit_filtering() {
         redacted.text
     );
 
-    // 7. journalctl_drawer_args() passes the broad upstream crate::logs::PATTERN so
+    // 7. journalctl_drawer_args() passes `--all` (so >4 KiB MESSAGE fields are
+    //    not replaced with null) and the broad upstream crate::logs::PATTERN so
     //    helper-unit messages like `irlume: another irlume PAM operation` from
     //    `irlume-reconcile.service` and all four `irlume-lightdm-*` units reach
     //    Rust's stricter `is_relevant_journal_record` filter.
     let argv = super::sheets::logs_drawer::journalctl_drawer_args();
+    assert!(argv.contains(&"--all"), "{argv:?}");
     assert!(argv.contains(&"-o") && argv.contains(&"json"), "{argv:?}");
     let grep_pos = argv
         .iter()
@@ -3261,20 +3263,59 @@ fn pr4_logs_drawer_journal_priority_and_unit_filtering() {
         );
     }
 
-    // 8. Oversized (>16 KiB) JSON journal line truncated by read_bounded_line must NOT
-    //    fall through to plain-text parsing and dump raw systemd metadata like __CURSOR/_MACHINE_ID.
-    let huge_padding = "x".repeat(20_000);
-    let oversized_json = format!(
+    // 8. Multi-kilobyte (>4 KiB and >16 KiB) relevant MESSAGE records are
+    //    retained, redacted, and truncated at MAX_LOG_LINE_BYTES instead of dropped.
+    let raw_cap = super::sheets::logs_drawer::MAX_RAW_JSON_BYTES;
+    let mid_padding = "a".repeat(20_000);
+    let large_irlume_json = format!(
+        r#"{{"__REALTIME_TIMESTAMP":"1767096007000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlumed","_SYSTEMD_UNIT":"irlumed.service","MESSAGE":"score=0.987 {mid_padding}"}}"#
+    );
+    let mut mid_reader = std::io::Cursor::new(format!("{large_irlume_json}\n"));
+    let mid_bounded = super::sheets::logs_drawer::read_bounded_line(&mut mid_reader, raw_cap)
+        .unwrap()
+        .expect("20 KiB line read");
+    let parsed_mid = LogEntry::parse_stream_line(mid_bounded.trim_end_matches(['\r', '\n']))
+        .expect("20 KiB irlumed JSON record must be retained and truncated");
+    assert_eq!(parsed_mid.level, LogLevel::Info);
+    assert!(parsed_mid.text.ends_with("… (truncated)"));
+    assert!(
+        !parsed_mid.text.contains("0.987"),
+        "biometric scores in >16 KiB records must stay redacted"
+    );
+
+    // 9. Truly huge (>64 KiB) relevant JSON line truncated by read_bounded_line
+    //    still retains its bounded MESSAGE prefix and real PRIORITY without
+    //    leaking raw JSON metadata (__CURSOR/_MACHINE_ID).
+    let huge_padding = "x".repeat(80_000);
+    let huge_irlume_json = format!(
+        r#"{{"__CURSOR":"s=secretcursor","_MACHINE_ID":"deadbeef12345678","__REALTIME_TIMESTAMP":"1767096008000000","PRIORITY":"4","SYSLOG_IDENTIFIER":"irlumed","_SYSTEMD_UNIT":"irlumed.service","MESSAGE":"score=0.876 huge diagnostic detail {huge_padding}"}}"#
+    );
+    let mut huge_reader = std::io::Cursor::new(format!("{huge_irlume_json}\n"));
+    let huge_bounded = super::sheets::logs_drawer::read_bounded_line(&mut huge_reader, raw_cap)
+        .unwrap()
+        .expect("80 KiB irlumed bounded read");
+    let parsed_huge = LogEntry::parse_stream_line(huge_bounded.trim_end_matches(['\r', '\n']))
+        .expect("oversized relevant irlumed JSON line must recover bounded MESSAGE prefix");
+    assert_eq!(parsed_huge.level, LogLevel::Warn);
+    assert!(parsed_huge.text.contains("huge diagnostic detail"));
+    assert!(parsed_huge.text.ends_with("… (truncated)"));
+    assert!(!parsed_huge.text.contains("0.876"));
+    assert!(!parsed_huge.text.contains("__CURSOR"));
+    assert!(!parsed_huge.text.contains("_MACHINE_ID"));
+
+    // 10. Oversized (>64 KiB) unrelated runuser JSON line truncated by
+    //     read_bounded_line must still be dropped, never dumped as raw metadata.
+    let oversized_noise = format!(
         r#"{{"__CURSOR":"s=secretcursor","_MACHINE_ID":"deadbeef12345678","PRIORITY":"6","SYSLOG_IDENTIFIER":"runuser","MESSAGE":"{huge_padding}"}}"#
     );
-    let mut reader = std::io::Cursor::new(format!("{oversized_json}\n"));
-    let bounded = super::sheets::logs_drawer::read_bounded_line(&mut reader, 16_384)
+    let mut reader = std::io::Cursor::new(format!("{oversized_noise}\n"));
+    let bounded = super::sheets::logs_drawer::read_bounded_line(&mut reader, raw_cap)
         .unwrap()
         .expect("bounded line read");
     let parsed_oversized = LogEntry::parse_stream_line(bounded.trim_end_matches(['\r', '\n']));
     assert!(
         parsed_oversized.is_none(),
-        "truncated oversized JSON journal line must be dropped, never dumped as raw metadata: {parsed_oversized:?}"
+        "truncated oversized unrelated JSON journal line must be dropped, never dumped as raw metadata: {parsed_oversized:?}"
     );
 }
 
@@ -3405,5 +3446,259 @@ fn pr4_review_palette_enter_never_executes_vanished_fallback_and_sheet_clicks_cl
     assert!(
         sheet_app.logs_drawer.as_ref().unwrap().feedback.is_none(),
         "clicking Logs row must clear stale feedback"
+    );
+}
+
+#[test]
+fn pr4_sheet_scroll_feedback_palette_notice_row_and_support_poll_clear() {
+    use crate::doctor_report::{Check as DoctorCheck, State as DoctorState};
+    use sheets::doctor_sheet::DoctorCheckRow;
+    use sheets::support_report_sheet::SupportReportOutcome;
+    use std::sync::mpsc;
+
+    let _guard = dead_socket();
+    let area = Rect::new(0, 0, 100, 28);
+
+    // 1. Command Palette vanished_notice gets its own dedicated row in the preview
+    //    footer so the notice and the selected item's preview never collide/clip.
+    let mut pal_app = camera_controls_app();
+    pal_app.screen = SC_PROFILES;
+    pal_app.toggle_command_palette();
+    let cam_idx = pal_app
+        .palette_entries("")
+        .iter()
+        .position(|(_, _, a)| matches!(a, PaletteAction::InspectV4l2))
+        .expect("InspectV4l2 in catalog");
+    for _ in 0..cam_idx {
+        pal_app.on_key(KeyCode::Down);
+    }
+    pal_app.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    pal_app.reported_caps = pal_app.caps;
+    pal_app.recompute_visible();
+    pal_app.on_key(KeyCode::Enter);
+    let pal_frame = draw_text_at(&pal_app, 100, 30);
+    let notice_line = pal_frame
+        .lines()
+        .find(|l| l.contains("Previous command unavailable; press Enter again to run nearest match."))
+        .expect("full vanished_notice must appear on its own dedicated row");
+    assert!(
+        !notice_line.contains("Open ") && !notice_line.contains("Run "),
+        "vanished_notice row must stay separated from item preview text: {notice_line}"
+    );
+    drain_loads(&mut pal_app);
+    wait_live_done(&mut pal_app);
+
+    // 2. SupportReportSheet::poll() clears stale "still generating" feedback on Ready/Failed/Disconnected.
+    let mut sr_app = test_app();
+    sr_app.advanced = true;
+    let (tx, rx) = mpsc::channel();
+    sr_app.support_report_sheet = Some(SupportReportSheet::from_in_flight(rx, sr_app.now()));
+    sr_app.on_key(KeyCode::Char('y'));
+    let gen_frame = draw_text_at(&sr_app, area.width, area.height);
+    assert!(
+        gen_frame.contains("Report is still generating"),
+        "y while generating must show inline generating warning:\n{gen_frame}"
+    );
+    tx.send(Ok(SupportReportOutcome {
+        display_path: "~/irlume-support-ready.txt".into(),
+        copy_path: Some("/tmp/irlume-support-ready.txt".into()),
+        notice: "Support report written".into(),
+        after_report: String::new(),
+        durability_warning: None,
+        preview_lines: (0..40).map(|i| format!("preview line {i}")).collect(),
+    }))
+    .unwrap();
+    let _ = sr_app.support_report_sheet.as_mut().unwrap().poll();
+    assert!(
+        sr_app.support_report_sheet.as_ref().unwrap().feedback.is_none(),
+        "poll() transitioning Generating -> Ready must clear stale generating feedback"
+    );
+    let ready_frame = draw_text_at(&sr_app, area.width, area.height);
+    assert!(
+        !ready_frame.contains("Report is still generating"),
+        "stale generating warning must vanish after Ready transition:\n{ready_frame}"
+    );
+    // Also verify Failed and Disconnected transitions clear stale generating feedback.
+    let (tx_err, rx_err) = mpsc::channel();
+    let mut err_sheet = SupportReportSheet::from_in_flight(rx_err, sr_app.now());
+    err_sheet.feedback = Some(("Report is still generating; wait before copying path".into(), true));
+    tx_err.send(Err("disk full".into())).unwrap();
+    let _ = err_sheet.poll();
+    assert!(
+        err_sheet.feedback.is_none(),
+        "poll() transitioning Generating -> Failed must clear stale feedback"
+    );
+    let (tx_drop, rx_drop) = mpsc::channel::<Result<SupportReportOutcome, String>>();
+    let mut drop_sheet = SupportReportSheet::from_in_flight(rx_drop, sr_app.now());
+    drop_sheet.feedback = Some(("Report is still generating; wait before copying path".into(), true));
+    drop(tx_drop);
+    let _ = drop_sheet.poll();
+    assert!(
+        drop_sheet.feedback.is_none(),
+        "poll() transitioning Generating -> Disconnected must clear stale feedback"
+    );
+
+    // Wheel scroll and scrollbar click/drag clear stale feedback on SupportReportSheet.
+    sr_app.support_report_sheet.as_mut().unwrap().feedback = Some(("stale sr".into(), false));
+    let sr_rect = sr_app.overlay_rect.get().expect("SupportReportSheet rect");
+    sr_app.on_scroll(sr_rect.x + 4, sr_rect.y + 4, area, 1);
+    assert!(
+        sr_app.support_report_sheet.as_ref().unwrap().feedback.is_none(),
+        "wheel scroll on SupportReportSheet must clear stale feedback"
+    );
+    sr_app.support_report_sheet.as_mut().unwrap().feedback = Some(("stale sr click".into(), false));
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let sr_sb = target_rect(&sr_app, |c| {
+        matches!(c, Click::ScrollSupportReportSheet(p) if p > 0)
+    })
+    .expect("SupportReportSheet scrollbar hitbox");
+    sr_app.on_click(sr_sb.x, sr_sb.y, area);
+    assert!(
+        sr_app.support_report_sheet.as_ref().unwrap().feedback.is_none(),
+        "Click::ScrollSupportReportSheet must clear stale feedback"
+    );
+    sr_app.support_report_sheet.as_mut().unwrap().feedback = Some(("stale sr drag".into(), false));
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let sr_drag_track = sr_app
+        .drag_regions
+        .borrow()
+        .iter()
+        .find_map(|(_, t)| match *t {
+            DragTarget::ModalScrollbar {
+                kind: ScrollbarKind::SupportReportSheet,
+                track,
+                ..
+            } => Some(track),
+            _ => None,
+        })
+        .expect("SupportReportSheet scrollbar drag track");
+    let sr_end_y = sr_drag_track.bottom().saturating_sub(1);
+    sr_app.on_mouse_down(sr_drag_track.x, sr_drag_track.y, area);
+    sr_app.on_mouse_drag(sr_drag_track.x, sr_end_y, area);
+    sr_app.on_mouse_up(sr_drag_track.x, sr_end_y, area);
+    assert!(
+        sr_app.support_report_sheet.as_ref().unwrap().feedback.is_none(),
+        "dragging SupportReportSheet scrollbar must clear stale feedback"
+    );
+    sr_app.support_report_sheet = None;
+
+    // 3. Wheel scroll and scrollbar drag clear stale feedback on DoctorSheet & DoctorDetail.
+    let doc_rows: Vec<DoctorCheckRow> = (0..30)
+        .map(|i| {
+            DoctorCheckRow::from_report_check(DoctorCheck {
+                id: "daemon_service",
+                state: DoctorState::Fail,
+                detail: Some(format!(
+                    "row {i}: long detail line repeated to force detail pane overflow {}",
+                    "extra detail text ".repeat(30)
+                )),
+            })
+        })
+        .collect();
+    let mut doc = DoctorSheet::from_checks("alice", doc_rows);
+    doc.feedback = Some(("stale doc wheel".into(), false));
+    sr_app.doctor_sheet = Some(doc);
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let doc_rect = sr_app.overlay_rect.get().expect("DoctorSheet rect");
+    sr_app.on_scroll(doc_rect.x + 2, doc_rect.y + 4, area, 1);
+    assert!(
+        sr_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+        "wheel scroll on DoctorSheet list must clear stale feedback"
+    );
+    sr_app.doctor_sheet.as_mut().unwrap().feedback = Some(("stale doc drag".into(), false));
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let doc_track = sr_app
+        .drag_regions
+        .borrow()
+        .iter()
+        .find_map(|(_, t)| match *t {
+            DragTarget::ModalScrollbar {
+                kind: ScrollbarKind::DoctorSheet,
+                track,
+                ..
+            } => Some(track),
+            _ => None,
+        })
+        .expect("DoctorSheet scrollbar track");
+    let doc_end_y = doc_track.bottom().saturating_sub(1);
+    sr_app.on_mouse_down(doc_track.x, doc_track.y, area);
+    sr_app.on_mouse_drag(doc_track.x, doc_end_y, area);
+    sr_app.on_mouse_up(doc_track.x, doc_end_y, area);
+    assert!(
+        sr_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+        "dragging DoctorSheet scrollbar must clear stale feedback"
+    );
+    // DoctorDetail wheel scroll and scrollbar drag also clear stale feedback.
+    let detail_rect = sr_app.doctor_sheet.as_ref().unwrap().detail_rect.get();
+    if sr_app.doctor_sheet.as_ref().unwrap().detail_max_scroll.get() > 0 {
+        sr_app.doctor_sheet.as_mut().unwrap().feedback = Some(("stale detail wheel".into(), false));
+        sr_app.on_scroll(detail_rect.x + 1, detail_rect.y + 1, area, 1);
+        assert!(
+            sr_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+            "wheel scroll on DoctorDetail must clear stale feedback"
+        );
+        sr_app.doctor_sheet.as_mut().unwrap().feedback = Some(("stale detail drag".into(), false));
+        let _ = draw_text_at(&sr_app, area.width, area.height);
+        let detail_track = sr_app.drag_regions.borrow().iter().find_map(|(_, t)| match *t {
+            DragTarget::ModalScrollbar {
+                kind: ScrollbarKind::DoctorDetail,
+                track,
+                ..
+            } => Some(track),
+            _ => None,
+        });
+        if let Some(detail_track) = detail_track {
+            let det_end_y = detail_track.bottom().saturating_sub(1);
+            sr_app.on_mouse_down(detail_track.x, detail_track.y, area);
+            sr_app.on_mouse_drag(detail_track.x, det_end_y, area);
+            sr_app.on_mouse_up(detail_track.x, det_end_y, area);
+            assert!(
+                sr_app.doctor_sheet.as_ref().unwrap().feedback.is_none(),
+                "dragging DoctorDetail scrollbar must clear stale feedback"
+            );
+        }
+    }
+    sr_app.doctor_sheet = None;
+
+    // 4. Wheel scroll and scrollbar drag clear stale feedback on LogsDrawer.
+    let log_lines: Vec<String> = (0..40)
+        .map(|i| format!("irlumed[1]: INFO entry #{i}"))
+        .collect();
+    let log_refs: Vec<&str> = log_lines.iter().map(String::as_str).collect();
+    let mut drawer = LogsDrawer::from_entries(&log_refs, None);
+    drawer.feedback = Some(("stale log wheel".into(), false));
+    sr_app.logs_drawer = Some(drawer);
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let log_rect = sr_app.overlay_rect.get().expect("LogsDrawer rect");
+    sr_app.on_scroll(log_rect.x + 4, log_rect.y + 4, area, -1);
+    assert!(
+        sr_app.logs_drawer.as_ref().unwrap().feedback.is_none(),
+        "wheel scroll on LogsDrawer must clear stale feedback"
+    );
+    sr_app.logs_drawer.as_mut().unwrap().feedback = Some(("stale log drag".into(), false));
+    let _ = draw_text_at(&sr_app, area.width, area.height);
+    let log_track = sr_app
+        .drag_regions
+        .borrow()
+        .iter()
+        .find_map(|(_, t)| match *t {
+            DragTarget::ModalScrollbar {
+                kind: ScrollbarKind::LogsDrawer,
+                track,
+                ..
+            } => Some(track),
+            _ => None,
+        })
+        .expect("LogsDrawer scrollbar track");
+    let log_end_y = log_track.bottom().saturating_sub(1);
+    sr_app.on_mouse_down(log_track.x, log_track.y, area);
+    sr_app.on_mouse_drag(log_track.x, log_end_y, area);
+    sr_app.on_mouse_up(log_track.x, log_end_y, area);
+    assert!(
+        sr_app.logs_drawer.as_ref().unwrap().feedback.is_none(),
+        "dragging LogsDrawer scrollbar must clear stale feedback"
     );
 }

@@ -544,8 +544,7 @@ impl App {
                 // never silently executes a substituted fallback command.
                 pal.selected = pal.selected.min(max_idx);
                 pal.vanished_notice = Some(
-                    "Previous command became unavailable; press Enter again to run nearest match."
-                        .into(),
+                    "Previous command unavailable; press Enter again to run nearest match.".into(),
                 );
                 true
             }
@@ -769,9 +768,10 @@ impl App {
         }
 
         let bounds = self.modal_bounds(f.area());
-        // Dynamic height: header (2) + list (clamped 4..=16) + preview footer (3) + hint (1) + borders (2).
+        // Dynamic height: header (2) + list (clamped 4..=16) + preview footer (3, or 4 with vanished notice) + hint (1) + borders (2).
+        let has_vanished_notice = pal.vanished_notice.is_some();
         let desired_list_h = u16::try_from(rows.len()).unwrap_or(16).clamp(4, 16);
-        let desired_h = desired_list_h.saturating_add(8);
+        let desired_h = desired_list_h.saturating_add(if has_vanished_notice { 9 } else { 8 });
         let rect = sheet_bounds(bounds, 78, desired_h);
         let inner = render_sheet_frame(
             self,
@@ -785,10 +785,17 @@ impl App {
         }
         let theme = th();
         let show_preview = inner.height >= 8;
+        let preview_h = if !show_preview {
+            0
+        } else if has_vanished_notice && inner.height >= 9 {
+            4
+        } else {
+            3
+        };
         let [search_area, list_area, preview_area, hint_row] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(2),
-            Constraint::Length(if show_preview { 3 } else { 0 }),
+            Constraint::Length(preview_h),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -863,6 +870,20 @@ impl App {
                 )),
                 list_area,
             );
+            if show_preview {
+                if let Some(notice) = &pal.vanished_notice {
+                    let sep = Block::new()
+                        .borders(ratatui::widgets::Borders::TOP)
+                        .border_style(theme.muted_style());
+                    let p_inner = sep.inner(preview_area);
+                    f.render_widget(sep, preview_area);
+                    f.render_widget(
+                        Paragraph::new(Line::styled(notice.clone(), Style::new().fg(theme.warn)))
+                            .wrap(Wrap { trim: true }),
+                        p_inner,
+                    );
+                }
+            }
         } else {
             let selected = Self::resolve_palette_selected(pal, &matches);
             let sel_disp = item_to_display.get(selected).copied().unwrap_or(0);
@@ -995,8 +1016,9 @@ impl App {
                 }
             }
 
-            // 2-line wrapped preview footer for the selected item, including
-            // any applicable page-scoped shortcut hint (e.g. `Diagnostics: d`).
+            // Preview footer for the selected item, with a dedicated top row
+            // when a vanished-command notice is active so the notice never
+            // collides with or clips the selected description or `[sc_hint]`.
             if show_preview {
                 let sel_item = &matches[selected].item;
                 let sep = Block::new()
@@ -1004,27 +1026,48 @@ impl App {
                     .border_style(theme.muted_style());
                 let p_inner = sep.inner(preview_area);
                 f.render_widget(sep, preview_area);
-                let mut preview_spans: Vec<Span<'static>> = Vec::new();
-                if let Some(notice) = &pal.vanished_notice {
-                    preview_spans.push(Span::styled(
-                        format!("{notice} "),
-                        Style::new().fg(theme.warn),
-                    ));
-                }
-                preview_spans.push(Span::styled(sel_item.preview.clone(), theme.muted_style()));
+                let mut desc_spans: Vec<Span<'static>> =
+                    vec![Span::styled(sel_item.preview.clone(), theme.muted_style())];
                 if let Some(sc_hint) = sel_item
                     .shortcut
                     .and_then(|sc| self.palette_shortcut_hint(sc))
                 {
-                    preview_spans.push(Span::styled(
+                    desc_spans.push(Span::styled(
                         format!("  [{sc_hint}]"),
                         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ));
                 }
-                f.render_widget(
-                    Paragraph::new(Line::from(preview_spans)).wrap(Wrap { trim: true }),
-                    p_inner,
-                );
+                if let Some(notice) = &pal.vanished_notice {
+                    if p_inner.height >= 2 {
+                        let [notice_row, desc_area] =
+                            Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
+                                .areas(p_inner);
+                        f.render_widget(
+                            Paragraph::new(clip_line(
+                                Line::styled(notice.clone(), Style::new().fg(theme.warn)),
+                                usize::from(notice_row.width),
+                            )),
+                            notice_row,
+                        );
+                        f.render_widget(
+                            Paragraph::new(Line::from(desc_spans)).wrap(Wrap { trim: true }),
+                            desc_area,
+                        );
+                    } else {
+                        f.render_widget(
+                            Paragraph::new(clip_line(
+                                Line::styled(notice.clone(), Style::new().fg(theme.warn)),
+                                usize::from(p_inner.width),
+                            )),
+                            p_inner,
+                        );
+                    }
+                } else {
+                    f.render_widget(
+                        Paragraph::new(Line::from(desc_spans)).wrap(Wrap { trim: true }),
+                        p_inner,
+                    );
+                }
             }
         }
 

@@ -1133,10 +1133,11 @@ impl DoctorSheet {
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
         let prev = self.selected;
+        let prev_scroll = self.scroll.get();
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
-        let cur = self.scroll.get();
+        let cur = prev_scroll;
         let next = if delta < 0 {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
@@ -1148,20 +1149,27 @@ impl DoctorSheet {
         } else if self.selected >= next + h {
             self.selected = (next + h).saturating_sub(1).min(len.saturating_sub(1));
         }
+        if self.selected != prev || next != prev_scroll {
+            self.feedback = None;
+        }
         if self.selected != prev {
             self.detail_scroll = 0;
         }
     }
 
     pub(in crate::tui) fn scroll_detail_by(&mut self, delta: isize) {
+        let prev = self.detail_scroll;
         let max = self.detail_max_scroll.get();
-        let cur = self.detail_scroll.min(max);
+        let cur = prev.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
             self.detail_scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
             self.detail_scroll = cur.saturating_add(step).min(max);
+        }
+        if self.detail_scroll != prev {
+            self.feedback = None;
         }
     }
 

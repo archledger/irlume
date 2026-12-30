@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add bounded low-light / soft-frame coaching (`AttemptSituation::SoftLighting`
+  -> `"soft lighting"` on failed RGB+IR and RGB-only frames with
+  `rgb_sharpness < 50.0` after operational, framing, `IR source`,
+  `high backlighting`, and `too dark` checks, mapped in `pam_irlume` to
+  `"lighting is too dim or soft; add light on your face or use your password"`
+  with zero PAD threshold changes and zero new PAM oracle leakage across denial
+  kinds), log `rgb_bright=` (with `#222` `n/a` handling) on
+  `liveness(cross-spectrum)` debug lines, and append read-only
+  `V4L2_CID_SHARPNESS` (`0x0098_091b`, `"sharpness"`) to `IRLUME_LOG=debug`
+  pre-tune RGB control snapshots without modifying Machine API schemas or
+  writing camera controls (#1672).
+
 - Add the default-OFF PAM/setuid-safe Tier-2 opt-in valve
   `irlume_common::config::tier2_challenge_enabled()` (`IRLUME_PHASE5_TIER2`,
   failing closed to `false` on unset, empty, unrecognized, or non-UTF-8 values),

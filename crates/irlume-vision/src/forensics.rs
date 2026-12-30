@@ -849,6 +849,42 @@ fn analyze_chroma_face(
     }
 
     // 1. Coarse stride-2 chroma-to-luma gradient variance ratio.
+    // When cell_stride > 1 (1080p+ face ROIs), evaluate the four native adjacent
+    // 2x2 cells (+/-2 px) around each sampled center so central differences keep
+    // an exact 4-px spatial span instead of scaling to 4 * cell_stride pixels.
+    let eval_2x2_ycbcr_valid = |sx0: usize, sy0: usize| -> Option<(f64, f64, f64)> {
+        let row0 = sy0 * frame_w;
+        let row1 = (sy0 + 1) * frame_w;
+        let offs = [
+            (row0 + sx0) * 3,
+            (row0 + sx0 + 1) * 3,
+            (row1 + sx0) * 3,
+            (row1 + sx0 + 1) * 3,
+        ];
+        let mut r_sum = 0.0f64;
+        let mut g_sum = 0.0f64;
+        let mut b_sum = 0.0f64;
+        for o in offs {
+            let (r, g, b) = (rgb[o], rgb[o + 1], rgb[o + 2]);
+            if r.max(g).max(b) >= SPECULAR_U8_MIN {
+                return None;
+            }
+            r_sum += f64::from(r);
+            g_sum += f64::from(g);
+            b_sum += f64::from(b);
+        }
+        let r_avg = 0.25 * r_sum;
+        let g_avg = 0.25 * g_sum;
+        let b_avg = 0.25 * b_sum;
+        let y_val = 0.299 * r_avg + 0.587 * g_avg + 0.114 * b_avg;
+        if y_val < 16.0 {
+            return None;
+        }
+        let cb_val = 128.0 - 0.168_736 * r_avg - 0.331_264 * g_avg + 0.5 * b_avg;
+        let cr_val = 128.0 + 0.5 * r_avg - 0.418_688 * g_avg - 0.081_312 * b_avg;
+        Some((y_val, cb_val, cr_val))
+    };
+
     let mut gy_x_sum = 0.0f64;
     let mut gy_y_sum = 0.0f64;
     let mut gcb_x_sum = 0.0f64;
@@ -863,26 +899,83 @@ fn analyze_chroma_face(
     let mut gcr_y_sq = 0.0f64;
     let mut interior_cnt = 0usize;
 
-    if w2 >= 3 && h2 >= 3 {
-        for cy in 1..(h2 - 1) {
+    if cell_stride == 1 {
+        if w2 >= 3 && h2 >= 3 {
+            for cy in 1..(h2 - 1) {
+                let row = cy * w2;
+                let row_u = (cy - 1) * w2;
+                let row_d = (cy + 1) * w2;
+                for cx in 1..(w2 - 1) {
+                    let c = row + cx;
+                    let l = c - 1;
+                    let r = c + 1;
+                    let u = row_u + cx;
+                    let d = row_d + cx;
+                    if !(valid[c] && valid[l] && valid[r] && valid[u] && valid[d]) {
+                        continue;
+                    }
+                    let dyx = y2[r] - y2[l];
+                    let dyy = y2[d] - y2[u];
+                    let dcbx = cb2[r] - cb2[l];
+                    let dcby = cb2[d] - cb2[u];
+                    let dcrx = cr2[r] - cr2[l];
+                    let dcry = cr2[d] - cr2[u];
+
+                    gy_x_sum += dyx;
+                    gy_y_sum += dyy;
+                    gy_x_sq += dyx * dyx;
+                    gy_y_sq += dyy * dyy;
+
+                    gcb_x_sum += dcbx;
+                    gcb_y_sum += dcby;
+                    gcb_x_sq += dcbx * dcbx;
+                    gcb_y_sq += dcby * dcby;
+
+                    gcr_x_sum += dcrx;
+                    gcr_y_sum += dcry;
+                    gcr_x_sq += dcrx * dcrx;
+                    gcr_y_sq += dcry * dcry;
+                    interior_cnt += 1;
+                }
+            }
+        }
+    } else if raw_w2 >= 3 && raw_h2 >= 3 {
+        for cy in 0..h2 {
+            let cy_raw = cy * cell_stride;
+            if cy_raw == 0 || cy_raw + 1 >= raw_h2 {
+                continue;
+            }
+            let sy0 = yc0 + cy_raw * 2;
             let row = cy * w2;
-            let row_u = (cy - 1) * w2;
-            let row_d = (cy + 1) * w2;
-            for cx in 1..(w2 - 1) {
-                let c = row + cx;
-                let l = c - 1;
-                let r = c + 1;
-                let u = row_u + cx;
-                let d = row_d + cx;
-                if !(valid[c] && valid[l] && valid[r] && valid[u] && valid[d]) {
+            for cx in 0..w2 {
+                let cx_raw = cx * cell_stride;
+                if cx_raw == 0 || cx_raw + 1 >= raw_w2 {
                     continue;
                 }
-                let dyx = y2[r] - y2[l];
-                let dyy = y2[d] - y2[u];
-                let dcbx = cb2[r] - cb2[l];
-                let dcby = cb2[d] - cb2[u];
-                let dcrx = cr2[r] - cr2[l];
-                let dcry = cr2[d] - cr2[u];
+                if !valid[row + cx] {
+                    continue;
+                }
+                let sx0 = xc0 + cx_raw * 2;
+                let (
+                    Some((yl, cbl, crl)),
+                    Some((yr, cbr, crr)),
+                    Some((yu, cbu, cru)),
+                    Some((yd, cbd, crd)),
+                ) = (
+                    eval_2x2_ycbcr_valid(sx0 - 2, sy0),
+                    eval_2x2_ycbcr_valid(sx0 + 2, sy0),
+                    eval_2x2_ycbcr_valid(sx0, sy0 - 2),
+                    eval_2x2_ycbcr_valid(sx0, sy0 + 2),
+                )
+                else {
+                    continue;
+                };
+                let dyx = yr - yl;
+                let dyy = yd - yu;
+                let dcbx = cbr - cbl;
+                let dcby = cbd - cbu;
+                let dcrx = crr - crl;
+                let dcry = crd - cru;
 
                 gy_x_sum += dyx;
                 gy_y_sum += dyy;
@@ -2093,12 +2186,15 @@ mod tests {
         assert!(rep_narrow.delta_spectral_slope.is_none());
 
         // 5. Smooth mid-luma wall (bg_srgb < 0.40) and dark face (< 65.0) do not trigger
-        //    noise_spray_detected.
+        //    noise_spray_detected, while an identical noisy dim background paired with a
+        //    bright face (>= 65.0) DOES trigger noise_spray_detected (proving face_luma_p50
+        //    is the gating condition for dark faces).
         let (ws, hs) = (320u32, 240u32);
         let bbox_s = [20.0f32, 20.0, 180.0, 220.0];
         let mut rng_s = SplitMix64::new(0x7777_0004);
         let mut rgb_smooth_wall = vec![0u8; (ws * hs * 3) as usize];
         let mut rgb_dark_face = vec![0u8; (ws * hs * 3) as usize];
+        let mut rgb_bright_ctrl = vec![0u8; (ws * hs * 3) as usize];
         for y in 0..hs as usize {
             for x in 0..ws as usize {
                 let o = (y * ws as usize + x) * 3;
@@ -2110,10 +2206,15 @@ mod tests {
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 let bg_smooth = 110u8;
+                let bg_noisy_dim = (70.0 + 0.7 * rng_s.next_gaussian())
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
                 let wv = if in_face { fv_bright } else { bg_smooth };
-                let dv = if in_face { fv_dark } else { bg_smooth };
+                let dv = if in_face { fv_dark } else { bg_noisy_dim };
+                let bv = if in_face { fv_bright } else { bg_noisy_dim };
                 rgb_smooth_wall[o..o + 3].copy_from_slice(&[wv, wv, wv]);
                 rgb_dark_face[o..o + 3].copy_from_slice(&[dv, dv, dv]);
+                rgb_bright_ctrl[o..o + 3].copy_from_slice(&[bv, bv, bv]);
             }
         }
         let est_smooth = estimate_dim_room_noise(&rgb_smooth_wall, ws, hs, &bbox_s, &cfg)
@@ -2121,6 +2222,63 @@ mod tests {
         assert!(!est_smooth.noise_spray_detected);
         let est_dark =
             estimate_dim_room_noise(&rgb_dark_face, ws, hs, &bbox_s, &cfg).expect("dark face est");
+        assert!(
+            est_dark.bg_sigma_flat.is_some_and(|s| s >= 0.40),
+            "dark-face test must pass bg_srgb >= 0.40 so face_luma_p50 < 65 is what gates it: {est_dark:?}"
+        );
         assert!(!est_dark.noise_spray_detected);
+        let est_bright_ctrl = estimate_dim_room_noise(&rgb_bright_ctrl, ws, hs, &bbox_s, &cfg)
+            .expect("bright control est");
+        assert!(
+            est_bright_ctrl.noise_spray_detected,
+            "same noisy dim background with bright face (>= 65) must trigger noise_spray_detected: {est_bright_ctrl:?}"
+        );
+
+        // 6. Large 1080p ROI (cell_stride = 5 > 1) keeps native 4-px central-difference span
+        //    matching cell_stride == 1 when luma (64-px / 32-cell period) and chroma (32-px /
+        //    16-cell period) have distinct spatial frequencies (gcd(5, 32) = 1, whereas strided
+        //    4 * cell_stride = 20-px grid diffs distort chroma_to_luma_ratio by > 3x).
+        let make_multifreq_frame = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 3];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    let y_wave = 24.0 * (2.0 * std::f64::consts::PI * xf / 64.0).sin()
+                        + 24.0 * (2.0 * std::f64::consts::PI * yf / 64.0).sin();
+                    let c_wave = 18.0 * (2.0 * std::f64::consts::PI * xf / 32.0).sin()
+                        + 18.0 * (2.0 * std::f64::consts::PI * yf / 32.0).sin();
+                    let r = (128.0 + y_wave + c_wave).round().clamp(20.0, 235.0) as u8;
+                    let g = (128.0 + y_wave).round().clamp(20.0, 235.0) as u8;
+                    let b = (128.0 + y_wave - c_wave).round().clamp(20.0, 235.0) as u8;
+                    let o = (y * (w as usize) + x) * 3;
+                    buf[o] = r;
+                    buf[o + 1] = g;
+                    buf[o + 2] = b;
+                }
+            }
+            buf
+        };
+        // 128x128 ROI => raw_w2 = raw_h2 = 64 (exact 2 periods) => 4,096 cells => cell_stride == 1.
+        let small_rgb = make_multifreq_frame(208, 208);
+        let small_rep =
+            analyze_rgb_forensics(&small_rgb, 208, 208, &[40.0, 40.0, 168.0, 168.0], &cfg)
+                .expect("small multifreq forensics");
+        // 768x768 ROI => raw_w2 = raw_h2 = 384 (exact 12 periods) => cell_stride == 5 (gcd(5, 32) == 1).
+        let large_rgb = make_multifreq_frame(928, 928);
+        let large_rep =
+            analyze_rgb_forensics(&large_rgb, 928, 928, &[80.0, 80.0, 848.0, 848.0], &cfg)
+                .expect("large multifreq forensics");
+        let small_ratio = small_rep
+            .chroma_to_luma_ratio
+            .expect("small chroma_to_luma_ratio");
+        let large_ratio = large_rep
+            .chroma_to_luma_ratio
+            .expect("large chroma_to_luma_ratio");
+        assert!(small_ratio > 0.5, "small_ratio={small_ratio}");
+        assert!(
+            (large_ratio - small_ratio).abs() / small_ratio < 0.05,
+            "1080p-class strided ROI must match native 4-px chroma_to_luma_ratio: small={small_ratio}, large={large_ratio}"
+        );
     }
 }

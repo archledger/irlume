@@ -15,7 +15,7 @@
 | 4.3 Sensor | PASS | N/A (synthetic) | PRNU `10/10` matched (med PCE `7411.25`), `0/20` cross-camera `> 60`, NLF AUC `1.0`, PWM `8/8` + `11/11` |
 | 4.4 AE | PASS | N/A (synthetic) | `0/432` lag-mismatch failures, Hasinoff `+8.57 dB`, frozen latch frame `8`, `0` responsive false trips |
 | 4.5 Tracking | PASS | N/A (synthetic) | 1-Euro jitter `-54.39%`; Kalman RMSE `-46.27%` (`16.7 ms`), `-57.80%` (`33.3 ms`), `10000/10000` SPD |
-| 4.6 Swap + Latency | PASS | PASS (`oulu_casia_nir_ngf`) | `512/512` (`1/11/500`), `16/16` pathologies, `360x240` med `2.625 ms`, `1080p` med `2.542 ms` |
+| 4.6 Swap + Latency | PASS | PASS (`oulu_casia_nir_ngf`) | `512/512` (`1/11/500`), `16/16` pathologies, `360x240` med `2.721 ms`, `1080p` med `2.965 ms` |
 
 ## 2. Gate 4.1: Passive RGB Forensics (`k = 0.10`, clamp `[0.25, 2.5]`)
 
@@ -70,14 +70,14 @@ across FairFace while improving every recognition-adjacent SPOOF metric:
 - **Pathology & PR 4B regressions:** `16/16` fail-closed pathologies passed; `6/6` PR 4B synthetic regressions passed (narrow flank FFT, smooth wall no-spray, sunlit halo washout, 25 deg pose cap, negative-`dt` + predicted-scale Kalman `R_k`, PRNU MCU alignment).
 - **Source invariants:** `rgb_ofiq_eligible_prod_calls = 3`, `vit_scores_clear_prod_calls = 1`, `irlume_core_cargo_has_subtle = false`, `phase4_telemetry_non_serde = true`, `phase4_modules_unsafe_count = 0`.
 - **Incremental Stage-B CPU latency (release):**
-  - `360x240` (`M_raw = 128`): median `2.625 ms`, p95 `2.683 ms` (with relight applied: median `3.418 ms`, p95 `3.486 ms`; `< 4.0 ms` PASS).
-  - `1920x1080` textured RGB (`bbox = [560, 140, 1360, 940]` into `analyze_rgb_forensics` + `compute_bayer_purple_excess`, plus `112x112` chip relight and `360x240`-class IR `evaluate_tightened_emitter_off_guard` with `<= 16,384` px ROI stride cap): before striding `analyze_chroma_face` and `estimate_rect_block_noise`, median was `11.710 ms` (p95 `11.987 ms`, FAIL). After deterministic `div_ceil` stride bounds (`specular_frac <= 16,384` px, `evaluate_tightened_emitter_off_guard <= 16,384` px, chroma grid `<= 6,400` cells, noise blocks `<= 512` blocks), median dropped to **`2.542 ms`** (p95 **`2.561 ms`**, `< 4.0 ms` PASS).
+  - `360x240` (`M_raw = 128`): median `2.721 ms`, p95 `2.952 ms` (with relight applied: median `3.518 ms`, p95 `3.807 ms`; `< 4.0 ms` PASS).
+  - `1920x1080` textured RGB (`bbox = [560, 140, 1360, 940]` into `analyze_rgb_forensics` + `compute_bayer_purple_excess`, plus `112x112` chip relight and `360x240`-class IR `evaluate_tightened_emitter_off_guard` with `<= 16,384` px ROI stride cap): before striding `analyze_chroma_face` and `estimate_rect_block_noise`, median was `11.710 ms` (p95 `11.987 ms`, FAIL). After deterministic `div_ceil` stride bounds (`specular_frac <= 16,384` px, `evaluate_tightened_emitter_off_guard <= 16,384` px, chroma grid `<= 6,400` sampled centers with native 4-px central differences, noise blocks `<= 512` blocks), median dropped to **`2.965 ms`** (p95 **`3.070 ms`**, `< 4.0 ms` PASS).
 
 ## 5. Disposition
 
 All six live actuation gates remain explicitly deferred as recorded in
 [ADR-0052](../architecture/adr/0052-phase4-forensics-relight-swap-remediation-and-deferral.md).
 Only the strictly non-denying `Phase2ShadowTelemetry.tightened_emitter_off_verdict`
-diagnostic field activates by default behind `IRLUME_PHASE4_GUARDS=0`, with
-zero live BPCER impact and zero changes to `radiometry.emissive_display_anomaly`
-or Phase 3 shadow telemetry.
+diagnostic field is enabled by default (disabled via `IRLUME_PHASE4_GUARDS=0`),
+with zero live BPCER impact and zero changes to
+`radiometry.emissive_display_anomaly` or Phase 3 shadow telemetry.

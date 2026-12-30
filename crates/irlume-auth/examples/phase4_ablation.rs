@@ -65,7 +65,8 @@ use irlume_vision::relight::{evaluate_and_relight_chip_sh9, RelightStatus, ShRel
 use irlume_vision::sensor_forensics::{
     analyze_pwm_burst_luma, combine_coprime_pwm, evaluate_multiscale_nlf_discrepancy,
     fit_prnu_fingerprint, probe_prnu_pce, select_coprime_exposure_pair, PrnuCalibrationStatus,
-    PrnuVerdict, PwmVerdict, PRNU_MAX_ZERO_AC_BLOCK_FRAC, PRNU_SELF_CAL_PCE_MIN,
+    PrnuVerdict, PwmVerdict, PRNU_MAX_ZERO_AC_BLOCK_FRAC, PRNU_MIN_ENROLL_FRAMES,
+    PRNU_SELF_CAL_PCE_MIN,
 };
 use irlume_vision::swap_guards::{
     compute_bayer_purple_excess, evaluate_cross_spectral_ngf_consistency,
@@ -7065,10 +7066,16 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
     };
     let phase4b_sunlit_halo_ok = {
         let mut rad_sun = rad_lv.clone();
-        rad_sun.ambient_l = vec![0.35_f32; rad_sun.width as usize * rad_sun.height as usize];
-        rad_sun.active_delta_l = vec![0.02_f32; rad_sun.width as usize * rad_sun.height as usize];
         let rw_s = rad_sun.width as usize;
-        for y in 46..154.min(rad_sun.height as usize) {
+        let rh_s = rad_sun.height as usize;
+        rad_sun.ambient_l = vec![0.35_f32; rw_s * rh_s];
+        rad_sun.active_delta_l = vec![0.02_f32; rw_s * rh_s];
+        for y in 50..150.min(rh_s) {
+            for x in 50..150.min(rw_s) {
+                rad_sun.ambient_l[y * rw_s + x] = 0.36;
+            }
+        }
+        for y in 46..154.min(rh_s) {
             if 47 < rw_s {
                 rad_sun.ambient_l[y * rw_s + 47] = 0.90;
             }
@@ -7083,8 +7090,9 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         rad_sun.quality.strobe_cov_slope = 0.05;
         rad_sun.quality.emissive_display_anomaly = false;
         rad_sun.quality.abstain_reason = None;
-        evaluate_tightened_emitter_off_guard(&rad_sun, &bbox, None, None).verdict
-            == EmitterOffVerdict::AbstainSunlightWashoutLowSnr
+        let rep = evaluate_tightened_emitter_off_guard(&rad_sun, &bbox, None, None);
+        rep.bezel_step_ratio >= 2.2
+            && rep.verdict == EmitterOffVerdict::AbstainSunlightWashoutLowSnr
     };
     let phase4b_pose_cap_ok = match (
         pose_compensated_anchor_id_dev(0.5, 25.0, 0.0, 0.0, 0.01),
@@ -7093,7 +7101,7 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         (Some(d25), Some(d80)) => (d25 - 0.25).abs() < 1e-12 && (d80 - d25).abs() < 1e-12,
         _ => false,
     };
-    let phase4b_neg_dt_and_pred_scale_ok = {
+    let phase4b_neg_dt_ok = {
         let mut oe_t =
             OneEuroLandmarkSet::new(oe_cfg).ok_or_else(|| "oe_t init failed".to_string())?;
         let mut kf_t =
@@ -7113,18 +7121,95 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
         let neg_ok = kf_t
             .update_and_predict(320.0, 240.0, 160.0, 0.10, 1, false, 0.0)
             .is_none();
-        let jump_ok = kf_t
-            .update_and_predict(342.0, 240.0, 480.0, 20.0 / 30.0, 1, false, 0.0)
-            .is_some_and(|p| p.gate_status == KalmanGateStatus::TrackerInnovationSpike);
-        oe_ok && warm_ok && neg_ok && jump_ok
+        oe_ok && warm_ok && neg_ok
     };
+    let phase4b_pred_scale_ok = {
+        let mut kf_a =
+            KalmanStrobeTracker::new(kf_cfg).ok_or_else(|| "kf_a init failed".to_string())?;
+        for k in 0..20 {
+            let _ = kf_a.update_and_predict(320.0, 240.0, 160.0, (k as f64) / 30.0, 1, false, 0.0);
+        }
+        let mut kf_b = kf_a.clone();
+        let scale_only = kf_a.update_and_predict(320.0, 240.0, 480.0, 20.0 / 30.0, 1, false, 0.0);
+        let with_dx = kf_b.update_and_predict(342.0, 240.0, 480.0, 20.0 / 30.0, 1, false, 0.0);
+        let d2_pos_ok = match (scale_only, with_dx) {
+            (Some(s), Some(w)) => {
+                w.gate_status == KalmanGateStatus::TrackerInnovationSpike
+                    && (w.mahalanobis_sq - s.mahalanobis_sq) > 20.0
+            }
+            _ => false,
+        };
+        let incoh_ok = kf_b
+            .update_and_predict(422.0, 240.0, 480.0, 21.0 / 30.0, 1, false, 0.0)
+            .is_some_and(|p| p.gate_status == KalmanGateStatus::TrackerInnovationSpike);
+        d2_pos_ok && incoh_ok
+    };
+    let phase4b_neg_dt_and_pred_scale_ok = phase4b_neg_dt_ok && phase4b_pred_scale_ok;
     let phase4b_prnu_align_ok = {
-        let f290 = vec![120u8; 290 * 290];
-        let s290: [&[u8]; 4] = [&f290[..]; 4];
-        let f272 = vec![120u8; 272 * 264];
-        let s272: [&[u8]; 4] = [&f272[..]; 4];
-        fit_prnu_fingerprint(&s290, 290, 290, true).is_some_and(|fp| fp.crop_side == 256)
-            && fit_prnu_fingerprint(&s272, 272, 264, true).is_some_and(|fp| fp.crop_side == 256)
+        let build_frames = |w: usize, h: usize, seed: u64| -> Vec<Vec<u8>> {
+            let mut rng_k = SplitMix64::new(seed);
+            let prnu: Vec<f64> = (0..(w * h)).map(|_| 0.03 * rng_k.next_normal()).collect();
+            let mut rng_s = SplitMix64::new(seed ^ 0x55aa_1234);
+            (0..PRNU_MIN_ENROLL_FRAMES)
+                .map(|f| {
+                    let phase = (f as f64) * 0.37;
+                    let mut img = vec![0u8; w * h];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let idx = y * w + x;
+                            let base = 115.0
+                                + 25.0 * ((x as f64 * 0.04 + phase).sin())
+                                + 20.0 * ((y as f64 * 0.05 - phase).cos())
+                                + 1.5 * rng_s.next_normal();
+                            img[idx] = (base * (1.0 + prnu[idx])).round().clamp(16.0, 240.0) as u8;
+                        }
+                    }
+                    img
+                })
+                .collect()
+        };
+        let extract_sub = |frames: &[Vec<u8>], w: usize, x0: usize, y0: usize| -> Vec<Vec<u8>> {
+            frames
+                .iter()
+                .map(|src| {
+                    let mut out = vec![0u8; 256 * 256];
+                    for y in 0..256 {
+                        let s0 = (y0 + y) * w + x0;
+                        out[y * 256..(y + 1) * 256].copy_from_slice(&src[s0..s0 + 256]);
+                    }
+                    out
+                })
+                .collect()
+        };
+        let f290 = build_frames(290, 290, 0x4b01_0290);
+        let sub290 = extract_sub(&f290, 290, 16, 16);
+        let s290: Vec<&[u8]> = f290.iter().map(Vec::as_slice).collect();
+        let ss290: Vec<&[u8]> = sub290.iter().map(Vec::as_slice).collect();
+        let fp290 = fit_prnu_fingerprint(&s290, 290, 290, true);
+        let fp290_sub = fit_prnu_fingerprint(&ss290, 256, 256, true);
+        let ok290 = match (fp290, fp290_sub) {
+            (Some(a), Some(b)) => {
+                a.status == PrnuCalibrationStatus::Calibrated
+                    && a.crop_side == 256
+                    && a.k_hat == b.k_hat
+            }
+            _ => false,
+        };
+        let f272 = build_frames(272, 264, 0x4b01_0272);
+        let sub272 = extract_sub(&f272, 272, 8, 0);
+        let s272: Vec<&[u8]> = f272.iter().map(Vec::as_slice).collect();
+        let ss272: Vec<&[u8]> = sub272.iter().map(Vec::as_slice).collect();
+        let fp272 = fit_prnu_fingerprint(&s272, 272, 264, true);
+        let fp272_sub = fit_prnu_fingerprint(&ss272, 256, 256, true);
+        let ok272 = match (fp272, fp272_sub) {
+            (Some(a), Some(b)) => {
+                a.status == PrnuCalibrationStatus::Calibrated
+                    && a.crop_side == 256
+                    && a.k_hat == b.k_hat
+            }
+            _ => false,
+        };
+        ok290 && ok272
     };
     let phase4b_regressions_ok = phase4b_narrow_bg_ok
         && phase4b_smooth_wall_ok
@@ -7322,6 +7407,8 @@ fn run_gate_4_6_swap(cli: &Cli, models: Option<&mut VisionModels>) -> Result<Val
             "smooth_wall_no_spray_ok": phase4b_smooth_wall_ok,
             "sunlit_halo_washout_ok": phase4b_sunlit_halo_ok,
             "pose_cap_25deg_ok": phase4b_pose_cap_ok,
+            "neg_dt_ok": phase4b_neg_dt_ok,
+            "pred_scale_ok": phase4b_pred_scale_ok,
             "neg_dt_and_pred_scale_ok": phase4b_neg_dt_and_pred_scale_ok,
             "prnu_mcu_align_ok": phase4b_prnu_align_ok,
             "pass": phase4b_regressions_ok,

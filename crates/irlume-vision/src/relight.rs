@@ -2133,6 +2133,19 @@ mod tests {
                 }
             }
         }
+        let out_no_bangs = evaluate_and_relight_chip_sh9(
+            &scene.frame_rgb,
+            scene.width,
+            scene.height,
+            &scene.chip_rgb,
+            &scene.landmarks5,
+            &scene.mesh_landmarks,
+            &scene.pose,
+            Some(&clean_ofiq(0.02, 0.90)),
+            None,
+            None,
+            &cfg,
+        );
         let out_bangs = evaluate_and_relight_chip_sh9(
             &bangs_frame,
             scene.width,
@@ -2146,11 +2159,20 @@ mod tests {
             None,
             &cfg,
         );
+        let forehead_verts = PHOTOMETRY_SKIN_MESH
+            .iter()
+            .filter(|v| v.zone == SkinZone::Forehead)
+            .count();
+        assert!(forehead_verts > 0);
         assert_ne!(
             out_bangs.diagnostics.status,
             RelightStatus::AbstainDegenerateFit
         );
         assert_eq!(out_bangs.diagnostics.status, RelightStatus::BypassedClean);
-        assert!(out_bangs.diagnostics.valid_skin_vertices < scene.mesh_landmarks.len());
+        assert_eq!(
+            out_bangs.diagnostics.valid_skin_vertices,
+            out_no_bangs.diagnostics.valid_skin_vertices - forehead_verts,
+            "forehead bangs guard must exclude exactly the forehead skin vertices"
+        );
     }
 }

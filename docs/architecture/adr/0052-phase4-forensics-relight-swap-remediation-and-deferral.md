@@ -66,9 +66,10 @@ confirmed both the fixes and the hard empirical limits against live activation:
   `glintr100` deltas stayed negative on `3/4` cases (`-0.00077`, `-0.00012`,
   `-0.00193`; only CFP-W `side_45deg` `+0.00162`).
 - `1920x1080` textured RGB Stage-B CPU shadow latency dropped from `11.710 ms`
-  median (pre `div_ceil` stride bounds on `analyze_chroma_face`,
+  median (before adding `div_ceil` stride bounds on `analyze_chroma_face`,
   `estimate_rect_block_noise`, and `evaluate_tightened_emitter_off_guard`) to
-  `2.542 ms` median (`2.561 ms` p95).
+  `2.965 ms` median (`3.070 ms` p95) while preserving native 4-px central
+  differences in `analyze_chroma_face`.
 
 ## Decision
 
@@ -129,7 +130,8 @@ Both `irlume-auth` and `irlume-camera` delegate to these helpers with zero raw
 
 ### 3. Strictly non-denying bounded diagnostic activation
 
-Behind `IRLUME_PHASE4_GUARDS=0` (default ON), populate a dedicated
+Enabled by default (disabled by setting `IRLUME_PHASE4_GUARDS=0`), populate a
+dedicated
 `Phase2ShadowTelemetry.tightened_emitter_off_verdict: Option<EmitterOffVerdict>`
 field from `evaluate_track22_ir_native_photometry` (IR-only) and upgrade it in
 `compute_phase2_shadow_telemetry_with_artifacts` (RGB-informed, reused without
@@ -187,7 +189,7 @@ qualification evidence:
   `identity-characterization-v2`, `Phase3ShadowTelemetry`, and
   `radiometry.emissive_display_anomaly` remain unchanged.
 - `1920x1080` textured RGB Stage-B CPU shadow overhead is bounded below
-  `4.0 ms` median (`2.542 ms`, p95 `2.561 ms`).
+  `4.0 ms` median (`2.965 ms`, p95 `3.070 ms`).
 
 ## Acceptance tests
 

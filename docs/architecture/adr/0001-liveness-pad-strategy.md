@@ -31,9 +31,9 @@
 > remediates Phase 4A defects and shadow-wiring seams, adds shared
 > `secure_env`-backed controls (`IRLUME_PHASE4_GUARDS`,
 > `IRLUME_PHASE4_SHADOW_TELEMETRY`), activates only the strictly non-denying
-> `tightened_emitter_off_verdict` diagnostic field behind
-> `IRLUME_PHASE4_GUARDS=0`, and formally defers all live Phase 4 actuation
-> gates. See the dated amendment below.
+> `tightened_emitter_off_verdict` diagnostic field (enabled by default;
+> disabled by `IRLUME_PHASE4_GUARDS=0`), and formally defers all live Phase 4
+> actuation gates. See the dated amendment below.
 
 ## Context
 

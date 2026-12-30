@@ -1473,8 +1473,9 @@ mod tests {
             .is_none());
         assert_eq!(trk, trk_snap);
 
-        // 4c. Predicted-scale R_k/S_coh prevents a 3x spoof bbox jump from inflating its own gate,
-        // while a legitimate coherent far-to-close 2-frame transition still triggers TrackSwapReset.
+        // 4c. Predicted-scale R_k/S_coh prevents a 3x spoof bbox jump from inflating its own gate
+        // or its 2-frame coherence covariance, while a legitimate coherent far-to-close transition
+        // still triggers TrackSwapReset.
         let mut trk_scale = KalmanStrobeTracker::new(cfg).expect("valid tracker");
         let mut ts = 0.0_f64;
         for k in 0..20 {
@@ -1483,8 +1484,13 @@ mod tests {
                 .update_and_predict(320.0, 240.0, 160.0, ts, 1, false, 0.0)
                 .expect("warmup");
         }
-        // Single 3x spoof bbox at 480 px with lateral offset 22 px: under pred_scale=160 px,
-        // d_M^2 is large enough to hit TrackerInnovationSpike rather than being inflated away.
+        // Separate position contribution d2_pos = d2(dx=22, scale=480) - d2(dx=0, scale=480):
+        // under pred_scale=160, r_pos = (r_pos_rel * 160)^2 so d2_pos > 20.0, whereas measured
+        // scale 480 would inflate r_pos by 9x and collapse d2_pos below 10.0.
+        let mut trk_scale_only = trk_scale.clone();
+        let scale_only = trk_scale_only
+            .update_and_predict(320.0, 240.0, 480.0, ts + dt, 1, false, 0.0)
+            .expect("scale-only jump");
         let spoof_jump = trk_scale
             .update_and_predict(342.0, 240.0, 480.0, ts + dt, 1, false, 0.0)
             .expect("spoof jump");
@@ -1492,8 +1498,25 @@ mod tests {
             spoof_jump.gate_status,
             KalmanGateStatus::TrackerInnovationSpike
         );
-        assert!(spoof_jump.mahalanobis_sq > KALMAN_CHI2_HARD_999);
-        // Second coherent frame of a far-to-close transition (near 342, 240, 480) resets cleanly.
+        let d2_pos = spoof_jump.mahalanobis_sq - scale_only.mahalanobis_sq;
+        assert!(
+            d2_pos > 20.0,
+            "predicted-scale R_k must keep lateral d2_pos > 20.0 at 3x scale jump, got {d2_pos}"
+        );
+
+        // Incoherent second glitch (dz_x = 80 px at dt=1/30 s) must stay TrackerInnovationSpike
+        // under predicted-scale S_coh (~23.1 > 11.345), whereas measured-scale 480 S_coh would
+        // inflate 9x (~2.57 <= 11.345) and falsely trigger TrackSwapReset.
+        let mut trk_incoh = trk_scale.clone();
+        let incoherent_second = trk_incoh
+            .update_and_predict(422.0, 240.0, 480.0, ts + 2.0 * dt, 1, false, 0.0)
+            .expect("incoherent second glitch");
+        assert_eq!(
+            incoherent_second.gate_status,
+            KalmanGateStatus::TrackerInnovationSpike
+        );
+
+        // Coherent second frame of a far-to-close transition (near 342, 240, 480) resets cleanly.
         let coherent_close = trk_scale
             .update_and_predict(343.0, 240.0, 482.0, ts + 2.0 * dt, 1, false, 0.0)
             .expect("coherent far-to-close");

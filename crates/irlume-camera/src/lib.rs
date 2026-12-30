@@ -22395,7 +22395,7 @@ fn held_concurrent_arm<'d>(
             record_concurrent_establishment_failure(into, rounds, &error);
             return Ok(());
         }
-        let mut continuity = PairContinuityState::default();
+        let mut continuity = PairContinuityState::held();
         for _ in 0..rounds {
             progress();
             control.check()?;
@@ -22488,7 +22488,7 @@ where
 {
     let rounds = rounds.max(1);
     let mut report = ContentionReport::default();
-    let mut sequential_continuity = PairContinuityState::default();
+    let mut sequential_continuity = PairContinuityState::reopened_per_round();
 
     for _ in 0..rounds {
         (control.progress)();
@@ -22567,7 +22567,7 @@ where
         }
         if let Some(context) = context {
             let mut control = PairSample::default();
-            let mut control_continuity = PairContinuityState::default();
+            let mut control_continuity = PairContinuityState::reopened_per_round();
             accumulate(
                 &mut control,
                 &mut control_continuity,
@@ -22861,13 +22861,89 @@ fn cursor_fact(
     None
 }
 
-#[derive(Debug, Default)]
+/// How `accumulate` converts each role's running `cumulative_drops` counter
+/// into per-round measurement continuity errors (ADR-0023).
+///
+/// - `Held`: RGB and IR streams stay open across rounds. Each role keeps its
+///   own baseline starting at 0 (so the first observation includes any drops
+///   accrued during initial warm-up, consistent with reopened streams), and
+///   each subsequent round records only the increment since the previous
+///   recorded round. An epoch marker alone does not reset this baseline
+///   because `SequenceTracker::begin_new_epoch` retains `cumulative_drops`.
+///   If a counter decreases (a fresh tracker from a reopened stream), the new
+///   value is recorded as-is and becomes the new baseline.
+/// - `ReopenedPerRound`: each round opens fresh RGB and IR streams whose
+///   counters start at 0, so every round's counter is already its drop count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeasurementDropAccounting {
+    Held { rgb_baseline: u64, ir_baseline: u64 },
+    ReopenedPerRound,
+}
+
+#[derive(Debug)]
 struct PairContinuityState {
     rgb: Option<ContinuityCursor>,
     ir: Option<ContinuityCursor>,
+    drops: MeasurementDropAccounting,
 }
 
-impl PairContinuityState {}
+impl Default for PairContinuityState {
+    fn default() -> Self {
+        Self::held()
+    }
+}
+
+impl PairContinuityState {
+    fn held() -> Self {
+        Self {
+            rgb: None,
+            ir: None,
+            drops: MeasurementDropAccounting::Held {
+                rgb_baseline: 0,
+                ir_baseline: 0,
+            },
+        }
+    }
+
+    fn reopened_per_round() -> Self {
+        Self {
+            rgb: None,
+            ir: None,
+            drops: MeasurementDropAccounting::ReopenedPerRound,
+        }
+    }
+
+    fn peek_round_drops(&self, stream: Stream, cumulative_drops: u64) -> u64 {
+        match self.drops {
+            MeasurementDropAccounting::Held {
+                rgb_baseline,
+                ir_baseline,
+            } => {
+                let baseline = match stream {
+                    Stream::Rgb => rgb_baseline,
+                    Stream::Ir => ir_baseline,
+                };
+                cumulative_drops
+                    .checked_sub(baseline)
+                    .unwrap_or(cumulative_drops)
+            }
+            MeasurementDropAccounting::ReopenedPerRound => cumulative_drops,
+        }
+    }
+
+    fn commit_round_drops(&mut self, stream: Stream, cumulative_drops: u64) {
+        if let MeasurementDropAccounting::Held {
+            rgb_baseline,
+            ir_baseline,
+        } = &mut self.drops
+        {
+            match stream {
+                Stream::Rgb => *rgb_baseline = cumulative_drops,
+                Stream::Ir => *ir_baseline = cumulative_drops,
+            }
+        }
+    }
+}
 
 fn fraction_is_lower(
     mut left_num: u128,
@@ -23156,27 +23232,35 @@ fn accumulate(
     // span) are named, never silently dropped.
     let rgb_window = rgb.provenance().rate_evidence();
     let ir_window = ir.provenance().rate_evidence();
+    let rgb_round_drops = continuity.peek_round_drops(Stream::Rgb, rgb_window.cumulative_drops());
     match measurement::RateRound::from_window_facts(
         rgb_window.window_count(),
         rgb_window.window_span_us(),
-        rgb_window.cumulative_drops(),
+        rgb_round_drops,
         rgb_window.max_inter_frame_gap_us(),
         rgb_window.meets_floor(),
     ) {
-        Ok(round) => into.rgb_rate_rounds.push(round),
+        Ok(round) => {
+            continuity.commit_round_drops(Stream::Rgb, rgb_window.cumulative_drops());
+            into.rgb_rate_rounds.push(round);
+        }
         Err(error) => irlume_common::dlog!(
             "qualification round: RGB window not recordable ({error:?});              arm round {}",
             into.rounds
         ),
     }
+    let ir_round_drops = continuity.peek_round_drops(Stream::Ir, ir_window.cumulative_drops());
     match measurement::RateRound::from_window_facts(
         ir_window.window_count(),
         ir_window.window_span_us(),
-        ir_window.cumulative_drops(),
+        ir_round_drops,
         ir_window.max_inter_frame_gap_us(),
         ir_window.meets_floor(),
     ) {
-        Ok(round) => into.ir_rate_rounds.push(round),
+        Ok(round) => {
+            continuity.commit_round_drops(Stream::Ir, ir_window.cumulative_drops());
+            into.ir_rate_rounds.push(round);
+        }
         Err(error) => irlume_common::dlog!(
             "qualification round: IR window not recordable ({error:?});              arm round {}",
             into.rounds
@@ -33245,6 +33329,303 @@ mod tests {
         assert_eq!(record.rates[0].0, measurement::MeasuredRole::Ir);
     }
 
+    fn tracked_frame_for_role(
+        role: contracts::StreamRole,
+        seq_tracker: &mut frame_provenance::SequenceTracker,
+        ts_tracker: &mut frame_provenance::TimestampTracker,
+        raw_seq: u32,
+        micros: i64,
+    ) -> Frame {
+        let seq_obs = seq_tracker.observe(raw_seq).expect("sequence observation");
+        let ts_obs = ts_tracker
+            .observe(
+                micros,
+                frame_provenance::TimestampClock::Monotonic,
+                frame_provenance::TimestampSource::EndOfFrame,
+            )
+            .expect("timestamp observation");
+        let (spectrum, fourcc, bpp) = match role {
+            contracts::StreamRole::Rgb => (Spectrum::Rgb, b"YUYV", 3usize),
+            contracts::StreamRole::Ir => (Spectrum::Ir, b"GREY", 1usize),
+        };
+        let (w, h) = (2u32, 2u32);
+        let raw_bytes = (w * h) as usize * bpp;
+        let meta = v4l::buffer::Metadata {
+            bytesused: raw_bytes as u32,
+            sequence: raw_seq,
+            timestamp: v4l::timestamp::Timestamp::new(micros / 1_000_000, micros % 1_000_000),
+            flags: v4l::buffer::Flags::TIMESTAMP_MONOTONIC,
+            ..Default::default()
+        };
+        let facts = frame_provenance::DequeuedBufferFacts::from_v4l(&meta, raw_bytes).unwrap();
+        let binding = frame_provenance::FrameBinding::new(
+            contracts::CameraInstanceId::new("a".repeat(32)).unwrap(),
+            contracts::CameraGeneration::new(1).unwrap(),
+            role,
+        );
+        let mut stable = v4l::Format::new(w, h, v4l::FourCC::new(fourcc));
+        stable.stride = w * if role == contracts::StreamRole::Rgb {
+            2
+        } else {
+            1
+        };
+        stable.size = stable.stride * h;
+        let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&stable);
+        let provenance = checked_single_provenance(
+            binding,
+            format,
+            facts,
+            seq_obs,
+            ts_obs,
+            std::time::Instant::now(),
+            if role == contracts::StreamRole::Ir {
+                contracts::IlluminationProvenance::ActiveIr
+            } else {
+                contracts::IlluminationProvenance::Unknown
+            },
+            frame_provenance::DeliveredRateEvidence::new(
+                role,
+                (1, 30),
+                (1, 30),
+                (10, 1),
+                98,
+                30,
+                1_000_000,
+                (30, 1),
+                33_333,
+                true,
+                &seq_obs,
+                &ts_obs,
+            ),
+        )
+        .unwrap();
+        Frame::from_provenance(w, h, spectrum, vec![100u8; raw_bytes], provenance).unwrap()
+    }
+
+    #[test]
+    fn held_stream_drop_is_recorded_once_across_subsequent_rounds() {
+        let mut rgb_seq = frame_provenance::SequenceTracker::new();
+        let mut rgb_ts = frame_provenance::TimestampTracker::new();
+        let mut ir_seq = frame_provenance::SequenceTracker::new();
+        let mut ir_ts = frame_provenance::TimestampTracker::new();
+        let mut sample = PairSample::default();
+        let mut continuity = PairContinuityState::held();
+
+        // RGB skips sequence 2 before round 2 (gaps [0, 1, 0], cumulative [0, 1, 1]).
+        // IR skips sequences 12 and 13 before round 3 (gaps [0, 0, 2], cumulative [0, 0, 2]).
+        let rgb_seqs = [1u32, 3, 4];
+        let ir_seqs = [10u32, 11, 14];
+        for idx in 0..3 {
+            let micros = 1_000_000 + (idx as i64) * 100_000;
+            let rgb = Ok(tracked_frame_for_role(
+                contracts::StreamRole::Rgb,
+                &mut rgb_seq,
+                &mut rgb_ts,
+                rgb_seqs[idx],
+                micros,
+            ));
+            let ir = Ok((
+                tracked_frame_for_role(
+                    contracts::StreamRole::Ir,
+                    &mut ir_seq,
+                    &mut ir_ts,
+                    ir_seqs[idx],
+                    micros,
+                ),
+                stats(80.0),
+            ));
+            accumulate(
+                &mut sample,
+                &mut continuity,
+                &rgb,
+                &ir,
+                std::time::Duration::from_millis(50),
+                None,
+            );
+        }
+
+        // An epoch marker preserves cumulative_drops in SequenceTracker and must
+        // not reset the held baseline; a later drop adds only the new increment.
+        rgb_seq.begin_new_epoch().unwrap();
+        rgb_ts.begin_new_epoch().unwrap();
+        let rgb_epoch_clean = Ok(tracked_frame_for_role(
+            contracts::StreamRole::Rgb,
+            &mut rgb_seq,
+            &mut rgb_ts,
+            10,
+            1_400_000,
+        ));
+        let ir_clean_4 = Ok((
+            tracked_frame_for_role(
+                contracts::StreamRole::Ir,
+                &mut ir_seq,
+                &mut ir_ts,
+                15,
+                1_400_000,
+            ),
+            stats(80.0),
+        ));
+        accumulate(
+            &mut sample,
+            &mut continuity,
+            &rgb_epoch_clean,
+            &ir_clean_4,
+            std::time::Duration::from_millis(50),
+            None,
+        );
+
+        let rgb_after_epoch_drop = Ok(tracked_frame_for_role(
+            contracts::StreamRole::Rgb,
+            &mut rgb_seq,
+            &mut rgb_ts,
+            12,
+            1_500_000,
+        ));
+        let ir_clean_5 = Ok((
+            tracked_frame_for_role(
+                contracts::StreamRole::Ir,
+                &mut ir_seq,
+                &mut ir_ts,
+                16,
+                1_500_000,
+            ),
+            stats(80.0),
+        ));
+        accumulate(
+            &mut sample,
+            &mut continuity,
+            &rgb_after_epoch_drop,
+            &ir_clean_5,
+            std::time::Duration::from_millis(50),
+            None,
+        );
+
+        let record = pair_sample_measurement_record("concurrent", &sample, 5, "test").unwrap();
+        let (_, rgb_ev) = record
+            .rates
+            .iter()
+            .find(|(role, _)| *role == measurement::MeasuredRole::Rgb)
+            .expect("rgb evidence");
+        let (_, ir_ev) = record
+            .rates
+            .iter()
+            .find(|(role, _)| *role == measurement::MeasuredRole::Ir)
+            .expect("ir evidence");
+
+        let rgb_per_round: Vec<u32> = rgb_ev.rounds.iter().map(|r| r.continuity_errors).collect();
+        let ir_per_round: Vec<u32> = ir_ev.rounds.iter().map(|r| r.continuity_errors).collect();
+        assert_eq!(rgb_per_round, vec![0, 1, 0, 0, 1]);
+        assert_eq!(rgb_ev.continuity_errors, 2);
+        assert_eq!(ir_per_round, vec![0, 0, 2, 0, 0]);
+        assert_eq!(ir_ev.continuity_errors, 2);
+    }
+
+    #[test]
+    fn reopened_streams_with_one_drop_each_sum_to_two_continuity_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let open_index = AtomicUsize::new(0);
+        // Each sequential call simulates a fresh stream open that drops 1 frame.
+        let rgb = || {
+            let n = open_index.fetch_add(1, Ordering::SeqCst) as i64;
+            let mut seq = frame_provenance::SequenceTracker::new();
+            let mut ts = frame_provenance::TimestampTracker::new();
+            let base = 2_000_000 + n * 500_000;
+            let _ = seq.observe(1).unwrap();
+            let _ = ts
+                .observe(
+                    base,
+                    frame_provenance::TimestampClock::Monotonic,
+                    frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .unwrap();
+            Ok(tracked_frame_for_role(
+                contracts::StreamRole::Rgb,
+                &mut seq,
+                &mut ts,
+                3,
+                base + 66_000,
+            ))
+        };
+        let ir = || Ok((frame(&[20; 4]), stats(60.0)));
+        let report = measure_contention_impl(
+            rgb,
+            ir,
+            |rounds, progress, into| {
+                // Concurrent arm simulates one held RGB stream with 1 drop before round 2.
+                let mut rgb_seq = frame_provenance::SequenceTracker::new();
+                let mut rgb_ts = frame_provenance::TimestampTracker::new();
+                let mut ir_seq = frame_provenance::SequenceTracker::new();
+                let mut ir_ts = frame_provenance::TimestampTracker::new();
+                let mut continuity = PairContinuityState::held();
+                let seqs = [1u32, 3, 4];
+                for idx in 0..rounds {
+                    progress();
+                    let micros = 5_000_000 + (idx as i64) * 100_000;
+                    let r = Ok(tracked_frame_for_role(
+                        contracts::StreamRole::Rgb,
+                        &mut rgb_seq,
+                        &mut rgb_ts,
+                        seqs[idx.min(seqs.len() - 1)],
+                        micros,
+                    ));
+                    let i = Ok((
+                        tracked_frame_for_role(
+                            contracts::StreamRole::Ir,
+                            &mut ir_seq,
+                            &mut ir_ts,
+                            1 + idx as u32,
+                            micros,
+                        ),
+                        stats(60.0),
+                    ));
+                    accumulate(
+                        into,
+                        &mut continuity,
+                        &r,
+                        &i,
+                        std::time::Duration::from_millis(20),
+                        None,
+                    );
+                }
+                Ok(())
+            },
+            2,
+            &probe_control(),
+            None,
+        )
+        .expect("contention probe");
+
+        let seq_record = report
+            .sequential_measurement
+            .as_ref()
+            .expect("sequential measurement record");
+        let (_, seq_rgb) = seq_record
+            .rates
+            .iter()
+            .find(|(role, _)| *role == measurement::MeasuredRole::Rgb)
+            .expect("sequential rgb evidence");
+        let seq_per_round: Vec<u32> = seq_rgb.rounds.iter().map(|r| r.continuity_errors).collect();
+        assert_eq!(seq_per_round, vec![1, 1]);
+        assert_eq!(seq_rgb.continuity_errors, 2);
+
+        let conc_record = report
+            .concurrent_measurement
+            .as_ref()
+            .expect("concurrent measurement record");
+        let (_, conc_rgb) = conc_record
+            .rates
+            .iter()
+            .find(|(role, _)| *role == measurement::MeasuredRole::Rgb)
+            .expect("concurrent rgb evidence");
+        let conc_per_round: Vec<u32> = conc_rgb
+            .rounds
+            .iter()
+            .map(|r| r.continuity_errors)
+            .collect();
+        assert_eq!(conc_per_round, vec![0, 1]);
+        assert_eq!(conc_rgb.continuity_errors, 1);
+    }
+
     #[test]
     fn identify_respects_fingerprint_mode_and_needs_a_camera() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33283,7 +33664,7 @@ mod tests {
     #[test]
     fn rate_shortfall_retains_the_lower_exact_delivered_to_floor_ratio() {
         let mut sample = PairSample::default();
-        let mut continuity = PairContinuityState::default();
+        let mut continuity = PairContinuityState::held();
         let ir = Ok((frame(&[20; 4]), stats(60.0)));
 
         for rgb in [

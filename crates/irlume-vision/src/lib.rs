@@ -1710,11 +1710,47 @@ mod onnx {
         if raw.len() != EMBED_DIM {
             return Err(err(format!("expected {EMBED_DIM}-D, got {}", raw.len())));
         }
+        if raw.iter().any(|x| !x.is_finite()) {
+            return Err(err("embedding output contains non-finite values"));
+        }
         let mut out = [0.0f32; EMBED_DIM];
         out.copy_from_slice(raw);
         let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
-        l2_normalize(&mut out);
-        Ok((out, norm))
+        if norm.is_finite() && norm > 1e-12 {
+            // Preserve exact f32 arithmetic and rounding for normal embeddings.
+            for x in &mut out {
+                *x /= norm;
+            }
+            if out.iter().any(|x| !x.is_finite()) {
+                return Err(err("invalid embedding norm"));
+            }
+            return Ok((out, norm));
+        }
+        if norm.is_infinite() {
+            // Finite components whose squares overflow f32 (for example 1e20):
+            // compute the L2 norm in f64 so valid finite vectors are normalized
+            // instead of dividing by infinity and returning zeros.
+            let norm_f64 = out
+                .iter()
+                .map(|&x| {
+                    let v = f64::from(x);
+                    v * v
+                })
+                .sum::<f64>()
+                .sqrt();
+            let norm_f32 = norm_f64 as f32;
+            if !norm_f64.is_finite() || !norm_f32.is_finite() || norm_f32 <= 1e-12 {
+                return Err(err("invalid embedding norm"));
+            }
+            for x in &mut out {
+                *x = (f64::from(*x) / norm_f64) as f32;
+            }
+            if out.iter().any(|x| !x.is_finite()) {
+                return Err(err("invalid embedding norm"));
+            }
+            return Ok((out, norm_f32));
+        }
+        Err(err("invalid embedding norm"))
     }
 
     pub(crate) fn decode_batch_embeddings_with_norms<const N: usize>(
@@ -4966,16 +5002,25 @@ mod onnx {
         mesh_box_valid(bbox, frame.width, frame.height).map_err(litert_error)
     }
 
-    /// P(fake) from the FLIR PAD logits;
-    /// outputs.
-    fn ir_p_fake(raw: &[f32]) -> irlume_common::Result<f32> {
-        if raw.len() < 2 {
+    /// P(fake) from the FLIR PAD logits; rejects wrong arity, non-finite
+    /// logits, or non-finite/out-of-range scores so runtime corruption fails
+    /// closed as an inference error rather than propagating `NaN`.
+    pub(crate) fn ir_p_fake(raw: &[f32]) -> irlume_common::Result<f32> {
+        if raw.len() != 2 {
             return Err(err("PAD model: expected 2 output logits"));
         }
+        // Class index 0 = fake, 1 = real.
         let (a, b2) = (raw[0], raw[1]);
+        if !a.is_finite() || !b2.is_finite() {
+            return Err(err("PAD model: non-finite output logits"));
+        }
         let m = a.max(b2);
         let (ea, eb) = ((a - m).exp(), (b2 - m).exp());
-        Ok(ea / (ea + eb)) // softmax index 0 = P(fake)
+        let p = ea / (ea + eb); // softmax index 0 = P(fake)
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(err("PAD model: non-finite or out-of-range score"));
+        }
+        Ok(p)
     }
 
     /// Phase-1 gate: embed the SAME aligned chip twice; cosine MUST be ~= 1.0.
@@ -6192,6 +6237,38 @@ mod model_tests {
         );
     }
 
+    #[test]
+    fn ir_p_fake_rejects_wrong_arity_non_finite_and_preserves_fake_index() {
+        assert!(crate::onnx::ir_p_fake(&[]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[0.0]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[0.0, 0.0, 0.0]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[f32::NAN, 0.0]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[0.0, f32::NAN]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[f32::NAN, f32::NAN]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[f32::INFINITY, 0.0]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[0.0, f32::INFINITY]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[f32::NEG_INFINITY, 0.0]).is_err());
+        assert!(crate::onnx::ir_p_fake(&[0.0, f32::NEG_INFINITY]).is_err());
+
+        let half = crate::onnx::ir_p_fake(&[0.0, 0.0]).expect("equal logits");
+        assert!((half - 0.5).abs() < 1e-6, "expected 0.5, got {half}");
+        // Class index 0 = P(fake), opposite of ViT's index 1.
+        let fake = crate::onnx::ir_p_fake(&[1000.0, -1000.0]).expect("fake extreme");
+        assert_eq!(fake, 1.0);
+        let real = crate::onnx::ir_p_fake(&[-1000.0, 1000.0]).expect("real extreme");
+        assert_eq!(real, 0.0);
+        let max_fake = crate::onnx::ir_p_fake(&[f32::MAX, -f32::MAX]).expect("max fake");
+        assert_eq!(max_fake, 1.0);
+        let max_real = crate::onnx::ir_p_fake(&[-f32::MAX, f32::MAX]).expect("max real");
+        assert_eq!(max_real, 0.0);
+        let subnormal =
+            crate::onnx::ir_p_fake(&[f32::MIN_POSITIVE * 0.5, 0.0]).expect("subnormal logits");
+        assert!(
+            (subnormal - 0.5).abs() < 1e-6,
+            "expected ~0.5, got {subnormal}"
+        );
+    }
+
     fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
             let mut b = (v & 0x7f) as u8;
@@ -6685,6 +6762,84 @@ mod model_tests {
         );
         assert!(onnx::decode_batch_embeddings::<3>(&raw[..3 * EMBED_DIM - 1]).is_err());
         assert!(onnx::decode_batch_embeddings::<2>(&raw).is_err());
+    }
+
+    #[test]
+    fn embedding_and_norm_rejects_invalid_rows_and_handles_large_finite_vectors() {
+        // Zero, NaN, and Inf rows must never decode as Ok.
+        let zeros = vec![0.0f32; EMBED_DIM];
+        assert!(onnx::embedding_and_norm(&zeros).is_err());
+
+        let mut with_nan = vec![0.0f32; EMBED_DIM];
+        with_nan[0] = 1.0;
+        with_nan[17] = f32::NAN;
+        assert!(onnx::embedding_and_norm(&with_nan).is_err());
+
+        let mut with_pos_inf = vec![0.0f32; EMBED_DIM];
+        with_pos_inf[0] = f32::INFINITY;
+        assert!(onnx::embedding_and_norm(&with_pos_inf).is_err());
+
+        let mut with_neg_inf = vec![0.0f32; EMBED_DIM];
+        with_neg_inf[5] = f32::NEG_INFINITY;
+        assert!(onnx::embedding_and_norm(&with_neg_inf).is_err());
+
+        // A finite vector whose true L2 norm exceeds f32::MAX must also fail cleanly.
+        let all_max = vec![f32::MAX; EMBED_DIM];
+        assert!(onnx::embedding_and_norm(&all_max).is_err());
+
+        // A large finite vector whose components square past f32::MAX must normalize
+        // to the true unit axis rather than overflowing norm to inf and zeroing output.
+        let mut large_axis = vec![0.0f32; EMBED_DIM];
+        large_axis[0] = 1e20f32;
+        let (emb, norm) =
+            onnx::embedding_and_norm(&large_axis).expect("1e20 finite vector has finite true norm");
+        assert!(norm.is_finite(), "expected finite norm, got {norm}");
+        assert!(
+            ((norm - 1e20f32) / 1e20f32).abs() < 1e-6,
+            "expected norm ~1e20, got {norm}"
+        );
+        assert_eq!(emb[0], 1.0);
+        assert!(emb[1..].iter().all(|&v| v == 0.0));
+
+        let mut large_345 = vec![0.0f32; EMBED_DIM];
+        large_345[0] = 3e20f32;
+        large_345[1] = 4e20f32;
+        let (emb345, norm345) =
+            onnx::embedding_and_norm(&large_345).expect("3e20/4e20 finite vector");
+        assert!(norm345.is_finite());
+        assert!(((norm345 - 5e20f32) / 5e20f32).abs() < 1e-6);
+        assert!((emb345[0] - 0.6).abs() < 1e-6, "emb345[0]={}", emb345[0]);
+        assert!((emb345[1] - 0.8).abs() < 1e-6, "emb345[1]={}", emb345[1]);
+
+        // A single bad row inside a batch must reject the entire batch.
+        let mut good_row = vec![0.0f32; EMBED_DIM];
+        good_row[0] = 3.0;
+        good_row[1] = 4.0;
+        for bad_row in [&zeros, &with_nan, &with_pos_inf] {
+            let mut batch_bad_second = good_row.clone();
+            batch_bad_second.extend_from_slice(bad_row);
+            assert!(onnx::decode_batch_embeddings_with_norms::<2>(&batch_bad_second).is_err());
+
+            let mut batch_bad_first = bad_row.clone();
+            batch_bad_first.extend_from_slice(&good_row);
+            assert!(onnx::decode_batch_embeddings_with_norms::<2>(&batch_bad_first).is_err());
+        }
+
+        // Normal rows keep exact f32 bitwise parity with direct f32 L2 normalization.
+        let normal: Vec<f32> = (0..EMBED_DIM)
+            .map(|i| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                sign * (0.25 + ((i * 13) % 31) as f32 * 0.03125)
+            })
+            .collect();
+        let expected_norm = normal.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut expected_emb = [0.0f32; EMBED_DIM];
+        for (dst, &src) in expected_emb.iter_mut().zip(&normal) {
+            *dst = src / expected_norm;
+        }
+        let (got_emb, got_norm) = onnx::embedding_and_norm(&normal).expect("normal row");
+        assert_eq!(got_norm.to_bits(), expected_norm.to_bits());
+        assert_eq!(got_emb.map(f32::to_bits), expected_emb.map(f32::to_bits));
     }
 
     #[test]

@@ -297,7 +297,7 @@ pub enum InstallOrigin {
     Ppa,
     /// The nightly PPA, `ppa:archledger/irlume-nightly` (ADR-0037).
     PpaNightly,
-    /// dpkg-owned with no PPA source behind it (release-asset .deb).
+    /// dpkg-owned with no recognized PPA source behind it (local or release-asset .deb).
     LocalDeb,
     /// pacman-owned (AUR or local makepkg).
     ArchPkg,
@@ -329,7 +329,7 @@ impl InstallOrigin {
             }
             InstallOrigin::LocalRpm(repo) => format!("RPM from repo `{repo}` (not the Copr)"),
             InstallOrigin::Ppa => "Launchpad PPA (ppa:archledger/irlume)".into(),
-            InstallOrigin::LocalDeb => "local .deb (GitHub release asset)".into(),
+            InstallOrigin::LocalDeb => "local .deb (source unverified)".into(),
             InstallOrigin::ArchPkg => "pacman package (AUR / makepkg)".into(),
             InstallOrigin::Source => "source / dev install (no package manager owns it)".into(),
         }
@@ -1966,29 +1966,35 @@ pub fn detect(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(10);
     }
-    let up = reach == DaemonReach::Running;
-    let enrolled = matches!(
-        daemon_request(&Request::ListProfiles {
+    let enrolled = if reach == DaemonReach::Running {
+        match daemon_request(&Request::ListProfiles {
             user,
             structured_errors: false,
             handles: false,
             report_backend_generation: false,
-        }),
-        Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty()
-    );
-    if up && enrolled {
+        }) {
+            Ok(Response::Enrollment { profiles, .. }) => Some(!profiles.is_empty()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if reach == DaemonReach::Running && enrolled == Some(true) {
         println!("ready: daemon running and a face is enrolled");
         ExitCode::SUCCESS
     } else {
-        println!(
-            "partial: installed but not ready ({}{})",
-            if up { "daemon up" } else { "daemon down" },
-            if enrolled {
-                ", enrolled"
-            } else {
-                ", not enrolled"
-            }
-        );
+        let daemon_label = match reach {
+            DaemonReach::Running => "daemon up",
+            DaemonReach::Starting => "daemon starting",
+            DaemonReach::Down => "daemon down",
+            DaemonReach::AccessDenied => unreachable!("handled above"),
+        };
+        let enrollment_label = match enrolled {
+            Some(true) => ", enrolled",
+            Some(false) => ", not enrolled",
+            None => ", enrollment unknown",
+        };
+        println!("partial: installed but not ready ({daemon_label}{enrollment_label})");
         ExitCode::from(10)
     }
 }
@@ -5256,5 +5262,88 @@ mod policy_tests {
             no_stdout,
         )
         .is_err());
+    }
+
+    #[test]
+    fn local_deb_reports_unverified_source_while_ppa_lanes_stay_distinct() {
+        use super::{detect_install_origin_with, origin_detail, InstallOrigin, SystemCommand};
+        use irlume_common::platform::DistroFamily;
+
+        assert_eq!(
+            InstallOrigin::LocalDeb.describe(),
+            "local .deb (source unverified)"
+        );
+        assert_eq!(
+            origin_detail(&InstallOrigin::LocalDeb),
+            "local .deb (source unverified)"
+        );
+        assert!(!InstallOrigin::LocalDeb
+            .describe()
+            .contains("GitHub release asset"));
+
+        let installed = |_: SystemCommand, _: &[&str]| {
+            Ok((Some(0), "install ok installed".into(), String::new()))
+        };
+
+        // Local rebuild: apt-cache lists only dpkg status -> LocalDeb.
+        let local_policy = "\
+irlume:
+  Installed: 0.21.0
+  Candidate: 0.21.0
+  Version table:
+ *** 0.21.0 100
+        100 /var/lib/dpkg/status
+";
+        let origin = detect_install_origin_with(DistroFamily::Debian, installed, |_, _| {
+            Some(local_policy.into())
+        })
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::LocalDeb);
+        assert_eq!(origin_detail(&origin), "local .deb (source unverified)");
+
+        // Absent apt metadata -> LocalDeb.
+        let origin =
+            detect_install_origin_with(DistroFamily::Debian, installed, |_, _| None).unwrap();
+        assert_eq!(origin, InstallOrigin::LocalDeb);
+        assert_eq!(origin_detail(&origin), "local .deb (source unverified)");
+
+        // Release PPA lane.
+        let release_policy = "\
+irlume:
+  Installed: 0.21.0-1~ubuntu24.04.1
+  Candidate: 0.21.0-1~ubuntu24.04.1
+  Version table:
+ *** 0.21.0-1~ubuntu24.04.1 500
+        500 https://ppa.launchpadcontent.net/archledger/irlume/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+";
+        let origin = detect_install_origin_with(DistroFamily::Debian, installed, |_, _| {
+            Some(release_policy.into())
+        })
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::Ppa);
+        assert_eq!(
+            origin_detail(&origin),
+            "Launchpad PPA (ppa:archledger/irlume)"
+        );
+
+        // Nightly PPA lane.
+        let nightly_policy = "\
+irlume:
+  Installed: 0.21.0+git4.gabcdef0-1~ubuntu24.04.1
+  Candidate: 0.21.0+git4.gabcdef0-1~ubuntu24.04.1
+  Version table:
+ *** 0.21.0+git4.gabcdef0-1~ubuntu24.04.1 500
+        500 https://ppa.launchpadcontent.net/archledger/irlume-nightly/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+";
+        let origin = detect_install_origin_with(DistroFamily::Debian, installed, |_, _| {
+            Some(nightly_policy.into())
+        })
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::PpaNightly);
+        assert!(origin
+            .describe()
+            .contains("Launchpad PPA nightly (ppa:archledger/irlume-nightly)"));
     }
 }

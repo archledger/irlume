@@ -50,6 +50,78 @@ fn version_json_is_one_machine_document() {
     );
 }
 
+#[test]
+fn version_aliases_behave_identically_across_json_contracts_and_errors() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["version", "--json", "--contract", "1"])
+        .output()
+        .expect("run canonical version");
+    assert!(canonical.status.success());
+    let canonical_doc: Value = serde_json::from_slice(&canonical.stdout).expect("valid JSON");
+
+    for spelling in ["version", "--version", "-V"] {
+        // Supported contract 1 (implicit and explicit) produces identical JSON.
+        for extra in [&["--json"][..], &["--json", "--contract", "1"][..]] {
+            let mut args = vec![spelling];
+            args.extend_from_slice(extra);
+            let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+                .args(&args)
+                .output()
+                .expect("run irlume");
+            assert_eq!(output.status.code(), Some(0), "args={args:?}");
+            assert!(output.stderr.is_empty(), "args={args:?}");
+            assert_eq!(
+                output.stdout.iter().filter(|&&b| b == b'\n').count(),
+                1,
+                "args={args:?}"
+            );
+            let doc: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+            assert_eq!(doc, canonical_doc, "args={args:?}");
+        }
+
+        // Unsupported contract returns exit 2 + unsupported-contract JSON document.
+        let unsupported = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args([spelling, "--json", "--contract", "9"])
+            .output()
+            .expect("run irlume");
+        assert_eq!(unsupported.status.code(), Some(2), "spelling={spelling}");
+        assert!(unsupported.stderr.is_empty(), "spelling={spelling}");
+        let doc: Value = serde_json::from_slice(&unsupported.stdout).expect("valid JSON");
+        assert_eq!(doc["command"], "version");
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "unsupported-contract");
+
+        // Stray argument with --json returns exit 2 + usage-error JSON document.
+        let usage = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args([spelling, "--json", "--extra"])
+            .output()
+            .expect("run irlume");
+        assert_eq!(usage.status.code(), Some(2), "spelling={spelling}");
+        assert!(usage.stderr.is_empty(), "spelling={spelling}");
+        let doc: Value = serde_json::from_slice(&usage.stdout).expect("valid JSON");
+        assert_eq!(doc["command"], "version");
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "usage-error");
+
+        // Non-UTF-8 trailing arg routes to structured Contract 1 usage-error JSON.
+        let bad_utf8 = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .arg(spelling)
+            .arg("--json")
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .expect("run irlume");
+        assert_eq!(bad_utf8.status.code(), Some(2), "spelling={spelling}");
+        assert!(bad_utf8.stderr.is_empty(), "spelling={spelling}");
+        let doc: Value = serde_json::from_slice(&bad_utf8.stdout).expect("valid JSON");
+        assert_eq!(doc["command"], "version");
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "usage-error");
+    }
+}
+
 /// `irlume camera census --json` (#575): one machine document whose data is
 /// the full census, every row carrying class, verdict, and the evidence it
 /// keyed on. Runs CLI-side like doctor, so no daemon is needed and the test
@@ -315,6 +387,130 @@ fn auth_test_refusals_are_one_document_not_a_stream() {
         assert!(document.get("sequence").is_none());
         assert!(document.get("operation_id").is_none());
     }
+}
+
+#[test]
+fn camera_machine_not_authorized_names_active_local_session() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir =
+        std::env::temp_dir().join(format!("irlume-auth-unauth-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. `auth test --events=jsonl` receiving OperationError(NotAuthorized)
+    // retains code `not-authorized`, exit 1, and names both ownership and
+    // active local session.
+    let sock_auth = runtime_dir.join("auth.sock");
+    let listener_auth = UnixListener::bind(&sock_auth).unwrap();
+    let server_auth = std::thread::spawn(move || {
+        let (mut stream, _) = listener_auth.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        stream
+            .write_all(b"{\"OperationError\":{\"code\":\"not-authorized\",\"retryable\":false}}\n")
+            .unwrap();
+    });
+    let out_auth = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["auth", "test", "--events=jsonl"])
+        .env("IRLUME_SOCKET", &sock_auth)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server_auth.join().unwrap();
+    assert_eq!(out_auth.status.code(), Some(1));
+    assert!(out_auth.stderr.is_empty());
+    let lines: Vec<Value> = String::from_utf8(out_auth.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let terminal = lines.last().expect("terminal event");
+    assert_eq!(terminal["event"], "error");
+    assert_eq!(terminal["terminal"], true);
+    assert_eq!(terminal["error"]["code"], "not-authorized");
+    assert_eq!(terminal["error"]["retryable"], false);
+    assert_eq!(
+        terminal["error"]["message"],
+        "Not authorized. Run as the account owner in an active local session, or as root."
+    );
+
+    // 2. `camera diagnostics --json` receiving OperationError(NotAuthorized)
+    // carries the same active-local-session guidance.
+    let sock_diag = runtime_dir.join("diag.sock");
+    let listener_diag = UnixListener::bind(&sock_diag).unwrap();
+    let server_diag = std::thread::spawn(move || {
+        let (mut stream, _) = listener_diag.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        stream
+            .write_all(b"{\"OperationError\":{\"code\":\"not-authorized\",\"retryable\":false}}\n")
+            .unwrap();
+    });
+    let out_diag = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &sock_diag)
+        .output()
+        .unwrap();
+    server_diag.join().unwrap();
+    assert_eq!(out_diag.status.code(), Some(1));
+    let diag_doc: Value = serde_json::from_slice(&out_diag.stdout).expect("valid JSON");
+    assert_eq!(diag_doc["error"]["code"], "not-authorized");
+    assert_eq!(
+        diag_doc["error"]["message"],
+        "Not authorized. Run as the account owner in an active local session, or as root."
+    );
+
+    // 3. Non-camera `profiles list --json` retains the ownership-only message.
+    let sock_list = runtime_dir.join("list.sock");
+    let listener_list = UnixListener::bind(&sock_list).unwrap();
+    let server_list = std::thread::spawn(move || {
+        let (mut stream, _) = listener_list.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        stream
+            .write_all(b"{\"OperationError\":{\"code\":\"not-authorized\",\"retryable\":false}}\n")
+            .unwrap();
+    });
+    let out_list = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["profiles", "list", "--json"])
+        .env("IRLUME_SOCKET", &sock_list)
+        .output()
+        .unwrap();
+    server_list.join().unwrap();
+    assert_eq!(out_list.status.code(), Some(1));
+    let list_doc: Value = serde_json::from_slice(&out_list.stdout).expect("valid JSON");
+    assert_eq!(list_doc["error"]["code"], "not-authorized");
+    assert_eq!(
+        list_doc["error"]["message"],
+        "Not authorized. Run as the account owner or as root."
+    );
+
+    // 4. For non-root callers, an absent XDG_RUNTIME_DIR refuses before the
+    // stream with exit 2 and points to a private runtime directory.
+    // SAFETY: geteuid has no arguments or preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let out_no_rt = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["auth", "test", "--events=jsonl"])
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(out_no_rt.status.code(), Some(2));
+        let doc: Value = serde_json::from_slice(&out_no_rt.stdout).expect("valid JSON");
+        assert_eq!(doc["command"], "auth.test");
+        assert_eq!(doc["error"]["code"], "operation-failed");
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("XDG_RUNTIME_DIR")),
+            "expected runtime dir guidance: {doc}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
 }
 
 /// The published fixture is a real capture, so it is also the regression test

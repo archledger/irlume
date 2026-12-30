@@ -689,21 +689,21 @@ fn a_user_report_from_an_older_irlumed_asks_for_one_made_after_a_restart() {
     }
 }
 
-/// Run with `input` piped to stdin.
-fn run_stdin(cmd: &mut Command, input: &str) -> (i32, String, String) {
+/// Run with raw `input` bytes piped to stdin.
+fn run_stdin_bytes(cmd: &mut Command, input: &[u8]) -> (i32, String, String) {
     let mut child = cmd.stdin(Stdio::piped()).spawn().expect("spawn irlume");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
     let out = child.wait_with_output().expect("wait irlume");
     (
         out.status.code().expect("no exit code (signal?)"),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Run with `input` piped to stdin.
+fn run_stdin(cmd: &mut Command, input: &str) -> (i32, String, String) {
+    run_stdin_bytes(cmd, input.as_bytes())
 }
 
 // ---------------------------------------------------------------- version/help
@@ -1550,6 +1550,105 @@ fn detect_never_reports_ready_without_a_daemon() {
 }
 
 #[test]
+fn detect_distinguishes_starting_unknown_empty_and_enrolled_states() {
+    use irlume_common::ProfileSummary;
+
+    // 1. Daemon starting: report starting + enrollment unknown, and do not
+    // queue ListProfiles while starting (exactly 1 RPC: Ping).
+    let sb = Sandbox::new("detect-starting");
+    let log = serve(&sock(&sb), |req| match req {
+        Request::Ping => Response::Ok("starting: loading models".into()),
+        other => Response::Error(format!("unexpected request while starting: {other:?}")),
+    });
+    let (code, out, err) = run(&mut sb.cmd(&["detect", "--user", "tester"]));
+    assert_eq!(code, 10, "stdout={out} stderr={err}");
+    assert!(
+        out.contains("daemon starting") && out.contains("enrollment unknown"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("daemon down") && !out.contains("not enrolled"),
+        "{out}"
+    );
+    assert_eq!(
+        log.lock().unwrap().len(),
+        1,
+        "starting daemon must only receive Ping: {:?}",
+        log.lock().unwrap()
+    );
+
+    // 2. Daemon running, ListProfiles fails (busy): report daemon up +
+    // enrollment unknown, never "not enrolled".
+    let sb = Sandbox::new("detect-busy");
+    let log = serve(&sock(&sb), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::ListProfiles { .. } => Response::Error("daemon busy".into()),
+        other => Response::Error(format!("unexpected request: {other:?}")),
+    });
+    let (code, out, err) = run(&mut sb.cmd(&["detect", "--user", "tester"]));
+    assert_eq!(code, 10, "stdout={out} stderr={err}");
+    assert!(
+        out.contains("daemon up") && out.contains("enrollment unknown"),
+        "{out}"
+    );
+    assert!(!out.contains("not enrolled"), "{out}");
+    assert_eq!(log.lock().unwrap().len(), 2);
+
+    // 3. Daemon running, ListProfiles returns empty list -> not enrolled.
+    let sb = Sandbox::new("detect-empty");
+    let log = serve(&sock(&sb), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: Vec::new(),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+            backend_generation: None,
+        },
+        other => Response::Error(format!("unexpected request: {other:?}")),
+    });
+    let (code, out, err) = run(&mut sb.cmd(&["detect", "--user", "tester"]));
+    assert_eq!(code, 10, "stdout={out} stderr={err}");
+    assert!(
+        out.contains("daemon up") && out.contains("not enrolled"),
+        "{out}"
+    );
+    assert_eq!(log.lock().unwrap().len(), 2);
+
+    // 4. Daemon running, ListProfiles returns a profile -> ready (exit 0).
+    let sb = Sandbox::new("detect-ready");
+    let log = serve(&sock(&sb), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: vec![ProfileSummary {
+                name: "Primary".into(),
+                scans: vec!["Scan 1".into()],
+                scans_by_recognizer: Default::default(),
+                live_recognizer: None,
+                scan_captured_at: Vec::new(),
+                ir: None,
+                coverage: None,
+            }],
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+            backend_generation: None,
+        },
+        other => Response::Error(format!("unexpected request: {other:?}")),
+    });
+    let (code, out, err) = run(&mut sb.cmd(&["detect", "--user", "tester"]));
+    assert_eq!(code, 0, "stdout={out} stderr={err}");
+    assert!(out.starts_with("ready:"), "{out}");
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn diag_falls_back_to_the_daemon_summary_and_reports_unknown() {
     let sb = Sandbox::new("diag");
     let (code, out, _) = run(&mut sb.cmd(&["diag", "--user", "tester"]));
@@ -2036,6 +2135,30 @@ fn logs_propagates_a_journalctl_failure() {
     sb.fake_tool("journalctl", "exit 3");
     let (code, _, _) = run(&mut sb.cmd_with_fakes(&["logs"]));
     assert_eq!(code, 1);
+}
+
+#[test]
+fn logs_since_failure_hint_is_conditional_for_unrelated_journalctl_exit() {
+    let sb = Sandbox::new("logssincefail");
+    sb.fake_tool("journalctl", "echo 'journal unavailable' >&2; exit 3");
+    let (code, _, err) = run(&mut sb.cmd_with_fakes(&["logs", "--since", "5m"]));
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("journal unavailable"),
+        "child diagnostic must be preserved: {err}"
+    );
+    assert!(
+        err.contains("'5 min ago'") && err.contains("irlume logs --since"),
+        "hint must name the normalized window and retry command: {err}"
+    );
+    assert!(
+        err.contains("if "),
+        "hint must be phrased conditionally when cause is unknown: {err}"
+    );
+    assert!(
+        !err.contains("journalctl rejected"),
+        "must not assert timestamp rejection for unrelated failures: {err}"
+    );
 }
 
 #[test]
@@ -6783,6 +6906,34 @@ fn recovery_setup_enforces_the_strength_floor_on_the_piped_path() {
 }
 
 #[test]
+fn recovery_setup_and_restore_report_invalid_utf8_input_without_request() {
+    let sb = Sandbox::new("recoverybadutf8");
+    let log = serve(&sock(&sb), |_| Response::Ok("must not run".into()));
+    let bad_bytes = b"\xff\xfeinvalid-secret-payload\n";
+
+    for sub in ["setup", "restore"] {
+        let (code, _, err) = run_stdin_bytes(
+            &mut sb.cmd(&["recovery", sub, "--user", "tester"]),
+            bad_bytes,
+        );
+        assert_ne!(code, 0, "recovery {sub} must fail on invalid UTF-8");
+        assert!(
+            err.contains("could not read passphrase"),
+            "recovery {sub} must print a diagnostic on read failure: {err}"
+        );
+        assert!(
+            !err.contains("invalid-secret-payload"),
+            "recovery {sub} diagnostic must be fixed and input-free: {err}"
+        );
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "failed passphrase reads must not reach the daemon: {:?}",
+        log.lock().unwrap()
+    );
+}
+
+#[test]
 fn recovery_setup_error_names_the_enroll_first_remedy() {
     let sb = Sandbox::new("recoveryerr");
     serve(&sock(&sb), |_| {
@@ -7479,6 +7630,67 @@ fn enroll_reports_a_new_profile_and_forwards_the_flags() {
             assert!(!reset, "--reset was not passed");
         }
         other => panic!("expected an Enroll request, got {other:?}"),
+    }
+}
+
+#[test]
+fn enroll_rejects_missing_name_and_conflicting_modes_and_preserves_hyphenated_equals_name() {
+    let sb = Sandbox::new("enroll-validate");
+    let log = serve(&sock(&sb), |req| match req {
+        Request::Enroll { profile, .. } => Response::Enrolled {
+            profile: profile.clone().unwrap_or_else(|| "Default".into()),
+            created: true,
+            added: 2,
+            total: 2,
+            room: Some(28),
+            added_scans: vec!["Scan 1".into(), "Scan 2".into()],
+            ambient_lit: None,
+            coverage: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+
+    for invalid in [
+        &["enroll", "--user", "tester", "--name"][..],
+        &["enroll", "--user", "tester", "--name="][..],
+        &["enroll", "--user", "tester", "--name", "--reset"][..],
+        &["enroll", "--user", "tester", "--name", "A", "--name", "B"][..],
+        &["enroll", "--user", "tester", "--reset", "--add-camera"][..],
+        &["enroll", "--user", "tester", "--add-camera", "--reset"][..],
+        &["enroll", "--user", "tester", "--bogus"][..],
+        &["enroll", "--user", "tester", "extra"][..],
+    ] {
+        let (code, _, err) = run(&mut sb.cmd(invalid));
+        assert_eq!(code, 2, "invalid={invalid:?} stderr={err}");
+        assert!(err.contains("[enroll]"), "invalid={invalid:?} stderr={err}");
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "invalid enroll arguments must never dispatch an RPC: {:?}",
+        log.lock().unwrap()
+    );
+
+    // Literal leading hyphens continue to work via `--name=VALUE`.
+    for literal in ["--leading-hyphen", "-short"] {
+        let flag = format!("--name={literal}");
+        let (code, out, err) =
+            run(&mut sb.cmd(&["enroll", "--user", "tester", flag.as_str(), "--scans=2"]));
+        assert_eq!(code, 0, "literal={literal} stdout={out} stderr={err}");
+        let req = log.lock().unwrap().pop().expect("Enroll request");
+        match req {
+            Request::Enroll {
+                user,
+                profile,
+                scans,
+                reset,
+            } => {
+                assert_eq!(user, "tester");
+                assert_eq!(profile.as_deref(), Some(literal));
+                assert_eq!(scans, Some(2));
+                assert!(!reset);
+            }
+            other => panic!("expected Enroll for {literal}, got {other:?}"),
+        }
     }
 }
 
@@ -10557,6 +10769,41 @@ fn ir_setup_rejects_unknown_flags_with_usage_exit_and_no_daemon_request() {
         log.lock().unwrap().is_empty(),
         "unknown flags must never send SetupIrEmitter to the daemon"
     );
+}
+
+#[test]
+fn camera_tune_rejects_unknown_options_and_positionals_with_zero_rpcs() {
+    let sb = Sandbox::new("cameratune-badflag");
+    let log = serve(&sock(&sb), |_| Response::Ok("should not run".into()));
+    let export = sb.path("work/never-created.json");
+    let export_arg = format!("--emit-record={}", export.display());
+    for argv in [
+        &["camera-tune", "--dry-run"][..],
+        &["camera-tune", "--round", "1"][..],
+        &["camera-tune", "--rounds", "3", "--dry-run"][..],
+        &["camera-tune", "extra"][..],
+        &["camera-tune", "--rounds=2", "extra"][..],
+        &["camera-tune", "--rounds"][..],
+        &["camera-tune", "--rounds="][..],
+        &["camera-tune", "--rounds", "0"][..],
+        &["camera-tune", "--rounds", "2", "--rounds", "3"][..],
+        &["camera-tune", export_arg.as_str(), "--dry-run"][..],
+    ] {
+        let (code, out, err) = run(&mut sb.cmd(argv));
+        assert_eq!(code, 2, "argv={argv:?} stdout={out} stderr={err}");
+        assert!(out.is_empty(), "argv={argv:?} stdout={out}");
+        assert!(err.contains("[camera-tune]"), "argv={argv:?} stderr={err}");
+        assert!(
+            !err.contains("tuning uses RGB and IR"),
+            "argv={argv:?} must fail before tuning notice: {err}"
+        );
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "invalid camera-tune options must never send TuneCaptureMode: {:?}",
+        log.lock().unwrap()
+    );
+    assert!(!export.exists());
 }
 
 #[test]

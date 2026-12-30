@@ -100,14 +100,16 @@ fn normalize_since(value: &str) -> String {
     }
 }
 
-/// What `view` prints when journalctl itself rejects the `--since` value
-/// anyway: the accepted syntax and the exact retry command, so the user never
-/// sees journalctl's bare parse error alone. Pure, so the wording is pinned.
-fn since_hint(rejected: &str) -> String {
+/// Conditional hint `view` prints when `journalctl` exits non-zero while a
+/// `--since` window was passed: child stderr is inherited directly, so this
+/// reminds the user of accepted `--since` syntax without blaming `--since`
+/// for unrelated `journalctl` failures. Pure, so the wording is pinned.
+fn since_hint(since_value: &str) -> String {
     format!(
-        "[logs] journalctl rejected --since '{rejected}'. Accepted: an absolute timestamp \
-         (2026-08-27 12:00:00), \"<N> sec|min|hr|day|week[s] ago\", or a negative offset \
-         like \"-90s\". Retry: irlume logs --since \"10 min ago\""
+        "[logs] hint: if the failure was due to --since '{since_value}', try a supported \
+         time format. Accepted: an absolute timestamp (2026-08-27 12:00:00), \
+         \"<N> sec|min|hr|day|week[s] ago\", or a negative offset like \"-90s\". \
+         Retry: irlume logs --since \"10 min ago\""
     )
 }
 
@@ -594,11 +596,20 @@ mod tests {
         );
     }
 
-    /// When journalctl still rejects the value, the hint names the accepted
-    /// syntax and carries the exact retry command (#561 acceptance).
+    /// When journalctl exits non-zero with a --since window, the hint is
+    /// phrased conditionally, names the accepted syntax, and carries the exact
+    /// retry command (#561 acceptance).
     #[test]
     fn the_failure_hint_names_accepted_syntax_and_the_retry_command() {
         let hint = since_hint("nonsense value");
+        assert!(
+            hint.contains("if "),
+            "must be phrased conditionally when cause is unknown: {hint}"
+        );
+        assert!(
+            !hint.contains("journalctl rejected"),
+            "must not claim timestamp rejection for unrelated failures: {hint}"
+        );
         assert!(
             hint.contains("Accepted"),
             "must say what is accepted: {hint}"
@@ -610,7 +621,7 @@ mod tests {
         let with_value = since_hint("2 fortnights");
         assert!(
             with_value.contains("'2 fortnights'"),
-            "must name the rejected value: {with_value}"
+            "must name the window value: {with_value}"
         );
     }
 

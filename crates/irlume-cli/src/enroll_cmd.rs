@@ -11,6 +11,7 @@ use crate::*;
 /// lives in one place because `enroll` was written without the check that
 /// `profiles add-scan` documents, so `enroll --scans abc` fired a real capture
 /// at the default count. `Ok(None)` means the flag was absent.
+#[cfg(test)]
 pub(crate) fn scans_flag(
     args: &[String],
     tool: &str,
@@ -531,6 +532,249 @@ fn enroll_improve(user: &str, improve: ImproveArgs) -> std::process::ExitCode {
     }
 }
 
+/// Enrollment mode for ordinary `irlume enroll` (excludes `--improve`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EnrollMode {
+    New { reset: bool },
+    AddCamera,
+}
+
+/// Validated arguments for ordinary `irlume enroll` (non-`--improve`).
+#[derive(Debug)]
+pub(crate) struct OrdinaryEnrollArgs {
+    pub(crate) name: Option<String>,
+    pub(crate) scans: Option<usize>,
+    pub(crate) mode: EnrollMode,
+    pub(crate) choice: Option<Box<irlume_common::live_camera::EnrollmentCameraChoice>>,
+    pub(crate) split_choice: Option<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>>,
+}
+
+fn is_ordinary_enroll_option(token: &str) -> bool {
+    matches!(
+        token,
+        "--user"
+            | "--name"
+            | "--scans"
+            | "--reset"
+            | "--add-camera"
+            | "--camera-choice"
+            | "--split-camera-choice"
+            | "--improve"
+            | "--profile"
+    ) || [
+        "--user=",
+        "--name=",
+        "--scans=",
+        "--reset=",
+        "--add-camera=",
+        "--camera-choice=",
+        "--split-camera-choice=",
+        "--improve=",
+        "--profile=",
+    ]
+    .iter()
+    .any(|prefix| token.starts_with(prefix))
+}
+
+fn decode_enrollment_camera_choice(
+    text: &str,
+) -> Result<Box<irlume_common::live_camera::EnrollmentCameraChoice>, String> {
+    serde_json::from_str::<irlume_common::live_camera::EnrollmentCameraChoice>(text)
+        .map(Box::new)
+        .map_err(|error| format!("invalid --camera-choice: {error}"))
+}
+
+fn decode_split_enrollment_camera_choice(
+    text: &str,
+) -> Result<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>, String> {
+    // A fixed reason for an unparseable choice, as `split add` gives, with
+    // the JSON position when the decoder has one.
+    serde_json::from_str(text).map_err(|error: serde_json::Error| {
+        let reason = "invalid --split-camera-choice: not a valid split choice";
+        match (error.line(), error.column()) {
+            (0, _) => reason.to_owned(),
+            (line, column) => format!("{reason} (JSON line {line}, column {column})"),
+        }
+    })
+}
+
+/// Parse and validate all arguments for ordinary `irlume enroll` before any
+/// RPC is dispatched.
+///
+/// Distinguishes missing option values from absent options, rejects conflicting
+/// modes (`--reset` and `--add-camera` in either order), and keeps
+/// `--name=VALUE` working for profile names with leading hyphens.
+pub(crate) fn parse_ordinary_enroll_args(args: &[String]) -> Result<OrdinaryEnrollArgs, String> {
+    let mut idx = usize::from(args.first().map(String::as_str) == Some("enroll"));
+    let mut seen_user = false;
+    let mut name: Option<String> = None;
+    let mut scans: Option<usize> = None;
+    let mut reset = false;
+    let mut add_camera = false;
+    let mut choice: Option<Box<irlume_common::live_camera::EnrollmentCameraChoice>> = None;
+    let mut split_choice: Option<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>> =
+        None;
+
+    while idx < args.len() {
+        let token = args[idx].as_str();
+        if let Some(step) = consume_global_user_flag(args, idx, &mut seen_user) {
+            idx = step?;
+            continue;
+        }
+        if token == "--name" {
+            if name.is_some() {
+                return Err("--name may be given only once".into());
+            }
+            let Some(val) = args.get(idx + 1).map(String::as_str) else {
+                return Err("--name requires a profile name".into());
+            };
+            if val.is_empty() || is_ordinary_enroll_option(val) {
+                return Err("--name requires a profile name".into());
+            }
+            name = Some(val.to_string());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--name=") {
+            if name.is_some() {
+                return Err("--name may be given only once".into());
+            }
+            if val.is_empty() {
+                return Err("--name requires a profile name".into());
+            }
+            name = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if token == "--scans" {
+            if scans.is_some() {
+                return Err("--scans may be given only once".into());
+            }
+            let Some(raw) = args.get(idx + 1).map(String::as_str) else {
+                return Err("--scans requires a count".into());
+            };
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "--scans must be a positive integer".to_string())?;
+            scans = Some(n);
+            idx += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--scans=") {
+            if scans.is_some() {
+                return Err("--scans may be given only once".into());
+            }
+            if raw.is_empty() {
+                return Err("--scans requires a count".into());
+            }
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "--scans must be a positive integer".to_string())?;
+            scans = Some(n);
+            idx += 1;
+            continue;
+        }
+        if token == "--reset" {
+            if reset {
+                return Err("--reset may be given only once".into());
+            }
+            reset = true;
+            idx += 1;
+            continue;
+        }
+        if token.starts_with("--reset=") {
+            return Err("--reset takes no value".into());
+        }
+        if token == "--add-camera" {
+            if add_camera {
+                return Err("--add-camera may be given only once".into());
+            }
+            add_camera = true;
+            idx += 1;
+            continue;
+        }
+        if token.starts_with("--add-camera=") {
+            return Err("--add-camera takes no value".into());
+        }
+        if token == "--camera-choice" {
+            if choice.is_some() {
+                return Err("--camera-choice may be given only once".into());
+            }
+            let Some(text) = args
+                .get(idx + 1)
+                .map(String::as_str)
+                .filter(|text| !text.is_empty() && !text.starts_with("--"))
+            else {
+                return Err("--camera-choice needs a JSON choice".into());
+            };
+            choice = Some(decode_enrollment_camera_choice(text)?);
+            idx += 2;
+            continue;
+        }
+        if let Some(text) = token.strip_prefix("--camera-choice=") {
+            if choice.is_some() {
+                return Err("--camera-choice may be given only once".into());
+            }
+            if text.is_empty() {
+                return Err("--camera-choice needs a JSON choice".into());
+            }
+            choice = Some(decode_enrollment_camera_choice(text)?);
+            idx += 1;
+            continue;
+        }
+        if token == "--split-camera-choice" {
+            if split_choice.is_some() {
+                return Err("--split-camera-choice may be given only once".into());
+            }
+            let Some(text) = args
+                .get(idx + 1)
+                .map(String::as_str)
+                .filter(|text| !text.is_empty() && !text.starts_with("--"))
+            else {
+                return Err("--split-camera-choice needs a JSON choice".into());
+            };
+            split_choice = Some(decode_split_enrollment_camera_choice(text)?);
+            idx += 2;
+            continue;
+        }
+        if let Some(text) = token.strip_prefix("--split-camera-choice=") {
+            if split_choice.is_some() {
+                return Err("--split-camera-choice may be given only once".into());
+            }
+            if text.is_empty() {
+                return Err("--split-camera-choice needs a JSON choice".into());
+            }
+            split_choice = Some(decode_split_enrollment_camera_choice(text)?);
+            idx += 1;
+            continue;
+        }
+        return Err(format!("unexpected argument '{token}'"));
+    }
+
+    if choice.is_some() && split_choice.is_some() {
+        return Err("--camera-choice and --split-camera-choice cannot be combined".into());
+    }
+    if reset && add_camera {
+        return Err("--reset and --add-camera cannot be combined".into());
+    }
+    let mode = if add_camera {
+        EnrollMode::AddCamera
+    } else {
+        EnrollMode::New { reset }
+    };
+    Ok(OrdinaryEnrollArgs {
+        name,
+        scans,
+        mode,
+        choice,
+        split_choice,
+    })
+}
+
 /// `irlume enroll --user U [--name "..."]`: enroll a NEW face profile (captures
 /// the default number of scans) via the daemon, which owns the camera. Default
 /// profile name is "Face Profile N".
@@ -545,28 +789,26 @@ pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     }
-    let name = flag(args, "--name").map(String::from);
-    let scans = match scans_flag(args, "enroll") {
-        Ok(s) => s,
-        Err(code) => return code,
+    let parsed = match parse_ordinary_enroll_args(args) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            eprintln!("[enroll] {reason}");
+            return std::process::ExitCode::from(2);
+        }
     };
-    let choice = match enrollment_camera_choice_flag(args) {
-        Ok(choice) => choice,
-        Err(code) => return code,
+    let OrdinaryEnrollArgs {
+        name,
+        scans,
+        mode,
+        choice,
+        split_choice,
+    } = parsed;
+    let reset = match mode {
+        EnrollMode::AddCamera => {
+            return enroll_add_camera(&user, name, scans, choice, split_choice);
+        }
+        EnrollMode::New { reset } => reset,
     };
-    let split_choice = match enrollment_split_camera_choice_flag(args) {
-        Ok(choice) => choice,
-        Err(code) => return code,
-    };
-    if choice.is_some() && split_choice.is_some() {
-        eprintln!("[enroll] --camera-choice and --split-camera-choice cannot be combined");
-        return std::process::ExitCode::from(2);
-    }
-    let reset = args.iter().any(|a| a == "--reset");
-    let add_camera = args.iter().any(|a| a == "--add-camera");
-    if add_camera {
-        return enroll_add_camera(&user, name, scans, choice, split_choice);
-    }
     if !is_root() {
         eprintln!("[enroll] approve the system authentication dialog before capture; each additional scan request needs approval");
     }
@@ -663,36 +905,6 @@ pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
     }
 }
 
-pub(crate) fn enrollment_camera_choice_flag(
-    args: &[String],
-) -> Result<Option<Box<irlume_common::live_camera::EnrollmentCameraChoice>>, std::process::ExitCode>
-{
-    let count = args
-        .iter()
-        .filter(|arg| arg.as_str() == "--camera-choice" || arg.starts_with("--camera-choice="))
-        .count();
-    if count == 0 {
-        return Ok(None);
-    }
-    let parse = || {
-        if count != 1 {
-            return Err("--camera-choice may be given only once".to_owned());
-        }
-        let text = flag(args, "--camera-choice")
-            .ok_or_else(|| "--camera-choice needs a JSON choice".to_owned())?;
-        serde_json::from_str::<irlume_common::live_camera::EnrollmentCameraChoice>(text)
-            .map(Box::new)
-            .map_err(|error| format!("invalid --camera-choice: {error}"))
-    };
-    match parse() {
-        Ok(choice) => Ok(Some(choice)),
-        Err(reason) => {
-            eprintln!("[enroll] {reason}");
-            Err(std::process::ExitCode::from(2))
-        }
-    }
-}
-
 /// The refusal text for the enrollment `request` that was sent. An older
 /// daemon answers a choice request it cannot decode with `bad request`: that
 /// means an upgrade, and the client never retries another operation.
@@ -709,52 +921,6 @@ pub(crate) fn enrollment_choice_error(error: &str, request: &irlume_common::Requ
             "operation-scoped camera choice needs a newer irlumed; restart it after the upgrade (no fallback attempted)".into()
         }
         _ => error.into(),
-    }
-}
-
-/// `--split-camera-choice JSON`: a split enrollment choice built from
-/// `irlume split list` (side guards plus the opaque authorization proof).
-/// Malformed choices are usage errors before any request; decoding also
-/// validates the choice.
-pub(crate) fn enrollment_split_camera_choice_flag(
-    args: &[String],
-) -> Result<
-    Option<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>>,
-    std::process::ExitCode,
-> {
-    let count = args
-        .iter()
-        .filter(|arg| {
-            arg.as_str() == "--split-camera-choice" || arg.starts_with("--split-camera-choice=")
-        })
-        .count();
-    if count == 0 {
-        return Ok(None);
-    }
-    let parse = || {
-        if count != 1 {
-            return Err("--split-camera-choice may be given only once".to_owned());
-        }
-        // An empty value or a following flag is a missing choice, as in `split`.
-        let text = flag(args, "--split-camera-choice")
-            .filter(|text| !text.is_empty() && !text.starts_with("--"))
-            .ok_or_else(|| "--split-camera-choice needs a JSON choice".to_owned())?;
-        // A fixed reason for an unparseable choice, as `split add` gives, with
-        // the JSON position when the decoder has one.
-        serde_json::from_str(text).map_err(|error: serde_json::Error| {
-            let reason = "invalid --split-camera-choice: not a valid split choice";
-            match (error.line(), error.column()) {
-                (0, _) => reason.to_owned(),
-                (line, column) => format!("{reason} (JSON line {line}, column {column})"),
-            }
-        })
-    };
-    match parse() {
-        Ok(choice) => Ok(Some(choice)),
-        Err(reason) => {
-            eprintln!("[enroll] {reason}");
-            Err(std::process::ExitCode::from(2))
-        }
     }
 }
 
@@ -1551,83 +1717,223 @@ pub(crate) fn measurement_drift_report(
     lines
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CameraTuneRecordMode {
+    None,
+    Emit(String),
+    Verify(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CameraTuneArgs {
+    rounds: Option<usize>,
+    record_mode: CameraTuneRecordMode,
+}
+
+fn parse_camera_tune_args(args: &[String]) -> Result<CameraTuneArgs, String> {
+    let opts = if args.first().map(String::as_str) == Some("camera-tune") {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut rounds: Option<usize> = None;
+    let mut emit_path: Option<String> = None;
+    let mut verify_path: Option<String> = None;
+    let mut idx = 0;
+
+    while idx < opts.len() {
+        let token = opts[idx].as_str();
+        if token == "--rounds" {
+            if rounds.is_some() {
+                return Err("[camera-tune] --rounds may be given only once".into());
+            }
+            let Some(raw) = opts.get(idx + 1).map(String::as_str) else {
+                return Err("[camera-tune] --rounds requires a positive integer".into());
+            };
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "[camera-tune] --rounds must be a positive integer".to_string())?;
+            rounds = Some(n);
+            idx += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--rounds=") {
+            if rounds.is_some() {
+                return Err("[camera-tune] --rounds may be given only once".into());
+            }
+            if raw.is_empty() {
+                return Err("[camera-tune] --rounds requires a positive integer".into());
+            }
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "[camera-tune] --rounds must be a positive integer".to_string())?;
+            rounds = Some(n);
+            idx += 1;
+            continue;
+        }
+        if token == "--emit-record" {
+            if emit_path.is_some() {
+                return Err("[camera-tune] --emit-record may be given only once".into());
+            }
+            let Some(raw) = opts.get(idx + 1).map(String::as_str) else {
+                return Err("[camera-tune] --emit-record requires a file path".into());
+            };
+            if raw.trim().is_empty() || raw.starts_with("--") {
+                return Err("[camera-tune] --emit-record requires a file path".into());
+            }
+            emit_path = Some(raw.to_string());
+            idx += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--emit-record=") {
+            if emit_path.is_some() {
+                return Err("[camera-tune] --emit-record may be given only once".into());
+            }
+            if raw.trim().is_empty() {
+                return Err("[camera-tune] --emit-record requires a file path".into());
+            }
+            emit_path = Some(raw.to_string());
+            idx += 1;
+            continue;
+        }
+        if token == "--verify-record" {
+            if verify_path.is_some() {
+                return Err("[camera-tune] --verify-record may be given only once".into());
+            }
+            let Some(raw) = opts.get(idx + 1).map(String::as_str) else {
+                return Err("[camera-tune] --verify-record requires a file path".into());
+            };
+            if raw.trim().is_empty() || raw.starts_with("--") {
+                return Err("[camera-tune] --verify-record requires a file path".into());
+            }
+            verify_path = Some(raw.to_string());
+            idx += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--verify-record=") {
+            if verify_path.is_some() {
+                return Err("[camera-tune] --verify-record may be given only once".into());
+            }
+            if raw.trim().is_empty() {
+                return Err("[camera-tune] --verify-record requires a file path".into());
+            }
+            verify_path = Some(raw.to_string());
+            idx += 1;
+            continue;
+        }
+        return Err(format!(
+            "[camera-tune] unknown option '{token}' \
+             (usage: irlume camera-tune [--rounds N] [--emit-record FILE | --verify-record FILE])"
+        ));
+    }
+
+    let record_mode = match (emit_path, verify_path) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "[camera-tune] --emit-record and --verify-record cannot be combined".into(),
+            );
+        }
+        (Some(path), None) => CameraTuneRecordMode::Emit(path),
+        (None, Some(path)) => CameraTuneRecordMode::Verify(path),
+        (None, None) => CameraTuneRecordMode::None,
+    };
+    Ok(CameraTuneArgs {
+        rounds,
+        record_mode,
+    })
+}
+
+/// Derive the replay round count for `--verify-record` from the reference
+/// artifact's recorded acceptance policy (`min_completed_rounds`), refusing
+/// unsupported policy versions, zero/overflowing counts, arm disagreements, or
+/// arms whose completed rounds exceed their own policy.
+fn reference_replay_rounds(
+    records: &[irlume_camera::measurement::MeasurementRecord],
+) -> Result<usize, String> {
+    let mut expected: Option<usize> = None;
+    for record in records {
+        if record.policy.policy_version != 1 {
+            return Err(format!(
+                "unsupported measurement policy version {}",
+                record.policy.policy_version
+            ));
+        }
+        if record.policy.min_completed_rounds == 0 {
+            return Err("reference policy requires at least 1 round".into());
+        }
+        let requested = usize::try_from(record.policy.min_completed_rounds)
+            .map_err(|_| "reference requested round count is out of range".to_string())?;
+        for (_, evidence) in &record.rates {
+            if evidence.rounds_completed > record.policy.min_completed_rounds {
+                return Err(format!(
+                    "reference arm '{}' completed {} rounds, exceeding policy {}",
+                    record.method, evidence.rounds_completed, record.policy.min_completed_rounds
+                ));
+            }
+        }
+        if let Some(prev) = expected {
+            if prev != requested {
+                return Err(format!(
+                    "reference arms disagree on requested round count ({prev} vs {requested})"
+                ));
+            }
+        } else {
+            expected = Some(requested);
+        }
+    }
+    expected.ok_or_else(|| "measurement artifact contains no records".into())
+}
+
+const EVIDENCE_PUBLISHED_SAVE_ERROR_PREFIX: &str =
+    "measurement evidence published; capture qualification:";
+
 pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
     use irlume_common::{Request, Response};
-    // Same rule as `enroll --scans`: this command fires the IR emitter for up to
-    // a minute, so an unparseable count is a usage error rather than a silent
-    // substitution of the default round count.
-    let mut rounds = match flag(args, "--rounds") {
-        None if flag_present(args, "--rounds") => {
-            eprintln!("[camera-tune] --rounds requires a positive integer");
-            return std::process::ExitCode::from(2);
-        }
-        None => None,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) if n > 0 => Some(n),
-            _ => {
-                eprintln!("[camera-tune] --rounds must be a positive integer");
-                return std::process::ExitCode::from(2);
-            }
-        },
-    };
-    // ADR-0023 verification: re-measure and compare against a reference
-    // artifact. Runs the same tune with a temporary evidence artifact, then
-    // prints per-arm drift. Reference rounds win so both runs judge the
-    // same workload.
-    let verify_record_path = match flag(args, "--verify-record") {
-        None if flag_present(args, "--verify-record") => {
-            eprintln!("[camera-tune] --verify-record requires a file path");
-            return std::process::ExitCode::from(2);
-        }
-        None => None,
-        Some(raw) if raw.trim().is_empty() => {
-            eprintln!("[camera-tune] --verify-record requires a file path");
-            return std::process::ExitCode::from(2);
-        }
-        Some(raw) => Some(raw.to_string()),
-    };
-    if verify_record_path.is_some() && flag_present(args, "--emit-record") {
-        eprintln!("[camera-tune] --emit-record and --verify-record cannot be combined");
-        return std::process::ExitCode::from(2);
-    }
-    let reference_records = match verify_record_path
-        .as_deref()
-        .map(measurement_records::read_reference)
-        .transpose()
-    {
-        Ok(records) => records,
-        Err(error) => {
-            eprintln!("[camera-tune] invalid reference: {error}");
+    // Parse and validate the full argument list once before creating artifacts
+    // or contacting the daemon.
+    let parsed = match parse_camera_tune_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
             return std::process::ExitCode::from(2);
         }
     };
-    if let Some(first) = reference_records
-        .as_ref()
-        .and_then(|records| records.iter().find_map(|r| r.rates.first()))
-    {
-        rounds = Some(first.1.rounds_completed.max(1) as usize);
-    }
-    // ADR-0023 evidence emission: asks the daemon to write the completed
-    // arms' measurement records as a JSON artifact. An unparseable or
-    // missing path is a usage error, same discipline as --rounds.
-    let emit_record_path = match flag(args, "--emit-record") {
-        None if flag_present(args, "--emit-record") => {
-            eprintln!("[camera-tune] --emit-record requires a file path");
-            return std::process::ExitCode::from(2);
+    let mut rounds = parsed.rounds;
+    let mut reference_records = None;
+    let mut emit_record_path = None;
+    match &parsed.record_mode {
+        CameraTuneRecordMode::Verify(path) => {
+            let records = match measurement_records::read_reference(path) {
+                Ok(records) => records,
+                Err(error) => {
+                    eprintln!("[camera-tune] invalid reference: {error}");
+                    return std::process::ExitCode::from(2);
+                }
+            };
+            let replay_rounds = match reference_replay_rounds(&records) {
+                Ok(n) => n,
+                Err(error) => {
+                    eprintln!("[camera-tune] invalid reference: {error}");
+                    return std::process::ExitCode::from(2);
+                }
+            };
+            // Reference policy rounds win so both runs judge the same workload.
+            rounds = Some(replay_rounds);
+            reference_records = Some(records);
         }
-        None => None,
-        Some(raw) if raw.trim().is_empty() => {
-            eprintln!("[camera-tune] --emit-record requires a file path");
-            return std::process::ExitCode::from(2);
-        }
-        Some(raw) => match measurement_records::output_path(raw) {
-            Ok(path) => Some(path),
+        CameraTuneRecordMode::Emit(raw) => match measurement_records::output_path(raw) {
+            Ok(path) => emit_record_path = Some(path),
             Err(error) => {
                 eprintln!("[camera-tune] invalid output: {error}");
                 return std::process::ExitCode::from(2);
             }
         },
-    };
+        CameraTuneRecordMode::None => {}
+    }
     let mut fresh = if reference_records.is_some() {
         match measurement_records::FreshArtifact::create() {
             Ok(output) => Some(output),
@@ -1655,21 +1961,29 @@ pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
         emit_record_path: output_path,
     });
     let success = matches!(&response, Ok(Response::Ok(_)));
-    let mut result = report_ok_response("camera-tune", response);
-    if let Some(path) = flag(args, "--emit-record") {
-        eprintln!(
-            "[camera-tune] {path} is MEASUREMENT EVIDENCE, not a camera profile; \
-             attach it to the PR that contributes this camera's tuning"
+    let evidence_published = success
+        || matches!(
+            &response,
+            Ok(Response::Error(msg)) if msg.starts_with(EVIDENCE_PUBLISHED_SAVE_ERROR_PREFIX)
         );
+    let mut result = report_ok_response("camera-tune", response);
+    if evidence_published {
+        if let CameraTuneRecordMode::Emit(path) = &parsed.record_mode {
+            eprintln!(
+                "[camera-tune] {path} is MEASUREMENT EVIDENCE, not a camera profile; \
+                 attach it to the PR that contributes this camera's tuning"
+            );
+        }
     }
     if success {
-        if let (Some(reference), Some(output)) = (reference_records.as_ref(), fresh.as_mut()) {
+        if let (Some(reference), Some(output), CameraTuneRecordMode::Verify(verify_record_path)) = (
+            reference_records.as_ref(),
+            fresh.as_mut(),
+            &parsed.record_mode,
+        ) {
             match output.read() {
                 Ok(records) => {
-                    eprintln!(
-                        "[camera-tune] drift vs {}:",
-                        verify_record_path.as_deref().unwrap_or_default()
-                    );
+                    eprintln!("[camera-tune] drift vs {verify_record_path}:");
                     for line in measurement_drift_report(reference, &records) {
                         eprintln!("[camera-tune]   {line}");
                     }
@@ -2167,6 +2481,69 @@ mod tests {
             let err =
                 parse_ir_setup_args(&s(bad)).expect_err("unknown ir-setup flag must be rejected");
             assert!(err.contains("unknown option"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_camera_tune_args_accepts_both_spellings_and_rejects_unknown_options() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_camera_tune_args(&s(&["camera-tune"])),
+            Ok(CameraTuneArgs {
+                rounds: None,
+                record_mode: CameraTuneRecordMode::None,
+            })
+        );
+        assert_eq!(
+            parse_camera_tune_args(&s(&[
+                "camera-tune",
+                "--rounds",
+                "4",
+                "--emit-record",
+                "out.json",
+            ])),
+            Ok(CameraTuneArgs {
+                rounds: Some(4),
+                record_mode: CameraTuneRecordMode::Emit("out.json".into()),
+            })
+        );
+        assert_eq!(
+            parse_camera_tune_args(&s(&[
+                "camera-tune",
+                "--rounds=6",
+                "--verify-record=ref.json",
+            ])),
+            Ok(CameraTuneArgs {
+                rounds: Some(6),
+                record_mode: CameraTuneRecordMode::Verify("ref.json".into()),
+            })
+        );
+        for bad in [
+            &["camera-tune", "--dry-run"][..],
+            &["camera-tune", "--round", "1"][..],
+            &["camera-tune", "extra"][..],
+            &["camera-tune", "--rounds"][..],
+            &["camera-tune", "--rounds="][..],
+            &["camera-tune", "--rounds", "0"][..],
+            &["camera-tune", "--rounds", "2", "--rounds=3"][..],
+            &["camera-tune", "--emit-record"][..],
+            &["camera-tune", "--emit-record="][..],
+            &["camera-tune", "--emit-record", "--rounds", "2"][..],
+            &["camera-tune", "--verify-record"][..],
+            &["camera-tune", "--verify-record="][..],
+            &["camera-tune", "--verify-record", "--rounds", "2"][..],
+            &[
+                "camera-tune",
+                "--emit-record",
+                "a.json",
+                "--verify-record",
+                "b.json",
+            ][..],
+        ] {
+            assert!(
+                parse_camera_tune_args(&s(bad)).is_err(),
+                "must reject {bad:?}"
+            );
         }
     }
 }

@@ -163,11 +163,22 @@ fn machine_subcommand(args: &[String]) -> (Option<&str>, bool) {
 
 type MachineHandler = fn(&[String]) -> std::process::ExitCode;
 
+fn normalize_version_alias(args: &mut [String]) {
+    if let Some(first) = args.first_mut() {
+        if matches!(first.as_str(), "--version" | "-V") {
+            *first = "version".to_string();
+        }
+    }
+}
+
 /// Select the machine command name and handler once, for dispatch, non-UTF-8
 /// structured error routing, and startup diagnostics. Handlers retain
 /// responsibility for validating their complete argument list.
 fn machine_route(args: &[String]) -> Option<(&'static str, MachineHandler)> {
-    let cmd = args.first().map(String::as_str)?;
+    let cmd = match args.first().map(String::as_str)? {
+        "--version" | "-V" => "version",
+        other => other,
+    };
     let (sub, saw_json) = machine_subcommand(args);
     let route: (&'static str, MachineHandler) = match (cmd, sub) {
         // Preserve contract-before-subcommand routing while skipping option
@@ -233,9 +244,11 @@ fn decode_os_args(
         }
     }
     if invalid {
+        normalize_version_alias(&mut lossy);
         let cmd = machine_route(&lossy).map(|(name, _)| name);
         Err((cmd, lossy))
     } else {
+        normalize_version_alias(&mut out);
         Ok(out)
     }
 }

@@ -966,6 +966,16 @@ impl ConditionalCtmChannel {
     pub fn dkw_eps(&self) -> f64 {
         self.dkw_eps
     }
+
+    /// Resets the Simple Jumper wealth and session counter to their initial
+    /// uniform prior while keeping the frozen reference pool `D_0`, DKW band,
+    /// jump rate, and linear bet grid intact (ADR-0051).
+    pub fn reset(&mut self) {
+        let init_log_w = -(CTM_JUMPER_GRID_LEN as f64).ln();
+        self.log_weights_pos = [init_log_w; CTM_JUMPER_GRID_LEN];
+        self.log_weights_neg = [init_log_w; CTM_JUMPER_GRID_LEN];
+        self.sessions_seen = 0;
+    }
 }
 
 /// Parallel 4-channel orthogonal Conditional CTM drift monitor defeating
@@ -1053,6 +1063,33 @@ impl ParallelDriftGuardrail {
             self.channels[3].log_wealth(),
         ];
         logsumexp_4(&log_wealths) - (CTM_CHANNEL_COUNT as f64).ln()
+    }
+
+    /// Resets all 4 orthogonal Conditional CTM channels to their initial
+    /// uniform wealth and zero session count while preserving the frozen
+    /// reference pools and calibration parameters (ADR-0051).
+    pub fn reset(&mut self) {
+        for channel in &mut self.channels {
+            channel.reset();
+        }
+    }
+
+    /// Read-only view of the 4 orthogonal Conditional CTM channels.
+    #[must_use]
+    pub fn channels(&self) -> &[ConditionalCtmChannel; CTM_CHANNEL_COUNT] {
+        &self.channels
+    }
+
+    /// Configured drift false-alarm level `alpha_drift`.
+    #[must_use]
+    pub const fn alpha_drift(&self) -> f64 {
+        self.alpha_drift
+    }
+
+    /// Configured total simultaneous DKW failure budget `total_delta`.
+    #[must_use]
+    pub const fn total_delta(&self) -> f64 {
+        self.total_delta
     }
 }
 
@@ -1654,5 +1691,70 @@ mod tests {
             "pooled lower conformal quantile must reflect full calibration pool, got {}",
             group.quantile
         );
+    }
+
+    #[test]
+    fn parallel_drift_guardrail_reset_matches_fresh_instance_over_subsequent_observations() {
+        let make_pool = |offset: f64| -> Vec<f64> {
+            (0..CTM_MIN_REF_POOL_LEN)
+                .map(|i| offset + (i as f64) / (CTM_MIN_REF_POOL_LEN as f64))
+                .collect()
+        };
+        let pools_a = [
+            make_pool(0.0),
+            make_pool(1.0),
+            make_pool(2.0),
+            make_pool(3.0),
+        ];
+        let pools_b = pools_a.clone();
+        let mut guard = ParallelDriftGuardrail::new(pools_a, 0.01, 0.05).expect("guard");
+        let mut fresh = ParallelDriftGuardrail::new(pools_b, 0.01, 0.05).expect("fresh");
+
+        let dkw_before: [f64; CTM_CHANNEL_COUNT] =
+            std::array::from_fn(|i| guard.channels()[i].dkw_eps());
+        for _ in 0..30 {
+            let _ = guard.observe_session([Some(5.0), Some(6.0), Some(7.0), Some(8.0)]);
+        }
+        assert!(guard.merged_log_e() > 0.0);
+        for ch in guard.channels() {
+            assert_eq!(ch.sessions_seen(), 30);
+        }
+
+        guard.reset();
+        assert_eq!(guard.alpha_drift(), fresh.alpha_drift());
+        assert_eq!(guard.total_delta(), fresh.total_delta());
+        for (i, ch) in guard.channels().iter().enumerate() {
+            assert_eq!(ch.sessions_seen(), 0);
+            assert!(ch.log_wealth().abs() < 1e-12);
+            assert_eq!(ch.dkw_eps().to_bits(), dkw_before[i].to_bits());
+        }
+        assert!(guard.merged_log_e().abs() < 1e-12);
+
+        let sequence = [
+            [Some(0.25), Some(1.75), None, Some(3.95)],
+            [Some(0.95), None, Some(2.10), Some(3.05)],
+            [Some(0.10), Some(1.20), Some(2.85), Some(3.50)],
+            [None, Some(1.99), Some(2.01), None],
+            [Some(0.50), Some(1.50), Some(2.50), Some(3.50)],
+            [Some(1.50), Some(0.50), Some(2.90), Some(4.20)],
+            [Some(0.01), Some(1.01), Some(2.01), Some(3.01)],
+            [Some(0.77), Some(1.33), Some(2.66), Some(3.12)],
+            [None, None, None, Some(3.99)],
+            [Some(0.42), Some(1.88), Some(2.15), Some(3.73)],
+        ];
+        for obs in sequence {
+            let out_g = guard.observe_session(obs);
+            let out_f = fresh.observe_session(obs);
+            assert_eq!(out_g.0.to_bits(), out_f.0.to_bits());
+            assert_eq!(out_g.1, out_f.1);
+            assert_eq!(
+                guard.merged_log_e().to_bits(),
+                fresh.merged_log_e().to_bits()
+            );
+            for (cg, cf) in guard.channels().iter().zip(fresh.channels().iter()) {
+                assert_eq!(cg.sessions_seen(), cf.sessions_seen());
+                assert_eq!(cg.log_wealth().to_bits(), cf.log_wealth().to_bits());
+            }
+        }
     }
 }

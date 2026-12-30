@@ -1327,55 +1327,67 @@ fn managed_preparation_retry_loop_reaches_identity_once_and_stops_after_a_match_
     let engine = &mut state.engine;
     let previous_ir = engine.ir_available;
     engine.ir_available = true;
-    for (score, matches, expected) in [
-        (0.2, true, OutcomeKind::Granted),
-        (0.2, false, OutcomeKind::BelowThreshold),
-        (0.99, true, OutcomeKind::Spoof),
-    ] {
-        engine.vit_scores.clear();
-        let started = Instant::now();
-        let clock = Cell::new(started);
-        let attempts = Cell::new(0);
-        let identities = Cell::new(0);
-        let mut costliest = Duration::ZERO;
-        let (result, fallback, _deferred) = engine.authentication_attempt_loop_with(
-            started + Duration::from_secs(15),
-            15_000,
-            &mut costliest,
-            |engine| {
-                let sample_id = attempts.get();
-                assert!(sample_id < 5, "completed admission must not retry");
-                attempts.set(sample_id + 1);
-                let mut sample = visible_pair_sample(engine, sample_id, score, false);
-                if !matches {
-                    sample.identity.0.as_mut().unwrap().data[1] = 1;
-                    sample.identity.1.as_mut().unwrap().data[1] = 1;
-                }
-                let prepared = engine
-                    .prepare_pair_authentication_with(sample, |_, evidence| {
-                        identities.set(identities.get() + 1);
-                        Ok(materialize_synthetic_pair(evidence))
-                    })
-                    .map_err(CapturePathError::from);
-                let out = engine.finish_pair_authentication(
-                    &paired_enrollment(),
-                    AuthenticationPurpose::Verify,
-                    Some("login"),
-                    prepared,
-                    None,
-                    &(),
-                );
-                clock.set(clock.get() + Duration::from_millis(1000));
-                (out, false, None::<()>)
-            },
-            || clock.get(),
-        );
-        assert!(!fallback);
-        assert_eq!(result.unwrap().kind, expected);
-        assert_eq!(attempts.get(), 5);
-        // The terminal Spoof remains deliberately eager outside the Live-only optimization.
-        assert_eq!(identities.get(), 1);
-        assert_eq!(costliest, Duration::from_millis(1000));
+    for (phase3_val, spoof_attempts) in [(None, 3u8), (Some("0"), 5u8)] {
+        let _phase3 = Phase3PadEnvGuard::set(phase3_val);
+        for (score, matches, expected) in [
+            (0.2, true, OutcomeKind::Granted),
+            (0.2, false, OutcomeKind::BelowThreshold),
+            (0.99, true, OutcomeKind::Spoof),
+        ] {
+            engine.vit_scores.clear();
+            let started = Instant::now();
+            let clock = Cell::new(started);
+            let attempts = Cell::new(0);
+            let identities = Cell::new(0);
+            let mut costliest = Duration::ZERO;
+            let (result, fallback, _deferred) = engine.authentication_attempt_loop_with(
+                started + Duration::from_secs(15),
+                15_000,
+                &mut costliest,
+                |engine| {
+                    let sample_id = attempts.get();
+                    assert!(sample_id < 5, "completed admission must not retry");
+                    attempts.set(sample_id + 1);
+                    let mut sample = visible_pair_sample(engine, sample_id, score, false);
+                    if !matches {
+                        sample.identity.0.as_mut().unwrap().data[1] = 1;
+                        sample.identity.1.as_mut().unwrap().data[1] = 1;
+                    }
+                    let prepared = engine
+                        .prepare_pair_authentication_with(sample, |_, evidence| {
+                            identities.set(identities.get() + 1);
+                            Ok(materialize_synthetic_pair(evidence))
+                        })
+                        .map_err(CapturePathError::from);
+                    let out = engine.finish_pair_authentication(
+                        &paired_enrollment(),
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        prepared,
+                        None,
+                        &(),
+                    );
+                    clock.set(clock.get() + Duration::from_millis(1000));
+                    (out, false, None::<()>)
+                },
+                || clock.get(),
+            );
+            assert!(!fallback);
+            assert_eq!(result.unwrap().kind, expected);
+            let expected_attempts = if expected == OutcomeKind::Spoof {
+                spoof_attempts
+            } else {
+                5
+            };
+            assert_eq!(
+                attempts.get(),
+                expected_attempts,
+                "phase3={phase3_val:?} expected={expected:?}"
+            );
+            // The terminal Spoof remains deliberately eager outside the Live-only optimization.
+            assert_eq!(identities.get(), 1);
+            assert_eq!(costliest, Duration::from_millis(1000));
+        }
     }
     engine.ir_available = previous_ir;
     engine.vit_scores.clear();

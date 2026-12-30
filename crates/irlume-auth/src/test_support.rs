@@ -375,8 +375,14 @@ impl Engine {
         if verdict != Verdict::Live || assessment.signals.rgb_face.is_none() {
             assessment.rgb_pad = PadEvidence::NotApplicable;
         }
-        (assessment.verdict, assessment.reason, assessment.deny_cause) =
-            self.settle_rgb_pad(verdict, reason, cause, assessment.rgb_pad);
+        (assessment.verdict, assessment.reason, assessment.deny_cause) = self
+            .settle_rgb_pad_with_ir_status(
+                verdict,
+                reason,
+                cause,
+                assessment.rgb_pad,
+                !crate::managed_pad::recorded_pad_execution_failure(assessment.ir_pad),
+            );
         assessment
     }
 }

@@ -994,6 +994,23 @@ impl PadHardwareManifest {
             available_mask: rgb,
         }
     }
+
+    /// Manifest for `SecureDark` IR-only authentication (ADR-0016, ADR-0051),
+    /// where RGB is absent by design and active-IR cues (`Radiometry`,
+    /// `Photometry`) plus `FlirIrPad` remain attested while a single valid IR
+    /// cue satisfies coverage without falsely requiring RGB.
+    #[must_use]
+    pub const fn secure_dark_ir_only() -> Self {
+        let active_geom = PadCueKind::Radiometry.bit() | PadCueKind::Photometry.bit();
+        let spectral_neural = PadCueKind::FlirIrPad.bit();
+        Self {
+            require_two_families: false,
+            min_observed_cues: 1,
+            active_geom_mask: active_geom,
+            spectral_neural_mask: spectral_neural,
+            available_mask: active_geom | spectral_neural,
+        }
+    }
 }
 
 /// Validated parameters for Stage-2B correlated multi-physics PAD LLR fusion.
@@ -2274,6 +2291,60 @@ mod tests {
         assert!(
             (t_eer - 0.5).abs() <= 1e-12,
             "expected exact tied-score t-EER 0.5, got {t_eer}"
+        );
+    }
+
+    #[test]
+    fn pad_hardware_manifest_secure_dark_ir_only_reaches_three_class_verdicts() {
+        let dark = PadHardwareManifest::secure_dark_ir_only();
+        assert!(!dark.require_two_families);
+        assert_eq!(dark.min_observed_cues, 1);
+        assert_eq!(
+            dark.active_geom_mask,
+            PadCueKind::Radiometry.bit() | PadCueKind::Photometry.bit()
+        );
+        assert_eq!(dark.spectral_neural_mask, PadCueKind::FlirIrPad.bit());
+        assert_eq!(
+            dark.available_mask,
+            PadCueKind::Radiometry.bit()
+                | PadCueKind::Photometry.bit()
+                | PadCueKind::FlirIrPad.bit()
+        );
+
+        let lit = PadHardwareManifest::secure_rgb_ir();
+        assert!(lit.require_two_families);
+        assert_eq!(lit.min_observed_cues, 2);
+
+        let params = PadFusionParams::default_shadow();
+        let mut live_cues =
+            [CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent); PAD_CUE_COUNT];
+        live_cues[PadCueKind::Radiometry.index()] =
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain);
+        live_cues[PadCueKind::Photometry.index()] =
+            CueObservation::Absent(CueAbsenceReason::BenignAbstain);
+        live_cues[PadCueKind::FlirIrPad.index()] = CueObservation::Observed(6.0);
+        let pad_live = fuse_pad_llr(&live_cues, &dark, &params);
+        assert!(pad_live.coverage_ok);
+        assert!(!pad_live.runtime_anomaly);
+        let gate_live = evaluate_three_class_gate(8.0, 4.0, &pad_live, params.tau_pad);
+        assert_eq!(gate_live.decision, ThreeClassDecision::Accept);
+
+        let mut spoof_cues = live_cues;
+        spoof_cues[PadCueKind::FlirIrPad.index()] = CueObservation::Observed(-6.0);
+        let pad_spoof = fuse_pad_llr(&spoof_cues, &dark, &params);
+        assert!(pad_spoof.coverage_ok);
+        let gate_spoof = evaluate_three_class_gate(8.0, 4.0, &pad_spoof, params.tau_pad);
+        assert_eq!(gate_spoof.decision, ThreeClassDecision::SpoofRejected);
+
+        let mut anom_cues = live_cues;
+        anom_cues[PadCueKind::Radiometry.index()] =
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly);
+        let pad_anom = fuse_pad_llr(&anom_cues, &dark, &params);
+        assert!(pad_anom.runtime_anomaly);
+        let gate_anom = evaluate_three_class_gate(8.0, 4.0, &pad_anom, params.tau_pad);
+        assert_eq!(
+            gate_anom.decision,
+            ThreeClassDecision::RuntimeCaptureAnomaly
         );
     }
 }

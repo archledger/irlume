@@ -38,7 +38,14 @@ collector continues only for Live evidence with an eligible RGB face whose PAD
 state is pending. Every sample is qualified once. Any other result ends that
 collection under ordinary outcome precedence. Only the final admissible sample
 is used for identity; the collector does not try later samples for a better
-identity score. (Amended 2026-12-19: see the amendment below.)
+identity score. (Amended 2026-12-19: see the amendment below. Amended
+2026-12-29 by [ADR-0051](0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md):
+once 3 of the first `< 5` finite ViT scores reach `0.55` without a required IR
+PAD execution failure, the collector terminates early at Vote 3 or 4 with
+`Spoof`, skipping Votes 4 and 5 capture, Vote-4 speculative ArcFace, and Vote-5
+Track 2.2 FaceMesh, withholding IR renewal because `PairWindows::complete_vote`
+returns `false`, while genuine live grants still require all five pairs;
+disable with `IRLUME_PHASE3_PAD=0`.)
 
 Eligibility requires the live runtime pair contract, enabled IR and both PAD
 models, non-demoted concurrent authority, and the existing login/lock operation

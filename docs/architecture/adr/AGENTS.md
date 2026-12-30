@@ -37,8 +37,10 @@ Before camera or TUI work, read ADR-0007, 0023, 0024, 0027, 0028, 0029 and
 0030; before camera work, also ADR-0020, 0021, 0031 (YUYV-luma IR endpoints),
 0032 (split-pair authorization, admission posture and activation gates),
 0041, 0042 (embedded RGB and IR cameras), 0045 (bounded pure-Rust MJPEG
-decoding), 0048 (washout-only native-IR UVC 1.50 Face-AE ROI) and 0050
-(Phase 2 NIR lock-in radiometry and deny-only near-field 3D-mesh photometry);
+decoding), 0048 (washout-only native-IR UVC 1.50 Face-AE ROI), 0050
+(Phase 2 NIR lock-in radiometry and deny-only near-field 3D-mesh photometry)
+and 0051 (exact algebraic 3-of-5 RGB ViT early-spoof short-circuit and Phase
+3A shadow remediation);
 before self-test or verification-tier work, ADR-0046 (tier-aware
 `Request::VerifyTest`); before inference backend or runtime work, ADR-0043
 (machine-wide backend selection), ADR-0044 (bundled ONNX Runtime built without

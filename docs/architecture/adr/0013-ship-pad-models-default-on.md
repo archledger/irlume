@@ -3,7 +3,11 @@
 **Status:** Accepted
 **Date:** 2026-08-22
 **Amended by:** [ADR-0019](0019-fail-closed-pad-availability.md), which makes
-required PAD availability fail closed while keeping the daemon available
+required PAD availability fail closed while keeping the daemon available;
+[ADR-0051](0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md)
+(2026-12-29), which activates exact algebraic 3-of-5 early-spoof
+short-circuiting on the five-frame ViT vote window while keeping the `0.55`
+threshold and five-vote requirement for genuine grants unchanged
 **Implementation:** Complete with this PR. `liveness_vit.onnx` (Adedev-W
 LivenessModels-ONNX, MIT, sha256 `c7f8a6f3…`) and `flir.onnx` (Alibaba DAMO
 ModelScope `cv_manual_face-liveness_flir`, MIT, sha256 `df80cea7…`) are
@@ -94,6 +98,12 @@ records why that is sound and what it costs.
      qualification's banner medians, close and at login distance; the
      NexiGo banner was recorded only as one score per assessment call, so
      no NexiGo presentation median is on record.)
+     (Amended 2026-12-29 by [ADR-0051](0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md):
+     the `0.55` threshold, `vit_vote_denies`, and five-vote requirement for
+     genuine grants remain unchanged, while an in-progress `< 5` finite vote
+     window now short-circuits as `Spoof` once 3 scores reach `0.55` unless
+     disabled with `IRLUME_PHASE3_PAD=0` or suppressed by an ADR-0019 required
+     IR PAD execution failure.)
    - FLIR: 0.9 on lit-phase IR frames, the 2026-07-27 re-measured window
      (genuine max 0.702, attack floor 0.941).
 

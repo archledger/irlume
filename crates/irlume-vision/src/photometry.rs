@@ -28,6 +28,7 @@
 
 use crate::pnp::Pose3D;
 use crate::radiometry::{InverseCrfLut, LinearLockInResult, PhotometryAbstainReason};
+use crate::stats::{median_f64, quantile_sorted_f64};
 
 /// Minimum median ambient radiance required to compute albedo-canceling `I3D`
 /// correlation (`i3d_corr`).
@@ -830,33 +831,6 @@ fn validate_radiometry_buffers(rad: &LinearLockInResult) -> Option<(usize, usize
         return None;
     }
     Some((w, h))
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper_mid, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper_mid)
-    } else {
-        let hi = *upper_mid;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
-}
-
-fn quantile_sorted_f64(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() || !p.is_finite() {
-        return None;
-    }
-    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - lo as f64;
-    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
 fn project_homography(h: &[[f64; 3]; 3], pt: (f32, f32)) -> Option<(f64, f64)> {

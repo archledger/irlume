@@ -19,6 +19,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from datasets import lit_frames, load_cbsr_gt as _load_cbsr_gt
+
 HOME = Path.home()
 MP_DIR = HOME / "bench" / "models_mp"
 YUNET = HOME / "bench" / "models" / "face_detection_yunet_2023mar.onnx"
@@ -41,30 +43,8 @@ RIGHT_EYE = [33, 133, 160, 159, 158, 144, 145, 153]
 LEFT_EYE = [362, 263, 387, 386, 385, 373, 374, 380]
 
 
-def lit_frames(d):
-    mf = d / "means.txt"
-    if not mf.exists():
-        return []
-    means = {}
-    for line in mf.read_text().splitlines():
-        p = line.split()
-        if len(p) >= 2:
-            means[p[0]] = float(p[1])
-    if not means:
-        return []
-    mid = (max(means.values()) + min(means.values())) / 2
-    return [d / f"frame{i}.pgm" for i, m in sorted(means.items()) if m >= mid]
-
-
 def load_cbsr_gt():
-    gt = {}
-    for split in ("gallery", "probe"):
-        for line in (CBSR / f"{split}-groundtruth.txt").read_text().split():
-            name, lx, ly, rx, ry = line.strip().split(",")
-            p1, p2 = (float(lx), float(ly)), (float(rx), float(ry))
-            le, re = sorted((p1, p2))
-            gt[name] = (le, re)
-    return gt
+    return _load_cbsr_gt(CBSR)
 
 
 def gen_anchors():

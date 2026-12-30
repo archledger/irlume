@@ -3,6 +3,7 @@
 
 //! Bounded privileged trace recording and offline typed explanation.
 
+use crate::support_report::effective_uid;
 use irlume_common::artifact::SecureArtifact;
 use irlume_common::diagnostics::{
     parse_trace, CaptureSchedule, OperationClass, ShareSafeEventKind, TraceEventKind, TraceLimits,
@@ -258,16 +259,6 @@ fn default_output_path() -> PathBuf {
         "irlume-trace-{}.jsonl",
         crate::support_report::utc_filename_timestamp()
     ))
-}
-
-fn effective_uid() -> u32 {
-    #[expect(
-        clippy::undocumented_unsafe_blocks,
-        reason = "libc has no safe uid wrapper"
-    )]
-    unsafe {
-        libc::geteuid()
-    }
 }
 
 #[derive(Debug)]

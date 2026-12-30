@@ -9,8 +9,6 @@ from pathlib import Path, PurePosixPath
 
 from datasets import DatasetSpec
 
-_MANIFEST_NAME = "MANIFEST.sha256"
-
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
     h = hashlib.sha256()

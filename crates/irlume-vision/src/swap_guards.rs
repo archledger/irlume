@@ -15,6 +15,7 @@ use crate::align::{estimate_similarity, Affine2, ARCFACE_REF_112, OUT_SIZE};
 use crate::radiometry::{
     CodeRange, InverseCrfLut, InverseCrfModel, LinearLockInResult, PhotometryAbstainReason,
 };
+use crate::stats::{median_f64, quantile_sorted_f64};
 use crate::stereo::{compute_sobel_roi_f32, normalize_ngf_f32, p90_value_from_sq_f32};
 
 const MIN_VALID_FACE_PIXELS: usize = 16;
@@ -134,33 +135,6 @@ fn srgb_lut() -> &'static InverseCrfLut {
     LUT.get_or_init(|| {
         InverseCrfLut::new(InverseCrfModel::SrgbPiecewise, CodeRange::Full0To255, 0.0)
     })
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper)
-    } else {
-        let hi = *upper;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
-}
-
-fn quantile_sorted_f64(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() || !p.is_finite() {
-        return None;
-    }
-    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - (lo as f64);
-    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
 fn excess_kurtosis(vals: &[f64]) -> f64 {

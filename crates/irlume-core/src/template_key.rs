@@ -1748,21 +1748,6 @@ pub(crate) fn forget_recovery_in_with(
 }
 
 #[cfg(test)]
-#[expect(dead_code, reason = "test helper used by template_key tests")]
-fn forget_key_unlocked_no_lock(user: &str) -> Result<()> {
-    let path = key_path(user);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn forget_recovery_unlocked_no_lock(user: &str) -> Result<()> {
-    forget_recovery_unlocked(user)
-}
-
-#[cfg(test)]
 fn save_recovery(user: &str, env: &RecoveryEnvelope) -> Result<()> {
     save_recovery_in(HYBRID, user, env)
 }
@@ -2765,7 +2750,7 @@ mod tests {
         let loaded = load_recovery("rt").unwrap();
         let got = crate::recovery::unwrap(b"pass-phrase-here", &loaded).unwrap();
         assert_eq!(&*got, &*key);
-        forget_recovery_unlocked_no_lock("rt").unwrap();
+        forget_recovery_unlocked("rt").unwrap();
         assert!(!has_recovery("rt"));
         std::env::remove_var("IRLUME_RECOVERY_DIR");
     }

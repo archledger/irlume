@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live ViT-PAD qualification capture, 2026-08-22 session.
-# Usage: cap.sh <condition> [n_keep]
+# Usage: vit_live_cap.sh <condition> [n_keep]
 # Captures n_keep+6 frames from /dev/video0 (MJPG 640x480, matching the
 # 2026-08-12 corpus), drops the first 6 (auto-exposure settling — the
 # 2026-07-17 FLIR banner false-accept was a settling frame), keeps n_keep.

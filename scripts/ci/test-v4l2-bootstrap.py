@@ -14,6 +14,9 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+START_SCRIPT_REL = 'scripts/ci/start-virtual-cameras.sh'
+START_SCRIPT = ROOT / START_SCRIPT_REL
+STEP_NAME = 'Start virtual cameras (v4l2loopback + ffmpeg feeders)'
 KERNEL = '7.0.0-1017-azure'
 PIN = '0f9ee86760b7f2bea174b7e3e7a1d38845da0ab4'
 # Each stub's shebang is written as sys.executable when the file is created:
@@ -86,9 +89,17 @@ class BootstrapTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         self.job = workflow['jobs']['check']
         self.steps = self.job['steps']
-        self.step = next(step for step in self.steps
-                         if step.get('name') == 'Start virtual cameras (v4l2loopback + ffmpeg feeders)')
-        parts = self.step['run'].split('\nnohup ffmpeg ', 1)
+        self.step = next(step for step in self.steps if step.get('name') == STEP_NAME)
+        coverage = yaml.safe_load((ROOT / '.github/workflows/coverage.yml').read_text())
+        self.coverage_job = coverage['jobs']['coverage']
+        self.coverage_step = next(
+            step for step in self.coverage_job['steps'] if step.get('name') == STEP_NAME
+        )
+        expected_run = f'source {START_SCRIPT_REL}'
+        self.assertEqual(self.step['run'].strip(), expected_run)
+        self.assertEqual(self.coverage_step['run'].strip(), expected_run)
+        self.script_body = START_SCRIPT.read_text()
+        parts = self.script_body.split('\nnohup ffmpeg ', 1)
         self.assertEqual(len(parts), 2, 'keep the complete bootstrap before feeders')
         self.bootstrap = parts[0]
         for number in (8, 9, 10):
@@ -190,7 +201,11 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn('if', self.job)
         self.assertNotIn('continue-on-error', self.step)
         self.assertNotIn('if', self.step)
-        body = self.step['run']
+        self.assertNotIn('continue-on-error', self.coverage_job)
+        self.assertNotIn('if', self.coverage_job)
+        self.assertNotIn('continue-on-error', self.coverage_step)
+        self.assertNotIn('if', self.coverage_step)
+        body = self.script_body
         self.assertIn('timeout -k 1 5 ffmpeg', body)
         self.assertIn('if ! wait_for_frame "$d" 30; then', body)
         self.assertIn('sudo udevadm settle', body)

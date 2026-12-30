@@ -8,9 +8,10 @@ this (2026-08-04, #25 relief work): chin landmarks fell outside a 400-row
 frame, the sampler clamped at the border, and two strobe phases "disagreed"
 for a purely geometric reason.
 
-- **Instrument:** `crates/irlume-auth/examples/landmark_failure_probe.rs`.
-  Synthetic frames, hand-built pathologies, no camera, deterministic; anyone
-  can regenerate both tables below with
+- **Instrument (historical):** `crates/irlume-auth/examples/landmark_failure_probe.rs`
+  (retired in `b10d1933`; last present at `2a195b87`). Synthetic frames,
+  hand-built pathologies, no camera, deterministic; both tables below were
+  generated on that tree with
   `cargo run -p irlume-auth --example landmark_failure_probe`.
 - **Pathologies model third-party failure classes, not fuzz:** a different
   left/right labeling convention (`swapped`), landmarks locked onto background

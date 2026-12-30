@@ -26,6 +26,11 @@ use irlume_vision::{detection_is_finite, Detector, Embedder, Embedding, FaceMesh
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "ablation_common/pnm_corpus.rs"]
+mod pnm_corpus;
+
+use pnm_corpus::{discover_corpus, infer_spectrum, normalize_pnm_samples, read_pnm_header};
+
 const MESH_MARGIN: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,65 +89,6 @@ struct EmbeddedVariants {
     pnp5: Embedding,
 }
 
-fn read_pnm_header(data: &[u8], expected_magic: &str) -> Option<(u32, u32, u32, usize)> {
-    let mut pos = 0usize;
-    let mut tokens: [Option<String>; 4] = [None, None, None, None];
-    for slot in &mut tokens {
-        loop {
-            while pos < data.len() && data[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos < data.len() && data[pos] == b'#' {
-                while pos < data.len() && data[pos] != b'\n' {
-                    pos += 1;
-                }
-                continue;
-            }
-            let start = pos;
-            while pos < data.len() && !data[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if pos == start {
-                return None;
-            }
-            *slot = Some(String::from_utf8_lossy(&data[start..pos]).into_owned());
-            break;
-        }
-    }
-    if pos >= data.len() || !data[pos].is_ascii_whitespace() {
-        return None;
-    }
-    pos += 1;
-    if tokens[0].as_deref()? != expected_magic {
-        return None;
-    }
-    let w: u32 = tokens[1].as_deref()?.parse().ok()?;
-    let h: u32 = tokens[2].as_deref()?.parse().ok()?;
-    let maxval: u32 = tokens[3].as_deref()?.parse().ok()?;
-    if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
-        return None;
-    }
-    Some((w, h, maxval, pos))
-}
-
-fn normalize_pnm_samples(samples: &[u8], maxval: u32) -> Result<Vec<u8>, String> {
-    if maxval == 255 {
-        return Ok(samples.to_vec());
-    }
-    if maxval == 0 || maxval > 255 {
-        return Err(format!("unsupported PNM maxval {maxval}"));
-    }
-    let mut out = Vec::with_capacity(samples.len());
-    for &b in samples {
-        let v = u32::from(b);
-        if v > maxval {
-            return Err(format!("PNM sample {v} exceeds declared maxval {maxval}"));
-        }
-        out.push(((v * 255 + maxval / 2) / maxval) as u8);
-    }
-    Ok(out)
-}
-
 fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: read error: {e}", path.display()))?;
     let ext = path
@@ -188,87 +134,6 @@ fn load_pnm_as_rgb(path: &Path) -> Result<(Vec<u8>, u32, u32, Spectrum), String>
             path.display()
         )),
     }
-}
-
-fn infer_spectrum(path: &Path) -> Option<Spectrum> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())?;
-    if ext != "pgm" && ext != "ppm" {
-        return None;
-    }
-    if let Some(parent_name) = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-    {
-        let lower = parent_name.to_ascii_lowercase();
-        if lower == "ir" || lower == "nir" {
-            return Some(Spectrum::Nir);
-        }
-        if lower == "rgb" {
-            return Some(Spectrum::Rgb);
-        }
-    }
-    if ext == "pgm" {
-        Some(Spectrum::Nir)
-    } else {
-        Some(Spectrum::Rgb)
-    }
-}
-
-fn collect_frames_in_dir(dir: &Path, id: &str, out: &mut Vec<FrameEntry>) -> Result<(), String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_frames_in_dir(&path, id, out)?;
-        } else if let Some(spectrum) = infer_spectrum(&path) {
-            out.push(FrameEntry {
-                id: id.to_string(),
-                spectrum,
-                path,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn discover_corpus(root: &Path, max_per_id: Option<usize>) -> Result<Vec<FrameEntry>, String> {
-    let mut id_dirs: Vec<PathBuf> = std::fs::read_dir(root)
-        .map_err(|e| format!("{}: read_dir failed: {e}", root.display()))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    id_dirs.sort();
-
-    let mut entries = Vec::new();
-    for id_dir in id_dirs {
-        let Some(id_os) = id_dir.file_name() else {
-            continue;
-        };
-        let id = id_os.to_string_lossy().into_owned();
-        let mut per_id = Vec::new();
-        collect_frames_in_dir(&id_dir, &id, &mut per_id)?;
-        per_id.sort_by(|a, b| {
-            a.spectrum
-                .cmp(&b.spectrum)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        if let Some(cap) = max_per_id {
-            per_id.truncate(cap);
-        }
-        entries.extend(per_id);
-    }
-    if entries.is_empty() {
-        return Err(format!(
-            "{}: no .ppm or .pgm frames found under <root>/<id>/",
-            root.display()
-        ));
-    }
-    Ok(entries)
 }
 
 fn align_with_correspondences(

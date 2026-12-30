@@ -377,15 +377,15 @@ fn build_dlt_normal_matrix(
 
 /// Result of [`jacobi_svd`]: `mat = U * diag(sigmas) * V^T` stored column-major,
 /// with `w_cols[k] = sigmas[k] * U[:, k]` and singular values sorted descending.
-struct JacobiSvd<const N: usize> {
-    w_cols: [[f64; N]; N],
-    sigmas: [f64; N],
-    v_cols: [[f64; N]; N],
+pub(crate) struct JacobiSvd<const N: usize> {
+    pub(crate) w_cols: [[f64; N]; N],
+    pub(crate) sigmas: [f64; N],
+    pub(crate) v_cols: [[f64; N]; N],
 }
 
 /// One-Sided Jacobi SVD on an `N x N` matrix stored column-major
 /// (`cols[col][row]`).
-fn jacobi_svd<const N: usize>(cols: &[[f64; N]; N]) -> Option<JacobiSvd<N>> {
+pub(crate) fn jacobi_svd<const N: usize>(cols: &[[f64; N]; N]) -> Option<JacobiSvd<N>> {
     let mut w = *cols;
     let mut v = [[0.0; N]; N];
     for (i, col) in v.iter_mut().enumerate() {

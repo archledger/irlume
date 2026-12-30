@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 
 use crate::radiometry::{CodeRange, InverseCrfLut, InverseCrfModel};
+use crate::stats::{median_f64, quantile_sorted_f64};
 
 /// Maximum square FFT grid side (`128x128`) for native-scale passive RGB forensics.
 pub const FORENSICS_FFT_N: usize = 128;
@@ -251,33 +252,6 @@ fn rec709_linear_luma(lut: &InverseCrfLut, r: u8, g: u8, b: u8) -> f64 {
     0.2126 * f64::from(lut.lookup(r))
         + 0.7152 * f64::from(lut.lookup(g))
         + 0.0722 * f64::from(lut.lookup(b))
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper)
-    } else {
-        let hi = *upper;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
-}
-
-fn quantile_sorted_f64(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() || !p.is_finite() {
-        return None;
-    }
-    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - lo as f64;
-    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
 fn validate_and_extract_regions(

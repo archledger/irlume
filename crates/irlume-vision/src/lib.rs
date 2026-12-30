@@ -31,6 +31,7 @@ pub mod quality;
 pub mod radiometry;
 pub mod relight;
 pub mod sensor_forensics;
+pub(crate) mod stats;
 pub mod stereo;
 pub mod swap_guards;
 #[cfg(feature = "tflite")]
@@ -58,9 +59,10 @@ pub struct Detection {
 /// keypoints. Model output is untrusted numerics, and Rust's saturating
 /// float→int cast turns a NaN coordinate into pixel (0,0), so a NaN eye
 /// landmark makes the glint cues sample the frame corner as if it were an eye
-/// (measured: the `landmark_failure_probe` example in `irlume-auth`, where it
-/// read a corner
-/// hotspot as an open eye). Dropped at the source, because guarding every
+/// (measured with the historical `landmark_failure_probe` example in
+/// `irlume-auth`, retired in `b10d1933` / pre-removal tree `2a195b87`,
+/// archived in `docs/pad-results/2026-08-05-landmark-failure-modes.md`, where
+/// it read a corner hotspot as an open eye). Dropped at the source, because guarding every
 /// consumer is the pattern that misses one.
 pub fn detection_is_finite(d: &Detection) -> bool {
     d.bbox.iter().all(|v| v.is_finite())
@@ -2325,8 +2327,10 @@ mod onnx {
     /// plus a face-probability flag. RGB-trained; IR-grey performance is
     /// validated empirically (that's the open question the diagnostic answers).
     /// Both mesh backends accept the same NHWC `[0, 1]` tensor and
-    /// return the same landmark layout, proven equivalent by the mesh_parity
-    /// gate (mean NME 6.9e-7 over all 478 points, iris tail included).
+    /// return the same landmark layout, proven equivalent by the historical
+    /// `mesh_parity` gate (retired in `b10d1933`, pre-removal tree `2a195b87`,
+    /// archived in `docs/pad-results/2026-08-06-mesh-parity.md`; mean NME
+    /// 6.9e-7 over all 478 points, iris tail included).
     enum MeshBackend {
         Onnx(Session),
         Tflite(crate::tflite::TfliteSession),
@@ -2562,8 +2566,11 @@ mod onnx {
     /// Is `bbox` a face region the mesh can meaningfully run on?
     ///
     /// These are validity bounds (is the request geometrically a region at
-    /// all), not tuned thresholds. Measured in
-    /// `examples/landmark_failure_probe.rs` before this gate existed: a
+    /// all), not tuned thresholds. Measured with the historical
+    /// `examples/landmark_failure_probe.rs` (retired in `b10d1933`,
+    /// pre-removal tree `2a195b87`, archived in
+    /// `docs/pad-results/2026-08-05-landmark-failure-modes.md`) before this
+    /// gate existed: a
     /// zero-area box returned 478 identical "landmarks", a NaN box returned
     /// 478 NaN points, an inverted box placed every point outside its own
     /// crop, and an off-frame box returned a full mesh of pure edge-clamp

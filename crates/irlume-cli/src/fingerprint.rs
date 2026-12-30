@@ -7,6 +7,7 @@
 //! `enable` also records the active method so the daemon disables face and lets
 //! pam_fprintd drive. Ported from linhello.
 
+use crate::pamwire::effective_uid;
 use irlume_common::platform::{distro_family, DistroFamily, SystemCommand};
 use irlume_core::policy::{self, Method};
 use irlume_fingerprint as fp;
@@ -351,20 +352,6 @@ fn require_root(op: &str) -> bool {
         return false;
     }
     true
-}
-
-/// Effective uid, read from `/proc/self/status` (no libc dep in the CLI).
-fn effective_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("Uid:")
-                    .map(|v| v.split_whitespace().nth(1).unwrap_or("1000").to_string())
-            })
-        })
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000)
 }
 
 /// Wire omarchy's fingerprint layout on this machine: the gate+fprintd pair

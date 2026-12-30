@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
 """Exercise coverage bootstrap without downloading tools or accessing hardware."""
-import json
 import os
 from pathlib import Path
 import subprocess

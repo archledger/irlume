@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
 # Install the irlume daemon + CLI on this host from a built repo checkout.
-# Cross-distro (Fedora/Arch/Debian-family): binaries + systemd unit only; PAM
-# wiring is a separate, distro-specific step. Run as root from the repo root,
+# Cross-distro (Fedora/Arch/Debian-family): installs binaries, models, systemd
+# service and socket units, tmpfiles, polkit, desktop integration, camera
+# profiles, conditional AppArmor policy, LightDM integration, and the
+# retry-reset PAM service if missing, then enables or restarts services.
+# Enabling face auth on existing login PAM stacks remains a separate,
+# distro-specific step. Run as root from the repo root,
 # passing the concrete versioned ONNX Runtime shared object (not a symlink):
 #   sudo bash scripts/install-host.sh --ort /path/to/libonnxruntime.so.1.32.0
 set -euo pipefail

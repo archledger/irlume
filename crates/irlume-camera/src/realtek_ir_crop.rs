@@ -410,25 +410,7 @@ mod tests {
         evaluate_oriented_flat_cross_saturation, RawIrFrameSnapshot, RawIrPixelFormat,
     };
     use crate::sensor_mount::SensorRotation;
-
-    fn make_fd_context(vid: u16, pid: u16, driver: &str) -> uvc_descriptor::FdCameraContext {
-        uvc_descriptor::FdCameraContext {
-            identity: uvc_descriptor::CameraIdentity {
-                descriptors: Vec::new(),
-                active_configuration: 1,
-                interface_number: 2,
-                vid,
-                pid,
-                serial: None,
-                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-4".into(),
-            },
-            connection: uvc_descriptor::UsbConnectionFacts {
-                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
-                speed_millimbps: 480_000,
-                driver: driver.into(),
-            },
-        }
-    }
+    use crate::uvc_descriptor::make_fd_context;
 
     fn make_raw_340x374_frame() -> Vec<u8> {
         let mut buf = vec![0u8; RAW_BYTES];

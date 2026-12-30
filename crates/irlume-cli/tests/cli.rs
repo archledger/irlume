@@ -42,9 +42,15 @@ fn split_help_documents_json_without_contacting_a_daemon() {
     }
     let output = Command::new(BIN).arg("--help").output().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8(output.stdout)
-        .unwrap()
-        .contains("split <list|status|setup|add|remove|select>"));
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains("split <list|status|setup|add|remove|select|experimental>"),
+        "{help}"
+    );
+    assert!(
+        help.contains("(split requires split_camera_pairs=experimental)"),
+        "{help}"
+    );
 }
 
 fn is_root() -> bool {

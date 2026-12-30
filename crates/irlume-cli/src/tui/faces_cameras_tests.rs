@@ -2395,7 +2395,7 @@ fn cameras_view_renders_read_only_split_trust_states_without_privileged_leakage(
             Some(Some(true)),
             "⚠ experimental (sudo irlume split status)",
         ),
-        (Some(Some(false)), "○ disabled (sudo irlume split setup)"),
+        (Some(Some(false)), "○ disabled (irlume split experimental)"),
         (Some(None), "◐ unsupported (older daemon)"),
         (None, "◐ unobserved (see Diagnostics)"),
     ];

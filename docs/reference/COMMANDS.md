@@ -280,10 +280,11 @@ SETUP & STATUS
   trace explain FILE.jsonl [--output FILE.txt]
   trace analyze FILE.jsonl [--output FILE.txt]
   deps                  verify runtime dependencies (onnxruntime, models, TPM)
-  split <list|status|setup|add|remove|select>
-                        split camera authorizations (`setup` is guided and
-                        interactive; `split --help` gives JSON guard/side
-                        syntax). Status and changes require root.
+  split <list|status|setup|add|remove|select|experimental>
+                        split camera authorizations and experimental opt-in
+                        (`setup` is guided and interactive; `split --help`
+                        gives JSON guard/side syntax). Changes and full
+                        status require root.
 
 ENROLLMENT & AUTH
   enroll [--name N] [--scans K] [--reset] [--add-camera]
@@ -291,7 +292,7 @@ ENROLLMENT & AUTH
                         capture a face profile (or a second camera group:
                         ADR-0024); a choice flag names a guarded ordinary
                         or authorized split pair for this operation only
-                        (split stays refused until activation)
+                        (split requires split_camera_pairs=experimental)
   enroll --improve [--profile P] [--scans K] [--refresh]
                         add coverage scans to an existing profile (default 5;
                         --refresh replaces oldest eligible scans on a full
@@ -462,11 +463,13 @@ enrollment requires the same complete primary binding; missing, repeated or
 malformed values are usage errors before a request is sent; and an older
 daemon reports that split enrollment needs an upgrade, with no retry as
 another operation. The two choice flags cannot be combined. The daemon refuses
-split enrollment until activation, and the client prints its reply as is. An
-ordinary `enroll` against a saved split selection, without an explicit
-ordinary override, refuses for the ordinary-path reason described under
-[Two different refusals](#two-different-refusals). This flag names the explicit
-split-enrollment entry point, which still refuses while activation is closed.
+split enrollment unless the owner has opted in (`split_camera_pairs=experimental`;
+see [Experimental opt-in](#experimental-opt-in)), and the client prints its
+reply as is. An ordinary `enroll` against a saved split selection, without an
+explicit ordinary override, refuses for the ordinary-path reason described
+under [Two different refusals](#two-different-refusals). This flag names the
+explicit split-enrollment entry point, which still refuses while experimental
+split pairs are disabled.
 
 Adding or replacing trusted faces requires OS authorization for a non-root account owner. This covers `enroll`, `enroll --reset`, and `profiles add-scan`, including the guided TUI and direct socket clients. Each request needs its own authorization; root retains administrative access. A successful replacement preserves the existing template key and recovery setup, and failed capture preserves the old enrollment.
 

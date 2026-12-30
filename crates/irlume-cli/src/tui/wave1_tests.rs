@@ -1476,3 +1476,146 @@ fn p0_mode_toggle_coalesces_opposite_toasts_while_preserving_warnings_and_histor
         .iter()
         .any(|(_, m)| m.contains("Simple mode enabled")));
 }
+
+#[test]
+fn p0_elevated_and_selected_surfaces_emit_explicit_contrasting_fg_on_mid_gray() {
+    use theme::{
+        classify_rgb_polarity, theme_color_to_rgb, wcag_contrast_rgb, with_test_theme, ColorDepth,
+        Theme, ThemePolarity,
+    };
+
+    let mid_gray = (0x77, 0x77, 0x77);
+    assert_eq!(classify_rgb_polarity(mid_gray), ThemePolarity::Light);
+
+    let is_border_glyph = |sym: &str| {
+        matches!(
+            sym,
+            "─" | "│" | "┌" | "┐" | "└" | "┘" | "╭" | "╮" | "╰" | "╯" | "├" | "┤" | "┬" | "┴" | "┼"
+        )
+    };
+
+    for (depth_name, depth) in [
+        ("TrueColor", ColorDepth::TrueColor),
+        ("Ansi256", ColorDepth::Ansi256),
+    ] {
+        let palette = Theme::resolve_with_bg(ThemePolarity::Light, depth, false, Some(mid_gray));
+        assert_eq!(palette.polarity, ThemePolarity::Light);
+        assert_ne!(palette.fg_primary, Color::Reset);
+
+        with_test_theme(palette, || {
+            let mut app = live_test_app();
+            app.advanced = true;
+            app.daemon_up = true;
+            app.caps = irlume_camera::Caps {
+                ir_pair: true,
+                rgb: true,
+            };
+            app.reported_caps = app.caps;
+            app.pairs = vec![live_test_pair()];
+            app.pairs_known = true;
+            app.classified_epoch = app.camera_epoch.clone();
+            app.roles_epoch = app.camera_epoch.clone();
+            app.settings_snapshot = Some(synthetic_settings_snapshot());
+            app.recompute_visible();
+
+            let check_surface_contrast = |label: &str, term: &Terminal<TestBackend>| {
+                let buf = term.backend().buffer();
+                let mut elevated_text_cells = 0usize;
+                for cell in &buf.content {
+                    let is_elevated_bg = cell.bg == palette.bg_elevated
+                        || cell.bg == palette.bg_selected
+                        || cell.bg == palette.bg_hover;
+                    if !is_elevated_bg || cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    assert_ne!(
+                        cell.fg,
+                        Color::Reset,
+                        "{depth_name} {label}: cell {:?} on elevated/selected bg {:?} must not inherit Color::Reset fg",
+                        cell.symbol(),
+                        cell.bg
+                    );
+                    let fg_rgb = theme_color_to_rgb(cell.fg).unwrap_or_else(|| {
+                        panic!("{depth_name} {label}: non-RGB fg {:?} on {:?}", cell.fg, cell.bg)
+                    });
+                    let bg_rgb = theme_color_to_rgb(cell.bg).expect("elevated bg RGB");
+                    let ratio = wcag_contrast_rgb(fg_rgb, bg_rgb);
+                    let min_ratio = if is_border_glyph(cell.symbol()) {
+                        3.0
+                    } else {
+                        elevated_text_cells += 1;
+                        4.5
+                    };
+                    assert!(
+                        ratio >= min_ratio,
+                        "{depth_name} {label}: glyph {:?} fg {:?} on bg {:?} contrast {ratio:.2}:1 < {min_ratio:.1}:1",
+                        cell.symbol(),
+                        cell.fg,
+                        cell.bg
+                    );
+                }
+                assert!(
+                    elevated_text_cells > 0,
+                    "{depth_name} {label}: expected at least one elevated/selected text cell"
+                );
+            };
+
+            let mut term = Terminal::new(TestBackend::new(120, 34)).expect("term");
+
+            // 1. Overview cards + elevated toast.
+            app.screen = SC_WELCOME;
+            app.show_toast_kind("Toast body on mid-gray", ToastKind::Info);
+            term.draw(|f| app.draw(f)).expect("draw overview + toast");
+            check_surface_contrast("overview+toast", &term);
+            app.toasts.clear();
+
+            // 2. Selected Cameras list row (`list_selection_style`).
+            app.screen = SC_CAMERAS;
+            term.draw(|f| app.draw(f)).expect("draw cameras");
+            check_surface_contrast("cameras-selected", &term);
+
+            // 3. Selected Settings row (`row_bg`).
+            app.screen = SC_SETTINGS;
+            term.draw(|f| app.draw(f)).expect("draw settings");
+            check_surface_contrast("settings-selected", &term);
+
+            // 4. Confirm modal (`modal_with_clicks`).
+            app.confirm = Some((
+                "Confirm body text must stay dark on white modal surface.".into(),
+                "Confirm",
+                ConfirmAct::Sus(Suspend::LoginEnable),
+            ));
+            term.draw(|f| app.draw(f)).expect("draw confirm modal");
+            check_surface_contrast("confirm-modal", &term);
+            app.confirm = None;
+
+            // 5. Input modal (`draw_input_modal`).
+            app.input = Some((
+                "Enter profile name on mid-gray background.".into(),
+                "alex".into(),
+                Pending::EnrollName,
+            ));
+            app.input_cursor.set(TextCursor::end_of("alex"));
+            term.draw(|f| app.draw(f)).expect("draw input modal");
+            check_surface_contrast("input-modal", &term);
+            app.input = None;
+
+            // 6. Help modal (`modal_with_clicks`).
+            app.show_help = true;
+            term.draw(|f| app.draw(f)).expect("draw help modal");
+            check_surface_contrast("help-modal", &term);
+            app.show_help = false;
+
+            // 7. More actions (`F2`) and Sections (`F3`).
+            app.more_actions = Some(("enroll".into(), 0));
+            term.draw(|f| app.draw(f)).expect("draw more actions");
+            check_surface_contrast("more-actions", &term);
+            app.more_actions = None;
+
+            app.sections = Some(0);
+            term.draw(|f| app.draw(f)).expect("draw sections");
+            check_surface_contrast("sections", &term);
+            app.sections = None;
+        });
+    }
+}

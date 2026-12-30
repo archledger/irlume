@@ -76,7 +76,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
+            block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -101,7 +101,7 @@ impl App {
             query,
             false,
             field_w,
-            Style::default(),
+            theme.card_surface_style(),
             Style::new().fg(theme.accent),
         );
         self.more_actions_cursor.set(cursor);
@@ -300,7 +300,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            block = block.style(Style::new().bg(theme.bg_elevated));
+            block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -725,7 +725,7 @@ impl App {
             .padding(ratatui::widgets::Padding::horizontal(1))
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
@@ -759,6 +759,7 @@ impl App {
         self.dialog_scroll.set(scroll);
         f.render_widget(
             Paragraph::new(prompt)
+                .style(theme.card_surface_style())
                 .wrap(Wrap { trim: true })
                 .scroll((scroll, 0)),
             prompt_area,
@@ -779,7 +780,7 @@ impl App {
             buf,
             hide_chars,
             usize::from(input_area.width).max(1),
-            Style::default(),
+            theme.card_surface_style(),
             Style::new().fg(theme.accent),
         );
         self.input_cursor.set(cursor);
@@ -890,7 +891,7 @@ impl App {
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
@@ -908,7 +909,7 @@ impl App {
             } else if self.is_hovered(row_rect) {
                 hover_style()
             } else {
-                Style::default()
+                theme.card_surface_style()
             };
             let hint_text = item
                 .shortcut_hint
@@ -2625,7 +2626,7 @@ impl App {
             .padding(ratatui::widgets::Padding::horizontal(1))
             .shadow(theme.modal_shadow());
         if theme.uses_surface_elevation() {
-            blk = blk.style(Style::new().bg(theme.bg_elevated));
+            blk = blk.style(theme.card_surface_style());
         }
         if let Some(cr) = close_rect {
             let close_style = if self.is_hovered(cr) {
@@ -2657,6 +2658,7 @@ impl App {
         }
         f.render_widget(
             Paragraph::new(body.to_string())
+                .style(theme.card_surface_style())
                 .wrap(Wrap { trim: true })
                 .scroll((scroll, 0)),
             body_area,
@@ -2841,7 +2843,10 @@ impl App {
                             .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{trimmed} "), Style::new().bg(bg)),
+                    Span::styled(
+                        format!("{trimmed} "),
+                        Style::new().fg(theme.fg_primary).bg(bg),
+                    ),
                     Span::styled(" [×] ", close_style),
                 ])
             } else {

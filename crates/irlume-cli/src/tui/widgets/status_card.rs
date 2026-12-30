@@ -99,7 +99,7 @@ pub(in crate::tui) fn status_card_block(
         } else {
             theme.bg_elevated
         };
-        blk = blk.style(Style::new().bg(bg));
+        blk = blk.style(theme.surface_style(bg));
     }
     blk
 }

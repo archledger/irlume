@@ -44,6 +44,7 @@ pub(super) struct Theme {
     /// `Modifier::DIM` renders as low-contrast `#555555` on black and stock
     /// console fonts lack rounded corners and geometric Unicode marks.
     pub(super) linux_console: bool,
+    pub(super) fg_primary: Color,
     pub(super) accent: Color,
     pub(super) blue: Color,
     pub(super) ok: Color,
@@ -61,7 +62,7 @@ pub(super) struct Theme {
 
 /// Convert an sRGB `Color::Rgb` or xterm-256 `Color::Indexed(16..=255)` to an
 /// `(r, g, b)` triple for WCAG 2.1 relative-luminance calculations.
-fn theme_color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+pub(super) fn theme_color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
     match color {
         Color::Rgb(r, g, b) => Some((r, g, b)),
         Color::Indexed(idx) if idx >= 16 => Some(xterm256_index_to_rgb(idx)),
@@ -97,7 +98,7 @@ pub(super) fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
 }
 
 /// WCAG 2.2 contrast ratio between two sRGB triples (`1.0` to `21.0`).
-fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+pub(super) fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     let (l1, l2) = (relative_luminance(a), relative_luminance(b));
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
@@ -226,6 +227,7 @@ impl Theme {
                 depth,
                 high_contrast,
                 linux_console,
+                fg_primary: Color::Reset,
                 accent: Color::Reset,
                 blue: Color::Reset,
                 ok: Color::Reset,
@@ -251,6 +253,7 @@ impl Theme {
                 depth: ColorDepth::Ansi16,
                 high_contrast: false,
                 linux_console: true,
+                fg_primary: Color::Reset,
                 accent: Color::Cyan,
                 blue: Color::Cyan,
                 ok: Color::Green,
@@ -286,17 +289,18 @@ impl Theme {
                 high_contrast: false,
                 linux_console: false,
                 // Breeze Dark-aligned WCAG AA foregrounds on dark surfaces.
-                accent: Color::Rgb(61, 174, 233),        // #3DAEE9
-                blue: Color::Rgb(96, 165, 250),          // #60A5FA
-                ok: Color::Rgb(52, 211, 153),            // #34D399
-                err: Color::Rgb(252, 165, 165),          // #FCA5A5
-                warn: Color::Rgb(251, 191, 36),          // #FBBF24
-                muted: Color::Rgb(148, 163, 184),        // #94A3B8
-                bg_elevated: Color::Rgb(42, 46, 50),     // #2A2E32
-                bg_selected: Color::Rgb(36, 59, 74),     // #243B4A
-                bg_hover: Color::Rgb(49, 54, 59),        // #31363B
-                bg_scrim: Color::Rgb(24, 27, 30),        // #181B1E
-                bg_shadow: Color::Rgb(15, 17, 19),       // #0F1113
+                fg_primary: Color::Rgb(239, 240, 241), // #EFF0F1
+                accent: Color::Rgb(61, 174, 233),      // #3DAEE9
+                blue: Color::Rgb(96, 165, 250),        // #60A5FA
+                ok: Color::Rgb(52, 211, 153),          // #34D399
+                err: Color::Rgb(252, 165, 165),        // #FCA5A5
+                warn: Color::Rgb(251, 191, 36),        // #FBBF24
+                muted: Color::Rgb(148, 163, 184),      // #94A3B8
+                bg_elevated: Color::Rgb(42, 46, 50),   // #2A2E32
+                bg_selected: Color::Rgb(36, 59, 74),   // #243B4A
+                bg_hover: Color::Rgb(49, 54, 59),      // #31363B
+                bg_scrim: Color::Rgb(24, 27, 30),      // #181B1E
+                bg_shadow: Color::Rgb(15, 17, 19),     // #0F1113
                 border_muted: Color::Rgb(124, 136, 150), // #7C8896
                 chip,
             },
@@ -307,6 +311,7 @@ impl Theme {
                 linux_console: false,
                 // Breeze Light-aligned WCAG AA foregrounds calibrated for both
                 // bright Breeze Light (#EFF0F1) and silver (#C0C0C0) terminals.
+                fg_primary: Color::Rgb(35, 38, 41),     // #232629
                 accent: Color::Rgb(6, 76, 120),         // #064C78
                 blue: Color::Rgb(20, 58, 158),          // #143A9E
                 ok: Color::Rgb(11, 86, 39),             // #0B5627
@@ -326,6 +331,7 @@ impl Theme {
                 depth,
                 high_contrast: false,
                 linux_console: false,
+                fg_primary: Color::Indexed(255),
                 accent: Color::Indexed(75),
                 blue: Color::Indexed(75),
                 ok: Color::Indexed(78),
@@ -345,6 +351,7 @@ impl Theme {
                 depth,
                 high_contrast: false,
                 linux_console: false,
+                fg_primary: Color::Indexed(235),
                 accent: Color::Indexed(19),
                 blue: Color::Indexed(20),
                 ok: Color::Indexed(22),
@@ -366,6 +373,7 @@ impl Theme {
                 depth,
                 high_contrast: false,
                 linux_console: false,
+                fg_primary: Color::Reset,
                 accent: Color::Cyan,
                 blue: Color::Blue,
                 ok: Color::Green,
@@ -399,6 +407,8 @@ impl Theme {
                 surfaces.push((0xEF, 0xF0, 0xF1));
                 surfaces.push((0xC0, 0xC0, 0xC0));
             }
+            theme.fg_primary =
+                adapt_color_for_surfaces(theme.fg_primary, depth, &surfaces, 4.5, darken);
             theme.accent = adapt_color_for_surfaces(theme.accent, depth, &surfaces, 4.5, darken);
             theme.blue = adapt_color_for_surfaces(theme.blue, depth, &surfaces, 4.5, darken);
             theme.ok = adapt_color_for_surfaces(theme.ok, depth, &surfaces, 4.5, darken);
@@ -428,12 +438,14 @@ impl Theme {
         }
     }
 
-    /// Cohesive list row selection style: calm tinted surface on TrueColor/256
-    /// terminals with known polarity, and unambiguous BOLD | REVERSED on
-    /// monochrome, 16-color, high-contrast, or unknown-polarity terminals.
+    /// Cohesive list row selection style: calm tinted surface with explicit
+    /// primary foreground on TrueColor/256 terminals with known polarity, and
+    /// unambiguous BOLD | REVERSED on monochrome, 16-color, high-contrast, or
+    /// unknown-polarity terminals.
     pub(super) fn list_selection_style(self) -> Style {
         if self.uses_surface_elevation() {
             Style::new()
+                .fg(self.fg_primary)
                 .bg(self.bg_selected)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -577,13 +589,20 @@ impl Theme {
         }
     }
 
-    /// Single-layer elevated card background fill.
-    pub(super) fn card_surface_style(self) -> Style {
+    /// Explicit surface fill pairing `bg` with `fg_primary` on elevated themes
+    /// so text never inherits an incompatible terminal-default foreground (for
+    /// example white default ink on a light modal over a mid-gray background).
+    pub(super) fn surface_style(self, bg: Color) -> Style {
         if self.uses_surface_elevation() {
-            Style::new().bg(self.bg_elevated)
+            Style::new().fg(self.fg_primary).bg(bg)
         } else {
             Style::new()
         }
+    }
+
+    /// Single-layer elevated card background fill with explicit primary ink.
+    pub(super) fn card_surface_style(self) -> Style {
+        self.surface_style(self.bg_elevated)
     }
 
     /// Primary call-to-action button style (WCAG AA >= 4.5:1 across dark/light).
@@ -627,7 +646,7 @@ impl Theme {
             } else {
                 self.bg_elevated
             };
-            let mut style = Style::new().bg(bg);
+            let mut style = Style::new().fg(self.fg_primary).bg(bg);
             if hovered {
                 style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
@@ -674,7 +693,7 @@ impl Theme {
             } else {
                 self.bg_hover
             };
-            let mut style = Style::new().bg(bg);
+            let mut style = Style::new().fg(self.fg_primary).bg(bg);
             if hovered {
                 style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
@@ -1481,6 +1500,7 @@ mod tests {
             Theme::resolve(ThemePolarity::Dark, ColorDepth::TrueColor, true),
             Theme::resolve(ThemePolarity::Light, ColorDepth::TrueColor, true),
         ] {
+            assert_eq!(theme.fg_primary, Color::Reset);
             assert_eq!(theme.accent, Color::Reset);
             assert_eq!(theme.ok, Color::Reset);
             assert_eq!(theme.warn, Color::Reset);
@@ -1645,6 +1665,7 @@ mod tests {
                     ("bg_hover", color_to_rgb(theme.bg_hover)),
                 ];
                 for (fg_name, fg) in [
+                    ("fg_primary", color_to_rgb(theme.fg_primary)),
                     ("accent", color_to_rgb(theme.accent)),
                     ("blue", color_to_rgb(theme.blue)),
                     ("ok", color_to_rgb(theme.ok)),
@@ -1659,6 +1680,42 @@ mod tests {
                             "{depth_label} {bg_name} ({polarity:?}): {fg_name} {fg:?} on {surf_name} {surf:?} contrast {ratio:.4}:1 < 4.5:1"
                         );
                     }
+                }
+                // Explicit fg/bg style pairs for elevated/selected surfaces must
+                // never omit fg (which would cause white-on-white on mid-gray
+                // terminals like #777777 that classify as Light).
+                for (style_name, style) in [
+                    ("list_selection_style", theme.list_selection_style()),
+                    ("card_surface_style", theme.card_surface_style()),
+                    (
+                        "btn_secondary_style(rest)",
+                        theme.btn_secondary_style(false),
+                    ),
+                    (
+                        "btn_secondary_style(hover)",
+                        theme.btn_secondary_style(true),
+                    ),
+                    (
+                        "btn_secondary_on_card_style(rest)",
+                        theme.btn_secondary_on_card_style(false),
+                    ),
+                    (
+                        "btn_secondary_on_card_style(hover)",
+                        theme.btn_secondary_on_card_style(true),
+                    ),
+                ] {
+                    let fg = style.fg.unwrap_or_else(|| {
+                        panic!("{depth_label} {bg_name}: {style_name} must set explicit fg")
+                    });
+                    let bg = style.bg.unwrap_or_else(|| {
+                        panic!("{depth_label} {bg_name}: {style_name} must set explicit bg")
+                    });
+                    assert_ne!(fg, Color::Reset, "{depth_label} {bg_name}: {style_name} fg");
+                    let ratio = wcag_contrast(color_to_rgb(fg), color_to_rgb(bg));
+                    assert!(
+                        ratio >= 4.5,
+                        "{depth_label} {bg_name}: {style_name} fg {fg:?} on bg {bg:?} contrast {ratio:.4}:1 < 4.5:1"
+                    );
                 }
                 let border = color_to_rgb(theme.border_muted);
                 for (surf_name, surf) in surfaces {

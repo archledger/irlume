@@ -973,6 +973,7 @@ fn p0_drag_cancels_cleanly_on_mouse_release_focus_loss_resize_and_overlay() {
         app.active_drag.is_none(),
         "poll() raising Error overlay must cancel active drag"
     );
+    wait_live_done(&mut app);
 
     let (mut app, _) = setup_drag(&mut term);
     app.confirm = Some((
@@ -996,6 +997,7 @@ fn p0_drag_cancels_cleanly_on_mouse_release_focus_loss_resize_and_overlay() {
         app.active_drag.is_none(),
         "poll() retiring ConfirmAct::Quit must cancel active dialog drag"
     );
+    wait_live_done(&mut app);
 
     // 6. Stale drag_regions from before an overlay opened cannot be dragged or
     //    re-grabbed via on_mouse_drag / on_mouse_down.

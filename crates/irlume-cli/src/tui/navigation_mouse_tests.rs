@@ -1571,6 +1571,7 @@ fn p0_resize_and_focus_preserve_pending_launch_destination() {
     app.recompute_visible();
     assert_eq!(app.screen, SC_PROFILES);
     assert!(app.launch_destination.is_none());
+    wait_live_done(&mut app);
 }
 
 #[test]

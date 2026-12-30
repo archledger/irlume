@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn evicted_watermark_overflow_reports_unknown_instead_of_false_for_displaced_account() {
+    fn evicted_watermark_overflow_reports_unknown_instead_of_false_for_displaced_uid() {
         let clock = Arc::new(FakeClock::default());
         let state = DiagnosticState::with_clock(Arc::clone(&clock));
 

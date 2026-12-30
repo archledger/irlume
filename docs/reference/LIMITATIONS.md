@@ -41,7 +41,7 @@ The IR gate infers 3D falloff from emitter illumination; open sky or a hot lamp 
 
 ### Dim rooms and RGB PAD false refusals
 
-The ViT RGB cue ([ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md)) is deny-only and rejects when the median of the last five scores reaches `0.55`. Single genuine frames already approach that line (desk-light m96 max `0.551`, LFW q99 `0.565`), which the five-frame median normally suppresses.
+The ViT RGB cue ([ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md), amended by [ADR-0051](../architecture/adr/0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md)) is deny-only and rejects when the median of the last five scores reaches `0.55` (short-circuiting on uninterrupted finite windows once 3 of the first `< 5` scores reach `0.55`, while genuine grants still require all five votes; set `IRLUME_PHASE3_PAD=0` to wait for all five votes on spoofs too). Single genuine frames already approach that line (desk-light m96 max `0.551`, LFW q99 `0.565`), which the five-frame median normally suppresses.
 
 - **Sensitivity on LFW (423 identities with 5+ photos):** Adding `+0.05` to every frame puts 5% of independent five-frame groups (and 12% of same-person groups) at or above `0.55`; adding `+0.08` puts 37% to 40% there.
 - **Observed field case:** A reported ThinkPad T480 split-pair attempt in a dim room was refused at median `0.578` (while cross-spectrum cues stayed live) and granted with the room light on (`0.428` to `0.507`). Offline, darkening images lowered scores while sensor grain raised them by a median of `0.04` to `0.05` on LFW (and `0.07` or more for 47 to 61 of 200 faces; tracked in `#1155`, [measurement](../research/2026-10-21-vit-dim-room-cue-evaluation.md)).

@@ -34,6 +34,25 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Activate exact algebraic 3-of-5 RGB ViT early-spoof short-circuiting
+  (`irlume_auth::vit_vote_early_spoof_guaranteed`, preserving
+  `vit_vote_denies`, `VIT_PAD_THRESHOLD = 0.55`, and the full 5-vote
+  requirement for genuine grants) behind the shared PAM/setuid-safe rollback
+  valve `irlume_common::config::phase3_pad_enabled()` (`IRLUME_PHASE3_PAD=0`),
+  halting ViT-caught spoofs at Vote 3 or Vote 4 (skipping Votes 4-5 capture,
+  Vote-4 speculative ArcFace, and Vote-5 Track 2.2 FaceMesh on managed pairs
+  while withholding IR renewal and deferring to ADR-0019 `RuntimeUnavailable`
+  when required IR PAD records an execution failure); fix three Phase 3A shadow
+  defects (unknown-rail-only `flat_cross` washout gating, clipped `ui_pad` LLR
+  and algebraic 3-of-5 spoof tracking in `SequentialShadowState` via
+  `observe_pad_spoof_vote`, and `PadHardwareManifest::secure_dark_ir_only()`
+  preserving `secure_rgb_ir()` MNAR tamper telemetry on lit frames); add
+  `ConditionalCtmChannel::reset()`, `ParallelDriftGuardrail::reset()`, and
+  read-only guardrail getters in `irlume-core`; and publish ADR-0051 plus the
+  Phase 3B multi-corpus qualification report documenting the explicit deferral
+  of active multi-cue PAD fusion, PSDA identity scoring, forward early-live
+  acceptance, active CTM drift blocking, and online ACI (ADR-0051).
+
 - Activate Phase 2 Track 2.2 deny-only near-field 3D-mesh NIR photometry
   (`IrSamplingSource::IrNativeMesh`) across paired RGB+IR (evaluated once on
   settled Vote 5 in multi-vote authentication and immediately on 1-shot

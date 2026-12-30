@@ -41,7 +41,10 @@
 //!     --gate all --datasets /path/to/datasets \
 //!     --models /usr/share/irlume/models --json /tmp/phase3a-ablation.json
 
-use irlume_auth::{format_phase3_telemetry_log, Phase3ShadowTelemetry};
+use irlume_auth::{
+    format_phase3_telemetry_log, vit_vote_denies, vit_vote_early_spoof_guaranteed,
+    Phase3ShadowTelemetry,
+};
 use irlume_core::calib::{fit_isometric, IsometricCalibration};
 use irlume_core::conformal::{
     audit_identity_level_fmr, evaluate_asymmetric_conformal_audit, ln_gamma, log_add_exp,
@@ -3008,11 +3011,33 @@ fn run_gate_3_2_fusion(
     ];
     let rgb_only_out = fuse_pad_llr(&rgb_only_cues, &rgb_only_manifest, &pad_params_def);
 
+    let dark_manifest = PadHardwareManifest::secure_dark_ir_only();
+    let dark_live_cues = [
+        CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        CueObservation::Absent(CueAbsenceReason::BenignAbstain),
+        CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+        CueObservation::Observed(6.0),
+        CueObservation::Absent(CueAbsenceReason::StaticHardwareAbsent),
+    ];
+    let dark_live_out = fuse_pad_llr(&dark_live_cues, &dark_manifest, &pad_params_def);
+    let mut dark_anom_cues = dark_live_cues;
+    dark_anom_cues[PadCueKind::Radiometry.index()] =
+        CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly);
+    let dark_anom_gate = evaluate_three_class_gate(
+        10.0,
+        4.0,
+        &fuse_pad_llr(&dark_anom_cues, &dark_manifest, &pad_params_def),
+        4.0,
+    );
+
     let mnar_quorum_ok = flood_gate.decision == ThreeClassDecision::RuntimeCaptureAnomaly
         && blind_gate.decision == ThreeClassDecision::InsufficientPadCoverage
         && nan_gate.decision == ThreeClassDecision::RuntimeCaptureAnomaly
         && rgb_only_out.coverage_ok
-        && !rgb_only_out.runtime_anomaly;
+        && !rgb_only_out.runtime_anomaly
+        && dark_live_out.coverage_ok
+        && !dark_live_out.runtime_anomaly
+        && dark_anom_gate.decision == ThreeClassDecision::RuntimeCaptureAnomaly;
 
     // 6. 3-Class Soft-Min Veto + pinned precedence 1..8 + p_live_from_p_fake + t-EER.
     let tau_id = 4.0_f64;
@@ -4101,7 +4126,18 @@ fn run_gate_3_3_martingale(
         let _ = ui.update(2.2);
         ui.reset();
         let second = ui.update(1.5).ok_or("second")?;
-        first.to_bits() == second.to_bits()
+        let algebraic_3_of_5_ok =
+            (0u8..32).all(|mask| {
+                let win: Vec<f32> = (0..5)
+                    .map(|b| if (mask & (1 << b)) != 0 { 0.70 } else { 0.30 })
+                    .collect();
+                let early_or_med = (1..=5).any(|k| {
+                    vit_vote_early_spoof_guaranteed(&win[..k]) || vit_vote_denies(&win[..k])
+                });
+                early_or_med == vit_vote_denies(&win)
+            }) && !vit_vote_early_spoof_guaranteed(&[0.9, 0.9, 0.9, f32::NAN])
+                && !vit_vote_early_spoof_guaranteed(&[0.9, 0.9, 0.9, 0.1, 0.1]);
+        first.to_bits() == second.to_bits() && algebraic_3_of_5_ok
     };
 
     // 7. Real video streams: casia_fasd (train -> test) & oulu_casia_nir (NI + VL).
@@ -4779,6 +4815,8 @@ fn run_gate_3_4_conformal(
         make_norm_pool(&mut rng),
         make_norm_pool(&mut rng),
     ];
+    let mut g_fresh = ParallelDriftGuardrail::new(pools_late.clone(), alpha_drift, total_delta)
+        .ok_or("g_fresh")?;
     let mut g_late =
         ParallelDriftGuardrail::new(pools_late, alpha_drift, total_delta).ok_or("g_late")?;
     let mut false_alarm_during_1000 = false;
@@ -4793,12 +4831,46 @@ fn run_gate_3_4_conformal(
             false_alarm_during_1000 = true;
         }
     }
-    // Check None neutrality right after 1,000 sessions.
+    // Check None neutrality right after 1,000 sessions, plus reset() bit-exact parity.
     let before_none = g_late.merged_log_e();
     let seen_before = g_late.channels[0].sessions_seen();
     let (after_none, _) = g_late.observe_session([None; CTM_CHANNEL_COUNT]);
+    let ctm_reset_ok = {
+        let mut g_reset = g_late.clone();
+        g_reset.reset();
+        let mut ok = g_reset
+            .channels()
+            .iter()
+            .all(|c| c.sessions_seen() == 0 && c.log_wealth().abs() < 1e-12)
+            && (g_reset.alpha_drift() - alpha_drift).abs() <= 1e-15
+            && (g_reset.total_delta() - total_delta).abs() <= 1e-15;
+        let parity_seq = [
+            [Some(0.25), Some(-0.75), None, Some(1.10)],
+            [Some(-0.40), None, Some(0.85), Some(0.05)],
+            [None, Some(1.50), Some(-1.20), None],
+            [Some(2.10), Some(0.10), Some(0.30), Some(-0.90)],
+            [Some(0.00), Some(0.00), Some(0.00), Some(0.00)],
+        ];
+        for obs in parity_seq {
+            let r_out = g_reset.observe_session(obs);
+            let f_out = g_fresh.observe_session(obs);
+            ok &= r_out.0.to_bits() == f_out.0.to_bits()
+                && r_out.1 == f_out.1
+                && g_reset.merged_log_e().to_bits() == g_fresh.merged_log_e().to_bits()
+                && g_reset
+                    .channels()
+                    .iter()
+                    .zip(g_fresh.channels().iter())
+                    .all(|(rc, fc)| {
+                        rc.sessions_seen() == fc.sessions_seen()
+                            && rc.log_wealth().to_bits() == fc.log_wealth().to_bits()
+                    });
+        }
+        ok
+    };
     let none_neutral_ok = before_none.to_bits() == after_none.to_bits()
-        && g_late.channels[0].sessions_seen() == seen_before;
+        && g_late.channels[0].sessions_seen() == seen_before
+        && ctm_reset_ok;
 
     let mut late_shift_delay: Option<usize> = None;
     for s in 1..=300usize {

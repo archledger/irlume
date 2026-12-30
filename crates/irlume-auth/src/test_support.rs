@@ -83,6 +83,7 @@ pub fn assessment(rgb_pad: PadInput, ir_pad: PadInput) -> Assessment {
         rgb_pre_norm: None,
         ir_pre_norm: None,
         phase3_telemetry: None,
+        phase3_seq_snapshot: None,
         phase4_telemetry: None,
     }
 }
@@ -375,8 +376,14 @@ impl Engine {
         if verdict != Verdict::Live || assessment.signals.rgb_face.is_none() {
             assessment.rgb_pad = PadEvidence::NotApplicable;
         }
-        (assessment.verdict, assessment.reason, assessment.deny_cause) =
-            self.settle_rgb_pad(verdict, reason, cause, assessment.rgb_pad);
+        (assessment.verdict, assessment.reason, assessment.deny_cause) = self
+            .settle_rgb_pad_with_ir_status(
+                verdict,
+                reason,
+                cause,
+                assessment.rgb_pad,
+                !crate::managed_pad::recorded_pad_execution_failure(assessment.ir_pad),
+            );
         assessment
     }
 }

@@ -229,6 +229,24 @@ Logitech BRIO vinyl with `3` abstentions; `71/72 = 98.6%`, 95% CI
 rejections). Rollback uses `IRLUME_PHASE2_PHOTOMETRY=0` via a systemd override
 and `irlumed` restart, with no enrollment or schema changes.
 
+## Amendment 2026-12-29: Exact algebraic 3-of-5 RGB ViT early-spoof short-circuit
+
+Amended by [ADR-0051](0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md).
+
+[ADR-0051](0051-phase3-early-spoof-short-circuit-and-shadow-remediation.md)
+activates exact algebraic 3-of-5 early-spoof short-circuiting on the shipped
+RGB ViT PAD vote ring (`vit_vote_early_spoof_guaranteed`, halting as `Spoof`
+once 3 of the first `< 5` finite scores reach `0.55` while keeping genuine
+grants strictly at 5 votes and deferring to [ADR-0019](0019-fail-closed-pad-availability.md)
+`RuntimeUnavailable` on required IR PAD execution failures), paired with
+targeted Phase 3A shadow fixes and `ParallelDriftGuardrail::reset()`, while
+deferring active multi-cue PAD fusion, PSDA identity scoring, forward
+early-live acceptance, and active CTM drift blocking based on multi-corpus and
+hardware qualification
+([`2026-12-29-phase3b-pad-fusion-and-sequential-qualification.md`](../../pad-results/2026-12-29-phase3b-pad-fusion-and-sequential-qualification.md)).
+Rollback uses `IRLUME_PHASE3_PAD=0` via a systemd override and `irlumed`
+restart, with no enrollment or schema changes.
+
 **Retained residual risks:** 3D physical masks (including 3D cutouts with a
 live actor's nose protruding, caught at only `5/20 = 25.0%`), extreme direct
 sunlight washout (where Track 2.1/2.2 abstains fail-neutral), and active

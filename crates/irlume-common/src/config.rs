@@ -1961,6 +1961,22 @@ pub fn phase2_photometry_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether Phase 3 exact algebraic 3-of-5 RGB ViT early-spoof short-circuiting
+/// is enabled (ADR-0051).
+///
+/// Default ON; disabled only when `IRLUME_PHASE3_PAD` is explicitly falsy
+/// (`0`, `false`, `no`, `off`). Read through [`crate::client::secure_env`] so
+/// setuid/PAM callers cannot spoof policy, and non-UTF-8, empty, or
+/// unrecognized values keep the protection enabled (fail-safe toward
+/// protection).
+#[must_use]
+pub fn phase3_pad_enabled() -> bool {
+    crate::client::secure_env("IRLUME_PHASE3_PAD")
+        .and_then(|v| v.into_string().ok())
+        .map(|v| !falsy(&v))
+        .unwrap_or(true)
+}
+
 /// Observed state of a strict boolean security-policy key in `settings.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrictBoolFile {
@@ -4469,6 +4485,51 @@ mod split_conf_tests {
             assert!(
                 super::phase2_photometry_enabled(),
                 "non-UTF-8 IRLUME_PHASE2_PHOTOMETRY must fail closed to enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_pad_rollback_valve_defaults_on_and_disables_only_on_falsy() {
+        let _g = crate::testenv::lock();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_PAD", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_PAD"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("IRLUME_PHASE3_PAD"));
+
+        std::env::remove_var("IRLUME_PHASE3_PAD");
+        assert!(super::phase3_pad_enabled(), "unset must default ON");
+
+        for val in ["0", "false", "FALSE", " no ", "off", "Off"] {
+            std::env::set_var("IRLUME_PHASE3_PAD", val);
+            assert!(
+                !super::phase3_pad_enabled(),
+                "falsy {val:?} must disable phase3 pad"
+            );
+        }
+
+        for val in ["", "1", "true", "yes", "on", "unknown"] {
+            std::env::set_var("IRLUME_PHASE3_PAD", val);
+            assert!(
+                super::phase3_pad_enabled(),
+                "non-falsy {val:?} must keep phase3 pad enabled"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::env::set_var("IRLUME_PHASE3_PAD", &non_utf8);
+            assert!(
+                super::phase3_pad_enabled(),
+                "non-UTF-8 IRLUME_PHASE3_PAD must fail closed to enabled"
             );
         }
     }

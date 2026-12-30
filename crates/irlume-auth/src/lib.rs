@@ -455,6 +455,11 @@ pub struct Assessment {
     /// enabled. Never serialized, never persisted, and never gates live
     /// authentication or enrollment decisions in PR 3A.
     pub phase3_telemetry: Option<Phase3ShadowTelemetry>,
+    /// Strictly in-memory pre-reset snapshot of [`SequentialShadowState`]
+    /// captured right before [`Engine::qualify_rgb_pad_evidence`] clears the
+    /// vote window on a PAD-scored `Verdict::Spoof`, consumed once by
+    /// `authenticate_qualified_assessment_inner` without advancing CTM.
+    pub(crate) phase3_seq_snapshot: Option<SequentialShadowSnapshot>,
     /// Strictly in-memory Phase 4 passive RGB forensics, dim-room noise
     /// routing, 9D SH relight diagnostics, tightened swap guards, tracking, AE
     /// shadow, and intra-session change-point telemetry populated when
@@ -618,8 +623,9 @@ pub struct Phase3ShadowTelemetry {
     pub ui_pad_log_e: f64,
     /// Current fixed-horizon-budget Vovk-Wang bounded PAD log e-value.
     pub avg_bounded_pad_log_e: f64,
-    /// 1-based PAD vote index where the reverse spoof e-process first crossed
-    /// the early-deny boundary, if triggered in this presentation window.
+    /// 1-based PAD vote index where the exact algebraic 3-of-5 spoof majority
+    /// (`>= VIT_PAD_THRESHOLD`) first triggered within this presentation
+    /// window (ADR-0051), if triggered.
     pub spoof_early_deny_vote: Option<u32>,
     /// Current 4-channel Conditional CTM drift log e-value when a drift monitor
     /// is attached in memory.
@@ -631,10 +637,18 @@ pub struct Phase3ShadowTelemetry {
 const PHASE3_SHADOW_ENROLL_W: f64 = 200.0;
 const PHASE3_SHADOW_DEND_SPLIT_COS: f64 = 0.25;
 const PHASE3_SHADOW_TAU_ID: f64 = 4.0;
-const PHASE3_SHADOW_ALPHA_ACCEPT: f64 = 0.01;
-const PHASE3_SHADOW_ALPHA_EARLY_DENY: f64 = 0.25;
 const PHASE3_PSDA_ACCOUNT_SLOTS: usize =
     irlume_core::storage::MAX_PROFILES * irlume_core::psda::PSDA_MAX_MODES;
+
+/// Pre-reset snapshot of [`SequentialShadowState`] carried across
+/// [`Engine::clear_pad_vote_state`] on a PAD-scored `Verdict::Spoof`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SequentialShadowSnapshot {
+    ri_id_log_e: f64,
+    ui_pad_log_e: f64,
+    avg_bounded_pad_log_e: f64,
+    spoof_early_deny_vote: Option<u32>,
+}
 
 /// Request-local Phase 3 sequential e-process shadow state synchronized with
 /// `Engine::vit_scores` through [`Engine::clear_pad_vote_state`].
@@ -643,7 +657,7 @@ struct SequentialShadowState {
     ri_id: Option<irlume_core::martingale::RiAr1IdentityMartingale>,
     ui_pad: Option<irlume_core::martingale::ProfileNullAr1PadEProcess>,
     avg_bounded_pad: Option<irlume_core::martingale::FrameAveragedBoundedEProcess>,
-    reverse_spoof_pad: Option<irlume_core::martingale::FrameAveragedBoundedEProcess>,
+    spoof_votes_ge_threshold: u32,
     spoof_early_deny_vote: Option<u32>,
     frames_seen: u32,
 }
@@ -668,11 +682,7 @@ impl Default for SequentialShadowState {
                 0.75 / 0.40,
                 t_max,
             ),
-            reverse_spoof_pad: irlume_core::martingale::FrameAveragedBoundedEProcess::new(
-                0.10,
-                0.75 / 0.10,
-                t_max,
-            ),
+            spoof_votes_ge_threshold: 0,
             spoof_early_deny_vote: None,
             frames_seen: 0,
         }
@@ -690,46 +700,38 @@ impl SequentialShadowState {
         if let Some(avg) = &mut self.avg_bounded_pad {
             avg.reset();
         }
-        if let Some(rev) = &mut self.reverse_spoof_pad {
-            rev.reset();
-        }
+        self.spoof_votes_ge_threshold = 0;
         self.spoof_early_deny_vote = None;
         self.frames_seen = 0;
     }
 
-    fn observe_pad_vote(&mut self, p_live: f64) {
-        if !p_live.is_finite() || !(0.0..=1.0).contains(&p_live) {
+    fn observe_pad_spoof_vote(&mut self, p_spoof: f32) {
+        if !p_spoof.is_finite() {
             return;
         }
         self.frames_seen = self.frames_seen.saturating_add(1);
-        if let Some(cal) = irlume_core::llr_fusion::BetaCalibrator::new(1.5, 1.5, 0.0) {
-            if let Some(pad_llr) = cal.evaluate(p_live) {
+        let p_live = (1.0 - f64::from(p_spoof)).clamp(0.0, 1.0);
+        let cal_c = -2.5 * (0.52_f64 / 0.48_f64).ln();
+        if let Some(cal) = irlume_core::llr_fusion::BetaCalibrator::new(2.5, 2.5, cal_c) {
+            if let Some(raw_llr) = cal.evaluate(p_live) {
+                let pad_llr = raw_llr.clamp(-8.0, 8.0);
                 if let Some(ui) = &mut self.ui_pad {
                     let _ = ui.update(pad_llr);
                 }
             }
         }
-        let log_e_accept = match &mut self.avg_bounded_pad {
-            Some(avg) => avg.update(p_live).unwrap_or(f64::NEG_INFINITY),
-            None => f64::NEG_INFINITY,
-        };
-        let p_fake = (1.0 - p_live).clamp(0.0, 1.0);
-        if let Some(rev) = &mut self.reverse_spoof_pad {
-            if let Some(log_e_deny) = rev.update(p_fake) {
-                let t_max = u32::try_from(VIT_PAD_VOTE_N).unwrap_or(5);
-                let stop = irlume_core::martingale::evaluate_non_closing_ville(
-                    log_e_accept,
-                    PHASE3_SHADOW_ALPHA_ACCEPT,
-                    Some(log_e_deny),
-                    Some(PHASE3_SHADOW_ALPHA_EARLY_DENY),
-                    self.frames_seen(),
-                    t_max,
-                );
-                if stop == irlume_core::martingale::SequentialStopDecision::EarlyDenySpoof
-                    && self.spoof_early_deny_vote.is_none()
-                {
-                    self.spoof_early_deny_vote = Some(self.frames_seen());
-                }
+        if let Some(avg) = &mut self.avg_bounded_pad {
+            let _ = avg.update(p_live);
+        }
+        if p_spoof >= VIT_PAD_THRESHOLD {
+            self.spoof_votes_ge_threshold = self.spoof_votes_ge_threshold.saturating_add(1);
+            let vote_n = u32::try_from(VIT_PAD_VOTE_N).unwrap_or(5);
+            let majority = u32::try_from(VIT_PAD_VOTE_N / 2 + 1).unwrap_or(3);
+            if self.frames_seen < vote_n
+                && self.spoof_votes_ge_threshold >= majority
+                && self.spoof_early_deny_vote.is_none()
+            {
+                self.spoof_early_deny_vote = Some(self.frames_seen);
             }
         }
     }
@@ -740,6 +742,7 @@ impl SequentialShadowState {
         }
     }
 
+    #[cfg(test)]
     fn frames_seen(&self) -> u32 {
         self.frames_seen
     }
@@ -761,6 +764,15 @@ impl SequentialShadowState {
 
     fn spoof_early_deny_vote(&self) -> Option<u32> {
         self.spoof_early_deny_vote
+    }
+
+    fn snapshot(&self) -> SequentialShadowSnapshot {
+        SequentialShadowSnapshot {
+            ri_id_log_e: self.ri_id_log_e(),
+            ui_pad_log_e: self.ui_pad_log_e(),
+            avg_bounded_pad_log_e: self.avg_bounded_pad_log_e(),
+            spoof_early_deny_vote: self.spoof_early_deny_vote(),
+        }
     }
 }
 
@@ -1926,11 +1938,16 @@ fn phase3_pad_cues_from_assessment(
     let stereo_cal = AffineCalibrator::new(1.5, -1.5);
     let passive_cal = BetaCalibrator::new(1.5, 1.5, 0.0);
 
-    let flat_cross_washout = a
-        .phase2_telemetry
-        .as_ref()
-        .and_then(|t| t.flat_cross)
-        .is_some_and(|fc| fc.tight_washout_flagged);
+    let flat_cross_washout = !a.signals.ir_ceiling_known
+        && a.phase2_telemetry
+            .as_ref()
+            .and_then(|t| t.flat_cross)
+            .is_some_and(|fc| {
+                irlume_vision::radiometry::should_apply_flat_cross_washout_abstain(
+                    None,
+                    fc.tight_bright_frac,
+                )
+            });
     let ir_sat_anomaly = a
         .signals
         .ir_saturated_frac
@@ -5314,16 +5331,26 @@ fn settle_rgb_only_pad_and_trace(
     let (verdict, reason, deny_cause) = match rgb_pad {
         PadEvidence::Score(p) => {
             irlume_common::dlog!("pad-vit(rgb-only): p_spoof {p:.3}");
-            let denied = if p.is_finite() {
+            let decision = if p.is_finite() {
                 vit_scores.push(p);
-                vit_vote_denies(vit_scores)
+                vit_scores_decision(vit_scores, true)
             } else {
-                false
+                VitVoteDecision::Pass
             };
-            if verdict == Verdict::Live && denied {
-                irlume_common::dlog!(
-                    "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
-                );
+            if verdict == Verdict::Live && decision != VitVoteDecision::Pass {
+                match decision {
+                    VitVoteDecision::EarlySpoofMajority => {
+                        irlume_common::dlog!(
+                            "pad-vit: early 3-of-5 spoof majority >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
+                        );
+                    }
+                    VitVoteDecision::MedianSpoof => {
+                        irlume_common::dlog!(
+                            "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
+                        );
+                    }
+                    VitVoteDecision::Pass => {}
+                }
                 (
                     Verdict::Spoof,
                     "RGB PAD cue flags a spoof; use your password".into(),
@@ -5481,6 +5508,46 @@ pub fn vit_vote_denies(scores: &[f32]) -> bool {
     let mut sorted = window.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     sorted[VIT_PAD_VOTE_N / 2] >= VIT_PAD_THRESHOLD
+}
+
+/// Returns `true` when an in-progress (`< VIT_PAD_VOTE_N`) ViT PAD vote window
+/// consists exclusively of finite scores and already contains a strict majority
+/// (`>= VIT_PAD_VOTE_N / 2 + 1`, i.e. 3 of 5) at or above [`VIT_PAD_THRESHOLD`],
+/// making the completed uninterrupted 5-frame median mathematically guaranteed
+/// to deny regardless of the remaining finite votes (ADR-0051).
+///
+/// Returns `false` if `scores.len() >= VIT_PAD_VOTE_N` (where the exact
+/// full-window sliding median [`vit_vote_denies`] governs), if any entry in
+/// `scores` is non-finite (strictly fail-neutral, matching
+/// `Engine::vit_pad_votes_deny`), or whenever fewer than a strict majority of
+/// scores have crossed the threshold.
+#[must_use]
+pub fn vit_vote_early_spoof_guaranteed(scores: &[f32]) -> bool {
+    if scores.len() >= VIT_PAD_VOTE_N || scores.iter().any(|s| !s.is_finite()) {
+        return false;
+    }
+    let majority = VIT_PAD_VOTE_N / 2 + 1;
+    scores.iter().filter(|&&s| s >= VIT_PAD_THRESHOLD).count() >= majority
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VitVoteDecision {
+    Pass,
+    MedianSpoof,
+    EarlySpoofMajority,
+}
+
+fn vit_scores_decision(scores: &[f32], allow_early_spoof: bool) -> VitVoteDecision {
+    if vit_vote_denies(scores) {
+        VitVoteDecision::MedianSpoof
+    } else if allow_early_spoof
+        && irlume_common::config::phase3_pad_enabled()
+        && vit_vote_early_spoof_guaranteed(scores)
+    {
+        VitVoteDecision::EarlySpoofMajority
+    } else {
+        VitVoteDecision::Pass
+    }
 }
 
 /// IR availability for a caller-selected IR device path.
@@ -9301,19 +9368,22 @@ impl Engine {
     }
 
     /// Record one ViT PAD score and answer whether the 5-frame-median vote
-    /// DENIES. Median (not mean) per the qualification protocol, which
-    /// measured presentation medians (ADR-0013 section 4). The ring
-    /// keeps the last [`VIT_PAD_VOTE_N`] scores of THIS authentication only
+    /// (or exact algebraic 3-of-5 spoof majority under ADR-0051) DENIES.
+    /// Median (not mean) per the qualification protocol, which measured
+    /// presentation medians (ADR-0013 section 4). The ring keeps the last
+    /// [`VIT_PAD_VOTE_N`] scores of THIS authentication only
     /// (`authenticate_for` clears it).
+    #[cfg(test)]
     fn vit_pad_votes_deny(&mut self, score: f32) -> bool {
         if !score.is_finite() {
             return false; // inference garbage abstains, deny-only cannot fire on it
         }
         self.vit_scores.push(score);
-        vit_vote_denies(&self.vit_scores)
+        vit_scores_decision(&self.vit_scores, true) != VitVoteDecision::Pass
     }
 
     /// Settle one raw RGB cue through the existing request-local vote ring.
+    #[cfg(all(test, feature = "test-support"))]
     fn settle_rgb_pad(
         &mut self,
         verdict: Verdict,
@@ -9321,20 +9391,52 @@ impl Engine {
         deny_cause: irlume_liveness::DenyCause,
         rgb_pad: PadEvidence,
     ) -> (Verdict, String, irlume_liveness::DenyCause) {
+        self.settle_rgb_pad_with_ir_status(verdict, reason, deny_cause, rgb_pad, true)
+    }
+
+    /// Settle one raw RGB cue through the request-local vote ring while
+    /// allowing callers with a paired IR sensor to suppress ADR-0051 early
+    /// 3-of-5 short-circuiting when required IR PAD recorded an execution
+    /// failure (preserving ADR-0019 `RuntimeUnavailable` precedence).
+    pub(crate) fn settle_rgb_pad_with_ir_status(
+        &mut self,
+        verdict: Verdict,
+        reason: String,
+        deny_cause: irlume_liveness::DenyCause,
+        rgb_pad: PadEvidence,
+        allow_early_spoof: bool,
+    ) -> (Verdict, String, irlume_liveness::DenyCause) {
         match rgb_pad {
             PadEvidence::Score(p) => {
                 irlume_common::dlog!("pad-vit: p_spoof {p:.3}");
-                if self.vit_pad_votes_deny(p) {
-                    irlume_common::dlog!(
-                        "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
-                    );
-                    (
-                        Verdict::Spoof,
-                        "RGB PAD cue flags a spoof; use your password".into(),
-                        irlume_liveness::DenyCause::Other,
-                    )
+                let decision = if p.is_finite() {
+                    self.vit_scores.push(p);
+                    vit_scores_decision(&self.vit_scores, allow_early_spoof)
                 } else {
-                    (verdict, reason, deny_cause)
+                    VitVoteDecision::Pass
+                };
+                match decision {
+                    VitVoteDecision::EarlySpoofMajority => {
+                        irlume_common::dlog!(
+                            "pad-vit: early 3-of-5 spoof majority >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
+                        );
+                        (
+                            Verdict::Spoof,
+                            "RGB PAD cue flags a spoof; use your password".into(),
+                            irlume_liveness::DenyCause::Other,
+                        )
+                    }
+                    VitVoteDecision::MedianSpoof => {
+                        irlume_common::dlog!(
+                            "pad-vit: 5-frame median >= {VIT_PAD_THRESHOLD:.2}; downgrading Live to Spoof"
+                        );
+                        (
+                            Verdict::Spoof,
+                            "RGB PAD cue flags a spoof; use your password".into(),
+                            irlume_liveness::DenyCause::Other,
+                        )
+                    }
+                    VitVoteDecision::Pass => (verdict, reason, deny_cause),
                 }
             }
             _ => (verdict, reason, deny_cause),
@@ -9610,6 +9712,15 @@ impl Engine {
         enr: &irlume_core::storage::Enrollment,
         a: &mut Assessment,
     ) {
+        self.evaluate_phase3_shadow_with_ctm(enr, a, true);
+    }
+
+    fn evaluate_phase3_shadow_with_ctm(
+        &mut self,
+        enr: &irlume_core::storage::Enrollment,
+        a: &mut Assessment,
+        advance_ctm: bool,
+    ) {
         use irlume_core::llr_fusion::{
             evaluate_three_class_gate, fuse_identity_llr, fuse_pad_llr, IdentityFusionParams,
             PadFusionParams, PadHardwareManifest,
@@ -9836,10 +9947,12 @@ impl Engine {
         .unwrap_or(0.0);
 
         let pad_cues = phase3_pad_cues_from_assessment(a, self.ir_available);
-        let manifest = if self.ir_available {
-            PadHardwareManifest::secure_rgb_ir()
-        } else {
+        let manifest = if !self.ir_available {
             PadHardwareManifest::convenience_rgb_only()
+        } else if a.embedding.is_none() && a.ir_embedding.is_some() {
+            PadHardwareManifest::secure_dark_ir_only()
+        } else {
+            PadHardwareManifest::secure_rgb_ir()
         };
         let pad_params = PadFusionParams::default_shadow();
         let pad_out = fuse_pad_llr(&pad_cues, &manifest, &pad_params);
@@ -9850,16 +9963,28 @@ impl Engine {
             pad_params.tau_pad,
         );
 
-        self.phase3_shadow_state.observe_id_llr(gate.llr_id);
+        let seq_snapshot = if let Some(snap) = a.phase3_seq_snapshot.take() {
+            snap
+        } else {
+            self.phase3_shadow_state.observe_id_llr(gate.llr_id);
+            self.phase3_shadow_state.snapshot()
+        };
 
-        let (ctm_merged_log_e, ctm_alert) = match self.phase3_drift_guardrail.as_mut() {
-            Some(guardrail) => {
-                let obs =
-                    phase3_ctm_channels_from_assessment(a, gate.llr_pad, gate.observed_pad_mask);
-                let (merged, alert) = guardrail.observe_session(obs);
-                (Some(merged), alert)
+        let (ctm_merged_log_e, ctm_alert) = if advance_ctm {
+            match self.phase3_drift_guardrail.as_mut() {
+                Some(guardrail) => {
+                    let obs = phase3_ctm_channels_from_assessment(
+                        a,
+                        gate.llr_pad,
+                        gate.observed_pad_mask,
+                    );
+                    let (merged, alert) = guardrail.observe_session(obs);
+                    (Some(merged), alert)
+                }
+                None => (None, false),
             }
-            None => (None, false),
+        } else {
+            (None, false)
         };
 
         let telemetry = Phase3ShadowTelemetry {
@@ -9872,10 +9997,10 @@ impl Engine {
             gate_decision: gate.decision,
             pad_coverage_ok: gate.coverage_ok,
             pad_runtime_anomaly: gate.runtime_anomaly,
-            ri_id_log_e: self.phase3_shadow_state.ri_id_log_e(),
-            ui_pad_log_e: self.phase3_shadow_state.ui_pad_log_e(),
-            avg_bounded_pad_log_e: self.phase3_shadow_state.avg_bounded_pad_log_e(),
-            spoof_early_deny_vote: self.phase3_shadow_state.spoof_early_deny_vote(),
+            ri_id_log_e: seq_snapshot.ri_id_log_e,
+            ui_pad_log_e: seq_snapshot.ui_pad_log_e,
+            avg_bounded_pad_log_e: seq_snapshot.avg_bounded_pad_log_e,
+            spoof_early_deny_vote: seq_snapshot.spoof_early_deny_vote,
             ctm_merged_log_e,
             ctm_alert,
         };
@@ -9890,18 +10015,22 @@ impl Engine {
     /// Both credential and enrollment admission must wait for that decision.
     /// A break in usable evidence invalidates the partial presentation window.
     fn qualify_rgb_pad_evidence(&mut self, a: &mut Assessment) {
+        a.phase3_seq_snapshot = None;
         match a.rgb_pad {
             PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Live => {
                 if self.phase3_shadow_eligible() {
-                    if let irlume_core::llr_fusion::CueObservation::Observed(p_live) =
-                        irlume_core::llr_fusion::p_live_from_p_fake(f64::from(p))
-                    {
-                        self.phase3_shadow_state.observe_pad_vote(p_live);
-                    }
+                    self.phase3_shadow_state.observe_pad_spoof_vote(p);
                 }
                 if self.vit_scores.len() < VIT_PAD_VOTE_N {
                     a.rgb_pad = PadEvidence::Pending;
                 }
+            }
+            PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Spoof => {
+                if self.phase3_shadow_eligible() {
+                    self.phase3_shadow_state.observe_pad_spoof_vote(p);
+                    a.phase3_seq_snapshot = Some(self.phase3_shadow_state.snapshot());
+                }
+                self.clear_pad_vote_state();
             }
             _ => {
                 self.clear_pad_vote_state();
@@ -10819,6 +10948,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         Ok(DeferredAssessment {
@@ -12328,6 +12458,7 @@ impl Engine {
                     rgb_pre_norm: None,
                     ir_pre_norm: None,
                     phase3_telemetry: None,
+                    phase3_seq_snapshot: None,
                     phase4_telemetry: None,
                 }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None, phase2_inputs: None });
             }
@@ -12583,8 +12714,13 @@ impl Engine {
             rgb_recaptured,
         );
         self.check_request_active()?;
-        let (mut verdict, mut reason, mut deny_cause) =
-            self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
+        let (mut verdict, mut reason, mut deny_cause) = self.settle_rgb_pad_with_ir_status(
+            verdict,
+            reason,
+            deny_cause,
+            rgb_pad,
+            !managed_pad::recorded_pad_execution_failure(ir_pad),
+        );
         let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
         // Active Phase 2 Track 2.2 near-field 3D-mesh NIR photometry (ADR-0050):
         // deny-only flat-surface spoof veto evaluated once on the settled Vote-5
@@ -12887,6 +13023,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         if split_pair {
@@ -15566,6 +15703,12 @@ impl Engine {
         // RGB recognition across all profiles' scans.
         if let Some(probe) = a.embedding {
             if a.verdict != Verdict::Live {
+                if a.verdict == Verdict::Spoof
+                    && self.phase3_shadow_eligible()
+                    && a.phase3_seq_snapshot.is_some()
+                {
+                    self.evaluate_phase3_shadow_with_ctm(enr, &mut a, false);
+                }
                 return Ok(Outcome::deny(
                     liveness_deny_kind(a.verdict, a.deny_cause),
                     format!("liveness {:?}: {}", a.verdict, a.reason),
@@ -23847,6 +23990,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         (enr, a)
@@ -24632,10 +24776,17 @@ mod engine_tests {
             );
         }
         // The same dim face on a decided denial keeps the framing label.
-        let (out, calls, _) =
-            scripted_pad_retry_shaped(&mut s.engine, 15_000, 0, &[1_000; 5], 0.99, 0, dim);
-        assert_eq!((calls, out.kind), (5, OutcomeKind::Spoof));
-        assert_eq!(s.engine.last_attempt_situation_label(), Some("too dark"));
+        for (phase3_val, expected_calls) in [(None, 3usize), (Some("0"), 5usize)] {
+            let _phase3 = Phase3PadEnvGuard::set(phase3_val);
+            let (out, calls, _) =
+                scripted_pad_retry_shaped(&mut s.engine, 15_000, 0, &[1_000; 5], 0.99, 0, dim);
+            assert_eq!(
+                (calls, out.kind),
+                (expected_calls, OutcomeKind::Spoof),
+                "phase3={phase3_val:?}"
+            );
+            assert_eq!(s.engine.last_attempt_situation_label(), Some("too dark"));
+        }
         // A zero window is the one-shot mode (`IRLUME_GRACE_MS=0`): its
         // deadline is its start, not a window that closed, so it keeps the
         // framing label as before.
@@ -24984,10 +25135,14 @@ mod engine_tests {
         assert_eq!(calls, 4);
         assert!(!out.granted);
         assert_eq!(out.kind, OutcomeKind::RgbPadPending);
-        let (out, calls, _) = scripted_pad_retry(&mut s.engine, 15_000, 0, &[1_000; 5], 0.99, 0);
-        assert_eq!(calls, 5);
-        assert!(!out.granted);
-        assert_eq!(out.kind, OutcomeKind::Spoof);
+        for (phase3_val, expected_calls) in [(None, 3usize), (Some("0"), 5usize)] {
+            let _phase3 = Phase3PadEnvGuard::set(phase3_val);
+            let (out, calls, _) =
+                scripted_pad_retry(&mut s.engine, 15_000, 0, &[1_000; 5], 0.99, 0);
+            assert_eq!(calls, expected_calls, "phase3={phase3_val:?}");
+            assert!(!out.granted);
+            assert_eq!(out.kind, OutcomeKind::Spoof);
+        }
     }
 
     #[test]
@@ -25166,33 +25321,55 @@ mod engine_tests {
         std::fs::write(dir.join("settings.conf"),
             "service_gesture.sudo=1\nservice_gesture.polkit-1=1\nservice_gesture.credential_release=1\ncredential_release_challenge=1\nconsent_gesture=invalid\npolkit_gesture=1\n").unwrap();
         let e = &mut shared.engine;
-        for (purpose, service) in [
-            (AuthenticationPurpose::Verify, Some("sudo")),
-            (AuthenticationPurpose::AppConsent, Some("polkit-1")),
-            (AuthenticationPurpose::CredentialRelease, Some("login")),
-        ] {
-            for (pad, matching, expected) in [
-                (0.20, true, OutcomeKind::Granted),
-                (0.99, true, OutcomeKind::Spoof),
-                (0.20, false, OutcomeKind::BelowThreshold),
+        for (phase3_val, expected_spoof_samples) in [(None, 3usize), (Some("0"), 5usize)] {
+            let _phase3 = Phase3PadEnvGuard::set(phase3_val);
+            for (purpose, service) in [
+                (AuthenticationPurpose::Verify, Some("sudo")),
+                (AuthenticationPurpose::AppConsent, Some("polkit-1")),
+                (AuthenticationPurpose::CredentialRelease, Some("login")),
             ] {
-                e.vit_scores.clear();
-                let mut final_outcome = None;
-                for sample in 1..=5 {
-                    let deny = e.vit_pad_votes_deny(pad);
-                    let (mut enr, a) = pad_matching_fixture(pad, deny);
-                    if !matching {
-                        enr.profiles[0].scans[0].rgb = unit512(17);
+                for (pad, matching, expected) in [
+                    (0.20, true, OutcomeKind::Granted),
+                    (0.99, true, OutcomeKind::Spoof),
+                    (0.20, false, OutcomeKind::BelowThreshold),
+                ] {
+                    e.vit_scores.clear();
+                    let mut final_outcome = None;
+                    let mut settled_at = 0usize;
+                    for sample in 1..=5 {
+                        let deny = e.vit_pad_votes_deny(pad);
+                        let (mut enr, a) = pad_matching_fixture(pad, deny);
+                        if !matching {
+                            enr.profiles[0].scans[0].rgb = unit512(17);
+                        }
+                        let out = e
+                            .authenticate_assessment(&enr, purpose, service, a, &())
+                            .unwrap();
+                        if sample < 5 {
+                            assert!(!out.granted);
+                        }
+                        let kind = out.kind;
+                        final_outcome = Some(out);
+                        settled_at = sample;
+                        if kind != OutcomeKind::RgbPadPending {
+                            break;
+                        }
                     }
-                    let out = e
-                        .authenticate_assessment(&enr, purpose, service, a, &())
-                        .unwrap();
-                    if sample < 5 {
-                        assert!(!out.granted);
-                    }
-                    final_outcome = Some(out);
+                    let expected_samples = if expected == OutcomeKind::Spoof {
+                        expected_spoof_samples
+                    } else {
+                        5
+                    };
+                    assert_eq!(
+                        settled_at, expected_samples,
+                        "{purpose:?} phase3={phase3_val:?}"
+                    );
+                    assert_eq!(
+                        final_outcome.unwrap().kind,
+                        expected,
+                        "{purpose:?} phase3={phase3_val:?}"
+                    );
                 }
-                assert_eq!(final_outcome.unwrap().kind, expected, "{purpose:?}");
             }
         }
         e.vit_scores.clear();
@@ -25208,25 +25385,52 @@ mod engine_tests {
         let _guard = env_guard();
         let mut s = shared();
         let e = &mut s.engine;
-        e.vit_scores.clear();
-        for sample in 1..=5 {
-            let deny = e.vit_pad_votes_deny(0.99);
-            let (enr, a) = pad_matching_fixture(0.99, deny);
-            let out = e
-                .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, a, &())
-                .unwrap();
-            assert!(
-                !out.granted,
-                "high PAD sample {sample} granted before a completed decision: {out:?}"
-            );
-            assert_eq!(
-                out.kind,
-                if sample < 5 {
-                    OutcomeKind::RgbPadPending
-                } else {
-                    OutcomeKind::Spoof
+        for (phase3_val, spoof_settle_sample) in [(None, 3usize), (Some("0"), 5usize)] {
+            let _phase3 = Phase3PadEnvGuard::set(phase3_val);
+            e.vit_scores.clear();
+            for sample in 1..=5 {
+                let deny = e.vit_pad_votes_deny(0.99);
+                let (enr, a) = pad_matching_fixture(0.99, deny);
+                let out = e
+                    .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, a, &())
+                    .unwrap();
+                assert!(
+                    !out.granted,
+                    "high PAD sample {sample} granted before a completed decision: {out:?}"
+                );
+                assert_eq!(
+                    out.kind,
+                    if sample < spoof_settle_sample {
+                        OutcomeKind::RgbPadPending
+                    } else {
+                        OutcomeKind::Spoof
+                    },
+                    "phase3={phase3_val:?} sample={sample}"
+                );
+                if out.kind == OutcomeKind::Spoof {
+                    assert_eq!(sample, spoof_settle_sample);
+                    break;
                 }
-            );
+            }
+
+            // Genuine live scores must still require all 5 votes before granting in both modes.
+            e.vit_scores.clear();
+            for sample in 1..=5 {
+                let deny = e.vit_pad_votes_deny(0.20);
+                let (enr, a) = pad_matching_fixture(0.20, deny);
+                let out = e
+                    .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, a, &())
+                    .unwrap();
+                assert_eq!(
+                    out.kind,
+                    if sample < 5 {
+                        OutcomeKind::RgbPadPending
+                    } else {
+                        OutcomeKind::Granted
+                    },
+                    "live phase3={phase3_val:?} sample={sample}"
+                );
+            }
         }
         e.vit_scores.clear();
     }
@@ -27727,6 +27931,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
@@ -27800,6 +28005,7 @@ mod engine_tests {
                 rgb_pre_norm: None,
                 ir_pre_norm: None,
                 phase3_telemetry: None,
+                phase3_seq_snapshot: None,
                 phase4_telemetry: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
@@ -29916,7 +30122,10 @@ mod engine_tests {
 
         for _ in 0..3 {
             guard.engine.vit_scores.push(0.10);
-            guard.engine.phase3_shadow_state.observe_pad_vote(0.90);
+            guard
+                .engine
+                .phase3_shadow_state
+                .observe_pad_spoof_vote(0.10);
         }
         guard.engine.phase3_shadow_state.observe_id_llr(6.0);
 
@@ -31091,7 +31300,10 @@ mod engine_tests {
             let ts = t0 + std::time::Duration::from_millis(i * 33);
             let win = irlume_camera::CaptureWindow { start: ts, end: ts };
             guard.engine.vit_scores.push(0.15);
-            guard.engine.phase3_shadow_state.observe_pad_vote(0.85);
+            guard
+                .engine
+                .phase3_shadow_state
+                .observe_pad_spoof_vote(0.15);
             guard.engine.phase4_shadow_state.observe_per_vote(
                 win,
                 &rgb,
@@ -35964,5 +36176,712 @@ mod engine_tests {
             "secondary profile refresh refusal must happen before emitter preflight"
         );
         teardown_sandbox(&dir);
+    }
+
+    struct Phase3PadEnvGuard(Option<std::ffi::OsString>);
+
+    impl Phase3PadEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("IRLUME_PHASE3_PAD");
+            match val {
+                Some(v) => std::env::set_var("IRLUME_PHASE3_PAD", v),
+                None => std::env::remove_var("IRLUME_PHASE3_PAD"),
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for Phase3PadEnvGuard {
+        fn drop(&mut self) {
+            match self.0.as_ref() {
+                Some(v) => std::env::set_var("IRLUME_PHASE3_PAD", v),
+                None => std::env::remove_var("IRLUME_PHASE3_PAD"),
+            }
+        }
+    }
+
+    #[test]
+    fn vit_vote_early_spoof_guaranteed_matches_5_frame_median_algebraically() {
+        for mask in 0u8..32 {
+            let window: Vec<f32> = (0..5)
+                .map(|bit| if (mask & (1 << bit)) != 0 { 0.70 } else { 0.30 })
+                .collect();
+            let mut short_circuit_denied = false;
+            for k in 1..=5 {
+                let prefix = &window[..k];
+                if vit_vote_early_spoof_guaranteed(prefix) || vit_vote_denies(prefix) {
+                    short_circuit_denied = true;
+                    break;
+                }
+            }
+            assert_eq!(
+                short_circuit_denied,
+                vit_vote_denies(&window),
+                "algebraic 3-of-5 diverged from 5-frame median on mask {mask:05b} ({window:?})"
+            );
+        }
+
+        // Exact boundary on threshold and sliding-window non-interference at len >= 5.
+        assert!(!vit_vote_early_spoof_guaranteed(&[]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[VIT_PAD_THRESHOLD; 2]));
+        assert!(vit_vote_early_spoof_guaranteed(&[VIT_PAD_THRESHOLD; 3]));
+        assert!(vit_vote_early_spoof_guaranteed(&[0.9, 0.1, 0.9, 0.9]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[0.9, 0.1, 0.9, 0.1]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[0.9, 0.9, 0.9, 0.1, 0.1]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[
+            0.9, 0.9, 0.9, 0.1, 0.1, 0.1
+        ]));
+
+        // Non-finite entries must remain strictly fail-neutral (`false`).
+        assert!(!vit_vote_early_spoof_guaranteed(&[0.9, 0.9, 0.9, f32::NAN]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[
+            0.9,
+            0.9,
+            0.9,
+            f32::INFINITY
+        ]));
+        assert!(!vit_vote_early_spoof_guaranteed(&[
+            0.9,
+            0.9,
+            0.9,
+            f32::NEG_INFINITY
+        ]));
+    }
+
+    #[test]
+    fn managed_and_grouped_early_spoof_respects_adr0019_complete_vote_and_interruption_boundaries()
+    {
+        use crate::grouped_auth::PreparedGroup;
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let _guard = env_guard();
+        let mut s = shared();
+        struct RestoreEngine<'a> {
+            engine: &'a mut Engine,
+            saved_ir: bool,
+        }
+        impl Drop for RestoreEngine<'_> {
+            fn drop(&mut self) {
+                self.engine.ir_available = self.saved_ir;
+                self.engine.clear_pad_vote_state();
+            }
+        }
+        let saved_ir = s.engine.ir_available;
+        let restore = RestoreEngine {
+            engine: &mut s.engine,
+            saved_ir,
+        };
+        let engine = &mut *restore.engine;
+        engine.ir_available = true;
+        let mut enr = pad_matching_fixture(0.20, false).0;
+        enr.profiles[0].scans[0].ir = Some(enr.profiles[0].scans[0].rgb.clone());
+        enr.profiles[0].scans[0].ir_space = Some("raw".into());
+
+        // Helper to build a visible Live pair sample routed through settle_rgb_pad_with_ir_status.
+        let make_pair = |engine: &mut Engine, rgb_score: f32, ir_pad: PadEvidence| {
+            let (_, mut a) = pad_matching_fixture(rgb_score, false);
+            a.ir_embedding = a.embedding.map(|e| e.to_vec());
+            a.ir_pad = ir_pad;
+            a.signals.rgb_face = Some(irlume_liveness::FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.9,
+            });
+            a.signals.ir_face = a.signals.rgb_face;
+            let (verdict, reason, cause) = engine.settle_rgb_pad_with_ir_status(
+                a.verdict,
+                a.reason,
+                a.deny_cause,
+                a.rgb_pad,
+                !managed_pad::recorded_pad_execution_failure(a.ir_pad),
+            );
+            a.verdict = verdict;
+            a.reason = reason;
+            a.deny_cause = cause;
+            a
+        };
+
+        // 1. Default-on managed path: 3 spoof votes stop at 3 samples, return Ready,
+        //    complete_vote == false (IR renewal withheld), final OutcomeKind::Spoof;
+        //    live 0.20 still requires all 5 votes; rollback IRLUME_PHASE3_PAD=0 takes 5 votes.
+        for (phase3_val, score, expected_kind, expected_samples, expected_complete_vote) in [
+            (None, 0.99, OutcomeKind::Spoof, 3usize, false),
+            (None, 0.20, OutcomeKind::Granted, 5usize, true),
+            (Some("0"), 0.99, OutcomeKind::Spoof, 5usize, false),
+        ] {
+            let _env = Phase3PadEnvGuard::set(phase3_val);
+            engine.clear_pad_vote_state();
+            let mut windows = managed_pad::PairWindows::default();
+            let t0 = Instant::now();
+            let mut samples = 0usize;
+            let mut final_prepared = None;
+            for step in 0..5usize {
+                samples += 1;
+                let w = irlume_camera::CaptureWindow {
+                    start: t0 + Duration::from_millis((step as u64) * 30),
+                    end: t0 + Duration::from_millis((step as u64) * 30 + 10),
+                };
+                assert!(windows.advance(w, w));
+                let mut a = make_pair(engine, score, PadEvidence::Score(0.10));
+                let rgb = a.embedding.take().unwrap();
+                let ir = a.ir_embedding.take().unwrap();
+                let marker = || IdentityImage {
+                    data: Vec::new(),
+                    width: 0,
+                    height: 0,
+                    face: Detection {
+                        bbox: [0.0; 4],
+                        score: 1.0,
+                        landmarks: align::ARCFACE_REF_112,
+                    },
+                    rescue_mesh: None,
+                };
+                let evidence = DeferredAssessment {
+                    assessment: a,
+                    identity: (Some(marker()), Some(marker())),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                };
+                let prepared = engine
+                    .prepare_pair_authentication_with(evidence, |_, mut ev| {
+                        ev.assessment.embedding = Some(rgb);
+                        ev.assessment.ir_embedding = Some(ir);
+                        Ok(ev.assessment)
+                    })
+                    .map_err(CapturePathError::from);
+                if matches!(prepared, Ok(PreparedPairAuthentication::Refused(ref o)) if o.kind == OutcomeKind::RgbPadPending)
+                {
+                    continue;
+                }
+                final_prepared = Some(prepared);
+                break;
+            }
+            let prepared = final_prepared.expect("settled prepared outcome");
+            assert_eq!(
+                samples, expected_samples,
+                "phase3={phase3_val:?} score={score}"
+            );
+            assert!(matches!(prepared, Ok(PreparedPairAuthentication::Ready(_))));
+            assert_eq!(windows.complete_vote(&prepared), expected_complete_vote);
+            let out = engine
+                .finish_pair_authentication(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    Some("login"),
+                    prepared,
+                    None,
+                    &(),
+                )
+                .unwrap();
+            assert_eq!(out.kind, expected_kind);
+        }
+
+        // 2. ADR-0019: Vote 3 spoof majority alongside required IR execution failure
+        //    MUST return RuntimeUnavailable (never Spoof) on managed and ordinary pair routes.
+        {
+            let _env = Phase3PadEnvGuard::set(None);
+            for ir_fail in [PadEvidence::InferenceFailed, PadEvidence::Unavailable] {
+                // Managed route
+                engine.clear_pad_vote_state();
+                let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+                let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+                let mut a3 = make_pair(engine, 0.99, ir_fail);
+                assert_eq!(
+                    a3.verdict,
+                    Verdict::Live,
+                    "early spoof must abstain on IR failure"
+                );
+                let rgb = a3.embedding.take().unwrap();
+                let ir = a3.ir_embedding.take().unwrap();
+                let marker = || IdentityImage {
+                    data: Vec::new(),
+                    width: 0,
+                    height: 0,
+                    face: Detection {
+                        bbox: [0.0; 4],
+                        score: 1.0,
+                        landmarks: align::ARCFACE_REF_112,
+                    },
+                    rescue_mesh: None,
+                };
+                let evidence = DeferredAssessment {
+                    assessment: a3,
+                    identity: (Some(marker()), Some(marker())),
+                    ir_washout_roi: None,
+                    ir_proactive_roi: None,
+                    phase2_inputs: None,
+                };
+                let prepared = engine
+                    .prepare_pair_authentication_with(evidence, |_, mut ev| {
+                        ev.assessment.embedding = Some(rgb);
+                        ev.assessment.ir_embedding = Some(ir);
+                        Ok(ev.assessment)
+                    })
+                    .unwrap();
+                match prepared {
+                    PreparedPairAuthentication::Refused(o) => {
+                        assert_eq!(o.kind, OutcomeKind::RuntimeUnavailable);
+                    }
+                    PreparedPairAuthentication::Ready(_)
+                    | PreparedPairAuthentication::PresenceRefused { .. } => {
+                        panic!("expected managed Refused(RuntimeUnavailable) on {ir_fail:?}");
+                    }
+                }
+
+                // Ordinary pair route
+                engine.clear_pad_vote_state();
+                let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+                let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+                let ord3 = make_pair(engine, 0.99, ir_fail);
+                let ord_out = engine
+                    .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, ord3, &())
+                    .unwrap();
+                assert_eq!(ord_out.kind, OutcomeKind::RuntimeUnavailable);
+            }
+
+            // Direct raw PadEvidence::Score(NaN) guard on settle_rgb_pad_with_ir_status & grouped_evidence_refusal.
+            engine.clear_pad_vote_state();
+            let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+            let _ = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+            let nan_ir = make_pair(engine, 0.99, PadEvidence::Score(f32::NAN));
+            assert_eq!(nan_ir.verdict, Verdict::Live);
+            let grouped_refusal = engine
+                .grouped_evidence_refusal(&nan_ir)
+                .expect("grouped_evidence_refusal must refuse NaN IR pad");
+            assert_eq!(grouped_refusal.kind, OutcomeKind::RuntimeUnavailable);
+        }
+
+        // 3. Mid-window interruption recovery: 2 high scores -> interruption clears ring -> 5 live scores grant.
+        {
+            let _env = Phase3PadEnvGuard::set(None);
+            engine.clear_pad_vote_state();
+            for _ in 0..2 {
+                let a = make_pair(engine, 0.99, PadEvidence::Score(0.10));
+                let out = engine
+                    .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, a, &())
+                    .unwrap();
+                assert_eq!(out.kind, OutcomeKind::RgbPadPending);
+            }
+            let (_, mut interrupted) = pad_matching_fixture(0.20, false);
+            interrupted.verdict = Verdict::Uncertain;
+            interrupted.rgb_pad = PadEvidence::NotApplicable;
+            let _ = engine
+                .authenticate_assessment(
+                    &enr,
+                    AuthenticationPurpose::Verify,
+                    None,
+                    interrupted,
+                    &(),
+                )
+                .unwrap();
+            assert!(engine.vit_scores.is_empty());
+            for step in 1..=5 {
+                let a = make_pair(engine, 0.20, PadEvidence::Score(0.10));
+                let out = engine
+                    .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, a, &())
+                    .unwrap();
+                assert_eq!(
+                    out.kind,
+                    if step < 5 {
+                        OutcomeKind::RgbPadPending
+                    } else {
+                        OutcomeKind::Granted
+                    }
+                );
+            }
+        }
+
+        // 4. Grouped path: 5-sample pre-acquired spoof stops evaluation at index 2 (3 evaluated,
+        //    zero identity materializations) and clears vit_scores.
+        {
+            let _env = Phase3PadEnvGuard::set(None);
+            engine.clear_pad_vote_state();
+            let evaluated = Cell::new(0usize);
+            let materialized = Cell::new(0usize);
+            let res = engine
+                .evaluate_grouped_samples_with(
+                    (0..5).collect(),
+                    Instant::now() + Duration::from_secs(15),
+                    |e, idx| {
+                        evaluated.set(evaluated.get() + 1);
+                        let mut a = make_pair(e, 0.99, PadEvidence::Score(0.10));
+                        let emb = a.embedding.take().unwrap();
+                        Ok(DeferredAssessment {
+                            assessment: a,
+                            identity: (idx, emb),
+                            ir_washout_roi: None,
+                            ir_proactive_roi: None,
+                            phase2_inputs: None,
+                        })
+                    },
+                    |_, ev| {
+                        materialized.set(materialized.get() + 1);
+                        Ok(ev.assessment)
+                    },
+                    Instant::now,
+                )
+                .unwrap();
+            assert_eq!(evaluated.get(), 3);
+            assert_eq!(materialized.get(), 0);
+            assert!(matches!(res, PreparedGroup::Refused(o) if o.kind == OutcomeKind::Spoof));
+            assert!(engine.vit_scores.is_empty());
+        }
+
+        // 5. Non-finite rgb_pad after prefix >= 3 must bypass vit_scores_decision and stay Live.
+        {
+            let _env = Phase3PadEnvGuard::set(None);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                engine.clear_pad_vote_state();
+                for _ in 0..3 {
+                    let _ = engine.vit_pad_votes_deny(VIT_PAD_THRESHOLD);
+                }
+                let (v, _, _) = engine.settle_rgb_pad_with_ir_status(
+                    Verdict::Live,
+                    "live".into(),
+                    irlume_liveness::DenyCause::Other,
+                    PadEvidence::Score(bad),
+                    true,
+                );
+                assert_eq!(v, Verdict::Live);
+
+                let mut rgb_only_scores = vec![VIT_PAD_THRESHOLD; 3];
+                let (v_rgb, _, _) = settle_rgb_only_pad_and_trace(
+                    &mut rgb_only_scores,
+                    &Signals::default(),
+                    (
+                        Verdict::Live,
+                        "live".into(),
+                        irlume_liveness::DenyCause::Other,
+                    ),
+                    PadEvidence::Score(bad),
+                    Instant::now(),
+                    &(),
+                );
+                assert_eq!(v_rgb, Verdict::Live);
+                assert_eq!(rgb_only_scores.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn phase3_shadow_fixes_cover_flat_cross_known_rail_spoof_vote_reset_and_dark_manifest() {
+        use irlume_core::llr_fusion::{CueAbsenceReason, CueObservation, PadCueKind};
+
+        let _guard = env_guard();
+        struct RestorePhase3ShadowEnv(Option<std::ffi::OsString>);
+        impl Drop for RestorePhase3ShadowEnv {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        let _shadow_env =
+            RestorePhase3ShadowEnv(std::env::var_os("IRLUME_PHASE3_SHADOW_TELEMETRY"));
+        std::env::set_var("IRLUME_PHASE3_SHADOW_TELEMETRY", "1");
+
+        let mut s = shared();
+        struct RestoreState<'a> {
+            engine: &'a mut Engine,
+            saved_ir: bool,
+            saved_tel: Option<Phase3ShadowTelemetry>,
+        }
+        impl Drop for RestoreState<'_> {
+            fn drop(&mut self) {
+                self.engine.ir_available = self.saved_ir;
+                self.engine.last_phase3_telemetry = self.saved_tel;
+                self.engine.clear_pad_vote_state();
+            }
+        }
+        let saved_ir = s.engine.ir_available;
+        let saved_tel = s.engine.last_phase3_telemetry;
+        let restore = RestoreState {
+            engine: &mut s.engine,
+            saved_ir,
+            saved_tel,
+        };
+        let engine = &mut *restore.engine;
+        engine.ir_available = true;
+        engine.clear_pad_vote_state();
+
+        // 1. Fix 1: flat_cross washout applies strictly when !a.signals.ir_ceiling_known.
+        let fc = irlume_camera::FlatCrossSaturation {
+            tight_bright_frac: 0.25,
+            tight_dark_frac: 0.0,
+            extended_bright_frac: 0.05,
+            tight_washout_flagged: true,
+            extended_backlight_flagged: false,
+            tight_samples: 100,
+            extended_ring_samples: 100,
+        };
+        let (_, mut known_rail) = pad_matching_fixture(0.15, false);
+        known_rail.signals.ir_ceiling_known = true;
+        known_rail.signals.ir_saturated_frac = Some(0.0);
+        known_rail.phase2_telemetry = Some(Phase2ShadowTelemetry {
+            radiometry: None,
+            photometry: None,
+            cross_spectral: None,
+            stereo_bulk_disparity_px: None,
+            stereo_relief: None,
+            flat_cross: Some(fc),
+        });
+        let known_cues = phase3_pad_cues_from_assessment(&known_rail, true);
+        assert_ne!(
+            known_cues[PadCueKind::Radiometry.index()],
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+            "known-rail flat_cross must not trigger RuntimeCaptureAnomaly"
+        );
+        known_rail.signals.ir_ceiling_known = false;
+        let unknown_cues = phase3_pad_cues_from_assessment(&known_rail, true);
+        assert_eq!(
+            unknown_cues[PadCueKind::Radiometry.index()],
+            CueObservation::Absent(CueAbsenceReason::RuntimeCaptureAnomaly),
+            "unknown-rail tight_bright_frac > 0.15 must trigger RuntimeCaptureAnomaly"
+        );
+
+        // 2. Fix 2: observe_pad_spoof_vote clipped ui_pad LLR + algebraic 3-of-5 spoof tracking + reset().
+        engine.clear_pad_vote_state();
+        for _ in 0..5 {
+            engine.phase3_shadow_state.observe_pad_spoof_vote(0.45);
+        }
+        assert_eq!(engine.phase3_shadow_state.spoof_early_deny_vote(), None);
+        assert!(engine.phase3_shadow_state.ui_pad_log_e().is_finite());
+
+        // Extreme scores (0.0 and 1.0) must remain finite after LLR clipping.
+        engine.clear_pad_vote_state();
+        engine.phase3_shadow_state.observe_pad_spoof_vote(0.0);
+        engine.phase3_shadow_state.observe_pad_spoof_vote(1.0);
+        assert!(engine.phase3_shadow_state.ui_pad_log_e().is_finite());
+
+        // Moderate spoof [0.60; 3], strong spoof [0.95; 3], and finite > 1.0 ([1.0001; 3]) via qualify_rgb_pad_evidence.
+        for score in [0.60_f32, 0.95_f32, 1.0001_f32] {
+            engine.clear_pad_vote_state();
+            for _ in 0..3 {
+                let (_, mut a) = pad_matching_fixture(score, false);
+                engine.vit_scores.push(score);
+                engine.qualify_rgb_pad_evidence(&mut a);
+            }
+            assert_eq!(
+                engine.phase3_shadow_state.spoof_early_deny_vote(),
+                Some(3),
+                "3 votes of {score} must latch algebraic early spoof at vote 3"
+            );
+        }
+
+        // reset() must clear spoof_votes_ge_threshold so 2 subsequent spoof votes do NOT trigger.
+        engine.phase3_shadow_state.reset();
+        engine.phase3_shadow_state.observe_pad_spoof_vote(0.95);
+        engine.phase3_shadow_state.observe_pad_spoof_vote(0.95);
+        assert_eq!(
+            engine.phase3_shadow_state.spoof_early_deny_vote(),
+            None,
+            "reset() must clear spoof_votes_ge_threshold"
+        );
+
+        // 3. Fix 3: evaluate_phase3_shadow uses secure_dark_ir_only on SecureDark (coverage_ok == true)
+        //    and preserves secure_rgb_ir() + RuntimeCaptureAnomaly on lit paired frames.
+        let (mut enr, mut dark_a) = pad_matching_fixture(0.15, false);
+        enr.profiles[0].scans[0].ir = Some(enr.profiles[0].scans[0].rgb.clone());
+        enr.profiles[0].scans[0].ir_space = Some("raw".into());
+        dark_a.ir_embedding = dark_a.embedding.map(|e| e.to_vec());
+        dark_a.embedding = None;
+        dark_a.rgb_pad = PadEvidence::NotApplicable;
+        dark_a.ir_pad = PadEvidence::Score(0.05);
+        dark_a.signals.ir_ceiling_known = true;
+        dark_a.signals.ir_saturated_frac = Some(0.0);
+        engine.clear_pad_vote_state();
+        engine.evaluate_phase3_shadow(&enr, &mut dark_a);
+        let dark_tel = dark_a.phase3_telemetry.expect("dark shadow telemetry");
+        assert!(
+            dark_tel.pad_coverage_ok,
+            "SecureDark shadow manifest must yield pad_coverage_ok == true"
+        );
+        assert!(!dark_tel.pad_runtime_anomaly);
+
+        let (_, mut lit_sat) = pad_matching_fixture(0.15, false);
+        lit_sat.ir_embedding = lit_sat.embedding.map(|e| e.to_vec());
+        lit_sat.ir_pad = PadEvidence::Score(0.05);
+        lit_sat.signals.ir_ceiling_known = true;
+        lit_sat.signals.ir_saturated_frac = Some(0.25);
+        engine.evaluate_phase3_shadow(&enr, &mut lit_sat);
+        let lit_tel = lit_sat.phase3_telemetry.expect("lit sat shadow telemetry");
+        assert!(
+            lit_tel.pad_runtime_anomaly,
+            "lit paired saturation must preserve RuntimeCaptureAnomaly under secure_rgb_ir()"
+        );
+
+        // Distinguish secure_rgb_ir() (require_two_families == true) from
+        // secure_dark_ir_only() (require_two_families == false) on a clean lit
+        // paired frame carrying only passive spectral/neural scores.
+        let (_, mut lit_passive_only) = pad_matching_fixture(0.15, false);
+        lit_passive_only.ir_embedding = lit_passive_only.embedding.map(|e| e.to_vec());
+        lit_passive_only.ir_pad = PadEvidence::Score(0.05);
+        lit_passive_only.signals.ir_ceiling_known = true;
+        lit_passive_only.signals.ir_saturated_frac = Some(0.0);
+        lit_passive_only.phase2_telemetry = None;
+        engine.evaluate_phase3_shadow(&enr, &mut lit_passive_only);
+        let lit_clean_tel = lit_passive_only
+            .phase3_telemetry
+            .expect("clean lit paired shadow telemetry");
+        assert!(
+            !lit_clean_tel.pad_runtime_anomaly,
+            "clean lit paired frame must not report a runtime anomaly"
+        );
+        assert!(
+            !lit_clean_tel.pad_coverage_ok,
+            "lit paired frame without physical cues must enforce secure_rgb_ir() two-family quorum"
+        );
+
+        // 4. End-to-end RGB settlement + qualify_rgb_pad_evidence + auth refusal
+        //    must snapshot the decisive early-spoof vote before clearing vote state,
+        //    expose spoof_early_deny_vote on last_phase3_telemetry(), and never advance CTM.
+        let pool: Vec<f64> = (0..500).map(|i| (i as f64) / 500.0).collect();
+        let guardrail = irlume_core::conformal::ParallelDriftGuardrail::new(
+            [pool.clone(), pool.clone(), pool.clone(), pool],
+            0.01,
+            0.05,
+        )
+        .expect("valid CTM guardrail");
+        let saved_drift = engine.phase3_drift_guardrail.replace(guardrail);
+        struct RestoreDrift<'a> {
+            engine: &'a mut Engine,
+            saved: Option<irlume_core::conformal::ParallelDriftGuardrail>,
+        }
+        impl Drop for RestoreDrift<'_> {
+            fn drop(&mut self) {
+                self.engine.phase3_drift_guardrail = self.saved.take();
+            }
+        }
+        let drift_guard = RestoreDrift {
+            engine,
+            saved: saved_drift,
+        };
+        let engine = &mut *drift_guard.engine;
+
+        struct RestorePhase3PadEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestorePhase3PadEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_PAD", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_PAD"),
+                }
+            }
+        }
+        let _pad_env = RestorePhase3PadEnv {
+            prev: std::env::var_os("IRLUME_PHASE3_PAD"),
+        };
+
+        let run_settled_sequence = |engine: &mut Engine,
+                                    scores: &[f32]|
+         -> (usize, Outcome, Option<Phase3ShadowTelemetry>) {
+            engine.clear_pad_vote_state();
+            engine.last_phase3_telemetry = None;
+            let mut last_out = None;
+            let mut ran = 0usize;
+            for &score in scores {
+                ran += 1;
+                let (_, mut a) = pad_matching_fixture(score, false);
+                a.ir_embedding = a.embedding.map(|e| e.to_vec());
+                a.ir_pad = PadEvidence::Score(0.05);
+                a.signals.ir_ceiling_known = true;
+                a.signals.ir_saturated_frac = Some(0.0);
+                (a.verdict, a.reason, a.deny_cause) = engine.settle_rgb_pad_with_ir_status(
+                    a.verdict,
+                    a.reason,
+                    a.deny_cause,
+                    a.rgb_pad,
+                    true,
+                );
+                engine.qualify_rgb_pad_evidence(&mut a);
+                let out = engine
+                    .authenticate_qualified_assessment_inner(
+                        &enr,
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        a,
+                        &(),
+                    )
+                    .expect("settled auth");
+                let terminal = out.kind != OutcomeKind::RgbPadPending;
+                last_out = Some(out);
+                if terminal {
+                    break;
+                }
+            }
+            (
+                ran,
+                last_out.expect("at least one vote"),
+                engine.last_phase3_telemetry().copied(),
+            )
+        };
+
+        // Default ON: Vote-3 early spoof records spoof_early_deny_vote == Some(3),
+        // clears vote/shadow state unconditionally, and leaves CTM untouched.
+        std::env::remove_var("IRLUME_PHASE3_PAD");
+        let (ran3, out3, tel3) = run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran3, 3, "early spoof must halt at vote 3");
+        assert_eq!(out3.kind, OutcomeKind::Spoof);
+        assert!(engine.vit_scores.is_empty());
+        assert_eq!(engine.phase3_shadow_state.frames_seen(), 0);
+        assert_eq!(engine.phase3_shadow_state.spoof_early_deny_vote(), None);
+        let tel3 = tel3.expect("early-spoof shadow telemetry must be snapshotted");
+        assert_eq!(tel3.spoof_early_deny_vote, Some(3));
+        assert!(tel3.ui_pad_log_e.is_finite());
+        assert!(tel3.avg_bounded_pad_log_e.is_finite());
+        assert!(tel3.fused_pad_llr.is_finite());
+        assert_eq!(tel3.ctm_merged_log_e, None);
+        assert!(!tel3.ctm_alert);
+        for (idx, ch) in engine
+            .phase3_drift_guardrail
+            .as_ref()
+            .expect("guardrail attached")
+            .channels()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                ch.sessions_seen(),
+                0,
+                "spoof refusal must never advance CTM channel {idx}"
+            );
+        }
+
+        // Default ON: Vote-4 early spoof records spoof_early_deny_vote == Some(4).
+        let (ran4, out4, tel4) = run_settled_sequence(engine, &[0.80, 0.20, 0.80, 0.80, 0.10]);
+        assert_eq!(ran4, 4, "early spoof must halt at vote 4");
+        assert_eq!(out4.kind, OutcomeKind::Spoof);
+        assert_eq!(
+            tel4.expect("vote-4 early-spoof shadow telemetry")
+                .spoof_early_deny_vote,
+            Some(4)
+        );
+
+        // Rollback IRLUME_PHASE3_PAD=0: halts at Vote 5 and still preserves Some(3).
+        std::env::set_var("IRLUME_PHASE3_PAD", "0");
+        let (ran5, out5, tel5) = run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran5, 5, "rollback must wait for all 5 votes");
+        assert_eq!(out5.kind, OutcomeKind::Spoof);
+        assert_eq!(
+            tel5.expect("rollback vote-5 spoof shadow telemetry")
+                .spoof_early_deny_vote,
+            Some(3)
+        );
+
+        // Shadow telemetry OFF: no snapshot populated, identical Spoof outcome.
+        std::env::remove_var("IRLUME_PHASE3_PAD");
+        std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY");
+        let (ran_off, out_off, tel_off) =
+            run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran_off, 3);
+        assert_eq!(out_off.kind, OutcomeKind::Spoof);
+        assert!(
+            tel_off.is_none(),
+            "shadow telemetry must remain None when IRLUME_PHASE3_SHADOW_TELEMETRY is unset"
+        );
     }
 }

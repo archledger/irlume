@@ -863,58 +863,145 @@ fn pad_rgb_settlement_preserves_the_original_vote_truth_table() {
     use irlume_liveness::DenyCause;
     let _env = env_guard();
     let mut shared = shared();
-    for verdict in [Verdict::Live, Verdict::Uncertain, Verdict::Spoof] {
-        for prefix in [0, 3, 4] {
-            for pad in [
-                PadEvidence::NotApplicable,
-                PadEvidence::Unavailable,
-                PadEvidence::InferenceFailed,
-                PadEvidence::Pending,
-                PadEvidence::Score(0.0),
-                PadEvidence::Score(VIT_PAD_THRESHOLD),
-                PadEvidence::Score(1.0),
-                PadEvidence::Score(f32::NAN),
-                PadEvidence::Score(f32::INFINITY),
-            ] {
-                shared.engine.vit_scores.clear();
-                for _ in 0..prefix {
-                    assert!(!shared.engine.vit_pad_votes_deny(VIT_PAD_THRESHOLD));
+    for phase3_on in [false, true] {
+        let _phase3 = Phase3PadEnvGuard::set(if phase3_on { None } else { Some("0") });
+        for verdict in [Verdict::Live, Verdict::Uncertain, Verdict::Spoof] {
+            for prefix in [0, 2, 3, 4] {
+                for pad in [
+                    PadEvidence::NotApplicable,
+                    PadEvidence::Unavailable,
+                    PadEvidence::InferenceFailed,
+                    PadEvidence::Pending,
+                    PadEvidence::Score(0.0),
+                    PadEvidence::Score(VIT_PAD_THRESHOLD),
+                    PadEvidence::Score(1.0),
+                    PadEvidence::Score(f32::NAN),
+                    PadEvidence::Score(f32::INFINITY),
+                ] {
+                    shared.engine.vit_scores.clear();
+                    for idx in 0..prefix {
+                        assert_eq!(
+                            shared.engine.vit_pad_votes_deny(VIT_PAD_THRESHOLD),
+                            phase3_on && idx >= 2,
+                            "phase3_on={phase3_on} prefix={prefix} idx={idx}"
+                        );
+                    }
+                    let finite_score = matches!(pad, PadEvidence::Score(p) if p.is_finite());
+                    let finite_ge_threshold =
+                        matches!(pad, PadEvidence::Score(p) if p.is_finite() && p >= VIT_PAD_THRESHOLD);
+                    // Rollback (`phase3_on == false`): exact original 5-vote median truth table.
+                    // Default-on (`phase3_on == true`): exact algebraic 3-of-5 + 5-vote median.
+                    let deny = if phase3_on {
+                        (prefix == 2 && finite_ge_threshold) || (prefix >= 3 && finite_score)
+                    } else {
+                        finite_score && prefix == 4
+                    };
+                    let (actual, reason, cause) = shared.engine.settle_rgb_pad(
+                        verdict,
+                        "original decision".into(),
+                        DenyCause::ExposureUnmeasurable,
+                        pad,
+                    );
+                    assert_eq!(
+                        actual,
+                        if deny { Verdict::Spoof } else { verdict },
+                        "phase3_on={phase3_on} prefix={prefix} pad={pad:?}"
+                    );
+                    assert_eq!(
+                        reason,
+                        if deny {
+                            "RGB PAD cue flags a spoof; use your password"
+                        } else {
+                            "original decision"
+                        }
+                    );
+                    assert_eq!(
+                        cause,
+                        if deny {
+                            DenyCause::Other
+                        } else {
+                            DenyCause::ExposureUnmeasurable
+                        }
+                    );
+                    assert_eq!(
+                        shared.engine.vit_scores.len(),
+                        prefix + usize::from(finite_score)
+                    );
                 }
-                let finite_score = matches!(pad, PadEvidence::Score(p) if p.is_finite());
-                // Four threshold-equal preceding scores make the first full
-                // median deny for any finite fifth score. Earlier windows abstain.
-                let deny = finite_score && prefix == 4;
-                let (actual, reason, cause) = shared.engine.settle_rgb_pad(
-                    verdict,
-                    "original decision".into(),
-                    DenyCause::ExposureUnmeasurable,
-                    pad,
-                );
-                assert_eq!(actual, if deny { Verdict::Spoof } else { verdict });
-                assert_eq!(
-                    reason,
-                    if deny {
-                        "RGB PAD cue flags a spoof; use your password"
-                    } else {
-                        "original decision"
-                    }
-                );
-                assert_eq!(
-                    cause,
-                    if deny {
-                        DenyCause::Other
-                    } else {
-                        DenyCause::ExposureUnmeasurable
-                    }
-                );
-                assert_eq!(
-                    shared.engine.vit_scores.len(),
-                    prefix + usize::from(finite_score)
-                );
             }
         }
     }
     shared.engine.vit_scores.clear();
+}
+
+#[test]
+fn managed_pair_early_spoof_defers_to_adr0019_on_nan_ir_pad_input() {
+    let _env = env_guard();
+    let _phase3 = Phase3PadEnvGuard::set(None);
+    let mut shared = shared();
+    struct RestoreEngine<'a> {
+        engine: &'a mut Engine,
+        saved_ir: bool,
+    }
+    impl Drop for RestoreEngine<'_> {
+        fn drop(&mut self) {
+            self.engine.ir_available = self.saved_ir;
+            self.engine.clear_pad_vote_state();
+        }
+    }
+    let saved_ir = shared.engine.ir_available;
+    let restore = RestoreEngine {
+        engine: &mut shared.engine,
+        saved_ir,
+    };
+    restore.engine.ir_available = true;
+    let (mut enr, base) = pad_matching_fixture(0.20, false);
+    enr.profiles[0].scans[0].ir = Some(enr.profiles[0].scans[0].rgb.clone());
+    enr.profiles[0].scans[0].ir_space = Some("raw".into());
+    let mut calls = 0usize;
+    let mut delivered = None;
+    crate::test_support::managed_pair(
+        &mut *restore.engine,
+        &enr,
+        AuthenticationPurpose::Verify,
+        AuthenticationWindow::new(15_000),
+        crate::test_support::ManagedTiming::InWindow,
+        || {
+            calls += 1;
+            let ir_input = if calls == 3 {
+                crate::test_support::PadInput::Score(f32::NAN)
+            } else {
+                crate::test_support::PadInput::Score(0.10)
+            };
+            let mut a = crate::test_support::assessment(
+                crate::test_support::PadInput::Score(0.99),
+                ir_input,
+            );
+            a.verdict = Verdict::Live;
+            a.reason = "live".into();
+            a.embedding = base.embedding;
+            a.ir_embedding = base.embedding.map(|e| e.to_vec());
+            a.signals = base.signals.clone();
+            a.signals.rgb_face = Some(irlume_liveness::FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: 0.9,
+            });
+            a.signals.ir_face = a.signals.rgb_face;
+            a.ir_center_edge_ratio = base.ir_center_edge_ratio;
+            a.ir_brightness = base.ir_brightness;
+            Ok(a)
+        },
+        &mut |_, out| {
+            delivered = Some(out.kind);
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(
+        delivered.expect("delivered outcome"),
+        OutcomeKind::RuntimeUnavailable
+    );
 }
 
 #[test]

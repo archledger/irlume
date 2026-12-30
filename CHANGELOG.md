@@ -134,6 +134,9 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Debian packages built with nFPM report `Installed-Size` in KiB, rounding
+  each file and symlink separately and counting each directory.
+
 - Validate all 22 classic TFLite C API symbols invoked by `edgefirst-tflite`
   0.11.2 (`Model`, `InterpreterBuilder`, `Interpreter`, `Tensor`, `TensorMut`)
   after `Library::from_path` and before caching `LIB` in

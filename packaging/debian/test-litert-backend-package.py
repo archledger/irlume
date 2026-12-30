@@ -6,13 +6,16 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
+import math
 from pathlib import Path
 import select
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 import yaml
 
@@ -74,6 +77,125 @@ def archive(path, names=(), *, control=False):
         if proc.wait(timeout=150) != 0:
             raise AssertionError("could not read Debian archive")
     return entries, captured
+
+
+def ar_member(name, body):
+    header = f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(body):<10}`\n"
+    return header.encode() + body + b"\n" * (len(body) % 2)
+
+
+def fixture_tar(files, link_type=None):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tar:
+        for name, body in files:
+            item = tarfile.TarInfo(name)
+            item.size = len(body)
+            item.mode = 0o755 if name == "./postinst" else 0o644
+            tar.addfile(item, io.BytesIO(body))
+        if link_type:
+            directory = tarfile.TarInfo("./usr")
+            directory.type = tarfile.DIRTYPE
+            tar.addfile(directory)
+            link = tarfile.TarInfo("./usr/link")
+            link.type = link_type
+            link.linkname = "./usr/0" if link_type == tarfile.LNKTYPE else "é" * 513
+            tar.addfile(link)
+    return buf.getvalue()
+
+
+class InstalledSize(unittest.TestCase):
+    def setUp(self):
+        stage = tempfile.TemporaryDirectory()
+        self.addCleanup(stage.cleanup)
+        self.path = Path(stage.name) / "fixture.deb"
+
+    def package(self, field, link_type=tarfile.SYMTYPE, duplicate=False):
+        self.control = (b"Package: fixture\n" + field + b"\nDescription: test\n more").ljust(511) + b"\n"
+        files = [("./control", self.control), ("./md5sums", b"checksums\n"), ("./postinst", b"hook\n")]
+        if duplicate:
+            files.append(files[0])
+        sizes = (0, 1023, 1024, 1025, 1, 1, 1)
+        self.data = ar_member("data.tar.gz", fixture_tar(
+            [(f"./usr/{i}", bytes(n)) for i, n in enumerate(sizes)], link_type))
+        return (b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
+                + ar_member("control.tar.gz", fixture_tar(files)) + self.data)
+
+    def finalize(self):
+        return subprocess.run([sys.executable, "-B", DEBIAN / "fix-installed-size.py", self.path],
+                              capture_output=True, timeout=10)
+
+    def test_round_each_object_and_preserve_payload_and_hooks(self):
+        for field in (b"Installed-Size: 9", b"Installed-Size: 999"):
+            original = self.package(field)
+            self.path.write_bytes(original)
+            self.path.chmod(0o640)
+            before = self.path.stat()
+            result = self.finalize()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            after = self.path.stat()
+            self.assertNotEqual(before.st_ino, after.st_ino)
+            self.assertEqual((before.st_uid, before.st_gid, before.st_mode),
+                             (after.st_uid, after.st_gid, after.st_mode))
+            fixed = self.path.read_bytes()
+            self.assertTrue(fixed.endswith(self.data))
+            size = int(fixed[120:130])
+            with tarfile.open(fileobj=io.BytesIO(fixed[132:132 + size]), mode="r:gz") as tar:
+                self.assertEqual(tar.getnames(), ["./control", "./md5sums", "./postinst"])
+                self.assertEqual(tar.extractfile("./control").read(),
+                                 self.control.replace(field, b"Installed-Size: 10"))
+                self.assertEqual(tar.extractfile("./md5sums").read(), b"checksums\n")
+                self.assertEqual(tar.extractfile("./postinst").read(), b"hook\n")
+                self.assertEqual(tar.getmember("./postinst").mode, 0o755)
+            self.path.write_bytes(original)
+            self.assertEqual(self.finalize().returncode, 0)
+            self.assertEqual(self.path.read_bytes(), fixed)
+
+    def test_refuse_invalid_or_published_input_without_replacement(self):
+        field = b"Installed-Size: 1"
+        good = self.package(field)
+        for content in (self.package(b"Other: 1"), self.package(field + b"\ninstalled-size: 2"),
+                        self.package(field + b"\n 2"), self.package(field + b"x"),
+                        self.package(field, duplicate=True), self.package(field, tarfile.LNKTYPE),
+                        good[:120] + b"4194305   " + good[130:],  # Oversized control.tar.gz.
+                        good[:-5], good + ar_member("_gpgorigin", b"signature"),
+                        good.replace(b"data.tar.gz", b"data.tar.xz"),
+                        good.replace(b"100644", b"badmod"), good[:-9] + bytes(9)):
+            self.path.write_bytes(content)
+            result = self.finalize()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"refusing", result.stderr)
+            self.assertEqual(self.path.read_bytes(), content)
+        self.path.write_bytes(good)
+        published = self.path.with_name("published.deb")
+        published.hardlink_to(self.path)
+        self.assertNotEqual(self.finalize().returncode, 0)
+        self.assertTrue(self.path.samefile(published))
+        self.assertEqual(published.read_bytes(), good)
+
+    def test_debian_builders_finalize_before_link_and_refuse_clobber(self):
+        target = self.path.with_name("target.deb")
+        for script, variable in (("build-deb.sh", "partial"), ("build-litert-backend.sh", "built")):
+            source = (DEBIAN / script).read_text()
+            self.assertIn("set -euo pipefail", source)
+            start = source.index("python3 -B ", source.index("--packager deb"))
+            end = source.index(f'ln -- "${variable}" "$target"', start)
+            # Exercise the actual publication commands without building Rust or running a payload.
+            commands = source[start:source.index("\n", start)] + "\n" + source[end:source.index("\n", end)]
+            args = ["bash", "-eu", "-c", 'REPO=$1 here=$2 partial=$3 built=$3 target=$4 format=deb\n'
+                    + commands, script, REPO, DEBIAN, self.path, target]
+            self.path.write_bytes(b"broken")
+            result = subprocess.run(args, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"refusing", result.stderr)
+            self.assertFalse(target.exists())
+            target.write_bytes(b"previous")
+            self.path.write_bytes(self.package(b"Installed-Size: 1"))
+            self.assertNotEqual(subprocess.run(args, capture_output=True, timeout=10).returncode, 0)
+            self.assertEqual(target.read_bytes(), b"previous")
+            target.unlink()
+            subprocess.run(args, check=True, timeout=10)
+            self.assertTrue(target.samefile(self.path))
+            target.unlink()
 
 
 class PackageContract(unittest.TestCase):
@@ -300,7 +422,24 @@ class ActualPackages(unittest.TestCase):
         self.assertEqual(set(std) - set(base), set())
         self.assertEqual({name for name in set(base) - set(std) if not base[name].isdir()},
                          {RECEIPT, GUARD})
-        data, payload = archive(addon, [ABI, *ASSETS])
+        provenance = "usr/share/doc/irlume-litert-backend/PROVENANCE"
+        data, payload = archive(addon, [ABI, *ASSETS, provenance])
+        with open(capable, "rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        label = "Capable base package SHA-256:"
+        self.assertEqual([s for s in payload[provenance].decode().splitlines() if s.startswith(label)],
+                         [f"{label} {digest}"])
+        for path, entries in ((standard, std), (capable, base), (addon, data)):
+            expected = 0
+            for member in entries.values():
+                if member.isdir():
+                    expected += 1
+                elif member.isfile():
+                    expected += math.ceil(member.size / 1024)
+                else:
+                    self.assertTrue(member.issym(), member.name)
+                    expected += math.ceil(len(member.linkname.encode()) / 1024)
+            self.assertEqual(fields(path, "Installed-Size"), str(expected), path)
         files = {name for name, member in data.items() if not member.isdir()}
         self.assertEqual(files, {*ASSETS, ABI, *DOCS})
         self.assertFalse((set(base) | set(std)) & files)

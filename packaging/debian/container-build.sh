@@ -22,7 +22,7 @@ apt=(apt-get -o Dir::Etc::sourcelist=/build/packaging/debian/bookworm-snapshot.s
 # clang/libclang-dev: bindgen (v4l2-sys-mit) needs libclang at build time.
 "${apt[@]}" install -y -qq --no-install-recommends \
     curl ca-certificates build-essential pkg-config libtss2-dev libpam0g-dev \
-    libudev-dev libdbus-1-dev dbus-daemon clang libclang-dev git xz-utils >/dev/null
+    libudev-dev libdbus-1-dev dbus-daemon clang libclang-dev git xz-utils python3 >/dev/null
 
 curl -fsSL "https://static.rust-lang.org/rustup/archive/${RUSTUP_VER}/x86_64-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init
 printf '%s  /tmp/rustup-init\n' "$RUSTUP_SHA256" | sha256sum --strict -c -

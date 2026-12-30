@@ -213,5 +213,6 @@ EOF
 else
     (umask 022; nfpm package --packager deb --target "$partial")
 fi
+python3 -B "$REPO/packaging/debian/fix-installed-size.py" "$partial"
 ln -- "$partial" "$target"
 echo "built $target"

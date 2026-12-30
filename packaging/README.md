@@ -128,6 +128,13 @@ These checks do not launch the TUI or prove desktop-session compatibility.
   `irlume-gkr-unlock`, and `irlume-password-verify`), so it covers Debian 12+
   and Ubuntu 22.04+ and refuses cleanly on anything older. Update path: a
   `.deb` from GitHub Releases via `irlume update`.
+  Standard, LiteRT-capable and LiteRT add-on Debian builds with nFPM 2.47.0
+  require Python 3.11+ (standard library only). Before publication,
+  `debian/fix-installed-size.py` reads the unsigned package's `data.tar.gz`
+  and corrects `Installed-Size` under
+  [Debian Policy §5.6.20](https://www.debian.org/doc/debian-policy/ch-controlfields.html#installed-size).
+  The compressed payload stays byte-identical. Use the finalized capable
+  package when building the add-on so its provenance records the final digest.
 
 ## TFLite C runtime (native .tflite models, #295)
 

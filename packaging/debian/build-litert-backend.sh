@@ -25,7 +25,7 @@ payload=$(realpath -e -- "$2")
 offer=$(realpath -e -- "$3")
 out=$(cd -- "$4" && pwd -P)
 [[ -f "$base" && -d "$payload" && -d "$offer" && "$(stat -c %a "$out")" == 700 ]]
-tools=(dpkg-deb nfpm gpgv zstd tar)
+tools=(dpkg-deb nfpm gpgv zstd tar python3)
 [[ "$format" == archlinux ]] && tools=(bsdtar vercmp nfpm gpgv zstd tar)
 for tool in "${tools[@]}"; do command -v "$tool" >/dev/null; done
 
@@ -183,6 +183,7 @@ if [[ "$format" == deb ]]; then
     nfpm package --config "$here/nfpm-litert-backend.yaml" --packager deb \
         --target "$stage/payload.deb"
     built="$stage/payload.deb"
+    python3 -B "$here/fix-installed-size.py" "$built"
 elif [[ -z "$epoch" ]]; then
     nfpm package --config "$here/nfpm-litert-backend.yaml" --packager archlinux \
         --target "$stage/payload.pkg.tar.zst"

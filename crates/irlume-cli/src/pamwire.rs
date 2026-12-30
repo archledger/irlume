@@ -1576,6 +1576,129 @@ fn refresh_due_for(svc: &Svc, recipe: overrides::Recipe) -> bool {
     )
 }
 
+/// Aggregate read-only drift state across all irlume-created `/etc/pam.d`
+/// vendor overrides, without exposing file paths or PAM lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverrideDriftSummary {
+    /// Every vendor-backed service either has no `/etc/pam.d` file or holds a
+    /// non-override file, and all inspected files were readable.
+    None,
+    /// At least one irlume-created override exists, all present overrides match
+    /// their current vendor copy (`U1`, `L1`, `E1`), and none were unreadable.
+    InSync,
+    /// At least one irlume-created override diverged from its vendor copy (the
+    /// vendor copy changed or disappeared, or a legacy override differs).
+    Drifted,
+    /// No confirmed drift was observed, but at least one surface or override
+    /// vendor copy was unreadable or unmaintained (e.g., symlink or hardlink).
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceOverrideState {
+    AbsentOrNotOverride,
+    InSync,
+    Drifted,
+    Unknown,
+}
+
+fn classify_override_surface(
+    etc: Result<Option<&str>, ()>,
+    etc_inspected: impl FnOnce() -> bool,
+    vendor: impl FnOnce() -> Result<Option<String>, ()>,
+) -> SurfaceOverrideState {
+    let current = match etc {
+        Ok(Some(text)) => text,
+        Ok(None) => return SurfaceOverrideState::AbsentOrNotOverride,
+        Err(()) => return SurfaceOverrideState::Unknown,
+    };
+    let Some(parsed) = overrides::parse(current) else {
+        return SurfaceOverrideState::AbsentOrNotOverride;
+    };
+    if !etc_inspected() {
+        return SurfaceOverrideState::Unknown;
+    }
+    let vendor_text = match vendor() {
+        Ok(text) => text,
+        Err(()) => return SurfaceOverrideState::Unknown,
+    };
+    match overrides::classify(&parsed, vendor_text.as_deref()) {
+        overrides::Class::U1 | overrides::Class::L1 | overrides::Class::E1 => {
+            SurfaceOverrideState::InSync
+        }
+        overrides::Class::U2
+        | overrides::Class::E2
+        | overrides::Class::L2
+        | overrides::Class::U3
+        | overrides::Class::E3
+        | overrides::Class::L3 => SurfaceOverrideState::Drifted,
+    }
+}
+
+fn summarize_override_states(
+    states: impl IntoIterator<Item = SurfaceOverrideState>,
+) -> OverrideDriftSummary {
+    let mut saw_in_sync = false;
+    let mut saw_unknown = false;
+    for state in states {
+        match state {
+            SurfaceOverrideState::Drifted => return OverrideDriftSummary::Drifted,
+            SurfaceOverrideState::Unknown => saw_unknown = true,
+            SurfaceOverrideState::InSync => saw_in_sync = true,
+            SurfaceOverrideState::AbsentOrNotOverride => {}
+        }
+    }
+    if saw_unknown {
+        OverrideDriftSummary::Unknown
+    } else if saw_in_sync {
+        OverrideDriftSummary::InSync
+    } else {
+        OverrideDriftSummary::None
+    }
+}
+
+/// Read-only aggregate override drift check across every vendor-backed PAM
+/// surface, distinguishing absent overrides, in-sync overrides, vendor-changed
+/// or edited drift, and unreadable or unmaintained files.
+pub(crate) fn override_drift_summary() -> OverrideDriftSummary {
+    let states = override_surfaces().into_iter().filter_map(|(svc, _)| {
+        let etc_path = Path::new(svc.etc);
+        let vendor_path = svc.vendor?;
+        let etc_read = read_optional(etc_path).map_err(|_| ());
+        Some(classify_override_surface(
+            etc_read.as_ref().map(|opt| opt.as_deref()).map_err(|_| ()),
+            || inspect_target(etc_path).is_ok(),
+            || read_optional(Path::new(vendor_path)).map_err(|_| ()),
+        ))
+    });
+    summarize_override_states(states)
+}
+
+#[cfg(test)]
+pub(crate) fn render_test_override(vendor_path: &str, vendor: &str, wired: &str) -> String {
+    overrides::render(vendor_path, vendor, wired)
+}
+
+#[cfg(test)]
+pub(crate) fn override_drift_summary_for_test<'a>(
+    entries: impl IntoIterator<
+        Item = (
+            bool,
+            Result<Option<&'a str>, ()>,
+            Result<Option<&'a str>, ()>,
+        ),
+    >,
+) -> OverrideDriftSummary {
+    let states = entries.into_iter().map(|(inspected, etc, vendor)| {
+        classify_override_surface(
+            etc,
+            || inspected,
+            || vendor.map(|opt| opt.map(str::to_owned)),
+        )
+    });
+    summarize_override_states(states)
+}
+
 /// One override that needs attention, for doctor and `login status`.
 pub(crate) struct OverrideReport {
     /// The PAM service name. Never a path: doctor's detail is machine output.
@@ -2867,11 +2990,11 @@ pub(crate) fn fp_keyring_wired() -> bool {
 /// What a PAM surface is for. These strings are published by
 /// `login status --json`, so they are public API: a role may be added, never
 /// renamed and never repurposed.
-const ROLE_LOGIN: &str = "login-screen";
-const ROLE_LOGIN_FP: &str = "login-screen-fingerprint";
-const ROLE_LOCK: &str = "lock-screen";
-const ROLE_SUDO: &str = "sudo";
-const ROLE_POLKIT: &str = "polkit";
+pub(crate) const ROLE_LOGIN: &str = "login-screen";
+pub(crate) const ROLE_LOGIN_FP: &str = "login-screen-fingerprint";
+pub(crate) const ROLE_LOCK: &str = "lock-screen";
+pub(crate) const ROLE_SUDO: &str = "sudo";
+pub(crate) const ROLE_POLKIT: &str = "polkit";
 
 /// Which factors this machine's hardware and configured method call for.
 ///

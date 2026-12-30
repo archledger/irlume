@@ -10144,6 +10144,9 @@ fn support_probe_response(
                 note_engine_cause(cause);
             }
             result.snapshot = scope.snapshot(std::time::Duration::from_millis(since_ms));
+            if result.context_produced.is_none() {
+                result.context_produced = Some(scope.published_context());
+            }
             Response::SupportProbe(Box::new(result))
         }
         Err(error) => {
@@ -19346,6 +19349,10 @@ mod tests {
                 ),
                 rgb: irlume_common::diagnostics::ProbeRoleOutcome::Captured,
                 ir: irlume_common::diagnostics::ProbeRoleOutcome::Failed,
+                completed_route: None,
+                acquisition_failure: None,
+                roles_sampled: Some(true),
+                context_produced: None,
             }))
         };
         assert_eq!(
@@ -32025,6 +32032,10 @@ mod tests {
                 fallback_reason: None,
                 rgb: ProbeRoleOutcome::Missing,
                 ir: ProbeRoleOutcome::Missing,
+                completed_route: None,
+                acquisition_failure: None,
+                roles_sampled: None,
+                context_produced: None,
             }))
         };
         assert_eq!(
@@ -32262,6 +32273,10 @@ mod tests {
             fallback_reason: None,
             rgb: ProbeRoleOutcome::Failed,
             ir: ProbeRoleOutcome::Failed,
+            completed_route: None,
+            acquisition_failure: None,
+            roles_sampled: Some(true),
+            context_produced: None,
         };
 
         // Hardware failure returned inside Ok((SupportProbeResult { outcome: Failed }, Some(CameraUnavailable)))

@@ -4,13 +4,13 @@
 //! Process-local ownership for bounded, share-safe diagnostic history.
 
 use irlume_common::diagnostics::{
-    CaptureStatus, CategoricalOutcome, DiagnosticSink, OperationClass, OperationId,
-    SanitizedCameraContext, ShareSafeEvent, ShareSafeEventKind, SupportSection, SupportSnapshot,
-    SupportUnavailable, TraceEventKind, TraceLimits, TraceRecord, TraceWarning, UnavailableReason,
-    CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION, MAX_HISTORY_MS,
-    MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION, V3_TRACE_SCHEMA_VERSION,
-    V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION, V6_TRACE_SCHEMA_VERSION,
-    V7_TRACE_SCHEMA_VERSION,
+    CaptureContextAge, CaptureContextSource, CaptureStatus, CategoricalOutcome, DiagnosticSink,
+    OperationClass, OperationId, SanitizedCameraContext, ShareSafeEvent, ShareSafeEventKind,
+    SupportSection, SupportSnapshot, SupportUnavailable, TraceEventKind, TraceLimits, TraceRecord,
+    TraceWarning, UnavailableReason, CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION,
+    MAX_HISTORY_MS, MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION,
+    V3_TRACE_SCHEMA_VERSION, V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION,
+    V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -91,6 +91,11 @@ pub(crate) enum TraceSubscribeError {
 /// account displaces the ring of the account whose latest event is oldest.
 const MAX_ACCOUNT_RINGS: usize = 32;
 
+/// Bounded per-uid eviction watermark table so an account whose ring was
+/// displaced by [`MAX_ACCOUNT_RINGS`] still observes `events_truncated_by_cap`
+/// without leaking eviction activity to other non-root accounts.
+const MAX_EVICTED_ACCOUNT_WATERMARKS: usize = 256;
+
 #[derive(Default)]
 struct Inner {
     /// Recent events kept apart by whose operation they belong to
@@ -99,10 +104,23 @@ struct Inner {
     /// the place of events it may: each ring drops only its own oldest
     /// events, and at most [`MAX_ACCOUNT_RINGS`] accounts keep a ring.
     rings: BTreeMap<Owner, VecDeque<TimedShareSafeEvent>>,
+    /// Most recent monotonic timestamp at which each owner's ring evicted an
+    /// event because it reached [`MAX_SHARE_SAFE_EVENTS`]. Kept per owner so a
+    /// reader never learns whether another account's ring hit its cap.
+    ring_evicted_ms: BTreeMap<Owner, u64>,
+    /// Most recent unexpired event timestamp dropped when an account ring was
+    /// displaced by [`MAX_ACCOUNT_RINGS`], visible only to root (`peer_uid == 0`).
+    account_ring_evicted_ms: Option<u64>,
+    /// Per-uid watermark of the most recent unexpired event timestamp lost when
+    /// that uid's ring was displaced by [`MAX_ACCOUNT_RINGS`]. Bounded to
+    /// [`MAX_EVICTED_ACCOUNT_WATERMARKS`] entries and pruned on retention expiry.
+    evicted_account_watermarks: BTreeMap<u32, u64>,
     /// Numbers every event in the order recorded, across all rings.
     next_sequence: u64,
     capture: Option<CaptureStatus>,
     cameras: Vec<SanitizedCameraContext>,
+    context_published_ms: Option<u64>,
+    context_operation_id: Option<OperationId>,
 }
 
 struct TimedShareSafeEvent {
@@ -215,6 +233,7 @@ impl DiagnosticState {
 
     /// Every retained event: root's view, and what the root-only
     /// `SupportProbe` returns.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self, since: Duration) -> SupportSnapshot {
         self.snapshot_for(since, 0)
     }
@@ -232,16 +251,26 @@ impl DiagnosticState {
     /// in order: the daemon's own sequence counts every event, so its gaps
     /// would count the ones left out.
     pub(crate) fn snapshot_for(&self, since: Duration, peer_uid: u32) -> SupportSnapshot {
+        self.snapshot_for_operation(since, peer_uid, None)
+    }
+
+    fn snapshot_for_operation(
+        &self,
+        since: Duration,
+        peer_uid: u32,
+        current_operation: Option<OperationId>,
+    ) -> SupportSnapshot {
         let now_ms = self.shared.clock.now_ms();
         let since_ms = u64::try_from(since.as_millis())
             .unwrap_or(u64::MAX)
             .min(MAX_HISTORY_MS);
-        let mut inner = self
+        let mut guard = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_expired(&mut inner.rings, now_ms);
+        let inner = &mut *guard;
+        prune_expired(inner, now_ms);
         let mut events: Vec<ShareSafeEvent> = inner
             .rings
             .iter()
@@ -258,13 +287,40 @@ impl DiagnosticState {
                 })
             })
             .collect();
-        let capture = inner.capture.clone();
+        let ring_evicted_in_window = inner.ring_evicted_ms.iter().any(|(owner, evicted_ms)| {
+            owner.visible_to(peer_uid) && now_ms.saturating_sub(*evicted_ms) <= since_ms
+        });
+        let account_evicted_in_window = if peer_uid == 0 {
+            inner
+                .account_ring_evicted_ms
+                .is_some_and(|evicted_ms| now_ms.saturating_sub(evicted_ms) <= since_ms)
+        } else {
+            inner
+                .evicted_account_watermarks
+                .get(&peer_uid)
+                .is_some_and(|evicted_ms| now_ms.saturating_sub(*evicted_ms) <= since_ms)
+        };
+        let capture = inner.capture.clone().map(|mut capture| {
+            let from_current_probe =
+                current_operation.is_some() && inner.context_operation_id == current_operation;
+            if from_current_probe {
+                capture.context_source = Some(CaptureContextSource::LiveProbe);
+                capture.context_age = Some(CaptureContextAge::CurrentOperation);
+            } else {
+                capture.context_source = Some(CaptureContextSource::Retained);
+                capture.context_age = inner
+                    .context_published_ms
+                    .map(|ts| CaptureContextAge::from_age_ms(now_ms.saturating_sub(ts)));
+            }
+            capture
+        });
         let cameras = inner.cameras.clone();
-        drop(inner);
+        drop(guard);
         events.sort_unstable_by_key(|event| event.sequence);
         // The latest the snapshot can list, before any renumbering, so a
         // reader other than root still reads its list numbered from 1.
-        if events.len() > MAX_SHARE_SAFE_EVENTS {
+        let merge_truncated = events.len() > MAX_SHARE_SAFE_EVENTS;
+        if merge_truncated {
             events.drain(..events.len() - MAX_SHARE_SAFE_EVENTS);
         }
         if peer_uid != 0 {
@@ -288,13 +344,19 @@ impl DiagnosticState {
             events,
             unavailable,
         )
+        .with_query_metadata(
+            since_ms,
+            ring_evicted_in_window || account_evicted_in_window || merge_truncated,
+        )
     }
 
     fn publish_support_context(
         &self,
+        operation_id: OperationId,
         capture: CaptureStatus,
         cameras: Vec<SanitizedCameraContext>,
     ) {
+        let now_ms = self.shared.clock.now_ms();
         let mut inner = self
             .shared
             .inner
@@ -302,6 +364,17 @@ impl DiagnosticState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.capture = Some(capture);
         inner.cameras = cameras;
+        inner.context_published_ms = Some(now_ms);
+        inner.context_operation_id = Some(operation_id);
+    }
+
+    fn context_published_by(&self, operation_id: OperationId) -> bool {
+        let inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.context_operation_id == Some(operation_id)
     }
 
     pub(crate) fn subscribe_trace(
@@ -710,15 +783,27 @@ fn record_locked(
     owner: Owner,
     kind: ShareSafeEventKind,
 ) {
-    prune_expired(&mut inner.rings, now_ms);
+    prune_expired(inner, now_ms);
     if matches!(owner, Owner::Account(_)) && !inner.rings.contains_key(&owner) {
-        make_room_for_an_account(&mut inner.rings);
+        make_room_for_an_account(inner);
     }
     let sequence = inner.next_sequence;
     inner.next_sequence = inner.next_sequence.saturating_add(1);
     let ring = inner.rings.entry(owner).or_default();
+    let mut latest_evicted_ms: Option<u64> = None;
     while ring.len() >= MAX_SHARE_SAFE_EVENTS {
-        ring.pop_front();
+        if let Some(popped) = ring.pop_front() {
+            latest_evicted_ms = Some(
+                latest_evicted_ms.map_or(popped.recorded_ms, |prev| prev.max(popped.recorded_ms)),
+            );
+        }
+    }
+    if let Some(evicted_ms) = latest_evicted_ms {
+        inner
+            .ring_evicted_ms
+            .entry(owner)
+            .and_modify(|prev| *prev = (*prev).max(evicted_ms))
+            .or_insert(evicted_ms);
     }
     ring.push_back(TimedShareSafeEvent {
         recorded_ms: now_ms,
@@ -732,22 +817,60 @@ fn record_locked(
 /// Before an account without a ring gets one: when [`MAX_ACCOUNT_RINGS`]
 /// accounts already keep one, drop the ring of the account whose latest
 /// event is oldest. The daemon-wide and unresolved rings are never dropped
-/// for an account.
-fn make_room_for_an_account(rings: &mut BTreeMap<Owner, VecDeque<TimedShareSafeEvent>>) {
-    let accounts = rings
+/// for an account. Preserves bounded, visibility-aware eviction timestamps so
+/// root and the displaced account still observe `events_truncated_by_cap`
+/// without leaking eviction activity to other non-root accounts.
+fn make_room_for_an_account(inner: &mut Inner) {
+    let accounts = inner
+        .rings
         .keys()
         .filter(|owner| matches!(owner, Owner::Account(_)))
         .count();
     if accounts < MAX_ACCOUNT_RINGS {
         return;
     }
-    let least_recent = rings
+    let least_recent = inner
+        .rings
         .iter()
         .filter(|(owner, _)| matches!(owner, Owner::Account(_)))
         .min_by_key(|(_, ring)| ring.back().map_or(0, |event| event.sequence))
         .map(|(owner, _)| *owner);
     if let Some(owner) = least_recent {
-        rings.remove(&owner);
+        let latest_event_ms = inner
+            .rings
+            .remove(&owner)
+            .and_then(|ring| ring.back().map(|event| event.recorded_ms));
+        let prior_evicted_ms = inner.ring_evicted_ms.remove(&owner);
+        let evicted_ms = match (latest_event_ms, prior_evicted_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(ts) = evicted_ms {
+            inner.account_ring_evicted_ms = Some(
+                inner
+                    .account_ring_evicted_ms
+                    .map_or(ts, |prev| prev.max(ts)),
+            );
+            if let Owner::Account(uid) = owner {
+                if !inner.evicted_account_watermarks.contains_key(&uid)
+                    && inner.evicted_account_watermarks.len() >= MAX_EVICTED_ACCOUNT_WATERMARKS
+                {
+                    if let Some(oldest_uid) = inner
+                        .evicted_account_watermarks
+                        .iter()
+                        .min_by_key(|(_, evicted_ts)| **evicted_ts)
+                        .map(|(&u, _)| u)
+                    {
+                        inner.evicted_account_watermarks.remove(&oldest_uid);
+                    }
+                }
+                inner
+                    .evicted_account_watermarks
+                    .entry(uid)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+            }
+        }
     }
 }
 
@@ -962,7 +1085,12 @@ impl OperationScope {
     }
 
     pub(crate) fn snapshot(&self, since: Duration) -> SupportSnapshot {
-        self.state.snapshot(since)
+        self.state
+            .snapshot_for_operation(since, 0, Some(self.operation_id))
+    }
+
+    pub(crate) fn published_context(&self) -> bool {
+        self.state.context_published_by(self.operation_id)
     }
 }
 
@@ -1049,15 +1177,16 @@ impl DiagnosticSink for OperationScope {
         cameras: Vec<SanitizedCameraContext>,
     ) {
         if !self.finished.load(Ordering::Acquire) {
-            self.state.publish_support_context(capture, cameras);
+            self.state
+                .publish_support_context(self.operation_id, capture, cameras);
         }
     }
 }
 
 /// Drop every event older than [`MAX_HISTORY_MS`], and a ring left empty.
-fn prune_expired(rings: &mut BTreeMap<Owner, VecDeque<TimedShareSafeEvent>>, now_ms: u64) {
+fn prune_expired(inner: &mut Inner, now_ms: u64) {
     let cutoff = now_ms.saturating_sub(MAX_HISTORY_MS);
-    rings.retain(|_, events| {
+    inner.rings.retain(|_, events| {
         while events
             .front()
             .is_some_and(|event| event.recorded_ms < cutoff)
@@ -1066,6 +1195,18 @@ fn prune_expired(rings: &mut BTreeMap<Owner, VecDeque<TimedShareSafeEvent>>, now
         }
         !events.is_empty()
     });
+    inner
+        .ring_evicted_ms
+        .retain(|_, evicted_ms| *evicted_ms >= cutoff);
+    inner
+        .evicted_account_watermarks
+        .retain(|_, evicted_ms| *evicted_ms >= cutoff);
+    if inner
+        .account_ring_evicted_ms
+        .is_some_and(|evicted_ms| evicted_ms < cutoff)
+    {
+        inner.account_ring_evicted_ms = None;
+    }
 }
 
 #[cfg(test)]
@@ -1145,13 +1286,24 @@ mod tests {
             runtime_degradation: None,
             authoritative_rate_shortfalls: None,
             latest_attempt_rate_shortfalls: None,
+            context_source: None,
+            context_age: None,
         };
 
         operation.publish_support_context(capture.clone(), vec![camera()]);
         let snapshot = operation.snapshot(Duration::from_secs(60));
+        let mut expected_live = capture.clone();
+        expected_live.context_source = Some(CaptureContextSource::LiveProbe);
+        expected_live.context_age = Some(CaptureContextAge::CurrentOperation);
 
-        assert_eq!(snapshot.capture(), Some(&capture));
+        assert_eq!(snapshot.capture(), Some(&expected_live));
         assert_eq!(snapshot.cameras(), &[camera()]);
+
+        let passive = state.snapshot(Duration::from_secs(60));
+        let mut expected_retained = capture;
+        expected_retained.context_source = Some(CaptureContextSource::Retained);
+        expected_retained.context_age = Some(CaptureContextAge::Under1m);
+        assert_eq!(passive.capture(), Some(&expected_retained));
     }
 
     #[test]
@@ -2488,6 +2640,182 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r.event, TraceEventKind::EventsDropped { count: 1 })),
             "pending drop count must remain 1, never inflated by omitted schema-8 events: {records7_drop:?}"
+        );
+    }
+
+    #[test]
+    fn failed_probe_does_not_inherit_prior_pair_qualification_even_after_events_expire() {
+        let clock = Arc::new(FakeClock::default());
+        let state = DiagnosticState::with_clock(clock.clone());
+
+        // Pair A succeeds and publishes context and events at t=0.
+        let op_a = state.begin(OperationClass::SupportProbe);
+        let capture_a = CaptureStatus {
+            schedule: CaptureSchedule::Concurrent,
+            source: CaptureScheduleSource::StoredQualification,
+            runtime_context: Some(DigestToken::from_bytes([0xaa; 8])),
+            qualification_state: QualificationState::QualifiedConcurrent,
+            qualification_reason: None,
+            qualification_context: Some(DigestToken::from_bytes([0xbb; 8])),
+            runtime_degradation: None,
+            authoritative_rate_shortfalls: None,
+            latest_attempt_rate_shortfalls: None,
+            context_source: None,
+            context_age: None,
+        };
+        op_a.publish_support_context(capture_a, vec![camera()]);
+        op_a.emit(selected());
+        op_a.finish(CategoricalOutcome::Completed);
+
+        clock.advance(Duration::from_secs(10));
+        let passive_recent = state.snapshot(Duration::from_secs(600));
+        let recent_cap = passive_recent.capture().expect("pair A retained");
+        assert_eq!(
+            recent_cap.context_source,
+            Some(CaptureContextSource::Retained)
+        );
+        assert_eq!(recent_cap.context_age, Some(CaptureContextAge::Under1m));
+        assert!(!passive_recent.events().is_empty());
+
+        // Advance past the 30-minute retention window so all pair A events expire.
+        clock.advance(Duration::from_secs(31 * 60));
+
+        // Probe B fails before publishing any context (lease or conversion failure).
+        let op_b = state.begin(OperationClass::SupportProbe);
+        assert!(!op_b.published_context());
+        let snap_b = op_b.snapshot(Duration::from_secs(600));
+        assert!(snap_b.events().is_empty(), "all pair A events expired");
+        let retained_a = snap_b
+            .capture()
+            .expect("pair A preserved as explicitly historical");
+        assert_eq!(
+            retained_a.context_source,
+            Some(CaptureContextSource::Retained),
+            "failed probe B must never mark pair A as live_probe"
+        );
+        assert_eq!(
+            retained_a.context_age,
+            Some(CaptureContextAge::Over30m),
+            "expired pair A must carry over_30m coarse age"
+        );
+    }
+
+    #[test]
+    fn events_truncated_by_cap_is_per_owner_and_never_leaks_other_accounts() {
+        let clock = Arc::new(FakeClock::default());
+        let state = DiagnosticState::with_clock(clock);
+
+        // Account 1000 overflows its own 256-event ring.
+        for _ in 0..300 {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+            op.emit(selected());
+        }
+        // Account 2000 records only 2 events.
+        let op_other = state.begin_for(OperationClass::Authentication, Owner::Account(2_000));
+        op_other.emit(selected());
+        op_other.finish(CategoricalOutcome::Granted);
+
+        let snap_1000 = state.snapshot_for(Duration::from_secs(600), 1_000);
+        assert_eq!(snap_1000.events_truncated_by_cap(), Some(true));
+        assert_eq!(snap_1000.queried_since_ms(), Some(600_000));
+        assert_eq!(snap_1000.max_events(), Some(256));
+
+        // Account 2000 must NOT learn that account 1000 hit its event cap.
+        let snap_2000 = state.snapshot_for(Duration::from_secs(600), 2_000);
+        assert_eq!(snap_2000.events_truncated_by_cap(), Some(false));
+        assert_eq!(snap_2000.events().len(), 2);
+
+        // Root sees all rings, including account 1000's cap eviction.
+        let snap_root = state.snapshot_for(Duration::from_secs(600), 0);
+        assert_eq!(snap_root.events_truncated_by_cap(), Some(true));
+    }
+
+    #[test]
+    fn evicting_old_event_only_marks_queries_covering_evicted_timestamp_truncated() {
+        let clock = Arc::new(FakeClock::default());
+        let state = DiagnosticState::with_clock(Arc::clone(&clock));
+
+        // Fill the ring to its exact 256-event capacity at t = 0 without evicting.
+        for _ in 0..MAX_SHARE_SAFE_EVENTS {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+            op.emit(selected());
+        }
+        let exact_fit = state.snapshot_for(Duration::from_secs(600), 1_000);
+        assert_eq!(exact_fit.events().len(), MAX_SHARE_SAFE_EVENTS);
+        assert_eq!(exact_fit.events_truncated_by_cap(), Some(false));
+
+        // Advance 20 minutes and record one new event, evicting a t = 0 event
+        // (20 minutes old).
+        clock.advance(Duration::from_secs(20 * 60));
+        let op_new = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        op_new.emit(selected());
+
+        // A 10-second query does not span the 20-minute-old evicted event.
+        let short_window = state.snapshot_for(Duration::from_secs(10), 1_000);
+        assert_eq!(short_window.events().len(), 1);
+        assert_eq!(short_window.events_truncated_by_cap(), Some(false));
+
+        // A 30-minute query spans the 20-minute-old evicted event and reports truncation.
+        let full_window = state.snapshot_for(Duration::from_secs(30 * 60), 1_000);
+        assert_eq!(full_window.events_truncated_by_cap(), Some(true));
+    }
+
+    #[test]
+    fn evicting_account_ring_reports_truncation_for_root_and_evicted_account_without_leaking() {
+        let clock = Arc::new(FakeClock::default());
+        let state = DiagnosticState::with_clock(Arc::clone(&clock));
+
+        // Account 1000 records an event at t = 0.
+        let op_first = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        op_first.emit(selected());
+
+        // Advance 20 minutes, then activate 32 more accounts (1001..=1032),
+        // which exceeds MAX_ACCOUNT_RINGS (32) and evicts account 1000's ring.
+        clock.advance(Duration::from_secs(20 * 60));
+        for uid in 1_001_u32..=1_032 {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(uid));
+            op.emit(selected());
+        }
+
+        // Root sees truncation when the query spans the 20m-old evicted ring,
+        // and false when querying only the last 10s.
+        let root_short = state.snapshot_for(Duration::from_secs(10), 0);
+        assert_eq!(root_short.events_truncated_by_cap(), Some(false));
+        let root_full = state.snapshot_for(Duration::from_secs(30 * 60), 0);
+        assert_eq!(root_full.events_truncated_by_cap(), Some(true));
+
+        // Evicted account 1000 has 0 retained events and sees truncation for
+        // windows spanning its evicted t = 0 event, not for a 10s window.
+        let evicted_short = state.snapshot_for(Duration::from_secs(10), 1_000);
+        assert!(evicted_short.events().is_empty());
+        assert_eq!(evicted_short.events_truncated_by_cap(), Some(false));
+        let evicted_full = state.snapshot_for(Duration::from_secs(30 * 60), 1_000);
+        assert!(evicted_full.events().is_empty());
+        assert_eq!(evicted_full.events_truncated_by_cap(), Some(true));
+
+        // Surviving active account 1032 and inactive account 9999 must NOT
+        // learn that another account's ring was evicted.
+        let active_other = state.snapshot_for(Duration::from_secs(30 * 60), 1_032);
+        assert_eq!(active_other.events().len(), 1);
+        assert_eq!(active_other.events_truncated_by_cap(), Some(false));
+        let bystander = state.snapshot_for(Duration::from_secs(30 * 60), 9_999);
+        assert!(bystander.events().is_empty());
+        assert_eq!(bystander.events_truncated_by_cap(), Some(false));
+
+        // Once the evicted t = 0 event ages past 30 minutes, pruning clears
+        // both root and per-account watermarks.
+        clock.advance(Duration::from_secs(11 * 60));
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(30 * 60), 0)
+                .events_truncated_by_cap(),
+            Some(false)
+        );
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(30 * 60), 1_000)
+                .events_truncated_by_cap(),
+            Some(false)
         );
     }
 }

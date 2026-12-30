@@ -342,6 +342,226 @@ fn support_report_json_accepts_equals_since_and_rejects_malformed_or_duplicate()
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn support_report_json_distinguishes_responding_daemon_errors_and_emits_summaries() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let root = std::env::temp_dir().join(format!("irlume-sr-diag4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    for (tag, reply_json, expected_section, expected_reason) in [
+        (
+            "op-failed",
+            r#"{"OperationError":{"code":"operation-failed","retryable":false,"cause":null}}"#,
+            "daemon",
+            "collection_failed",
+        ),
+        (
+            "not-authorized",
+            r#"{"OperationError":{"code":"not-authorized","retryable":false,"cause":null}}"#,
+            "daemon",
+            "not_authorized",
+        ),
+        (
+            "error-prose",
+            r#"{"Error":"SYNTHETIC_INTERNAL_DAEMON_PROSE_771"}"#,
+            "daemon",
+            "collection_failed",
+        ),
+    ] {
+        let sock = root.join(format!("{tag}.sock"));
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let reply = reply_json.to_owned();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_server.load(Ordering::Acquire) {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut line = String::new();
+                        let _ = std::io::BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line);
+                        let response = if line.contains("SupportSnapshot") {
+                            reply.as_str()
+                        } else {
+                            r#"{"Error":"bad request"}"#
+                        };
+                        let _ = writeln!(stream, "{response}");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["support-report", "--json", "--since=1h", "--contract", "1"])
+            .env("IRLUME_SOCKET", &sock)
+            .current_dir(&root)
+            .output()
+            .expect("run irlume");
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert!(
+            output.status.success(),
+            "{tag}: expected exit 0, stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.stderr.is_empty(), "{tag}: stderr must be empty");
+        let raw = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !raw.contains("SYNTHETIC_INTERNAL_DAEMON_PROSE_771"),
+            "{tag}: daemon prose leaked into JSON: {raw}"
+        );
+        let doc: Value = serde_json::from_str(&raw).expect("valid JSON");
+        let data = &doc["data"];
+        let reachable = data["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "daemon_reachable")
+            .unwrap()["state"]
+            .as_str()
+            .unwrap();
+        assert_eq!(reachable, "pass", "{tag}: responding daemon must be pass");
+        assert_eq!(
+            data["unavailable"],
+            serde_json::json!([{"section": expected_section, "reason": expected_reason}]),
+            "{tag}: {raw}"
+        );
+        assert_eq!(data["event_query"]["requested_since_ms"], 3_600_000);
+        assert_eq!(data["event_query"]["effective_since_ms"], 1_800_000);
+        assert_eq!(data["event_query"]["clamped_to_retention"], true);
+        assert_eq!(data["event_query"]["clears_on_restart"], true);
+        assert!(data["readiness"].is_object());
+        assert!(data["environment"].is_object());
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn support_report_json_emits_schema_exact_capture_context_age_variants() {
+    use irlume_common::diagnostics::{
+        CaptureContextAge, CaptureContextSource, CaptureSchedule, CaptureScheduleSource,
+        CaptureStatus, QualificationState, SupportSnapshot,
+    };
+    use irlume_common::Response;
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let root = std::env::temp_dir().join(format!("irlume-sr-age-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    for (idx, (variant, expected)) in [
+        (CaptureContextAge::CurrentOperation, "current_operation"),
+        (CaptureContextAge::Under1m, "under_1m"),
+        (CaptureContextAge::Minutes1To5, "minutes_1_to_5"),
+        (CaptureContextAge::Minutes5To30, "minutes_5_to_30"),
+        (CaptureContextAge::Over30m, "over_30m"),
+        (CaptureContextAge::Unknown, "unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let capture = CaptureStatus {
+            schedule: CaptureSchedule::Concurrent,
+            source: CaptureScheduleSource::StoredQualification,
+            qualification_state: QualificationState::QualifiedConcurrent,
+            qualification_reason: None,
+            runtime_degradation: None,
+            qualification_context: None,
+            runtime_context: None,
+            authoritative_rate_shortfalls: None,
+            latest_attempt_rate_shortfalls: None,
+            context_source: Some(CaptureContextSource::Retained),
+            context_age: Some(variant),
+        };
+        let snapshot = SupportSnapshot::bounded(
+            120_000,
+            1_800_000,
+            Some(capture),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_query_metadata(600_000, false);
+        let reply = serde_json::to_string(&Response::SupportSnapshot(Box::new(snapshot))).unwrap();
+
+        let sock = root.join(format!("age-{idx}.sock"));
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_server.load(Ordering::Acquire) {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut line = String::new();
+                        let _ = std::io::BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line);
+                        let response = if line.contains("SupportSnapshot") {
+                            reply.as_str()
+                        } else {
+                            r#"{"Error":"bad request"}"#
+                        };
+                        let _ = writeln!(stream, "{response}");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["support-report", "--json", "--contract", "1"])
+            .env("IRLUME_SOCKET", &sock)
+            .current_dir(&root)
+            .output()
+            .expect("run irlume");
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert!(output.status.success(), "{variant:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{variant:?}: stderr not empty");
+        let doc: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+        assert_eq!(
+            doc["data"]["daemon"]["capture"]["context_age"],
+            serde_json::json!(expected),
+            "CLI JSON output for {variant:?} must match schema enum"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A refusal happens before the stream begins, so it must arrive as the single
 /// document every other refusal uses. A consumer that mis-invoked the command
 /// should not have to parse NDJSON to discover it mis-invoked the command.

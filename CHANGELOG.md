@@ -134,6 +134,22 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden `support-report` capture provenance, readiness/environment summaries,
+  and strict machine-API schema coverage (`#1755`): isolate failed or
+  unavailable probes from retained historical capture context with coarse age
+  and source metadata (`CaptureContextSource`, `CaptureContextAge`), report
+  probe lease errors via closed `ProbeAcquisitionFailure` causes and
+  `roles_sampled: false` instead of fabricating missing cameras, separate
+  initial selected schedule, fallback reason, and `ProbeCompletedRoute`,
+  distinguish responding-daemon collection/authorization failures from
+  `daemon_unavailable`, print ADR-0008 event-window metadata and accurate
+  per-owner/account-eviction truncation without cross-account leakage, strip at
+  most one inline `--since=`/`--output=` prefix, add optional privacy-bounded
+  `readiness` and `environment` summaries, close all nested objects under
+  `supportReportData.properties.daemon` in `schemas/machine-api-v1.schema.json`,
+  and preserve `[!]` account-scope warnings in truncated TUI
+  `support_report_sheet` previews.
+
 - Fix setup, keyring, split selection, TUI diagnostic wording, KDE KCM status
   and privacy checks, and Machine API reference documentation: report generic
   `RetryThrottled` attempts without advising users to wait through a cumulative

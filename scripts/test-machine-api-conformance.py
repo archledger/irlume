@@ -939,6 +939,451 @@ class ContractTests(unittest.TestCase):
             with self.subTest(bad_list=bad_list):
                 self.assertTrue(validate_strict(bad_list))
 
+    def test_support_report_strict_schema_closes_nested_daemon_and_summaries(self):
+        validate_strict, strict_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_strict, strict_note)
+        self.assertIsNotNone(validate_open, open_note)
+
+        stream = {
+            "width": 640,
+            "height": 480,
+            "fourcc": "YUYV",
+            "interval": {"numerator": 1, "denominator": 30},
+        }
+        full_doc = {
+            "contract_version": 1,
+            "engine_version": "0.21.0",
+            "command": "support-report",
+            "ok": True,
+            "data": {
+                "report_schema": 1,
+                "engine_version": "0.21.0",
+                "created_utc": "2026-12-30T12:00:00Z",
+                "effective_privilege": "user",
+                "platform": "Fedora-family",
+                "kernel_release": "6.12.1-200.fc42.x86_64",
+                "install_channel": "fedora_copr",
+                "checks": [
+                    {"id": "platform_supported", "state": "pass"},
+                    {"id": "install_channel", "state": "info"},
+                    {"id": "tpm_present", "state": "pass"},
+                    {"id": "secure_boot", "state": "pass"},
+                    {"id": "daemon_reachable", "state": "pass"},
+                ],
+                "event_query": {
+                    "requested_since_ms": 600000,
+                    "effective_since_ms": 600000,
+                    "clamped_to_retention": False,
+                    "retention_ceiling_ms": 1800000,
+                    "max_events": 256,
+                    "clears_on_restart": True,
+                    "daemon_uptime_ms": 900000,
+                    "account_scope": "own_and_daemon",
+                    "incomplete_reasons": [],
+                },
+                "readiness": {
+                    "cli_version": "0.21.0",
+                    "daemon_version": "0.21.0",
+                    "version_match": "match",
+                    "state": "ready",
+                    "configured_backend": "hybrid",
+                    "active_backend": "hybrid",
+                    "configured_vs_active": "match",
+                    "tier": "secure",
+                    "mesh_loaded": True,
+                    "ir_adapter_loaded": True,
+                    "rgb_pad": "loaded",
+                    "ir_pad": "loaded",
+                    "required_pad_ready": "ready",
+                    "model_cache": "active_fsverity",
+                    "capture_blocked": False,
+                    "split_trust": False,
+                },
+                "environment": {
+                    "distro_family": "fedora",
+                    "release_series": "42",
+                    "kernel_series": "6.12",
+                    "caller_session": {
+                        "desktop_family": "kde",
+                        "session_type": "wayland",
+                        "elevated_caller": False,
+                    },
+                    "login_manager": {
+                        "class": "sddm",
+                        "recognized": True,
+                    },
+                    "pam": {
+                        "surfaces": [
+                            {
+                                "role": "login",
+                                "wired": True,
+                                "mode": "on_demand",
+                                "read_state": "readable",
+                            },
+                            {
+                                "role": "sudo",
+                                "wired": False,
+                                "read_state": "readable",
+                            },
+                        ],
+                        "override_drift": "in_sync",
+                        "regenerator": "authselect",
+                    },
+                    "service_manager": "systemd",
+                    "units": {
+                        "irlumed_socket": "active",
+                        "irlumed_service": "active",
+                        "reconcile_path": "active",
+                        "reconcile_timer": "disabled",
+                        "lightdm_refresh_path": "not_applicable",
+                        "lightdm_refresh_timer": "not_applicable",
+                    },
+                    "confinement": {
+                        "apparmor": "disabled",
+                        "selinux_mode": "enforcing",
+                        "selinux_module": "unknown_requires_root",
+                        "selinux_socket_label": "expected_type",
+                    },
+                },
+                "daemon": {
+                    "support_schema": 1,
+                    "daemon_uptime_ms": 900000,
+                    "retained_history_ms": 1800000,
+                    "queried_since_ms": 600000,
+                    "max_events": 256,
+                    "events_truncated_by_cap": False,
+                    "capture": {
+                        "schedule": "concurrent",
+                        "source": "stored_qualification",
+                        "runtime_context": "0123456789abcdef",
+                        "qualification_state": "qualified_concurrent",
+                        "qualification_context": "fedcba9876543210",
+                        "context_source": "retained",
+                        "context_age": "under_1m",
+                        "authoritative_rate_shortfalls": {
+                            "sequential": {},
+                            "concurrent": {
+                                "rgb": {
+                                    "role": "rgb",
+                                    "failure_count": 1,
+                                    "delivered_num": 14,
+                                    "delivered_den": 1,
+                                    "floor_num": 15,
+                                    "floor_den": 1,
+                                    "tolerance_percent": 98,
+                                    "window_count": 30,
+                                    "window_span_us": 2000000,
+                                }
+                            },
+                        },
+                        "latest_attempt_rate_shortfalls": {
+                            "sequential": {},
+                            "concurrent": {},
+                        },
+                    },
+                    "cameras": [
+                        {
+                            "vid": 1133,
+                            "pid": 2142,
+                            "role": "rgb",
+                            "interface_number": 0,
+                            "driver": "uvcvideo",
+                            "backend": "uvc-v4l2",
+                            "speed_millimbps": 5000000,
+                            "controller": "0000:00:14.0",
+                            "usb_bus": 4,
+                            "usb_port_chain": [2, 1],
+                            "lifecycle_generation": 3,
+                            "serial_present": True,
+                            "descriptor_token": "1212121212121212",
+                            "qualification_token": "fedcba9876543210",
+                            "uvc_descriptor": {
+                                "bcd_device": 19,
+                                "bcd_uvc": 336,
+                                "ms_xu": {
+                                    "unit_id": 10,
+                                    "face_auth": True,
+                                    "metadata": True,
+                                    "ir_torch": False,
+                                },
+                            },
+                            "requested": stream,
+                            "accepted": stream,
+                        }
+                    ],
+                    "events": [
+                        {
+                            "sequence": 1,
+                            "age_ms": 1200,
+                            "operation_id": "0123456789abcdef0123456789abcdef",
+                            "operation": "authentication",
+                            "kind": {
+                                "event": "lifecycle_changed",
+                                "role": "rgb",
+                                "generation": 3,
+                            },
+                        },
+                        {
+                            "sequence": 2,
+                            "age_ms": 1100,
+                            "operation_id": "0123456789abcdef0123456789abcdef",
+                            "operation": "authentication",
+                            "kind": {
+                                "event": "capture_schedule_selected",
+                                "schedule": "concurrent",
+                                "source": "stored_qualification",
+                            },
+                        },
+                        {
+                            "sequence": 3,
+                            "age_ms": 1050,
+                            "operation_id": "0123456789abcdef0123456789abcdef",
+                            "operation": "authentication",
+                            "kind": {
+                                "event": "qualification_changed",
+                                "state": "qualified_concurrent",
+                            },
+                        },
+                        {
+                            "sequence": 4,
+                            "age_ms": 1020,
+                            "operation_id": "0123456789abcdef0123456789abcdef",
+                            "operation": "authentication",
+                            "kind": {
+                                "event": "capture_fallback",
+                                "reason": "pair_arm_failure",
+                            },
+                        },
+                        {
+                            "sequence": 5,
+                            "age_ms": 1000,
+                            "operation_id": "0123456789abcdef0123456789abcdef",
+                            "operation": "authentication",
+                            "kind": {
+                                "event": "operation_finished",
+                                "outcome": "granted",
+                            },
+                        },
+                    ],
+                    "unavailable": [
+                        {"section": "recent_events", "reason": "not_authorized"}
+                    ],
+                },
+                "unavailable": [],
+            },
+        }
+        self.assertEqual(validate_strict(full_doc), [])
+        self.assertEqual(validate_open(full_doc), [])
+        self.assertEqual(
+            CONFORMANCE.forbidden_paths(full_doc, "support-report-json"), []
+        )
+
+        # Contract 1 backwards compatibility: legacy daemon/CLI payload omitting
+        # all new optional fields remains valid under --strict.
+        legacy_doc = copy.deepcopy(full_doc)
+        del legacy_doc["data"]["event_query"]
+        del legacy_doc["data"]["readiness"]
+        del legacy_doc["data"]["environment"]
+        del legacy_doc["data"]["daemon"]["queried_since_ms"]
+        del legacy_doc["data"]["daemon"]["max_events"]
+        del legacy_doc["data"]["daemon"]["events_truncated_by_cap"]
+        del legacy_doc["data"]["daemon"]["capture"]["context_source"]
+        del legacy_doc["data"]["daemon"]["capture"]["context_age"]
+        self.assertEqual(validate_strict(legacy_doc), [])
+
+        # DIAG-BUG-016: malformed nested types and undocumented/forbidden fields
+        # must fail --strict at every nested level while open schema stays additive.
+        nested_extra_mutations = [
+            ("data.undocumented", lambda d: d["data"].__setitem__("undocumented", True)),
+            ("daemon.undocumented", lambda d: d["data"]["daemon"].__setitem__("undocumented", 1)),
+            ("daemon.username", lambda d: d["data"]["daemon"].__setitem__("username", "alice")),
+            (
+                "capture.score",
+                lambda d: d["data"]["daemon"]["capture"].__setitem__("score", 0.91),
+            ),
+            (
+                "shortfall.extra",
+                lambda d: d["data"]["daemon"]["capture"]["authoritative_rate_shortfalls"][
+                    "concurrent"
+                ]["rgb"].__setitem__("extra", 1),
+            ),
+            (
+                "camera.raw_serial",
+                lambda d: d["data"]["daemon"]["cameras"][0].__setitem__(
+                    "raw_serial", "SN-123"
+                ),
+            ),
+            (
+                "camera.ms_xu.extra",
+                lambda d: d["data"]["daemon"]["cameras"][0]["uvc_descriptor"][
+                    "ms_xu"
+                ].__setitem__("extra", True),
+            ),
+            (
+                "camera.interval.extra",
+                lambda d: d["data"]["daemon"]["cameras"][0]["requested"][
+                    "interval"
+                ].__setitem__("extra", 1),
+            ),
+            (
+                "event.extra",
+                lambda d: d["data"]["daemon"]["events"][0].__setitem__("extra", "bad"),
+            ),
+            (
+                "event.kind.extra",
+                lambda d: d["data"]["daemon"]["events"][4]["kind"].__setitem__(
+                    "score", 0.88
+                ),
+            ),
+            (
+                "event_query.filtered_count",
+                lambda d: d["data"]["event_query"].__setitem__("filtered_count", 4),
+            ),
+            (
+                "readiness.backend_generation",
+                lambda d: d["data"]["readiness"].__setitem__(
+                    "backend_generation", "deadbeef"
+                ),
+            ),
+            (
+                "environment.hostname",
+                lambda d: d["data"]["environment"].__setitem__("hostname", "host1"),
+            ),
+            (
+                "environment.confinement.raw_label",
+                lambda d: d["data"]["environment"]["confinement"].__setitem__(
+                    "raw_label", "irlumed (enforce)"
+                ),
+            ),
+            (
+                "environment.pam.surface.path",
+                lambda d: d["data"]["environment"]["pam"]["surfaces"][0].__setitem__(
+                    "path", "/etc/pam.d/sddm"
+                ),
+            ),
+        ]
+        for label, mutate in nested_extra_mutations:
+            with self.subTest(extra=label):
+                mutated = copy.deepcopy(full_doc)
+                mutate(mutated)
+                self.assertTrue(
+                    validate_strict(mutated),
+                    f"strict validator must reject undocumented field {label}",
+                )
+                self.assertEqual(
+                    validate_open(mutated),
+                    [],
+                    f"published schema stays additive for {label}",
+                )
+
+        # Zero effective_since_ms matches retention_ceiling_ms=0 and queried_since_ms=0.
+        zero_window = copy.deepcopy(full_doc)
+        zero_window["data"]["daemon"]["queried_since_ms"] = 0
+        zero_window["data"]["event_query"]["effective_since_ms"] = 0
+        zero_window["data"]["event_query"]["retention_ceiling_ms"] = 0
+        self.assertEqual(
+            validate_strict(zero_window),
+            [],
+            "effective_since_ms=0 must be allowed alongside retention_ceiling_ms=0",
+        )
+
+        # Every CaptureContextAge wire spelling passes strict validation, while
+        # serde's default digit-eliding spellings (under1m, etc.) are rejected.
+        for age_value in (
+            "current_operation",
+            "under_1m",
+            "minutes_1_to_5",
+            "minutes_5_to_30",
+            "over_30m",
+            "unknown",
+        ):
+            with self.subTest(context_age=age_value):
+                aged = copy.deepcopy(full_doc)
+                aged["data"]["daemon"]["capture"]["context_age"] = age_value
+                self.assertEqual(
+                    validate_strict(aged),
+                    [],
+                    f"strict validator must accept context_age={age_value}",
+                )
+        for bad_age in ("under1m", "minutes1_to5", "minutes5_to30", "over30m"):
+            with self.subTest(bad_context_age=bad_age):
+                aged = copy.deepcopy(full_doc)
+                aged["data"]["daemon"]["capture"]["context_age"] = bad_age
+                self.assertTrue(
+                    validate_strict(aged),
+                    f"strict validator must reject bad context_age={bad_age}",
+                )
+
+        # Invalid nested types, token formats, and bounds fail both open and strict.
+        invalid_shape_mutations = [
+            ("daemon.events=string", lambda d: d["data"]["daemon"].__setitem__("events", "bad")),
+            (
+                "daemon.support_schema=2",
+                lambda d: d["data"]["daemon"].__setitem__("support_schema", 2),
+            ),
+            (
+                "camera.descriptor_token_upper",
+                lambda d: d["data"]["daemon"]["cameras"][0].__setitem__(
+                    "descriptor_token", "121212121212121F"
+                ),
+            ),
+            (
+                "camera.usb_port_chain_too_deep",
+                lambda d: d["data"]["daemon"]["cameras"][0].__setitem__(
+                    "usb_port_chain", [1, 2, 3, 4, 5, 6, 7, 8, 9]
+                ),
+            ),
+            (
+                "camera.ms_xu.unit_id_zero",
+                lambda d: d["data"]["daemon"]["cameras"][0]["uvc_descriptor"][
+                    "ms_xu"
+                ].__setitem__("unit_id", 0),
+            ),
+            (
+                "event.age_ms_over_ceiling",
+                lambda d: d["data"]["daemon"]["events"][0].__setitem__("age_ms", 1800001),
+            ),
+            (
+                "event.operation_id_short",
+                lambda d: d["data"]["daemon"]["events"][0].__setitem__(
+                    "operation_id", "0123456789abcdef"
+                ),
+            ),
+            (
+                "event.kind.unknown_event",
+                lambda d: d["data"]["daemon"]["events"][0].__setitem__(
+                    "kind", {"event": "debug_dump", "text": "raw"}
+                ),
+            ),
+            (
+                "readiness.invalid_state",
+                lambda d: d["data"]["readiness"].__setitem__("state", "offline"),
+            ),
+            (
+                "environment.bad_kernel_series",
+                lambda d: d["data"]["environment"].__setitem__(
+                    "kernel_series", "6.12.1-secret-hostname"
+                ),
+            ),
+        ]
+        for label, mutate in invalid_shape_mutations:
+            with self.subTest(invalid=label):
+                mutated = copy.deepcopy(full_doc)
+                mutate(mutated)
+                self.assertTrue(
+                    validate_strict(mutated),
+                    f"strict validator must reject malformed shape {label}",
+                )
+                self.assertTrue(
+                    validate_open(mutated),
+                    f"open validator must reject malformed shape {label}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

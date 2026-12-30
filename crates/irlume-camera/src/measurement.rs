@@ -111,10 +111,11 @@ pub struct RateRound {
 
 impl RateRound {
     /// Records a round from the production window facts: the delta count,
-    /// the timestamp span, the ring's cumulative drops, the largest
-    /// inter-frame gap the window observed, and the production floor
-    /// verdict. The stage timer stays `None` because no production path
-    /// times the fill separately from the capture yet.
+    /// the timestamp span, the drops attributed to this round (per-round
+    /// increment on a held stream, or total drops for a single-round stream
+    /// open), the largest inter-frame gap the window observed, and the
+    /// production floor verdict. The stage timer stays `None` because no
+    /// production path times the fill separately from the capture yet.
     ///
     /// # Errors
     ///
@@ -123,7 +124,7 @@ impl RateRound {
     pub fn from_window_facts(
         deltas: u32,
         timestamp_span_us: u64,
-        cumulative_drops: u64,
+        round_drops: u64,
         max_inter_frame_gap_us: u64,
         meets_floor: bool,
     ) -> Result<Self, Error> {
@@ -138,7 +139,7 @@ impl RateRound {
             timestamp_span_us,
             wall_clock_us: None,
             max_inter_frame_gap_us: Some(max_inter_frame_gap_us),
-            continuity_errors: u32::try_from(cumulative_drops).unwrap_or(u32::MAX),
+            continuity_errors: u32::try_from(round_drops).unwrap_or(u32::MAX),
             meets_floor,
         })
     }

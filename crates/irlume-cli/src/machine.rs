@@ -175,7 +175,22 @@ fn success(command: &'static str, data: Value, contract: u32) -> Document {
     }
 }
 
+const CAMERA_NOT_AUTHORIZED_MESSAGE: &str =
+    "Not authorized. Run as the account owner in an active local session, or as root.";
+const SESSION_UNAVAILABLE_MESSAGE: &str =
+    "Could not acquire a session lock. Ensure XDG_RUNTIME_DIR points to a private directory owned by this user, or run as root.";
+
 fn failure(command: &'static str, code: &'static str, retryable: bool, contract: u32) -> Document {
+    failure_with_message(command, code, retryable, error_message(code), contract)
+}
+
+fn failure_with_message(
+    command: &'static str,
+    code: &'static str,
+    retryable: bool,
+    message: Option<&'static str>,
+    contract: u32,
+) -> Document {
     Document {
         contract_version: contract,
         engine_version: env!("CARGO_PKG_VERSION"),
@@ -185,8 +200,16 @@ fn failure(command: &'static str, code: &'static str, retryable: bool, contract:
         error: Some(MachineError {
             code,
             retryable,
-            message: error_message(code),
+            message,
         }),
+    }
+}
+
+fn camera_error_message(code: &str) -> Option<&'static str> {
+    if code == "not-authorized" {
+        Some(CAMERA_NOT_AUTHORIZED_MESSAGE)
+    } else {
+        error_message(code)
     }
 }
 
@@ -329,7 +352,16 @@ impl EventStream {
     }
 
     /// The single terminal line, as a failure.
-    fn fail(mut self, code: &'static str, retryable: bool) -> ExitCode {
+    fn fail(self, code: &'static str, retryable: bool) -> ExitCode {
+        self.fail_with_message(code, retryable, error_message(code))
+    }
+
+    fn fail_with_message(
+        mut self,
+        code: &'static str,
+        retryable: bool,
+        message: Option<&'static str>,
+    ) -> ExitCode {
         self.line(
             "error",
             true,
@@ -337,7 +369,7 @@ impl EventStream {
             Some(MachineError {
                 code,
                 retryable,
-                message: error_message(code),
+                message,
             }),
         );
         ExitCode::FAILURE
@@ -387,7 +419,12 @@ pub fn version(args: &[String]) -> ExitCode {
             )
         }
     };
-    if without_contract(args) != ["version", "--json"] {
+    let stripped = without_contract(args);
+    if !matches!(
+        stripped.as_slice(),
+        [cmd, flag]
+            if matches!(cmd.as_str(), "version" | "--version" | "-V") && flag == "--json"
+    ) {
         return emit(
             &failure("version", "usage-error", false, contract),
             ExitCode::from(2),
@@ -922,10 +959,19 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
         ),
         Ok(Response::OperationError {
             code, retryable, ..
-        }) => emit(
-            &failure(COMMAND, error_code(code), retryable, contract),
-            ExitCode::FAILURE,
-        ),
+        }) => {
+            let published = error_code(code);
+            emit(
+                &failure_with_message(
+                    COMMAND,
+                    published,
+                    retryable,
+                    camera_error_message(published),
+                    contract,
+                ),
+                ExitCode::FAILURE,
+            )
+        }
         Ok(Response::Error(_)) => emit(
             &failure(COMMAND, "operation-failed", false, contract),
             ExitCode::FAILURE,
@@ -3176,7 +3222,13 @@ pub fn auth_test(args: &[String]) -> ExitCode {
         }
         Err(SessionRefusal::Unavailable) => {
             return emit(
-                &failure(COMMAND, "operation-failed", false, contract),
+                &failure_with_message(
+                    COMMAND,
+                    "operation-failed",
+                    false,
+                    Some(SESSION_UNAVAILABLE_MESSAGE),
+                    contract,
+                ),
                 ExitCode::from(2),
             )
         }
@@ -3284,7 +3336,10 @@ pub fn auth_test(args: &[String]) -> ExitCode {
         }
         Ok(Response::OperationError {
             code, retryable, ..
-        }) => stream.fail(error_code(code), retryable),
+        }) => {
+            let published = error_code(code);
+            stream.fail_with_message(published, retryable, camera_error_message(published))
+        }
         // Daemon prose is not inspected; see `profiles_list`.
         Ok(Response::Error(_)) => stream.fail("operation-failed", false),
         Ok(_) => stream.fail("protocol-error", false),

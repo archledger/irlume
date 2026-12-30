@@ -3501,6 +3501,47 @@ fn a_value_flag_with_no_value_is_a_usage_error_not_the_default() {
     assert!(scans_flag(&argv(&["enroll", "--scans", "0"]), "enroll").is_err());
 }
 
+#[test]
+fn ordinary_enroll_parser_rejects_dangling_name_and_conflicting_modes() {
+    let argv = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    for bad in [
+        &["enroll", "--name"][..],
+        &["enroll", "--name="][..],
+        &["enroll", "--name", "--reset"][..],
+        &["enroll", "--name", "A", "--name", "B"][..],
+        &["enroll", "--reset", "--add-camera"][..],
+        &["enroll", "--add-camera", "--reset"][..],
+        &["enroll", "--reset=1"][..],
+        &["enroll", "--add-camera=1"][..],
+        &["enroll", "--bogus"][..],
+        &["enroll", "extra"][..],
+    ] {
+        assert!(
+            parse_ordinary_enroll_args(&argv(bad)).is_err(),
+            "must reject {bad:?}"
+        );
+    }
+
+    let parsed = parse_ordinary_enroll_args(&argv(&[
+        "enroll",
+        "--user",
+        "alice",
+        "--name=--leading-hyphen",
+        "--scans=4",
+        "--reset",
+    ]))
+    .expect("valid hyphenated equals name with reset");
+    assert_eq!(parsed.name.as_deref(), Some("--leading-hyphen"));
+    assert_eq!(parsed.scans, Some(4));
+    assert_eq!(parsed.mode, EnrollMode::New { reset: true });
+
+    let add = parse_ordinary_enroll_args(&argv(&["enroll", "--add-camera", "--name=-work"]))
+        .expect("valid add-camera with leading single hyphen");
+    assert_eq!(add.name.as_deref(), Some("-work"));
+    assert_eq!(add.mode, EnrollMode::AddCamera);
+}
+
 /// `--name=value` is as standard a spelling as `--name value`, and it used to
 /// parse as ABSENT. That silence is what made it dangerous: `--user=alice`
 /// left the flag looking unset, so the fallback named the invoking user and a

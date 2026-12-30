@@ -178,14 +178,28 @@ fn forget(user: &str) -> ExitCode {
     }
 }
 
+fn read_passphrase_input(prompt: &str, nothing_set: bool) -> Option<zeroize::Zeroizing<String>> {
+    match crate::read_password(prompt) {
+        Ok(pass) => Some(pass),
+        Err(_) => {
+            if nothing_set {
+                eprintln!("[recovery] could not read passphrase; aborted (nothing set).");
+            } else {
+                eprintln!("[recovery] could not read passphrase; aborted.");
+            }
+            None
+        }
+    }
+}
+
 /// No-echo passphrase prompt with confirmation (for `setup`); falls back to a
 /// plain stdin line when piped (scripts / tests). Reads through
 /// [`crate::read_password`], so both the passphrase and its confirm copy are
 /// wiped on drop.
 fn read_passphrase_confirmed() -> Option<zeroize::Zeroizing<String>> {
-    let pass = crate::read_password("Recovery passphrase: ").ok()?;
+    let pass = read_passphrase_input("Recovery passphrase: ", true)?;
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        let confirm = crate::read_password("Confirm recovery passphrase: ").ok()?;
+        let confirm = read_passphrase_input("Confirm recovery passphrase: ", true)?;
         if pass != confirm {
             eprintln!("[recovery] passphrases do not match; aborted (nothing set).");
             return None;
@@ -228,7 +242,7 @@ pub(crate) fn setup_refusal(pass: &str) -> Option<String> {
 }
 
 fn read_passphrase_once(prompt: &str) -> Option<zeroize::Zeroizing<String>> {
-    let pass = crate::read_password(prompt).ok()?;
+    let pass = read_passphrase_input(prompt, false)?;
     if pass.is_empty() {
         eprintln!("[recovery] empty passphrase; aborted.");
         return None;

@@ -500,3 +500,232 @@ fn another_accounts_writable_ancestor_is_not_a_shared_output_root() {
     );
     assert_eq!(std::fs::read_dir(sb.path("state")).unwrap().count(), 0);
 }
+
+fn arm_record(
+    method: &str,
+    completed_rounds: usize,
+    arm_failed_rounds: u32,
+    policy_rounds: u32,
+) -> irlume_camera::measurement::MeasurementRecord {
+    use irlume_camera::measurement as m;
+    let rounds: Vec<m::RateRound> = (0..completed_rounds)
+        .map(|_| m::RateRound {
+            deltas: 30,
+            timestamp_span_us: 1_000_000,
+            wall_clock_us: None,
+            max_inter_frame_gap_us: Some(25_000),
+            continuity_errors: 0,
+            meets_floor: true,
+        })
+        .collect();
+    let mut record = m::MeasurementRecord {
+        schema_version: m::MEASUREMENT_SCHEMA_VERSION,
+        policy: m::AcceptancePolicy {
+            policy_version: 1,
+            min_completed_rounds: policy_rounds,
+            max_failed_rounds: 0,
+            max_inter_frame_gap_us: None,
+            require_all_rounds_meet_floor: true,
+        },
+        tool_revision: "irlume camera-tune".into(),
+        measured_at_unix: 1,
+        method: method.into(),
+        stages: Vec::new(),
+        rates: vec![
+            (
+                m::MeasuredRole::Rgb,
+                m::RateEvidence::from_rounds(&rounds, 0).unwrap(),
+            ),
+            (
+                m::MeasuredRole::Ir,
+                m::RateEvidence::from_rounds(&rounds, 0).unwrap(),
+            ),
+        ],
+        arm_failed_rounds,
+        acceptance: m::Acceptance {
+            accepted: false,
+            failures: Vec::new(),
+        },
+    };
+    record.acceptance = record.evaluate_acceptance().unwrap();
+    record
+}
+
+#[test]
+fn verify_record_derives_replay_rounds_from_reference_policy_regardless_of_arm_order() {
+    let partial_seq = arm_record("sequential", 2, 1, 3);
+    let complete_conc = arm_record("concurrent", 3, 0, 3);
+    let fresh_text =
+        serde_json::to_string(&[arm_record("sequential", 3, 0, 3), complete_conc.clone()]).unwrap();
+
+    for (label, records) in [
+        (
+            "seq-first",
+            vec![partial_seq.clone(), complete_conc.clone()],
+        ),
+        (
+            "conc-first",
+            vec![complete_conc.clone(), partial_seq.clone()],
+        ),
+    ] {
+        for pass_override in [false, true] {
+            let sb = Sandbox::new(&format!("verify-policy-{label}-{pass_override}"));
+            let path = sb.path("work/reference.json");
+            std::fs::write(&path, serde_json::to_string(&records).unwrap()).unwrap();
+            let state = sb.path("state");
+            let fresh_payload = fresh_text.clone();
+            let requested_rounds = Arc::new(Mutex::new(Vec::new()));
+            let seen_rounds = requested_rounds.clone();
+            serve(&sb.sock(), move |request| match request {
+                Request::TuneCaptureMode {
+                    emit_record_path: Some(output),
+                    rounds,
+                } => {
+                    seen_rounds.lock().unwrap().push(*rounds);
+                    let output = disk_path(&state, Path::new(output));
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(output)
+                        .unwrap();
+                    file.write_all(fresh_payload.as_bytes()).unwrap();
+                    Response::Ok("measured".into())
+                }
+                _ => Response::Error("unexpected request".into()),
+            });
+            let verify_eq = format!("--verify-record={}", path.to_str().unwrap());
+            let args: Vec<&str> = if pass_override {
+                vec!["camera-tune", "--rounds=5", verify_eq.as_str()]
+            } else {
+                vec!["camera-tune", "--verify-record", path.to_str().unwrap()]
+            };
+            let (code, _, error) = run(&mut command(&sb, &args), "verify policy rounds");
+            assert_eq!(code, 0, "{label} override={pass_override}: {error}");
+            assert_eq!(
+                *requested_rounds.lock().unwrap(),
+                vec![Some(3)],
+                "{label} override={pass_override}: reference policy requested 3 rounds"
+            );
+        }
+    }
+}
+
+#[test]
+fn verify_record_refuses_incompatible_reference_policies_before_tuning() {
+    let mismatch_arms = vec![
+        arm_record("sequential", 2, 1, 3),
+        arm_record("concurrent", 4, 0, 4),
+    ];
+    let mut zero_policy = arm_record("sequential", 1, 0, 1);
+    zero_policy.policy.min_completed_rounds = 0;
+    let mut unknown_policy = arm_record("sequential", 1, 0, 1);
+    unknown_policy.policy.policy_version = 2;
+    let mut excess_completed = arm_record("sequential", 3, 0, 3);
+    excess_completed.policy.min_completed_rounds = 2;
+
+    for (index, records) in [
+        mismatch_arms,
+        vec![zero_policy],
+        vec![unknown_policy],
+        vec![excess_completed],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sb = Sandbox::new(&format!("verify-incompatible-policy-{index}"));
+        let path = sb.path("work/reference.json");
+        std::fs::write(&path, serde_json::to_string(&records).unwrap()).unwrap();
+        let result = invoke(
+            &sb,
+            &["camera-tune", "--verify-record", path.to_str().unwrap()],
+            Some(valid_text()),
+            true,
+        );
+        assert_eq!(result.code, 2, "case {index}: {}", result.error);
+        assert_eq!(result.requests, 0, "case {index}: must not tune");
+    }
+}
+
+#[test]
+fn emit_record_prints_attachment_instruction_only_when_published() {
+    // 1. Absent socket: connection fails -> no attachment instruction, no file.
+    let sb = Sandbox::new("emit-absent-socket");
+    std::os::unix::fs::symlink(SHARED, sb.path("work/shared")).unwrap();
+    let (code, _, err) = run(
+        &mut command(&sb, &["camera-tune", "--emit-record", "shared/out.json"]),
+        "emit absent socket",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        !err.contains("is MEASUREMENT EVIDENCE"),
+        "absent socket must not print attachment instruction: {err}"
+    );
+    assert!(!sb.path("state/out.json").exists());
+
+    // 2. Tuning/publication error from daemon -> no attachment instruction.
+    let sb = Sandbox::new("emit-failed-publish");
+    std::os::unix::fs::symlink(SHARED, sb.path("work/shared")).unwrap();
+    let result = invoke(
+        &sb,
+        &["camera-tune", "--emit-record=shared/failed.json"],
+        None,
+        false,
+    );
+    assert_eq!(result.code, 1, "{}", result.error);
+    assert_eq!(result.requests, 1);
+    assert!(
+        !result.error.contains("is MEASUREMENT EVIDENCE"),
+        "failed publication must not print attachment instruction: {}",
+        result.error
+    );
+
+    // 3. Successful export -> prints attachment instruction.
+    let sb = Sandbox::new("emit-success");
+    std::os::unix::fs::symlink(SHARED, sb.path("work/shared")).unwrap();
+    let result = invoke(
+        &sb,
+        &["camera-tune", "--rounds=2", "--emit-record=shared/ok.json"],
+        Some(valid_text()),
+        true,
+    );
+    assert_eq!(result.code, 0, "{}", result.error);
+    assert_eq!(result.requests, 1);
+    assert!(
+        result.error.contains("is MEASUREMENT EVIDENCE"),
+        "successful export must print attachment instruction: {}",
+        result.error
+    );
+
+    // 4. Daemon publishes evidence file then fails saving qualification:
+    // keep exit 1 AND still print the attachment instruction because the file exists.
+    let sb = Sandbox::new("emit-published-save-failed");
+    std::os::unix::fs::symlink(SHARED, sb.path("work/shared")).unwrap();
+    let state = sb.path("state");
+    serve(&sb.sock(), move |request| match request {
+        Request::TuneCaptureMode {
+            emit_record_path: Some(output),
+            ..
+        } => {
+            let local = disk_path(&state, Path::new(output));
+            std::fs::write(&local, valid_text()).unwrap();
+            Response::Error(
+                "measurement evidence published; capture qualification: store read-only".into(),
+            )
+        }
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, _, err) = run(
+        &mut command(
+            &sb,
+            &["camera-tune", "--emit-record", "shared/partial.json"],
+        ),
+        "emit published save failed",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(sb.path("state/partial.json").exists());
+    assert!(
+        err.contains("is MEASUREMENT EVIDENCE"),
+        "published evidence with later qualification-save error must still print instruction: {err}"
+    );
+}

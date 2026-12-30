@@ -455,6 +455,11 @@ pub struct Assessment {
     /// enabled. Never serialized, never persisted, and never gates live
     /// authentication or enrollment decisions in PR 3A.
     pub phase3_telemetry: Option<Phase3ShadowTelemetry>,
+    /// Strictly in-memory pre-reset snapshot of [`SequentialShadowState`]
+    /// captured right before [`Engine::qualify_rgb_pad_evidence`] clears the
+    /// vote window on a PAD-scored `Verdict::Spoof`, consumed once by
+    /// `authenticate_qualified_assessment_inner` without advancing CTM.
+    pub(crate) phase3_seq_snapshot: Option<SequentialShadowSnapshot>,
     /// Strictly in-memory Phase 4 passive RGB forensics, dim-room noise
     /// routing, 9D SH relight diagnostics, tightened swap guards, tracking, AE
     /// shadow, and intra-session change-point telemetry populated when
@@ -635,6 +640,16 @@ const PHASE3_SHADOW_TAU_ID: f64 = 4.0;
 const PHASE3_PSDA_ACCOUNT_SLOTS: usize =
     irlume_core::storage::MAX_PROFILES * irlume_core::psda::PSDA_MAX_MODES;
 
+/// Pre-reset snapshot of [`SequentialShadowState`] carried across
+/// [`Engine::clear_pad_vote_state`] on a PAD-scored `Verdict::Spoof`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SequentialShadowSnapshot {
+    ri_id_log_e: f64,
+    ui_pad_log_e: f64,
+    avg_bounded_pad_log_e: f64,
+    spoof_early_deny_vote: Option<u32>,
+}
+
 /// Request-local Phase 3 sequential e-process shadow state synchronized with
 /// `Engine::vit_scores` through [`Engine::clear_pad_vote_state`].
 #[derive(Clone, Debug)]
@@ -749,6 +764,15 @@ impl SequentialShadowState {
 
     fn spoof_early_deny_vote(&self) -> Option<u32> {
         self.spoof_early_deny_vote
+    }
+
+    fn snapshot(&self) -> SequentialShadowSnapshot {
+        SequentialShadowSnapshot {
+            ri_id_log_e: self.ri_id_log_e(),
+            ui_pad_log_e: self.ui_pad_log_e(),
+            avg_bounded_pad_log_e: self.avg_bounded_pad_log_e(),
+            spoof_early_deny_vote: self.spoof_early_deny_vote(),
+        }
     }
 }
 
@@ -9688,6 +9712,15 @@ impl Engine {
         enr: &irlume_core::storage::Enrollment,
         a: &mut Assessment,
     ) {
+        self.evaluate_phase3_shadow_with_ctm(enr, a, true);
+    }
+
+    fn evaluate_phase3_shadow_with_ctm(
+        &mut self,
+        enr: &irlume_core::storage::Enrollment,
+        a: &mut Assessment,
+        advance_ctm: bool,
+    ) {
         use irlume_core::llr_fusion::{
             evaluate_three_class_gate, fuse_identity_llr, fuse_pad_llr, IdentityFusionParams,
             PadFusionParams, PadHardwareManifest,
@@ -9930,16 +9963,28 @@ impl Engine {
             pad_params.tau_pad,
         );
 
-        self.phase3_shadow_state.observe_id_llr(gate.llr_id);
+        let seq_snapshot = if let Some(snap) = a.phase3_seq_snapshot.take() {
+            snap
+        } else {
+            self.phase3_shadow_state.observe_id_llr(gate.llr_id);
+            self.phase3_shadow_state.snapshot()
+        };
 
-        let (ctm_merged_log_e, ctm_alert) = match self.phase3_drift_guardrail.as_mut() {
-            Some(guardrail) => {
-                let obs =
-                    phase3_ctm_channels_from_assessment(a, gate.llr_pad, gate.observed_pad_mask);
-                let (merged, alert) = guardrail.observe_session(obs);
-                (Some(merged), alert)
+        let (ctm_merged_log_e, ctm_alert) = if advance_ctm {
+            match self.phase3_drift_guardrail.as_mut() {
+                Some(guardrail) => {
+                    let obs = phase3_ctm_channels_from_assessment(
+                        a,
+                        gate.llr_pad,
+                        gate.observed_pad_mask,
+                    );
+                    let (merged, alert) = guardrail.observe_session(obs);
+                    (Some(merged), alert)
+                }
+                None => (None, false),
             }
-            None => (None, false),
+        } else {
+            (None, false)
         };
 
         let telemetry = Phase3ShadowTelemetry {
@@ -9952,10 +9997,10 @@ impl Engine {
             gate_decision: gate.decision,
             pad_coverage_ok: gate.coverage_ok,
             pad_runtime_anomaly: gate.runtime_anomaly,
-            ri_id_log_e: self.phase3_shadow_state.ri_id_log_e(),
-            ui_pad_log_e: self.phase3_shadow_state.ui_pad_log_e(),
-            avg_bounded_pad_log_e: self.phase3_shadow_state.avg_bounded_pad_log_e(),
-            spoof_early_deny_vote: self.phase3_shadow_state.spoof_early_deny_vote(),
+            ri_id_log_e: seq_snapshot.ri_id_log_e,
+            ui_pad_log_e: seq_snapshot.ui_pad_log_e,
+            avg_bounded_pad_log_e: seq_snapshot.avg_bounded_pad_log_e,
+            spoof_early_deny_vote: seq_snapshot.spoof_early_deny_vote,
             ctm_merged_log_e,
             ctm_alert,
         };
@@ -9970,6 +10015,7 @@ impl Engine {
     /// Both credential and enrollment admission must wait for that decision.
     /// A break in usable evidence invalidates the partial presentation window.
     fn qualify_rgb_pad_evidence(&mut self, a: &mut Assessment) {
+        a.phase3_seq_snapshot = None;
         match a.rgb_pad {
             PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Live => {
                 if self.phase3_shadow_eligible() {
@@ -9978,6 +10024,13 @@ impl Engine {
                 if self.vit_scores.len() < VIT_PAD_VOTE_N {
                     a.rgb_pad = PadEvidence::Pending;
                 }
+            }
+            PadEvidence::Score(p) if p.is_finite() && a.verdict == Verdict::Spoof => {
+                if self.phase3_shadow_eligible() {
+                    self.phase3_shadow_state.observe_pad_spoof_vote(p);
+                    a.phase3_seq_snapshot = Some(self.phase3_shadow_state.snapshot());
+                }
+                self.clear_pad_vote_state();
             }
             _ => {
                 self.clear_pad_vote_state();
@@ -10895,6 +10948,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         Ok(DeferredAssessment {
@@ -12404,6 +12458,7 @@ impl Engine {
                     rgb_pre_norm: None,
                     ir_pre_norm: None,
                     phase3_telemetry: None,
+                    phase3_seq_snapshot: None,
                     phase4_telemetry: None,
                 }, identity: (None, None), ir_washout_roi: None, ir_proactive_roi: None, phase2_inputs: None });
             }
@@ -12968,6 +13023,7 @@ impl Engine {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         if split_pair {
@@ -15647,6 +15703,12 @@ impl Engine {
         // RGB recognition across all profiles' scans.
         if let Some(probe) = a.embedding {
             if a.verdict != Verdict::Live {
+                if a.verdict == Verdict::Spoof
+                    && self.phase3_shadow_eligible()
+                    && a.phase3_seq_snapshot.is_some()
+                {
+                    self.evaluate_phase3_shadow_with_ctm(enr, &mut a, false);
+                }
                 return Ok(Outcome::deny(
                     liveness_deny_kind(a.verdict, a.deny_cause),
                     format!("liveness {:?}: {}", a.verdict, a.reason),
@@ -23928,6 +23990,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         (enr, a)
@@ -27868,6 +27931,7 @@ mod engine_tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         let facts = AttemptFacts::from_assessment(&a);
@@ -27941,6 +28005,7 @@ mod engine_tests {
                 rgb_pre_norm: None,
                 ir_pre_norm: None,
                 phase3_telemetry: None,
+                phase3_seq_snapshot: None,
                 phase4_telemetry: None,
             };
             auth_attempt_situation(kind, &AttemptFacts::from_assessment(&assessment))
@@ -36668,6 +36733,155 @@ mod engine_tests {
         assert!(
             !lit_clean_tel.pad_coverage_ok,
             "lit paired frame without physical cues must enforce secure_rgb_ir() two-family quorum"
+        );
+
+        // 4. End-to-end RGB settlement + qualify_rgb_pad_evidence + auth refusal
+        //    must snapshot the decisive early-spoof vote before clearing vote state,
+        //    expose spoof_early_deny_vote on last_phase3_telemetry(), and never advance CTM.
+        let pool: Vec<f64> = (0..500).map(|i| (i as f64) / 500.0).collect();
+        let guardrail = irlume_core::conformal::ParallelDriftGuardrail::new(
+            [pool.clone(), pool.clone(), pool.clone(), pool],
+            0.01,
+            0.05,
+        )
+        .expect("valid CTM guardrail");
+        let saved_drift = engine.phase3_drift_guardrail.replace(guardrail);
+        struct RestoreDrift<'a> {
+            engine: &'a mut Engine,
+            saved: Option<irlume_core::conformal::ParallelDriftGuardrail>,
+        }
+        impl Drop for RestoreDrift<'_> {
+            fn drop(&mut self) {
+                self.engine.phase3_drift_guardrail = self.saved.take();
+            }
+        }
+        let drift_guard = RestoreDrift {
+            engine,
+            saved: saved_drift,
+        };
+        let engine = &mut *drift_guard.engine;
+
+        struct RestorePhase3PadEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestorePhase3PadEnv {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE3_PAD", v),
+                    None => std::env::remove_var("IRLUME_PHASE3_PAD"),
+                }
+            }
+        }
+        let _pad_env = RestorePhase3PadEnv {
+            prev: std::env::var_os("IRLUME_PHASE3_PAD"),
+        };
+
+        let run_settled_sequence = |engine: &mut Engine,
+                                    scores: &[f32]|
+         -> (usize, Outcome, Option<Phase3ShadowTelemetry>) {
+            engine.clear_pad_vote_state();
+            engine.last_phase3_telemetry = None;
+            let mut last_out = None;
+            let mut ran = 0usize;
+            for &score in scores {
+                ran += 1;
+                let (_, mut a) = pad_matching_fixture(score, false);
+                a.ir_embedding = a.embedding.map(|e| e.to_vec());
+                a.ir_pad = PadEvidence::Score(0.05);
+                a.signals.ir_ceiling_known = true;
+                a.signals.ir_saturated_frac = Some(0.0);
+                (a.verdict, a.reason, a.deny_cause) = engine.settle_rgb_pad_with_ir_status(
+                    a.verdict,
+                    a.reason,
+                    a.deny_cause,
+                    a.rgb_pad,
+                    true,
+                );
+                engine.qualify_rgb_pad_evidence(&mut a);
+                let out = engine
+                    .authenticate_qualified_assessment_inner(
+                        &enr,
+                        AuthenticationPurpose::Verify,
+                        Some("login"),
+                        a,
+                        &(),
+                    )
+                    .expect("settled auth");
+                let terminal = out.kind != OutcomeKind::RgbPadPending;
+                last_out = Some(out);
+                if terminal {
+                    break;
+                }
+            }
+            (
+                ran,
+                last_out.expect("at least one vote"),
+                engine.last_phase3_telemetry().copied(),
+            )
+        };
+
+        // Default ON: Vote-3 early spoof records spoof_early_deny_vote == Some(3),
+        // clears vote/shadow state unconditionally, and leaves CTM untouched.
+        std::env::remove_var("IRLUME_PHASE3_PAD");
+        let (ran3, out3, tel3) = run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran3, 3, "early spoof must halt at vote 3");
+        assert_eq!(out3.kind, OutcomeKind::Spoof);
+        assert!(engine.vit_scores.is_empty());
+        assert_eq!(engine.phase3_shadow_state.frames_seen(), 0);
+        assert_eq!(engine.phase3_shadow_state.spoof_early_deny_vote(), None);
+        let tel3 = tel3.expect("early-spoof shadow telemetry must be snapshotted");
+        assert_eq!(tel3.spoof_early_deny_vote, Some(3));
+        assert!(tel3.ui_pad_log_e.is_finite());
+        assert!(tel3.avg_bounded_pad_log_e.is_finite());
+        assert!(tel3.fused_pad_llr.is_finite());
+        assert_eq!(tel3.ctm_merged_log_e, None);
+        assert!(!tel3.ctm_alert);
+        for (idx, ch) in engine
+            .phase3_drift_guardrail
+            .as_ref()
+            .expect("guardrail attached")
+            .channels()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                ch.sessions_seen(),
+                0,
+                "spoof refusal must never advance CTM channel {idx}"
+            );
+        }
+
+        // Default ON: Vote-4 early spoof records spoof_early_deny_vote == Some(4).
+        let (ran4, out4, tel4) = run_settled_sequence(engine, &[0.80, 0.20, 0.80, 0.80, 0.10]);
+        assert_eq!(ran4, 4, "early spoof must halt at vote 4");
+        assert_eq!(out4.kind, OutcomeKind::Spoof);
+        assert_eq!(
+            tel4.expect("vote-4 early-spoof shadow telemetry")
+                .spoof_early_deny_vote,
+            Some(4)
+        );
+
+        // Rollback IRLUME_PHASE3_PAD=0: halts at Vote 5 and still preserves Some(3).
+        std::env::set_var("IRLUME_PHASE3_PAD", "0");
+        let (ran5, out5, tel5) = run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran5, 5, "rollback must wait for all 5 votes");
+        assert_eq!(out5.kind, OutcomeKind::Spoof);
+        assert_eq!(
+            tel5.expect("rollback vote-5 spoof shadow telemetry")
+                .spoof_early_deny_vote,
+            Some(3)
+        );
+
+        // Shadow telemetry OFF: no snapshot populated, identical Spoof outcome.
+        std::env::remove_var("IRLUME_PHASE3_PAD");
+        std::env::remove_var("IRLUME_PHASE3_SHADOW_TELEMETRY");
+        let (ran_off, out_off, tel_off) =
+            run_settled_sequence(engine, &[0.80, 0.80, 0.80, 0.10, 0.10]);
+        assert_eq!(ran_off, 3);
+        assert_eq!(out_off.kind, OutcomeKind::Spoof);
+        assert!(
+            tel_off.is_none(),
+            "shadow telemetry must remain None when IRLUME_PHASE3_SHADOW_TELEMETRY is unset"
         );
     }
 }

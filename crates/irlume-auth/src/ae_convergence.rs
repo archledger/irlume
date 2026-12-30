@@ -384,6 +384,7 @@ mod tests {
             rgb_pre_norm: None,
             ir_pre_norm: None,
             phase3_telemetry: None,
+            phase3_seq_snapshot: None,
             phase4_telemetry: None,
         };
         assert_eq!(

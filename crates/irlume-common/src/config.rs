@@ -2008,6 +2008,22 @@ pub fn phase4_shadow_telemetry_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether Phase 5 Tier-2 active optical challenges (`C_LR`, `SpecDiff`,
+/// opportunistic PLR) are explicitly opted in (ADR-0053).
+///
+/// Default OFF per WCAG 2.2 SC 2.3.1 photosensitive safety; enabled only when
+/// `IRLUME_PHASE5_TIER2` is explicitly [`truthy`] (`1`, `true`, `yes`, `on`,
+/// ASCII case-insensitive). Read through [`crate::client::secure_env`] so
+/// setuid/PAM callers cannot spoof policy, and unset, empty, unrecognized, or
+/// non-UTF-8 values fail closed to `false`.
+#[must_use]
+pub fn tier2_challenge_enabled() -> bool {
+    crate::client::secure_env("IRLUME_PHASE5_TIER2")
+        .and_then(|v| v.into_string().ok())
+        .map(|v| truthy(&v))
+        .unwrap_or(false)
+}
+
 /// Observed state of a strict boolean security-policy key in `settings.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrictBoolFile {
@@ -4654,6 +4670,54 @@ mod split_conf_tests {
             assert!(
                 !super::phase4_shadow_telemetry_enabled(),
                 "non-UTF-8 IRLUME_PHASE4_SHADOW_TELEMETRY must fail closed to disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn tier2_challenge_opt_in_valve_defaults_off_and_enables_only_on_truthy() {
+        let _g = crate::testenv::lock();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE5_TIER2", v),
+                    None => std::env::remove_var("IRLUME_PHASE5_TIER2"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("IRLUME_PHASE5_TIER2"));
+
+        std::env::remove_var("IRLUME_PHASE5_TIER2");
+        assert!(
+            !super::tier2_challenge_enabled(),
+            "unset IRLUME_PHASE5_TIER2 must default OFF"
+        );
+
+        for val in ["1", "true", "TRUE", " yes ", "on", "On"] {
+            std::env::set_var("IRLUME_PHASE5_TIER2", val);
+            assert!(
+                super::tier2_challenge_enabled(),
+                "truthy {val:?} must enable tier2 challenge opt-in"
+            );
+        }
+
+        for val in ["", "   ", "0", "false", "no", "off", "unknown", "2"] {
+            std::env::set_var("IRLUME_PHASE5_TIER2", val);
+            assert!(
+                !super::tier2_challenge_enabled(),
+                "non-truthy {val:?} must keep tier2 challenge disabled"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::env::set_var("IRLUME_PHASE5_TIER2", &non_utf8);
+            assert!(
+                !super::tier2_challenge_enabled(),
+                "non-UTF-8 IRLUME_PHASE5_TIER2 must fail closed to disabled"
             );
         }
     }

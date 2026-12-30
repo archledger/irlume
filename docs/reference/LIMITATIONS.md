@@ -14,6 +14,7 @@ What irlume does not do, and the measurements behind each limit. The short summa
 | Split USB / YUYV IR / NV12 | NV12 and MJPG IR refused; split USB & YUYV IR require explicit gates | Authorize split pair (`ADR-0032`) and meet `ADR-0031` burst/access rules |
 | Borderline IR rate (N930W) | Measured `3443:c803` streams `14.73` to `14.79 fps` vs `14.55 fps` floor | Dips refuse safely to password (`delivered rate below floor`) |
 | Certification & trust boundary | Self-tested against ISO/IEC 30107-3 (no iBeta); root on a live host is trusted | Use full-disk encryption (unlocked by a passphrase or PIN) plus pcrlock covering PCR 4 for offline disk protection |
+| Tier-2 screen-flash & NIR PLR | Not activated: `irlumed` is headless, no real display-lit RGB or visible-step human PLR captures exist, and ambient light degrades screen-flash SNR ([ADR-0053](../architecture/adr/0053-phase5-tier2-remediation-v4l2-lock-and-hardware-prerequisites.md)) | Default-OFF (`IRLUME_PHASE5_TIER2`); zero-flash Track 2.2 near-field NIR photometry (`ADR-0050`) remains active |
 
 ## No startup camera open (conditional requalification)
 

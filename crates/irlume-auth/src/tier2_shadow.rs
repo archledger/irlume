@@ -18,6 +18,7 @@ use irlume_core::tier2_challenge::{
     PlrSample, PlrTraceAnalyzer, PlrTraceConfig, SafetyRejection, SplitPolarity, StimulusPhase,
     StimulusTimingConfig, Tier2AbortReason, Tier2AbstainReason, Tier2ChallengeMode,
     Tier2CombinedDecision, Tier2SafetyPolicy, Tier2SpoofReason, Tier2StimulusScheduler,
+    PLR_PEAK_MAX_MS,
 };
 use irlume_vision::align::{Grey8View, RgbView};
 use irlume_vision::pnp::Pose3D;
@@ -370,18 +371,28 @@ fn timeline_aborted_telemetry(
 }
 
 /// Resolve the white-flash light onset timestamp in milliseconds for NIR PLR analysis.
-fn resolve_plr_onset_ms(seq: &Tier2ChallengeSequence<'_>) -> Option<u64> {
-    if let Some(onset) = seq.plr_onset_ms {
-        return Some(onset);
+///
+/// Only `OpportunisticPlrStep` (or an explicit `plr_onset_ms` whose steady hold
+/// spans at least `PLR_PEAK_MAX_MS`) yields an onset timestamp; shorter
+/// `SpecDiffWhite` and `UnifiedClrAndSpecDiff` holds cannot observe a real PLR peak.
+fn resolve_plr_onset_ms(
+    seq: &Tier2ChallengeSequence<'_>,
+    timing: StimulusTimingConfig,
+) -> Option<u64> {
+    if seq.mode == Tier2ChallengeMode::OpportunisticPlrStep {
+        return Some(
+            seq.plr_onset_ms
+                .unwrap_or_else(|| seq.run_start_ms.saturating_add(seq.baseline_pre_ms)),
+        );
     }
-    match seq.mode {
-        Tier2ChallengeMode::SpecDiffWhite
-        | Tier2ChallengeMode::UnifiedClrAndSpecDiff
-        | Tier2ChallengeMode::OpportunisticPlrStep => {
-            Some(seq.run_start_ms.saturating_add(seq.baseline_pre_ms))
+    if seq.mode != Tier2ChallengeMode::SplitScreenClr {
+        if let Some(onset) = seq.plr_onset_ms {
+            if timing.settle_ms.saturating_add(timing.hold_steady_ms) >= PLR_PEAK_MAX_MS {
+                return Some(onset);
+            }
         }
-        Tier2ChallengeMode::SplitScreenClr => None,
     }
+    None
 }
 
 /// Internal summary of optional NIR PLR evaluation.
@@ -395,7 +406,11 @@ struct PlrEvalSummary {
 
 /// Evaluate optional 850 nm NIR frames through [`validate_iris_geometry`],
 /// [`measure_nir_pupil_dark_flux`], and [`PlrTraceAnalyzer`].
-fn evaluate_plr_trace(seq: &Tier2ChallengeSequence<'_>, config: &PlrTraceConfig) -> PlrEvalSummary {
+fn evaluate_plr_trace(
+    seq: &Tier2ChallengeSequence<'_>,
+    config: &PlrTraceConfig,
+    timing: StimulusTimingConfig,
+) -> PlrEvalSummary {
     let default_summary = PlrEvalSummary {
         outcome: PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples),
         clean_samples: 0,
@@ -406,7 +421,7 @@ fn evaluate_plr_trace(seq: &Tier2ChallengeSequence<'_>, config: &PlrTraceConfig)
     if seq.plr_nir_frames.is_empty() {
         return default_summary;
     }
-    let Some(onset_ms) = resolve_plr_onset_ms(seq) else {
+    let Some(onset_ms) = resolve_plr_onset_ms(seq, timing) else {
         return default_summary;
     };
     let Some(analyzer) = PlrTraceAnalyzer::new(*config) else {
@@ -651,6 +666,32 @@ pub fn evaluate_tier2_sequence_with_scheduler(
         }
         Tier2ChallengeMode::OpportunisticPlrStep => {
             if seq.rgb_frames.is_empty() {
+                let mut nir_gap_exceeded = false;
+                for pair in seq.plr_nir_frames.windows(2) {
+                    if pair[1].timestamp_ms <= pair[0].timestamp_ms {
+                        if is_scheduler_active(scheduler.phase()) {
+                            scheduler.abort(close_ts, Tier2AbortReason::NonMonotonicTimestamp);
+                        }
+                        break;
+                    }
+                    if pair[1].timestamp_ms - pair[0].timestamp_ms
+                        > scheduler.timing().max_frame_gap_ms
+                    {
+                        nir_gap_exceeded = true;
+                        break;
+                    }
+                }
+                if nir_gap_exceeded {
+                    if is_scheduler_active(scheduler.phase()) {
+                        scheduler.abort(close_ts, Tier2AbortReason::FrameDropoutTimeout);
+                    }
+                    return timeline_aborted_telemetry(
+                        seq.mode,
+                        effective_polarity,
+                        Tier2AbortReason::FrameDropoutTimeout,
+                        rolling_shutter_tears_rejected,
+                    );
+                }
                 !seq.plr_nir_frames.is_empty()
             } else {
                 white_frames.len() >= MIN_STEADY_HOLD_FRAMES
@@ -672,8 +713,9 @@ pub fn evaluate_tier2_sequence_with_scheduler(
 
     // Close out an in-flight scheduler if the caller stopped feeding RGB frames
     // before the trailing Complete boundary so cooldown and flash/exposure caps
-    // remain strictly enforced across consecutive runs.
-    if is_scheduler_active(scheduler.phase()) {
+    // remain strictly enforced across consecutive runs. Runs already in
+    // RampDown or BaselinePost finish cleanly via complete_early.
+    if is_scheduler_active(scheduler.phase()) && !scheduler.complete_early(close_ts) {
         scheduler.abort(close_ts, Tier2AbortReason::CallerAborted);
     }
 
@@ -771,7 +813,7 @@ pub fn evaluate_tier2_sequence_with_scheduler(
         }
     }
 
-    let plr_summary = evaluate_plr_trace(seq, &config.plr);
+    let plr_summary = evaluate_plr_trace(seq, &config.plr, scheduler.timing());
     let decision = combine_tier2_evidence(clr_verdict, specdiff_verdict, plr_summary.outcome);
 
     Tier2EvaluationTelemetry {
@@ -1559,7 +1601,8 @@ mod tests {
             })
             .collect();
 
-        // 1. Matching PosXFirst -> LiveConsistent + PLR corroborated.
+        // 1. Matching PosXFirst -> LiveConsistent; default UnifiedClrAndSpecDiff hold (185 ms)
+        //    is too short to fabricate PLR corroboration even when plr_onset_ms is provided.
         let rgb_pos = build_unified_rgb_timeline(&fx, run_start, b0, true, None);
         let seq_pos = Tier2ChallengeSequence {
             mode: Tier2ChallengeMode::UnifiedClrAndSpecDiff,
@@ -1582,9 +1625,9 @@ mod tests {
         );
         assert_eq!(
             tel_pos.decision.plr_outcome,
-            PlrOutcome::LiveReflexConsistent
+            PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples)
         );
-        assert!(tel_pos.decision.plr_corroborated);
+        assert!(!tel_pos.decision.plr_corroborated);
         assert_eq!(tel_pos.rolling_shutter_tears_rejected, 0);
         assert_eq!(
             tel_pos.specdiff_corneal_left,
@@ -1602,12 +1645,12 @@ mod tests {
         assert!(tel_pos.clr_snr.is_some());
         assert!(tel_pos.specdiff_r_flash.is_some());
         assert!(tel_pos.specdiff_diffuse_corr.is_some());
-        assert!(tel_pos.plr_clean_samples >= 5);
-        assert!(tel_pos.plr_peak_drop_min.is_some());
-        assert!(tel_pos.plr_bilateral_corr.is_some());
-        assert!(tel_pos.plr_baseline_pupil_px.is_some());
+        assert_eq!(tel_pos.plr_clean_samples, 0);
+        assert!(tel_pos.plr_peak_drop_min.is_none());
+        assert!(tel_pos.plr_bilateral_corr.is_none());
+        assert!(tel_pos.plr_baseline_pupil_px.is_none());
 
-        // 2. Matching NegXFirst -> LiveConsistent + PLR corroborated.
+        // 2. Matching NegXFirst -> LiveConsistent; short UnifiedClrAndSpecDiff never derives PLR.
         let rgb_neg = build_unified_rgb_timeline(&fx, run_start, b0, false, None);
         let seq_neg = Tier2ChallengeSequence {
             mode: Tier2ChallengeMode::UnifiedClrAndSpecDiff,
@@ -1616,7 +1659,7 @@ mod tests {
             baseline_pre_ms: b0,
             ambient_lux_estimate: Some(60.0),
             rgb_frames: &rgb_neg,
-            plr_onset_ms: None, // auto-derived from run_start + baseline_pre_ms
+            plr_onset_ms: None,
             plr_nir_frames: &nir_frames,
         };
         let tel_neg = evaluate_tier2_sequence(&seq_neg, &cfg);
@@ -1627,7 +1670,11 @@ mod tests {
             tel_neg.decision.specdiff_verdict,
             CueVerdict::LiveConsistent
         );
-        assert!(tel_neg.decision.plr_corroborated);
+        assert_eq!(
+            tel_neg.decision.plr_outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples)
+        );
+        assert!(!tel_neg.decision.plr_corroborated);
 
         // 3. Single-order video replay: PosXFirst frames under issued NegXFirst polarity
         //    invert C_LR into PlanarOrCylinderClr spoof.
@@ -2926,5 +2973,116 @@ mod tests {
                 "UnifiedClrAndSpecDiff 30fps offset={start_offset}: {rep_uni:?}"
             );
         }
+    }
+
+    #[test]
+    fn phase5b_nir_gap_complete_early_and_long_hold_plr_onset_gating() {
+        let fx = build_live_3d_rgb_buffers();
+        let cfg = enabled_config();
+        let run_start = 5_000u64;
+        let b0 = 100u64;
+        let onset = run_start + b0;
+
+        // 1. NIR-only OpportunisticPlrStep with pairwise frame gap > max_frame_gap_ms aborts.
+        let nir_raw = build_live_plr_nir_buffers(fx.width, fx.height, &fx.landmarks, onset);
+        let mut nir_gap: Vec<Tier2NirFrame<'_>> = nir_raw
+            .iter()
+            .map(|(ts, buf)| Tier2NirFrame {
+                timestamp_ms: *ts,
+                view: Grey8View {
+                    data: buf,
+                    width: fx.width,
+                    height: fx.height,
+                },
+                landmarks: &fx.landmarks,
+            })
+            .collect();
+        let gap_limit =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::OpportunisticPlrStep)
+                .max_frame_gap_ms;
+        let prev_ts = nir_gap[nir_gap.len() - 2].timestamp_ms;
+        if let Some(last) = nir_gap.last_mut() {
+            last.timestamp_ms = prev_ts.saturating_add(gap_limit + 1);
+        }
+        let seq_nir_gap = Tier2ChallengeSequence {
+            mode: Tier2ChallengeMode::OpportunisticPlrStep,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: Some(50.0),
+            rgb_frames: &[],
+            plr_onset_ms: Some(onset),
+            plr_nir_frames: &nir_gap,
+        };
+        let mut sched_gap = Tier2StimulusScheduler::new(
+            cfg.policy,
+            Tier2ChallengeMode::OpportunisticPlrStep,
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::OpportunisticPlrStep),
+        )
+        .expect("valid plr scheduler");
+        let tel_gap = evaluate_tier2_sequence_with_scheduler(&seq_nir_gap, &mut sched_gap, &cfg);
+        assert_eq!(
+            tel_gap.decision.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::TimelineAborted(
+                Tier2AbortReason::FrameDropoutTimeout
+            ))
+        );
+        assert_eq!(
+            sched_gap.phase(),
+            StimulusPhase::Aborted(Tier2AbortReason::FrameDropoutTimeout)
+        );
+
+        // 2. Stopping RGB capture during BaselinePost completes cleanly via complete_early.
+        let mode_sd = Tier2ChallengeMode::SpecDiffWhite;
+        let timing_sd = StimulusTimingConfig::default_for_mode(mode_sd);
+        let mut sd_frames = Vec::new();
+        push_rgb(&mut sd_frames, &fx, run_start, &fx.base_rgb);
+        push_rgb(&mut sd_frames, &fx, run_start + 33, &fx.base_rgb);
+        push_rgb(&mut sd_frames, &fx, run_start + b0 + 165, &fx.white_rgb);
+        push_rgb(&mut sd_frames, &fx, run_start + b0 + 200, &fx.white_rgb);
+        // Advance into BaselinePost (b0 + r + h + r + 5 = 100 + 40 + 185 + 40 + 5 = 370).
+        push_rgb(&mut sd_frames, &fx, run_start + b0 + 270, &fx.base_rgb);
+        let seq_sd_post = Tier2ChallengeSequence {
+            mode: mode_sd,
+            polarity: SplitPolarity::PosXFirst,
+            run_start_ms: run_start,
+            baseline_pre_ms: b0,
+            ambient_lux_estimate: None,
+            rgb_frames: &sd_frames,
+            plr_onset_ms: None,
+            plr_nir_frames: &[],
+        };
+        let mut sched_sd =
+            Tier2StimulusScheduler::new(cfg.policy, mode_sd, timing_sd).expect("valid sd sched");
+        let tel_sd = evaluate_tier2_sequence_with_scheduler(&seq_sd_post, &mut sched_sd, &cfg);
+        assert_eq!(tel_sd.decision.verdict, Tier2Verdict::LiveConsistent);
+        assert_eq!(sched_sd.phase(), StimulusPhase::Complete);
+
+        // 3. resolve_plr_onset_ms accepts explicit onset when hold spans >= PLR_PEAK_MAX_MS,
+        // and rejects short default SpecDiffWhite / UnifiedClrAndSpecDiff holds.
+        let nir_full: Vec<Tier2NirFrame<'_>> = nir_raw
+            .iter()
+            .map(|(ts, buf)| Tier2NirFrame {
+                timestamp_ms: *ts,
+                view: Grey8View {
+                    data: buf,
+                    width: fx.width,
+                    height: fx.height,
+                },
+                landmarks: &fx.landmarks,
+            })
+            .collect();
+        let seq_sd_short = Tier2ChallengeSequence {
+            plr_onset_ms: Some(onset),
+            plr_nir_frames: &nir_full,
+            ..seq_sd_post
+        };
+        assert_eq!(resolve_plr_onset_ms(&seq_sd_short, timing_sd), None);
+        let mut long_timing = timing_sd;
+        long_timing.hold_steady_ms = PLR_PEAK_MAX_MS;
+        assert_eq!(
+            resolve_plr_onset_ms(&seq_sd_short, long_timing),
+            Some(onset)
+        );
     }
 }

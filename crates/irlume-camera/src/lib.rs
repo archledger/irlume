@@ -1284,6 +1284,8 @@ pub const V4L2_CID_RED_BALANCE: u32 = 0x0098_090e;
 /// `V4L2_CID_BLUE_BALANCE`: manual blue-channel companion of component
 /// `V4L2_CID_AUTO_WHITE_BALANCE`.
 pub const V4L2_CID_BLUE_BALANCE: u32 = 0x0098_090f;
+/// `V4L2_CID_GAIN`: UVC Processing Unit analog/digital gain control.
+pub const V4L2_CID_GAIN: u32 = 0x0098_0913;
 
 const V4L2_EXPOSURE_AUTO_VAL: i64 = 0;
 const V4L2_EXPOSURE_MANUAL_VAL: i64 = 1;
@@ -3152,6 +3154,609 @@ impl Drop for IrZoomRestore<'_> {
                 self.cam.dev.set_control(v4l::control::Control {
                     id: V4L2_CID_ZOOM_ABSOLUTE,
                     value: v4l::control::Value::Integer(put_back),
+                })
+            },
+        );
+    }
+}
+
+/// Requested opt-in manual AE/AWB/gain lock settings for controlled
+/// active-optics qualification (ADR-0053).
+///
+/// Never applied by default `open_rgb`, `open_ir`, or PAM capture paths.
+/// `V4L2_CID_AUTOGAIN` locking is intentionally deferred to future hardware
+/// qualification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManualLockTarget {
+    /// Optional target `V4L2_CID_EXPOSURE_ABSOLUTE` value applied after
+    /// switching `V4L2_CID_EXPOSURE_AUTO` to manual (`1`).
+    pub exposure_absolute: Option<i64>,
+    /// Optional target `V4L2_CID_GAIN` value.
+    pub gain: Option<i64>,
+    /// Whether to switch `V4L2_CID_AUTO_WHITE_BALANCE` to `false`.
+    pub lock_white_balance: bool,
+    /// Whether to disable `V4L2_CID_EXPOSURE_AUTO_PRIORITY` (`false`).
+    pub disable_exposure_auto_priority: bool,
+}
+
+/// Summary of manual controls confirmed on read-back when acquiring a
+/// [`ManualCaptureLockGuard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManualLockReport {
+    /// Whether `V4L2_CID_EXPOSURE_AUTO` was confirmed in manual mode (`1`).
+    pub exposure_locked: bool,
+    /// Confirmed `V4L2_CID_EXPOSURE_ABSOLUTE` value applied, if any.
+    pub exposure_applied: Option<i64>,
+    /// Confirmed `V4L2_CID_GAIN` value applied, if any.
+    pub gain_applied: Option<i64>,
+    /// Whether `V4L2_CID_AUTO_WHITE_BALANCE` was confirmed `false`.
+    pub wb_locked: bool,
+    /// Whether `V4L2_CID_EXPOSURE_AUTO_PRIORITY` was confirmed `false`.
+    pub auto_priority_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManualIntChange {
+    id: u32,
+    applied: i64,
+    displaced: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ManualCaptureLockState {
+    auto_priority: Option<(bool, bool)>,
+    exposure_auto: Option<(i64, i64)>,
+    wb_auto: Option<(bool, bool)>,
+    companions: Vec<ManualIntChange>,
+}
+
+/// Pure lock decision for `V4L2_CID_EXPOSURE_AUTO -> MANUAL (1)`.
+///
+/// Returns `Some(displaced)` only when the control is an active, writable menu
+/// advertising manual mode (`1`) and its current value is not already manual.
+fn manual_exposure_lock_decision(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    mut menu_supported: impl FnMut(u32) -> bool,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<i64> {
+    use v4l::v4l_sys as raw;
+
+    let writable = query.id == V4L2_CID_EXPOSURE_AUTO
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0
+        && (query.minimum..=query.maximum).contains(&V4L2_EXPOSURE_MANUAL_VAL)
+        && u32::try_from(V4L2_EXPOSURE_MANUAL_VAL).is_ok_and(&mut menu_supported);
+    if !writable {
+        return None;
+    }
+    match read.ok()?.value {
+        v4l::control::Value::Integer(now) if now != V4L2_EXPOSURE_MANUAL_VAL => Some(now),
+        _ => None,
+    }
+}
+
+/// Pure write decision for a writable integer companion control (`exposure` or
+/// `gain`). Clamps `requested` into `[minimum, maximum]`, aligns downward to
+/// `step` when `step > 1`, and returns `Some((displaced, target))` when a
+/// change is needed.
+fn manual_integer_write_decision(
+    id: u32,
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    read: std::io::Result<v4l::control::Control>,
+    requested: i64,
+) -> Option<(i64, i64)> {
+    if !manual_control_writable(id, query) || query.minimum > query.maximum {
+        return None;
+    }
+    let clamped = requested.clamp(query.minimum, query.maximum);
+    let target = if query.step > 1 {
+        let offset = clamped.abs_diff(query.minimum);
+        let aligned = (offset / query.step).saturating_mul(query.step);
+        query.minimum.checked_add(i64::try_from(aligned).ok()?)?
+    } else {
+        clamped
+    };
+    match read.ok()?.value {
+        v4l::control::Value::Integer(now) if now != target => Some((now, target)),
+        _ => None,
+    }
+}
+
+/// Pure lock decision for `V4L2_CID_AUTO_WHITE_BALANCE -> false`.
+///
+/// Returns `Some(true)` only when the control is an active, writable boolean
+/// currently reporting `Boolean(true)`.
+fn manual_wb_lock_decision(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<bool> {
+    use v4l::v4l_sys as raw;
+
+    let writable = query.id == V4L2_CID_AUTO_WHITE_BALANCE
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0
+        && query.minimum <= 0
+        && query.maximum >= 1;
+    if !writable {
+        return None;
+    }
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Pure non-clobbering restore decision for integer controls: returns
+/// `Some(displaced)` only when read-back confirms `now == applied` (`still_ours`).
+fn manual_control_restore_decision(
+    applied: i64,
+    displaced: i64,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<i64> {
+    match read.ok()?.value {
+        v4l::control::Value::Integer(now) if now == applied => Some(displaced),
+        _ => None,
+    }
+}
+
+/// Pure non-clobbering restore decision for boolean controls: returns
+/// `Some(displaced)` only when read-back confirms `now == applied` (`still_ours`).
+fn manual_bool_restore_decision(
+    applied: bool,
+    displaced: bool,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<bool> {
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(now) if now == applied => Some(displaced),
+        _ => None,
+    }
+}
+
+/// Acquire manual AE/AWB/gain lock with `V4L2_CTRL_FLAG_INACTIVE` sequencing:
+/// switch mode controls (`EXPOSURE_AUTO -> MANUAL`, `AUTO_WHITE_BALANCE -> false`)
+/// BEFORE re-querying or writing companion integer controls.
+fn acquire_manual_capture_lock_with(
+    target_ctx: ControlRestoreTarget<'_>,
+    lock: ManualLockTarget,
+    mut query_ctrl: impl FnMut(u32) -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    mut menu_supported: impl FnMut(u32, u32) -> bool,
+    mut read_ctrl: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+    mut write_int: impl FnMut(u32, i64) -> std::io::Result<i64>,
+    mut write_bool: impl FnMut(u32, bool) -> std::io::Result<()>,
+) -> std::io::Result<(ManualCaptureLockState, ManualLockReport)> {
+    let ControlRestoreTarget {
+        lease, endpoint, ..
+    } = target_ctx;
+    lease
+        .require_endpoint(endpoint)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+
+    let mut state = ManualCaptureLockState::default();
+    let mut report = ManualLockReport::default();
+
+    // 1. Mode controls FIRST so companion controls drop V4L2_CTRL_FLAG_INACTIVE.
+    if lock.disable_exposure_auto_priority {
+        if let Ok(q) = query_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY) {
+            if exposure_auto_priority_capability_accepts_tuning(&q) {
+                match read_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY) {
+                    Ok(v4l::control::Control {
+                        value: v4l::control::Value::Boolean(false),
+                        ..
+                    }) => {
+                        report.auto_priority_disabled = true;
+                    }
+                    read => {
+                        if let Some(displaced) = exposure_auto_priority_write_decision(read) {
+                            if lease.require_endpoint(endpoint).is_ok()
+                                && write_bool(V4L2_CID_EXPOSURE_AUTO_PRIORITY, false).is_ok()
+                            {
+                                let confirmed = matches!(
+                                    read_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY)
+                                        .ok()
+                                        .map(|c| c.value),
+                                    Some(v4l::control::Value::Boolean(false))
+                                );
+                                if confirmed {
+                                    report.auto_priority_disabled = true;
+                                }
+                                state.auto_priority = Some((false, displaced));
+                                irlume_common::dlog!(
+                                    "{}: manual-lock exposure-auto-priority write accepted ({displaced} -> false, confirmed={confirmed})",
+                                    camera_text(endpoint)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if lock.exposure_absolute.is_some() {
+        let already_manual = matches!(
+            read_ctrl(V4L2_CID_EXPOSURE_AUTO).ok().map(|c| c.value),
+            Some(v4l::control::Value::Integer(V4L2_EXPOSURE_MANUAL_VAL))
+        );
+        if already_manual {
+            report.exposure_locked = true;
+        } else if let Ok(q) = query_ctrl(V4L2_CID_EXPOSURE_AUTO) {
+            let cur = read_ctrl(V4L2_CID_EXPOSURE_AUTO);
+            if let Some(displaced) = manual_exposure_lock_decision(
+                &q,
+                |idx| menu_supported(V4L2_CID_EXPOSURE_AUTO, idx),
+                cur,
+            ) {
+                if lease.require_endpoint(endpoint).is_ok() {
+                    match write_int(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_MANUAL_VAL) {
+                        Ok(applied) => {
+                            let confirmed = read_ctrl(V4L2_CID_EXPOSURE_AUTO).ok().and_then(|c| {
+                                match c.value {
+                                    v4l::control::Value::Integer(v) => Some(v),
+                                    _ => None,
+                                }
+                            });
+                            if confirmed == Some(V4L2_EXPOSURE_MANUAL_VAL) {
+                                report.exposure_locked = true;
+                                state.exposure_auto = Some((V4L2_EXPOSURE_MANUAL_VAL, displaced));
+                                irlume_common::dlog!(
+                                    "{}: manual-lock exposure-auto applied {displaced} -> {}",
+                                    camera_text(endpoint),
+                                    V4L2_EXPOSURE_MANUAL_VAL
+                                );
+                            } else if applied != displaced {
+                                state.exposure_auto = Some((applied, displaced));
+                                irlume_common::dlog!(
+                                    "{}: manual-lock exposure-auto unconfirmed (effective {applied}); retaining ownership",
+                                    camera_text(endpoint)
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            irlume_common::dlog!(
+                                "{}: manual-lock exposure-auto write {displaced} -> {} failed: {err}",
+                                camera_text(endpoint),
+                                V4L2_EXPOSURE_MANUAL_VAL
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if lock.lock_white_balance {
+        let already_off = matches!(
+            read_ctrl(V4L2_CID_AUTO_WHITE_BALANCE).ok().map(|c| c.value),
+            Some(v4l::control::Value::Boolean(false))
+        );
+        if already_off {
+            report.wb_locked = true;
+        } else if let Ok(q) = query_ctrl(V4L2_CID_AUTO_WHITE_BALANCE) {
+            let cur = read_ctrl(V4L2_CID_AUTO_WHITE_BALANCE);
+            if let Some(displaced) = manual_wb_lock_decision(&q, cur) {
+                if lease.require_endpoint(endpoint).is_ok()
+                    && write_bool(V4L2_CID_AUTO_WHITE_BALANCE, false).is_ok()
+                {
+                    let confirmed = matches!(
+                        read_ctrl(V4L2_CID_AUTO_WHITE_BALANCE).ok().map(|c| c.value),
+                        Some(v4l::control::Value::Boolean(false))
+                    );
+                    if confirmed {
+                        report.wb_locked = true;
+                    }
+                    state.wb_auto = Some((false, displaced));
+                    irlume_common::dlog!(
+                        "{}: manual-lock auto-white-balance write accepted ({displaced} -> false, confirmed={confirmed})",
+                        camera_text(endpoint)
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Re-query WB companion controls after AWB -> false cleared INACTIVE.
+    if report.wb_locked {
+        let mut wb_companions_writable = 0usize;
+        for id in [
+            V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+            V4L2_CID_RED_BALANCE,
+            V4L2_CID_BLUE_BALANCE,
+        ] {
+            if let Ok(q) = query_ctrl(id) {
+                if manual_control_writable(id, &q)
+                    && matches!(
+                        read_ctrl(id).ok().map(|c| c.value),
+                        Some(v4l::control::Value::Integer(_))
+                    )
+                {
+                    wb_companions_writable += 1;
+                }
+            }
+        }
+        irlume_common::dlog!(
+            "{}: manual-lock post-AWB-off companion re-query found {wb_companions_writable} writable WB controls",
+            camera_text(endpoint)
+        );
+    }
+
+    // 3. Re-query and apply integer companion targets after mode switches.
+    let mut apply_int_target = |id: u32, requested: i64| -> Option<i64> {
+        let q = query_ctrl(id).ok()?;
+        let (displaced, want) = manual_integer_write_decision(id, &q, read_ctrl(id), requested)?;
+        if lease.require_endpoint(endpoint).is_err() {
+            return None;
+        }
+        match write_int(id, want) {
+            Ok(applied) => {
+                let confirmed = read_ctrl(id).ok().and_then(|c| match c.value {
+                    v4l::control::Value::Integer(v) => Some(v),
+                    _ => None,
+                });
+                if confirmed == Some(applied) {
+                    if applied != displaced {
+                        state.companions.push(ManualIntChange {
+                            id,
+                            applied,
+                            displaced,
+                        });
+                    }
+                    irlume_common::dlog!(
+                        "{}: manual-lock control {id:#x} applied {displaced} -> {applied}",
+                        camera_text(endpoint)
+                    );
+                    Some(applied)
+                } else if applied != displaced {
+                    state.companions.push(ManualIntChange {
+                        id,
+                        applied,
+                        displaced,
+                    });
+                    irlume_common::dlog!(
+                        "{}: manual-lock control {id:#x} unconfirmed (effective {applied}); retaining ownership",
+                        camera_text(endpoint)
+                    );
+                    None
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                irlume_common::dlog!(
+                    "{}: manual-lock control {id:#x} write {displaced} -> {want} failed: {err}",
+                    camera_text(endpoint)
+                );
+                None
+            }
+        }
+    };
+
+    if report.exposure_locked {
+        if let Some(req_exp) = lock.exposure_absolute {
+            report.exposure_applied = apply_int_target(V4L2_CID_EXPOSURE_ABSOLUTE, req_exp);
+        }
+    }
+    if let Some(req_gain) = lock.gain {
+        report.gain_applied = apply_int_target(V4L2_CID_GAIN, req_gain);
+    }
+
+    Ok((state, report))
+}
+
+/// Restore manual AE/AWB/gain lock state strictly after producer quiescence
+/// (when a stream producer is attached), checking `lease.require_restore_fd`
+/// and `still_ours` equality on read-back before every write.
+///
+/// Order: companion integer controls (reverse order; skipping
+/// `V4L2_CID_EXPOSURE_ABSOLUTE` if `V4L2_CID_EXPOSURE_AUTO` already left manual
+/// mode) -> `V4L2_CID_EXPOSURE_AUTO` -> `V4L2_CID_EXPOSURE_AUTO_PRIORITY` ->
+/// `V4L2_CID_AUTO_WHITE_BALANCE`.
+fn restore_manual_capture_lock_with(
+    producer: Option<&capture_shutdown::Producer>,
+    target_ctx: ControlRestoreTarget<'_>,
+    state: &ManualCaptureLockState,
+    mut read_ctrl: impl FnMut(u32) -> std::io::Result<v4l::control::Control>,
+    mut write_int: impl FnMut(u32, i64) -> std::io::Result<()>,
+    mut write_bool: impl FnMut(u32, bool) -> std::io::Result<()>,
+) -> bool {
+    let ControlRestoreTarget {
+        lease,
+        endpoint,
+        fd,
+        label,
+    } = target_ctx;
+    if producer.is_some_and(|p| !p.is_quiescent()) {
+        irlume_common::jout_err!(
+            "irlume: {}: withholding {label} restore: capture producer is not quiescent",
+            camera_text(endpoint)
+        );
+        return false;
+    }
+
+    let mut all_ok = true;
+
+    let exposure_auto_still_ours = state.exposure_auto.is_none_or(|(applied, _)| {
+        matches!(
+            read_ctrl(V4L2_CID_EXPOSURE_AUTO).ok().map(|c| c.value),
+            Some(v4l::control::Value::Integer(now)) if now == applied
+        )
+    });
+
+    for change in state.companions.iter().rev() {
+        if change.id == V4L2_CID_EXPOSURE_ABSOLUTE && !exposure_auto_still_ours {
+            irlume_common::dlog!(
+                "{}: skipped {label} control {:#x} restore because exposure-auto changed externally",
+                camera_text(endpoint),
+                change.id
+            );
+            continue;
+        }
+        if let Some(put_back) =
+            manual_control_restore_decision(change.applied, change.displaced, read_ctrl(change.id))
+        {
+            if lease.require_restore_fd(endpoint, fd).is_err() {
+                irlume_common::dlog!(
+                    "{}: skipped {label} control {:#x} restore after lease invalidation",
+                    camera_text(endpoint),
+                    change.id
+                );
+                return false;
+            }
+            if write_int(change.id, put_back).is_err() {
+                all_ok = false;
+                irlume_common::dlog!(
+                    "{}: {label} control {:#x} restore write (-> {put_back}) failed",
+                    camera_text(endpoint),
+                    change.id
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: {label} control {:#x} restore write accepted ({} -> {put_back})",
+                    camera_text(endpoint),
+                    change.id,
+                    change.applied
+                );
+            }
+        }
+    }
+
+    if let Some((applied, displaced)) = state.exposure_auto {
+        if let Some(put_back) =
+            manual_control_restore_decision(applied, displaced, read_ctrl(V4L2_CID_EXPOSURE_AUTO))
+        {
+            if lease.require_restore_fd(endpoint, fd).is_err() {
+                irlume_common::dlog!(
+                    "{}: skipped {label} exposure-auto restore after lease invalidation",
+                    camera_text(endpoint)
+                );
+                return false;
+            }
+            if write_int(V4L2_CID_EXPOSURE_AUTO, put_back).is_err() {
+                all_ok = false;
+                irlume_common::dlog!(
+                    "{}: {label} exposure-auto restore write (-> {put_back}) failed",
+                    camera_text(endpoint)
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: {label} exposure-auto restore write accepted ({applied} -> {put_back})",
+                    camera_text(endpoint)
+                );
+            }
+        }
+    }
+
+    if let Some((applied, displaced)) = state.auto_priority {
+        if let Some(put_back) = manual_bool_restore_decision(
+            applied,
+            displaced,
+            read_ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY),
+        ) {
+            if lease.require_restore_fd(endpoint, fd).is_err() {
+                irlume_common::dlog!(
+                    "{}: skipped {label} exposure-auto-priority restore after lease invalidation",
+                    camera_text(endpoint)
+                );
+                return false;
+            }
+            if write_bool(V4L2_CID_EXPOSURE_AUTO_PRIORITY, put_back).is_err() {
+                all_ok = false;
+                irlume_common::dlog!(
+                    "{}: {label} exposure-auto-priority restore write (-> {put_back}) failed",
+                    camera_text(endpoint)
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: {label} exposure-auto-priority restore write accepted ({applied} -> {put_back})",
+                    camera_text(endpoint)
+                );
+            }
+        }
+    }
+
+    if let Some((applied, displaced)) = state.wb_auto {
+        if let Some(put_back) =
+            manual_bool_restore_decision(applied, displaced, read_ctrl(V4L2_CID_AUTO_WHITE_BALANCE))
+        {
+            if lease.require_restore_fd(endpoint, fd).is_err() {
+                irlume_common::dlog!(
+                    "{}: skipped {label} auto-white-balance restore after lease invalidation",
+                    camera_text(endpoint)
+                );
+                return false;
+            }
+            if write_bool(V4L2_CID_AUTO_WHITE_BALANCE, put_back).is_err() {
+                all_ok = false;
+                irlume_common::dlog!(
+                    "{}: {label} auto-white-balance restore write (-> {put_back}) failed",
+                    camera_text(endpoint)
+                );
+            } else {
+                irlume_common::dlog!(
+                    "{}: {label} auto-white-balance restore write accepted ({applied} -> {put_back})",
+                    camera_text(endpoint)
+                );
+            }
+        }
+    }
+
+    all_ok
+}
+
+/// Opt-in `#426` / `ADR-0027`-aligned RAII guard owning temporary manual
+/// AE/AWB/gain control locks on an [`RgbCamera`] (ADR-0053).
+///
+/// Currently scoped to pre-stream / non-streaming opt-in callers: do not call
+/// [`RgbCamera::session`] while holding this guard (default session startup
+/// re-applies auto exposure/white-balance modes). Restores only controls that
+/// still match what this guard applied after `lease.require_restore_fd`
+/// verification; stream-bound `ADR-0027` producer quiescence is enforced on
+/// the internal restore helper and awaits wiring to an opt-in stream session
+/// entry point during hardware qualification. Never constructed by default
+/// `open_rgb`, `open_ir`, or PAM capture paths.
+pub struct ManualCaptureLockGuard<'a> {
+    cam: &'a RgbCamera,
+    state: ManualCaptureLockState,
+    report: ManualLockReport,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl ManualCaptureLockGuard<'_> {
+    /// Return the read-back-confirmed summary recorded when acquiring the lock.
+    #[must_use]
+    pub fn report(&self) -> ManualLockReport {
+        self.report
+    }
+}
+
+impl Drop for ManualCaptureLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = restore_manual_capture_lock_with(
+            self.producer.as_ref(),
+            ControlRestoreTarget {
+                lease: &self.cam.lease,
+                endpoint: &self.cam.device,
+                fd: self.cam.dev.handle().fd(),
+                label: "manual-lock",
+            },
+            &self.state,
+            |id| self.cam.dev.control(id),
+            |id, value| write_manual_int_control(&self.cam.dev, id, value),
+            |id, value| {
+                self.cam.dev.set_control(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(value),
                 })
             },
         );
@@ -12128,6 +12733,52 @@ impl RgbCamera {
                 .map_err(|error| Error::Hardware(error.to_string()))?;
         context.uvc_descriptor = uvc_descriptor;
         Ok(context)
+    }
+}
+
+impl RgbCamera {
+    /// Acquire an opt-in, `#426` / `ADR-0027`-aligned non-clobbering manual
+    /// AE/AWB/gain lock for controlled active-optics qualification (ADR-0053).
+    ///
+    /// Currently scoped to pre-stream / non-streaming callers (do not call
+    /// [`RgbCamera::session`] while holding the returned guard); stream-bound
+    /// producer quiescence awaits a dedicated opt-in stream session entry point
+    /// during hardware qualification. Never called by default `open_rgb`,
+    /// `open_ir`, or PAM capture paths. `V4L2_CID_AUTOGAIN` locking is
+    /// intentionally deferred to future hardware qualification.
+    ///
+    /// # Errors
+    /// Returns an error if the camera lease no longer owns this endpoint.
+    pub fn lock_manual_controls(
+        &self,
+        target: ManualLockTarget,
+    ) -> std::io::Result<ManualCaptureLockGuard<'_>> {
+        let target_ctx = ControlRestoreTarget {
+            lease: &self.lease,
+            endpoint: &self.device,
+            fd: self.dev.handle().fd(),
+            label: "manual-lock",
+        };
+        let (state, report) = acquire_manual_capture_lock_with(
+            target_ctx,
+            target,
+            |id| query_v4l2_ext_ctrl(&self.dev, id),
+            |id, idx| query_v4l2_menu_supported(&self.dev, id, idx),
+            |id| self.dev.control(id),
+            |id, value| set_v4l2_ext_ctrl_int(&self.dev, id, value),
+            |id, value| {
+                self.dev.set_control(v4l::control::Control {
+                    id,
+                    value: v4l::control::Value::Boolean(value),
+                })
+            },
+        )?;
+        Ok(ManualCaptureLockGuard {
+            cam: self,
+            state,
+            report,
+            producer: None,
+        })
     }
 }
 
@@ -41519,6 +42170,454 @@ mod tests {
                 dlog_count > 0,
                 "{sig} must emit at least one camera_text-sanitized dlog! message"
             );
+        }
+    }
+
+    #[test]
+    fn manual_capture_lock_decisions_sequencing_quiescence_and_hygiene() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use v4l::v4l_sys as raw;
+
+        assert_eq!(V4L2_CID_GAIN, 0x0098_0913);
+
+        let mk_query = |id: u32, ty: u32, min: i64, max: i64, step: u64, flags: u32| {
+            raw::v4l2_query_ext_ctrl {
+                id,
+                type_: ty,
+                name: [0; 32],
+                minimum: min,
+                maximum: max,
+                step,
+                default_value: 0,
+                flags,
+                elem_size: 0,
+                elems: 0,
+                nr_of_dims: 0,
+                dims: [0; 4],
+                reserved: [0; 32],
+            }
+        };
+        let int_ctrl = |id: u32, v: i64| {
+            Ok(v4l::control::Control {
+                id,
+                value: v4l::control::Value::Integer(v),
+            })
+        };
+        let bool_ctrl = |id: u32, v: bool| {
+            Ok(v4l::control::Control {
+                id,
+                value: v4l::control::Value::Boolean(v),
+            })
+        };
+        let eio = || Err(std::io::Error::from_raw_os_error(libc::EIO));
+
+        // 1. Pure lock/write/restore decisions.
+        let q_exp_auto = mk_query(
+            V4L2_CID_EXPOSURE_AUTO,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+            0,
+            3,
+            1,
+            0,
+        );
+        assert_eq!(
+            manual_exposure_lock_decision(
+                &q_exp_auto,
+                |i| i == 1 || i == 3,
+                int_ctrl(V4L2_CID_EXPOSURE_AUTO, 3)
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            manual_exposure_lock_decision(
+                &q_exp_auto,
+                |i| i == 1 || i == 3,
+                int_ctrl(V4L2_CID_EXPOSURE_AUTO, 1)
+            ),
+            None
+        );
+        assert_eq!(
+            manual_exposure_lock_decision(
+                &q_exp_auto,
+                |i| i == 3,
+                int_ctrl(V4L2_CID_EXPOSURE_AUTO, 3)
+            ),
+            None
+        );
+        let q_exp_inactive = mk_query(
+            V4L2_CID_EXPOSURE_AUTO,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_MENU,
+            0,
+            3,
+            1,
+            raw::V4L2_CTRL_FLAG_INACTIVE,
+        );
+        assert_eq!(
+            manual_exposure_lock_decision(
+                &q_exp_inactive,
+                |_| true,
+                int_ctrl(V4L2_CID_EXPOSURE_AUTO, 3)
+            ),
+            None
+        );
+
+        let q_gain = mk_query(
+            V4L2_CID_GAIN,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+            0,
+            100,
+            5,
+            0,
+        );
+        assert_eq!(
+            manual_integer_write_decision(V4L2_CID_GAIN, &q_gain, int_ctrl(V4L2_CID_GAIN, 10), 43),
+            Some((10, 40))
+        );
+        assert_eq!(
+            manual_integer_write_decision(V4L2_CID_GAIN, &q_gain, int_ctrl(V4L2_CID_GAIN, 10), 500),
+            Some((10, 100))
+        );
+        assert_eq!(
+            manual_integer_write_decision(V4L2_CID_GAIN, &q_gain, int_ctrl(V4L2_CID_GAIN, 40), 43),
+            None
+        );
+        let q_bad_range = mk_query(
+            V4L2_CID_GAIN,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+            100,
+            10,
+            1,
+            0,
+        );
+        assert_eq!(
+            manual_integer_write_decision(
+                V4L2_CID_GAIN,
+                &q_bad_range,
+                int_ctrl(V4L2_CID_GAIN, 10),
+                50
+            ),
+            None
+        );
+
+        let q_wb = mk_query(
+            V4L2_CID_AUTO_WHITE_BALANCE,
+            raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN,
+            0,
+            1,
+            1,
+            0,
+        );
+        assert_eq!(
+            manual_wb_lock_decision(&q_wb, bool_ctrl(V4L2_CID_AUTO_WHITE_BALANCE, true)),
+            Some(true)
+        );
+        assert_eq!(
+            manual_wb_lock_decision(&q_wb, bool_ctrl(V4L2_CID_AUTO_WHITE_BALANCE, false)),
+            None
+        );
+        assert_eq!(
+            manual_control_restore_decision(40, 10, int_ctrl(V4L2_CID_GAIN, 40)),
+            Some(10)
+        );
+        assert_eq!(
+            manual_control_restore_decision(40, 10, int_ctrl(V4L2_CID_GAIN, 55)),
+            None
+        );
+        assert_eq!(manual_control_restore_decision(40, 10, eio()), None);
+        assert_eq!(
+            manual_bool_restore_decision(
+                false,
+                true,
+                bool_ctrl(V4L2_CID_AUTO_WHITE_BALANCE, false)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            manual_bool_restore_decision(false, true, bool_ctrl(V4L2_CID_AUTO_WHITE_BALANCE, true)),
+            None
+        );
+
+        // 2. Acquire sequencing clears V4L2_CTRL_FLAG_INACTIVE on companion controls
+        // only after switching EXPOSURE_AUTO -> 1 and AUTO_WHITE_BALANCE -> false.
+        let dev_path = "/dev/video0";
+        let lease = lease::test_lease_for_endpoint(dev_path);
+        let ctx = ControlRestoreTarget {
+            lease: &lease,
+            endpoint: dev_path,
+            fd: 7,
+            label: "manual-lock",
+        };
+        let events: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let ints: RefCell<BTreeMap<u32, i64>> = RefCell::new(BTreeMap::from([
+            (V4L2_CID_EXPOSURE_AUTO, 3),
+            (V4L2_CID_EXPOSURE_ABSOLUTE, 250),
+            (V4L2_CID_GAIN, 16),
+            (V4L2_CID_WHITE_BALANCE_TEMPERATURE, 4600),
+            (V4L2_CID_RED_BALANCE, 120),
+            (V4L2_CID_BLUE_BALANCE, 130),
+        ]));
+        let bools: RefCell<BTreeMap<u32, bool>> = RefCell::new(BTreeMap::from([
+            (V4L2_CID_EXPOSURE_AUTO_PRIORITY, true),
+            (V4L2_CID_AUTO_WHITE_BALANCE, true),
+        ]));
+
+        let target = ManualLockTarget {
+            exposure_absolute: Some(100),
+            gain: Some(42),
+            lock_white_balance: true,
+            disable_exposure_auto_priority: true,
+        };
+        let (state, report) = acquire_manual_capture_lock_with(
+            ctx,
+            target,
+            |id| {
+                let exp_manual = ints.borrow().get(&V4L2_CID_EXPOSURE_AUTO).copied() == Some(1);
+                let awb_off =
+                    bools.borrow().get(&V4L2_CID_AUTO_WHITE_BALANCE).copied() == Some(false);
+                let q = match id {
+                    V4L2_CID_EXPOSURE_AUTO_PRIORITY => {
+                        mk_query(id, raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN, 0, 1, 1, 0)
+                    }
+                    V4L2_CID_EXPOSURE_AUTO => q_exp_auto,
+                    V4L2_CID_AUTO_WHITE_BALANCE => q_wb,
+                    V4L2_CID_EXPOSURE_ABSOLUTE => mk_query(
+                        id,
+                        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                        10,
+                        1000,
+                        1,
+                        if exp_manual {
+                            0
+                        } else {
+                            raw::V4L2_CTRL_FLAG_INACTIVE
+                        },
+                    ),
+                    V4L2_CID_GAIN => {
+                        mk_query(id, raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER, 0, 100, 1, 0)
+                    }
+                    V4L2_CID_WHITE_BALANCE_TEMPERATURE
+                    | V4L2_CID_RED_BALANCE
+                    | V4L2_CID_BLUE_BALANCE => mk_query(
+                        id,
+                        raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER,
+                        0,
+                        10000,
+                        1,
+                        if awb_off {
+                            0
+                        } else {
+                            raw::V4L2_CTRL_FLAG_INACTIVE
+                        },
+                    ),
+                    _ => return eio().map(|_| q_wb),
+                };
+                events.borrow_mut().push(format!("q:{id:#x}"));
+                Ok(q)
+            },
+            |_id, idx| idx == 1 || idx == 3,
+            |id| {
+                if let Some(&v) = bools.borrow().get(&id) {
+                    bool_ctrl(id, v)
+                } else if let Some(&v) = ints.borrow().get(&id) {
+                    int_ctrl(id, v)
+                } else {
+                    eio()
+                }
+            },
+            |id, v| {
+                ints.borrow_mut().insert(id, v);
+                events.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(v)
+            },
+            |id, v| {
+                bools.borrow_mut().insert(id, v);
+                events.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        )
+        .expect("acquire manual lock");
+
+        assert_eq!(
+            report,
+            ManualLockReport {
+                exposure_locked: true,
+                exposure_applied: Some(100),
+                gain_applied: Some(42),
+                wb_locked: true,
+                auto_priority_disabled: true,
+            }
+        );
+        let ev = events.borrow();
+        let pos_exp_auto = ev.iter().position(|e| e == "wi:0x9a0901=1").unwrap();
+        let pos_exp_abs_q = ev.iter().position(|e| e == "q:0x9a0902").unwrap();
+        let pos_awb_off = ev.iter().position(|e| e == "wb:0x98090c=false").unwrap();
+        let pos_wb_temp_q = ev.iter().position(|e| e == "q:0x98091a").unwrap();
+        let pos_wb_red_q = ev.iter().position(|e| e == "q:0x98090e").unwrap();
+        let pos_wb_blue_q = ev.iter().position(|e| e == "q:0x98090f").unwrap();
+        assert!(pos_exp_auto < pos_exp_abs_q);
+        assert!(pos_awb_off < pos_wb_temp_q);
+        assert!(pos_awb_off < pos_wb_red_q);
+        assert!(pos_awb_off < pos_wb_blue_q);
+
+        // 3. Non-quiescent producer withholds restore completely.
+        let producer = capture_shutdown::Producer::for_test();
+        producer.begin().expect("begin producer");
+        let restore_writes: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        assert!(!restore_manual_capture_lock_with(
+            Some(&producer),
+            ctx,
+            &state,
+            |id| {
+                if let Some(&v) = bools.borrow().get(&id) {
+                    bool_ctrl(id, v)
+                } else {
+                    int_ctrl(id, *ints.borrow().get(&id).unwrap_or(&0))
+                }
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(())
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        ));
+        assert!(restore_writes.borrow().is_empty());
+
+        // 4. Lease invalidation (wrong endpoint) skips restore without writes.
+        producer.stopped();
+        let bad_ctx = ControlRestoreTarget {
+            lease: &lease,
+            endpoint: "/dev/video99",
+            fd: 7,
+            label: "manual-lock",
+        };
+        assert!(!restore_manual_capture_lock_with(
+            Some(&producer),
+            bad_ctx,
+            &state,
+            |id| {
+                if let Some(&v) = bools.borrow().get(&id) {
+                    bool_ctrl(id, v)
+                } else {
+                    int_ctrl(id, *ints.borrow().get(&id).unwrap_or(&0))
+                }
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(())
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        ));
+        assert!(restore_writes.borrow().is_empty());
+
+        // 5. Quiescent restore runs in exact order and skips externally clobbered GAIN.
+        ints.borrow_mut().insert(V4L2_CID_GAIN, 99);
+        assert!(restore_manual_capture_lock_with(
+            Some(&producer),
+            ctx,
+            &state,
+            |id| {
+                if let Some(&v) = bools.borrow().get(&id) {
+                    bool_ctrl(id, v)
+                } else {
+                    int_ctrl(id, *ints.borrow().get(&id).unwrap_or(&0))
+                }
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(())
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        ));
+        assert_eq!(
+            *restore_writes.borrow(),
+            vec![
+                "wi:0x9a0902=250",
+                "wi:0x9a0901=3",
+                "wb:0x9a0903=true",
+                "wb:0x98090c=true",
+            ]
+        );
+
+        // 5b. External EXPOSURE_AUTO takeover skips restoring INACTIVE EXPOSURE_ABSOLUTE.
+        restore_writes.borrow_mut().clear();
+        ints.borrow_mut().insert(V4L2_CID_EXPOSURE_AUTO, 3);
+        assert!(restore_manual_capture_lock_with(
+            Some(&producer),
+            ctx,
+            &state,
+            |id| {
+                if let Some(&v) = bools.borrow().get(&id) {
+                    bool_ctrl(id, v)
+                } else {
+                    int_ctrl(id, *ints.borrow().get(&id).unwrap_or(&0))
+                }
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wi:{id:#x}={v}"));
+                Ok(())
+            },
+            |id, v| {
+                restore_writes.borrow_mut().push(format!("wb:{id:#x}={v}"));
+                Ok(())
+            },
+        ));
+        assert_eq!(
+            *restore_writes.borrow(),
+            vec!["wb:0x9a0903=true", "wb:0x98090c=true"]
+        );
+
+        // 6. dlog! hygiene check on the new manual lock helpers.
+        let lib = include_str!("lib.rs");
+        for sig in [
+            "\nfn acquire_manual_capture_lock_with(",
+            "\nfn restore_manual_capture_lock_with(",
+        ] {
+            let body = source_body(lib, sig);
+            let code: String = source_code_lines(body)
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut rest = code.as_str();
+            let mut count = 0usize;
+            while let Some(idx) = rest.find("irlume_common::dlog!(") {
+                let after = &rest[idx + "irlume_common::dlog!(".len()..];
+                let mut depth = 1usize;
+                let mut end = None;
+                for (pos, ch) in after.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(pos);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let end = end.expect("terminated dlog!");
+                let call = &after[..end];
+                count += 1;
+                assert!(call.contains("camera_text("), "{sig}: {call}");
+                let lower = call.to_ascii_lowercase();
+                assert!(
+                    !lower.contains(" restored") && !lower.contains(" undone"),
+                    "{sig}: {call}"
+                );
+                rest = &after[end + 1..];
+            }
+            assert!(count > 0, "{sig} must emit camera_text-sanitized dlog!");
         }
     }
 

@@ -72,11 +72,15 @@ elif name == "systemctl":
     rem = list(args)
     if rem and rem[0].startswith("--root="):
         root_arg = rem.pop(0).split("=", 1)[1]
+    no_reload = False
+    if rem and rem[0] == "--no-reload" and len(rem) > 1 and rem[1] == "disable":
+        no_reload = True
+        rem.pop(0)
     verb = rem[0] if rem else ""
     flags = [arg for arg in rem[1:] if arg.startswith("-")]
     units = [arg for arg in rem[1:] if not arg.startswith("-")]
     if root_arg is not None:
-        if root_arg != os.environ.get("DPKG_ROOT") or verb != "enable" or flags or not units:
+        if root_arg != os.environ.get("DPKG_ROOT") or verb != "enable" or flags or not units or no_reload:
             status = unexpected()
         else:
             for unit_name in units:
@@ -89,7 +93,9 @@ elif name == "systemctl":
                     unit["enabled"] = "enabled"
     elif verb == "daemon-reload" and not flags and not units:
         pass
-    elif verb in {"disable", "stop"} and units and flags in ([], ["--now"]):
+    elif verb in {"disable", "stop"} and units and flags in ([], ["--now"]) and (
+        verb == "disable" or not flags
+    ):
         for unit_name in units:
             unit = state["units"].get(unit_name)
             if unit is None:
@@ -141,9 +147,15 @@ elif name == "systemctl":
 elif name == "systemd-tmpfiles" and args == ["--create", "irlume.conf"]:
     pass
 elif name == "mkdir" and args == ["-p", "-m", "0700", os.environ["HOOK_STATE_DIR"]]:
-    Path(args[3]).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state.get("read_only_state", False):
+        status = 1
+    else:
+        Path(args[3]).mkdir(mode=0o700, parents=True, exist_ok=True)
 elif name == "touch" and args == [os.environ["HOOK_STATE_DIR"] + "/.reconcile-timer-armed"]:
-    Path(args[0]).touch()
+    if state.get("read_only_state", False):
+        status = 1
+    else:
+        Path(args[0]).touch()
 elif name == "rm" and args == ["-rf", os.environ["HOOK_CACHE_DIR"]]:
     import shutil
     shutil.rmtree(args[1], ignore_errors=True)
@@ -169,27 +181,113 @@ class PackageServiceHookTests(unittest.TestCase):
             cls.commands[name] = executable
 
     @staticmethod
-    def fedora_post():
+    def _expand_fedora_section(body):
+        lines = []
+        for line in body.splitlines():
+            if line.startswith("%systemd_post "):
+                units = line.split(None, 1)[1]
+                line = f"if [ $1 -eq 1 ]; then systemctl --no-reload preset {units} || :; fi"
+            elif line.startswith("%systemd_preun "):
+                units = line.split(None, 1)[1]
+                line = (
+                    "if [ $1 -eq 0 ]; then "
+                    f"if [ -d /run/systemd/system ]; then systemctl --no-reload disable --now {units} || :; "
+                    f"else systemctl --no-reload disable {units} || :; fi; "
+                    "fi"
+                )
+            elif "%" in line and not line.lstrip().startswith("#"):
+                raise AssertionError(f"no model for the macro in this spec line: {line}")
+            lines.append(line.replace("%%", "%"))
+        return "\n".join(lines) + "\n"
+
+    @classmethod
+    def fedora_post(cls):
         # The main package's %post, with %systemd_post replaced by what it
         # expands to (systemd's macros.systemd: on a first install,
         # systemd-update-helper runs `systemctl --no-reload preset` on the
         # units) and %% by the % it stands for.
         spec = (ROOT / "packaging/fedora/irlume.spec").read_text()
         body = spec.split("\n%post\n", 1)[1].split("\n%preun\n", 1)[0]
-        lines = []
-        for line in body.splitlines():
-            if line.startswith("%systemd_post "):
-                units = line.split(None, 1)[1]
-                line = f"if [ $1 -eq 1 ]; then systemctl --no-reload preset {units} || :; fi"
-            elif "%" in line and not line.lstrip().startswith("#"):
-                raise AssertionError(f"no model for the macro in this %post line: {line}")
-            lines.append(line.replace("%%", "%"))
-        return "\n".join(lines) + "\n"
+        return cls._expand_fedora_section(body)
+
+    @classmethod
+    def fedora_preun(cls):
+        spec = (ROOT / "packaging/fedora/irlume.spec").read_text()
+        body = spec.split("\n%preun\n", 1)[1].split("\n%postun\n", 1)[0]
+        return cls._expand_fedora_section(body)
+
+    @classmethod
+    def fedora_triggers(cls):
+        # Parse `%triggerun` and `%triggerpostun` blocks from the Fedora spec.
+        # Real RPM (lib/psm.cc handleOneTrigger) breaks after the FIRST matching
+        # trigger per (sense, source, target) pair, so reject duplicate
+        # (sense, target) triggers in irlume.spec as an explicit invariant.
+        spec = (ROOT / "packaging/fedora/irlume.spec").read_text()
+        sections = spec.splitlines()
+        by_sense = {"triggerun": [], "triggerpostun": []}
+        seen_pairs = set()
+        idx = 0
+        while idx < len(sections):
+            line = sections[idx]
+            matched_sense = None
+            for sense in ("triggerun", "triggerpostun"):
+                prefix = f"%{sense} -- "
+                if line.startswith(prefix):
+                    matched_sense = sense
+                    clause = line[len(prefix):].strip()
+                    break
+            if matched_sense is None:
+                idx += 1
+                continue
+            parts = clause.split()
+            if len(parts) != 3 or parts[1] != "<":
+                raise AssertionError(f"unsupported Fedora trigger header: {line}")
+            target, _, bound = parts
+            pair = (matched_sense, target)
+            if pair in seen_pairs:
+                raise AssertionError(
+                    f"duplicate Fedora %{matched_sense} on {target}: RPM stops after the "
+                    "first matching trigger per (sense, target) pair"
+                )
+            seen_pairs.add(pair)
+            idx += 1
+            body_lines = []
+            while idx < len(sections):
+                nxt = sections[idx]
+                if nxt.startswith("%") and not nxt.startswith("%%"):
+                    break
+                body_lines.append(nxt)
+                idx += 1
+            by_sense[matched_sense].append((target, bound, "\n".join(body_lines)))
+        return by_sense
+
+    @classmethod
+    def fedora_upgrade_triggers(cls, old):
+        # Simulate RPM upgrade trigger firing order: `%triggerun` before old
+        # package erasure, then `%triggerpostun` after it, stopping after the
+        # first match per sense just like real RPM. Uses `vercmp` (rpmvercmp).
+        if old is None:
+            return ""
+        by_sense = cls.fedora_triggers()
+        out = []
+        for sense in ("triggerun", "triggerpostun"):
+            for target, bound, body in by_sense[sense]:
+                if target != "irlume":
+                    continue
+                cmp = subprocess.run(
+                    [cls.commands["vercmp"], old, bound],
+                    capture_output=True, text=True, check=True,
+                )
+                if int(cmp.stdout.strip()) < 0:
+                    out.append(cls._expand_fedora_section(body))
+                    break
+        return "\n".join(out)
 
     def run_hook(self, family, service, socket, old="0.11.3", reconcile=("enabled", False),
                  timer_armed=True, hook="postinstall", action="configure", systemd=True,
                  fail_systemctl=False, dpkg_root=False, parser_fails=False,
-                 apparmor_enabled=True, cache_present=False, has_systemctl=True):
+                 apparmor_enabled=True, cache_present=False, has_systemctl=True,
+                 read_only_state=False, expect_stderr=False):
         # reconcile is one (enabled, active) pair for all three units, or a
         # dict giving each unit its own. timer_armed=False leaves out the
         # one-time timer marker, as on an install from before 0.7.0 or an
@@ -206,7 +304,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 if dpkg_root
                 else (directory / "var/lib/irlume")
             )
-            if not dpkg_root or timer_armed:
+            if (not dpkg_root and not read_only_state) or timer_armed:
                 fixture_state.mkdir(parents=True, exist_ok=True)
             fixture_cache = (
                 (directory / "offline-root" / "var/cache/irlume")
@@ -226,7 +324,10 @@ class PackageServiceHookTests(unittest.TestCase):
             if timer_armed:
                 marker.touch()
             if family == "fedora":
-                text = self.fedora_post()
+                if hook == "preremove":
+                    text = self.fedora_preun()
+                else:
+                    text = self.fedora_post() + self.fedora_upgrade_triggers(old)
             else:
                 text = (ROOT / (f"packaging/debian/{hook}.sh" if family == "debian"
                                 else "packaging/arch/irlume.install")).read_text()
@@ -254,6 +355,7 @@ class PackageServiceHookTests(unittest.TestCase):
                 },
                 "preset": FEDORA_PRESET, "calls": [], "errors": [],
                 "fail_systemctl": fail_systemctl, "parser_fails": parser_fails,
+                "read_only_state": read_only_state,
             }))
             for name in ("systemctl", "systemd-tmpfiles", "apparmor_parser", "mkdir", "touch", "rm"):
                 if name == "systemctl" and not has_systemctl:
@@ -275,20 +377,26 @@ class PackageServiceHookTests(unittest.TestCase):
                 if old is not None:
                     command.append(old)
             elif family == "fedora":
-                # rpm runs %post with /bin/sh, which is Bash on Fedora, and $1
-                # counts the installed instances: 1 on a first install, 2 on
-                # an upgrade.
-                command = [self.commands["bash"], "--posix", "--noprofile", "--norc", str(script),
-                           "1" if old is None else "2"]
+                # rpm runs scriptlets with /bin/sh, which is Bash on Fedora.
+                # For %post: $1 is 1 on first install, 2 on upgrade.
+                # For %preun: $1 is 0 on final removal, 1 on upgrade.
+                if hook == "preremove":
+                    arg1 = "0" if action == "remove" else "1"
+                else:
+                    arg1 = "1" if old is None else "2"
+                command = [self.commands["bash"], "--posix", "--noprofile", "--norc", str(script), arg1]
             else:
                 env["HOOK_SCRIPT"] = str(script)
-                function = "post_install" if old is None else "post_upgrade"
+                if hook == "preremove":
+                    function = "pre_remove"
+                else:
+                    function = "post_install" if old is None else "post_upgrade"
                 # Bash can read .bashrc for noninteractive remote invocations,
                 # even with a clean environment. Never run the user's startup.
                 command = [self.commands["bash"], "--noprofile", "--norc", "-c",
                            f'. "$HOOK_SCRIPT"\n{function} "$@"\n',
                            "hook-test", "0.12.0-1"]
-                if old is not None:
+                if old is not None and hook != "preremove":
                     command.append(old)
             with subprocess.Popen(command, env=env, cwd=directory, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
@@ -306,7 +414,7 @@ class PackageServiceHookTests(unittest.TestCase):
             state["timer_armed"] = marker.exists()
             state["cache_exists"] = fixture_cache.exists()
             self.assertEqual(process.returncode, 0, stderr)
-            if not parser_fails:
+            if not parser_fails and not expect_stderr:
                 self.assertEqual(stderr, "", stdout)
             self.assertEqual(state["errors"], [], "unexpected or unsafe hook command")
             state["stdout"], state["stderr"] = stdout, stderr
@@ -317,16 +425,34 @@ class PackageServiceHookTests(unittest.TestCase):
             "enabled": enabled, "active": active, "starts": starts, "restarts": restarts,
         }, state["calls"])
 
-    def test_debian_removal_stops_refresh_without_stopping_lightdm(self):
-        state = self.run_hook("debian", ("enabled", True), ("enabled", True),
-                              hook="preremove", action="remove")
-        for unit in (DAEMON, SOCKET, *RECONCILE, *LIGHTDM_REFRESH):
-            self.assertFalse(state["units"][unit]["active"], unit)
-        for unit in ("lightdm.service", "irlume-lightdm-prepare.service"):
-            self.assert_unit(state, unit, "enabled", True)
-        triggers = state["calls"].index(["systemctl", "stop", *LIGHTDM_REFRESH[:2]])
-        worker = state["calls"].index(["systemctl", "stop", LIGHTDM_REFRESH[2]])
-        self.assertLess(triggers, worker)
+    def test_removal_stops_refresh_before_worker_without_stopping_lightdm(self):
+        for family in ("debian", "arch", "fedora"):
+            with self.subTest(family=family):
+                state = self.run_hook(family, ("enabled", True), ("enabled", True),
+                                      hook="preremove", action="remove")
+                for unit in (DAEMON, SOCKET, *RECONCILE, *LIGHTDM_REFRESH):
+                    self.assertFalse(state["units"][unit]["active"], (family, unit))
+                for unit in ("lightdm.service", "irlume-lightdm-prepare.service"):
+                    self.assert_unit(state, unit, "enabled", True)
+                triggers = state["calls"].index(["systemctl", "stop", *LIGHTDM_REFRESH[:2]])
+                worker = state["calls"].index(["systemctl", "stop", LIGHTDM_REFRESH[2]])
+                self.assertLess(triggers, worker, (family, state["calls"]))
+
+    def test_removal_offline_leaves_lightdm_refresh_alone_and_upgrade_stops_nothing(self):
+        for family in ("debian", "arch", "fedora"):
+            with self.subTest(family=family, mode="offline"):
+                state = self.run_hook(family, ("enabled", True), ("enabled", True),
+                                      hook="preremove", action="remove", systemd=False)
+                for unit in (*LIGHTDM_REFRESH, "lightdm.service", "irlume-lightdm-prepare.service"):
+                    self.assert_unit(state, unit, "enabled", True)
+        for family in ("debian", "fedora"):
+            with self.subTest(family=family, mode="upgrade"):
+                state = self.run_hook(family, ("enabled", True), ("enabled", True),
+                                      hook="preremove", action="upgrade")
+                self.assertEqual(state["calls"], [], (family, state["calls"]))
+                for unit in (DAEMON, SOCKET, *LIGHTDM_REFRESH,
+                             "lightdm.service", "irlume-lightdm-prepare.service"):
+                    self.assert_unit(state, unit, "enabled", True)
 
     def test_debian_postremove_reloads_only_after_removal_or_purge(self):
         manifest = (ROOT / "packaging/debian/nfpm.yaml").read_text()
@@ -411,9 +537,30 @@ class PackageServiceHookTests(unittest.TestCase):
         for family in ("debian", "arch"):
             with self.subTest(family=family):
                 state = self.run_hook(family, ("disabled", False), ("disabled", False), None)
-                self.assert_unit(state, DAEMON, "enabled", True, starts=1,
-                                 restarts=1 if family == "debian" else 0)
+                self.assert_unit(state, DAEMON, "enabled", True, starts=1, restarts=0)
                 self.assert_unit(state, SOCKET, "enabled", True, starts=1)
+
+    def test_debian_first_install_avoids_redundant_restart_and_adopts_running_daemon(self):
+        # Clean inactive install: enable --now starts the daemon once; no try-restart.
+        clean = self.run_hook("debian", ("disabled", False), ("disabled", False), None)
+        self.assert_unit(clean, DAEMON, "enabled", True, starts=1, restarts=0)
+        self.assertNotIn(["systemctl", "try-restart", DAEMON], clean["calls"])
+
+        # Adopting an already-running daemon before first configure restarts it
+        # so the new binary and loaded AppArmor profile take effect.
+        for enabled in ("disabled", "enabled"):
+            with self.subTest(adopt_enabled=enabled):
+                adopted = self.run_hook("debian", (enabled, True), ("disabled", False), None)
+                self.assert_unit(adopted, DAEMON, "enabled", True, starts=0, restarts=1)
+                self.assertIn(["systemctl", "try-restart", DAEMON], adopted["calls"])
+
+        # Upgrades keep existing semantics: restart active, leave intentionally stopped off.
+        for enabled in ("enabled", "disabled"):
+            with self.subTest(upgrade_stopped=enabled):
+                stopped = self.run_hook("debian", (enabled, False), (enabled, False), "0.21.0")
+                self.assert_unit(stopped, DAEMON, enabled, False, starts=0, restarts=0)
+        active = self.run_hook("debian", ("enabled", True), ("enabled", True), "0.21.0")
+        self.assert_unit(active, DAEMON, "enabled", True, starts=0, restarts=1)
 
     def test_pre_socket_upgrade_enables_but_does_not_start_for_stopped_service(self):
         for family in ("debian", "arch"):
@@ -520,6 +667,81 @@ class PackageServiceHookTests(unittest.TestCase):
                                           timer_armed=False)
                     self.assert_unit(state, "irlume-reconcile.timer", "disabled", False)
                     self.assert_unit(state, "irlume-reconcile.path", others, False)
+
+    def test_fedora_modern_upgrade_preserves_timer_without_marker_and_gates_pre_070_migration(self):
+        # Modern upgrades (>= 0.7.0) must leave disabled/masked timers alone
+        # whether or not .reconcile-timer-armed is present.
+        for old in ("0.7.0", "0.21.0", "0.21.0-1.fc44"):
+            for timer_armed in (False, True):
+                for choice in ("disabled", "masked", "masked-runtime"):
+                    with self.subTest(old=old, timer_armed=timer_armed, choice=choice):
+                        state = self.run_hook(
+                            "fedora", ("enabled", True), ("enabled", True), old,
+                            reconcile=("disabled", False) if choice == "disabled" else {
+                                "irlume-reconcile.path": ("disabled", False),
+                                "irlume-reconcile.timer": (choice, False),
+                                "irlume-reconcile.service": ("disabled", False),
+                            },
+                            timer_armed=timer_armed,
+                        )
+                        self.assert_unit(state, "irlume-reconcile.timer", choice, False)
+                        self.assert_unit(state, "irlume-reconcile.path", "disabled", False)
+                        self.assert_unit(state, "irlume-reconcile.service", "disabled", False)
+                        self.assertEqual(state["timer_armed"], timer_armed)
+
+        # Pre-0.7.0 upgrade respects an existing marker.
+        already = self.run_hook(
+            "fedora", ("enabled", True), ("enabled", True), "0.6.1",
+            reconcile=("disabled", False), timer_armed=True,
+        )
+        self.assert_unit(already, "irlume-reconcile.timer", "disabled", False)
+        self.assertTrue(already["timer_armed"])
+
+        # Pre-0.7.0 upgrade with failed enablement or masked timer does NOT write the marker.
+        for label, extra in (
+            ("fail_systemctl", {"fail_systemctl": True, "reconcile": ("disabled", False)}),
+            ("masked_timer", {"reconcile": {
+                "irlume-reconcile.path": ("disabled", False),
+                "irlume-reconcile.timer": ("masked", False),
+                "irlume-reconcile.service": ("disabled", False),
+            }}),
+        ):
+            with self.subTest(pre_070_failure=label):
+                failed = self.run_hook(
+                    "fedora", ("enabled", True), ("enabled", True), "0.6.1",
+                    timer_armed=False, **extra,
+                )
+                self.assertFalse(failed["timer_armed"], label)
+                self.assertFalse(failed["units"]["irlume-reconcile.timer"]["active"], label)
+
+        # Pre-0.7.0 upgrade on a read-only image (rpm-ostree /var read-only) is non-fatal.
+        ro = self.run_hook(
+            "fedora", ("enabled", True), ("enabled", True), "0.6.1",
+            reconcile=("disabled", False), timer_armed=False, read_only_state=True,
+        )
+        self.assert_unit(ro, "irlume-reconcile.timer", "enabled", True, starts=1)
+        self.assertFalse(ro["timer_armed"])
+
+        # Pre-0.2.0 upgrade must fire BOTH distinct-sense triggers:
+        # %triggerun (< 0.7.0) arms the timer AND %triggerpostun (< 0.2.0) prints
+        # the IR-adapter removal warning without either suppressing the other.
+        triggers = self.fedora_triggers()
+        self.assertEqual(
+            [(t, b) for t, b, _ in triggers["triggerun"]],
+            [("irlume", "0.7.0")],
+        )
+        self.assertEqual(
+            [(t, b) for t, b, _ in triggers["triggerpostun"]],
+            [("irlume", "0.2.0")],
+        )
+        ancient = self.run_hook(
+            "fedora", ("enabled", True), ("enabled", True), "0.1.9",
+            reconcile=("disabled", False), timer_armed=False, expect_stderr=True,
+        )
+        self.assert_unit(ancient, "irlume-reconcile.timer", "enabled", True, starts=1)
+        self.assertTrue(ancient["timer_armed"])
+        self.assertIn("0.2.0 removed the IR adapter", ancient["stderr"])
+        self.assertIn("run 'irlume enroll'", ancient["stderr"])
 
     def test_debian_modern_upgrade_without_marker_preserves_timer_state(self):
         # Native packages have the timer but do not write the universal
@@ -724,7 +946,8 @@ class PackageServiceHookTests(unittest.TestCase):
                 self.assertNotIn(SECURITY_URL, stderr)
                 # Not fatal: the daemon still starts on a first install and
                 # restarts on an upgrade.
-                self.assert_unit(state, DAEMON, "enabled", True, starts=int(old is None), restarts=1)
+                self.assert_unit(state, DAEMON, "enabled", True,
+                                 starts=int(old is None), restarts=int(old is not None))
 
     def test_arch_apparmor_parser_failure_warns_only_when_apparmor_enabled(self):
         for old in (None, "0.11.3-1"):

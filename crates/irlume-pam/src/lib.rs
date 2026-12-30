@@ -210,10 +210,10 @@ fn unseal_or_fallback(
     allow_verify_fallback: bool,
     wait_deadline: Option<Instant>,
     mut now: impl FnMut() -> Instant,
-    unseal_once: impl FnOnce() -> UnsealAttempt,
+    unseal_once: impl FnOnce(Option<Instant>) -> UnsealAttempt,
     verify_once: impl FnOnce(Option<Instant>) -> VerifyOutcome,
 ) -> (PamError, Released, bool) {
-    match unseal_once() {
+    match unseal_once(wait_deadline) {
         UnsealAttempt::Delivered(delivered) => (code_for(delivered), delivered, false),
         // Shared login/lock services may need identity only when release was
         // refused BEFORE any face attempt. A denial, transport error or failed
@@ -233,6 +233,31 @@ fn unseal_or_fallback(
         UnsealAttempt::Unavailable | UnsealAttempt::Failed => {
             (PamError::IGNORE, Released::Failed, false)
         }
+    }
+}
+
+/// Dispatch one primary authentication attempt (unseal or direct verify),
+/// forwarding any active `wait` deadline to the primary daemon request so
+/// retries cannot overrun the shared wait budget.
+fn run_primary_attempt(
+    unseal: bool,
+    allow_verify_fallback: bool,
+    wait_deadline: Option<Instant>,
+    now: impl FnMut() -> Instant,
+    unseal_once: impl FnOnce(Option<Instant>) -> UnsealAttempt,
+    verify_once: impl FnOnce(Option<Instant>) -> VerifyOutcome,
+) -> (PamError, Released, bool) {
+    if unseal {
+        unseal_or_fallback(
+            allow_verify_fallback,
+            wait_deadline,
+            now,
+            unseal_once,
+            verify_once,
+        )
+    } else {
+        let outcome = verify_once(wait_deadline);
+        (outcome.code, Released::Failed, outcome.stop_wait)
     }
 }
 
@@ -1005,18 +1030,17 @@ impl Authentication for IrlumePam {
                 Instant::now,
                 std::thread::sleep,
                 |wait_deadline| {
-                    if unseal {
-                        unseal_or_fallback(
-                            facefirst || ondemand,
-                            wait_deadline,
-                            Instant::now,
-                            || try_unseal(&pamh, &user, defer_wallet),
-                            |fallback_deadline| try_verify(&pamh, &user, None, fallback_deadline),
-                        )
-                    } else {
-                        let outcome = try_verify(&pamh, &user, intent_confirmation, None);
-                        (outcome.code, Released::Failed, outcome.stop_wait)
-                    }
+                    run_primary_attempt(
+                        unseal,
+                        facefirst || ondemand,
+                        wait_deadline,
+                        Instant::now,
+                        |deadline| try_unseal(&pamh, &user, defer_wallet, deadline),
+                        |deadline| {
+                            let confirm = if unseal { None } else { intent_confirmation };
+                            try_verify(&pamh, &user, confirm, deadline)
+                        },
+                    )
                 },
                 |delivered| {
                     // `kr` + a COLD login that put the login PASSWORD in
@@ -1707,16 +1731,24 @@ enum UnsealAttempt {
 
 /// Release and deliver a secret by kind, preserving pre-auth refusal separately
 /// from failed authentication or delivery. Never log the secret.
-fn try_unseal(pamh: &Pam, user: &str, defer_wallet: bool) -> UnsealAttempt {
+fn try_unseal(
+    pamh: &Pam,
+    user: &str,
+    defer_wallet: bool,
+    deadline: Option<Instant>,
+) -> UnsealAttempt {
     // Pass the PAM service name so the daemon can apply opt-in biopolicy
     // operation-class gating (e.g. refuse credential release to a remote service).
     let Ok(service) = pamh.service() else {
         return UnsealAttempt::Failed;
     };
-    match request(&Request::UnsealPassword {
-        user: user.to_string(),
-        service: Some(service),
-    }) {
+    match request_with_deadline(
+        &Request::UnsealPassword {
+            user: user.to_string(),
+            service: Some(service),
+        },
+        deadline,
+    ) {
         Ok(Response::PasswordUnsealed { secret, kind }) => {
             UnsealAttempt::Delivered(release_secret(pamh, user, &secret, kind, defer_wallet))
         }
@@ -2577,7 +2609,8 @@ mod tests {
                         true,
                         wait_deadline,
                         || clock.get(),
-                        || {
+                        |unseal_deadline| {
+                            assert_eq!(unseal_deadline, Some(t0 + budget));
                             clock.set(clock.get() + budget);
                             UnsealAttempt::Unavailable
                         },
@@ -2601,12 +2634,13 @@ mod tests {
             assert!(!slept.get(), "expired fallback must stop without sleeping");
         }
 
-        // 2. In wait mode, when budget remains after UnsealUnavailable, the
-        //    fallback identity verification receives that exact shared deadline.
+        // 2. In wait mode, when budget remains after UnsealUnavailable, both
+        //    unseal and fallback identity verification receive that exact shared deadline.
         {
             let t0 = Instant::now();
             let expected_deadline = t0 + budget;
             let clock = Cell::new(t0);
+            let seen_unseal_deadline = Cell::new(None);
             let seen_deadline = Cell::new(None);
             let code = run_wait_loop(
                 true,
@@ -2619,7 +2653,8 @@ mod tests {
                         true,
                         wait_deadline,
                         || clock.get(),
-                        || {
+                        |unseal_deadline| {
+                            seen_unseal_deadline.set(unseal_deadline);
                             clock.set(clock.get() + Duration::from_secs(12));
                             UnsealAttempt::Unavailable
                         },
@@ -2638,6 +2673,7 @@ mod tests {
                 },
             );
             assert_eq!(code, PamError::SUCCESS);
+            assert_eq!(seen_unseal_deadline.get(), Some(expected_deadline));
             assert_eq!(seen_deadline.get(), Some(expected_deadline));
         }
 
@@ -2646,6 +2682,7 @@ mod tests {
         {
             let t0 = Instant::now();
             let clock = Cell::new(t0);
+            let seen_unseal_deadline = Cell::new(Some(t0));
             let seen_deadline = Cell::new(Some(t0));
             let verify_calls = Cell::new(0usize);
             let code = run_wait_loop(
@@ -2659,7 +2696,8 @@ mod tests {
                         true,
                         wait_deadline,
                         || clock.get(),
-                        || {
+                        |unseal_deadline| {
+                            seen_unseal_deadline.set(unseal_deadline);
                             clock.set(clock.get() + Duration::from_secs(21));
                             UnsealAttempt::Unavailable
                         },
@@ -2677,6 +2715,7 @@ mod tests {
             );
             assert_eq!(code, PamError::SUCCESS);
             assert_eq!(verify_calls.get(), 1);
+            assert_eq!(seen_unseal_deadline.get(), None);
             assert_eq!(seen_deadline.get(), None);
         }
 
@@ -2700,6 +2739,153 @@ mod tests {
             .expect_err("expired wait deadline must time out without connecting");
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         }
+    }
+
+    #[test]
+    fn primary_wait_routes_bound_slow_replies_to_shared_deadline() {
+        use std::cell::{Cell, RefCell};
+
+        let budget = Duration::from_secs(20);
+        let gap = Duration::from_millis(400);
+        let slow_reply = Duration::from_secs(16);
+
+        // Both primary routes (verify-only and unseal) receive the shared wait
+        // deadline on every attempt so a slow second reply stops at the 20 s
+        // budget instead of stretching to 32.4 s.
+        for unseal in [false, true] {
+            let t0 = Instant::now();
+            let expected_deadline = t0 + budget;
+            let clock = Cell::new(t0);
+            let deadlines = RefCell::new(Vec::new());
+            let sleeps = RefCell::new(Vec::new());
+
+            let code = run_wait_loop(
+                true,
+                budget,
+                gap,
+                || clock.get(),
+                |d| {
+                    sleeps.borrow_mut().push(d);
+                    clock.set(clock.get() + d);
+                },
+                |wait_deadline| {
+                    run_primary_attempt(
+                        unseal,
+                        false,
+                        wait_deadline,
+                        || clock.get(),
+                        |deadline| {
+                            assert!(unseal, "verify-only route must not call unseal");
+                            deadlines.borrow_mut().push(deadline);
+                            let cap = deadline
+                                .map(|d| {
+                                    bounded_fallback_deadline(clock.get(), d, DAEMON_REPLY_BUDGET)
+                                })
+                                .unwrap_or_else(|| clock.get() + DAEMON_REPLY_BUDGET);
+                            clock.set((clock.get() + slow_reply).min(cap));
+                            UnsealAttempt::Failed
+                        },
+                        |deadline| {
+                            assert!(
+                                !unseal,
+                                "unseal route without fallback must not call verify"
+                            );
+                            deadlines.borrow_mut().push(deadline);
+                            let cap = deadline
+                                .map(|d| {
+                                    bounded_fallback_deadline(clock.get(), d, DAEMON_REPLY_BUDGET)
+                                })
+                                .unwrap_or_else(|| clock.get() + DAEMON_REPLY_BUDGET);
+                            clock.set((clock.get() + slow_reply).min(cap));
+                            VerifyOutcome {
+                                code: PamError::IGNORE,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| panic!("slow retryable denials must not succeed"),
+            );
+
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(
+                clock.get() - t0,
+                budget,
+                "unseal={unseal}: slow second reply must stop at the shared budget"
+            );
+            assert_eq!(
+                *deadlines.borrow(),
+                vec![Some(expected_deadline), Some(expected_deadline)],
+                "unseal={unseal}: expected exactly two bounded attempts and no third request"
+            );
+            assert_eq!(*sleeps.borrow(), vec![gap]);
+        }
+
+        // Non-wait mode keeps `None` (the full DAEMON_REPLY_BUDGET) on both routes,
+        // and terminal outcomes still stop immediately.
+        for unseal in [false, true] {
+            let t0 = Instant::now();
+            let seen = Cell::new(Some(t0));
+            let code = run_wait_loop(
+                false,
+                budget,
+                gap,
+                || t0,
+                |_| panic!("non-wait mode must not sleep"),
+                |wait_deadline| {
+                    run_primary_attempt(
+                        unseal,
+                        false,
+                        wait_deadline,
+                        || t0,
+                        |deadline| {
+                            seen.set(deadline);
+                            UnsealAttempt::Failed
+                        },
+                        |deadline| {
+                            seen.set(deadline);
+                            VerifyOutcome {
+                                code: PamError::IGNORE,
+                                stop_wait: false,
+                            }
+                        },
+                    )
+                },
+                |_| panic!("unexpected success"),
+            );
+            assert_eq!(code, PamError::IGNORE);
+            assert_eq!(seen.get(), None, "unseal={unseal}: non-wait must pass None");
+        }
+
+        let t0 = Instant::now();
+        let attempts = Cell::new(0usize);
+        let code = run_wait_loop(
+            true,
+            budget,
+            gap,
+            || t0,
+            |_| panic!("terminal outcome must not sleep"),
+            |wait_deadline| {
+                run_primary_attempt(
+                    false,
+                    false,
+                    wait_deadline,
+                    || t0,
+                    |_| panic!("unexpected unseal"),
+                    |deadline| {
+                        assert_eq!(deadline, Some(t0 + budget));
+                        attempts.set(attempts.get() + 1);
+                        VerifyOutcome {
+                            code: PamError::IGNORE,
+                            stop_wait: true,
+                        }
+                    },
+                )
+            },
+            |_| panic!("unexpected success"),
+        );
+        assert_eq!(code, PamError::IGNORE);
+        assert_eq!(attempts.get(), 1);
     }
 
     /// Compile-only contract: the pinned pamlume interface must expose token

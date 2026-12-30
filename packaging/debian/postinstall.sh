@@ -34,6 +34,17 @@ case "${1:-}" in
             # rule yet.
             systemd-tmpfiles --create irlume.conf || true
         fi
+        # Record whether irlumed.service was already running before a first
+        # configure enables and starts it: an adopted pre-existing daemon still
+        # needs try-restart to pick up the new binary and AppArmor profile,
+        # whereas a freshly started daemon should finish its first model load
+        # uninterrupted.
+        daemon_was_active=0
+        if [ -z "${2:-}" ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] &&
+            command -v systemctl >/dev/null 2>&1 &&
+            systemctl is-active --quiet irlumed.service 2>/dev/null; then
+            daemon_was_active=1
+        fi
         # Enable units ONLY on first configure ($2 empty). On a live systemd
         # root, enable --now also starts them; on an offline/chroot/DPKG_ROOT
         # root, enable persistently without starting or touching live services.
@@ -133,7 +144,8 @@ case "${1:-}" in
                 systemctl enable irlumed.socket 2>/dev/null || true
             fi
         fi
-        if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+        if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] &&
+            { [ -n "${2:-}" ] || [ "$daemon_was_active" -eq 1 ]; }; then
             systemctl try-restart irlumed.service 2>/dev/null || true
         fi
         cat <<'EOF'

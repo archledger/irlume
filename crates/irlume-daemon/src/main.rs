@@ -1552,7 +1552,10 @@ fn main() {
     // WatchdogSec=10s). An idle worker reports healthy, which is exactly right
     // for a daemon that is still coming up. No-op unless the unit asked for a
     // watchdog, so a hand-run daemon and the tests are unaffected (#141).
-    spawn_watchdog();
+    if let Err(e) = spawn_watchdog() {
+        jout_err!("irlumed: {e}; exiting for service-manager recovery");
+        std::process::exit(1);
+    }
     let det = env_or("IRLUME_DET_MODEL", "/etc/irlume/det.onnx");
     let model = env_or("IRLUME_MODEL", "/etc/irlume/face.onnx");
     let adapter = env_or("IRLUME_IR_ADAPTER", "/etc/irlume/ir_adapter.onnx");
@@ -5412,24 +5415,39 @@ fn notify_watchdog(socket: &str) -> std::io::Result<()> {
 /// hand-run daemon and the test suite are unaffected. The no-progress deadline
 /// is half the watchdog period, so a wedge is reported after one missed ping
 /// rather than sitting until the period expires twice.
-fn spawn_watchdog() {
-    let (Ok(socket), Ok(usec)) = (
-        std::env::var("NOTIFY_SOCKET"),
-        std::env::var("WATCHDOG_USEC"),
-    ) else {
-        return;
+///
+/// Returns an error if systemd requested watchdog notifications and spawning
+/// the watchdog thread fails.
+fn spawn_watchdog() -> Result<(), String> {
+    let socket = std::env::var("NOTIFY_SOCKET").ok();
+    let usec = std::env::var("WATCHDOG_USEC").ok();
+    spawn_watchdog_with(socket.as_deref(), usec.as_deref(), |name, task| {
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(task)
+            .map(|_| ())
+    })
+}
+
+fn spawn_watchdog_with<F>(socket: Option<&str>, usec: Option<&str>, launch: F) -> Result<(), String>
+where
+    F: FnOnce(String, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+{
+    let (Some(socket), Some(usec)) = (socket, usec) else {
+        return Ok(());
     };
     let Ok(usec) = usec.parse::<u64>() else {
-        return;
+        return Ok(());
     };
     if socket.is_empty() || usec == 0 {
-        return;
+        return Ok(());
     }
+    let socket = socket.to_owned();
     let period = std::time::Duration::from_micros(usec);
     let interval = period / 2;
-    std::thread::Builder::new()
-        .name("irlume-watchdog".into())
-        .spawn(move || {
+    launch(
+        "irlume-watchdog".into(),
+        Box::new(move || {
             let mut complained = false;
             loop {
                 std::thread::sleep(interval);
@@ -5451,8 +5469,9 @@ fn spawn_watchdog() {
                     jout_err!("irlumed: watchdog ping failed: {e}");
                 }
             }
-        })
-        .ok();
+        }),
+    )
+    .map_err(|e| format!("could not start the systemd watchdog thread: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -13828,6 +13847,17 @@ fn dispatch_after_authorization(
                 .iter_mut()
                 .find(|p| p.name == profile)
                 .ok_or(format!("no face profile '{profile}'"))?;
+            let removed_spaces: std::collections::BTreeSet<String> = p
+                .scans
+                .iter()
+                .filter(|s| s.name == scan)
+                .map(|s| {
+                    s.embed_space
+                        .as_deref()
+                        .unwrap_or(irlume_core::storage::LEGACY_RECOGNIZER_SPACE)
+                        .to_owned()
+                })
+                .collect();
             let before = p.scans.len();
             p.scans.retain(|s| s.name != scan);
             if p.scans.len() == before {
@@ -13835,6 +13865,14 @@ fn dispatch_after_authorization(
             } else if p.scans.is_empty() {
                 Err("a profile must keep at least one scan; delete the profile instead".into())
             } else {
+                // Saved IR-to-RGB fits are derived from the profile's scan set
+                // for each recognizer space (ADR-0024). Invalidate affected
+                // recognizers' v2 and legacy calibrations while leaving
+                // unaffected recognizers untouched.
+                for space in removed_spaces {
+                    p.set_calib_v2_for(&space, None);
+                    p.set_calib_for(&space, None);
+                }
                 Ok(format!("deleted scan '{scan}' from '{profile}'"))
             }
         }),
@@ -25594,6 +25632,56 @@ mod tests {
         assert!(!camera_owner_wedged(short), "unwound work is idle");
     }
 
+    #[test]
+    fn spawn_watchdog_reports_launch_failure_and_skips_when_unsupervised() {
+        // Unsupervised or invalid watchdog env must be a no-op with zero launch calls.
+        for (socket, usec) in [
+            (None, None),
+            (Some("@notify"), None),
+            (None, Some("90000000")),
+            (Some(""), Some("90000000")),
+            (Some("@notify"), Some("0")),
+            (Some("@notify"), Some("invalid")),
+        ] {
+            let mut launched = false;
+            let res = spawn_watchdog_with(socket, usec, |_, _| {
+                launched = true;
+                Ok(())
+            });
+            assert!(
+                res.is_ok(),
+                "unsupervised ({socket:?}, {usec:?}) must succeed: {res:?}"
+            );
+            assert!(
+                !launched,
+                "unsupervised ({socket:?}, {usec:?}) must not launch watchdog"
+            );
+        }
+
+        // Supervised with a working launcher succeeds and names the thread.
+        let mut launched_name = None;
+        let ok = spawn_watchdog_with(Some("@notify"), Some("90000000"), |name, _task| {
+            launched_name = Some(name);
+            Ok(())
+        });
+        assert!(ok.is_ok(), "working launcher must succeed: {ok:?}");
+        assert_eq!(launched_name.as_deref(), Some("irlume-watchdog"));
+
+        // Supervised with a failing launcher returns a diagnostic error instead
+        // of silently continuing without a watchdog sender.
+        let err = spawn_watchdog_with(Some("@notify"), Some("90000000"), |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated thread exhaustion",
+            ))
+        })
+        .expect_err("failed watchdog spawn must return an error");
+        assert!(
+            err.contains("watchdog") && err.contains("simulated thread exhaustion"),
+            "unexpected diagnostic: {err}"
+        );
+    }
+
     /// Startup leaves the process with a zero core limit and not dumpable.
     ///
     /// Both settings are process-wide, so they are applied in a child copy of
@@ -30878,6 +30966,181 @@ mod tests {
             Response::Error(msg) => assert_eq!(msg, "'carol' is not enrolled"),
             other => panic!("second delete must report unenrolled, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn delete_scan_invalidates_affected_calibrations_and_preserves_others() {
+        let _g = env_lock();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let mut e = engine();
+        let sb = sandbox("del-scan-calib");
+        let root = peer(0);
+
+        let rgb_rows = vec![
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let ir_rows = vec![
+            vec![0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![-0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.96, 0.28, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let v2_fit =
+            irlume_core::calib::fit_isometric(&ir_rows, &rgb_rows).expect("three-pair v2 fit");
+        assert_eq!(v2_fit.fitted_pairs(), 3);
+        let legacy_fit =
+            irlume_core::calib::fit(&ir_rows, &rgb_rows).expect("three-pair legacy fit");
+        assert_eq!(legacy_fit.fitted_pairs, 3);
+
+        let make_pair = |name: &str, idx: usize, embed_space: Option<&str>| FaceScan {
+            name: name.into(),
+            rgb: rgb_rows[idx].clone(),
+            ir: Some(ir_rows[idx].clone()),
+            ir_space: Some(irlume_core::storage::IR_RAW_SPACE.into()),
+            embed_space: embed_space.map(str::to_owned),
+            ..rgb_scan(name, idx)
+        };
+
+        // 1. Delete one of three tagged pairs for recognizer A: both v2 and
+        //    legacy calibrations for A must be absent on reload while B stays.
+        let mut enr = enrollment_with("carol", &[]);
+        enr.profiles[0].scans = vec![
+            make_pair("A1", 0, Some("embed:model-a")),
+            make_pair("A2", 1, Some("embed:model-a")),
+            make_pair("A3", 2, Some("embed:model-a")),
+            make_pair("B1", 0, Some("embed:model-b")),
+            make_pair("B2", 1, Some("embed:model-b")),
+            make_pair("B3", 2, Some("embed:model-b")),
+        ];
+        enr.profiles[0].set_calib_v2_for("embed:model-a", Some(v2_fit.clone()));
+        enr.profiles[0].set_calib_for("embed:model-a", Some(legacy_fit.clone()));
+        enr.profiles[0].set_calib_v2_for("embed:model-b", Some(v2_fit.clone()));
+        enr.profiles[0].set_calib_for("embed:model-b", Some(legacy_fit.clone()));
+        write_enrollment(&sb.dir, &enr);
+
+        match dispatch(
+            Request::DeleteScan {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+                scan: "A3".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Ok(msg) => assert_eq!(msg, "deleted scan 'A3' from 'Face Profile 1'"),
+            other => panic!("tagged scan delete must succeed, got {other:?}"),
+        }
+        let reloaded = e
+            .enrollment_store()
+            .load_unmoved("carol")
+            .unwrap()
+            .expect("enrollment present");
+        let prof = &reloaded.profiles[0];
+        assert_eq!(prof.scans.len(), 5);
+        assert!(
+            prof.calib_v2_for("embed:model-a").is_none(),
+            "deleted recognizer v2 calibration must be invalidated"
+        );
+        assert!(!prof.ir_calibs_v2.contains_key("embed:model-a"));
+        assert!(
+            prof.calib_for("embed:model-a").is_none(),
+            "deleted recognizer legacy calibration must be invalidated"
+        );
+        assert!(!prof.ir_calibs.contains_key("embed:model-a"));
+        assert_eq!(
+            prof.calib_v2_for("embed:model-b"),
+            Some(&v2_fit),
+            "unaffected recognizer v2 calibration must be preserved"
+        );
+        assert!(
+            prof.calib_for("embed:model-b").is_some(),
+            "unaffected recognizer legacy calibration must be preserved"
+        );
+
+        // 2. Legacy recognizer scans (`embed_space: None`) invalidate both v2
+        //    and the legacy `ir_calib` mirror while preserving other recognizers.
+        let legacy_space = irlume_core::storage::LEGACY_RECOGNIZER_SPACE;
+        let mut legacy_enr = enrollment_with("carol", &[]);
+        legacy_enr.profiles[0].scans = vec![
+            make_pair("L1", 0, None),
+            make_pair("L2", 1, None),
+            make_pair("L3", 2, None),
+            make_pair("B1", 0, Some("embed:model-b")),
+        ];
+        legacy_enr.profiles[0].set_calib_v2_for(legacy_space, Some(v2_fit.clone()));
+        legacy_enr.profiles[0].set_calib_for(legacy_space, Some(legacy_fit.clone()));
+        legacy_enr.profiles[0].set_calib_v2_for("embed:model-b", Some(v2_fit.clone()));
+        assert!(legacy_enr.profiles[0].ir_calib.is_some());
+        write_enrollment(&sb.dir, &legacy_enr);
+
+        match dispatch(
+            Request::DeleteScan {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+                scan: "L3".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Ok(msg) => assert_eq!(msg, "deleted scan 'L3' from 'Face Profile 1'"),
+            other => panic!("legacy scan delete must succeed, got {other:?}"),
+        }
+        let reloaded = e
+            .enrollment_store()
+            .load_unmoved("carol")
+            .unwrap()
+            .expect("enrollment present");
+        let prof = &reloaded.profiles[0];
+        assert!(prof.calib_v2_for(legacy_space).is_none());
+        assert!(!prof.ir_calibs_v2.contains_key(legacy_space));
+        assert!(prof.calib_for(legacy_space).is_none());
+        assert!(!prof.ir_calibs.contains_key(legacy_space));
+        assert!(
+            prof.ir_calib.is_none(),
+            "legacy ir_calib mirror must be cleared on legacy scan deletion"
+        );
+        assert_eq!(prof.calib_v2_for("embed:model-b"), Some(&v2_fit));
+
+        // 3. Refused last-scan deletion leaves the on-disk file and saved
+        //    calibrations completely unchanged.
+        let mut single_enr = enrollment_with("carol", &[]);
+        single_enr.profiles[0].scans = vec![make_pair("Only", 0, None)];
+        single_enr.profiles[0].set_calib_v2_for(legacy_space, Some(v2_fit.clone()));
+        single_enr.profiles[0].set_calib_for(legacy_space, Some(legacy_fit.clone()));
+        write_enrollment(&sb.dir, &single_enr);
+        let before_bytes = std::fs::read(sb.dir.join("carol.json")).unwrap();
+
+        match dispatch(
+            Request::DeleteScan {
+                user: "carol".into(),
+                profile: "Face Profile 1".into(),
+                scan: "Only".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::Error(msg) => assert_eq!(
+                msg,
+                "a profile must keep at least one scan; delete the profile instead"
+            ),
+            other => panic!("last-scan delete must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(sb.dir.join("carol.json")).unwrap(),
+            before_bytes,
+            "refused last-scan delete must leave the enrollment file unchanged"
+        );
+        let reloaded = e
+            .enrollment_store()
+            .load_unmoved("carol")
+            .unwrap()
+            .expect("enrollment present");
+        assert_eq!(
+            reloaded.profiles[0].calib_v2_for(legacy_space),
+            Some(&v2_fit)
+        );
+        assert!(reloaded.profiles[0].ir_calib.is_some());
     }
 
     #[test]

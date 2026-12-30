@@ -51,6 +51,14 @@ override_dh_installsystemd:
 	# install the units. Only irlume ships systemd units.
 	dh_installsystemd -pirlume --no-start --restart-after-upgrade irlumed.service irlumed.socket
 	dh_installsystemd -pirlume irlume-reconcile.path irlume-reconcile.service irlume-reconcile.timer
+	# LightDM refresh units are pulled in by LightDM's drop-in, not enabled or
+	# started independently, and must stop only on final package removal (never
+	# upgrades). dh_installsystemd prepends prerm snippets in LIFO order, so
+	# list the worker first and its path/timer triggers second to stop triggers
+	# before the worker in prerm. Never stop irlume-lightdm-prepare.service
+	# (LightDM Requires it).
+	dh_installsystemd -pirlume --no-enable --no-start --no-stop-on-upgrade irlume-lightdm-refresh.service
+	dh_installsystemd -pirlume --no-enable --no-start --no-stop-on-upgrade irlume-lightdm-refresh.path irlume-lightdm-refresh.timer
 
 override_dh_auto_install:
 	install -D -m0644 packaging/desktop/io.github.archledger.Irlume.desktop \

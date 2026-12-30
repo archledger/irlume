@@ -6087,6 +6087,111 @@ fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
         .all(|request| matches!(request, Request::Authenticate { .. })));
 }
 
+/// Regression for slow replies in `wait` mode on both primary routes
+/// (verify-only and unseal): each in-flight request must share the single 20 s
+/// `WAIT_BUDGET` instead of receiving a fresh 25 s reply budget on a late retry.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_wait_mode_bounds_slow_primary_verify_and_unseal_replies_to_shared_budget() {
+    use std::sync::Condvar;
+
+    const WAIT_BUDGET: Duration = Duration::from_secs(20);
+    const REPLY_DELAY: Duration = Duration::from_secs(14);
+    let Some(h) = Harness::try_new("wait-slow-primary-budget") else {
+        return;
+    };
+
+    for (label, args, expect_unseal) in [("verify", "wait", false), ("unseal", "unseal wait", true)]
+    {
+        let checker = h.write_token_checker(label, FIXED_TEST_TOKEN, true);
+        let checked = checker.with_extension("passed");
+        assert!(!checked.try_exists().unwrap());
+        let service = format!("irlume-wait-slow-{label}");
+        h.write_service(
+            &service,
+            &[
+                h.auth_line("sufficient", args),
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
+            ],
+        );
+
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_srv = Arc::clone(&stop);
+        let log = serve(&h.socket, move |_| {
+            let (lock, cvar) = &*stop_srv;
+            let guard = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(guard, REPLY_DELAY, |stopped| !*stopped);
+            if expect_unseal {
+                Response::Error("no match".into())
+            } else {
+                camera_lease_reply()
+            }
+        });
+
+        let outer = WAIT_BUDGET + Duration::from_secs(20);
+        let started = Instant::now();
+        let (ok, out) = match h.run_bounded(
+            &service,
+            &["authenticate"],
+            &format!("{FIXED_TEST_TOKEN}\n"),
+            outer,
+        ) {
+            Ok(run) => run,
+            Err(TimedOut(after)) => {
+                let (lock, cvar) = &*stop;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+                panic!("{label}: pamtester timed out after {after:?}");
+            }
+        };
+        let took = started.elapsed();
+
+        {
+            let (lock, cvar) = &*stop;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let requests = log.lock().unwrap().clone();
+        drop(log);
+
+        assert!(
+            ok,
+            "{label}: slow wait must fall back to password prompt: {out}"
+        );
+        assert!(
+            checked.try_exists().unwrap(),
+            "{label}: password checker was bypassed"
+        );
+        assert!(!out.contains(FIXED_TEST_TOKEN), "{label}: {out}");
+        assert!(
+            took >= Duration::from_secs(19),
+            "{label}: wait ended prematurely before budget: {took:?}"
+        );
+        assert!(
+            took < WAIT_BUDGET + Duration::from_secs(4),
+            "{label}: slow second reply overran the 20 s shared wait budget: {took:?}"
+        );
+        assert_eq!(
+            requests.len(),
+            2,
+            "{label}: expected first reply + one bounded retry, got {} requests",
+            requests.len()
+        );
+        if expect_unseal {
+            assert!(requests
+                .iter()
+                .all(|req| matches!(req, Request::UnsealPassword { .. })));
+        } else {
+            assert!(requests
+                .iter()
+                .all(|req| matches!(req, Request::Authenticate { .. })));
+        }
+    }
+}
+
 /// Terminal operational outcomes (`LidClosed`, `PrivacyShutter`,
 /// `StartupTimedOut`, `DeadlineExpired`, `EnrollmentWaitExhausted`) stop
 /// `wait` mode after one attempt and fall back to the password without

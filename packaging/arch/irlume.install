@@ -124,6 +124,13 @@ EOF
 }
 
 pre_remove() {
+    # These are pulled in by LightDM, not enabled independently. Stop the
+    # triggers before their worker, but never stop the preparation unit:
+    # LightDM Requires it, so stopping it would take the greeter down too.
+    if [ -d /run/systemd/system ]; then
+        systemctl stop irlume-lightdm-refresh.path irlume-lightdm-refresh.timer 2>/dev/null || true
+        systemctl stop irlume-lightdm-refresh.service 2>/dev/null || true
+    fi
     systemctl disable --now irlumed.socket irlumed.service 2>/dev/null || true
     systemctl disable --now irlume-reconcile.path 2>/dev/null || true
     systemctl disable --now irlume-reconcile.timer 2>/dev/null || true

@@ -184,7 +184,17 @@ impl ScopedProfileView {
     #[must_use]
     pub fn readiness(&self, embed_space: &str, ir_space: &str, ir_dim: usize) -> GroupReadiness {
         let rgb = self.rgb_candidates(embed_space).count();
-        let ir_pairs = self.ir_candidates(ir_space, ir_dim).count();
+        let ir_pairs = if ir_dim == 0 {
+            0
+        } else {
+            self.rgb_candidates(embed_space)
+                .filter(|scan| {
+                    scan.rgb.len() == ir_dim
+                        && scan.ir_space.as_deref() == Some(ir_space)
+                        && scan.ir.as_ref().is_some_and(|ir| ir.len() == ir_dim)
+                })
+                .count()
+        };
         GroupReadiness {
             scan_count: self.scans.len(),
             capture_target_met: self.scans.len() >= crate::storage::DEFAULT_ENROLL_SCANS,
@@ -393,7 +403,7 @@ mod tests {
     fn scan(pitch: f32, ratio: f32, with_ir: bool) -> FaceScan {
         FaceScan {
             name: "s".into(),
-            rgb: vec![0.5; 8],
+            rgb: vec![0.5; 4],
             ir: with_ir.then(|| vec![0.25; 4]),
             ir_space: with_ir.then(|| "adapter:test".into()),
             embed_space: Some("embed:test".into()),
@@ -533,6 +543,96 @@ mod tests {
         assert!(readiness.calibration_fittable);
         assert_eq!(readiness.compatible_rgb_candidates, 3);
         assert_eq!(readiness.compatible_ir_pairs, 3);
+    }
+
+    #[test]
+    fn readiness_scopes_compatible_ir_pairs_to_recognizer_and_both_widths() {
+        let make_raw = |embed_space: Option<&str>, rgb_len: usize, ir_len: usize| FaceScan {
+            name: "s".into(),
+            rgb: vec![0.5; rgb_len],
+            ir: Some(vec![0.25; ir_len]),
+            ir_space: Some(crate::storage::IR_RAW_SPACE.into()),
+            embed_space: embed_space.map(str::to_owned),
+            ir_center_edge_ratio: 1.5,
+            ir_brightness: 1.0,
+            pitch: 0.1,
+            captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
+            generation: None,
+        };
+
+        // 10 valid raw pairs for recognizer A: querying recognizer B must see 0
+        // compatible IR pairs and calibration_fittable == false while keeping
+        // the raw capture target independent.
+        let mut view = ScopedProfileView {
+            profile: "main".into(),
+            scans: (0..crate::storage::DEFAULT_ENROLL_SCANS)
+                .map(|_| make_raw(Some("embed:model-a"), 8, 8))
+                .collect(),
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+        let r0 = view.readiness("embed:model-b", crate::storage::IR_RAW_SPACE, 8);
+        assert_eq!(r0.scan_count, crate::storage::DEFAULT_ENROLL_SCANS);
+        assert!(r0.capture_target_met);
+        assert_eq!(r0.compatible_rgb_candidates, 0);
+        assert_eq!(r0.compatible_ir_pairs, 0);
+        assert!(!r0.calibration_fittable);
+
+        // Incompatible RGB width for B must not count toward B's compatible IR pairs.
+        view.scans.push(make_raw(Some("embed:model-b"), 4, 8));
+        view.scans.push(make_raw(Some("embed:model-b"), 8, 4));
+        let r_bad_width = view.readiness("embed:model-b", crate::storage::IR_RAW_SPACE, 8);
+        assert_eq!(r_bad_width.compatible_rgb_candidates, 2);
+        assert_eq!(r_bad_width.compatible_ir_pairs, 0);
+        assert!(!r_bad_width.calibration_fittable);
+
+        // Add 2 valid pairs for B -> 2 compatible pairs, still below MIN_FIT_PAIRS.
+        view.scans.push(make_raw(Some("embed:model-b"), 8, 8));
+        view.scans.push(make_raw(Some("embed:model-b"), 8, 8));
+        let r2 = view.readiness("embed:model-b", crate::storage::IR_RAW_SPACE, 8);
+        assert_eq!(r2.compatible_ir_pairs, 2);
+        assert!(!r2.calibration_fittable);
+
+        // Add a 3rd valid pair for B -> 3 compatible pairs, now fittable.
+        view.scans.push(make_raw(Some("embed:model-b"), 8, 8));
+        let r3 = view.readiness("embed:model-b", crate::storage::IR_RAW_SPACE, 8);
+        assert_eq!(r3.compatible_ir_pairs, 3);
+        assert!(r3.calibration_fittable);
+
+        // Zero requested IR width never counts as a compatible pair, even for
+        // degenerate zero-length vectors.
+        view.scans.push(make_raw(Some("embed:model-b"), 0, 0));
+        let r_zero = view.readiness("embed:model-b", crate::storage::IR_RAW_SPACE, 0);
+        assert_eq!(r_zero.compatible_ir_pairs, 0);
+        assert!(!r_zero.calibration_fittable);
+
+        // Legacy recognizer mapping (`embed_space: None` maps to LEGACY_RECOGNIZER_SPACE).
+        let legacy_view = ScopedProfileView {
+            profile: "legacy".into(),
+            scans: vec![
+                make_raw(None, 8, 8),
+                make_raw(None, 8, 8),
+                make_raw(None, 8, 8),
+                make_raw(None, 4, 8),
+            ],
+            ir_calibs: Default::default(),
+            ir_calibs_v2: Default::default(),
+        };
+        let legacy_hit = legacy_view.readiness(
+            crate::storage::LEGACY_RECOGNIZER_SPACE,
+            crate::storage::IR_RAW_SPACE,
+            8,
+        );
+        assert_eq!(legacy_hit.compatible_rgb_candidates, 4);
+        assert_eq!(legacy_hit.compatible_ir_pairs, 3);
+        assert!(legacy_hit.calibration_fittable);
+        let legacy_miss = legacy_view.readiness("embed:other", crate::storage::IR_RAW_SPACE, 8);
+        assert_eq!(legacy_miss.compatible_rgb_candidates, 0);
+        assert_eq!(legacy_miss.compatible_ir_pairs, 0);
+        assert!(!legacy_miss.calibration_fittable);
     }
 
     #[test]

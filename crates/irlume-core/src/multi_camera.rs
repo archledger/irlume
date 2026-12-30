@@ -1928,6 +1928,7 @@ mod tests {
         for n in 0..crate::storage::DEFAULT_ENROLL_SCANS {
             let mut s = scan();
             s.name = format!("s{n}");
+            s.rgb = vec![0.0; 4];
             s.ir = Some(vec![0.25; 4]);
             s.ir_space = Some("adapter:live".into());
             s.embed_space = Some("embed:live".into());

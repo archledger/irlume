@@ -665,6 +665,96 @@ fn support_report_json_treats_invalid_daemon_reply_as_collection_failed_and_coll
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn support_report_json_surfaces_unknown_coverage_when_daemon_omits_truncation_flag() {
+    use irlume_common::diagnostics::SupportSnapshot;
+    use irlume_common::Response;
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let root = std::env::temp_dir().join(format!("irlume-sr-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let snapshot = SupportSnapshot::bounded(
+        1_200_000,
+        1_800_000,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .with_query_metadata_opt(600_000, None);
+    let reply = serde_json::to_string(&Response::SupportSnapshot(Box::new(snapshot))).unwrap();
+
+    let sock = root.join("overflow.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !stop_server.load(Ordering::Acquire) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut line = String::new();
+                    let _ =
+                        std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                    let response = if line.contains("SupportSnapshot") {
+                        reply.as_str()
+                    } else {
+                        r#"{"Error":"bad request"}"#
+                    };
+                    let _ = writeln!(stream, "{response}");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["support-report", "--json", "--contract", "1"])
+        .env("IRLUME_SOCKET", &sock)
+        .current_dir(&root)
+        .output()
+        .expect("run irlume");
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "stderr must be empty: {output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(
+        doc["data"]["daemon"].get("events_truncated_by_cap"),
+        None,
+        "unknown daemon truncation coverage must stay omitted on wire: {doc}"
+    );
+    assert_eq!(
+        doc["data"]["event_query"]["incomplete_reasons"],
+        serde_json::json!(["eviction_tracking_overflow"]),
+        "CLI must preserve unknown coverage in event_query.incomplete_reasons: {doc}"
+    );
+    assert_eq!(
+        doc["data"]["event_query"]["truncation_coverage_unknown"],
+        serde_json::json!(true),
+        "CLI must emit truncation_coverage_unknown=true: {doc}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A refusal happens before the stream begins, so it must arrive as the single
 /// document every other refusal uses. A consumer that mis-invoked the command
 /// should not have to parse NDJSON to discover it mis-invoked the command.

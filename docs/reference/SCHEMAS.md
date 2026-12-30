@@ -8,7 +8,7 @@ the current doctor check ID registry.
 ## Machine API envelope
 
 [machine-api-v1.schema.json](../../schemas/machine-api-v1.schema.json)
-<!-- canonical JSON sha256: 69791cf33caee7764e1644aa21b301187608371cbc8325edb6b47a931214be14 -->
+<!-- canonical JSON sha256: 173c47bcd2d23bcdb5b6595111ab92ef595a16b90e87f16a357565194181b952 -->
 
 | Field | Unconditionally required | Schema |
 |---|---|---|

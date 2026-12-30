@@ -2711,14 +2711,18 @@
         },
         "incomplete_reasons": {
           "type": "array",
-          "maxItems": 3,
+          "maxItems": 4,
           "items": {
             "enum": [
               "clamped_to_retention_ceiling",
               "daemon_started_within_window",
-              "event_cap_reached"
+              "event_cap_reached",
+              "eviction_tracking_overflow"
             ]
           }
+        },
+        "truncation_coverage_unknown": {
+          "type": "boolean"
         }
       }
     },

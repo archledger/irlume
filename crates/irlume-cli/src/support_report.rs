@@ -122,6 +122,7 @@ pub(crate) enum IncompleteCoverageReason {
     ClampedToRetentionCeiling,
     DaemonStartedWithinWindow,
     EventCapReached,
+    EvictionTrackingOverflow,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -136,6 +137,8 @@ pub(crate) struct EventQueryMetadata {
     pub daemon_uptime_ms: Option<u64>,
     pub account_scope: EventAccountScope,
     pub incomplete_reasons: Vec<IncompleteCoverageReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_coverage_unknown: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -873,12 +876,26 @@ fn build_event_query(window: SinceWindow, daemon: Option<&SupportSnapshot>) -> E
     if daemon_uptime_ms.is_some_and(|uptime| uptime < effective_since_ms) {
         incomplete_reasons.push(IncompleteCoverageReason::DaemonStartedWithinWindow);
     }
+    let mut truncation_coverage_unknown = None;
     if let Some(snapshot) = daemon {
-        let cap_hit = snapshot.events_truncated_by_cap().unwrap_or_else(|| {
-            snapshot.events().len() >= usize::try_from(max_events).unwrap_or(usize::MAX)
-        });
-        if cap_hit {
-            incomplete_reasons.push(IncompleteCoverageReason::EventCapReached);
+        match snapshot.events_truncated_by_cap() {
+            Some(true) => {
+                incomplete_reasons.push(IncompleteCoverageReason::EventCapReached);
+            }
+            Some(false) => {}
+            None if snapshot.queried_since_ms().is_none() => {
+                // Legacy daemon predating query-metadata fields: fall back to
+                // checking whether the returned event list reached the cap.
+                if snapshot.events().len() >= usize::try_from(max_events).unwrap_or(usize::MAX) {
+                    incomplete_reasons.push(IncompleteCoverageReason::EventCapReached);
+                }
+            }
+            None => {
+                // Current daemon explicitly omitted events_truncated_by_cap
+                // because bounded eviction tracking overflowed within window.
+                incomplete_reasons.push(IncompleteCoverageReason::EvictionTrackingOverflow);
+                truncation_coverage_unknown = Some(true);
+            }
         }
     }
     EventQueryMetadata {
@@ -891,6 +908,7 @@ fn build_event_query(window: SinceWindow, daemon: Option<&SupportSnapshot>) -> E
         daemon_uptime_ms,
         account_scope,
         incomplete_reasons,
+        truncation_coverage_unknown,
     }
 }
 
@@ -2285,6 +2303,13 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
                 )
                 .unwrap();
             }
+        } else if query.incomplete_reasons == [IncompleteCoverageReason::EvictionTrackingOverflow] {
+            writeln!(
+                body,
+                "  coverage: unknown ({})",
+                incomplete_reason_text(IncompleteCoverageReason::EvictionTrackingOverflow)
+            )
+            .unwrap();
         } else {
             let reasons = query
                 .incomplete_reasons
@@ -3069,6 +3094,9 @@ fn incomplete_reason_text(value: IncompleteCoverageReason) -> &'static str {
             "daemon started within requested window"
         }
         IncompleteCoverageReason::EventCapReached => "event retention cap reached",
+        IncompleteCoverageReason::EvictionTrackingOverflow => {
+            "daemon eviction tracking overflowed within window; earlier events may have been omitted"
+        }
     }
 }
 
@@ -5667,6 +5695,42 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
                 .incomplete_reasons
                 .contains(&IncompleteCoverageReason::EventCapReached),
             "None should fall back to len() >= max_events"
+        );
+        assert_eq!(q_legacy.truncation_coverage_unknown, None);
+
+        // Current daemon explicitly reports unknown truncation coverage
+        // (queried_since_ms = Some, events_truncated_by_cap = None) even with
+        // fewer than 256 events and daemon uptime exceeding the window: CLI
+        // must NOT claim complete coverage in text or JSON.
+        let snap_unknown_overflow = SupportSnapshot::bounded(
+            1_200_000,
+            MAX_HISTORY_MS,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_query_metadata_opt(600_000, None);
+        let q_unknown =
+            build_event_query(SinceWindow::default_window(), Some(&snap_unknown_overflow));
+        assert_eq!(
+            q_unknown.incomplete_reasons,
+            vec![IncompleteCoverageReason::EvictionTrackingOverflow]
+        );
+        assert_eq!(q_unknown.truncation_coverage_unknown, Some(true));
+        let mut report = fixture_report();
+        report.daemon = Some(snap_unknown_overflow);
+        report.event_query = Some(q_unknown);
+        let text = String::from_utf8(render_text(&report).unwrap()).unwrap();
+        assert!(
+            text.contains(
+                "  coverage: unknown (daemon eviction tracking overflowed within window; earlier events may have been omitted)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("coverage: within daemon uptime and retention bounds"),
+            "unknown overflow coverage must never render as complete: {text}"
         );
     }
 

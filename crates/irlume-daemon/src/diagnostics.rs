@@ -116,10 +116,17 @@ struct Inner {
     /// [`MAX_EVICTED_ACCOUNT_WATERMARKS`] entries and pruned on retention expiry.
     evicted_account_watermarks: BTreeMap<u32, u64>,
     /// Most recent evicted timestamp dropped when [`Inner::evicted_account_watermarks`]
-    /// reached [`MAX_EVICTED_ACCOUNT_WATERMARKS`]. While within the queried window,
-    /// a non-root owner without a surviving active ring in-window cannot be proved
-    /// untruncated, so the snapshot omits `events_truncated_by_cap` (`None`).
+    /// reached [`MAX_EVICTED_ACCOUNT_WATERMARKS`]. Under bounded memory, while
+    /// this timestamp falls within a non-root reader's queried window and the
+    /// reader does not hold a continuous pre-overflow ring, the daemon reports
+    /// coarse cache-overflow uncertainty (`events_truncated_by_cap: None`) with
+    /// zero per-account count or identity disclosure.
     evicted_watermark_overflow_ms: Option<u64>,
+    /// For any active account ring created while [`Inner::evicted_watermark_overflow_ms`]
+    /// was set, records that overflow timestamp so a returning account whose
+    /// earlier watermark overflowed cannot falsely claim completeness for a
+    /// window spanning the overflow. Strictly bounded by [`MAX_ACCOUNT_RINGS`].
+    ring_uncertain_before_ms: BTreeMap<Owner, u64>,
     /// Numbers every event in the order recorded, across all rings.
     next_sequence: u64,
     capture: Option<CaptureStatus>,
@@ -305,14 +312,13 @@ impl DiagnosticState {
                 .get(&peer_uid)
                 .is_some_and(|evicted_ms| now_ms.saturating_sub(*evicted_ms) <= since_ms)
         };
-        let has_active_account_ring_in_window = peer_uid != 0
+        let has_active_account_ring =
+            peer_uid != 0 && inner.rings.contains_key(&Owner::Account(peer_uid));
+        let ring_uncertain_in_window = peer_uid != 0
             && inner
-                .rings
+                .ring_uncertain_before_ms
                 .get(&Owner::Account(peer_uid))
-                .is_some_and(|ring| {
-                    ring.iter()
-                        .any(|event| now_ms.saturating_sub(event.recorded_ms) <= since_ms)
-                });
+                .is_some_and(|&uncertain_ms| now_ms.saturating_sub(uncertain_ms) <= since_ms);
         let watermark_overflow_in_window = peer_uid != 0
             && inner
                 .evicted_watermark_overflow_ms
@@ -355,12 +361,17 @@ impl DiagnosticState {
         };
         let truncated_known_true =
             ring_evicted_in_window || account_evicted_in_window || merge_truncated;
+        // Under bounded memory, once evicted_account_watermarks overflows, a
+        // non-root reader without a continuous pre-overflow ring (either no
+        // active ring, or a fresh ring created while overflow_ms was active
+        // within the queried window) receives coarse cache-overflow uncertainty
+        // (`None`) with zero per-account count or identity disclosure.
+        let coverage_uncertain = peer_uid != 0
+            && (ring_uncertain_in_window
+                || (!has_active_account_ring && watermark_overflow_in_window));
         let events_truncated_by_cap = if truncated_known_true {
             Some(true)
-        } else if peer_uid != 0
-            && !has_active_account_ring_in_window
-            && watermark_overflow_in_window
-        {
+        } else if coverage_uncertain {
             None
         } else {
             Some(false)
@@ -812,6 +823,9 @@ fn record_locked(
     prune_expired(inner, now_ms);
     if matches!(owner, Owner::Account(_)) && !inner.rings.contains_key(&owner) {
         make_room_for_an_account(inner);
+        if let Some(overflow_ms) = inner.evicted_watermark_overflow_ms {
+            inner.ring_uncertain_before_ms.insert(owner, overflow_ms);
+        }
     }
     let sequence = inner.next_sequence;
     inner.next_sequence = inner.next_sequence.saturating_add(1);
@@ -867,6 +881,7 @@ fn make_room_for_an_account(inner: &mut Inner) {
             .remove(&owner)
             .and_then(|ring| ring.back().map(|event| event.recorded_ms));
         let prior_evicted_ms = inner.ring_evicted_ms.remove(&owner);
+        inner.ring_uncertain_before_ms.remove(&owner);
         let evicted_ms = match (latest_event_ms, prior_evicted_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -1244,6 +1259,9 @@ fn prune_expired(inner: &mut Inner, now_ms: u64) {
     {
         inner.evicted_watermark_overflow_ms = None;
     }
+    inner
+        .ring_uncertain_before_ms
+        .retain(|owner, uncertain_ms| *uncertain_ms >= cutoff && inner.rings.contains_key(owner));
 }
 
 #[cfg(test)]
@@ -2900,11 +2918,21 @@ mod tests {
         let tracked_evicted = state.snapshot_for(Duration::from_secs(30 * 60), mid_end);
         assert_eq!(tracked_evicted.events_truncated_by_cap(), Some(true));
 
-        // A surviving active account with its own in-window ring reports
-        // Some(false) and does not learn about other accounts' evictions.
-        let surviving = state.snapshot_for(Duration::from_secs(30 * 60), active_end);
+        // A surviving continuous active account created BEFORE watermark
+        // overflow reports Some(false) and learns nothing about other accounts.
+        let surviving = state.snapshot_for(Duration::from_secs(30 * 60), active_start);
         assert_eq!(surviving.events().len(), 1);
         assert_eq!(surviving.events_truncated_by_cap(), Some(false));
+
+        // An unrelated inactive non-root account with no events observes coarse
+        // overflow uncertainty (None) with zero events inside the overflow
+        // window, and Some(false) for a narrow window after the overflow.
+        let inactive_full = state.snapshot_for(Duration::from_secs(30 * 60), 9_999);
+        assert!(inactive_full.events().is_empty());
+        assert_eq!(inactive_full.events_truncated_by_cap(), None);
+        let inactive_short = state.snapshot_for(Duration::from_secs(10), 9_999);
+        assert!(inactive_short.events().is_empty());
+        assert_eq!(inactive_short.events_truncated_by_cap(), Some(false));
 
         // Root always observes accurate truncation via account_ring_evicted_ms.
         assert_eq!(
@@ -2920,11 +2948,42 @@ mod tests {
             Some(false)
         );
 
-        // Once the t = 0 overflow watermark ages past 30m, pruning clears it.
-        clock.advance(Duration::from_secs(11 * 60));
+        // Returning account after watermark overflow: at t = 21m, displaced
+        // account 1000 records a new event (creating a fresh active ring while
+        // evicted_watermark_overflow_ms is active). A 30m window spanning the
+        // overflow must still return None (not a false Some(false)), while a
+        // narrow 10s window strictly after the overflow returns Some(false).
+        clock.advance(Duration::from_secs(60));
+        let op_return = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        op_return.emit(selected());
+
+        let returned_full = state.snapshot_for(Duration::from_secs(30 * 60), 1_000);
+        assert_eq!(returned_full.events().len(), 1);
+        assert_eq!(returned_full.events_truncated_by_cap(), None);
+
+        let returned_short = state.snapshot_for(Duration::from_secs(10), 1_000);
+        assert_eq!(returned_short.events().len(), 1);
+        assert_eq!(returned_short.events_truncated_by_cap(), Some(false));
+
+        // A surviving continuous pre-overflow account not displaced by the
+        // return still keeps exact Some(false).
+        let surviving_still = state.snapshot_for(Duration::from_secs(30 * 60), active_start + 1);
+        assert_eq!(surviving_still.events().len(), 1);
+        assert_eq!(surviving_still.events_truncated_by_cap(), Some(false));
+
+        // Once both the t = 0 and t = 5m overflow watermarks age past 30m
+        // (t = 36m), pruning clears overflow uncertainty for both returning
+        // account 1000 and unrelated inactive account 9999.
+        clock.advance(Duration::from_secs(15 * 60));
         assert_eq!(
             state
                 .snapshot_for(Duration::from_secs(30 * 60), 1_000)
+                .events_truncated_by_cap(),
+            Some(false)
+        );
+        assert_eq!(
+            state
+                .snapshot_for(Duration::from_secs(30 * 60), 9_999)
                 .events_truncated_by_cap(),
             Some(false)
         );

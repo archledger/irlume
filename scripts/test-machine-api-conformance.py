@@ -1319,6 +1319,20 @@ class ContractTests(unittest.TestCase):
                     f"strict validator must reject bad context_age={bad_age}",
                 )
 
+        # Current daemon omitting events_truncated_by_cap on watermark overflow
+        # surfaces eviction_tracking_overflow + truncation_coverage_unknown=true.
+        overflow_doc = copy.deepcopy(full_doc)
+        overflow_doc["data"]["daemon"].pop("events_truncated_by_cap", None)
+        overflow_doc["data"]["event_query"]["incomplete_reasons"] = [
+            "eviction_tracking_overflow"
+        ]
+        overflow_doc["data"]["event_query"]["truncation_coverage_unknown"] = True
+        self.assertEqual(
+            validate_strict(overflow_doc),
+            [],
+            "strict validator must accept unknown overflow coverage metadata",
+        )
+
         # Invalid nested types, token formats, and bounds fail both open and strict.
         invalid_shape_mutations = [
             ("daemon.events=string", lambda d: d["data"]["daemon"].__setitem__("events", "bad")),

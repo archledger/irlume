@@ -181,6 +181,15 @@ Anything derived from the daemon carries `known`. **Unknown is not zero**: when
 consumer cannot mistake "we could not find out" for "this account has nothing
 enrolled".
 
+`enrollment.has_compatible_scans` is an optional additive boolean present only
+when `enrollment.known` is `true`, `profiles > 0`, and the daemon supplies
+loaded-recognizer scan compatibility metadata (`true` when at least one stored
+scan matches the loaded recognizer; `false` when enrolled profiles exist with
+zero compatible scans). It is omitted when `enrollment.known` is `false`, when
+`profiles == 0`, or on older contract-1 daemons that omit recognizer
+compatibility counts, so consumers never confuse absent metadata with zero
+compatible scans.
+
 Status observations share a two-second deadline. A starting or unreachable
 daemon receives no follow-up queries; a slow response leaves remaining fields
 unknown. This bounds daemon/helper waiting, not arbitrary filesystem or process
@@ -437,6 +446,21 @@ surface is cleanly readable or absent:
   FIFO, or a file exceeding the stack size limit). `wired` is reported as
   `false` and `mode` is absent; consumers must treat `read_error: "unreadable"`
   as an inspection failure rather than a confirmed absence of wiring.
+
+`surfaces[].blocked_reason` is an optional additive enum string present only
+when irlume intentionally excludes face authentication from that surface for a
+host policy reason, and is absent, never null, otherwise. Currently defined
+value:
+
+- `remote_seat_lightdm`: emitted on the `lightdm` `login-screen` surface when
+  LightDM's remote-seat exclusion applies (XDMCP or VNC server enabled,
+  unreadable LightDM configuration, or a running LightDM that predates its
+  current configuration).
+
+`declarative_pam` is an optional additive boolean at the top level of `data`.
+It is `true` on hosts where declarative system configuration owns PAM stacks
+(such as NixOS, where imperative `irlume login apply` / `rollback` commands
+refuse) and is omitted on hosts with imperative `/etc/pam.d` management.
 
 `login_manager.known` is false when no `display-manager.service` is set: a
 headless host, or a greeter that registers none. That is not the same as "no

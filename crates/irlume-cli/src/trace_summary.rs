@@ -16,7 +16,8 @@ use irlume_common::diagnostics::{
 
 use crate::trace::{
     collect_segments, ir_washout_exposure_suffix, ir_washout_summary, merge_intervals,
-    recorded_ir_clipping, sequential_intervals, union_us, SegmentRule, StageInterval,
+    recorded_ir_clipping, sequential_intervals, stage_interval_observed, union_us, SegmentRule,
+    StageInterval,
 };
 
 const STAGES_PER_LINE: usize = 4;
@@ -403,6 +404,7 @@ struct OperationAccumulator {
     rgb_streams: RoleStreamTracker,
     ir_streams: RoleStreamTracker,
     intervals: Vec<StageInterval>,
+    left_clipped: bool,
     stages: Vec<StageStats>,
     speculative_identity: Vec<(SpeculativeIdentityOutcome, u64)>,
     emitters: Vec<(EmitterTraceOutcome, u64)>,
@@ -507,11 +509,9 @@ impl OperationAccumulator {
                 if *stage == TraceStage::Finalization {
                     self.finalization_count += 1;
                 }
-                self.intervals.push(StageInterval {
-                    stage: format!("{stage:?}"),
-                    start_us: record.monotonic_us.saturating_sub(*elapsed_us),
-                    end_us: record.monotonic_us,
-                });
+                let observed = stage_interval_observed(*stage, record.monotonic_us, *elapsed_us);
+                self.left_clipped |= observed.left_clipped;
+                self.intervals.push(observed.interval);
                 if let Some(existing) = self.stages.iter_mut().find(|entry| entry.stage == *stage) {
                     existing.count = existing.count.saturating_add(1);
                     existing.min_us = existing.min_us.min(*elapsed_us);
@@ -726,22 +726,40 @@ fn render_operation(
         let stage_union = union_us(&blocks);
         let residual_us = span_us.saturating_sub(stage_union);
 
-        let sequential_us = if trace_schema >= V5_TRACE_SCHEMA_VERSION {
+        let sequential_res = if trace_schema >= V5_TRACE_SCHEMA_VERSION {
             compute_sequential_union_us(operation_records)
         } else {
             None
         };
-        write!(
-            output,
-            " | span: {} (stages: {}, residual: {}",
-            format_duration_us(span_us),
-            format_duration_us(stage_union),
-            format_duration_us(residual_us),
-        )
-        .unwrap();
-        if let Some(seq_us) = sequential_us {
+        let any_left_clipped =
+            acc.left_clipped || sequential_res.is_some_and(|(_, clipped)| clipped);
+        if any_left_clipped {
+            write!(
+                output,
+                " | observed-window (left-clipped; stage started before subscription): {} (observed stages: {}, residual: {}",
+                format_duration_us(span_us),
+                format_duration_us(stage_union),
+                format_duration_us(residual_us),
+            )
+            .unwrap();
+        } else {
+            write!(
+                output,
+                " | span: {} (stages: {}, residual: {}",
+                format_duration_us(span_us),
+                format_duration_us(stage_union),
+                format_duration_us(residual_us),
+            )
+            .unwrap();
+        }
+        if let Some((seq_us, _)) = sequential_res {
             if seq_us > 0 {
-                write!(output, ", sequential: {}", format_duration_us(seq_us)).unwrap();
+                let seq_label = if any_left_clipped {
+                    "observed sequential"
+                } else {
+                    "sequential"
+                };
+                write!(output, ", {seq_label}: {}", format_duration_us(seq_us)).unwrap();
             }
         }
         writeln!(output, ")").unwrap();
@@ -798,7 +816,7 @@ fn render_operation(
     }
 
     if !acc.stages.is_empty() {
-        let stage_label = if dropped > 0 || acc.outcome.is_none() {
+        let stage_label = if dropped > 0 || acc.outcome.is_none() || acc.left_clipped {
             "observed stages (incomplete):"
         } else {
             "stages:"
@@ -935,7 +953,7 @@ fn render_operation(
     }
 }
 
-fn compute_sequential_union_us(operation_records: &[&TraceRecord]) -> Option<u64> {
+fn compute_sequential_union_us(operation_records: &[&TraceRecord]) -> Option<(u64, bool)> {
     let segments = collect_segments(operation_records);
     let has_generic_captures = operation_records.iter().any(|record| {
         matches!(
@@ -961,7 +979,7 @@ fn compute_sequential_union_us(operation_records: &[&TraceRecord]) -> Option<u64
     } else {
         sequential_intervals(operation_records, &segments)
     };
-    sequential.map(|intervals| union_us(&merge_intervals(intervals)))
+    sequential.map(|(intervals, clipped)| (union_us(&merge_intervals(intervals)), clipped))
 }
 
 fn format_duration_us(us: u64) -> String {
@@ -1412,7 +1430,7 @@ mod tests {
             "emitter: Applied",
             "detections:",
             "refusals: RgbPadPending",
-            "ir-washout: saturation observed above the recorded limit; exposure response not tested",
+            "ir-washout: saturation observed above the recorded limit; exposure response: no application observed in this window",
         ] {
             assert!(
                 out.contains(required),
@@ -2470,10 +2488,15 @@ mod tests {
 
         let out = summarize_records(&records).unwrap();
         assert!(
-            out.contains("outcome: Granted | span: 1.5 ms (stages: 500 us, residual: 1.0 ms)"),
-            "completed envelope must saturate leading-edge start at 0 without underflow:\n{out}"
+            out.contains(
+                "outcome: Granted | observed-window (left-clipped; stage started before subscription): 1.5 ms (observed stages: 500 us, residual: 1.0 ms)"
+            ),
+            "left-clipped leading-edge stage must clamp observed window at 0 without underflow and mark window left-clipped:\n{out}"
         );
-        assert!(out.contains("QueueWait 0 us"), "{out}");
+        assert!(
+            out.contains("observed stages (incomplete): CameraOpen 2.0 ms, QueueWait 0 us"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3609,8 +3632,9 @@ mod tests {
             washout_lines[2]
         );
         assert!(
-            washout_lines[3].ends_with("; exposure response not tested"),
-            "unsupported Face-AE ROI must preserve exposure response not tested: {:?}",
+            washout_lines[3]
+                .ends_with("; exposure response: no application observed in this window"),
+            "unsupported Face-AE ROI must report no application observed in this window: {:?}",
             washout_lines[3]
         );
 
@@ -3822,6 +3846,150 @@ mod tests {
         assert!(
             out.contains("stages: 35.0 ms, residual: 30.0 ms"),
             "overlapped worker [10..30ms] inside capture [10..45ms] keeps stage union 35.0 ms (span 65.0 ms): {out}"
+        );
+    }
+
+    #[test]
+    fn summary_marks_left_clipped_late_subscription_and_schema_7_honestly() {
+        let ctrl = [0x00; 16];
+        let op_late = [0xa1; 16];
+        let op_cut = [0xa2; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        // Late subscription: 20 ms stage finishes at +5 ms, finished at +7 ms.
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                5_000,
+                op_late,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 20_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                6_000,
+                op_late,
+                OperationClass::Authentication,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                7_000,
+                op_late,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            // Cut off at right boundary (no OperationFinished).
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                15_000,
+                op_cut,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 5_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                20_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            out.contains(
+                "observed-window (left-clipped; stage started before subscription): 7.0 ms"
+            ) && out.contains("observed stages (incomplete): SpeculativeIdentityInference 20.0 ms")
+                && !out.contains(" | span: 7.0 ms"),
+            "left-clipped summary must label observed window and preserve full 20 ms stage:\n{out}"
+        );
+        assert!(
+            out.contains("no application observed in this window (incomplete operation)")
+                && !out.contains("exposure response not tested"),
+            "incomplete operation must not claim exposure response not tested:\n{out}"
+        );
+
+        // Schema 7 trace -> "not recorded by this schema".
+        let v7 = vec![
+            rec(
+                7,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                7,
+                1,
+                5_000,
+                op_late,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+                false,
+            ),
+            rec(
+                7,
+                2,
+                6_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+        let out_v7 = summarize_records(&v7).unwrap();
+        assert!(
+            out_v7.contains("exposure response not recorded by this schema")
+                && !out_v7.contains("exposure response not tested"),
+            "{out_v7}"
         );
     }
 }

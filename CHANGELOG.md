@@ -134,6 +134,35 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden CLI diagnostics, `support-report`, `logs`, `setup`, `recovery`,
+  `keyring`, PAM wiring reports, `trace`, and Contract 1 machine API parity:
+  share kind-aware wallet drift status between `keyring` and human `status`
+  (restricting legacy `HasSealedPassword` fallback to exact unknown-request
+  replies); propagate checked marker writes on both `pamwire` reconcile
+  adoption paths; unify active login/lock surface decisions across `doctor`,
+  `setup`, and `login status` (distinguishing unreadable, unmapped, NixOS,
+  RGB-only lock-only, and remote-seat LightDM surfaces, adding trigger
+  guidance, and checking GNOME token delivery prerequisites before password
+  prompts); prepend a 3-line primary finding summary and local human-only
+  recent-attempt/retry summary to `doctor`; split `setup` preflight across
+  daemon connection, dependencies, camera readiness (`capture_blocked`
+  precaution), tri-state fingerprint probes, and shared template-recovery
+  prerequisites; stage `support-report` output artifacts before live probes
+  with drop cleanup, unified 5 s / 1.5 s helper deadlines, nonblocking
+  subprocess draining, tri-state AppArmor/probe provenance/install-origin
+  confidence, `Now`/`Visible history` blocks, running split-pair opt-in
+  rendering, and honest ready-empty sections without upgrading fallback
+  completion without delivery proof; preserve `std::io::ErrorKind` in
+  `camera diagnostics --json`; detect left-clipped `trace` stages and
+  distinguish schema-absent vs unobserved IR exposure responses; stream
+  `irlume logs` via bounded `--output=json` with source-aware unit/identifier
+  and token-boundary filtering, ANSI/control sanitization, and `--follow`
+  child cleanup; bound `u32` stream geometry in
+  `schemas/machine-api-v1.schema.json`; and add optional additive Contract 1
+  fields `status.data.enrollment.has_compatible_scans`,
+  `login.status.data.declarative_pam`, and
+  `login.status.data.surfaces[].blocked_reason` (`"remote_seat_lightdm"`).
+
 - Improve `trace`, `doctor`, `deps`, `status`, and `logs debug` diagnostic
   accuracy: retain and report the actual loaded TFLite library path in
   `doctor`, distinguish active LiteRT from Hybrid fallback ONNX assets in

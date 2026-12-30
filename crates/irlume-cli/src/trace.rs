@@ -645,16 +645,26 @@ pub(crate) fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static st
     })
 }
 
+const IR_FACE_ROI_MIN_SCHEMA: u32 = 8;
+
 /// Share-safe categorical exposure-response suffix for IR washout summaries.
 ///
 /// Reflects whether Schema 8+ native-IR Face-AE ROI was applied within
 /// `records`. Drain counts alone cannot establish auto-exposure convergence, so
 /// current schemas report drained IR/lit/RGB counts with `"convergence unknown"`.
-/// When no applied ROI was observed, dropped trace events prevent claiming
-/// `"exposure response not tested"` categorically.
+/// Below schema 8 the telemetry does not exist (`"not recorded by this schema"`),
+/// and on schema 8+ without an observed application we distinguish dropped
+/// traces and incomplete windows instead of claiming `"not tested"`
+/// categorically (R2-DIAG-BUG-017).
 pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord], dropped: u64) -> String {
+    let schema = records
+        .first()
+        .map(|record| record.trace_schema)
+        .unwrap_or(0);
     let mut applied = false;
     let mut drain_counts: Option<(u32, u32, u32)> = None;
+    let mut has_finished = false;
+    let mut left_clipped = false;
     for record in records {
         match record.event {
             TraceEventKind::IrFaceRoi {
@@ -673,9 +683,22 @@ pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord], dropped: u64)
             }
             TraceEventKind::StageTiming {
                 stage: TraceStage::IrFaceRoiSettle,
-                ..
+                elapsed_us,
             } => {
                 applied = true;
+                if elapsed_us > record.monotonic_us {
+                    left_clipped = true;
+                }
+            }
+            TraceEventKind::StageTiming { elapsed_us, .. } => {
+                if elapsed_us > record.monotonic_us {
+                    left_clipped = true;
+                }
+            }
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::OperationFinished { .. },
+            } => {
+                has_finished = true;
             }
             _ => {}
         }
@@ -686,10 +709,15 @@ pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord], dropped: u64)
         )
     } else if applied {
         "; IR Face-AE ROI applied; convergence unknown".to_owned()
+    } else if schema < IR_FACE_ROI_MIN_SCHEMA {
+        "; exposure response not recorded by this schema".to_owned()
     } else if dropped > 0 {
         "; exposure response unknown (events dropped before recording)".to_owned()
+    } else if !has_finished || left_clipped {
+        "; exposure response: no application observed in this window (incomplete operation)"
+            .to_owned()
     } else {
-        "; exposure response not tested".to_owned()
+        "; exposure response: no application observed in this window".to_owned()
     }
 }
 
@@ -725,6 +753,40 @@ pub(crate) struct StageInterval {
     pub(crate) stage: String,
     pub(crate) start_us: u64,
     pub(crate) end_us: u64,
+}
+
+/// Result of reconstructing one stage interval within a trace window
+/// (R2-DIAG-BUG-016): detects `elapsed_us > monotonic_us` before clamping the
+/// in-window start to `0`, so left-clipped late subscriptions are never
+/// reported as complete whole-operation envelopes.
+pub(crate) struct ObservedStageInterval {
+    pub(crate) interval: StageInterval,
+    pub(crate) left_clipped: bool,
+}
+
+pub(crate) fn stage_interval_observed(
+    stage: TraceStage,
+    monotonic_us: u64,
+    elapsed_us: u64,
+) -> ObservedStageInterval {
+    match monotonic_us.checked_sub(elapsed_us) {
+        Some(start_us) => ObservedStageInterval {
+            interval: StageInterval {
+                stage: format!("{stage:?}"),
+                start_us,
+                end_us: monotonic_us,
+            },
+            left_clipped: false,
+        },
+        None => ObservedStageInterval {
+            interval: StageInterval {
+                stage: format!("{stage:?}"),
+                start_us: 0,
+                end_us: monotonic_us,
+            },
+            left_clipped: true,
+        },
+    }
 }
 
 /// A merged block keeps the stages that form its boundaries: the interval
@@ -802,13 +864,12 @@ fn render_analysis(records: &[TraceRecord]) -> String {
         )
         .unwrap();
         let mut intervals = Vec::new();
+        let mut left_clipped = false;
         for record in &operation_records {
             if let TraceEventKind::StageTiming { stage, elapsed_us } = record.event {
-                intervals.push(StageInterval {
-                    stage: format!("{stage:?}"),
-                    start_us: record.monotonic_us.saturating_sub(elapsed_us),
-                    end_us: record.monotonic_us,
-                });
+                let observed = stage_interval_observed(stage, record.monotonic_us, elapsed_us);
+                left_clipped |= observed.left_clipped;
+                intervals.push(observed.interval);
             }
         }
         if intervals.is_empty() {
@@ -881,9 +942,20 @@ fn render_analysis(records: &[TraceRecord]) -> String {
         let blocks = merge_intervals(intervals);
         let stage_union = union_us(&blocks);
         let residual_us = span_us.saturating_sub(stage_union);
-        writeln!(output, "  span_us={span_us}").unwrap();
-        writeln!(output, "  stage_union_us={stage_union}").unwrap();
-        writeln!(output, "  residual_us={residual_us}").unwrap();
+        if left_clipped {
+            writeln!(
+                output,
+                "  window=left-clipped (stage started before trace subscription; totals cover observed window only)"
+            )
+            .unwrap();
+            writeln!(output, "  observed_window_span_us={span_us}").unwrap();
+            writeln!(output, "  observed_stage_union_us={stage_union}").unwrap();
+            writeln!(output, "  observed_residual_us={residual_us}").unwrap();
+        } else {
+            writeln!(output, "  span_us={span_us}").unwrap();
+            writeln!(output, "  stage_union_us={stage_union}").unwrap();
+            writeln!(output, "  residual_us={residual_us}").unwrap();
+        }
         // The sequential envelope is the union of the sequential intervals
         // alone: an end-to-end stage that spans the whole engine call must
         // not absorb setup, evaluation or matching into this number. The
@@ -937,10 +1009,14 @@ fn render_analysis(records: &[TraceRecord]) -> String {
         } else {
             sequential_intervals(&operation_records, &segments)
         };
-        if let Some(intervals) = sequential {
+        if let Some((intervals, seq_left_clipped)) = sequential {
             let sequential_blocks = merge_intervals(intervals);
             let sequential_union = union_us(&sequential_blocks);
-            writeln!(output, "  sequential_union_us={sequential_union}").unwrap();
+            if left_clipped || seq_left_clipped {
+                writeln!(output, "  observed_sequential_union_us={sequential_union}").unwrap();
+            } else {
+                writeln!(output, "  sequential_union_us={sequential_union}").unwrap();
+            }
         } else {
             writeln!(
                 output,
@@ -1098,13 +1174,14 @@ pub(crate) fn collect_segments(operation_records: &[&TraceRecord]) -> Vec<Segmen
 pub(crate) fn sequential_intervals(
     operation_records: &[&TraceRecord],
     segments: &[SegmentRule],
-) -> Option<Vec<StageInterval>> {
+) -> Option<(Vec<StageInterval>, bool)> {
     // Both lists are sequence-ordered, so one forward pass assigns each
     // generic capture to the single segment containing it: no per-capture
     // scan of every segment (a bounded trace can alternate markers and
     // captures up to the event limit).
     let mut cursor = 0_usize;
     let mut intervals = Vec::new();
+    let mut any_left_clipped = false;
     for record in operation_records {
         let (stage, elapsed_us) = match record.event {
             TraceEventKind::StageTiming { stage, elapsed_us } => (stage, elapsed_us),
@@ -1126,14 +1203,12 @@ pub(crate) fn sequential_intervals(
             false
         };
         if name.starts_with("Sequential") || generic_covered {
-            intervals.push(StageInterval {
-                stage: name,
-                start_us: record.monotonic_us.saturating_sub(elapsed_us),
-                end_us: record.monotonic_us,
-            });
+            let observed = stage_interval_observed(stage, record.monotonic_us, elapsed_us);
+            any_left_clipped |= observed.left_clipped;
+            intervals.push(observed.interval);
         }
     }
-    Some(intervals)
+    Some((intervals, any_left_clipped))
 }
 
 fn analyze(input: &Path) -> Result<String, String> {
@@ -1447,7 +1522,7 @@ mod tests {
             assert_eq!(
                 lines,
                 [format!(
-                    "  IR face-region washout: {status}; exposure response not tested"
+                    "  IR face-region washout: {status}; exposure response not recorded by this schema"
                 )],
                 "{label}:\n{output}"
             );
@@ -1533,16 +1608,21 @@ mod tests {
                     line.starts_with("Operation ") || line.contains("IR face-region washout:")
                 })
                 .collect();
+            let expected_suffix = if schema < IR_FACE_ROI_MIN_SCHEMA {
+                "; exposure response not recorded by this schema"
+            } else {
+                "; exposure response unknown (events dropped before recording)"
+            };
             assert_eq!(
                 summaries,
                 [
-                    "Operation 01010101010101010101010101010101 (Authentication)",
-                    "  IR face-region washout: saturation observed above the recorded limit; exposure response unknown (events dropped before recording)",
-                    "Operation 02020202020202020202020202020202 (Enrollment)",
-                    "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response unknown (events dropped before recording)",
-                    "Operation 03030303030303030303030303030303 (Identification)",
-                    "  IR face-region washout: insufficient evidence (no usable recorded clipping measurement); exposure response unknown (events dropped before recording)",
-                    "Operation 09090909090909090909090909090909 (Lifecycle)",
+                    "Operation 01010101010101010101010101010101 (Authentication)".to_owned(),
+                    format!("  IR face-region washout: saturation observed above the recorded limit{expected_suffix}"),
+                    "Operation 02020202020202020202020202020202 (Enrollment)".to_owned(),
+                    format!("  IR face-region washout: recorded clipping values did not exceed their recorded limits{expected_suffix}"),
+                    "Operation 03030303030303030303030303030303 (Identification)".to_owned(),
+                    format!("  IR face-region washout: insufficient evidence (no usable recorded clipping measurement){expected_suffix}"),
+                    "Operation 09090909090909090909090909090909 (Lifecycle)".to_owned(),
                 ],
                 "{output}"
             );
@@ -1601,11 +1681,13 @@ mod tests {
                 .lines()
                 .filter(|line| line.contains("IR face-region washout:"))
                 .collect();
-            let mut expected = vec![
-                "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response not tested",
-            ];
+            let mut expected = vec![if control {
+                "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response: no application observed in this window"
+            } else {
+                "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response: no application observed in this window (incomplete operation)"
+            }];
             if control {
-                expected.insert(0, "  IR face-region washout: saturation observed above the recorded limit; exposure response not tested");
+                expected.insert(0, "  IR face-region washout: saturation observed above the recorded limit; exposure response: no application observed in this window (incomplete operation)");
             }
             assert_eq!(summaries, expected, "{label}:\n{output}");
             assert!(output.contains("Operation 03030303030303030303030303030303 (Status)"));
@@ -1696,7 +1778,7 @@ mod tests {
         );
         let full = explain(&path, None).unwrap();
         let timeline = full.replace(
-            "  IR face-region washout: saturation observed above the recorded limit; exposure response not tested\n",
+            "  IR face-region washout: saturation observed above the recorded limit; exposure response: no application observed in this window (incomplete operation)\n",
             "",
         );
         assert!(timeline.len() < full.len());
@@ -4383,7 +4465,8 @@ mod tests {
             washout_lines[2]
         );
         assert!(
-            washout_lines[3].ends_with("; exposure response not tested"),
+            washout_lines[3]
+                .ends_with("; exposure response: no application observed in this window"),
             "{:?}",
             washout_lines[3]
         );
@@ -4518,7 +4601,7 @@ mod tests {
             washout[1]
         );
         assert!(
-            washout[2].ends_with("; exposure response not tested"),
+            washout[2].ends_with("; exposure response: no application observed in this window"),
             "{:?}",
             washout[2]
         );
@@ -4810,6 +4893,178 @@ mod tests {
         assert!(
             analysis.contains("sequential_union_us=0"),
             "speculative concurrent stage must not count toward sequential_union_us: {analysis}"
+        );
+    }
+
+    #[test]
+    fn left_clipped_late_subscription_and_exact_boundary_are_distinguished() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, CategoricalOutcome, OperationClass,
+            OperationId, ShareSafeEventKind, SpeculativeIdentityOutcome, TraceEventKind,
+            TraceLimits, TraceRecord, TraceStage, TraceWarning, CURRENT_TRACE_SCHEMA_VERSION,
+        };
+
+        let limits = TraceLimits::bounded(60_000);
+        let ctrl = OperationId::from_bytes([0x00; 16]);
+        let op_clipped = OperationId::from_bytes([0xaa; 16]);
+        let op_exact = OperationId::from_bytes([0xbb; 16]);
+        let rec = |sequence: u64,
+                   monotonic_us: u64,
+                   operation_id: OperationId,
+                   operation: OperationClass,
+                   event: TraceEventKind| TraceRecord {
+            trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+            sequence,
+            monotonic_us,
+            utc_unix_ms: 1_700_000_000_000 + sequence,
+            operation_id,
+            operation,
+            terminal: matches!(event, TraceEventKind::Finished { .. }),
+            event,
+        };
+
+        // Late subscription: 20 ms stage finishes at +5 ms -> elapsed_us > monotonic_us.
+        let clipped_records = vec![
+            rec(
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+            ),
+            rec(
+                1,
+                5_000,
+                op_clipped,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 20_000,
+                },
+            ),
+            rec(
+                2,
+                6_000,
+                op_clipped,
+                OperationClass::Authentication,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                },
+            ),
+            rec(
+                3,
+                7_000,
+                op_clipped,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+            ),
+            rec(
+                4,
+                8_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            ),
+        ];
+        let clipped_analysis = render_analysis(&clipped_records);
+        assert!(
+            clipped_analysis.contains("window=left-clipped")
+                && clipped_analysis.contains("observed_window_span_us=7000")
+                && clipped_analysis.contains("observed_stage_union_us=5000")
+                && clipped_analysis.contains("observed_residual_us=2000")
+                && !clipped_analysis.contains("\n  span_us="),
+            "left-clipped trace must not emit unqualified whole-operation span_us:\n{clipped_analysis}"
+        );
+        let clipped_timeline = render_timeline(&clipped_records, true);
+        assert!(
+            clipped_timeline
+                .contains("no application observed in this window (incomplete operation)")
+                && !clipped_timeline.contains("exposure response not tested"),
+            "{clipped_timeline}"
+        );
+
+        // Exact boundary: elapsed_us == monotonic_us is NOT left-clipped.
+        let exact_records = vec![
+            rec(
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+            ),
+            rec(
+                1,
+                1_000,
+                op_exact,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::CaptureScheduleSelected {
+                        schedule: CaptureSchedule::Sequential,
+                        source: CaptureScheduleSource::StoredQualification,
+                    },
+                },
+            ),
+            rec(
+                2,
+                5_000,
+                op_exact,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::RgbCapture,
+                    elapsed_us: 5_000,
+                },
+            ),
+            rec(
+                3,
+                7_000,
+                op_exact,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+            ),
+            rec(
+                4,
+                8_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            ),
+        ];
+        let exact_analysis = render_analysis(&exact_records);
+        assert!(
+            !exact_analysis.contains("left-clipped")
+                && exact_analysis.contains("  span_us=7000\n")
+                && exact_analysis.contains("  sequential_union_us=5000\n"),
+            "exact boundary elapsed_us == monotonic_us must not be flagged left-clipped:\n{exact_analysis}"
+        );
+
+        // Schema 7 trace must say "not recorded by this schema", never "not tested".
+        let mut v7 = exact_records;
+        for record in &mut v7 {
+            record.trace_schema = 7;
+        }
+        let v7_timeline = render_timeline(&v7, true);
+        assert!(
+            v7_timeline.contains("exposure response not recorded by this schema")
+                && !v7_timeline.contains("exposure response not tested"),
+            "{v7_timeline}"
         );
     }
 }

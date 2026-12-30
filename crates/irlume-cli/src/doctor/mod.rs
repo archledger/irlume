@@ -12,8 +12,13 @@ use crate::*;
 /// a value so the wording is decided by a pure function and tested, separately
 /// from the root check and config reads that produce it.
 pub(crate) enum CaptureModeReport {
-    /// The daemon could not resolve an exact v2 status.
+    /// The daemon affirmatively reported unreadable v2 qualification metadata
+    /// and confirmed the safe sequential fallback.
     Unreadable(String),
+    /// The CLI could not obtain a valid capture-mode decision from the daemon
+    /// (socket error, access denied, starting, operation error, or malformed
+    /// reply); the active schedule is unknown (R2-DIAG-BUG-006).
+    QueryUnavailable(String),
     /// A verdict was measured for this pair and stored.
     Measured(irlume_camera::CaptureMode, Option<String>),
     /// The pair is pinned but no verdict was ever measured for it.
@@ -54,9 +59,13 @@ pub(crate) fn capture_mode_report_line(
         CaptureModeReport::Unreadable(why) => (
             State::Unknown,
             format!(
-                "the daemon could not resolve v2 capture status ({why}); authentication stays \
-                 on the safe sequential fallback"
+                "the daemon could not read v2 capture qualification ({why}); daemon reported \
+                 the safe sequential fallback"
             ),
+        ),
+        CaptureModeReport::QueryUnavailable(why) => (
+            State::Unknown,
+            format!("Capture schedule unknown; check daemon status ({why})."),
         ),
         CaptureModeReport::Overridden(sequential) => (
             State::Info,
@@ -162,10 +171,15 @@ pub(crate) fn capture_mode_report_from_status(
         (_, "unqualified_context_changed", _) => CaptureModeReport::ContextChanged(
             qualification_reason.unwrap_or_else(|| "context changed".into()),
         ),
-        (_, "unreadable", _) => CaptureModeReport::Unreadable(
-            qualification_reason.unwrap_or_else(|| qualification_state.into()),
-        ),
-        _ => CaptureModeReport::Unreadable("invalid daemon response".into()),
+        (_, "unreadable", Some(irlume_camera::CaptureMode::Sequential)) => {
+            CaptureModeReport::Unreadable(
+                qualification_reason.unwrap_or_else(|| qualification_state.into()),
+            )
+        }
+        (_, "unreadable", _) => CaptureModeReport::QueryUnavailable(format!(
+            "daemon reported unreadable qualification with unexpected mode '{mode}'"
+        )),
+        _ => CaptureModeReport::QueryUnavailable("malformed or unexpected daemon reply".into()),
     }
 }
 
@@ -193,8 +207,11 @@ pub(crate) fn report_capture_mode(report: &mut crate::doctor_report::Report) {
             qualification_reason,
             runtime_degradation,
         ),
-        Ok(Response::Error(error)) | Err(error) => CaptureModeReport::Unreadable(error),
-        Ok(other) => CaptureModeReport::Unreadable(format!("unexpected response {other:?}")),
+        Ok(Response::OperationError { code, .. }) => {
+            CaptureModeReport::QueryUnavailable(format!("daemon returned {code:?}"))
+        }
+        Ok(Response::Error(error)) | Err(error) => CaptureModeReport::QueryUnavailable(error),
+        Ok(other) => CaptureModeReport::QueryUnavailable(format!("unexpected response {other:?}")),
     };
     if matches!(observed, CaptureModeReport::NoIrPair)
         && matches!(
@@ -458,6 +475,347 @@ pub(crate) fn doctor_closing(summary: crate::doctor_report::Summary) -> Option<S
     ))
 }
 
+/// Concise 3-line primary finding printed at the top of human `irlume doctor`
+/// (R2-DIAG-IMP-001). Strictly local human output; never alters `--json`
+/// contract 1 or `--check` exit codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrimaryFinding {
+    pub(crate) what_stopped: String,
+    pub(crate) now: String,
+    pub(crate) next: String,
+}
+
+/// Private local summary of retry accounting for human `irlume doctor`
+/// (R2-DIAG-IMP-002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalRetrySummary {
+    pub(crate) failures: u32,
+    pub(crate) cooldown_seconds: u64,
+    pub(crate) recovery_required: bool,
+    pub(crate) password_reset_available: bool,
+    pub(crate) cumulative_unsuccessful: Option<u32>,
+    pub(crate) cumulative_limit: Option<u32>,
+    pub(crate) cumulative_reset_required: bool,
+}
+
+impl LocalRetrySummary {
+    fn blocker_phrase(&self) -> Option<String> {
+        if self.recovery_required {
+            Some(
+                "face retry recovery requires an administrator reset (`sudo irlume retry reset`)"
+                    .into(),
+            )
+        } else if self.cumulative_reset_required {
+            Some("cumulative face retry ceiling reached; verify with `irlume retry status` and reset with `irlume retry reset`".into())
+        } else if self.cooldown_seconds > 0 {
+            Some(format!(
+                "face authentication is in a {}s retry cooldown (separate from system pam_faillock)",
+                self.cooldown_seconds
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Plain-language attempt cause for human `irlume doctor` (R2-DIAG-IMP-002):
+/// never emits scores or thresholds, and keeps `SetupUnavailable` honest so
+/// missing/unreadable template keys or store errors are never mislabeled as
+/// "nothing enrolled".
+pub(crate) fn doctor_attempt_cause_phrase(
+    cause: Option<irlume_common::OutcomeCause>,
+) -> &'static str {
+    use irlume_common::OutcomeCause;
+    match cause {
+        None => "no reason recorded",
+        Some(OutcomeCause::NoFace) => "no face seen in frame",
+        Some(OutcomeCause::LivenessRefused) => "liveness check did not pass",
+        Some(OutcomeCause::BelowThreshold) => "did not match an enrolled face",
+        Some(OutcomeCause::PrivacyShutter) => "camera shutter closed",
+        Some(OutcomeCause::CameraUnavailable) => "camera unavailable",
+        Some(OutcomeCause::NotEnrolledOnThisCamera) => "not enrolled on this camera",
+        Some(OutcomeCause::SetupUnavailable) => {
+            "could not use enrollment; check profiles and recovery"
+        }
+        Some(OutcomeCause::Cancelled) => "cancelled",
+        Some(OutcomeCause::TimedOut) => "timed out",
+        Some(OutcomeCause::MethodNotAvailable) => "face unlock is disabled by auth method",
+        Some(OutcomeCause::Policy) => "refused by policy",
+        Some(OutcomeCause::Configuration) => "configuration problem",
+        Some(OutcomeCause::RetryThrottled) => {
+            "face retry throttled; use your password and check `irlume retry status`"
+        }
+        Some(OutcomeCause::DaemonStarting) => "daemon was still starting",
+        Some(OutcomeCause::CameraInUse) => "camera in use by another application",
+        Some(OutcomeCause::LidClosed) => "laptop lid closed",
+        Some(OutcomeCause::StartupTimedOut) => "camera did not start in time",
+        Some(OutcomeCause::CaptureBlocked) => "camera capture blocked after a stop fault",
+        Some(OutcomeCause::Other | OutcomeCause::Unknown) => "no reason recorded",
+    }
+}
+
+fn format_attempt_entry_line(prefix: &str, entry: &irlume_common::AttemptEntry) -> String {
+    use irlume_common::{AttemptKind, AttemptResult, AttemptSurface};
+    let surface = match entry.kind {
+        AttemptKind::Identify => "recognition test",
+        AttemptKind::Authenticate => match entry.surface {
+            AttemptSurface::Login => "login",
+            AttemptSurface::Lock => "lock screen",
+            AttemptSurface::Elevation => "admin prompt",
+            AttemptSurface::App => "app prompt",
+            AttemptSurface::Other => "authentication",
+        },
+    };
+    let result = match entry.result {
+        AttemptResult::Granted => "granted",
+        AttemptResult::Refused => "refused",
+        AttemptResult::Failed => "did not complete",
+    };
+    if entry.result == AttemptResult::Granted {
+        format!(
+            "[doctor] {prefix}: {surface} {result} ({}ms)",
+            entry.elapsed_ms
+        )
+    } else {
+        format!(
+            "[doctor] {prefix}: {surface} {result} ({}; {}ms)",
+            doctor_attempt_cause_phrase(entry.cause),
+            entry.elapsed_ms
+        )
+    }
+}
+
+/// Format private local attempt and retry status lines for human `irlume doctor`
+/// ONLY (never emitted in `--json` or support reports; R2-DIAG-IMP-002).
+pub(crate) fn format_local_attempt_and_retry_lines(
+    user: &str,
+    attempts: Option<&irlume_common::AttemptRecord>,
+    retry: Option<&LocalRetrySummary>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(record) = attempts {
+        if let Some(auth) = &record.latest_authenticate {
+            lines.push(format_attempt_entry_line(
+                &format!("recent real sign-in ({user})"),
+                auth,
+            ));
+        }
+        if let Some(ident) = &record.latest_identify {
+            lines.push(format_attempt_entry_line(
+                &format!("recent recognition test ({user})"),
+                ident,
+            ));
+        }
+    }
+    if let Some(retry) = retry {
+        let ceiling = match (retry.cumulative_unsuccessful, retry.cumulative_limit) {
+            (Some(used), Some(limit)) => format!(
+                "; cumulative face budget {used}/{limit}{}",
+                if retry.cumulative_reset_required {
+                    " (reset required)"
+                } else {
+                    ""
+                }
+            ),
+            (None, Some(limit)) => format!("; cumulative face budget limit {limit}"),
+            _ => String::new(),
+        };
+        let reset_note = if retry.recovery_required {
+            "admin reset required (`sudo irlume retry reset`)"
+        } else if retry.password_reset_available {
+            "password-verified reset available (`irlume retry reset`)"
+        } else {
+            "password-verified reset unavailable on this host"
+        };
+        lines.push(format!(
+            "[doctor] face retry state ({user}): {} failure(s), {}s cooldown{ceiling}; {reset_note} (separate from system pam_faillock)",
+            retry.failures, retry.cooldown_seconds
+        ));
+    }
+    lines
+}
+
+/// Rank recorded doctor checks into a 3-line primary finding (R2-DIAG-IMP-001).
+pub(crate) fn primary_finding_from_checks(
+    checks: &[crate::doctor_report::Check],
+    retry_blocker: Option<&str>,
+) -> PrimaryFinding {
+    use crate::doctor_report::State;
+
+    let find = |id: &str| checks.iter().find(|c| c.id == id);
+
+    if let Some(c) = find("capture-blocked").filter(|c| c.state == State::Fail) {
+        return PrimaryFinding {
+            what_stopped: "camera capture is blocked after a device stop fault".into(),
+            now: c
+                .detail
+                .clone()
+                .unwrap_or_else(|| crate::CAPTURE_BLOCKED_PRECAUTION.to_owned()),
+            next: "use your password, check no sign-in is underway, restart irlumed when safe, then re-run `irlume doctor`"
+                .into(),
+        };
+    }
+
+    if let Some(c) = find("daemon").filter(|c| matches!(c.state, State::Fail | State::Warn)) {
+        let detail = c.detail.as_deref().unwrap_or("daemon is not ready");
+        let next = if detail.contains("starting") {
+            "wait a few seconds for models to finish loading, then re-run `irlume doctor`"
+        } else if detail.contains("access denied") || detail.contains("EACCES") {
+            "run from an authorized account or check `/run/irlume.sock` permissions"
+        } else {
+            "inspect `systemctl status irlumed` and `irlume logs`"
+        };
+        return PrimaryFinding {
+            what_stopped: format!("daemon readiness ({detail})"),
+            now: "password sign-in remains available; live face checks cannot complete until irlumed answers"
+                .into(),
+            next: next.into(),
+        };
+    }
+
+    if let Some(c) = find("templates").filter(|c| c.state == State::Fail) {
+        return PrimaryFinding {
+            what_stopped: "encrypted face templates cannot be opened (template key missing)".into(),
+            now: c
+                .detail
+                .clone()
+                .unwrap_or_else(|| "template key missing".into()),
+            next: "run `irlume recovery restore` if a recovery passphrase is set, otherwise re-enroll with `irlume enroll --reset`"
+                .into(),
+        };
+    }
+
+    if let Some(c) = checks.iter().find(|c| c.state == State::Fail) {
+        let detail = c.detail.as_deref().unwrap_or("failed check");
+        return PrimaryFinding {
+            what_stopped: format!("{} ({detail})", c.id),
+            now: "password sign-in stays available while this failure blocks face readiness".into(),
+            next: format!(
+                "inspect the `{}` finding below and re-run `irlume doctor`",
+                c.id
+            ),
+        };
+    }
+
+    if let Some(blocker) = retry_blocker {
+        return PrimaryFinding {
+            what_stopped: blocker.to_owned(),
+            now: "ordinary password sign-in remains available".into(),
+            next: "run `irlume retry status` (or `irlume retry reset` once ready)".into(),
+        };
+    }
+
+    if let Some(c) = find("display-manager").filter(|c| c.state == State::Warn) {
+        let detail = c
+            .detail
+            .as_deref()
+            .unwrap_or("active display manager is unsupported or excluded");
+        return PrimaryFinding {
+            what_stopped: format!("display manager wiring ({detail})"),
+            now: "password sign-in remains active; face login is not wired on the active greeter"
+                .into(),
+            next: "check the display-manager note below and `irlume login status`".into(),
+        };
+    }
+
+    if let Some(c) = find("login-wiring").filter(|c| c.state == State::Warn) {
+        return PrimaryFinding {
+            what_stopped: c
+                .detail
+                .clone()
+                .unwrap_or_else(|| "active login greeter is not wired for face auth".into()),
+            now: "password sign-in stays active; face unlock will not run on the login screen"
+                .into(),
+            next: "check `irlume login status` (and the login-wiring guidance below)".into(),
+        };
+    }
+
+    if let Some(c) = checks.iter().find(|c| {
+        c.state == State::Warn
+            && matches!(
+                c.id,
+                "keyring-secrets" | "keyring-os-upgrade" | "sealed-storage"
+            )
+    }) {
+        let detail = c.detail.as_deref().unwrap_or("wallet or seal warning");
+        return PrimaryFinding {
+            what_stopped: format!("{} ({detail})", c.id),
+            now: "face sign-in may leave the wallet locked or need re-binding".into(),
+            next: "run `irlume keyring status` (and `sudo irlume diag` if PCR drift is suspected)"
+                .into(),
+        };
+    }
+
+    if let Some(c) = checks.iter().find(|c| c.state == State::Warn) {
+        let detail = c.detail.as_deref().unwrap_or("attention recommended");
+        return PrimaryFinding {
+            what_stopped: format!("{} ({detail})", c.id),
+            now: "no hard failure detected, but a warning needs attention".into(),
+            next: format!("review the `{}` warning below", c.id),
+        };
+    }
+
+    if let Some(c) = checks.iter().find(|c| c.state == State::Unknown) {
+        let detail = c.detail.as_deref().unwrap_or("could not be verified");
+        return PrimaryFinding {
+            what_stopped: format!("unverified check: {} ({detail})", c.id),
+            now: "no warnings or failures were observed in the checks that completed".into(),
+            next:
+                "re-run with `sudo irlume doctor` or verify daemon access to resolve unknown checks"
+                    .into(),
+        };
+    }
+
+    PrimaryFinding {
+        what_stopped: "none (all observed checks passed)".into(),
+        now: "no warnings or failures reported".into(),
+        next: "check `irlume login status` to confirm your active trigger mode".into(),
+    }
+}
+
+fn observe_local_doctor_context(
+    user: &str,
+) -> (
+    Option<irlume_common::AttemptRecord>,
+    Option<LocalRetrySummary>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let attempts = match irlume_common::client::request_until(
+        &irlume_common::Request::LastAttempts {
+            user: user.to_owned(),
+        },
+        deadline,
+    ) {
+        Ok(irlume_common::Response::LastAttempts(record)) => Some(record),
+        _ => None,
+    };
+    let retry = match irlume_common::client::request_until(
+        &irlume_common::Request::RetryStatus {
+            user: user.to_owned(),
+        },
+        deadline,
+    ) {
+        Ok(irlume_common::Response::RetryStatus {
+            failures,
+            cooldown_seconds,
+            recovery_required,
+            password_reset_available,
+            face_budget,
+            ..
+        }) => Some(LocalRetrySummary {
+            failures,
+            cooldown_seconds,
+            recovery_required,
+            password_reset_available,
+            cumulative_unsuccessful: face_budget.as_ref().and_then(|b| b.unsuccessful_requests),
+            cumulative_limit: face_budget.as_ref().map(|b| b.limit),
+            cumulative_reset_required: face_budget.as_ref().is_some_and(|b| b.reset_required),
+        }),
+        _ => None,
+    };
+    (attempts, retry)
+}
+
 pub(crate) fn doctor(args: &[String]) -> std::process::ExitCode {
     let wants_check = match parse_doctor_args(args) {
         Ok(wants_check) => wants_check,
@@ -466,11 +824,24 @@ pub(crate) fn doctor(args: &[String]) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Human);
+    let mut report = crate::doctor_report::Report::new_human_buffered();
     let run = doctor_run(&mut report, args);
     let summary = report.summary();
+    let user = user_arg(args);
+    let (attempts, retry) = observe_local_doctor_context(&user);
+    let retry_blocker = retry.as_ref().and_then(LocalRetrySummary::blocker_phrase);
+    let primary = primary_finding_from_checks(report.checks(), retry_blocker.as_deref());
+    println!("[doctor] What stopped: {}", primary.what_stopped);
+    println!("[doctor] Now: {}", primary.now);
+    println!("[doctor] Next: {}", primary.next);
+    for line in format_local_attempt_and_retry_lines(&user, attempts.as_ref(), retry.as_ref()) {
+        println!("{line}");
+    }
+    for line in report.into_human_lines() {
+        println!("{line}");
+    }
     if let Some(closing) = doctor_closing(summary) {
-        dout!(report, "{closing}");
+        println!("{closing}");
     }
     if wants_check {
         std::process::ExitCode::from(summary.check_exit_code())
@@ -633,7 +1004,10 @@ pub(crate) fn classify_daemon_query_failure(
                 DaemonQueryFailure::DaemonStarting
             } else if lower.contains("daemon busy") {
                 DaemonQueryFailure::DaemonBusy
-            } else if lower.contains("not authorized") || lower.contains("requires root") {
+            } else if lower.starts_with("not authorized")
+                || lower.contains("not authorized to ")
+                || lower.contains("requires root")
+            {
                 DaemonQueryFailure::PermissionRefused
             } else {
                 DaemonQueryFailure::StoreError
@@ -759,6 +1133,7 @@ pub(crate) fn ir_calibration_check(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn login_wiring_check(
     login_ok: bool,
     enrollment: &EnrollmentObservation,
@@ -775,6 +1150,58 @@ pub(crate) fn login_wiring_check(
         EnrollmentObservation::Unknown(failure) => {
             (State::Unknown, Some(enrollment_unknown_detail(*failure)))
         }
+    }
+}
+
+/// Active-surface-aware `login-wiring` verdict (R2-DIAG-BUG-004,
+/// R2-DIAG-BUG-005): distinguishes unreadable/non-UTF-8 stacks (`Unknown`) and
+/// unmapped display managers (`Info`, since `display-manager` carries the
+/// warning) from confirmed unwired stacks.
+pub(crate) fn login_wiring_check_for(
+    active_greeter: &crate::pamwire::ActiveLoginWiring,
+    enrollment: &EnrollmentObservation,
+    remote_seat_blocked: bool,
+) -> (crate::doctor_report::State, Option<&'static str>) {
+    use crate::doctor_report::State;
+    use crate::pamwire::ActiveLoginWiring;
+    match active_greeter {
+        ActiveLoginWiring::Wired { .. }
+        | ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: Some(true),
+            ..
+        } => (State::Pass, None),
+        ActiveLoginWiring::Unreadable { .. } => (
+            State::Unknown,
+            Some("active greeter PAM stack is unreadable or non-UTF-8; cannot verify wiring"),
+        ),
+        ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: None,
+            ..
+        } => (
+            State::Unknown,
+            Some("at least one greeter PAM stack is unreadable or non-UTF-8; cannot verify wiring"),
+        ),
+        ActiveLoginWiring::UnrecognizedManager { .. } => (
+            State::Info,
+            Some("active display manager has no PAM wiring recipe"),
+        ),
+        ActiveLoginWiring::NotWired { .. }
+        | ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: Some(false),
+            ..
+        } => match enrollment {
+            EnrollmentObservation::Known { enrolled: true, .. } => (
+                State::Warn,
+                remote_seat_blocked
+                    .then_some("active greeter is excluded while serving remote login screens"),
+            ),
+            EnrollmentObservation::Known {
+                enrolled: false, ..
+            } => (State::Info, None),
+            EnrollmentObservation::Unknown(failure) => {
+                (State::Unknown, Some(enrollment_unknown_detail(*failure)))
+            }
+        },
     }
 }
 
@@ -2303,10 +2730,30 @@ fn doctor_run_inner(
         State::Info,
         irlume_common::platform::distro_family().as_str(),
     );
-    let origin = commands::install_origin();
-    let origin_detail = commands::origin_detail(&origin);
+    let origin_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let origin_obs = commands::observe_install_origin_until(origin_deadline);
+    let (origin_state, origin_detail, strays_origin) = match &origin_obs {
+        commands::InstallOriginObservation::Confirmed(origin) => (
+            State::Info,
+            commands::origin_detail_until(origin, origin_deadline),
+            Some(origin.clone()),
+        ),
+        commands::InstallOriginObservation::InstalledRepoUnverified(origin) => (
+            State::Info,
+            format!(
+                "{} (repository origin query failed or timed out)",
+                commands::origin_detail_until(origin, origin_deadline)
+            ),
+            Some(origin.clone()),
+        ),
+        commands::InstallOriginObservation::Unverified(_) => (
+            State::Unknown,
+            "unknown (package manager query failed or timed out)".to_owned(),
+            None,
+        ),
+    };
     dout!(report, "[doctor] install origin: {origin_detail}");
-    report.check_detail("install-origin", State::Info, origin_detail);
+    report.check_detail("install-origin", origin_state, origin_detail);
     // `irlume logs debug on` persists across reboots, and while active the
     // journal gets exact scores and liveness measurements (DIAG-BUG-015).
     let (debug_state, debug_detail) =
@@ -2723,29 +3170,30 @@ fn doctor_run_inner(
         report.check_detail(id, state, line);
     }
     // --- companion factors / data-at-rest ----------------------------------
-    let fp_names = irlume_fingerprint::device_names();
-    let fp = match fp_names.len() {
-        0 if irlume_fingerprint::available() => "present ✓".into(),
-        0 => "none".into(),
-        _ => format!(
-            "{} ✓ (manage with `irlume fingerprint`)",
-            fp_names.join(" + ")
-        ),
-    };
-    dout!(report, "[doctor] fingerprint reader: {fp}");
-    // The same predicate the text line above uses, and the machine `status`
-    // field beside it. `device_name()` answers "fprintd could NAME a device",
-    // which is a narrower thing than "a reader was found": a present reader that
-    // fprintd will not name printed "present ✓" in the text and "not found" in
-    // the check on the same screen, and the machine field agreed with neither.
-    report.check(
-        "fingerprint-reader",
-        if irlume_fingerprint::available() {
-            State::Pass
-        } else {
-            State::Info
-        },
+    let fp_obs = commands::observe_fingerprint_until(
+        std::time::Instant::now() + commands::FINGERPRINT_OBSERVE_TIMEOUT,
     );
+    match &fp_obs {
+        commands::FingerprintObservation::Present { names } => {
+            let fp = if names.is_empty() {
+                "present ✓ (manage with `irlume fingerprint`)".to_owned()
+            } else {
+                format!("{} ✓ (manage with `irlume fingerprint`)", names.join(" + "))
+            };
+            dout!(report, "[doctor] fingerprint reader: {fp}");
+            report.check("fingerprint-reader", State::Pass);
+        }
+        commands::FingerprintObservation::Absent => {
+            dout!(report, "[doctor] fingerprint reader: none");
+            report.check("fingerprint-reader", State::Info);
+        }
+        commands::FingerprintObservation::Unknown => {
+            let detail =
+                "could not observe fingerprint reader (fprintd/D-Bus unavailable or timed out)";
+            dout!(report, "[doctor] fingerprint reader: unknown ({detail})");
+            report.check_detail("fingerprint-reader", State::Unknown, detail);
+        }
+    }
     if irlume_fingerprint::fprintd_present() {
         // Vendor stack behind the fprint bus name: open-fprintd/python-validity
         // answer the same D-Bus name with different failure modes (stale PPAs,
@@ -2802,6 +3250,41 @@ fn doctor_run_inner(
     // pushed the user to the password, a mistype or two can escalate into
     // what looks like a broken password (live incident, 2026-09-17).
     report_faillock_state(report, &user);
+    // Query ListProfiles (with structured errors, R2-DIAG-BUG-021, and the
+    // 120 s daemon timeout from #1756) before assessing template encryption &
+    // recovery eligibility (R2-DIAG-BUG-013, R2-VM-VIS-003), while keeping the
+    // check emission order unchanged.
+    let profiles_req = irlume_common::Request::ListProfiles {
+        user: user.clone(),
+        structured_errors: true,
+        handles: false,
+        report_backend_generation: false,
+    };
+    let profiles_reply = irlume_common::client::request_with_timeout(
+        &profiles_req,
+        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(&profiles_req)),
+    );
+    let (enrollment, enrolled_profiles) = match &profiles_reply {
+        Ok(irlume_common::Response::Enrollment {
+            profiles,
+            ir_ratio_calibrated,
+            camera_groups,
+            camera_store_error,
+            ..
+        }) => (
+            EnrollmentObservation::Known {
+                enrolled: !profiles.is_empty(),
+                ir_ratio_calibrated: *ir_ratio_calibrated,
+                camera_groups: camera_groups.clone(),
+                camera_store_error: camera_store_error.clone(),
+            },
+            Some(profiles.len()),
+        ),
+        _ => (
+            EnrollmentObservation::Unknown(classify_daemon_query_failure(&profiles_reply)),
+            None,
+        ),
+    };
     let recovery_req = irlume_common::Request::RecoveryStatus { user: user.clone() };
     let recovery_io = irlume_common::client::request_with_timeout(
         &recovery_req,
@@ -2816,27 +3299,15 @@ fn doctor_run_inner(
         }) => {
             let (encrypted, recovery_set, key_present, tpm_present) =
                 (*encrypted, *recovery_set, *key_present, *tpm_present);
-            dout!(
-                report,
-                "[doctor] templates ({user}): {} · recovery passphrase {}",
-                match (encrypted, key_present) {
-                    (true, true) => "ENCRYPTED ✓",
-                    (true, false) => "ENCRYPTED but the TEMPLATE KEY IS MISSING (unreadable)",
-                    (false, _) => "plaintext at rest",
-                },
-                if recovery_set {
-                    "SET ✓"
-                } else if encrypted && !key_present {
-                    "not set; no backup available"
-                } else if !encrypted && !tpm_present {
-                    // Nothing to wrap: irlumed seals no template key when
-                    // it finds neither a TPM device node nor an explicit
-                    // `IRLUME_TCTI` transport (#1455, #1458).
-                    "not set (irlume finds no TPM on this host to seal a template key)"
-                } else {
-                    "not set (run `irlume recovery setup`)"
-                },
+            let assessment = crate::recovery::assess_template_recovery(
+                &user,
+                encrypted,
+                recovery_set,
+                key_present,
+                tpm_present,
+                enrolled_profiles,
             );
+            dout!(report, "{}", assessment.doctor_human_line);
             if encrypted && !key_present {
                 dout!(
                     report,
@@ -2846,26 +3317,14 @@ fn doctor_run_inner(
             }
             report.check_detail(
                 "templates",
-                if encrypted && !key_present {
-                    State::Fail
-                } else if encrypted {
-                    State::Pass
-                } else {
-                    State::Warn
-                },
-                if encrypted && !key_present {
-                    crate::recovery::missing_key_advice(recovery_set)
-                } else {
-                    "template key observation complete"
-                },
+                assessment.doctor_templates_check.0,
+                assessment.doctor_templates_check.1,
             );
-            report.check(
+            report.check_opt_detail_with_reason(
                 "recovery-passphrase",
-                if recovery_set {
-                    State::Pass
-                } else {
-                    State::Warn
-                },
+                assessment.doctor_recovery_check.0,
+                assessment.doctor_recovery_check.1,
+                None,
             );
         }
         _ => {
@@ -2972,38 +3431,9 @@ fn doctor_run_inner(
     report_keyring_os_upgrade(report, &user);
 
     // --- wiring drift ------------------------------------------------------
-    // If the user is enrolled but no greeter is wired, a distro tool most
-    // likely regenerated the PAM stacks (authselect apply on Fedora,
-    // pam-auth-update on Debian) and dropped irlume's lines. Face still falls
-    // back to the password, so this is not a lockout, but face login silently
-    // stopped working. Surface it with the one-command fix.
-    // Carry enrollment as known vs unknown (DIAG-BUG-012) instead of collapsing
-    // ListProfiles errors to an empty account.
-    let profiles_req = irlume_common::Request::ListProfiles {
-        user: user.clone(),
-        structured_errors: false,
-        handles: false,
-        report_backend_generation: false,
-    };
-    let profiles_reply = irlume_common::client::request_with_timeout(
-        &profiles_req,
-        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(&profiles_req)),
-    );
-    let enrollment = match &profiles_reply {
-        Ok(irlume_common::Response::Enrollment {
-            profiles,
-            ir_ratio_calibrated,
-            camera_groups,
-            camera_store_error,
-            ..
-        }) => EnrollmentObservation::Known {
-            enrolled: !profiles.is_empty(),
-            ir_ratio_calibrated: *ir_ratio_calibrated,
-            camera_groups: camera_groups.clone(),
-            camera_store_error: camera_store_error.clone(),
-        },
-        _ => EnrollmentObservation::Unknown(classify_daemon_query_failure(&profiles_reply)),
-    };
+    // Enrollment was observed once above (with structured errors and the
+    // daemon timeout) so template recovery, camera groups, IR calibration, and
+    // login wiring share the same snapshot.
     // Secondary camera groups (ADR-0024): a store that cannot be summarized
     // or a stale/disconnected group is a Warn, never a silent absence.
     if let EnrollmentObservation::Known {
@@ -3079,32 +3509,73 @@ fn doctor_run_inner(
         }
         _ => {}
     }
-    // The greeter the ACTIVE display manager consults, not any-of. `login_wired`
-    // is true when ANY greeter, the lock screen, or the fingerprint-keyring
-    // service carries the line, and this file's own sibling documents where that
-    // misleads: a distro update that strips the active greeter while a stale
-    // inactive greeter file keeps the line leaves it true and the real login
-    // broken. Doctor exists to catch exactly that, and was passing it.
-    // Read from the greeter's authentication mode, as `login status` reads
-    // it: a greeter left with only irlume's reseal lines (a LightDM serving
-    // remote login screens) authenticates nothing, though reconcile counts
-    // it as intact.
-    let login_ok = crate::pamwire::active_login_wired_by_mode();
-    let (login_state, login_detail) = login_wiring_check(login_ok, &enrollment);
+    // Resolve the active display manager, PAM surface facts, and remote-seat
+    // exclusion ONCE and feed both `login-wiring`, trigger guidance, and
+    // `display-manager` from the same decision (R2-DIAG-BUG-004, R2-DIAG-BUG-005,
+    // R2-DIAG-IMP-003).
+    let nixos = crate::nixos::host_is_nixos();
+    let dm_fact = crate::pamwire::login_manager_fact();
+    let pam_facts = crate::pamwire::surface_facts();
+    let unwired = crate::pamwire::active_dm_face_blocked();
+    let rgb_only_tier = !ir_pair && !passive_no_camera_open && crate::caps().rgb;
+    let surface_decision = crate::pamwire::active_surface_decision(
+        nixos,
+        &dm_fact,
+        &pam_facts,
+        unwired.clone(),
+        rgb_only_tier,
+        irlume_core::policy::method().face_disabled(),
+    );
+    let (login_state, login_detail) = login_wiring_check_for(
+        &surface_decision.active_greeter,
+        &enrollment,
+        unwired.is_some(),
+    );
     report.check_opt_detail_with_reason(
         "login-wiring",
         login_state,
         login_detail.map(str::to_owned),
         None,
     );
-    // A login screen irlume deliberately leaves unwired (a LightDM serving
-    // XDMCP or VNC login screens to remote users); the display-manager check
-    // below reports it.
-    let unwired = crate::pamwire::active_dm_face_blocked();
-    if !login_ok {
-        match &enrollment {
+    match &surface_decision.active_greeter {
+        crate::pamwire::ActiveLoginWiring::Wired { .. }
+        | crate::pamwire::ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: Some(true),
+            ..
+        } => {}
+        crate::pamwire::ActiveLoginWiring::Unreadable {
+            service,
+            read_state,
+        } => {
+            let reason = match read_state {
+                crate::pamwire::SurfaceReadState::NonUtf8 => "non-UTF-8",
+                _ => "unreadable",
+            };
+            dout!(
+                report,
+                "[doctor] login wiring ({user}): active greeter PAM file '{service}' is {reason}; \
+                 inspect permissions and encoding with `sudo irlume login status` before changing PAM."
+            );
+        }
+        crate::pamwire::ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: None,
+            ..
+        } => {
+            dout!(
+                report,
+                "[doctor] login wiring ({user}): at least one greeter PAM file is unreadable; \
+                 inspect with `sudo irlume login status` before changing PAM."
+            );
+        }
+        // Unmapped display manager is reported cleanly by `display-manager`
+        // below without a contradictory `unwired_login_line` (R2-DIAG-BUG-005).
+        crate::pamwire::ActiveLoginWiring::UnrecognizedManager { .. } => {}
+        crate::pamwire::ActiveLoginWiring::NotWired { .. }
+        | crate::pamwire::ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired: Some(false),
+            ..
+        } => match &enrollment {
             EnrollmentObservation::Known { enrolled: true, .. } => {
-                let nixos = crate::nixos::host_is_nixos();
                 let line = match &unwired {
                     Some((dm, _)) if !nixos => face_kept_off_login_line(&user, dm),
                     _ => unwired_login_line(&user, nixos),
@@ -3121,7 +3592,10 @@ fn doctor_run_inner(
             EnrollmentObservation::Known {
                 enrolled: false, ..
             } => {}
-        }
+        },
+    }
+    for line in crate::pamwire::active_surface_trigger_lines(&surface_decision) {
+        dout!(report, "[doctor] {}", line.trim_start());
     }
     // irlume's own /etc copies of vendor PAM files: whether each is in step
     // with its vendor copy. Emitted on every run; `pass` covers a machine with
@@ -3164,35 +3638,24 @@ fn doctor_run_inner(
     }
     // A brand-new or renamed display manager irlume has no PAM mapping for:
     // `login enable` can't target it, so face login there quietly stays on the
-    // password no matter how the reconcile self-heal runs. `active_display_manager`
-    // still resolves the symlink, so name the DM and point at the tracker; adding
-    // one line to dm_pam_services is all support takes.
-    // The machine answer carries the instruction-display limitation too, as
-    // DETAIL rather than a new id or a changed state: the check means "irlume can
-    // wire this display manager", which stays true when the greeter cannot show a
-    // PAM message. Without it a desktop integration reading `doctor --json` would
-    // see `pass` while the human output shows a warning, and this file's own rule
-    // is that the two must not disagree.
-    // A login screen irlume deliberately leaves unwired (`unwired` above) is
-    // one it cannot target either, so the same check warns and says why.
-    match (crate::pamwire::active_dm_recognized(), &unwired) {
-        (Some((dm, true)), Some((_, why))) => report.check_detail(
+    // password no matter how the reconcile self-heal runs. Derived from the
+    // same `dm_fact` used by `login-wiring` above.
+    match (dm_fact.name.as_deref(), dm_fact.recognized, &unwired) {
+        (Some(dm), true, Some((_, why))) => report.check_detail(
             "display-manager",
             State::Warn,
             format!("{dm}; irlume keeps face and fingerprint off it: {why}"),
         ),
-        (Some((dm, true)), None)
-            if crate::pamwire::active_dm_hides_pam_instructions().is_some() =>
-        {
+        (Some(dm), true, None) if crate::pamwire::active_dm_hides_pam_instructions().is_some() => {
             report.check_detail(
                 "display-manager",
                 State::Pass,
                 format!("{dm}; does not display PAM instructions to the user"),
             )
         }
-        (Some((_, true)), None) => report.check("display-manager", State::Pass),
-        (Some((_, false)), _) => report.check("display-manager", State::Warn),
-        (None, _) => report.check("display-manager", State::Info),
+        (Some(_), true, None) => report.check("display-manager", State::Pass),
+        (Some(_), false, _) => report.check("display-manager", State::Warn),
+        (None, _, _) => report.check("display-manager", State::Info),
     }
     if let Some((dm, why)) = &unwired {
         // Said from the stack itself: where the reseal lines could not be
@@ -3203,16 +3666,21 @@ fn doctor_run_inner(
             "irlume's lines are all out of that stack, so a GNOME keyring token armed for \
              an account is not handed over there"
         };
+        let reapply_hint = if nixos {
+            "then rebuild your NixOS configuration (docs/user/NIXOS.md)"
+        } else {
+            "the reconcile unit then puts the face\n     lines back, or run `sudo irlume login enable --apply`"
+        };
         dout!(
             report,
             "[doctor] ⚠ {why}.\n     irlume keeps face and fingerprint off {dm}'s login screen while \
              that is so; your\n     password works, and {handoff}. To use face\n     there, turn \
              that server off in LightDM's configuration and restart LightDM (it\n     keeps the \
-             configuration it started with); the reconcile unit then puts the face\n     lines \
-             back, or run `sudo irlume login enable --apply`."
+             configuration it started with); {reapply_hint}."
         );
     }
-    if let Some((dm, false)) = crate::pamwire::active_dm_recognized() {
+    if let Some(dm) = dm_fact.name.as_deref().filter(|_| !dm_fact.recognized) {
+        let dm = dm.to_owned();
         dout!(report, "{}", unknown_display_manager_line(&dm));
     }
     // authselect / pam-auth-update awareness: on hosts where a distro tool owns
@@ -3228,8 +3696,13 @@ fn doctor_run_inner(
         report.check("pam-regeneration-guard", State::Info);
     }
     // Leftover backups next to the managed binaries, and hand-installed builds
-    // overlaying the packaged ones (silent when clean).
-    strays::report(report, &origin);
+    // overlaying the packaged ones (silent when clean). When install origin is
+    // unverified, pass Source so stray files are still checked without making
+    // packaged overlay/shadow assumptions.
+    strays::report(
+        report,
+        &strays_origin.unwrap_or(commands::InstallOrigin::Source),
+    );
 
     std::process::ExitCode::SUCCESS
 }
@@ -3602,9 +4075,9 @@ pub(crate) fn report_daemon_health(report: &mut crate::doctor_report::Report) {
             report.check_detail(
                 "capture-blocked",
                 crate::doctor_report::State::Fail,
-                crate::CAPTURE_BLOCKED,
+                crate::CAPTURE_BLOCKED_PRECAUTION,
             );
-            dout!(report, "[doctor] {}", crate::CAPTURE_BLOCKED);
+            dout!(report, "[doctor] {}", crate::CAPTURE_BLOCKED_PRECAUTION);
         }
         let Some(status) = model_cache else { return };
         let (state, detail) = format_model_cache_status(&status);
@@ -3810,5 +4283,157 @@ mod model_cache_report_tests {
         std::fs::rename(&dir, &real_ort_dir).unwrap();
         std::os::unix::fs::symlink(&real_ort_dir, &dir).unwrap();
         assert!(open_trusted_source_ort(&root, &SOURCE_ORT_COMPONENTS, uid).is_err());
+    }
+
+    #[test]
+    fn capture_mode_from_status_splits_unreadable_from_malformed_and_failed_queries() {
+        use super::{capture_mode_report_from_status, capture_mode_report_line, CaptureModeReport};
+
+        // Daemon-confirmed unreadable qualification with sequential mode.
+        let r = capture_mode_report_from_status(
+            "sequential",
+            "default",
+            "unreadable",
+            Some("bad checksum".into()),
+            None,
+        );
+        assert!(matches!(r, CaptureModeReport::Unreadable(_)));
+        let (state, detail) = capture_mode_report_line(&r);
+        assert_eq!(state, State::Unknown);
+        assert!(detail.contains("safe sequential"), "{detail}");
+
+        // Malformed / unexpected daemon status must NOT claim sequential fallback.
+        let bad = capture_mode_report_from_status("bogus", "default", "unreadable", None, None);
+        assert!(matches!(bad, CaptureModeReport::QueryUnavailable(_)));
+        let (state, detail) = capture_mode_report_line(&bad);
+        assert_eq!(state, State::Unknown);
+        assert!(
+            detail.contains("Capture schedule unknown; check daemon status"),
+            "{detail}"
+        );
+        assert!(!detail.contains("safe sequential"), "{detail}");
+    }
+
+    #[test]
+    fn login_wiring_check_for_handles_unreadable_and_unrecognized_dm_honestly() {
+        use super::{login_wiring_check_for, EnrollmentObservation};
+        use crate::pamwire::{ActiveLoginWiring, SurfaceReadState};
+
+        let enrolled = EnrollmentObservation::Known {
+            enrolled: true,
+            ir_ratio_calibrated: true,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+        };
+
+        // Unreadable active greeter -> Unknown, never Warn suggesting apply.
+        let (state, detail) = login_wiring_check_for(
+            &ActiveLoginWiring::Unreadable {
+                service: "gdm-password".into(),
+                read_state: SurfaceReadState::Unreadable,
+            },
+            &enrolled,
+            false,
+        );
+        assert_eq!(state, State::Unknown);
+        assert!(detail.unwrap().contains("unreadable"), "{detail:?}");
+
+        // Unrecognized display manager -> Info (display-manager owns the Warn).
+        let (state, detail) = login_wiring_check_for(
+            &ActiveLoginWiring::UnrecognizedManager {
+                dm: "unmapped".into(),
+            },
+            &enrolled,
+            false,
+        );
+        assert_eq!(state, State::Info);
+        assert!(
+            detail.unwrap().contains("no PAM wiring recipe"),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn primary_finding_and_local_attempts_prioritize_and_avoid_scores() {
+        use super::{
+            format_local_attempt_and_retry_lines, primary_finding_from_checks, LocalRetrySummary,
+        };
+        use crate::doctor_report::Check;
+        use irlume_common::{
+            AttemptEntry, AttemptKind, AttemptRecord, AttemptResult, AttemptSurface, OutcomeCause,
+        };
+
+        let checks = vec![
+            Check {
+                id: "login-wiring",
+                state: State::Warn,
+                detail: Some("not wired".into()),
+                reason: None,
+            },
+            Check {
+                id: "capture-blocked",
+                state: State::Fail,
+                detail: Some(crate::CAPTURE_BLOCKED_PRECAUTION.into()),
+                reason: None,
+            },
+        ];
+        let finding = primary_finding_from_checks(&checks, Some("cooldown"));
+        assert!(
+            finding.what_stopped.contains("capture is blocked"),
+            "capture-blocked must outrank login-wiring and retry: {finding:?}"
+        );
+
+        let record = AttemptRecord {
+            latest_authenticate: Some(AttemptEntry {
+                at: 100,
+                seq: 1,
+                kind: AttemptKind::Authenticate,
+                surface: AttemptSurface::Login,
+                result: AttemptResult::Failed,
+                cause: Some(OutcomeCause::SetupUnavailable),
+                elapsed_ms: 42,
+                capture_ms: None,
+                camera: None,
+            }),
+            latest_identify: Some(AttemptEntry {
+                at: 110,
+                seq: 2,
+                kind: AttemptKind::Identify,
+                surface: AttemptSurface::Other,
+                result: AttemptResult::Granted,
+                cause: None,
+                elapsed_ms: 190,
+                capture_ms: Some(120),
+                camera: None,
+            }),
+            cameras: Vec::new(),
+        };
+        let retry = LocalRetrySummary {
+            failures: 2,
+            cooldown_seconds: 15,
+            recovery_required: false,
+            password_reset_available: true,
+            cumulative_unsuccessful: Some(4),
+            cumulative_limit: Some(10),
+            cumulative_reset_required: false,
+        };
+        let rendered =
+            format_local_attempt_and_retry_lines("alice", Some(&record), Some(&retry)).join("\n");
+        assert!(
+            rendered.contains("recent real sign-in (alice)")
+                && rendered.contains("could not use enrollment; check profiles and recovery")
+                && !rendered.contains("nothing enrolled"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("recent recognition test (alice): recognition test granted"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("15s cooldown")
+                && rendered.contains("4/10")
+                && rendered.contains("separate from system pam_faillock"),
+            "{rendered}"
+        );
     }
 }

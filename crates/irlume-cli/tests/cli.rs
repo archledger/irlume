@@ -1687,8 +1687,19 @@ fn diag_falls_back_to_the_daemon_summary_and_reports_unknown() {
 #[test]
 fn doctor_runs_fully_offline_with_a_source_origin() {
     let sb = Sandbox::new("doctor");
-    // No package manager owns irlume in the sandbox: every probe tool fails.
-    for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
+    // No package manager owns irlume in the sandbox: fake canonical
+    // not-installed replies so doctor confirms a source install rather than
+    // collapsing an opaque query failure into Source (R2-DIAG-BUG-009).
+    sb.fake_tool("rpm", "printf 'package irlume is not installed\\n'; exit 1");
+    sb.fake_tool(
+        "dpkg-query",
+        "printf 'dpkg-query: no packages found matching irlume\\n' >&2; exit 1",
+    );
+    sb.fake_tool(
+        "pacman",
+        "printf \"error: package 'irlume' was not found\\n\" >&2; exit 1",
+    );
+    for tool in ["dnf", "apt-cache"] {
         sb.fake_tool(tool, "exit 1");
     }
     let (code, out, _) = run(&mut sb.cmd_with_fakes(&["doctor"]));
@@ -1696,7 +1707,7 @@ fn doctor_runs_fully_offline_with_a_source_origin() {
     assert!(out.contains("[doctor] platform:"), "{out}");
     assert!(
         out.contains("install origin: source / dev install"),
-        "fake package managers must yield a source origin: {out}"
+        "fake package managers reporting not-installed must yield a source origin: {out}"
     );
     assert!(out.contains("TPM 2.0:"), "{out}");
     assert!(out.contains("camera nodes"), "{out}");
@@ -1705,6 +1716,30 @@ fn doctor_runs_fully_offline_with_a_source_origin() {
     assert!(out.contains("face_detection_yunet_2023mar.onnx"), "{out}");
     assert!(out.contains("ORT_DYLIB_PATH: (unset)"), "{out}");
     assert!(out.contains("unknown (daemon not reachable"), "{out}");
+}
+
+#[test]
+fn doctor_distinguishes_package_manager_query_failure_from_source_origin() {
+    // R2-DIAG-BUG-009: when the host package manager exits non-zero without a
+    // clean not-installed reply, doctor must report install origin as unknown
+    // rather than misclassifying it as a confirmed source install.
+    let sb = Sandbox::new("doctor-origin-fail");
+    for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
+        sb.fake_tool(tool, "exit 1");
+    }
+    let (code, out, _) = run(&mut sb.cmd_with_fakes(&["doctor"]));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("install origin: unknown (package manager query failed or timed out)")
+            || out.contains("install origin: source / dev install"),
+        "{out}"
+    );
+    if !out.contains("[doctor] platform: Linux (") {
+        assert!(
+            out.contains("install origin: unknown (package manager query failed or timed out)"),
+            "supported distro family must not collapse opaque package-manager failure into source: {out}"
+        );
+    }
 }
 
 /// #1455: on a host without a TPM no template key is sealed, so the doctor
@@ -2094,32 +2129,59 @@ fn support_report_tpm_present_follows_irlumed_without_a_device_node() {
 #[test]
 fn logs_assembles_the_journalctl_argv() {
     let sb = Sandbox::new("logsargv");
-    // The fake journalctl echoes one argument per line.
-    sb.fake_tool("journalctl", r#"printf '%s\n' "$@""#);
-    const PATTERN: &str = "irlume|pam_kwallet|pam_gnome_keyring|gkr-pam|pam_oo7|oo7-daemon";
+    let log_file = sb.path("argv.log");
+    // The fake journalctl records its argv and emits structured JSON records
+    // covering source-only irlume warnings (A) and unrelated substring noise (E/F).
+    sb.fake_tool(
+        "journalctl",
+        &format!(
+            r#"printf '%s\n' "$@" > '{}'
+printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"4","MESSAGE":"T5F irlumedemo"}}'"#,
+            log_file.display()
+        ),
+    );
+    const FIELDS: &str = "--output-fields=__REALTIME_TIMESTAMP,_HOSTNAME,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID,PRIORITY,MESSAGE";
 
     let (code, out, _) = run(&mut sb.cmd_with_fakes(&["logs"]));
     assert_eq!(code, 0);
-    let args: Vec<&str> = out.lines().collect();
+    let recorded = std::fs::read_to_string(&log_file).unwrap();
+    let args: Vec<&str> = recorded.lines().collect();
     assert_eq!(
         args,
-        ["--no-pager", "-g", PATTERN, "-b"],
-        "default view = this boot"
+        ["--no-pager", "--output=json", FIELDS, "-b"],
+        "default view = structured JSON for this boot (never -g)"
+    );
+    assert!(
+        out.contains("T5A maintenance reminder") && !out.contains("T5F irlumedemo"),
+        "CLI logs must keep source-only irlume warnings and exclude unrelated substrings: {out}"
     );
 
     for follow in ["-f", "--follow"] {
-        let (code, out, _) = run(&mut sb.cmd_with_fakes(&["logs", follow]));
+        let (code, _, _) = run(&mut sb.cmd_with_fakes(&["logs", follow]));
         assert_eq!(code, 0);
-        let args: Vec<&str> = out.lines().collect();
-        assert_eq!(args, ["--no-pager", "-g", PATTERN, "-f"], "{follow} view");
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        let args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            args,
+            ["--no-pager", "--output=json", FIELDS, "-f"],
+            "{follow} view"
+        );
     }
 
-    let (code, out, _) = run(&mut sb.cmd_with_fakes(&["logs", "--since", "10 min ago"]));
+    let (code, _, _) = run(&mut sb.cmd_with_fakes(&["logs", "--since", "10 min ago"]));
     assert_eq!(code, 0);
-    let args: Vec<&str> = out.lines().collect();
+    let recorded = std::fs::read_to_string(&log_file).unwrap();
+    let args: Vec<&str> = recorded.lines().collect();
     assert_eq!(
         args,
-        ["--no-pager", "-g", PATTERN, "--since", "10 min ago"],
+        [
+            "--no-pager",
+            "--output=json",
+            FIELDS,
+            "--since",
+            "10 min ago"
+        ],
         "--since must forward its value and drop the -b default"
     );
 }
@@ -2820,7 +2882,7 @@ fn printed_report_tokens(text: &str) -> (Vec<String>, Vec<String>, String, Strin
             let (descriptor, qualification) = rest.split_once(" qualification=").unwrap();
             descriptors.push(descriptor.to_owned());
             qualifications.push(qualification.to_owned());
-        } else if let Some(rest) = line.strip_prefix("  contexts: runtime=") {
+        } else if let Some(rest) = line.trim_start().strip_prefix("contexts: runtime=") {
             let (runtime, rest) = rest.split_once(" qualification=").unwrap();
             let (qualification, _) = rest.split_once(" degradation=").unwrap();
             contexts.push((runtime.to_owned(), qualification.to_owned()));
@@ -8302,7 +8364,7 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
             policy: Some("Tier 2 (pcrlock)".into()),
             pcrs: vec![7],
             drifted: Some(true),
-            kind: None,
+            kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
         },
         Request::RecoveryStatus { .. } => Response::RecoveryStatus {
             encrypted: true,
@@ -8319,12 +8381,83 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
     assert!(out.contains("Face Profile 1 (2 scan(s))"), "{out}");
     assert!(out.contains("keyring unlock: armed"), "{out}");
     assert!(out.contains("Tier 2 (pcrlock)"), "{out}");
+    let keyring_row = out
+        .lines()
+        .find(|line| line.contains("keyring unlock:"))
+        .unwrap();
     assert!(
-        out.contains("PCR DRIFT") && out.contains("keyring arm"),
-        "drift must be flagged with its remedy: {out}"
+        keyring_row.contains("PCR DRIFT")
+            && keyring_row.contains("keyring arm")
+            && !keyring_row.contains('\u{2705}'),
+        "drift must be flagged with kind-aware remedy and no green checkmark: {keyring_row}"
     );
     assert!(out.contains("templates     : encrypted at rest"), "{out}");
     assert!(out.contains("recovery pass : set"), "{out}");
+
+    // R2-DIAG-BUG-002: GNOME keyring token drift recommends typed-password
+    // sign-in (keeping the existing envelope), and unknown kind stops at
+    // inspection without prescribing `keyring arm`.
+    for (tag, kind, must_have, must_not_have) in [
+        (
+            "status-drift-token",
+            Some(irlume_common::KeyringSecretKind::GnomeKeyringToken),
+            "typed password",
+            "irlume keyring arm",
+        ),
+        (
+            "status-drift-unknown",
+            None,
+            "irlume diag",
+            "irlume keyring arm",
+        ),
+    ] {
+        let sb_kind = Sandbox::new(tag);
+        serve(&sock(&sb_kind), move |req| match req {
+            Request::Ping => Response::Pong,
+            Request::KeyringInfo { .. } => Response::KeyringInfo {
+                armed: true,
+                policy: Some("Tier 3 (literal PCR 7)".into()),
+                pcrs: vec![7],
+                drifted: Some(true),
+                kind,
+            },
+            _ => Response::Error("unexpected".into()),
+        });
+        let (code, out, _) = run(&mut sb_kind.cmd(&["status", "--user", "tester"]));
+        assert_eq!(code, 0);
+        let row = out
+            .lines()
+            .find(|line| line.contains("keyring unlock:"))
+            .unwrap_or_else(|| panic!("{tag}: missing keyring row in {out}"));
+        assert!(
+            row.contains(must_have) && !row.contains(must_not_have) && !row.contains('\u{2705}'),
+            "{tag}: {row}"
+        );
+    }
+
+    // Store I/O error on KeyringInfo must NOT fall back to HasSealedPassword;
+    // it must remain "unknown" rather than masking a store read failure.
+    let sb_io = Sandbox::new("status-keyring-io-err");
+    let log_io = serve(&sock(&sb_io), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::KeyringInfo { .. } => Response::Error("sealed store permission denied".into()),
+        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        _ => Response::Error("unexpected".into()),
+    });
+    let (code, out, _) = run(&mut sb_io.cmd(&["status", "--user", "tester"]));
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("keyring unlock: unknown"),
+        "store I/O error must stay unknown: {out}"
+    );
+    assert!(
+        !log_io
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, Request::HasSealedPassword { .. })),
+        "store I/O error must not fall back to HasSealedPassword"
+    );
 }
 
 #[test]
@@ -8456,6 +8589,105 @@ fn setup_walks_every_step_noninteractively() {
     assert!(out.contains("[manual] Recovery passphrase"), "{out}");
     assert!(out.contains("irlume login status"), "{out}");
     assert!(out.contains("setup complete"), "{out}");
+}
+
+#[test]
+fn setup_capture_blocked_suppresses_enroll_and_rgb_only_limits_scope() {
+    // R2-DIAG-BUG-024 / R2-OVL-012 / R2-DIAG-IMP-006: when daemon reports
+    // capture_blocked=true, setup must fail preflight cleanly, surface the
+    // precaution, and never issue Request::Enroll.
+    let sb_blocked = Sandbox::new("setupblocked");
+    let log = serve(&sock(&sb_blocked), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::Health => Response::Health {
+            tier: "secure".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: false,
+            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+            model_cache: None,
+            capture_blocked: Some(true),
+            debug_logging_active: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, _) = run_stdin(
+        &mut sb_blocked.cmd_with_fakes(&["setup", "--user", "tester"]),
+        "y\n",
+    );
+    assert_eq!(code, 1, "capture_blocked must fail setup preflight: {out}");
+    assert!(
+        out.contains("Camera stop unconfirmed")
+            && out.contains("integrated camera")
+            && out.contains("[failed] Camera readiness"),
+        "{out}"
+    );
+    let requests = log.lock().unwrap();
+    assert!(
+        !requests.iter().any(|r| matches!(r, Request::Enroll { .. })),
+        "capture_blocked must suppress Enroll requests: {requests:?}"
+    );
+
+    // R2-PARITY-014: RGB-only (tier="convenience") setup tailors keyring and
+    // PAM guidance to live-session lock-screen scope without promising login
+    // or wallet unlock.
+    let sb_rgb = Sandbox::new("setuprgb");
+    sb_rgb.fake_tester_home_without_keyring();
+    serve(&sock(&sb_rgb), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::Health => Response::Health {
+            tier: "convenience".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: false,
+            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+            ir_pad: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+            model_cache: None,
+            capture_blocked: Some(false),
+            debug_logging_active: None,
+        },
+        Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
+            profiles: vec![irlume_common::ProfileSummary {
+                name: "Face Profile 1".into(),
+                scans: vec!["Scan 1".into()],
+                scans_by_recognizer: std::collections::BTreeMap::new(),
+                live_recognizer: None,
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: None,
+            }],
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, _) = run_stdin(
+        &mut sb_rgb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        "n\n",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("RGB-only camera") && out.contains("live-session lock"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[skipped] Keyring unlock"),
+        "RGB-only setup must skip keyring arming: {out}"
+    );
 }
 
 #[test]

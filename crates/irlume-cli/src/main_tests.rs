@@ -3641,14 +3641,29 @@ fn capture_mode_report_names_the_mode_and_never_warns() {
     assert!(line.contains("inconclusive"), "{line}");
     assert!(line.contains("dim_scene"), "{line}");
 
-    // A daemon failure is unknown, never guessed from legacy config.
+    // Daemon-reported unreadable qualification explicitly notes sequential fallback,
+    // while failed/denied/malformed RPCs report unknown schedule without claiming
+    // sequential fallback (R2-DIAG-BUG-006).
     let (state, line) =
-        capture_mode_report_line(&CaptureModeReport::Unreadable("permission denied".into()));
+        capture_mode_report_line(&CaptureModeReport::Unreadable("corrupt metadata".into()));
     assert!(
         matches!(state, State::Unknown),
         "could-not-read must not be reported as an observation: {line}"
     );
     assert!(line.contains("safe sequential"), "{line}");
+
+    let (state, line) = capture_mode_report_line(&CaptureModeReport::QueryUnavailable(
+        "permission denied".into(),
+    ));
+    assert!(matches!(state, State::Unknown));
+    assert!(
+        line.contains("Capture schedule unknown; check daemon status"),
+        "{line}"
+    );
+    assert!(
+        !line.contains("safe sequential"),
+        "failed RPC must not claim sequential fallback: {line}"
+    );
 
     // The env override decides alone, in both directions, ahead of anything
     // stored, and the status comes from the daemon environment.
@@ -4669,6 +4684,20 @@ fn doctor_enrollment_and_store_errors_stay_unknown_and_sanitized() {
     assert_eq!(
         classify_daemon_query_failure(&Err(std::io::ErrorKind::NotFound.into())),
         DaemonQueryFailure::Unreachable
+    );
+    // R2-DIAG-BUG-021: daemon-side store file Permission denied must be StoreError,
+    // never misclassified as caller account authorization refusal.
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "failed to read profile store: Permission denied (os error 13)".into()
+        ))),
+        DaemonQueryFailure::StoreError
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "not authorized to query 'other'".into()
+        ))),
+        DaemonQueryFailure::PermissionRefused
     );
 
     for (failure, expected_phrase) in [

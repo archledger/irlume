@@ -35,6 +35,215 @@ pub(crate) fn missing_key_advice(recovery_set: bool) -> &'static str {
     }
 }
 
+/// Shared eligibility decision for `irlume recovery setup` across `status`,
+/// `status --json`, `setup`, and `doctor` (R2-DIAG-BUG-013 / R2-DIAG-IMP-004).
+///
+/// - Without a TPM (`tpm_present == false`), irlumed seals no template key, so
+///   recovery setup cannot run (`Some(false)`).
+/// - With encrypted templates, setup requires the template key to be present
+///   (`Some(key_present)`).
+/// - With plaintext metadata and a TPM, setup can migrate an EXISTING
+///   enrollment (`Some(true)` when `enrolled_profiles == Some(n)` with `n > 0`),
+///   cannot run on a confirmed empty store (`Some(false)` when `Some(0)`), and
+///   is unknown (`None`) when listing failed.
+pub(crate) fn recovery_setup_available(
+    tpm_present: bool,
+    encrypted: bool,
+    key_present: bool,
+    enrolled_profiles: Option<usize>,
+) -> Option<bool> {
+    if !tpm_present {
+        Some(false)
+    } else if encrypted {
+        Some(key_present)
+    } else {
+        enrolled_profiles.map(|count| count > 0)
+    }
+}
+
+/// Joined template-encryption + recovery assessment from `RecoveryStatus` and
+/// `ListProfiles`, shared by human `status` and `doctor` so both emit the exact
+/// same diagnosis and next action without treating an empty store as a
+/// plaintext enrollment or hiding a failed profile listing behind file presence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateRecoveryAssessment {
+    /// Text for `irlume status`'s `templates : ...` line.
+    pub(crate) status_templates_line: String,
+    /// Text for `irlume status`'s `recovery pass : ...` line.
+    pub(crate) status_recovery_line: String,
+    /// Human summary line for `[doctor] templates (<user>): ...`.
+    pub(crate) doctor_human_line: String,
+    /// Doctor `templates` check `(state, detail)` (sanitized for JSON).
+    pub(crate) doctor_templates_check: (crate::doctor_report::State, String),
+    /// Doctor `recovery-passphrase` check `(state, optional detail)`.
+    pub(crate) doctor_recovery_check: (crate::doctor_report::State, Option<String>),
+}
+
+pub(crate) fn assess_template_recovery(
+    user: &str,
+    encrypted: bool,
+    recovery_set: bool,
+    key_present: bool,
+    tpm_present: bool,
+    enrolled_profiles: Option<usize>,
+) -> TemplateRecoveryAssessment {
+    use crate::doctor_report::State;
+    const OK: &str = "\u{2705}";
+    const WARN: &str = "\u{26a0}";
+
+    let setup_available =
+        recovery_setup_available(tpm_present, encrypted, key_present, enrolled_profiles);
+
+    let (status_templates_line, doctor_templates_phrase, doctor_templates_check) =
+        match (encrypted, key_present, enrolled_profiles) {
+            (true, true, Some(_)) => (
+                format!("encrypted at rest {OK}"),
+                "ENCRYPTED \u{2713}",
+                (
+                    State::Pass,
+                    "encrypted templates at rest with sealed template key present".to_owned(),
+                ),
+            ),
+            (true, true, None) => (
+                format!(
+                    "encrypted at rest (stored; could not verify usability {WARN} - check \
+                     `irlume recovery status` and `sudo irlume diag`)"
+                ),
+                "ENCRYPTED (stored; could not verify usability - check `irlume recovery status` and `sudo irlume diag`)",
+                (
+                    State::Unknown,
+                    "encrypted templates stored with sealed template key present, but profile listing failed; check recovery status and local seal diagnostics"
+                        .to_owned(),
+                ),
+            ),
+            (true, false, _) => (
+                format!(
+                    "encrypted, but the TEMPLATE KEY IS MISSING {WARN} ({})",
+                    missing_key_advice(recovery_set)
+                ),
+                "ENCRYPTED but the TEMPLATE KEY IS MISSING (unreadable)",
+                (State::Fail, missing_key_advice(recovery_set).to_owned()),
+            ),
+            (false, _, Some(0)) => {
+                let no_enroll_detail = if tpm_present {
+                    "no enrollment stored yet; enroll before setting recovery"
+                } else {
+                    "no enrollment stored yet; irlume finds no TPM on this host to seal templates"
+                };
+                (
+                    format!("none ({no_enroll_detail})"),
+                    "no enrollment yet",
+                    (State::Info, no_enroll_detail.to_owned()),
+                )
+            }
+            (false, _, Some(_)) if tpm_present => (
+                format!("plaintext {WARN} (run `irlume recovery setup`)"),
+                "plaintext at rest",
+                (
+                    State::Warn,
+                    "plaintext templates at rest; run `irlume recovery setup` to encrypt and back up the template key"
+                        .to_owned(),
+                ),
+            ),
+            (false, _, Some(_)) => (
+                format!("plaintext {WARN} (irlume finds no TPM on this host to seal them)"),
+                "plaintext at rest",
+                (
+                    State::Warn,
+                    "plaintext templates at rest (irlume finds no TPM on this host to seal them)"
+                        .to_owned(),
+                ),
+            ),
+            (false, _, None) if !tpm_present => (
+                format!(
+                    "plaintext {WARN} (irlume finds no TPM on this host to seal them; enrollment listing failed)"
+                ),
+                "plaintext at rest (enrollment listing failed)",
+                (
+                    State::Unknown,
+                    "plaintext metadata reported with no TPM on this host, and enrollment listing failed"
+                        .to_owned(),
+                ),
+            ),
+            (false, _, None) => (
+                format!(
+                    "plaintext metadata (enrollment listing failed {WARN}; usability and recovery setup eligibility unknown)"
+                ),
+                "plaintext metadata (enrollment listing failed; eligibility unknown)",
+                (
+                    State::Unknown,
+                    "plaintext metadata reported, but enrollment listing failed; usability and recovery setup eligibility unknown"
+                        .to_owned(),
+                ),
+            ),
+        };
+
+    let (status_recovery_line, doctor_recovery_phrase, doctor_recovery_check) = if recovery_set {
+        (format!("set {OK}"), "SET \u{2713}", (State::Pass, None))
+    } else if encrypted && !key_present {
+        (
+            format!("not set {WARN} (no backup available)"),
+            "not set; no backup available",
+            (
+                State::Warn,
+                Some("not set; no backup available to restore the missing template key".to_owned()),
+            ),
+        )
+    } else if !encrypted && enrolled_profiles == Some(0) {
+        (
+            "not set (no enrollment yet; enroll before setting recovery)".to_owned(),
+            "not set (no enrollment yet; enroll before setting recovery)",
+            (
+                State::Info,
+                Some("no enrollment yet; enroll before setting recovery".to_owned()),
+            ),
+        )
+    } else if !tpm_present {
+        (
+            "not set (irlume finds no TPM on this host to seal a template key)".to_owned(),
+            "not set (irlume finds no TPM on this host to seal a template key)",
+            (
+                State::Warn,
+                Some(
+                    "not set (irlume finds no TPM on this host to seal a template key)".to_owned(),
+                ),
+            ),
+        )
+    } else if setup_available.is_none() {
+        (
+            format!(
+                "not set (enrollment listing failed {WARN}; recovery setup eligibility unknown)"
+            ),
+            "not set (enrollment listing failed; eligibility unknown)",
+            (
+                State::Unknown,
+                Some("enrollment listing failed; recovery setup eligibility unknown".to_owned()),
+            ),
+        )
+    } else {
+        (
+            format!("not set {WARN} (run `irlume recovery setup`)"),
+            "not set (run `irlume recovery setup`)",
+            (
+                State::Warn,
+                Some("not set; run `irlume recovery setup`".to_owned()),
+            ),
+        )
+    };
+
+    let doctor_human_line = format!(
+        "[doctor] templates ({user}): {doctor_templates_phrase} \u{00b7} recovery passphrase {doctor_recovery_phrase}"
+    );
+
+    TemplateRecoveryAssessment {
+        status_templates_line,
+        status_recovery_line,
+        doctor_human_line,
+        doctor_templates_check,
+        doctor_recovery_check,
+    }
+}
+
 fn status(user: &str) -> ExitCode {
     match daemon_request(&Request::RecoveryStatus { user: user.into() }) {
         Ok(Response::RecoveryStatus {
@@ -252,7 +461,149 @@ fn read_passphrase_once(prompt: &str) -> Option<zeroize::Zeroizing<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_passphrase_confirmed, read_passphrase_once, setup_refusal};
+    use super::{
+        assess_template_recovery, read_passphrase_confirmed, read_passphrase_once,
+        recovery_setup_available, setup_refusal,
+    };
+    use crate::doctor_report::State;
+
+    #[test]
+    fn recovery_setup_eligibility_matrix_is_consistent_across_status_doctor_and_machine() {
+        // Absent store with TPM: setup is NOT available; never recommend `irlume recovery setup`.
+        assert_eq!(
+            recovery_setup_available(true, false, false, Some(0)),
+            Some(false)
+        );
+        let empty = assess_template_recovery("alice", false, false, false, true, Some(0));
+        assert!(
+            empty
+                .status_templates_line
+                .contains("enroll before setting recovery")
+                && !empty
+                    .status_templates_line
+                    .contains("irlume recovery setup"),
+            "{empty:?}"
+        );
+        assert!(
+            empty
+                .doctor_human_line
+                .contains("enroll before setting recovery")
+                && !empty.doctor_human_line.contains("irlume recovery setup"),
+            "{empty:?}"
+        );
+        assert_eq!(empty.doctor_templates_check.0, State::Info);
+        assert_eq!(empty.doctor_recovery_check.0, State::Info);
+
+        // Existing plaintext enrollment with TPM: preserves valid plaintext migration path.
+        assert_eq!(
+            recovery_setup_available(true, false, false, Some(1)),
+            Some(true)
+        );
+        let plaintext = assess_template_recovery("alice", false, false, false, true, Some(1));
+        assert!(
+            plaintext
+                .status_templates_line
+                .contains("plaintext \u{26a0} (run `irlume recovery setup`)"),
+            "{plaintext:?}"
+        );
+        assert!(
+            plaintext
+                .doctor_human_line
+                .contains("irlume recovery setup"),
+            "{plaintext:?}"
+        );
+        assert_eq!(plaintext.doctor_templates_check.0, State::Warn);
+        assert!(
+            plaintext
+                .doctor_templates_check
+                .1
+                .contains("plaintext templates at rest"),
+            "{plaintext:?}"
+        );
+        assert_eq!(plaintext.doctor_recovery_check.0, State::Warn);
+
+        // Plaintext with TPM absent: no setup recommendation.
+        assert_eq!(
+            recovery_setup_available(false, false, false, Some(1)),
+            Some(false)
+        );
+        let no_tpm = assess_template_recovery("alice", false, false, false, false, Some(1));
+        assert!(
+            !no_tpm
+                .status_templates_line
+                .contains("irlume recovery setup")
+                && no_tpm.status_templates_line.contains("no TPM"),
+            "{no_tpm:?}"
+        );
+
+        // Plaintext metadata when profile listing failed: unknown eligibility, no setup advice.
+        assert_eq!(recovery_setup_available(true, false, false, None), None);
+        let unknown_list = assess_template_recovery("alice", false, false, false, true, None);
+        assert_eq!(unknown_list.doctor_templates_check.0, State::Unknown);
+        assert_eq!(unknown_list.doctor_recovery_check.0, State::Unknown);
+        assert!(
+            !unknown_list
+                .status_templates_line
+                .contains("irlume recovery setup")
+                && !unknown_list
+                    .doctor_human_line
+                    .contains("irlume recovery setup"),
+            "{unknown_list:?}"
+        );
+
+        // Encrypted with key present + healthy listing.
+        assert_eq!(
+            recovery_setup_available(true, true, true, Some(1)),
+            Some(true)
+        );
+        let enc_ok = assess_template_recovery("alice", true, false, true, true, Some(1));
+        assert_eq!(enc_ok.doctor_templates_check.0, State::Pass);
+        assert!(
+            !enc_ok
+                .doctor_templates_check
+                .1
+                .contains("template key observation complete")
+                && enc_ok
+                    .doctor_templates_check
+                    .1
+                    .contains("encrypted templates at rest"),
+            "{enc_ok:?}"
+        );
+        assert_eq!(enc_ok.doctor_recovery_check.0, State::Warn);
+
+        // Encrypted with key present + failed listing: warns usability unverified.
+        let enc_unverified = assess_template_recovery("alice", true, true, true, true, None);
+        assert_eq!(enc_unverified.doctor_templates_check.0, State::Unknown);
+        assert!(
+            enc_unverified
+                .doctor_human_line
+                .contains("could not verify usability")
+                && enc_unverified
+                    .doctor_human_line
+                    .contains("sudo irlume diag"),
+            "{enc_unverified:?}"
+        );
+
+        // Encrypted with key missing: setup unavailable; restore if backup set, else re-enroll.
+        assert_eq!(
+            recovery_setup_available(true, true, false, Some(1)),
+            Some(false)
+        );
+        let missing_with_backup =
+            assess_template_recovery("alice", true, true, false, true, Some(1));
+        assert_eq!(missing_with_backup.doctor_templates_check.0, State::Fail);
+        assert!(missing_with_backup
+            .doctor_templates_check
+            .1
+            .contains("irlume recovery restore"));
+        let missing_no_backup =
+            assess_template_recovery("alice", true, false, false, true, Some(1));
+        assert_eq!(missing_no_backup.doctor_templates_check.0, State::Fail);
+        assert!(missing_no_backup
+            .doctor_templates_check
+            .1
+            .contains("Re-enroll"));
+    }
 
     /// The CLI and the TUI refuse by this one check: irlumed's floor, counted
     /// in characters rather than bytes, in the words both clients show.

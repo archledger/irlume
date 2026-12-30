@@ -213,6 +213,76 @@ fn camera_error_message(code: &str) -> Option<&'static str> {
     }
 }
 
+fn camera_diagnostics_error_message(code: &str) -> Option<&'static str> {
+    match code {
+        "not-authorized" => Some(CAMERA_NOT_AUTHORIZED_MESSAGE),
+        "deadline-expired" => Some(
+            "Camera diagnostics timed out before completing. Run irlume doctor to inspect camera and daemon health.",
+        ),
+        "daemon-unavailable" => Some(
+            "irlumed is not reachable on its socket; check daemon status with: systemctl status irlumed.",
+        ),
+        "protocol-error" => Some(
+            "The daemon sent an unreadable or unexpected camera diagnostics response; check daemon version and run irlume doctor.",
+        ),
+        _ => error_message(code),
+    }
+}
+
+fn classify_camera_diagnostics_failure(
+    failure: &crate::DaemonRequestFailure,
+) -> (&'static str, bool, &'static str) {
+    match failure {
+        crate::DaemonRequestFailure::Io(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            (
+                "not-authorized",
+                false,
+                "Not authorized to connect to the irlume daemon socket. Check socket permissions or run as an authorized user.",
+            )
+        }
+        crate::DaemonRequestFailure::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            (
+                "deadline-expired",
+                true,
+                "Camera diagnostics timed out waiting for irlumed. Check daemon status or retry once the daemon is idle.",
+            )
+        }
+        crate::DaemonRequestFailure::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            (
+                "protocol-error",
+                false,
+                "The daemon sent an unreadable or unexpected camera diagnostics response; check daemon version and run irlume doctor.",
+            )
+        }
+        crate::DaemonRequestFailure::Io(error)
+            if irlume_common::client::proves_daemon_absent(error) =>
+        {
+            (
+                "daemon-unavailable",
+                true,
+                "irlumed is not reachable on its socket; check daemon status with: systemctl status irlumed.",
+            )
+        }
+        crate::DaemonRequestFailure::Io(_) | crate::DaemonRequestFailure::Client(_) => (
+            "operation-failed",
+            false,
+            "Camera diagnostics failed to complete a daemon exchange. Check daemon status with: systemctl status irlumed.",
+        ),
+    }
+}
+
 /// Map a daemon outcome to a published error code. The mapping is total: an
 /// `Unknown` code from a newer daemon degrades to the generic failure rather
 /// than inventing a meaning for it.
@@ -568,10 +638,11 @@ pub fn status(args: &[String]) -> ExitCode {
         Some(Response::Enrollment { profiles, .. }) => {
             let scans: usize = profiles.iter().map(|p| p.scans.len()).sum();
             let count = profiles.len();
-            (
-                json!({ "known": true, "profiles": count, "scans": scans }),
-                Some(count),
-            )
+            let mut obj = json!({ "known": true, "profiles": count, "scans": scans });
+            if let Some(compatible) = compatible_scans_present(&profiles) {
+                obj["has_compatible_scans"] = json!(compatible);
+            }
+            (obj, Some(count))
         }
         // Unknown is not zero. A consumer must be able to tell "this account has
         // no face enrolled" from "we could not find out".
@@ -584,13 +655,12 @@ pub fn status(args: &[String]) -> ExitCode {
             key_present,
             tpm_present,
         }) => {
-            let setup_available = if !tpm_present {
-                Some(false)
-            } else if encrypted {
-                Some(key_present)
-            } else {
-                enrolled_profiles.map(|count| count > 0)
-            };
+            let setup_available = crate::recovery::recovery_setup_available(
+                tpm_present,
+                encrypted,
+                key_present,
+                enrolled_profiles,
+            );
             let mut rec = json!({
                 "known": true,
                 "passphrase_set": recovery_set,
@@ -633,6 +703,30 @@ pub fn status(args: &[String]) -> ExitCode {
         ),
         ExitCode::SUCCESS,
     )
+}
+
+/// Whether enrolled profiles carry at least one scan compatible with the
+/// currently loaded recognizer (`status --json` `enrollment.has_compatible_scans`).
+/// Returns `None` when no profiles exist or when a legacy daemon omits
+/// per-recognizer scan counts (preserving unknown != zero).
+fn compatible_scans_present(profiles: &[irlume_common::ProfileSummary]) -> Option<bool> {
+    if profiles.is_empty() {
+        return None;
+    }
+    let mut usable = 0usize;
+    for profile in profiles {
+        match (
+            &profile.live_recognizer,
+            profile.scans_by_recognizer.is_empty(),
+        ) {
+            (Some(live), false) => {
+                usable += profile.scans_by_recognizer.get(live).copied().unwrap_or(0);
+            }
+            (Some(_), true) if profile.scans.is_empty() => {}
+            _ => return None,
+        }
+    }
+    Some(usable > 0)
 }
 
 fn valid_status_args(args: &[String]) -> bool {
@@ -976,7 +1070,7 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
         }
     };
     let req = crate::camera_diagnostics::build_request(&options);
-    match crate::daemon_request(&req) {
+    match crate::daemon_request_io(&req) {
         Ok(Response::CameraDiagnostics(report)) => emit(
             &success(COMMAND, json!(report), contract),
             ExitCode::SUCCESS,
@@ -990,7 +1084,7 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
                     COMMAND,
                     published,
                     retryable,
-                    camera_error_message(published),
+                    camera_diagnostics_error_message(published),
                     contract,
                 ),
                 ExitCode::FAILURE,
@@ -1001,14 +1095,58 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
             ExitCode::FAILURE,
         ),
         Ok(_) => emit(
-            &failure(COMMAND, "protocol-error", false, contract),
+            &failure_with_message(
+                COMMAND,
+                "protocol-error",
+                false,
+                camera_diagnostics_error_message("protocol-error"),
+                contract,
+            ),
             ExitCode::FAILURE,
         ),
-        Err(_) => emit(
-            &failure(COMMAND, "daemon-unavailable", true, contract),
-            ExitCode::FAILURE,
-        ),
+        Err(error) => {
+            let (code, retryable, message) = classify_camera_diagnostics_failure(&error);
+            emit(
+                &failure_with_message(COMMAND, code, retryable, Some(message), contract),
+                ExitCode::FAILURE,
+            )
+        }
     }
+}
+
+fn login_surface_json_entry(
+    id: &str,
+    role: &str,
+    present: bool,
+    wired: bool,
+    mode: Option<&str>,
+    read_state: crate::pamwire::SurfaceReadState,
+    remote_seat_blocked: bool,
+) -> Value {
+    let mut entry = json!({
+        "id": id,
+        "role": role,
+        "present": present,
+        "wired": wired,
+    });
+    // Absent rather than null when not wired: there is no mode to
+    // report, and an explicit null invites a consumer to render one.
+    if let Some(mode) = mode {
+        entry["mode"] = json!(mode);
+    }
+    match read_state {
+        crate::pamwire::SurfaceReadState::Readable => {}
+        crate::pamwire::SurfaceReadState::NonUtf8 => {
+            entry["read_error"] = json!("non-utf8");
+        }
+        crate::pamwire::SurfaceReadState::Unreadable => {
+            entry["read_error"] = json!("unreadable");
+        }
+    }
+    if id == "lightdm" && role == crate::pamwire::ROLE_LOGIN && remote_seat_blocked {
+        entry["blocked_reason"] = json!("remote_seat_lightdm");
+    }
+    entry
 }
 
 /// `irlume login status --json`: which PAM surfaces carry face auth.
@@ -1060,27 +1198,18 @@ pub fn login_status(args: &[String]) -> ExitCode {
     let surfaces: Vec<Value> = crate::pamwire::surface_facts()
         .iter()
         .map(|s| {
-            let mut entry = json!({
-                "id": s.id,
-                "role": s.role,
-                "present": s.present,
-                "wired": s.wired,
-            });
-            // Absent rather than null when not wired: there is no mode to
-            // report, and an explicit null invites a consumer to render one.
-            if let Some(mode) = s.mode {
-                entry["mode"] = json!(mode);
-            }
-            match s.read_state {
-                crate::pamwire::SurfaceReadState::Readable => {}
-                crate::pamwire::SurfaceReadState::NonUtf8 => {
-                    entry["read_error"] = json!("non-utf8");
-                }
-                crate::pamwire::SurfaceReadState::Unreadable => {
-                    entry["read_error"] = json!("unreadable");
-                }
-            }
-            entry
+            let remote_blocked = s.id == "lightdm"
+                && s.role == crate::pamwire::ROLE_LOGIN
+                && crate::pamwire::service_remote_seat_blocked(s.id);
+            login_surface_json_entry(
+                s.id,
+                s.role,
+                s.present,
+                s.wired,
+                s.mode,
+                s.read_state,
+                remote_blocked,
+            )
         })
         .collect();
 
@@ -1092,18 +1221,16 @@ pub fn login_status(args: &[String]) -> ExitCode {
         None => "unknown",
     };
 
-    emit(
-        &success(
-            COMMAND,
-            json!({
-                "login_manager": login_manager,
-                "surfaces": surfaces,
-                "selinux_module": selinux_module,
-            }),
-            contract,
-        ),
-        ExitCode::SUCCESS,
-    )
+    let mut data = json!({
+        "login_manager": login_manager,
+        "surfaces": surfaces,
+        "selinux_module": selinux_module,
+    });
+    if crate::nixos::host_is_nixos() {
+        data["declarative_pam"] = json!(true);
+    }
+
+    emit(&success(COMMAND, data, contract), ExitCode::SUCCESS)
 }
 
 /// `irlume login plan --json`: what `login enable` or `login disable` would
@@ -6505,5 +6632,133 @@ mod tests {
         assert_eq!(fresh_resume, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compatible_scans_present_preserves_unknown_empty_and_mismatch() {
+        use std::collections::BTreeMap;
+        let profile = |scans: usize, live: Option<&str>, map: &[(&str, usize)]| {
+            let mut scans_by_recognizer = BTreeMap::new();
+            for (k, v) in map {
+                scans_by_recognizer.insert((*k).to_owned(), *v);
+            }
+            irlume_common::ProfileSummary {
+                name: "Face Profile 1".into(),
+                scans: (0..scans).map(|i| format!("Scan {i}")).collect(),
+                scans_by_recognizer,
+                live_recognizer: live.map(str::to_owned),
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: None,
+            }
+        };
+
+        // Empty profiles -> None (omit field).
+        assert_eq!(compatible_scans_present(&[]), None);
+        // Legacy daemon (no live_recognizer / empty counts) -> None (unknown != zero).
+        assert_eq!(compatible_scans_present(&[profile(2, None, &[])]), None);
+        assert_eq!(
+            compatible_scans_present(&[profile(2, Some("glintr100"), &[])]),
+            None
+        );
+        // Compatible scans > 0 -> Some(true).
+        assert_eq!(
+            compatible_scans_present(&[profile(2, Some("glintr100"), &[("glintr100", 2)])]),
+            Some(true)
+        );
+        // Enrolled profiles exist, but 0 scans belong to loaded recognizer -> Some(false).
+        assert_eq!(
+            compatible_scans_present(&[profile(2, Some("litert"), &[("glintr100", 2)])]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn camera_diagnostics_transport_errors_preserve_io_kind_and_honest_messages() {
+        use crate::DaemonRequestFailure;
+
+        let eacces = DaemonRequestFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        let (code, retryable, msg) = classify_camera_diagnostics_failure(&eacces);
+        assert_eq!(code, "not-authorized");
+        assert!(!retryable);
+        assert!(!msg.contains("systemctl enable --now"), "{msg}");
+
+        let timeout = DaemonRequestFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ));
+        let (code, retryable, msg) = classify_camera_diagnostics_failure(&timeout);
+        assert_eq!(code, "deadline-expired");
+        assert!(retryable);
+        assert!(
+            !msg.contains("Authentication window expired"),
+            "diagnostic timeout must not say Authentication window expired: {msg}"
+        );
+
+        let malformed = DaemonRequestFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad json",
+        ));
+        let (code, retryable, msg) = classify_camera_diagnostics_failure(&malformed);
+        assert_eq!(code, "protocol-error");
+        assert!(!retryable);
+        assert!(!msg.contains("systemctl enable --now"), "{msg}");
+
+        let absent = DaemonRequestFailure::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no socket",
+        ));
+        let (code, retryable, msg) = classify_camera_diagnostics_failure(&absent);
+        assert_eq!(code, "daemon-unavailable");
+        assert!(retryable);
+        assert!(
+            msg.contains("systemctl status irlumed") && !msg.contains("systemctl enable --now"),
+            "{msg}"
+        );
+
+        let deadline_msg = camera_diagnostics_error_message("deadline-expired").unwrap();
+        assert!(
+            !deadline_msg.contains("Authentication window expired"),
+            "{deadline_msg}"
+        );
+    }
+
+    #[test]
+    fn login_status_surface_blocked_reason_is_emitted_only_for_blocked_lightdm_login() {
+        let blocked = login_surface_json_entry(
+            "lightdm",
+            crate::pamwire::ROLE_LOGIN,
+            true,
+            false,
+            None,
+            crate::pamwire::SurfaceReadState::Readable,
+            true,
+        );
+        assert_eq!(blocked["blocked_reason"], json!("remote_seat_lightdm"));
+
+        let unblocked = login_surface_json_entry(
+            "lightdm",
+            crate::pamwire::ROLE_LOGIN,
+            true,
+            true,
+            Some("on-demand"),
+            crate::pamwire::SurfaceReadState::Readable,
+            false,
+        );
+        assert!(unblocked.get("blocked_reason").is_none());
+
+        let other_surface = login_surface_json_entry(
+            "sddm",
+            crate::pamwire::ROLE_LOGIN,
+            true,
+            false,
+            None,
+            crate::pamwire::SurfaceReadState::Readable,
+            true,
+        );
+        assert!(other_surface.get("blocked_reason").is_none());
     }
 }

@@ -28,6 +28,7 @@ const REPORT_SCHEMA: u32 = 1;
 const DEFAULT_HISTORY_MS: u64 = 10 * 60 * 1_000;
 const MAX_HISTORY_MS: u64 = 30 * 60 * 1_000;
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+const PASSIVE_COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ENV_SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1_500);
 const ENV_SUBPROCESS_MAX_BYTES: usize = 8 * 1024;
 const SEMODULE_STDOUT_MAX_BYTES: usize = 256 * 1024;
@@ -40,7 +41,7 @@ pub(crate) enum EffectivePrivilege {
     User,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CheckState {
     Pass,
@@ -50,7 +51,7 @@ pub(crate) enum CheckState {
     Info,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CheckId {
     PlatformSupported,
@@ -458,6 +459,14 @@ pub(crate) struct SupportEnvironment {
     pub confinement: ConfinementSummary,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InstallChannelObservation {
+    Confirmed,
+    Partial,
+    Unverified,
+}
+
 #[derive(Serialize)]
 pub(crate) struct SupportReport {
     pub report_schema: u32,
@@ -467,6 +476,8 @@ pub(crate) struct SupportReport {
     pub platform: &'static str,
     pub kernel_release: String,
     pub install_channel: InstallChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_channel_observation: Option<InstallChannelObservation>,
     pub checks: Vec<SupportCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_query: Option<EventQueryMetadata>,
@@ -628,12 +639,8 @@ impl ReportTokenKey {
     }
 }
 
-pub(crate) fn collect(since: Duration, probe: bool) -> SupportReport {
-    collect_window(SinceWindow::from_duration(since), probe)
-}
-
-pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport {
-    let install_channel = match crate::commands::install_origin() {
+fn map_install_origin(origin: &crate::commands::InstallOrigin) -> InstallChannel {
+    match origin {
         crate::commands::InstallOrigin::Copr => InstallChannel::FedoraCopr,
         crate::commands::InstallOrigin::CoprNightly => InstallChannel::FedoraCoprNightly,
         crate::commands::InstallOrigin::LocalRpm(_) => InstallChannel::LocalRpm,
@@ -643,7 +650,68 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         crate::commands::InstallOrigin::ArchPkg => InstallChannel::ArchPackage,
         crate::commands::InstallOrigin::ArchGit => InstallChannel::ArchGit,
         crate::commands::InstallOrigin::Source => InstallChannel::Source,
+    }
+}
+
+/// Record empty-section unavailability honestly (R2-VM-BACK-003): do NOT emit
+/// `CollectionFailed` merely because a responding daemon has no retained
+/// camera context or capture decision yet. Emit `NoCamera` only when daemon
+/// readiness affirmatively confirmed `tier == none` and the daemon snapshot
+/// did not already list the section.
+fn record_empty_snapshot_sections(
+    daemon: Option<&SupportSnapshot>,
+    readiness: &SupportReadiness,
+    unavailable: &mut Vec<SupportUnavailable>,
+) {
+    let Some(snapshot) = daemon else { return };
+    if readiness.state != DaemonReadinessState::Ready || readiness.tier != SensorTierState::None {
+        return;
+    }
+    let already_listed = |section: SupportSection, local: &[SupportUnavailable]| {
+        local.iter().any(|u| u.section == section)
+            || snapshot.unavailable().iter().any(|u| u.section == section)
     };
+    if snapshot.cameras().is_empty() && !already_listed(SupportSection::CameraContext, unavailable)
+    {
+        unavailable.push(SupportUnavailable {
+            section: SupportSection::CameraContext,
+            reason: UnavailableReason::NoCamera,
+        });
+    }
+    if snapshot.capture().is_none() && !already_listed(SupportSection::CaptureSchedule, unavailable)
+    {
+        unavailable.push(SupportUnavailable {
+            section: SupportSection::CaptureSchedule,
+            reason: UnavailableReason::NoCamera,
+        });
+    }
+}
+
+pub(crate) fn collect(since: Duration, probe: bool) -> SupportReport {
+    collect_window(SinceWindow::from_duration(since), probe)
+}
+
+pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport {
+    // Unified monotonic deadline for passive local collection (R2-DIAG-BUG-009).
+    let passive_deadline = Instant::now() + PASSIVE_COLLECT_TIMEOUT;
+    let (install_channel, install_channel_state, install_channel_observation) =
+        match crate::commands::observe_install_origin_until(passive_deadline) {
+            crate::commands::InstallOriginObservation::Confirmed(origin) => (
+                map_install_origin(&origin),
+                CheckState::Info,
+                Some(InstallChannelObservation::Confirmed),
+            ),
+            crate::commands::InstallOriginObservation::InstalledRepoUnverified(origin) => (
+                map_install_origin(&origin),
+                CheckState::Info,
+                Some(InstallChannelObservation::Partial),
+            ),
+            crate::commands::InstallOriginObservation::Unverified(_) => (
+                InstallChannel::Source,
+                CheckState::Unknown,
+                Some(InstallChannelObservation::Unverified),
+            ),
+        };
     // One reading of the system's os-release for the platform text, check, and
     // allowlisted distro series: /etc/os-release, then /usr/lib/os-release.
     // IRLUME_OS_RELEASE does not apply: the report describes the host.
@@ -658,7 +726,7 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         },
         SupportCheck {
             id: CheckId::InstallChannel,
-            state: CheckState::Info,
+            state: install_channel_state,
         },
         SupportCheck {
             id: CheckId::TpmPresent,
@@ -683,7 +751,7 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
     } else {
         Request::SupportSnapshot { since_ms }
     };
-    let response = support_daemon_request(&request);
+    let response = support_daemon_request_bounded(&request, (!probe).then_some(passive_deadline));
     // One key for every context token of this report, before a probe
     // result's snapshot is copied, so both copies carry the same values;
     // the key is a local of `collect_window` and is not kept.
@@ -695,39 +763,32 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         id: CheckId::DaemonReachable,
         state: daemon_state,
     });
-    if daemon
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.cameras().is_empty())
-    {
-        unavailable.push(SupportUnavailable {
-            section: SupportSection::CameraContext,
-            reason: UnavailableReason::CollectionFailed,
-        });
-    }
-    if daemon
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.capture().is_none())
-    {
-        unavailable.push(SupportUnavailable {
-            section: SupportSection::CaptureSchedule,
-            reason: UnavailableReason::CollectionFailed,
-        });
-    }
 
+    // After a live probe (which has its own daemon capture timeout), grant a
+    // fresh bounded passive budget for local readiness & environment helpers so
+    // a 6-second probe never starves local observation.
+    let env_deadline = if probe {
+        Instant::now() + PASSIVE_COLLECT_TIMEOUT
+    } else {
+        passive_deadline
+    };
     let backend_observation = crate::backend_control::read_backend_observation();
-    let health_reply = if daemon_responded {
-        crate::daemon_poll(&Request::Health).ok()
+    let health_reply = if daemon_responded && Instant::now() < env_deadline {
+        let step_deadline = env_deadline.min(Instant::now() + ENV_SUBPROCESS_TIMEOUT);
+        irlume_common::client::request_until(&Request::Health, step_deadline).ok()
     } else {
         None
     };
     let should_ping_for_starting = daemon_responded
         && !backend_observation.starting
+        && Instant::now() < env_deadline
         && matches!(
             health_reply.as_ref(),
             Some(Response::Error(message)) if message != "bad request"
         );
     let ping_reply = if should_ping_for_starting {
-        crate::daemon_poll(&Request::Ping).ok()
+        let step_deadline = env_deadline.min(Instant::now() + ENV_SUBPROCESS_TIMEOUT);
+        irlume_common::client::request_until(&Request::Ping, step_deadline).ok()
     } else {
         None
     };
@@ -737,11 +798,13 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         ping_reply.as_ref(),
         &backend_observation,
     );
+    record_empty_snapshot_sections(daemon.as_ref(), &readiness, &mut unavailable);
+
     let health_apparmor = match health_reply.as_ref() {
         Some(Response::Health { apparmor, .. }) => apparmor.as_deref(),
         _ => None,
     };
-    let environment = collect_environment(&os_release, &kernel, uid, health_apparmor);
+    let environment = collect_environment(&os_release, &kernel, uid, health_apparmor, env_deadline);
     let event_query = build_event_query(window, daemon.as_ref());
 
     SupportReport {
@@ -756,6 +819,7 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         platform,
         kernel_release: kernel,
         install_channel,
+        install_channel_observation,
         checks,
         event_query: Some(event_query),
         readiness: Some(readiness),
@@ -780,8 +844,21 @@ fn classify_daemon_request_error(error: &std::io::Error) -> DaemonRequestError {
     }
 }
 
-fn support_daemon_request(req: &Request) -> Result<Response, DaemonRequestError> {
-    let timeout = Duration::from_secs(crate::daemon_client::request_timeout_secs(req));
+fn support_daemon_request_bounded(
+    req: &Request,
+    deadline: Option<Instant>,
+) -> Result<Response, DaemonRequestError> {
+    let base_timeout = Duration::from_secs(crate::daemon_client::request_timeout_secs(req));
+    let timeout = match deadline {
+        Some(limit) => {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DaemonRequestError::Transport);
+            }
+            base_timeout.min(remaining)
+        }
+        None => base_timeout,
+    };
     irlume_common::client::request_with_timeout(req, timeout)
         .map_err(|error| classify_daemon_request_error(&error))
 }
@@ -1336,13 +1413,40 @@ struct BoundedCommandResult {
     success: bool,
     stdout: Vec<u8>,
     truncated: bool,
+    read_error: bool,
 }
 
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is an open pipe descriptor owned by the caller; `F_GETFL`
+    // and `F_SETFL` with `O_NONBLOCK` are standard POSIX operations.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is still open and `flags | O_NONBLOCK` is a valid flag mask.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Run a short diagnostic subprocess under a shared monotonic `deadline`
+/// (further capped at [`ENV_SUBPROCESS_TIMEOUT`]) using nonblocking reads
+/// directly in the wait loop so no detached reader thread can linger after a
+/// timeout or descendant pipe hold (R2-DIAG-BUG-009).
 fn run_command_bounded(
     command: &mut Command,
-    timeout: Duration,
+    deadline: Instant,
     max_bytes: usize,
 ) -> Option<BoundedCommandResult> {
+    use std::os::fd::AsRawFd as _;
+
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let cmd_deadline = deadline.min(now + ENV_SUBPROCESS_TIMEOUT);
+
     command.stdin(Stdio::null()).stderr(Stdio::null());
     if max_bytes == 0 {
         command.stdout(Stdio::null());
@@ -1350,17 +1454,39 @@ fn run_command_bounded(
         command.stdout(Stdio::piped());
     }
     let mut child = command.spawn().ok()?;
-    let reader_rx = if max_bytes > 0 {
-        let mut stdout = child.stdout.take()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            let mut chunk = [0_u8; 4096];
+    let mut stdout = if max_bytes > 0 {
+        let pipe = child.stdout.take()?;
+        if set_fd_nonblocking(pipe.as_raw_fd()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(pipe)
+    } else {
+        None
+    };
+
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut read_error = false;
+    let mut stdout_eof = stdout.is_none();
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut chunk = [0_u8; 4096];
+
+    loop {
+        let mut progress = false;
+        if let Some(pipe) = stdout.as_mut() {
+            let mut reads = 0usize;
             loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => break,
+                match pipe.read(&mut chunk) {
+                    Ok(0) => {
+                        stdout_eof = true;
+                        stdout = None;
+                        progress = true;
+                        break;
+                    }
                     Ok(n) => {
+                        progress = true;
                         let remaining = max_bytes.saturating_sub(buf.len());
                         if remaining > 0 {
                             let take = n.min(remaining);
@@ -1369,65 +1495,79 @@ fn run_command_bounded(
                                 truncated = true;
                             }
                         } else {
-                            // Keep draining excess stdout into the discard buffer so
-                            // the child never receives SIGPIPE when output exceeds cap.
+                            // Keep draining excess stdout so the child does
+                            // not receive SIGPIPE while still exiting promptly.
                             truncated = true;
                         }
+                        reads += 1;
+                        if reads >= 16 || Instant::now() >= cmd_deadline {
+                            break;
+                        }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                        if Instant::now() >= cmd_deadline {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        read_error = true;
+                        stdout_eof = true;
+                        stdout = None;
+                        progress = true;
+                        break;
+                    }
                 }
             }
-            let _ = tx.send((buf, truncated));
-        });
-        Some(rx)
-    } else {
-        None
-    };
+        }
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    status = Some(exit);
+                    progress = true;
+                }
+                Ok(None) => {}
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    return None;
                 }
-                std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
+        }
+
+        if let Some(exit) = status {
+            if stdout_eof {
+                return Some(BoundedCommandResult {
+                    success: exit.success(),
+                    stdout: buf,
+                    truncated,
+                    read_error,
+                });
+            }
+        }
+
+        let now = Instant::now();
+        if now >= cmd_deadline {
+            if status.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
             }
+            return None;
         }
-    };
-
-    // Never block in reader.join() after a timeout: a grandchild could still
-    // hold the write end of stdout open.
-    let exit = status?;
-    let (stdout, truncated) = match reader_rx {
-        None => (Vec::new(), false),
-        Some(rx) => {
-            let drain_wait = deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(100));
-            rx.recv_timeout(drain_wait).ok()?
+        if !progress {
+            let sleep_for = cmd_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            std::thread::sleep(sleep_for);
         }
-    };
-    Some(BoundedCommandResult {
-        success: exit.success(),
-        stdout,
-        truncated,
-    })
+    }
 }
 
-fn observe_pam_regenerator_bounded() -> PamRegeneratorState {
+fn observe_pam_regenerator_bounded(deadline: Instant) -> PamRegeneratorState {
     if let Ok(mut cmd) = irlume_common::platform::SystemCommand::Authselect.command() {
         cmd.arg("current");
-        if let Some(result) = run_command_bounded(&mut cmd, ENV_SUBPROCESS_TIMEOUT, 0) {
+        if let Some(result) = run_command_bounded(&mut cmd, deadline, 0) {
             if result.success {
                 return PamRegeneratorState::Authselect;
             }
@@ -1476,10 +1616,30 @@ fn classify_systemd_unit_block(block: &str) -> UnitState {
     }
 }
 
+#[cfg(test)]
 fn parse_systemd_show_units(
     output: &str,
     include_lightdm: bool,
 ) -> (ServiceManagerState, SupportUnitStates) {
+    parse_systemd_show_units_bounded(output, false, include_lightdm)
+}
+
+/// Parse `systemctl show` output while discarding any trailing incomplete unit
+/// stanza when stdout was truncated or interrupted by a read error
+/// (R2-DIAG-BUG-009).
+fn parse_systemd_show_units_bounded(
+    output: &str,
+    incomplete: bool,
+    include_lightdm: bool,
+) -> (ServiceManagerState, SupportUnitStates) {
+    let usable = if incomplete {
+        match output.rsplit_once("\n\n") {
+            Some((complete, _trailing)) => complete,
+            None => "",
+        }
+    } else {
+        output
+    };
     let mut units = SupportUnitStates {
         irlumed_socket: UnitState::Unknown,
         irlumed_service: UnitState::Unknown,
@@ -1497,7 +1657,7 @@ fn parse_systemd_show_units(
         },
     };
     let mut saw_any = false;
-    for block in output.split("\n\n") {
+    for block in usable.split("\n\n") {
         let mut id = "";
         for line in block.lines() {
             if let Some(value) = line.strip_prefix("Id=") {
@@ -1568,18 +1728,20 @@ fn unknown_units(include_lightdm: bool) -> SupportUnitStates {
     }
 }
 
-fn observe_systemd_units(include_lightdm: bool) -> (ServiceManagerState, SupportUnitStates) {
+fn observe_systemd_units(
+    include_lightdm: bool,
+    deadline: Instant,
+) -> (ServiceManagerState, SupportUnitStates) {
     if !Path::new("/run/systemd/system").is_dir() {
         return (
             ServiceManagerState::NonSystemd,
             unsupported_host_units(include_lightdm),
         );
     }
+    // On a host booted with systemd, an absent `systemctl` binary means unit
+    // states could not be observed (Unknown), not NonSystemd.
     let Ok(mut cmd) = irlume_common::platform::SystemCommand::Systemctl.command() else {
-        return (
-            ServiceManagerState::NonSystemd,
-            unsupported_host_units(include_lightdm),
-        );
+        return (ServiceManagerState::Unknown, unknown_units(include_lightdm));
     };
     cmd.env("SYSTEMD_PAGER", "")
         .env("LC_ALL", "C")
@@ -1594,20 +1756,37 @@ fn observe_systemd_units(include_lightdm: bool) -> (ServiceManagerState, Support
         cmd.arg("irlume-lightdm-refresh.path")
             .arg("irlume-lightdm-refresh.timer");
     }
-    let Some(result) =
-        run_command_bounded(&mut cmd, ENV_SUBPROCESS_TIMEOUT, ENV_SUBPROCESS_MAX_BYTES)
-    else {
+    let Some(result) = run_command_bounded(&mut cmd, deadline, ENV_SUBPROCESS_MAX_BYTES) else {
         return (ServiceManagerState::Unknown, unknown_units(include_lightdm));
     };
     if !result.success {
         return (ServiceManagerState::Unknown, unknown_units(include_lightdm));
     }
     let text = String::from_utf8_lossy(&result.stdout);
-    parse_systemd_show_units(&text, include_lightdm)
+    parse_systemd_show_units_bounded(
+        &text,
+        result.truncated || result.read_error,
+        include_lightdm,
+    )
+}
+
+/// Tri-state read of `/sys/module/apparmor/parameters/enabled` (R2-DIAG-BUG-019):
+/// `"Y"` -> `Some(true)`, `"N"` or `NotFound` -> `Some(false)`, permission/I/O
+/// error or unexpected content -> `None` (never misreported as disabled).
+fn read_apparmor_kernel_enabled(path: &Path) -> Option<bool> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match text.trim() {
+            "Y" => Some(true),
+            "N" => Some(false),
+            _ => None,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 fn classify_apparmor_confinement(
-    kernel_enabled: bool,
+    kernel_enabled: Option<bool>,
     daemon_label: Option<&str>,
 ) -> AppArmorConfinement {
     if let Some(label) = daemon_label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1622,10 +1801,9 @@ fn classify_apparmor_confinement(
         }
         return AppArmorConfinement::OtherConfined;
     }
-    if kernel_enabled {
-        AppArmorConfinement::Unknown
-    } else {
-        AppArmorConfinement::Disabled
+    match kernel_enabled {
+        Some(false) => AppArmorConfinement::Disabled,
+        Some(true) | None => AppArmorConfinement::Unknown,
     }
 }
 
@@ -1699,7 +1877,7 @@ fn parse_selinux_module_list(stdout: &[u8], truncated: bool) -> Option<bool> {
     }
 }
 
-fn observe_selinux_module_bounded() -> Option<bool> {
+fn observe_selinux_module_bounded(deadline: Instant) -> Option<bool> {
     use std::os::unix::ffi::OsStrExt as _;
     const SEMODULE_LIST_FLAG: [u8; 2] = [b'-', b'l'];
     let mut cmd = irlume_common::platform::SystemCommand::Semodule
@@ -1708,11 +1886,11 @@ fn observe_selinux_module_bounded() -> Option<bool> {
     cmd.env("LC_ALL", "C")
         .env("LANG", "C")
         .arg(std::ffi::OsStr::from_bytes(&SEMODULE_LIST_FLAG));
-    let result = run_command_bounded(&mut cmd, ENV_SUBPROCESS_TIMEOUT, SEMODULE_STDOUT_MAX_BYTES)?;
+    let result = run_command_bounded(&mut cmd, deadline, SEMODULE_STDOUT_MAX_BYTES)?;
     if !result.success {
         return None;
     }
-    parse_selinux_module_list(&result.stdout, result.truncated)
+    parse_selinux_module_list(&result.stdout, result.truncated || result.read_error)
 }
 
 fn read_selinux_socket_xattr(path: &Path) -> Option<String> {
@@ -1760,6 +1938,7 @@ fn collect_environment(
     kernel_release: &str,
     uid: u32,
     health_apparmor: Option<&str>,
+    deadline: Instant,
 ) -> SupportEnvironment {
     let (distro_family, release_series) = classify_distro_series(os_release);
     let kernel_series = kernel_series_from(kernel_release);
@@ -1781,12 +1960,11 @@ fn collect_environment(
 
     let pam_surfaces = summarize_pam_surfaces();
     let override_drift = map_override_drift(crate::pamwire::override_drift_summary());
-    let regenerator = observe_pam_regenerator_bounded();
-    let (service_manager, units) = observe_systemd_units(include_lightdm);
+    let regenerator = observe_pam_regenerator_bounded(deadline);
+    let (service_manager, units) = observe_systemd_units(include_lightdm, deadline);
 
-    let apparmor_enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
-        .map(|s| s.trim() == "Y")
-        .unwrap_or(false);
+    let apparmor_enabled =
+        read_apparmor_kernel_enabled(Path::new("/sys/module/apparmor/parameters/enabled"));
     let selinux_present = Path::new("/sys/fs/selinux").is_dir();
     let selinux_enforce = if selinux_present {
         std::fs::read_to_string("/sys/fs/selinux/enforce").ok()
@@ -1794,7 +1972,7 @@ fn collect_environment(
         None
     };
     let selinux_module_loaded = if selinux_present && uid == 0 {
-        observe_selinux_module_bounded()
+        observe_selinux_module_bounded(deadline)
     } else {
         None
     };
@@ -1833,6 +2011,162 @@ fn collect_environment(
     }
 }
 
+fn write_now_and_visible_history(body: &mut String, report: &SupportReport) {
+    writeln!(body).unwrap();
+    writeln!(body, "Now").unwrap();
+    let daemon_state = report
+        .readiness
+        .as_ref()
+        .map(|r| daemon_readiness_name(r.state))
+        .unwrap_or("unknown");
+    let version_note = report
+        .readiness
+        .as_ref()
+        .map(|r| version_match_name(r.version_match))
+        .unwrap_or("unknown");
+    writeln!(
+        body,
+        "  daemon: {daemon_state} (cli/daemon versions: {version_note})"
+    )
+    .unwrap();
+    if let Some(readiness) = &report.readiness {
+        writeln!(
+            body,
+            "  sensors: tier={} required_pad={} capture_blocked={} split_pair_opt_in={}",
+            sensor_tier_name(readiness.tier),
+            required_pad_name(readiness.required_pad_ready),
+            optional_bool_name(readiness.capture_blocked),
+            optional_bool_name(readiness.split_trust),
+        )
+        .unwrap();
+    }
+    let mut blockers: Vec<&'static str> = Vec::new();
+    if let Some(readiness) = &report.readiness {
+        if readiness.capture_blocked == Some(true) {
+            blockers.push("capture_blocked");
+        }
+        if readiness.required_pad_ready == RequiredPadState::UnavailablePasswordFallback {
+            blockers.push("required_pad_unavailable");
+        }
+        if readiness.version_match == VersionMatch::Mismatch {
+            blockers.push("version_mismatch");
+        }
+        if readiness.state == DaemonReadinessState::Starting {
+            blockers.push("daemon_starting");
+        }
+    }
+    if report
+        .checks
+        .iter()
+        .any(|c| c.id == CheckId::DaemonReachable && c.state != CheckState::Pass)
+    {
+        blockers.push("daemon_unreachable");
+    }
+    if report.install_channel_observation == Some(InstallChannelObservation::Unverified) {
+        blockers.push("install_channel_unverified");
+    }
+    if let Some(env) = &report.environment {
+        if env.confinement.selinux_mode != SelinuxMode::Disabled
+            && env.confinement.selinux_module == SelinuxModuleSummary::NotLoaded
+        {
+            blockers.push("selinux_module_not_loaded");
+        }
+        if env
+            .pam
+            .surfaces
+            .iter()
+            .any(|s| s.read_state != PamReadState::Readable)
+        {
+            blockers.push("pam_surface_unreadable");
+        }
+    }
+    writeln!(
+        body,
+        "  active blockers: {}",
+        if blockers.is_empty() {
+            "none".to_owned()
+        } else {
+            blockers.join(", ")
+        }
+    )
+    .unwrap();
+
+    writeln!(body).unwrap();
+    writeln!(body, "Visible history").unwrap();
+    match &report.daemon {
+        None => {
+            writeln!(body, "  unavailable (daemon snapshot unavailable)").unwrap();
+        }
+        Some(snapshot) => {
+            let mut finished_ops = std::collections::HashSet::new();
+            let mut all_ops = std::collections::HashSet::new();
+            let mut counts: std::collections::BTreeMap<(&'static str, &'static str), usize> =
+                std::collections::BTreeMap::new();
+            for event in snapshot.events() {
+                all_ops.insert(event.operation_id);
+                if let ShareSafeEventKind::OperationFinished { outcome } = event.kind {
+                    finished_ops.insert(event.operation_id);
+                    let class_name = match event.operation {
+                        OperationClass::Authentication => "authentication",
+                        OperationClass::Identification => "identification",
+                        OperationClass::Enrollment => "enrollment",
+                        OperationClass::CaptureQualification => "qualification",
+                        OperationClass::CameraDiagnostics => "camera_diagnostics",
+                        OperationClass::SupportProbe => "support_probe",
+                        OperationClass::Status => "status",
+                        OperationClass::Lifecycle => "lifecycle",
+                    };
+                    let outcome_name = match outcome {
+                        CategoricalOutcome::Granted => "granted",
+                        CategoricalOutcome::Denied => "denied",
+                        CategoricalOutcome::Completed => "completed",
+                        CategoricalOutcome::Failed => "failed",
+                        CategoricalOutcome::Cancelled => "cancelled",
+                        CategoricalOutcome::Unavailable => "unavailable",
+                    };
+                    *counts.entry((class_name, outcome_name)).or_insert(0) += 1;
+                }
+            }
+            let unfinished_count = all_ops.difference(&finished_ops).count();
+            if counts.is_empty() {
+                writeln!(body, "  finished operations: none in visible window").unwrap();
+            } else {
+                let rendered = counts
+                    .into_iter()
+                    .map(|((class, outcome), count)| format!("{class}/{outcome}={count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(body, "  finished operations: {rendered}").unwrap();
+            }
+            writeln!(body, "  unfinished visible operations: {unfinished_count}").unwrap();
+            if let Some(query) = &report.event_query {
+                let coverage = if query.incomplete_reasons.is_empty() {
+                    "complete within window".to_owned()
+                } else if query.incomplete_reasons
+                    == [IncompleteCoverageReason::EvictionTrackingOverflow]
+                {
+                    "unknown (eviction tracking overflowed)".to_owned()
+                } else {
+                    let reasons = query
+                        .incomplete_reasons
+                        .iter()
+                        .map(|r| incomplete_reason_text(*r))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    format!("partial ({reasons})")
+                };
+                writeln!(body, "  coverage: {coverage}").unwrap();
+                writeln!(
+                    body,
+                    "  account scope: {}",
+                    account_scope_text(query.account_scope)
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
 pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static str> {
     let mut body = String::new();
     writeln!(body, "IRLUME SUPPORT REPORT").unwrap();
@@ -1851,16 +2185,36 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
         }
     )
     .unwrap();
+    write_now_and_visible_history(&mut body, report);
     writeln!(body).unwrap();
     writeln!(body, "Platform and installation").unwrap();
     writeln!(body, "  platform: {}", report.platform).unwrap();
     writeln!(body, "  kernel: {}", report.kernel_release).unwrap();
-    writeln!(
-        body,
-        "  install channel: {}",
-        install_channel_name(report.install_channel)
-    )
-    .unwrap();
+    match report.install_channel_observation {
+        Some(InstallChannelObservation::Unverified) => {
+            writeln!(
+                body,
+                "  install channel: unknown (package manager query failed or timed out)"
+            )
+            .unwrap();
+        }
+        Some(InstallChannelObservation::Partial) => {
+            writeln!(
+                body,
+                "  install channel: {} (repository origin unverified)",
+                install_channel_name(report.install_channel)
+            )
+            .unwrap();
+        }
+        Some(InstallChannelObservation::Confirmed) | None => {
+            writeln!(
+                body,
+                "  install channel: {}",
+                install_channel_name(report.install_channel)
+            )
+            .unwrap();
+        }
+    }
     for check in &report.checks {
         writeln!(
             body,
@@ -1924,6 +2278,12 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
             body,
             "  capture blocked: {}",
             optional_bool_name(readiness.capture_blocked)
+        )
+        .unwrap();
+        writeln!(
+            body,
+            "  running split-pair opt-in: {}",
+            optional_bool_name(readiness.split_trust)
         )
         .unwrap();
     }
@@ -2015,28 +2375,43 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
         Some(snapshot) => {
             let capture = snapshot.capture();
             if let Some(probe) = &report.probe {
-                if probe_owns_context(probe, capture) {
-                    writeln!(
-                        body,
-                        "  provenance: live_probe (age={})",
-                        capture_context_age_name(
-                            capture
-                                .and_then(|c| c.context_age)
-                                .unwrap_or(CaptureContextAge::CurrentOperation)
+                match classify_probe_context_provenance(probe, capture) {
+                    ProbeContextProvenance::LiveProbe => {
+                        writeln!(
+                            body,
+                            "  provenance: live_probe (age={})",
+                            capture_context_age_name(
+                                capture
+                                    .and_then(|c| c.context_age)
+                                    .unwrap_or(CaptureContextAge::CurrentOperation)
+                            )
                         )
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        body,
-                        "  provenance: retained from a prior operation (not sampled by this probe; age={})",
-                        capture_context_age_name(
-                            capture
-                                .and_then(|c| c.context_age)
-                                .unwrap_or(CaptureContextAge::Unknown)
+                        .unwrap();
+                    }
+                    ProbeContextProvenance::RetainedPrior => {
+                        writeln!(
+                            body,
+                            "  provenance: retained from a prior operation (not sampled by this probe; age={})",
+                            capture_context_age_name(
+                                capture
+                                    .and_then(|c| c.context_age)
+                                    .unwrap_or(CaptureContextAge::Unknown)
+                            )
                         )
-                    )
-                    .unwrap();
+                        .unwrap();
+                    }
+                    ProbeContextProvenance::Unverified => {
+                        writeln!(
+                            body,
+                            "  provenance: provenance unverified (legacy or conflicting daemon metadata; age={})",
+                            capture_context_age_name(
+                                capture
+                                    .and_then(|c| c.context_age)
+                                    .unwrap_or(CaptureContextAge::Unknown)
+                            )
+                        )
+                        .unwrap();
+                    }
                 }
             } else {
                 writeln!(
@@ -2188,43 +2563,73 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
             .unwrap();
         }
         writeln!(body, "  last observed: {}", probe_last_observed_line(probe)).unwrap();
-        if probe_owns_context(probe, retained_capture) {
-            if let Some(capture) = retained_capture {
-                writeln!(
-                    body,
-                    "  context source: live_probe age={}",
-                    capture_context_age_name(
-                        capture
-                            .context_age
-                            .unwrap_or(CaptureContextAge::CurrentOperation)
-                    ),
-                )
-                .unwrap();
-                write_capture_qualification_details(&mut body, capture, "  ");
+        match classify_probe_context_provenance(probe, retained_capture) {
+            ProbeContextProvenance::LiveProbe => {
+                if let Some(capture) = retained_capture {
+                    writeln!(
+                        body,
+                        "  context source: live_probe age={}",
+                        capture_context_age_name(
+                            capture
+                                .context_age
+                                .unwrap_or(CaptureContextAge::CurrentOperation)
+                        ),
+                    )
+                    .unwrap();
+                    write_capture_qualification_details(&mut body, capture, "  ");
+                }
             }
-        } else {
-            writeln!(
-                body,
-                "  probe qualification: none (this probe did not publish camera context)"
-            )
-            .unwrap();
-            if let Some(capture) = retained_capture {
+            ProbeContextProvenance::RetainedPrior => {
                 writeln!(
                     body,
-                    "  previous retained context (historical; not attributed to this probe; age={})",
+                    "  probe qualification: none (this probe did not publish camera context)"
+                )
+                .unwrap();
+                if let Some(capture) = retained_capture {
+                    writeln!(
+                        body,
+                        "  previous retained context (historical; not attributed to this probe; age={})",
+                        capture_context_age_name(
+                            capture.context_age.unwrap_or(CaptureContextAge::Unknown)
+                        ),
+                    )
+                    .unwrap();
+                    writeln!(
+                        body,
+                        "    retained schedule: {} via {}",
+                        schedule_name(capture.schedule),
+                        schedule_source_name(capture.source),
+                    )
+                    .unwrap();
+                    write_capture_qualification_details(&mut body, capture, "    ");
+                }
+            }
+            ProbeContextProvenance::Unverified => {
+                writeln!(
+                    body,
+                    "  context source: provenance unverified (age={})",
                     capture_context_age_name(
-                        capture.context_age.unwrap_or(CaptureContextAge::Unknown)
+                        retained_capture
+                            .and_then(|c| c.context_age)
+                            .unwrap_or(CaptureContextAge::Unknown)
                     ),
                 )
                 .unwrap();
-                writeln!(
-                    body,
-                    "    retained schedule: {} via {}",
-                    schedule_name(capture.schedule),
-                    schedule_source_name(capture.source),
-                )
-                .unwrap();
-                write_capture_qualification_details(&mut body, capture, "    ");
+                if let Some(capture) = retained_capture {
+                    writeln!(
+                        body,
+                        "  attached qualification context (provenance unverified; not confirmed to belong to this probe)",
+                    )
+                    .unwrap();
+                    writeln!(
+                        body,
+                        "    attached schedule: {} via {}",
+                        schedule_name(capture.schedule),
+                        schedule_source_name(capture.source),
+                    )
+                    .unwrap();
+                    write_capture_qualification_details(&mut body, capture, "    ");
+                }
             }
         }
     } else if let Some(capture) = retained_capture {
@@ -2424,7 +2829,91 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
     Ok(body.into_bytes())
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
+/// Drop guard around [`SecureArtifact`] that unlinks the staged `.partial` file
+/// on any early return, render/write/commit error, or unwind.
+struct StagedArtifact {
+    inner: Option<SecureArtifact>,
+}
+
+impl StagedArtifact {
+    fn new(artifact: SecureArtifact) -> Self {
+        Self {
+            inner: Some(artifact),
+        }
+    }
+
+    #[cfg(test)]
+    fn partial_path(&self) -> Option<&Path> {
+        self.inner.as_ref().map(SecureArtifact::partial_path)
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("staged artifact already consumed"))?
+            .write_chunk(bytes)
+    }
+
+    fn commit(mut self) -> std::io::Result<irlume_common::artifact::PublishedArtifact> {
+        let artifact = self
+            .inner
+            .take()
+            .ok_or_else(|| std::io::Error::other("staged artifact already consumed"))?;
+        let partial_path = artifact.partial_path().to_path_buf();
+        let result = artifact.commit();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial_path);
+        }
+        result
+    }
+}
+
+impl Drop for StagedArtifact {
+    fn drop(&mut self) {
+        if let Some(artifact) = self.inner.take() {
+            let partial_path = artifact.partial_path().to_path_buf();
+            drop(artifact);
+            let _ = std::fs::remove_file(&partial_path);
+        }
+    }
+}
+
+/// Validate and stage the output file BEFORE issuing any live daemon probe
+/// (R2-DIAG-IMP-011). Rejects occupied destinations (including symlinks),
+/// missing/unwritable parents, and unsupported filesystems with zero probes.
+fn prepare_output_artifact(output: &Path) -> Result<StagedArtifact, String> {
+    if std::fs::symlink_metadata(output).is_ok() {
+        return Err(format!("{}: output file already exists", output.display()));
+    }
+    SecureArtifact::create(output, MAX_REPORT_BYTES)
+        .map(StagedArtifact::new)
+        .map_err(|error| format!("{}: {error}", output.display()))
+}
+
+fn publish_prepared(
+    report: SupportReport,
+    mut artifact: StagedArtifact,
+    output: &Path,
+) -> Result<(PathBuf, Option<String>, String), String> {
+    let bytes = render_text(&report).map_err(str::to_owned)?;
+    artifact
+        .write_chunk(&bytes)
+        .map_err(|error| format!("{}: {error}", output.display()))?;
+    let published = artifact
+        .commit()
+        .map_err(|error| format!("{}: {error}", output.display()))?;
+    let committed_text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((
+        published.final_path,
+        published.durability_warning,
+        committed_text,
+    ))
+}
+
+fn run_with_collector<F>(args: &[String], uid: u32, collect_fn: F) -> ExitCode
+where
+    F: FnOnce(SinceWindow, bool) -> SupportReport,
+{
     let parsed = match parse_human_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -2432,18 +2921,33 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if parsed.probe && effective_uid() != 0 {
+    if parsed.probe && uid != 0 {
         eprintln!("irlume support-report: --probe requires root because it activates the camera and IR emitter");
         return ExitCode::from(2);
     }
+    let output = parsed.output.unwrap_or_else(default_output_path);
+    // Validate and prepare destination BEFORE activating any live probe.
+    let artifact = match prepare_output_artifact(&output) {
+        Ok(artifact) => artifact,
+        Err(message) => {
+            eprintln!("irlume support-report: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     if parsed.probe {
         eprintln!("irlume support-report: probe requested; the camera and IR emitter may activate");
     }
-    let output = parsed.output.unwrap_or_else(default_output_path);
-    let report = collect_window(parsed.since, parsed.probe);
+    let report = collect_fn(parsed.since, parsed.probe);
+    let probe_outcome_line = parsed.probe.then(|| match report.probe.as_ref() {
+        Some(probe) => format!("Probe outcome: {}", probe_last_observed_line(probe)),
+        None => "Probe outcome: unavailable (daemon did not return a probe result)".into(),
+    });
     let who = report_run(&report, parsed.probe);
-    match publish(report, &output) {
+    match publish_prepared(report, artifact, &output) {
         Ok((path, durability_warning, _committed_text)) => {
+            if let Some(line) = probe_outcome_line {
+                println!("{line}");
+            }
             if let Some(warning) = durability_warning {
                 eprintln!("irlume support-report: durability warning: {warning}");
             }
@@ -2456,10 +2960,17 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
+            if let Some(line) = probe_outcome_line {
+                eprintln!("irlume support-report: {line}");
+            }
             eprintln!("irlume support-report: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+pub(crate) fn run(args: &[String]) -> ExitCode {
+    run_with_collector(args, effective_uid(), collect_window)
 }
 
 /// Output of [`create_read_only_default`], carrying any durability warning and
@@ -2478,13 +2989,16 @@ pub(crate) struct Created {
 /// cleanly without reopening by pathname.
 pub(crate) fn create_read_only_default() -> Result<Created, String> {
     let output = default_output_path();
+    let artifact = prepare_output_artifact(&output)?;
     let report = collect(Duration::from_millis(DEFAULT_HISTORY_MS), false);
     let who = report_run(&report, false);
-    publish(report, &output).map(|(path, durability_warning, committed_text)| Created {
-        path,
-        who,
-        durability_warning,
-        committed_text,
+    publish_prepared(report, artifact, &output).map(|(path, durability_warning, committed_text)| {
+        Created {
+            path,
+            who,
+            durability_warning,
+            committed_text,
+        }
     })
 }
 
@@ -2520,27 +3034,6 @@ pub(crate) fn report_run(report: &SupportReport, probe: bool) -> ReportRun {
         },
         EffectivePrivilege::User => ReportRun::User { other_accounts },
     }
-}
-
-fn publish(
-    report: SupportReport,
-    output: &Path,
-) -> Result<(PathBuf, Option<String>, String), String> {
-    let bytes = render_text(&report).map_err(str::to_owned)?;
-    let mut artifact = SecureArtifact::create(output, MAX_REPORT_BYTES)
-        .map_err(|error| format!("{}: {error}", output.display()))?;
-    artifact
-        .write_chunk(&bytes)
-        .map_err(|error| format!("{}: {error}", output.display()))?;
-    let published = artifact
-        .commit()
-        .map_err(|error| format!("{}: {error}", output.display()))?;
-    let committed_text = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((
-        published.final_path,
-        published.durability_warning,
-        committed_text,
-    ))
 }
 
 struct HumanArgs {
@@ -2858,25 +3351,43 @@ fn write_rate_shortfall_section_indented(
     write_rate_shortfall_arm_indented(body, indent, "concurrent", evidence.concurrent.as_ref());
 }
 
-fn probe_owns_context(probe: &SupportProbeResult, capture: Option<&CaptureStatus>) -> bool {
-    if probe.context_produced == Some(false) {
-        return false;
-    }
-    if let Some(status) = capture {
-        if status.context_source == Some(CaptureContextSource::Retained) {
-            return false;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeContextProvenance {
+    /// Affirmative daemon metadata proves this probe produced the context.
+    LiveProbe,
+    /// Affirmative daemon metadata proves this probe did not produce context
+    /// (or the attached context came from an earlier retained operation).
+    RetainedPrior,
+    /// Legacy reply lacking affirmative provenance markers, or conflicting
+    /// markers between `context_produced` and `context_source` (R2-DIAG-BUG-008).
+    Unverified,
+}
+
+fn classify_probe_context_provenance(
+    probe: &SupportProbeResult,
+    capture: Option<&CaptureStatus>,
+) -> ProbeContextProvenance {
+    let source = capture.and_then(|c| c.context_source);
+    match (probe.context_produced, source) {
+        // Contradictory metadata must never be promoted to live_probe.
+        (Some(true), Some(CaptureContextSource::Retained))
+        | (Some(false), Some(CaptureContextSource::LiveProbe)) => {
+            ProbeContextProvenance::Unverified
         }
-        if status.context_source == Some(CaptureContextSource::LiveProbe) {
-            return true;
+        (Some(false), _) | (_, Some(CaptureContextSource::Retained)) => {
+            ProbeContextProvenance::RetainedPrior
         }
-    }
-    match probe.context_produced {
-        Some(true) => true,
-        Some(false) => false,
-        None => matches!(
-            probe.outcome,
-            ProbeOutcome::Captured | ProbeOutcome::FallbackCaptured | ProbeOutcome::RgbOnlyCaptured
-        ),
+        (Some(true), _) | (_, Some(CaptureContextSource::LiveProbe)) => {
+            ProbeContextProvenance::LiveProbe
+        }
+        (None, None | Some(CaptureContextSource::Unknown)) => match probe.outcome {
+            ProbeOutcome::Failed | ProbeOutcome::Unavailable => {
+                ProbeContextProvenance::RetainedPrior
+            }
+            ProbeOutcome::Captured
+            | ProbeOutcome::FallbackCaptured
+            | ProbeOutcome::RgbOnlyCaptured => ProbeContextProvenance::Unverified,
+        },
     }
 }
 
@@ -2955,6 +3466,9 @@ fn passive_last_observed_line(snapshot: &SupportSnapshot) -> Option<String> {
         )
         .then_some(event.operation_id)
     })?;
+    // Follow the same segment boundary rule as `trace.rs`: each
+    // `CaptureScheduleSelected` starts a new capture segment, clearing any
+    // earlier segment's fallback marker (R2-DIAG-BUG-007).
     let mut selected = None;
     let mut any_fallback = None;
     let mut active_fallback = None;
@@ -2996,7 +3510,10 @@ fn passive_last_observed_line(snapshot: &SupportSnapshot) -> Option<String> {
     match finished {
         Some(CategoricalOutcome::Granted | CategoricalOutcome::Completed) => {
             if active_fallback.is_some() {
-                parts.push("sequential fallback completed".into());
+                // Share-safe passive events do not record post-fallback frame
+                // delivery, so never upgrade fallback + Completed into
+                // "sequential fallback completed" (R2-DIAG-BUG-007).
+                parts.push("fallback requested; operation completed; delivery unverified".into());
             } else {
                 parts.push("operation completed".into());
             }
@@ -3538,6 +4055,7 @@ mod tests {
             platform: "arch",
             kernel_release: "6.12.1-test".into(),
             install_channel: InstallChannel::Source,
+            install_channel_observation: None,
             checks: vec![SupportCheck {
                 id: CheckId::DaemonReachable,
                 state: CheckState::Unknown,
@@ -4958,7 +5476,8 @@ mod tests {
         );
         assert!(!restored_line.contains("sequential fallback completed"));
 
-        // Genuine sequential fallback completion: Concurrent -> Fallback -> Granted.
+        // Active fallback completion without frame-delivery proof: Concurrent -> Fallback -> Granted
+        // (R2-DIAG-BUG-007: never upgrade into "sequential fallback completed").
         let fallback_done = mk_snapshot(vec![
             ShareSafeEventKind::CaptureScheduleSelected {
                 schedule: CaptureSchedule::Concurrent,
@@ -4973,7 +5492,7 @@ mod tests {
         ]);
         assert_eq!(
             passive_last_observed_line(&fallback_done).expect("observed line"),
-            "concurrent selected; fallback pair_arm_failure; sequential fallback completed. Current connection unverified."
+            "concurrent selected; fallback pair_arm_failure; fallback requested; operation completed; delivery unverified. Current connection unverified."
         );
 
         // Restored concurrent followed by a later active fallback before completion.
@@ -4998,7 +5517,7 @@ mod tests {
         ]);
         assert_eq!(
             passive_last_observed_line(&second_fallback).expect("observed line"),
-            "concurrent selected; fallback pair_arm_failure; sequential fallback completed. Current connection unverified."
+            "concurrent selected; fallback pair_arm_failure; fallback requested; operation completed; delivery unverified. Current connection unverified."
         );
 
         // Failure after fallback keeps completed route unknown.
@@ -5504,22 +6023,31 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
         );
         assert_eq!(classify_desktop_family(None, None), DesktopFamily::Unknown);
 
-        // Confinement enums never leak raw labels.
+        // Confinement enums never leak raw labels, and unreadable kernel
+        // apparmor flag stays Unknown instead of Disabled (R2-DIAG-BUG-019).
         assert_eq!(
-            classify_apparmor_confinement(true, Some("irlumed (enforce)")),
+            classify_apparmor_confinement(Some(true), Some("irlumed (enforce)")),
             AppArmorConfinement::Enforce
         );
         assert_eq!(
-            classify_apparmor_confinement(true, Some("irlumed (complain)")),
+            classify_apparmor_confinement(Some(true), Some("irlumed (complain)")),
             AppArmorConfinement::Complain
         );
         assert_eq!(
-            classify_apparmor_confinement(true, Some("unconfined")),
+            classify_apparmor_confinement(Some(true), Some("unconfined")),
             AppArmorConfinement::Unconfined
         );
         assert_eq!(
-            classify_apparmor_confinement(false, None),
+            classify_apparmor_confinement(Some(false), None),
             AppArmorConfinement::Disabled
+        );
+        assert_eq!(
+            classify_apparmor_confinement(Some(true), None),
+            AppArmorConfinement::Unknown
+        );
+        assert_eq!(
+            classify_apparmor_confinement(None, None),
+            AppArmorConfinement::Unknown
         );
         assert_eq!(
             classify_selinux_mode(true, Some("1\n")),
@@ -5699,7 +6227,7 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
             "-c",
             "i=0; while [ $i -lt 64 ]; do printf '0123456789abcdef'; i=$((i+1)); done",
         ]);
-        let res = run_command_bounded(&mut big, Duration::from_secs(2), 256)
+        let res = run_command_bounded(&mut big, Instant::now() + Duration::from_secs(2), 256)
             .expect("command completes without SIGPIPE");
         assert!(res.success, "excess stdout must be drained without SIGPIPE");
         assert_eq!(res.stdout.len(), 256);
@@ -5711,8 +6239,9 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
             "-c",
             "i=0; while [ $i -lt 64 ]; do printf '0123456789abcdef'; i=$((i+1)); done",
         ]);
-        let res_null = run_command_bounded(&mut discarded, Duration::from_secs(2), 0)
-            .expect("Stdio::null command completes");
+        let res_null =
+            run_command_bounded(&mut discarded, Instant::now() + Duration::from_secs(2), 0)
+                .expect("Stdio::null command completes");
         assert!(res_null.success);
         assert!(res_null.stdout.is_empty());
         assert!(!res_null.truncated);
@@ -5722,7 +6251,8 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
         let mut slow = Command::new("/bin/sh");
         slow.args(["-c", "sleep 2 & sleep 2"]);
         let started = Instant::now();
-        let timed_out = run_command_bounded(&mut slow, Duration::from_millis(120), 256);
+        let timed_out =
+            run_command_bounded(&mut slow, Instant::now() + Duration::from_millis(120), 256);
         let elapsed = started.elapsed();
         assert!(timed_out.is_none(), "timed-out subprocess must return None");
         assert!(
@@ -6008,7 +6538,7 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
             units: unsupported_host_units(false),
             confinement: ConfinementSummary {
                 apparmor: classify_apparmor_confinement(
-                    true,
+                    Some(true),
                     Some(&format!("{MARKER_AA} (enforce)")),
                 ),
                 selinux_mode: classify_selinux_mode(true, Some("1")),
@@ -6091,5 +6621,406 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
                 );
             }
         }
+    }
+
+    #[test]
+    fn passive_last_observed_uses_segment_boundaries_and_never_claims_verified_fallback_delivery() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, OperationId, RuntimeViolationLabel,
+            ShareSafeEvent,
+        };
+        let op = OperationId::from_bytes([7; 16]);
+
+        // Fallback + Completed without delivery evidence -> delivery unverified.
+        let snap = SupportSnapshot::bounded(
+            10_000,
+            60_000,
+            None,
+            Vec::new(),
+            vec![
+                ShareSafeEvent {
+                    sequence: 1,
+                    age_ms: 500,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::CaptureScheduleSelected {
+                        schedule: CaptureSchedule::Concurrent,
+                        source: CaptureScheduleSource::StoredQualification,
+                    },
+                },
+                ShareSafeEvent {
+                    sequence: 2,
+                    age_ms: 400,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::CaptureFallback {
+                        reason: RuntimeViolationLabel::PairArmFailure,
+                    },
+                },
+                ShareSafeEvent {
+                    sequence: 3,
+                    age_ms: 100,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Completed,
+                    },
+                },
+            ],
+            Vec::new(),
+        );
+        let line = passive_last_observed_line(&snap).unwrap();
+        assert!(
+            line.contains("fallback requested; operation completed; delivery unverified")
+                && !line.contains("sequential fallback completed"),
+            "{line}"
+        );
+
+        // Segment reset: second CaptureScheduleSelected clears earlier fallback.
+        let snap_reset = SupportSnapshot::bounded(
+            10_000,
+            60_000,
+            None,
+            Vec::new(),
+            vec![
+                ShareSafeEvent {
+                    sequence: 1,
+                    age_ms: 900,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::CaptureScheduleSelected {
+                        schedule: CaptureSchedule::Concurrent,
+                        source: CaptureScheduleSource::StoredQualification,
+                    },
+                },
+                ShareSafeEvent {
+                    sequence: 2,
+                    age_ms: 800,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::CaptureFallback {
+                        reason: RuntimeViolationLabel::PairArmFailure,
+                    },
+                },
+                ShareSafeEvent {
+                    sequence: 3,
+                    age_ms: 300,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::CaptureScheduleSelected {
+                        schedule: CaptureSchedule::Sequential,
+                        source: CaptureScheduleSource::RuntimeHealth,
+                    },
+                },
+                ShareSafeEvent {
+                    sequence: 4,
+                    age_ms: 100,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+            ],
+            Vec::new(),
+        );
+        let line = passive_last_observed_line(&snap_reset).unwrap();
+        assert!(
+            line.contains("sequential selected; fallback pair_arm_failure; operation completed")
+                && !line.contains("fallback requested")
+                && !line.contains("sequential fallback completed"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn legacy_and_conflicting_probe_provenance_stay_unverified() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, QualificationState,
+        };
+        let mut report = fixture_camera_report();
+        if let Some(capture) = report.daemon.as_mut().and_then(|s| s.capture.as_mut()) {
+            capture.context_source = None;
+            capture.context_age = None;
+            capture.qualification_state = QualificationState::QualifiedConcurrent;
+        }
+        // Legacy daemon reply: successful probe without context_produced or context_source.
+        report.probe = Some(SupportProbeResult {
+            snapshot: report.daemon.clone().unwrap(),
+            schedule: CaptureSchedule::Sequential,
+            source: CaptureScheduleSource::StoredQualification,
+            outcome: ProbeOutcome::Captured,
+            fallback_reason: None,
+            rgb: ProbeRoleOutcome::Captured,
+            ir: ProbeRoleOutcome::Captured,
+            completed_route: Some(ProbeCompletedRoute::Sequential),
+            acquisition_failure: None,
+            roles_sampled: Some(true),
+            context_produced: None,
+        });
+        let text = String::from_utf8(render_text(&report).unwrap()).unwrap();
+        assert!(text.contains("provenance unverified"), "{text}");
+        assert!(!text.contains("live_probe"), "{text}");
+        assert!(!text.contains("age=current_operation"), "{text}");
+
+        // Conflicting markers: context_produced=true vs context_source=Retained.
+        let mut conflicting_capture = report.daemon.as_ref().unwrap().capture.clone().unwrap();
+        conflicting_capture.context_source = Some(CaptureContextSource::Retained);
+        let mut conflicting_probe = report.probe.clone().unwrap();
+        conflicting_probe.context_produced = Some(true);
+        assert_eq!(
+            classify_probe_context_provenance(&conflicting_probe, Some(&conflicting_capture)),
+            ProbeContextProvenance::Unverified
+        );
+    }
+
+    #[test]
+    fn truncated_systemd_show_drops_partial_trailing_block_and_split_opt_in_renders() {
+        let partial = "\
+Id=irlumed.socket\n\
+LoadState=loaded\n\
+ActiveState=active\n\
+UnitFileState=enabled\n\
+\n\
+Id=irlumed.service\n\
+LoadState=loaded\n\
+ActiveState=inac";
+        let (mgr, units) = parse_systemd_show_units_bounded(partial, true, false);
+        assert_eq!(mgr, ServiceManagerState::Systemd);
+        assert_eq!(units.irlumed_socket, UnitState::Active);
+        assert_eq!(
+            units.irlumed_service,
+            UnitState::Unknown,
+            "trailing truncated unit block must stay Unknown"
+        );
+
+        // R2-DIAG-BUG-020: split_trust renders in text readiness block, and
+        // R2-DIAG-IMP-005: Now & Visible history blocks render without raw op IDs.
+        let mut report = fixture_camera_report();
+        let sel = irlume_common::backend::Selection {
+            backend: irlume_common::backend::Backend::LiteRt,
+            generation: [1u8; 16],
+        };
+        let backend_obs = crate::backend_control::BackendObservation {
+            configured: Ok(sel),
+            active: Some(sel),
+            reported: None,
+            selection_stable: true,
+            starting: false,
+            query_error: None,
+        };
+        let health = Response::Health {
+            tier: "secure".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: true,
+            rgb_pad: Some(PadModelStatus::Loaded),
+            ir_pad: Some(PadModelStatus::Loaded),
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: Some(true),
+            model_cache: None,
+            capture_blocked: Some(false),
+            debug_logging_active: None,
+        };
+        report.readiness = Some(build_readiness(
+            env!("CARGO_PKG_VERSION"),
+            Some(&health),
+            None,
+            &backend_obs,
+        ));
+        let text = String::from_utf8(render_text(&report).unwrap()).unwrap();
+        assert!(text.contains("running split-pair opt-in: yes"), "{text}");
+        assert!(
+            text.contains("\nNow\n") && text.contains("\nVisible history\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn empty_ready_snapshot_does_not_emit_collection_failed_for_camera_or_capture() {
+        // R2-VM-BACK-003: a ready daemon with no retained camera context yet
+        // must NOT report CameraContext/CaptureSchedule as CollectionFailed.
+        let empty_snap =
+            SupportSnapshot::bounded(5_000, 60_000, None, Vec::new(), Vec::new(), Vec::new());
+        let backend_obs = crate::backend_control::BackendObservation {
+            configured: Err(irlume_common::backend::SelectionError::Invalid),
+            active: None,
+            reported: None,
+            selection_stable: true,
+            starting: false,
+            query_error: None,
+        };
+        let ready_secure = build_readiness(
+            env!("CARGO_PKG_VERSION"),
+            Some(&Response::Health {
+                tier: "secure".into(),
+                rgb_dev: None,
+                ir_dev: None,
+                mesh: true,
+                adapter: false,
+                rgb_pad: Some(PadModelStatus::Loaded),
+                ir_pad: Some(PadModelStatus::Loaded),
+                version: env!("CARGO_PKG_VERSION").into(),
+                apparmor: None,
+                split_trust: None,
+                model_cache: None,
+                capture_blocked: None,
+                debug_logging_active: None,
+            }),
+            None,
+            &backend_obs,
+        );
+        let mut unavailable = Vec::new();
+        record_empty_snapshot_sections(Some(&empty_snap), &ready_secure, &mut unavailable);
+        assert!(
+            unavailable.is_empty(),
+            "ready daemon without retained capture must not emit CollectionFailed: {unavailable:?}"
+        );
+
+        // When daemon confirms tier=none, emit NoCamera (not CollectionFailed).
+        let ready_none = build_readiness(
+            env!("CARGO_PKG_VERSION"),
+            Some(&Response::Health {
+                tier: "none".into(),
+                rgb_dev: None,
+                ir_dev: None,
+                mesh: true,
+                adapter: false,
+                rgb_pad: None,
+                ir_pad: None,
+                version: env!("CARGO_PKG_VERSION").into(),
+                apparmor: None,
+                split_trust: None,
+                model_cache: None,
+                capture_blocked: None,
+                debug_logging_active: None,
+            }),
+            None,
+            &backend_obs,
+        );
+        let mut unavailable_none = Vec::new();
+        record_empty_snapshot_sections(Some(&empty_snap), &ready_none, &mut unavailable_none);
+        assert_eq!(
+            unavailable_none,
+            vec![
+                SupportUnavailable {
+                    section: SupportSection::CameraContext,
+                    reason: UnavailableReason::NoCamera,
+                },
+                SupportUnavailable {
+                    section: SupportSection::CaptureSchedule,
+                    reason: UnavailableReason::NoCamera,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_output_rejects_occupied_and_missing_parent_before_running_probe() {
+        // R2-DIAG-IMP-011: invalid/occupied output destinations must fail
+        // before the collector/probe callback is ever invoked.
+        let (dir, _guard) = crate::testenv::scratch("support-preprobe");
+        let existing = dir.join("already-here.txt");
+        std::fs::write(&existing, b"original-contents").unwrap();
+
+        let called = std::cell::Cell::new(false);
+        let args = vec![
+            "support-report".into(),
+            "--probe".into(),
+            "--output".into(),
+            existing.to_string_lossy().into_owned(),
+        ];
+        let code = run_with_collector(&args, 0, |_, _| {
+            called.set(true);
+            fixture_report()
+        });
+        assert_ne!(code, ExitCode::SUCCESS);
+        assert!(!called.get(), "occupied output must trigger zero probes");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-contents");
+
+        let missing_parent = dir.join("no-such-dir/report.txt");
+        let called2 = std::cell::Cell::new(false);
+        let args2 = vec![
+            "support-report".into(),
+            "--probe".into(),
+            "--output".into(),
+            missing_parent.to_string_lossy().into_owned(),
+        ];
+        let code2 = run_with_collector(&args2, 0, |_, _| {
+            called2.set(true);
+            fixture_report()
+        });
+        assert_ne!(code2, ExitCode::SUCCESS);
+        assert!(
+            !called2.get(),
+            "missing parent dir must trigger zero probes"
+        );
+    }
+
+    #[test]
+    fn apparmor_kernel_enabled_reader_is_tristate() {
+        let (dir, _guard) = crate::testenv::scratch("apparmor-tristate");
+        assert_eq!(
+            read_apparmor_kernel_enabled(&dir.join("absent")),
+            Some(false)
+        );
+        let yes = dir.join("yes");
+        std::fs::write(&yes, "Y\n").unwrap();
+        assert_eq!(read_apparmor_kernel_enabled(&yes), Some(true));
+        let no = dir.join("no");
+        std::fs::write(&no, "N\n").unwrap();
+        assert_eq!(read_apparmor_kernel_enabled(&no), Some(false));
+        // Directory read fails with EISDIR (non-NotFound error) -> None (Unknown).
+        assert_eq!(read_apparmor_kernel_enabled(&dir), None);
+    }
+
+    #[test]
+    fn run_command_bounded_kills_runaway_stdout_spammer_at_deadline() {
+        let mut spam = Command::new("/bin/sh");
+        spam.args([
+            "-c",
+            "while :; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; done",
+        ]);
+        let started = Instant::now();
+        let res = run_command_bounded(&mut spam, started + Duration::from_millis(120), 256);
+        let elapsed = started.elapsed();
+        assert!(res.is_none(), "runaway stdout spammer must time out");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "stdout spammer must not bypass cmd_deadline (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn staged_artifact_cleans_up_partial_file_on_drop_and_commit_failure() {
+        let (dir, _guard) = crate::testenv::scratch("support-staged-cleanup");
+
+        // 1. Drop without commit (simulates render error, write error, or unwind).
+        let target1 = dir.join("uncommitted.txt");
+        let staged = prepare_output_artifact(&target1).expect("stage artifact");
+        let partial1 = staged.partial_path().unwrap().to_path_buf();
+        assert!(partial1.exists(), "partial file exists while staged");
+        drop(staged);
+        assert!(
+            !partial1.exists(),
+            "dropping StagedArtifact must remove orphaned partial file {}",
+            partial1.display()
+        );
+
+        // 2. Destination appears after prepare (commit failure): no partial left behind.
+        let target2 = dir.join("race.txt");
+        let staged2 = prepare_output_artifact(&target2).expect("stage artifact 2");
+        let partial2 = staged2.partial_path().unwrap().to_path_buf();
+        std::fs::write(&target2, b"existing").unwrap();
+        let err = publish_prepared(fixture_report(), staged2, &target2);
+        assert!(err.is_err(), "commit must fail when destination appears");
+        assert!(
+            !partial2.exists(),
+            "failed commit must not leave orphaned partial file {}",
+            partial2.display()
+        );
+        assert_eq!(std::fs::read(&target2).unwrap(), b"existing");
     }
 }

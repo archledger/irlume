@@ -83,9 +83,12 @@ pub(crate) use overrides::Level as OverrideLevel;
 pub(crate) use recipe::{
     greeter_stack_evidence, remove_login_recipes, RecordedRecipe, LOGIN_RECIPES,
 };
+#[cfg(test)]
+pub(crate) use report::LockSurfaceState;
 pub(crate) use report::{
-    active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
-    login_manager_fact, login_wired_by_mode, status_report_with_modes, surface_facts,
+    active_surface_decision, active_surface_trigger_lines, face_login_wired_by_mode,
+    keyring_handoff_warnings, login_manager_fact, login_wired_by_mode, status_report_with_modes,
+    surface_facts, trigger_hint_for_surface, ActiveLoginWiring, ActiveSurfaceDecision,
     HandoffWarning, SurfaceReadState,
 };
 pub(crate) use stanzas::BACKUP;
@@ -917,6 +920,7 @@ impl Default for WiredMarker {
 /// Persist (on enable) or remove (on disable) the wiring marker. The body is a
 /// tiny stable key=value record of the scopes so reconcile re-applies the
 /// recorded maintenance choices.
+#[cfg(test)]
 pub(crate) fn write_wired_marker(enable: bool, marker: &WiredMarker) {
     if let Err(e) = write_wired_marker_checked(enable, marker) {
         if enable {
@@ -929,7 +933,7 @@ pub(crate) fn write_wired_marker(enable: bool, marker: &WiredMarker) {
     }
 }
 
-/// Checked, stderr-free variant of [`write_wired_marker`] for the machine API
+/// Checked, stderr-free variant of `write_wired_marker` for the machine API
 /// and rollback paths.
 ///
 /// # Errors
@@ -1067,6 +1071,29 @@ pub(crate) fn restore_wired_marker(
     }
 }
 
+/// Persist `marker` during reconcile adoption and report success ONLY when the
+/// atomic publish succeeded (`R2-BACK-BUG-001`). Returns `(published_ok, line)`
+/// so both production `reconcile` and deterministic unit tests exercise the
+/// exact same warning/confirmation decision.
+fn adopt_wired_marker_with(
+    marker: &WiredMarker,
+    marker_path: &Path,
+    confirmation: &str,
+    writer: impl FnOnce(&WiredMarker) -> Result<(), String>,
+) -> (bool, String) {
+    match writer(marker) {
+        Ok(()) => (true, confirmation.to_owned()),
+        Err(error) => (
+            false,
+            format!(
+                "[login] warning: could not write the self-heal marker {}: {error}\n\
+                 [login] automatic re-wiring after a distro PAM update will not run.",
+                marker_path.display()
+            ),
+        ),
+    }
+}
+
 /// Idempotent repair entry point, meant to run unattended from a systemd path
 /// unit watching the greeter PAM files. If login was enabled (marker present),
 /// first remove blocked remote-seat authentication authority, then establish
@@ -1114,25 +1141,30 @@ fn reconcile() -> ExitCode {
         let (lock_svc, _) = lock_surface();
         let with_lock =
             Path::new(lock_svc.etc).exists() && file_has_module(Path::new(lock_svc.etc));
-        write_wired_marker(
-            true,
-            &WiredMarker {
-                login: true,
-                sudo: with_sudo,
-                polkit: with_polkit,
-                lock: with_lock,
-                face_lock_intent: false,
-            },
+        let adopted_marker = WiredMarker {
+            login: true,
+            sudo: with_sudo,
+            polkit: with_polkit,
+            lock: with_lock,
+            face_lock_intent: false,
+        };
+        let (adopted_ok, notice) = adopt_wired_marker_with(
+            &adopted_marker,
+            &wired_marker_path(),
+            &format!(
+                "[login] adopted the existing face-login wiring into the self-heal marker \
+                 (sudo={with_sudo}, polkit={with_polkit}, lock={with_lock}); a future distro PAM \
+                 update will now re-apply it automatically"
+            ),
+            |marker| write_wired_marker_checked(true, marker),
         );
-        eprintln!(
-            "[login] adopted the existing face-login wiring into the self-heal marker \
-             (sudo={with_sudo}, polkit={with_polkit}, lock={with_lock}); a future distro PAM \
-             update will now re-apply it automatically"
-        );
+        eprintln!("{notice}");
         // The override maintenance a marked run does, on this run too: an
         // upgrade or a state-directory recovery lands here, and its legacy
         // overrides get their tracking line and a changed vendor copy is
         // followed now rather than on the next reconcile.
+        // Even if marker publication failed, still run required safety cleanup
+        // and maintenance, while retaining failure for the final exit status.
         if !prepare_reconcile() {
             return ExitCode::FAILURE;
         }
@@ -1143,7 +1175,11 @@ fn reconcile() -> ExitCode {
         // classifier runs. Still perform normal regression detection so a
         // legacy adopted stack receives its reseal-only recipe when possible.
         let code = reconcile_wiring(true, with_sudo, with_polkit, with_lock, false);
-        return if maintained { code } else { ExitCode::FAILURE };
+        return if adopted_ok && maintained {
+            code
+        } else {
+            ExitCode::FAILURE
+        };
     };
     // The marker records what `login enable` wired, and it can drift: a real
     // install was found with an irlume-created /etc/pam.d/polkit-1 while its
@@ -1157,22 +1193,28 @@ fn reconcile() -> ExitCode {
     let adopted = (file_sudo && !with_sudo) || (file_polkit && !with_polkit);
     let with_sudo = with_sudo || file_sudo;
     let with_polkit = with_polkit || file_polkit;
-    if adopted && effective_uid() == 0 {
-        write_wired_marker(
-            true,
-            &WiredMarker {
-                login: with_login,
-                sudo: with_sudo,
-                polkit: with_polkit,
-                lock: with_lock,
-                face_lock_intent,
-            },
+    let adopted_ok = if adopted && effective_uid() == 0 {
+        let adopted_marker = WiredMarker {
+            login: with_login,
+            sudo: with_sudo,
+            polkit: with_polkit,
+            lock: with_lock,
+            face_lock_intent,
+        };
+        let (ok, notice) = adopt_wired_marker_with(
+            &adopted_marker,
+            &wired_marker_path(),
+            &format!(
+                "[login] adopted wired surfaces the marker missed \
+                 (sudo={with_sudo}, polkit={with_polkit})"
+            ),
+            |marker| write_wired_marker_checked(true, marker),
         );
-        eprintln!(
-            "[login] adopted wired surfaces the marker missed \
-             (sudo={with_sudo}, polkit={with_polkit})"
-        );
-    }
+        eprintln!("{notice}");
+        ok
+    } else {
+        true
+    };
     // After safety removal and capability establishment, overrides irlume
     // created from vendor files are kept in step before the regression checks:
     // a matching file written by an older release gets its tracking line, and
@@ -1191,7 +1233,7 @@ fn reconcile() -> ExitCode {
         with_lock,
         face_lock_intent,
     );
-    if maintained {
+    if adopted_ok && maintained {
         code
     } else {
         ExitCode::FAILURE
@@ -2023,7 +2065,7 @@ fn sudo_wired() -> bool {
 /// Whether the active greeter's stack carries irlume's module, whatever its
 /// lines do: reconcile's intactness rule, under which a greeter left with
 /// only its reseal lines (`remote_seats`) is intact. Doctor reports face
-/// login from [`active_login_wired_by_mode`] instead.
+/// login from [`active_surface_decision`] instead.
 pub(crate) fn active_login_wired() -> bool {
     let Some(dm) = active_display_manager() else {
         return login_wired();
@@ -2815,6 +2857,12 @@ pub(crate) fn active_dm_face_blocked() -> Option<(String, String)> {
     remote_seats::face_blocked(greeter).map(|why| (dm, why))
 }
 
+/// Whether `service` (for example `"lightdm"`) is currently excluded from face
+/// authentication by remote-seat policy (`remote_seats::face_blocked`).
+pub(crate) fn service_remote_seat_blocked(service: &str) -> bool {
+    remote_seats::face_blocked(service).is_some()
+}
+
 /// Whether the active login manager's greeter stack carries irlume's `reseal`
 /// session line, which hands a GNOME keyring token over.
 pub(crate) fn active_greeter_hands_tokens_over() -> bool {
@@ -2921,23 +2969,6 @@ fn service_wirable(service: &str) -> bool {
 fn dm_wirable(dm: &str) -> bool {
     let (greeter, _) = dm_pam_services(dm);
     greeter != "(unknown)" && service_wirable(greeter)
-}
-
-/// The active display manager and whether irlume can wire face login for it.
-/// `None` when no display-manager.service is set (headless / a non-DM greeter).
-///
-/// Doctor uses the `false` case to warn. Two different machines land there: a
-/// brand-new or renamed DM that has no `dm_pam_services` entry, and one that has
-/// an entry naming a service no `Svc` covers. Both end the same way, with
-/// `login enable` unable to target it and face login silently staying on the
-/// password, so both must warn. Reporting only the first is how `ly` came to be
-/// called supported while nothing could wire it. This is the proactive
-/// counterpart to the biopolicy `Unknown` deny: catch it at `doctor` time
-/// instead of at a failed unlock.
-pub(crate) fn active_dm_recognized() -> Option<(String, bool)> {
-    let dm = active_display_manager()?;
-    let recognized = dm_wirable(&dm);
-    Some((dm, recognized))
 }
 
 /// SELinux module load state for the TUI (None = can't tell without root).

@@ -364,12 +364,19 @@ fn since_hint(since_value: &str) -> String {
     )
 }
 
+const JOURNAL_OUTPUT_FIELDS: &str =
+    "__REALTIME_TIMESTAMP,_HOSTNAME,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID,PRIORITY,MESSAGE";
+
 fn build_view_argv(opts: &[String]) -> Result<Vec<String>, String> {
+    // Request structured JSON fields instead of message-only `journalctl -g`
+    // prefiltering so source-only records from known irlume units/identifiers
+    // are kept while unrelated substring hits (such as `irlumedemo` or user
+    // names) are excluded (R2-VM-BACK-001).
     let mut argv = vec![
         "journalctl".to_string(),
         "--no-pager".to_string(),
-        "-g".to_string(),
-        PATTERN.to_string(),
+        "--output=json".to_string(),
+        format!("--output-fields={JOURNAL_OUTPUT_FIELDS}"),
     ];
     let mut follow = false;
     let mut since = false;
@@ -406,6 +413,339 @@ fn build_view_argv(opts: &[String]) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+fn is_relevant_unit(unit: &str) -> bool {
+    let u = unit.trim();
+    u.eq_ignore_ascii_case("irlumed.service")
+        || u.eq_ignore_ascii_case("irlumed.socket")
+        || u.eq_ignore_ascii_case("oo7-daemon.service")
+        || (u.len() > 7 && u.as_bytes()[..7].eq_ignore_ascii_case(b"irlume-"))
+}
+
+fn is_relevant_identifier(identifier: &str) -> bool {
+    let id = identifier.trim();
+    id.eq_ignore_ascii_case("irlumed")
+        || id.eq_ignore_ascii_case("irlume")
+        || id.eq_ignore_ascii_case("pam_irlume")
+        || id.eq_ignore_ascii_case("pam_irlume_view")
+        || id.eq_ignore_ascii_case("gkr-pam")
+        || id.eq_ignore_ascii_case("oo7-daemon")
+        || (id.len() > 7 && id.as_bytes()[..7].eq_ignore_ascii_case(b"irlume-"))
+}
+
+const MESSAGE_RELEVANT_TOKENS: &[&str] = &[
+    "irlumed",
+    "pam_irlume",
+    "pam_irlume_view",
+    "pam_kwallet",
+    "pam_kwallet5",
+    "pam_kwallet6",
+    "pam_gnome_keyring",
+    "gkr-pam",
+    "pam_oo7",
+    "oo7-daemon",
+    "irlume-gkr-unlock",
+    "irlume-kwallet-init",
+    "irlume-password-verify",
+    "irlume-reconcile",
+    "irlume-lightdm-refresh",
+    "irlume-lightdm-prestart",
+];
+
+fn message_has_relevant_token(message: &str) -> bool {
+    // Token-boundary scan over `[A-Za-z0-9_-]` so exact PAM/keyring/helper
+    // names match inside `pam_irlume(sddm:auth)`, `/usr/lib/security/pam_irlume.so`,
+    // or `gkr-pam: ...`, while unrelated words such as `irlumedemo` or ordinary
+    // account names like `irlume-qa` never match (R2-VM-BACK-001).
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    for token in message.split(|c: char| !is_token_char(c)) {
+        if token.is_empty() {
+            continue;
+        }
+        if MESSAGE_RELEVANT_TOKENS
+            .iter()
+            .any(|want| token.eq_ignore_ascii_case(want))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Source-aware journal relevance predicate (R2-VM-BACK-001): accepts records
+/// from known irlume/keyring units or syslog identifiers regardless of message
+/// wording, and falls back to strict token-aware PAM/helper matching for
+/// greeter, sudo, polkit, and systemd messages.
+pub(crate) fn is_relevant_journal_record(
+    unit: Option<&str>,
+    systemd_unit: Option<&str>,
+    identifier: Option<&str>,
+    message: &str,
+) -> bool {
+    if unit.is_some_and(is_relevant_unit)
+        || systemd_unit.is_some_and(is_relevant_unit)
+        || identifier.is_some_and(is_relevant_identifier)
+    {
+        return true;
+    }
+    message_has_relevant_token(message)
+}
+
+fn json_string_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    obj.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn json_message_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    match obj.get("MESSAGE")? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        // journalctl encodes messages containing non-UTF-8 or control bytes as
+        // an array of unsigned byte integers.
+        serde_json::Value::Array(items) => {
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                let b = u8::try_from(item.as_u64()?).ok()?;
+                bytes.push(b);
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+fn format_realtime_utc(raw_usec: Option<&str>) -> String {
+    let Some(usec) = raw_usec.and_then(|s| s.parse::<u64>().ok()) else {
+        return "-".into();
+    };
+    let Ok(secs) = libc::time_t::try_from(usec / 1_000_000) else {
+        return "-".into();
+    };
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: `secs` and `tm` are valid stack pointers for `gmtime_r`.
+    let res = unsafe { libc::gmtime_r(&secs, tm.as_mut_ptr()) };
+    if res.is_null() {
+        return "-".into();
+    }
+    // SAFETY: `gmtime_r` returned non-null, initializing `tm`.
+    let tm = unsafe { tm.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn priority_label(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("0") => Some("EMERG"),
+        Some("1") => Some("ALERT"),
+        Some("2") => Some("CRIT"),
+        Some("3") => Some("ERR"),
+        Some("4") => Some("WARN"),
+        Some("5") => Some("NOTICE"),
+        Some("6") => Some("INFO"),
+        Some("7") => Some("DEBUG"),
+        _ => None,
+    }
+}
+
+/// Maximum bytes retained per single `journalctl --output=json` line before
+/// draining and skipping the line to bound memory under hostile or huge entries.
+const MAX_JOURNAL_LINE_BYTES: usize = 256 * 1024;
+
+/// Strip ANSI escape sequences and C0/DEL/C1 control characters from untrusted
+/// journal metadata or message text before printing to a terminal.
+fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // ANSI CSI sequence: ESC '[' ... final byte 0x40..=0x7e.
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // ANSI OSC sequence: ESC ']' ... BEL or ST (ESC '\').
+                    chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                Some(next) if ('@'..='_').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\u{009b}' {
+            // 8-bit C1 CSI sequence until final byte 0x40..=0x7e.
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse one `journalctl --output=json` line, apply [`is_relevant_journal_record`],
+/// and format matching entries for terminal display.
+pub(crate) fn format_relevant_journal_json_line(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = value.as_object()?;
+    let unit = json_string_field(obj, "UNIT");
+    let systemd_unit = json_string_field(obj, "_SYSTEMD_UNIT");
+    let identifier = json_string_field(obj, "SYSLOG_IDENTIFIER");
+    let message = json_message_field(obj)?;
+    if !is_relevant_journal_record(unit, systemd_unit, identifier, &message) {
+        return None;
+    }
+    let ts = format_realtime_utc(json_string_field(obj, "__REALTIME_TIMESTAMP"));
+    let host = sanitize_terminal_text(json_string_field(obj, "_HOSTNAME").unwrap_or("-"));
+    let ident = sanitize_terminal_text(identifier.or(systemd_unit).or(unit).unwrap_or("journal"));
+    let pid = json_string_field(obj, "_PID").map(sanitize_terminal_text);
+    let prio = priority_label(json_string_field(obj, "PRIORITY"));
+    let single_line = sanitize_terminal_text(&message);
+    let mut header = format!("{ts} {host} {ident}");
+    if let Some(pid) = pid.filter(|p| !p.is_empty()) {
+        header.push('[');
+        header.push_str(&pid);
+        header.push(']');
+    }
+    if let Some(prio) = prio {
+        header.push_str(" [");
+        header.push_str(prio);
+        header.push(']');
+    }
+    Some(format!("{header}: {single_line}"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line,
+    Oversized,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamStop {
+    Eof,
+    BrokenPipe,
+    WriteError,
+    ReadError,
+}
+
+/// Read one `\n`-terminated record into `buf` without ever exceeding `max_bytes`.
+/// Oversized lines are drained to the next `\n` (or EOF) and reported as
+/// [`BoundedLine::Oversized`] so subsequent records continue streaming.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut oversized = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(if oversized {
+                BoundedLine::Oversized
+            } else if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len().saturating_add(pos) <= max_bytes {
+                    buf.extend_from_slice(&chunk[..pos]);
+                } else {
+                    oversized = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(if oversized {
+                BoundedLine::Oversized
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let chunk_len = chunk.len();
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+fn stream_relevant_journal_lines<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    out: &mut W,
+    max_line_bytes: usize,
+) -> StreamStop {
+    let mut buf = Vec::new();
+    loop {
+        match read_bounded_line(reader, &mut buf, max_line_bytes) {
+            Ok(BoundedLine::Eof) => return StreamStop::Eof,
+            Ok(BoundedLine::Oversized) => continue,
+            Ok(BoundedLine::Line) => {
+                // Invalid UTF-8 or malformed JSON lines are skipped without
+                // aborting the rest of the stream.
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(formatted) = format_relevant_journal_json_line(line) {
+                    if let Err(err) = writeln!(out, "{formatted}") {
+                        return if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            StreamStop::BrokenPipe
+                        } else {
+                            StreamStop::WriteError
+                        };
+                    }
+                }
+            }
+            Err(_) => return StreamStop::ReadError,
+        }
+    }
+}
+
 fn view(opts: &[String]) -> ExitCode {
     let argv = match build_view_argv(opts) {
         Ok(a) => a,
@@ -428,18 +768,40 @@ fn view(opts: &[String]) -> ExitCode {
     } else {
         Command::new(&argv[0])
     };
-    cmd.args(&argv[1..]);
+    cmd.args(&argv[1..]).stdout(std::process::Stdio::piped());
     if !is_root() {
         eprintln!("[logs] note: without root (or the systemd-journal group) the system journal may be hidden; re-run with sudo if this looks empty");
     }
-    match cmd.status() {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("[logs] could not run journalctl: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut stop = StreamStop::Eof;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut out = std::io::stdout().lock();
+        stop = stream_relevant_journal_lines(&mut reader, &mut out, MAX_JOURNAL_LINE_BYTES);
+    }
+    if stop != StreamStop::Eof {
+        // Terminate journalctl before waiting so `--follow` never hangs on any
+        // early stream stop (broken pipe, write error, or read error).
+        let _ = child.kill();
+    }
+    match child.wait() {
+        Ok(s) if stop == StreamStop::BrokenPipe || (stop == StreamStop::Eof && s.success()) => {
+            ExitCode::SUCCESS
+        }
         Ok(_) => {
             // #561: journalctl's own error ("Failed to parse timestamp: ...")
             // names neither the accepted forms nor the retry; add both. Only
             // meaningful when a --since value was in play.
-            if let Some(hint) = failure_hint(&argv) {
-                eprintln!("{hint}");
+            if stop == StreamStop::Eof {
+                if let Some(hint) = failure_hint(&argv) {
+                    eprintln!("{hint}");
+                }
             }
             ExitCode::FAILURE
         }
@@ -834,12 +1196,124 @@ mod tests {
     }
 
     #[test]
-    fn default_view_greps_the_pattern_this_boot() {
-        // No options → the fixed grep argv plus `-b` (this boot).
+    fn default_view_uses_structured_json_this_boot_without_message_only_grep() {
+        // No options -> structured JSON stream for this boot, never message-only -g.
+        let argv = build_view_argv(&[]).unwrap();
         assert_eq!(
-            build_view_argv(&[]).unwrap(),
-            vec!["journalctl", "--no-pager", "-g", PATTERN, "-b"]
+            argv,
+            vec![
+                "journalctl",
+                "--no-pager",
+                "--output=json",
+                &format!("--output-fields={JOURNAL_OUTPUT_FIELDS}"),
+                "-b"
+            ]
         );
+        assert!(!argv.iter().any(|arg| arg == "-g"));
+    }
+
+    /// R2-VM-BACK-001: source-aware relevance accepts probes A-D (including
+    /// source-only warnings and helpers without `irlume` in the message body)
+    /// and rejects probes E-F (unrelated `irlume-qa` user / `irlumedemo`
+    /// substring hits).
+    #[test]
+    fn source_aware_journal_filter_covers_probes_a_through_f_and_helpers() {
+        // Probe A: source-only warning (no "irlume" in MESSAGE).
+        assert!(is_relevant_journal_record(
+            None,
+            None,
+            Some("irlume-qa-check"),
+            "T5A maintenance reminder"
+        ));
+        // Probe B: warning mentioning irlume.
+        assert!(is_relevant_journal_record(
+            None,
+            None,
+            Some("irlume-qa-check"),
+            "T5B irlume maintenance reminder"
+        ));
+        // Probe C: info mentioning failed/refused/timeout.
+        assert!(is_relevant_journal_record(
+            None,
+            None,
+            Some("irlume-qa-check"),
+            "T5C failed refused timeout"
+        ));
+        // Probe D: error with no keywords in message.
+        assert!(is_relevant_journal_record(
+            None,
+            None,
+            Some("irlume-qa-check"),
+            "T5D routine status"
+        ));
+        // Helper without "irlume" in message body.
+        assert!(is_relevant_journal_record(
+            None,
+            None,
+            Some("irlume-gkr-unlock"),
+            "credential delivered to session keyring"
+        ));
+        // Unit-based match even with generic syslog identifier.
+        assert!(is_relevant_journal_record(
+            None,
+            Some("irlumed.service"),
+            Some("systemd"),
+            "Started service"
+        ));
+        // PAM and keyring lines via token-aware message matching.
+        for msg in [
+            "gkr-pam: stashed password to try later in open session",
+            "pam_oo7(gdm-password:session): unlock failed",
+            "oo7-daemon[1234]: failed to unlock the login collection",
+            "pam_kwallet5(plasmalogin:session): open_session called without kwallet5_key",
+            "pam_irlume(sddm:auth): face verified",
+        ] {
+            assert!(
+                is_relevant_journal_record(None, None, Some("gdm-password"), msg),
+                "{msg}"
+            );
+        }
+
+        // Probe E: unrelated source mentioning username `irlume-qa`.
+        assert!(!is_relevant_journal_record(
+            None,
+            None,
+            Some("qa-unrelated"),
+            "T5E user irlume-qa ran check"
+        ));
+        // Probe F: unrelated source mentioning `irlumedemo`.
+        assert!(!is_relevant_journal_record(
+            None,
+            None,
+            Some("qa-unrelated"),
+            "T5F service irlumedemo restarted"
+        ));
+        // Ordinary runuser session mentioning user `irlume-qa`.
+        assert!(!is_relevant_journal_record(
+            None,
+            None,
+            Some("runuser"),
+            "pam_unix(runuser:session): session opened for user irlume-qa(uid=1001)"
+        ));
+
+        // JSON formatting preserves priority label and handles byte-array MESSAGE.
+        let line_a = format_relevant_journal_json_line(
+            r#"{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"42","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}"#,
+        )
+        .expect("probe A must pass");
+        assert!(
+            line_a.contains("irlume-qa-check[42] [WARN]: T5A maintenance reminder"),
+            "{line_a}"
+        );
+        let line_bytes = format_relevant_journal_json_line(
+            r#"{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-gkr-unlock","PRIORITY":"6","MESSAGE":[111,107]}"#,
+        )
+        .expect("byte-array MESSAGE must decode");
+        assert!(line_bytes.contains("[INFO]: ok"), "{line_bytes}");
+        assert!(format_relevant_journal_json_line(
+            r#"{"SYSLOG_IDENTIFIER":"qa-unrelated","PRIORITY":"4","MESSAGE":"T5F irlumedemo"}"#
+        )
+        .is_none());
     }
 
     #[test]
@@ -1289,5 +1763,84 @@ mod tests {
             classify_daemon_debug(&Err(std::io::ErrorKind::TimedOut.into())),
             DaemonDebugObservation::Unobserved
         );
+    }
+
+    #[test]
+    fn journal_filtering_handles_multibyte_utf8_oversized_malformed_and_ansi_escapes() {
+        // Multi-byte UTF-8 straddling byte index 7 must never panic.
+        for bad in ["éééé", "aaaa🎉", "irluméé", "aaaa🎉.service", "ééééééé"] {
+            assert!(!is_relevant_unit(bad), "unit={bad}");
+            assert!(!is_relevant_identifier(bad), "ident={bad}");
+            assert!(
+                !is_relevant_journal_record(Some(bad), Some(bad), Some(bad), "hello"),
+                "record={bad}"
+            );
+        }
+
+        // ANSI CSI, OSC, C1 CSI, and control bytes are sanitized across host, ident, pid, and message.
+        let escape_line = serde_json::json!({
+            "__REALTIME_TIMESTAMP": "1735560000000000",
+            "UNIT": "irlumed.service",
+            "_HOSTNAME": "host\x1b[31mred\x1b[0m",
+            "SYSLOG_IDENTIFIER": "irlumed\x1b]0;evil\x07",
+            "_PID": "42\x07\x1b[2J",
+            "PRIORITY": "4",
+            "MESSAGE": [
+                0x1b, b'[', b'3', b'1', b'm', b'w', b'a', b'r', b'n',
+                0x1b, b'[', b'0', b'm', b' ', 0xc2, 0x9b, b'3', b'2', b'm',
+                b'o', b'k', 0x00, b'\n', b'x'
+            ]
+        })
+        .to_string();
+        let formatted = format_relevant_journal_json_line(&escape_line).expect("relevant record");
+        assert!(
+            !formatted.contains('\x1b')
+                && !formatted.contains('\x07')
+                && !formatted.contains('\x00')
+                && !formatted.contains('\u{009b}')
+                && !formatted.contains('\n'),
+            "sanitized line must not contain control characters or ANSI escapes: {formatted:?}"
+        );
+        assert!(
+            formatted.contains("hostred irlumed[42] [WARN]: warn ok x"),
+            "{formatted}"
+        );
+
+        // Bounded streaming skips oversized lines, invalid UTF-8, and malformed JSON
+        // without aborting subsequent valid records.
+        let valid_first = serde_json::json!({
+            "UNIT": "irlumed.service",
+            "SYSLOG_IDENTIFIER": "irlumed",
+            "MESSAGE": "first ok"
+        })
+        .to_string();
+        let huge = format!(
+            "{{\"UNIT\":\"irlumed.service\",\"MESSAGE\":\"{}\"}}",
+            "A".repeat(4096)
+        );
+        let valid_last = serde_json::json!({
+            "UNIT": "irlumed.service",
+            "SYSLOG_IDENTIFIER": "irlumed",
+            "MESSAGE": "last ok"
+        })
+        .to_string();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(valid_first.as_bytes());
+        raw.push(b'\n');
+        raw.extend_from_slice(huge.as_bytes());
+        raw.push(b'\n');
+        raw.extend_from_slice(b"\xff\xfeinvalid-utf8\n");
+        raw.extend_from_slice(b"{not-valid-json\n");
+        raw.extend_from_slice(valid_last.as_bytes());
+        raw.push(b'\n');
+
+        let mut reader = std::io::BufReader::new(raw.as_slice());
+        let mut out = Vec::new();
+        let stop = stream_relevant_journal_lines(&mut reader, &mut out, 512);
+        assert_eq!(stop, StreamStop::Eof);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("first ok"), "{rendered}");
+        assert!(rendered.contains("last ok"), "{rendered}");
+        assert!(!rendered.contains("AAAA"), "{rendered}");
     }
 }

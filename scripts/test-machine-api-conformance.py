@@ -1427,6 +1427,158 @@ class ContractTests(unittest.TestCase):
                 bad["data"]["checks"][0]["reason"] = bad_reason
                 self.assertTrue(validate_strict(bad))
 
+    def test_support_stream_geometry_u32_bounds_and_channel_observation(self):
+        # R2-DIAG-BUG-012: width, height, and ExactFraction numerator/denominator
+        # must be bounded to Rust u32 (1..=4294967295) on both requested and accepted.
+        validate_strict, strict_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_strict, strict_note)
+        self.assertIsNotNone(validate_open, open_note)
+
+        base = {
+            "contract_version": 1,
+            "engine_version": "0.21.0",
+            "command": "support-report",
+            "ok": True,
+            "data": {
+                "report_schema": 1,
+                "engine_version": "0.21.0",
+                "created_utc": "2026-12-30T12:00:00Z",
+                "effective_privilege": "user",
+                "platform": "Fedora-family",
+                "kernel_release": "6.12.0",
+                "install_channel": "fedora_copr",
+                "checks": [
+                    {"id": "install_channel", "state": "info"},
+                    {"id": "daemon_reachable", "state": "pass"},
+                ],
+                "daemon": {
+                    "support_schema": 1,
+                    "daemon_uptime_ms": 1000,
+                    "retained_history_ms": 60000,
+                    "cameras": [
+                        {
+                            "vid": 1000,
+                            "pid": 2000,
+                            "role": "rgb",
+                            "interface_number": 0,
+                            "driver": "uvcvideo",
+                            "backend": "v4l2",
+                            "speed_millimbps": 480000,
+                            "controller": "xhci_hcd",
+                            "usb_bus": 1,
+                            "usb_port_chain": [1],
+                            "lifecycle_generation": 1,
+                            "serial_present": False,
+                            "descriptor_token": "0123456789abcdef",
+                            "requested": {
+                                "width": 640,
+                                "height": 480,
+                                "fourcc": "YUYV",
+                                "interval": {"numerator": 1, "denominator": 30},
+                            },
+                            "accepted": {
+                                "width": 640,
+                                "height": 480,
+                                "fourcc": "YUYV",
+                                "interval": {"numerator": 1, "denominator": 30},
+                            },
+                        }
+                    ],
+                    "events": [],
+                    "unavailable": [],
+                },
+                "unavailable": [],
+            },
+        }
+        self.assertEqual(validate_strict(base), [])
+
+        # Positive boundaries: 1 and u32::MAX (4294967295) on both requested and accepted.
+        for side in ("requested", "accepted"):
+            for value in (1, 4294967295):
+                doc = copy.deepcopy(base)
+                stream = doc["data"]["daemon"]["cameras"][0][side]
+                stream["width"] = value
+                stream["height"] = value
+                stream["interval"]["numerator"] = value
+                stream["interval"]["denominator"] = value
+                with self.subTest(side=side, valid_value=value):
+                    self.assertEqual(validate_strict(doc), [])
+                    self.assertEqual(validate_open(doc), [])
+
+        # Negative boundaries: 0 and u32::MAX + 1 (4294967296) on each component.
+        for side in ("requested", "accepted"):
+            for field in ("width", "height", "numerator", "denominator"):
+                for bad_value in (0, 4294967296):
+                    doc = copy.deepcopy(base)
+                    stream = doc["data"]["daemon"]["cameras"][0][side]
+                    if field in ("width", "height"):
+                        stream[field] = bad_value
+                    else:
+                        stream["interval"][field] = bad_value
+                    with self.subTest(side=side, field=field, bad_value=bad_value):
+                        self.assertTrue(validate_strict(doc))
+                        self.assertTrue(validate_open(doc))
+
+        # Additive install_channel_observation enum.
+        for obs in ("confirmed", "partial", "unverified"):
+            doc = copy.deepcopy(base)
+            doc["data"]["install_channel_observation"] = obs
+            self.assertEqual(validate_strict(doc), [], obs)
+        for bad_obs in (None, "unknown", 1, True):
+            doc = copy.deepcopy(base)
+            doc["data"]["install_channel_observation"] = bad_obs
+            self.assertTrue(validate_strict(doc), bad_obs)
+
+    def test_status_compatible_scans_and_login_status_additive_fields(self):
+        validate_strict, strict_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate_strict, strict_note)
+
+        # 1. status --json: data.enrollment.has_compatible_scans
+        status_doc = fixture("status-daemon-running.json")
+        self.assertEqual(validate_strict(status_doc), [])
+        for val in (True, False):
+            doc = copy.deepcopy(status_doc)
+            doc["data"]["enrollment"]["has_compatible_scans"] = val
+            self.assertEqual(validate_strict(doc), [], val)
+        for bad in (None, 0, "true", []):
+            doc = copy.deepcopy(status_doc)
+            doc["data"]["enrollment"]["has_compatible_scans"] = bad
+            self.assertTrue(validate_strict(doc), bad)
+        # When enrollment.known is false, has_compatible_scans must be rejected.
+        unknown_enrollment = copy.deepcopy(status_doc)
+        unknown_enrollment["data"]["enrollment"] = {
+            "known": False,
+            "has_compatible_scans": False,
+        }
+        self.assertTrue(validate_strict(unknown_enrollment))
+
+        # 2. login status --json: data.declarative_pam & data.surfaces[].blocked_reason
+        login_doc = fixture("login-status.json")
+        self.assertEqual(validate_strict(login_doc), [])
+        for val in (True, False):
+            doc = copy.deepcopy(login_doc)
+            doc["data"]["declarative_pam"] = val
+            self.assertEqual(validate_strict(doc), [], val)
+        for bad in (None, "nixos", 1):
+            doc = copy.deepcopy(login_doc)
+            doc["data"]["declarative_pam"] = bad
+            self.assertTrue(validate_strict(doc), bad)
+
+        blocked = copy.deepcopy(login_doc)
+        blocked["data"]["surfaces"][0]["blocked_reason"] = "remote_seat_lightdm"
+        self.assertEqual(validate_strict(blocked), [])
+        for bad_reason in (None, "other", "remote-seat", True, 1):
+            doc = copy.deepcopy(login_doc)
+            doc["data"]["surfaces"][0]["blocked_reason"] = bad_reason
+            self.assertTrue(validate_strict(doc), bad_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -940,22 +940,24 @@ fn analyze_chroma_face(
             }
         }
     } else if raw_w2 >= 3 && raw_h2 >= 3 {
+        // Stagger sampled centers across all (cell_stride x cell_stride) residue pairs:
+        // for any cell_stride s >= 2, writing cx = q * s + r yields ox = (r + cy) mod s
+        // and oy = (cy + q) mod s, visiting every 2D phase (a, b) in [0..s)^2 uniformly
+        // so periodic patterns (including exact period-s stripes) never phase-lock.
         for cy in 0..h2 {
-            let cy_raw = cy * cell_stride;
-            if cy_raw == 0 || cy_raw + 1 >= raw_h2 {
-                continue;
-            }
-            let sy0 = yc0 + cy_raw * 2;
-            let row = cy * w2;
             for cx in 0..w2 {
-                let cx_raw = cx * cell_stride;
-                if cx_raw == 0 || cx_raw + 1 >= raw_w2 {
-                    continue;
-                }
-                if !valid[row + cx] {
+                let ox = (cx + cy) % cell_stride;
+                let oy = (cy + (cx / cell_stride)) % cell_stride;
+                let cx_raw = cx * cell_stride + ox;
+                let cy_raw = cy * cell_stride + oy;
+                if cx_raw == 0 || cx_raw + 1 >= raw_w2 || cy_raw == 0 || cy_raw + 1 >= raw_h2 {
                     continue;
                 }
                 let sx0 = xc0 + cx_raw * 2;
+                let sy0 = yc0 + cy_raw * 2;
+                if eval_2x2_ycbcr_valid(sx0, sy0).is_none() {
+                    continue;
+                }
                 let (
                     Some((yl, cbl, crl)),
                     Some((yr, cbr, crr)),
@@ -2279,6 +2281,41 @@ mod tests {
         assert!(
             (large_ratio - small_ratio).abs() / small_ratio < 0.05,
             "1080p-class strided ROI must match native 4-px chroma_to_luma_ratio: small={small_ratio}, large={large_ratio}"
+        );
+
+        // 7. Exact period-4-cell horizontal chroma stripe on an 800x800 ROI (raw_w2 = 400 ->
+        //    cell_stride = 5, and 640x640 -> raw_w2 = 320 -> cell_stride = 4): deterministic
+        //    2D phase staggering must visit every residue mod cell_stride uniformly so gradient
+        //    variance never phase-locks to 0.0 even when pattern period == cell_stride.
+        let make_period4_b_stripe = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 3];
+            let b_lut = [120u8, 140, 120, 100];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let b = b_lut[(x / 2) % 4];
+                    let o = (y * (w as usize) + x) * 3;
+                    buf[o] = 120;
+                    buf[o + 1] = 120;
+                    buf[o + 2] = b;
+                }
+            }
+            buf
+        };
+        let p4_small = make_period4_b_stripe(208, 208);
+        let p4_small_ratio =
+            analyze_rgb_forensics(&p4_small, 208, 208, &[40.0, 40.0, 168.0, 168.0], &cfg)
+                .and_then(|r| r.chroma_to_luma_ratio)
+                .expect("period-4 small ratio");
+        let p4_s4 = make_period4_b_stripe(800, 800);
+        // 640x640 ROI -> raw_w2 = raw_h2 = 320 -> cell_stride == 4 (exact match to 4-cell period).
+        let p4_s4_ratio =
+            analyze_rgb_forensics(&p4_s4, 800, 800, &[80.0, 80.0, 720.0, 720.0], &cfg)
+                .and_then(|r| r.chroma_to_luma_ratio)
+                .expect("period-4 cell_stride=4 ratio");
+        assert!(p4_small_ratio > 10.0, "p4_small_ratio={p4_small_ratio}");
+        assert!(
+            (p4_s4_ratio - p4_small_ratio).abs() / p4_small_ratio < 0.05,
+            "period-4 stripe must not alias at cell_stride=4: small={p4_small_ratio}, s4={p4_s4_ratio}"
         );
     }
 }

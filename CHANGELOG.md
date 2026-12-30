@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add the default-OFF PAM/setuid-safe Tier-2 opt-in valve
+  `irlume_common::config::tier2_challenge_enabled()` (`IRLUME_PHASE5_TIER2`,
+  failing closed to `false` on unset, empty, unrecognized, or non-UTF-8 values),
+  `V4L2_CID_GAIN` (`0x0098_0913`), and the opt-in non-clobbering RAII
+  `ManualCaptureLockGuard` (`RgbCamera::lock_manual_controls`,
+  `ManualLockTarget`, `ManualLockReport`) in `crates/irlume-camera/src/lib.rs`,
+  without altering default capture, authentication, IPC, or PAM paths; formally
+  defer headless display rendering and active `C_LR`, `SpecDiff`, and full-face
+  NIR PLR auth gating (ADR-0053, ADR-0001 amendment 2026-12-30).
+
 - Add the Phase 1A pure-Rust mathematical foundation, ISO/IEC 29794-5 quality
   telemetry spine, and four offline pre-ship ablation harnesses with zero
   production authentication-decision changes (`irlume-decision-fingerprint/2`
@@ -609,6 +619,26 @@ All notable changes to irlume are documented here. This project adheres to
   (`#1722`).
 
 ### Fixed
+
+- Remediate Phase 5A Tier-2 active optics math, scheduler, PLR, and ablation
+  harness defects (ADR-0053): switch `tier2_challenge` rolling-shutter
+  top/bottom drift to relative error with a `1.0` floor, add cumulative
+  `hold_anchor_luma` AE drift rejection, add
+  `observe_frame_with_presentation_offset` with raw-timestamp safety charging
+  and monotonic `effective_dt`, split `UnifiedClrAndSpecDiff` flash offset
+  accounting at `TransitionToB`, add scoped `complete_early` for
+  `RampDown | BaselinePost`, require `baseline.len() >= 2` plus
+  `ambient_lux_known` and 2-pass endpoint impulse filtering in
+  `PlrTraceAnalyzer::analyze`, and propagate `SpecDiff` abstain reasons when
+  `C_LR` is `CueUnavailable`; align corneal frames per validated 478-point eye
+  center without clamping, add bounded `DisplayGeometryCm` with clamped
+  `(tx, ty)` head translation, symmetrize the `SpecDiff` Z-axis ambient guard,
+  label un-pumped asymmetric background loss as `BackgroundUnavailable`, and
+  use `min_nose_dipole_equal_flux` for `EqualFluxNeutral` mirror-step
+  classification in `tier2_photometry`; thread `scheduler.timing()` into
+  `tier2_shadow` PLR onset gating and validate pairwise NIR monotonicity and
+  gaps; and remove tautological glare/small-iris `pass` predicates and
+  zero-denominator `1.0` fallbacks in `phase5_ablation`.
 
 - Fix CLI rollback snapshot generations, PAM line assembly, non-root backup
   checks, dpkg status classification, and Bitwarden TUI state reporting

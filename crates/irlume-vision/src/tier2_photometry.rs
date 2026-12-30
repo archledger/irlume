@@ -223,11 +223,57 @@ pub enum SplitBaselineMode {
     EqualFluxNeutral,
 }
 
+/// Physical display dimensions and camera offset relative to the display top
+/// center in the OpenCV camera frame (`+X` right, `+Y` down, `+Z` forward).
+///
+/// The display lies at `z = 0` and spans:
+/// - `x in [camera_offset_x_cm - width_cm / 2.0, camera_offset_x_cm + width_cm / 2.0]`
+/// - `y in [camera_offset_y_cm, camera_offset_y_cm + height_cm]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayGeometryCm {
+    /// Active display width in centimeters (`[10.0, 150.0]`).
+    pub width_cm: f64,
+    /// Active display height in centimeters (`[8.0, 100.0]`).
+    pub height_cm: f64,
+    /// Display horizontal center offset from the camera optical axis (`|x| <= 100.0`).
+    pub camera_offset_x_cm: f64,
+    /// Display top-edge vertical offset below the camera optical axis (`|y| <= 100.0`).
+    pub camera_offset_y_cm: f64,
+}
+
+impl Default for DisplayGeometryCm {
+    fn default() -> Self {
+        Self {
+            width_cm: 32.0,
+            height_cm: 20.0,
+            camera_offset_x_cm: 0.0,
+            camera_offset_y_cm: 0.0,
+        }
+    }
+}
+
+impl DisplayGeometryCm {
+    /// Return `true` when all dimensions and offsets are finite and bounded.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.width_cm.is_finite()
+            && (10.0..=150.0).contains(&self.width_cm)
+            && self.height_cm.is_finite()
+            && (8.0..=100.0).contains(&self.height_cm)
+            && self.camera_offset_x_cm.is_finite()
+            && self.camera_offset_x_cm.abs() <= 100.0
+            && self.camera_offset_y_cm.is_finite()
+            && self.camera_offset_y_cm.abs() <= 100.0
+    }
+}
+
 /// Configuration thresholds for [`evaluate_split_screen_clr`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplitScreenClrConfig {
     /// Baseline display mode (`DarkBaseline` or `EqualFluxNeutral`).
     pub baseline_mode: SplitBaselineMode,
+    /// Active display panel dimensions and camera bezel offset.
+    pub display_geometry: DisplayGeometryCm,
     /// Minimum dark-baseline modulation ratio `r_half`.
     pub min_r_half_dark: f64,
     /// Minimum linear median sum `S_med = median(dY_+ + dY_-)` in `DarkBaseline`.
@@ -286,6 +332,7 @@ impl Default for SplitScreenClrConfig {
     fn default() -> Self {
         Self {
             baseline_mode: SplitBaselineMode::DarkBaseline,
+            display_geometry: DisplayGeometryCm::default(),
             min_r_half_dark: 0.06,
             min_med_sum_dark: 0.015,
             min_snr_clr_dark: 6.0,
@@ -342,6 +389,7 @@ impl SplitScreenClrConfig {
             self.min_outer_step_equal_flux,
         ];
         non_neg.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && self.display_geometry.is_valid()
             && self.max_equal_flux_rescale.is_finite()
             && self.max_equal_flux_rescale > 0.0
             && self.min_view_cos.is_finite()
@@ -1438,17 +1486,25 @@ fn pearson_and_slope(x: &[f64], y: &[f64]) -> (f64, f64) {
 }
 
 /// 16-point (`4x4` midpoint quadrature) analytical `Z^2 / r^4` flat-plane irradiance
-/// from one half of a `32x20 cm` laptop display (`x in [0, 16]` or `[-16, 0]`, `y in [0, 20]`).
-fn analytical_flat_plane_half_irrad(x_cm: f64, y_cm: f64, z_cm: f64, pos_x_half: bool) -> f64 {
+/// from one half of `geom` in the OpenCV camera frame (`+X` right, `+Y` down, `+Z` forward).
+fn analytical_flat_plane_half_irrad(
+    x_cm: f64,
+    y_cm: f64,
+    z_cm: f64,
+    pos_x_half: bool,
+    geom: &DisplayGeometryCm,
+) -> f64 {
     const NX: usize = 4;
     const NY: usize = 4;
+    let half_w = geom.width_cm * 0.5;
+    let x_mid = geom.camera_offset_x_cm;
     let (x0, x1) = if pos_x_half {
-        (0.0_f64, 16.0_f64)
+        (x_mid, x_mid + half_w)
     } else {
-        (-16.0_f64, 0.0_f64)
+        (x_mid - half_w, x_mid)
     };
-    let y0 = 0.0_f64;
-    let y1 = 20.0_f64;
+    let y0 = geom.camera_offset_y_cm;
+    let y1 = y0 + geom.height_cm;
     let dx = (x1 - x0) / (NX as f64);
     let dy = (y1 - y0) / (NY as f64);
     let da = dx * dy;
@@ -1469,9 +1525,9 @@ fn analytical_flat_plane_half_irrad(x_cm: f64, y_cm: f64, z_cm: f64, pos_x_half:
     sum
 }
 
-fn analytical_flat_plane_clr(x_cm: f64, y_cm: f64, z_cm: f64) -> f64 {
-    let ep = analytical_flat_plane_half_irrad(x_cm, y_cm, z_cm, true);
-    let em = analytical_flat_plane_half_irrad(x_cm, y_cm, z_cm, false);
+fn analytical_flat_plane_clr(x_cm: f64, y_cm: f64, z_cm: f64, geom: &DisplayGeometryCm) -> f64 {
+    let ep = analytical_flat_plane_half_irrad(x_cm, y_cm, z_cm, true, geom);
+    let em = analytical_flat_plane_half_irrad(x_cm, y_cm, z_cm, false, geom);
     (ep - em) / (ep + em + 1e-12)
 }
 
@@ -1843,11 +1899,16 @@ pub fn evaluate_split_screen_clr(
                 .iter()
                 .map(|v| (v - 1.0).abs())
                 .fold(0.0_f64, f64::max);
+            let reason = if !max_dev.is_finite() || max_dev > config.max_bg_gain_dev {
+                PhotometryCueAbstain::AeGainPumpExceeded
+            } else {
+                PhotometryCueAbstain::BackgroundUnavailable
+            };
             return SplitScreenClrReport {
                 bg_gain_max_dev: Some(max_dev),
                 clipped_face_frac,
                 landmark_drift_iod,
-                ..clr_abstain(PhotometryCueAbstain::AeGainPumpExceeded)
+                ..clr_abstain(reason)
             };
         }
     };
@@ -2226,12 +2287,19 @@ pub fn evaluate_split_screen_clr(
     let outer_step = out_r_raw - out_l_raw;
     let outer_to_nose_ratio = outer_step / ns_raw_step.abs().max(1e-4);
 
+    let tx_est = f64::from(pose.translation_cm[0]).clamp(-30.0, 30.0);
+    let ty_est = f64::from(pose.translation_cm[1]).clamp(-20.0, 20.0);
     let z_est = f64::from(pose.translation_cm[2]).clamp(25.0, 90.0);
     let mut flat_c = Vec::with_capacity(valid_vertices);
     for s in &sampled {
-        let rx = rot[0][0] * s.pos_w[0] + rot[0][1] * s.pos_w[1] + rot[0][2] * s.pos_w[2];
-        let ry = rot[1][0] * s.pos_w[0] + rot[1][1] * s.pos_w[1] + rot[1][2] * s.pos_w[2];
-        flat_c.push(analytical_flat_plane_clr(rx, ry, z_est));
+        let rx = rot[0][0] * s.pos_w[0] + rot[0][1] * s.pos_w[1] + rot[0][2] * s.pos_w[2] + tx_est;
+        let ry = rot[1][0] * s.pos_w[0] + rot[1][1] * s.pos_w[1] + rot[1][2] * s.pos_w[2] + ty_est;
+        flat_c.push(analytical_flat_plane_clr(
+            rx,
+            ry,
+            z_est,
+            &config.display_geometry,
+        ));
     }
     let (Some(out_r_flat), Some(out_l_flat)) = (
         mean_subset(&flat_c, &out_r_idx),
@@ -2264,9 +2332,13 @@ pub fn evaluate_split_screen_clr(
         ),
     };
 
+    let mirror_nose_floor = match config.baseline_mode {
+        SplitBaselineMode::DarkBaseline => 0.10,
+        SplitBaselineMode::EqualFluxNeutral => config.min_nose_dipole_equal_flux,
+    };
     let status = if is_live {
         ClrStatus::LiveConsistent
-    } else if nose_dipole >= 0.10
+    } else if nose_dipole >= mirror_nose_floor
         && (fh_to_nose_step_ratio > fh_max || (raw_cheek_reversal < 0.0 && model_advantage < 0.0))
     {
         ClrStatus::SpoofGlossyMirrorStep
@@ -2319,15 +2391,27 @@ fn evaluate_corneal_eye(
     frames_base: &[ClrFrameInput<'_>],
     frames_flash: &[ClrFrameInput<'_>],
     dims: (usize, usize),
-    eye: &ValidatedEyeIris,
+    eye_tracks: (&[&ValidatedEyeIris], &[&ValidatedEyeIris]),
     gain_rgb: [f64; 3],
     dy_skin_med: f64,
     config: &SpecDiffConfig,
 ) -> CornealSpecularStatus {
+    let (base_eyes, flash_eyes) = eye_tracks;
     let (w, h) = dims;
-    if !eye.eye_open {
+    if base_eyes.len() != frames_base.len()
+        || flash_eyes.len() != frames_flash.len()
+        || flash_eyes.is_empty()
+    {
+        return CornealSpecularStatus::AbstainLegacy468;
+    }
+    if base_eyes
+        .iter()
+        .chain(flash_eyes.iter())
+        .any(|e| !e.eye_open)
+    {
         return CornealSpecularStatus::AbstainEyeClosed;
     }
+    let eye = flash_eyes[0];
     let lut = srgb_lut();
     let inv_nb = 1.0 / (frames_base.len() as f64);
     let inv_nf = 1.0 / (frames_flash.len() as f64);
@@ -2342,6 +2426,8 @@ fn evaluate_corneal_eye(
     }
     let pw = ox1 - ox0 + 1;
     let ph = oy1 - oy0 + 1;
+    let wi = w as isize;
+    let hi = h as isize;
 
     let mut dy_patch = vec![0.0_f64; pw * ph];
     let mut orb_skin_total = 0usize;
@@ -2354,14 +2440,25 @@ fn evaluate_corneal_eye(
     for py in 0..ph {
         let y = oy0 + py;
         let yf = y as f64;
-        let row_img = y * w;
+        let dy_ref = yf - eye.center_px[1];
         let row_p = py * pw;
         for px in 0..pw {
             let x = ox0 + px;
             let xf = x as f64;
-            let off = (row_img + x) * 3;
+            let dx_ref = xf - eye.center_px[0];
             let mut b_y = 0.0_f64;
-            for fb in frames_base {
+            for (fb, eye_i) in frames_base.iter().zip(base_eyes.iter()) {
+                let sxf = eye_i.center_px[0] + dx_ref;
+                let syf = eye_i.center_px[1] + dy_ref;
+                if !sxf.is_finite() || !syf.is_finite() {
+                    return CornealSpecularStatus::AbstainLegacy468;
+                }
+                let sx = sxf.round() as isize;
+                let sy = syf.round() as isize;
+                if sx < 0 || sx >= wi || sy < 0 || sy >= hi {
+                    return CornealSpecularStatus::AbstainLegacy468;
+                }
+                let off = (sy as usize * w + sx as usize) * 3;
                 let r = f64::from(lut.lookup(fb.view.data[off]));
                 let g = f64::from(lut.lookup(fb.view.data[off + 1]));
                 let b = f64::from(lut.lookup(fb.view.data[off + 2]));
@@ -2371,7 +2468,18 @@ fn evaluate_corneal_eye(
 
             let mut f_y = 0.0_f64;
             let mut is_clipped = false;
-            for ff in frames_flash {
+            for (ff, eye_i) in frames_flash.iter().zip(flash_eyes.iter()) {
+                let sxf = eye_i.center_px[0] + dx_ref;
+                let syf = eye_i.center_px[1] + dy_ref;
+                if !sxf.is_finite() || !syf.is_finite() {
+                    return CornealSpecularStatus::AbstainLegacy468;
+                }
+                let sx = sxf.round() as isize;
+                let sy = syf.round() as isize;
+                if sx < 0 || sx >= wi || sy < 0 || sy >= hi {
+                    return CornealSpecularStatus::AbstainLegacy468;
+                }
+                let off = (sy as usize * w + sx as usize) * 3;
                 let ru = ff.view.data[off];
                 let gu = ff.view.data[off + 1];
                 let bu = ff.view.data[off + 2];
@@ -2694,7 +2802,7 @@ pub fn evaluate_specdiff_flash(
     let dir_amb = baseline_lat_asym > config.max_baseline_lat_asym
         || (rx.abs() > config.max_baseline_axis_corr && sx.abs() > config.max_baseline_slope_x)
         || (ry.abs() > config.max_baseline_axis_corr && sy.abs() > config.max_baseline_slope_yz)
-        || (rz > config.max_baseline_axis_corr && sz > config.max_baseline_slope_yz);
+        || (rz.abs() > config.max_baseline_axis_corr && sz.abs() > config.max_baseline_slope_yz);
     if dir_amb {
         return SpecDiffReport {
             bg_gain_rgb,
@@ -2724,33 +2832,43 @@ pub fn evaluate_specdiff_flash(
     }
     let (diffuse_corr_nz, diffuse_slope_nz) = pearson_and_slope(&nz_vals, &rv);
 
-    // Corneal specular evaluation on validated 478-pt eyes (if available).
-    let (corneal_left, corneal_right) = match validate_iris_geometry(
-        frames_flash[0].landmarks,
-        frames_flash[0].view.width,
-        frames_flash[0].view.height,
-    ) {
-        Ok(pair) => (
-            evaluate_corneal_eye(
-                frames_base,
-                frames_flash,
-                (w, h),
-                &pair.left,
-                bg.gain_rgb,
-                dy_med,
-                config,
-            ),
-            evaluate_corneal_eye(
-                frames_base,
-                frames_flash,
-                (w, h),
-                &pair.right,
-                bg.gain_rgb,
-                dy_med,
-                config,
-            ),
-        ),
-        Err(_) => (
+    // Corneal specular evaluation on validated 478-pt eyes across every frame.
+    let base_pairs: Option<Vec<ValidatedIrisPair>> = frames_base
+        .iter()
+        .map(|f| validate_iris_geometry(f.landmarks, f.view.width, f.view.height).ok())
+        .collect();
+    let flash_pairs: Option<Vec<ValidatedIrisPair>> = frames_flash
+        .iter()
+        .map(|f| validate_iris_geometry(f.landmarks, f.view.width, f.view.height).ok())
+        .collect();
+    let (corneal_left, corneal_right) = match (base_pairs, flash_pairs) {
+        (Some(bp), Some(fp)) => {
+            let base_left: Vec<&ValidatedEyeIris> = bp.iter().map(|p| &p.left).collect();
+            let flash_left: Vec<&ValidatedEyeIris> = fp.iter().map(|p| &p.left).collect();
+            let base_right: Vec<&ValidatedEyeIris> = bp.iter().map(|p| &p.right).collect();
+            let flash_right: Vec<&ValidatedEyeIris> = fp.iter().map(|p| &p.right).collect();
+            (
+                evaluate_corneal_eye(
+                    frames_base,
+                    frames_flash,
+                    (w, h),
+                    (&base_left, &flash_left),
+                    bg.gain_rgb,
+                    dy_med,
+                    config,
+                ),
+                evaluate_corneal_eye(
+                    frames_base,
+                    frames_flash,
+                    (w, h),
+                    (&base_right, &flash_right),
+                    bg.gain_rgb,
+                    dy_med,
+                    config,
+                ),
+            )
+        }
+        _ => (
             CornealSpecularStatus::AbstainLegacy468,
             CornealSpecularStatus::AbstainLegacy468,
         ),
@@ -4245,7 +4363,8 @@ mod tests {
         );
 
         // Asymmetric background availability: clipping only frames_pos_x background (face unclipped)
-        // yields (None, Some(g)) and abstains fail-safe as AeGainPumpExceeded.
+        // yields (None, Some(g)); un-pumped gain abstains as BackgroundUnavailable while a pumped
+        // gain exceeding max_bg_gain_dev abstains as AeGainPumpExceeded.
         let mut asym_pos_buf = pos[0].clone();
         let bx0 = (bbox[0].floor() as isize).clamp(0, 319) as usize;
         let by0 = (bbox[1].floor() as isize).clamp(0, 239) as usize;
@@ -4279,8 +4398,8 @@ mod tests {
         );
         assert_eq!(
             asym_rep_pos.status,
-            ClrStatus::Abstain(PhotometryCueAbstain::AeGainPumpExceeded),
-            "asymmetric pos-bg clip must abstain: {asym_rep_pos:?}"
+            ClrStatus::Abstain(PhotometryCueAbstain::BackgroundUnavailable),
+            "un-pumped asymmetric pos-bg clip must abstain BackgroundUnavailable: {asym_rep_pos:?}"
         );
         assert!(asym_rep_pos.bg_gain_max_dev.is_some());
 
@@ -4294,10 +4413,46 @@ mod tests {
         );
         assert_eq!(
             asym_rep_neg.status,
-            ClrStatus::Abstain(PhotometryCueAbstain::AeGainPumpExceeded),
-            "asymmetric neg-bg clip must abstain: {asym_rep_neg:?}"
+            ClrStatus::Abstain(PhotometryCueAbstain::BackgroundUnavailable),
+            "un-pumped asymmetric neg-bg clip must abstain BackgroundUnavailable: {asym_rep_neg:?}"
         );
         assert!(asym_rep_neg.bg_gain_max_dev.is_some());
+
+        // Pumped surviving background exceeding max_bg_gain_dev must still report AeGainPumpExceeded.
+        let mut pumped_neg_buf = neg[0].clone();
+        for py in 0..240usize {
+            for px in 0..320usize {
+                if px < bx0 || px > bx1 || py < by0 || py > by1 {
+                    let off = (py * 320 + px) * 3;
+                    for c in 0..3 {
+                        pumped_neg_buf[off + c] =
+                            (f32::from(pumped_neg_buf[off + c]) * 1.65).min(240.0) as u8;
+                    }
+                }
+            }
+        }
+        let pumped_neg = [ClrFrameInput {
+            view: RgbView {
+                data: &pumped_neg_buf,
+                width: 320,
+                height: 240,
+            },
+            landmarks: &lm,
+        }];
+        let pumped_rep = evaluate_split_screen_clr(
+            &fb[..1],
+            &asym_pos,
+            &pumped_neg,
+            &bbox,
+            &eq_params.pose,
+            &base_cfg,
+        );
+        assert_eq!(
+            pumped_rep.status,
+            ClrStatus::Abstain(PhotometryCueAbstain::AeGainPumpExceeded),
+            "pumped asymmetric bg must abstain AeGainPumpExceeded: {pumped_rep:?}"
+        );
+        assert!(pumped_rep.bg_gain_max_dev.is_some());
     }
 
     #[test]
@@ -5636,6 +5791,366 @@ mod tests {
             clipped_rep.clipped_face_frac > cfg.max_clipped_face_frac,
             "baseline face-core clipping must be measured, got {}",
             clipped_rep.clipped_face_frac
+        );
+    }
+
+    #[test]
+    fn phase5b_corneal_saccade_display_geometry_z_symmetry_and_equal_flux_mirror() {
+        // 1. Per-frame 478-pt eye alignment preserves CompactCornealSpot across a 3 px saccade
+        // where unaligned frame averaging smears the Purkinje highlight into BroadOrAbsent.
+        let params = SpecDiffSceneParams {
+            width: 640,
+            height: 480,
+            is_flat: false,
+            amb_dir: [0.0, 0.0, 1.0],
+            amb_weight: 0.0,
+            rho_skin: 0.50,
+            rho_iris: 0.08,
+            rho_sclera: 0.70,
+            has_cornea: true,
+            cornea_f0: 0.025,
+            glasses_f: 0.0,
+            psf_sigma: 0.9,
+            bg_lin: 0.08,
+            bg_gain: [1.0, 1.0, 1.0],
+            bg_quad_spill: false,
+            tight_crop: false,
+            lm_len: 478,
+            ear_scale: 0.30,
+        };
+        let scene = render_specdiff_pair(&params);
+        let shift_x = 3isize;
+        let shift_buf = |src: &[u8], dx: isize| -> Vec<u8> {
+            let w = params.width as usize;
+            let h = params.height as usize;
+            let mut dst = vec![0u8; src.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = (x as isize - dx).clamp(0, w as isize - 1) as usize;
+                    let d = (y * w + x) * 3;
+                    let s = (y * w + sx) * 3;
+                    dst[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                }
+            }
+            dst
+        };
+        let flash_shifted = shift_buf(&scene.flash_rgb, shift_x);
+        let mut lm_shifted = scene.landmarks.clone();
+        for p in &mut lm_shifted {
+            p.0 += shift_x as f32;
+        }
+        let sd_cfg = SpecDiffConfig::default();
+        let base_in = [ClrFrameInput {
+            view: RgbView {
+                data: &scene.base_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &scene.landmarks,
+        }];
+        let flash_in = [
+            ClrFrameInput {
+                view: RgbView {
+                    data: &scene.flash_rgb,
+                    width: params.width,
+                    height: params.height,
+                },
+                landmarks: &scene.landmarks,
+            },
+            ClrFrameInput {
+                view: RgbView {
+                    data: &flash_shifted,
+                    width: params.width,
+                    height: params.height,
+                },
+                landmarks: &lm_shifted,
+            },
+        ];
+        let aligned_rep =
+            evaluate_specdiff_flash(&base_in, &flash_in, &scene.bbox, &scene.pose, &sd_cfg);
+        assert_eq!(
+            aligned_rep.corneal_left,
+            CornealSpecularStatus::CompactCornealSpot,
+            "3 px saccade must keep left compact corneal spot: {aligned_rep:?}"
+        );
+        assert_eq!(
+            aligned_rep.corneal_right,
+            CornealSpecularStatus::CompactCornealSpot,
+            "3 px saccade must keep right compact corneal spot: {aligned_rep:?}"
+        );
+
+        // Out-of-bounds shifted frame must abstain AbstainLegacy468 rather than clamping.
+        let shift_left = scene.landmarks[MEDIAPIPE_LEFT_IRIS[0]].0 - 1.0;
+        let mut oob_lm = scene.landmarks.clone();
+        for p in &mut oob_lm {
+            p.0 -= shift_left;
+        }
+        let base_oob = [ClrFrameInput {
+            view: RgbView {
+                data: &scene.base_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &oob_lm,
+        }];
+        let oob_rep =
+            evaluate_specdiff_flash(&base_oob, &flash_in[..1], &scene.bbox, &scene.pose, &sd_cfg);
+        assert_eq!(
+            oob_rep.corneal_left,
+            CornealSpecularStatus::AbstainLegacy468
+        );
+
+        // Closed base frame eye must abstain AbstainEyeClosed.
+        let (lm_closed, _) =
+            build_synthetic_landmarks(params.width, params.height, &scene.pose, 478, 0.12, 7.0);
+        let base_closed = [ClrFrameInput {
+            view: RgbView {
+                data: &scene.base_rgb,
+                width: params.width,
+                height: params.height,
+            },
+            landmarks: &lm_closed,
+        }];
+        let closed_rep = evaluate_specdiff_flash(
+            &base_closed,
+            &flash_in[..1],
+            &scene.bbox,
+            &scene.pose,
+            &sd_cfg,
+        );
+        assert_eq!(
+            closed_rep.corneal_left,
+            CornealSpecularStatus::AbstainEyeClosed
+        );
+
+        // 2. DisplayGeometryCm bounds validation and desktop monitor (60x34 cm) + (tx, ty) shift.
+        let desktop_geom = DisplayGeometryCm {
+            width_cm: 60.0,
+            height_cm: 34.0,
+            camera_offset_x_cm: 4.0,
+            camera_offset_y_cm: 2.0,
+        };
+        assert!(desktop_geom.is_valid());
+        let bad_geom = DisplayGeometryCm {
+            camera_offset_x_cm: 101.0,
+            ..desktop_geom
+        };
+        assert!(!bad_geom.is_valid());
+        let c_laptop = analytical_flat_plane_clr(8.0, -4.0, 45.0, &DisplayGeometryCm::default());
+        let c_desktop = analytical_flat_plane_clr(8.0, -4.0, 45.0, &desktop_geom);
+        assert!(
+            (c_desktop - c_laptop).abs() > 0.02,
+            "desktop monitor geometry must alter analytical flat-plane C_LR: laptop={c_laptop} desktop={c_desktop}"
+        );
+        let bad_cfg = SplitScreenClrConfig {
+            display_geometry: bad_geom,
+            ..SplitScreenClrConfig::default()
+        };
+        let clr_p = ClrRenderParams {
+            width: 320,
+            height: 240,
+            pose: Pose3D {
+                translation_cm: [8.0, -4.0, 45.0],
+                ..make_pose(0.0, 0.0, 45.0)
+            },
+            surface: ClrSurface::Real3D,
+            albedo: 0.25,
+            screen_scale: 0.18,
+            amb_to_screen: 0.2,
+            bg_lin: 0.06,
+            bg_gain_pos: [1.0; 3],
+            bg_gain_neg: [1.0; 3],
+            sigma_dn: 0.5,
+            equal_flux_base: false,
+            lm_len: 468,
+        };
+        let clr_fx = render_clr_triplet(&clr_p, 1, 9);
+        let fbc = [ClrFrameInput {
+            view: RgbView {
+                data: &clr_fx.base[0],
+                width: 320,
+                height: 240,
+            },
+            landmarks: &clr_fx.landmarks,
+        }];
+        let fpc = [ClrFrameInput {
+            view: RgbView {
+                data: &clr_fx.pos[0],
+                width: 320,
+                height: 240,
+            },
+            landmarks: &clr_fx.landmarks,
+        }];
+        let fnc = [ClrFrameInput {
+            view: RgbView {
+                data: &clr_fx.neg[0],
+                width: 320,
+                height: 240,
+            },
+            landmarks: &clr_fx.landmarks,
+        }];
+        assert_eq!(
+            evaluate_split_screen_clr(&fbc, &fpc, &fnc, &clr_fx.bbox, &clr_p.pose, &bad_cfg).status,
+            ClrStatus::Abstain(PhotometryCueAbstain::InvalidInputs)
+        );
+        let desktop_cfg = SplitScreenClrConfig {
+            display_geometry: desktop_geom,
+            ..SplitScreenClrConfig::default()
+        };
+        let desk_rep =
+            evaluate_split_screen_clr(&fbc, &fpc, &fnc, &clr_fx.bbox, &clr_p.pose, &desktop_cfg);
+        assert!(desk_rep.valid_vertices >= desktop_cfg.min_valid_vertices);
+
+        // 3. Symmetric Z-axis directional ambient guard rejects strongly negative rz/sz.
+        let neg_z_params = SpecDiffSceneParams {
+            amb_dir: [0.0, 0.0, 1.0],
+            amb_weight: 0.0,
+            ..params
+        };
+        let mut neg_z_scene = render_specdiff_pair(&neg_z_params);
+        let w = neg_z_params.width as usize;
+        let h = neg_z_params.height as usize;
+        let bx0 = neg_z_scene.bbox[0].floor().max(0.0) as usize;
+        let by0 = neg_z_scene.bbox[1].floor().max(0.0) as usize;
+        let bx1 = (neg_z_scene.bbox[2].ceil() as usize).min(w);
+        let by1 = (neg_z_scene.bbox[3].ceil() as usize).min(h);
+        let mut v_pts = [(0.0_f64, 0.0_f64, 0.0_f64); 82];
+        for (i, v) in PHOTOMETRY_SKIN_MESH.iter().enumerate() {
+            let nt = viewer_normal(&neg_z_scene.pose, v.n_w).expect("normal");
+            let (mx, my) = neg_z_scene.landmarks[usize::from(v.id)];
+            // Strictly decreasing baseline radiance with n_z so rz ~ -1.0 and sz < -0.35.
+            let lin = (0.35 * (1.0 - 0.85 * nt[2].max(0.0))).clamp(0.02, 0.35);
+            let srgb = if lin <= 0.003_130_8 {
+                lin * 12.92
+            } else {
+                1.055 * lin.powf(1.0 / 2.4) - 0.055
+            };
+            v_pts[i] = (
+                f64::from(mx),
+                f64::from(my),
+                (srgb * 255.0).round().clamp(1.0, 240.0),
+            );
+        }
+        // Paint Voronoi patches over face bbox, leaving disjoint background untouched for gain rescue.
+        for y in by0..by1 {
+            let yf = y as f64;
+            for x in bx0..bx1 {
+                let xf = x as f64;
+                let mut best_d = f64::INFINITY;
+                let mut best_v = 128u8;
+                for &(mx, my, u) in &v_pts {
+                    let d = (xf - mx) * (xf - mx) + (yf - my) * (yf - my);
+                    if d < best_d {
+                        best_d = d;
+                        best_v = u as u8;
+                    }
+                }
+                let off = (y * w + x) * 3;
+                neg_z_scene.base_rgb[off] = best_v;
+                neg_z_scene.base_rgb[off + 1] = best_v;
+                neg_z_scene.base_rgb[off + 2] = best_v;
+            }
+        }
+        let nz_base = [ClrFrameInput {
+            view: RgbView {
+                data: &neg_z_scene.base_rgb,
+                width: neg_z_params.width,
+                height: neg_z_params.height,
+            },
+            landmarks: &neg_z_scene.landmarks,
+        }];
+        let nz_flash = [ClrFrameInput {
+            view: RgbView {
+                data: &neg_z_scene.flash_rgb,
+                width: neg_z_params.width,
+                height: neg_z_params.height,
+            },
+            landmarks: &neg_z_scene.landmarks,
+        }];
+        let nz_rep = evaluate_specdiff_flash(
+            &nz_base,
+            &nz_flash,
+            &neg_z_scene.bbox,
+            &neg_z_scene.pose,
+            &sd_cfg,
+        );
+        assert_eq!(
+            nz_rep.status,
+            SpecDiffStatus::Abstain(PhotometryCueAbstain::DirectionalAmbientUnsupported),
+            "strongly negative Z-axis baseline slope must abstain symmetrically: {nz_rep:?}"
+        );
+        assert!(nz_rep.baseline_slope_z < -sd_cfg.max_baseline_slope_yz);
+
+        // 4. EqualFluxNeutral mirror-step classification uses min_nose_dipole_equal_flux (0.055),
+        // not the dark-baseline 0.10 floor.
+        let eq_mirror_p = ClrRenderParams {
+            width: 320,
+            height: 240,
+            pose: make_pose(0.0, 0.0, 45.0),
+            surface: ClrSurface::GlossyMirrorStep { width_cm: 0.8 },
+            albedo: 0.45,
+            screen_scale: 0.30,
+            amb_to_screen: 1.0,
+            bg_lin: 0.08,
+            bg_gain_pos: [1.0, 1.0, 1.0],
+            bg_gain_neg: [1.0, 1.0, 1.0],
+            sigma_dn: 0.0,
+            equal_flux_base: true,
+            lm_len: 468,
+        };
+        let eq_fx = render_clr_triplet(&eq_mirror_p, 2, 404);
+        let eq_fb: Vec<_> = eq_fx
+            .base
+            .iter()
+            .map(|d| ClrFrameInput {
+                view: RgbView {
+                    data: d,
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &eq_fx.landmarks,
+            })
+            .collect();
+        let eq_fp: Vec<_> = eq_fx
+            .pos
+            .iter()
+            .map(|d| ClrFrameInput {
+                view: RgbView {
+                    data: d,
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &eq_fx.landmarks,
+            })
+            .collect();
+        let eq_fn: Vec<_> = eq_fx
+            .neg
+            .iter()
+            .map(|d| ClrFrameInput {
+                view: RgbView {
+                    data: d,
+                    width: 320,
+                    height: 240,
+                },
+                landmarks: &eq_fx.landmarks,
+            })
+            .collect();
+        let eq_cfg = SplitScreenClrConfig {
+            baseline_mode: SplitBaselineMode::EqualFluxNeutral,
+            ..SplitScreenClrConfig::default()
+        };
+        let eq_rep = evaluate_split_screen_clr(
+            &eq_fb,
+            &eq_fp,
+            &eq_fn,
+            &eq_fx.bbox,
+            &eq_mirror_p.pose,
+            &eq_cfg,
+        );
+        assert_eq!(
+            eq_rep.status,
+            ClrStatus::SpoofGlossyMirrorStep,
+            "EqualFluxNeutral glossy mirror must classify as SpoofGlossyMirrorStep: {eq_rep:?}"
         );
     }
 }

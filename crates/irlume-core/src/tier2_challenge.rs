@@ -40,6 +40,10 @@ pub const TIER2_MAX_RAMP_MS: u64 = 50;
 /// steady hold frames.
 pub const TIER2_MIN_SETTLE_MS: u64 = 100;
 
+/// Maximum compositor presentation-feedback delay offset accepted by
+/// [`Tier2StimulusScheduler::observe_frame_with_presentation_offset`].
+pub const TIER2_MAX_PRESENTATION_DELAY_MS: u64 = 250;
+
 /// Minimum caller-supplied pre-baseline hold jitter in milliseconds.
 pub const TIER2_MIN_BASELINE_PRE_MS: u64 = 66;
 
@@ -130,6 +134,9 @@ const PLR_MAX_BASELINE_ABS_CONSTRICTION: f64 = 0.10;
 
 /// Interior single-frame impulse deviation ceiling in normalized constriction units.
 const PLR_MAX_IMPULSE_DELTA: f64 = 0.35;
+
+/// Endpoint single-frame impulse deviation ceiling (`1.5 * PLR_MAX_IMPULSE_DELTA`).
+const PLR_ENDPOINT_IMPULSE_DELTA: f64 = 1.5 * PLR_MAX_IMPULSE_DELTA;
 
 /// Denominator stabilizer for normalized area-ratio constriction `c_e(t)`.
 const PLR_CONSTRICTION_EPS: f64 = 1e-6;
@@ -620,6 +627,8 @@ pub struct Tier2StimulusScheduler {
     flash_history_len: usize,
     run_flashes_recorded: u8,
     prev_hold_luma: Option<(StimulusPhase, f64, f64)>,
+    hold_anchor_luma: Option<(StimulusPhase, f64)>,
+    max_effective_dt: Option<u64>,
 }
 
 impl Tier2StimulusScheduler {
@@ -664,6 +673,8 @@ impl Tier2StimulusScheduler {
             flash_history_len: 0,
             run_flashes_recorded: 0,
             prev_hold_luma: None,
+            hold_anchor_luma: None,
+            max_effective_dt: None,
         })
     }
 
@@ -678,10 +689,21 @@ impl Tier2StimulusScheduler {
             .saturating_add(self.timing.hold_steady_ms);
         let f1 = baseline_pre_ms.saturating_add(half_r);
         match self.mode {
-            Tier2ChallengeMode::SplitScreenClr | Tier2ChallengeMode::UnifiedClrAndSpecDiff => {
+            Tier2ChallengeMode::SplitScreenClr => {
                 let f2 = baseline_pre_ms
                     .saturating_add(r)
                     .saturating_add(hold)
+                    .saturating_add(half_r);
+                ([f1, f2], 2)
+            }
+            Tier2ChallengeMode::UnifiedClrAndSpecDiff => {
+                // First brightening transition is RampUpWhite (b0 + r/2).
+                // Second brightening transition of the right half's 2-cycle modulation
+                // is TransitionToB (b0 + 2*r + 2*hold + r/2). Aborting prior to
+                // TransitionToB charges only f1 via charge_up_to, matching emitted light.
+                let f2 = baseline_pre_ms
+                    .saturating_add(r.saturating_mul(2))
+                    .saturating_add(hold.saturating_mul(2))
                     .saturating_add(half_r);
                 ([f1, f2], 2)
             }
@@ -921,6 +943,8 @@ impl Tier2StimulusScheduler {
         self.run_active_charged_ms = 0;
         self.run_flashes_recorded = 0;
         self.prev_hold_luma = None;
+        self.hold_anchor_luma = None;
+        self.max_effective_dt = None;
         Ok(StimulusPhase::BaselinePre)
     }
 
@@ -939,7 +963,37 @@ impl Tier2StimulusScheduler {
         self.last_run_end_ms = Some(effective_ts);
         self.last_seen_ts_ms = Some(effective_ts);
         self.prev_hold_luma = None;
+        self.hold_anchor_luma = None;
+        self.max_effective_dt = None;
         self.phase = StimulusPhase::Aborted(reason);
+    }
+
+    /// Cleanly complete an in-flight run once it has reached
+    /// [`StimulusPhase::RampDown`] or [`StimulusPhase::BaselinePost`].
+    ///
+    /// Charges flashes and active exposure up to
+    /// `effective_ts = finish_ts_ms.max(self.last_seen_ts_ms.unwrap_or(0))` and
+    /// clears transient hold tracking. Returns `false` without mutating state
+    /// in every other phase so callers fall back to [`Self::abort`].
+    pub fn complete_early(&mut self, finish_ts_ms: u64) -> bool {
+        if !matches!(
+            self.phase,
+            StimulusPhase::RampDown | StimulusPhase::BaselinePost
+        ) {
+            return false;
+        }
+        let effective_ts = finish_ts_ms.max(self.last_seen_ts_ms.unwrap_or(0));
+        self.charge_up_to(effective_ts);
+        self.last_run_end_ms = Some(
+            self.last_run_end_ms
+                .map_or(effective_ts, |prev| prev.max(effective_ts)),
+        );
+        self.last_seen_ts_ms = Some(effective_ts);
+        self.prev_hold_luma = None;
+        self.hold_anchor_luma = None;
+        self.max_effective_dt = None;
+        self.phase = StimulusPhase::Complete;
+        true
     }
 
     /// Observe one timestamped camera frame and classify its phase disposition.
@@ -947,6 +1001,32 @@ impl Tier2StimulusScheduler {
     pub fn observe_frame(
         &mut self,
         frame_ts_ms: u64,
+        face_luma_lin: f64,
+        top_luma_lin: f64,
+        bot_luma_lin: f64,
+    ) -> FramePhaseDisposition {
+        self.observe_frame_with_presentation_offset(
+            frame_ts_ms,
+            0,
+            face_luma_lin,
+            top_luma_lin,
+            bot_luma_lin,
+        )
+    }
+
+    /// Observe one timestamped camera frame together with a compositor
+    /// `wp_presentation_feedback` delay offset in milliseconds.
+    ///
+    /// Raw `frame_ts_ms` monotonicity, dropout gap limits, flash recording,
+    /// exposure charging, and cooldown anchors are always enforced against the
+    /// raw timestamp so no client can backdate safety accounting. Only phase
+    /// classification uses `effective_dt = (frame_ts_ms - start_ms).saturating_sub(presentation_delay_ms)`,
+    /// which is itself required to be monotonically non-decreasing.
+    #[must_use]
+    pub fn observe_frame_with_presentation_offset(
+        &mut self,
+        frame_ts_ms: u64,
+        presentation_delay_ms: u64,
         face_luma_lin: f64,
         top_luma_lin: f64,
         bot_luma_lin: f64,
@@ -982,11 +1062,27 @@ impl Tier2StimulusScheduler {
             return FramePhaseDisposition::Aborted(Tier2AbortReason::FrameDropoutTimeout);
         }
 
+        if presentation_delay_ms > TIER2_MAX_PRESENTATION_DELAY_MS {
+            self.abort(frame_ts_ms, Tier2AbortReason::FrameDropoutTimeout);
+            return FramePhaseDisposition::Aborted(Tier2AbortReason::FrameDropoutTimeout);
+        }
+
+        let raw_dt = frame_ts_ms - start_ms;
+        let effective_dt = raw_dt.saturating_sub(presentation_delay_ms);
+        if self
+            .max_effective_dt
+            .is_some_and(|prev| effective_dt < prev)
+        {
+            self.abort(frame_ts_ms, Tier2AbortReason::NonMonotonicTimestamp);
+            return FramePhaseDisposition::Aborted(Tier2AbortReason::NonMonotonicTimestamp);
+        }
+
         self.last_frame_ms = Some(frame_ts_ms);
         self.last_seen_ts_ms = Some(
             self.last_seen_ts_ms
                 .map_or(frame_ts_ms, |prev| prev.max(frame_ts_ms)),
         );
+        self.max_effective_dt = Some(effective_dt);
         self.charge_up_to(frame_ts_ms);
 
         let luma_valid = face_luma_lin.is_finite()
@@ -996,11 +1092,11 @@ impl Tier2StimulusScheduler {
             && top_luma_lin >= 0.0
             && bot_luma_lin >= 0.0;
 
-        let dt = frame_ts_ms - start_ms;
-        match self.classify_offset(dt) {
+        match self.classify_offset(effective_dt) {
             PhaseSlot::BaselinePre => {
                 self.phase = StimulusPhase::BaselinePre;
                 self.prev_hold_luma = None;
+                self.hold_anchor_luma = None;
                 if luma_valid {
                     FramePhaseDisposition::AcceptBaselinePre
                 } else {
@@ -1010,6 +1106,7 @@ impl Tier2StimulusScheduler {
             PhaseSlot::Transition(tr_phase) => {
                 self.phase = tr_phase;
                 self.prev_hold_luma = None;
+                self.hold_anchor_luma = None;
                 FramePhaseDisposition::DiscardTransition
             }
             PhaseSlot::ActiveHold {
@@ -1019,17 +1116,29 @@ impl Tier2StimulusScheduler {
                 self.phase = hold_phase;
                 if offset_in_hold_ms < self.timing.settle_ms {
                     self.prev_hold_luma = None;
+                    self.hold_anchor_luma = None;
                     return FramePhaseDisposition::DiscardTransition;
                 }
                 if !luma_valid {
                     return FramePhaseDisposition::RejectRollingShutterTear;
                 }
+                let anchor_face = match self.hold_anchor_luma {
+                    Some((anchor_phase, anchor)) if anchor_phase == hold_phase => {
+                        let anchor_denom = face_luma_lin.max(anchor).max(ROLLING_SHUTTER_LUMA_EPS);
+                        let drift_from_anchor = (face_luma_lin - anchor).abs() / anchor_denom;
+                        if drift_from_anchor > 3.0 * self.timing.max_steady_luma_drift {
+                            return FramePhaseDisposition::RejectRollingShutterTear;
+                        }
+                        anchor
+                    }
+                    _ => face_luma_lin,
+                };
                 let tb_ratio = top_luma_lin / bot_luma_lin.max(ROLLING_SHUTTER_LUMA_EPS);
                 if let Some((prev_phase, prev_face, prev_tb)) = self.prev_hold_luma {
                     if prev_phase == hold_phase {
                         let denom = face_luma_lin.max(prev_face).max(ROLLING_SHUTTER_LUMA_EPS);
                         let delta_mean = (face_luma_lin - prev_face).abs() / denom;
-                        let delta_tb = (tb_ratio - prev_tb).abs();
+                        let delta_tb = (tb_ratio - prev_tb).abs() / tb_ratio.max(prev_tb).max(1.0);
                         if delta_mean > self.timing.max_steady_luma_drift
                             || delta_tb > self.timing.max_top_bot_ratio_drift
                         {
@@ -1037,6 +1146,7 @@ impl Tier2StimulusScheduler {
                         }
                     }
                 }
+                self.hold_anchor_luma = Some((hold_phase, anchor_face));
                 self.prev_hold_luma = Some((hold_phase, face_luma_lin, tb_ratio));
                 match hold_phase {
                     StimulusPhase::HoldWhite => FramePhaseDisposition::AcceptSteadyWhite,
@@ -1048,6 +1158,7 @@ impl Tier2StimulusScheduler {
             PhaseSlot::BaselinePost => {
                 self.phase = StimulusPhase::BaselinePost;
                 self.prev_hold_luma = None;
+                self.hold_anchor_luma = None;
                 if luma_valid {
                     FramePhaseDisposition::AcceptBaselinePost
                 } else {
@@ -1057,6 +1168,8 @@ impl Tier2StimulusScheduler {
             PhaseSlot::Complete => {
                 self.phase = StimulusPhase::Complete;
                 self.prev_hold_luma = None;
+                self.hold_anchor_luma = None;
+                self.max_effective_dt = None;
                 self.last_run_end_ms = Some(frame_ts_ms);
                 FramePhaseDisposition::DiscardTransition
             }
@@ -1278,11 +1391,13 @@ pub struct PlrAnalysisReport {
     pub iris_radius_drift: f64,
     /// Maximum absolute intra-trace EAR drift from baseline median.
     pub ear_drift: f64,
+    /// Whether ambient room illuminance was supplied by a caller sensor (`Some`).
+    pub ambient_lux_known: bool,
 }
 
 impl PlrAnalysisReport {
     /// Construct a baseline report initialized to an early abstention outcome.
-    fn abstain(reason: PlrAbstainReason) -> Self {
+    fn abstain(reason: PlrAbstainReason, ambient_lux_known: bool) -> Self {
         Self {
             outcome: PlrOutcome::Abstain(reason),
             clean_sample_count: 0,
@@ -1295,6 +1410,7 @@ impl PlrAnalysisReport {
             iris_ae_drift: 0.0,
             iris_radius_drift: 0.0,
             ear_drift: 0.0,
+            ambient_lux_known,
         }
     }
 }
@@ -1477,19 +1593,29 @@ impl PlrTraceAnalyzer {
         ambient_lux: Option<f64>,
         samples: &[PlrSample],
     ) -> PlrAnalysisReport {
+        let ambient_lux_known = ambient_lux.is_some();
         if let Some(lux) = ambient_lux {
             if !lux.is_finite() || lux >= self.config.max_ambient_lux {
-                return PlrAnalysisReport::abstain(PlrAbstainReason::BrightAmbient);
+                return PlrAnalysisReport::abstain(
+                    PlrAbstainReason::BrightAmbient,
+                    ambient_lux_known,
+                );
             }
         }
 
         for pair in samples.windows(2) {
             if pair[1].timestamp_ms <= pair[0].timestamp_ms {
-                return PlrAnalysisReport::abstain(PlrAbstainReason::NonMonotonicTimestamps);
+                return PlrAnalysisReport::abstain(
+                    PlrAbstainReason::NonMonotonicTimestamps,
+                    ambient_lux_known,
+                );
             }
         }
         if samples.is_empty() {
-            return PlrAnalysisReport::abstain(PlrAbstainReason::InsufficientCleanSamples);
+            return PlrAnalysisReport::abstain(
+                PlrAbstainReason::InsufficientCleanSamples,
+                ambient_lux_known,
+            );
         }
 
         let raw_clean: Vec<bool> = samples
@@ -1541,7 +1667,10 @@ impl PlrTraceAnalyzer {
             }
         }
 
-        let mut report = PlrAnalysisReport::abstain(PlrAbstainReason::InsufficientCleanSamples);
+        let mut report = PlrAnalysisReport::abstain(
+            PlrAbstainReason::InsufficientCleanSamples,
+            ambient_lux_known,
+        );
         report.clean_sample_count = clean_window.len();
 
         let baseline: Vec<&PlrSample> = clean_window
@@ -1555,7 +1684,7 @@ impl PlrTraceAnalyzer {
             .filter(|s| s.timestamp_ms >= post_start)
             .collect();
 
-        if baseline.is_empty() || post_raw.len() < self.config.min_clean_post_onset {
+        if baseline.len() < 2 || post_raw.len() < self.config.min_clean_post_onset {
             return report;
         }
         let (first_post_t, last_post_t) = match (post_raw.first(), post_raw.last()) {
@@ -1654,14 +1783,58 @@ impl PlrTraceAnalyzer {
             .collect();
         let post_pts_raw: Vec<ConstrictionPoint> = post_raw.iter().map(|s| to_point(s)).collect();
 
-        // Drop single-frame interior post-onset impulse outliers (> 0.35 from neighbor average).
-        let mut filtered_post: Vec<ConstrictionPoint> = Vec::with_capacity(post_pts_raw.len());
-        for (k, pt) in post_pts_raw.iter().enumerate() {
-            let is_impulse = if k > 0 && k + 1 < post_pts_raw.len() {
-                let avg_l = 0.5 * (post_pts_raw[k - 1].c_l + post_pts_raw[k + 1].c_l);
-                let avg_r = 0.5 * (post_pts_raw[k - 1].c_r + post_pts_raw[k + 1].c_r);
-                (pt.c_l - avg_l).abs() > PLR_MAX_IMPULSE_DELTA
-                    || (pt.c_r - avg_r).abs() > PLR_MAX_IMPULSE_DELTA
+        // Pass 1: drop single-frame endpoint spikes (> 1.5 * PLR_MAX_IMPULSE_DELTA = 0.525)
+        // only when the endpoint diverges from BOTH adjacent points on the same eye, so an
+        // interior spike at k = 1 or k = last - 1 never drops a clean endpoint.
+        let endpoint_filtered: Vec<ConstrictionPoint> = if post_pts_raw.len() >= 3 {
+            let last = post_pts_raw.len() - 1;
+            post_pts_raw
+                .iter()
+                .enumerate()
+                .filter_map(|(k, pt)| {
+                    let drop = if k == 0 {
+                        ((pt.c_l - post_pts_raw[1].c_l).abs() > PLR_ENDPOINT_IMPULSE_DELTA
+                            && (pt.c_l - post_pts_raw[2].c_l).abs() > PLR_ENDPOINT_IMPULSE_DELTA)
+                            || ((pt.c_r - post_pts_raw[1].c_r).abs() > PLR_ENDPOINT_IMPULSE_DELTA
+                                && (pt.c_r - post_pts_raw[2].c_r).abs()
+                                    > PLR_ENDPOINT_IMPULSE_DELTA)
+                    } else if k == last {
+                        ((pt.c_l - post_pts_raw[last - 1].c_l).abs() > PLR_ENDPOINT_IMPULSE_DELTA
+                            && (pt.c_l - post_pts_raw[last - 2].c_l).abs()
+                                > PLR_ENDPOINT_IMPULSE_DELTA)
+                            || ((pt.c_r - post_pts_raw[last - 1].c_r).abs()
+                                > PLR_ENDPOINT_IMPULSE_DELTA
+                                && (pt.c_r - post_pts_raw[last - 2].c_r).abs()
+                                    > PLR_ENDPOINT_IMPULSE_DELTA)
+                    } else {
+                        false
+                    };
+                    (!drop).then_some(*pt)
+                })
+                .collect()
+        } else {
+            post_pts_raw
+        };
+
+        // Pass 2: drop single-frame interior post-onset impulse outliers (> 0.35 from 3-point
+        // median) over the endpoint-cleaned slice so a large spike at k never contaminates its
+        // clean neighbors k - 1 or k + 1 while monotonic ramps and 2-frame steps remain intact.
+        let median3 = |a: f64, b: f64, c: f64| -> f64 { a.min(b).max(a.max(b).min(c)) };
+        let mut filtered_post: Vec<ConstrictionPoint> = Vec::with_capacity(endpoint_filtered.len());
+        for (k, pt) in endpoint_filtered.iter().enumerate() {
+            let is_impulse = if k > 0 && k + 1 < endpoint_filtered.len() {
+                let med_l = median3(
+                    endpoint_filtered[k - 1].c_l,
+                    pt.c_l,
+                    endpoint_filtered[k + 1].c_l,
+                );
+                let med_r = median3(
+                    endpoint_filtered[k - 1].c_r,
+                    pt.c_r,
+                    endpoint_filtered[k + 1].c_r,
+                );
+                (pt.c_l - med_l).abs() > PLR_MAX_IMPULSE_DELTA
+                    || (pt.c_r - med_r).abs() > PLR_MAX_IMPULSE_DELTA
             } else {
                 false
             };
@@ -1675,10 +1848,22 @@ impl PlrTraceAnalyzer {
             return report;
         }
 
+        let (filtered_first_t, filtered_last_t) =
+            match (filtered_post.first(), filtered_post.last()) {
+                (Some(first), Some(last)) => (first.timestamp_ms, last.timestamp_ms),
+                _ => {
+                    report.outcome =
+                        PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples);
+                    return report;
+                }
+            };
         let has_filtered_peak_window_sample = filtered_post
             .iter()
             .any(|pt| pt.timestamp_ms >= peak_start && pt.timestamp_ms <= peak_end);
-        if !has_filtered_peak_window_sample {
+        if filtered_first_t > onset_max
+            || filtered_last_t < min_cov_end
+            || !has_filtered_peak_window_sample
+        {
             report.outcome = PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples);
             return report;
         }
@@ -1957,7 +2142,13 @@ pub fn combine_tier2_evidence(
             Tier2Verdict::DetectedSpoof(reason)
         }
         (CueVerdict::Abstain(_), CueVerdict::LiveConsistent) => Tier2Verdict::LiveConsistent,
-        (CueVerdict::Abstain(reason), CueVerdict::Abstain(_)) => Tier2Verdict::Abstain(reason),
+        (CueVerdict::Abstain(clr_reason), CueVerdict::Abstain(spec_reason)) => {
+            if clr_reason == Tier2AbstainReason::CueUnavailable {
+                Tier2Verdict::Abstain(spec_reason)
+            } else {
+                Tier2Verdict::Abstain(clr_reason)
+            }
+        }
     };
     let plr_corroborated = matches!(verdict, Tier2Verdict::LiveConsistent)
         && matches!(plr, PlrOutcome::LiveReflexConsistent);
@@ -2963,8 +3154,12 @@ mod tests {
                         (CueVerdict::Abstain(_), CueVerdict::LiveConsistent) => {
                             Tier2Verdict::LiveConsistent
                         }
-                        (CueVerdict::Abstain(r_clr), CueVerdict::Abstain(_)) => {
-                            Tier2Verdict::Abstain(r_clr)
+                        (CueVerdict::Abstain(r_clr), CueVerdict::Abstain(r_spec)) => {
+                            if r_clr == Tier2AbstainReason::CueUnavailable {
+                                Tier2Verdict::Abstain(r_spec)
+                            } else {
+                                Tier2Verdict::Abstain(r_clr)
+                            }
                         }
                     };
                     let expected_cor = matches!(expected_verdict, Tier2Verdict::LiveConsistent)
@@ -3417,6 +3612,283 @@ mod tests {
             (rep_blink.peak_drop_left - expected_c(0.26)).abs() < 1e-9,
             "1666 ms blink-adjacent spike must be excluded, got {}",
             rep_blink.peak_drop_left
+        );
+    }
+
+    #[test]
+    fn phase5b_scheduler_relative_tb_anchor_presentation_offset_and_complete_early() {
+        let pol = enabled_policy();
+
+        // 1. Relative delta_tb tolerates dark-chin small bot_luma_lin (tb_ratio >> 1.0)
+        // while cumulative hold_anchor_luma rejects slow monotonic AE ramp past 3x drift.
+        let mut spec_timing =
+            StimulusTimingConfig::default_for_mode(Tier2ChallengeMode::SpecDiffWhite);
+        spec_timing.hold_steady_ms = 240;
+        let mut sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, spec_timing)
+                .expect("valid scheduler");
+        assert_eq!(
+            sched.begin_run(1_000, SplitPolarity::PosXFirst, 66),
+            Ok(StimulusPhase::BaselinePre)
+        );
+        assert_eq!(
+            sched.observe_frame(1_010, 0.20, 0.20, 0.20),
+            FramePhaseDisposition::AcceptBaselinePre
+        );
+        // Dark chin: bot = 0.01, top = 0.50 -> tb = 50.0, then top = 0.52 -> tb = 52.0.
+        // Absolute |52 - 50| = 2.0 would falsely reject, relative 2 / 52 = 0.0385 <= 0.06 accepts.
+        assert_eq!(
+            sched.observe_frame(1_225, 0.50, 0.50, 0.01),
+            FramePhaseDisposition::AcceptSteadyWhite
+        );
+        assert_eq!(
+            sched.observe_frame(1_255, 0.50, 0.52, 0.01),
+            FramePhaseDisposition::AcceptSteadyWhite
+        );
+        // Slow AE drift on a fresh scheduler with constant tb_ratio = 1.0: 3% per step passes
+        // neighbor check (1 - 1/1.03 = 0.0291 <= 0.04) and steps 1..=4 stay within 3 * 0.04 = 0.12
+        // of anchor 0.50 (1 - 1/1.03^4 = 0.1115), then step 5 (0.1374 > 0.12) rejects.
+        let mut ae_sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, spec_timing)
+                .expect("valid ae drift scheduler");
+        assert_eq!(
+            ae_sched.begin_run(1_000, SplitPolarity::PosXFirst, 66),
+            Ok(StimulusPhase::BaselinePre)
+        );
+        assert_eq!(
+            ae_sched.observe_frame(1_010, 0.20, 0.20, 0.20),
+            FramePhaseDisposition::AcceptBaselinePre
+        );
+        assert_eq!(
+            ae_sched.observe_frame(1_225, 0.50, 0.50, 0.50),
+            FramePhaseDisposition::AcceptSteadyWhite
+        );
+        let mut face = 0.50_f64;
+        for i in 1..=4u64 {
+            face *= 1.03;
+            assert_eq!(
+                ae_sched.observe_frame(1_225 + i * 30, face, face, face),
+                FramePhaseDisposition::AcceptSteadyWhite,
+                "step {i} must stay below cumulative 3x anchor drift"
+            );
+        }
+        face *= 1.03;
+        assert_eq!(
+            ae_sched.observe_frame(1_225 + 5 * 30, face, face, face),
+            FramePhaseDisposition::RejectRollingShutterTear,
+            "step 5 cumulative hold-anchor AE drift > 3x max_steady_luma_drift must reject"
+        );
+        // complete_early must fail during active hold.
+        assert!(!sched.complete_early(1_400));
+        assert!(matches!(sched.phase(), StimulusPhase::HoldWhite));
+
+        // 2. UnifiedClrAndSpecDiff records second flash at TransitionToB (b0 + 2*r + 2*hold + r/2)
+        // and complete_early succeeds only in RampDown / BaselinePost.
+        let uni_mode = Tier2ChallengeMode::UnifiedClrAndSpecDiff;
+        let uni_timing = StimulusTimingConfig::default_for_mode(uni_mode);
+        let mut uni =
+            Tier2StimulusScheduler::new(pol, uni_mode, uni_timing).expect("valid unified");
+        let b0 = 66u64;
+        let r = pol.ramp_ms;
+        let hold = uni_timing.settle_ms + uni_timing.hold_steady_ms;
+        let f1_ts = 1_000 + b0 + r / 2;
+        let f2_ts = 1_000 + b0 + 2 * r + 2 * hold + r / 2;
+        assert!(!uni.complete_early(1_000));
+        uni.begin_run(1_000, SplitPolarity::PosXFirst, b0)
+            .expect("begin unified");
+        assert!(!uni.complete_early(1_010));
+        let mut t = 1_000u64;
+        while t < f2_ts {
+            let _ = uni.observe_frame(t, 0.30, 0.30, 0.30);
+            t += 20;
+        }
+        assert_eq!(uni.flashes_in_rolling_second(f2_ts - 1), 1);
+        assert!(f1_ts < f2_ts);
+        // Advance into TransitionToB flash midpoint and then RampDown.
+        let _ = uni.observe_frame(f2_ts, 0.30, 0.30, 0.30);
+        assert_eq!(uni.flashes_in_rolling_second(f2_ts), 2);
+        let ramp_down_ts = 1_000 + b0 + 3 * r + 3 * hold + 5;
+        let mut rt = f2_ts + 20;
+        while rt < ramp_down_ts {
+            let _ = uni.observe_frame(rt, 0.30, 0.30, 0.30);
+            rt += 20;
+        }
+        let _ = uni.observe_frame(ramp_down_ts, 0.30, 0.30, 0.30);
+        assert_eq!(uni.phase(), StimulusPhase::RampDown);
+        assert!(uni.complete_early(ramp_down_ts + 5));
+        assert_eq!(uni.phase(), StimulusPhase::Complete);
+        assert!(!uni.complete_early(ramp_down_ts + 10));
+
+        // 3. Presentation-feedback delay offset: excessive delay aborts, jitter reversal aborts,
+        // and cooldown anchor uses raw timestamp.
+        let mut p_sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, spec_timing)
+                .expect("valid scheduler");
+        p_sched
+            .begin_run(2_000, SplitPolarity::PosXFirst, 66)
+            .expect("begin run");
+        assert_eq!(
+            p_sched.observe_frame_with_presentation_offset(2_040, 10, 0.20, 0.20, 0.20),
+            FramePhaseDisposition::AcceptBaselinePre
+        );
+        // Raw ts advances to 2060 (+20), but delay jumps to 40 -> effective_dt drops 30 -> 20.
+        assert_eq!(
+            p_sched.observe_frame_with_presentation_offset(2_060, 40, 0.20, 0.20, 0.20),
+            FramePhaseDisposition::Aborted(Tier2AbortReason::NonMonotonicTimestamp)
+        );
+        // Cooldown anchored at raw 2060, not effective 2020.
+        assert_eq!(
+            p_sched.begin_run(
+                2_060 + pol.min_cooldown_ms - 1,
+                SplitPolarity::PosXFirst,
+                66
+            ),
+            Err(SafetyRejection::CooldownActive)
+        );
+
+        let mut d_sched =
+            Tier2StimulusScheduler::new(pol, Tier2ChallengeMode::SpecDiffWhite, spec_timing)
+                .expect("valid scheduler");
+        d_sched
+            .begin_run(3_000, SplitPolarity::PosXFirst, 66)
+            .expect("begin run");
+        assert_eq!(
+            d_sched.observe_frame_with_presentation_offset(
+                3_040,
+                TIER2_MAX_PRESENTATION_DELAY_MS + 1,
+                0.20,
+                0.20,
+                0.20
+            ),
+            FramePhaseDisposition::Aborted(Tier2AbortReason::FrameDropoutTimeout)
+        );
+    }
+
+    #[test]
+    fn phase5b_plr_baseline_min2_lux_known_two_pass_filter_and_combine_abstain() {
+        let analyzer = PlrTraceAnalyzer::new(PlrTraceConfig::default()).expect("default analyzer");
+        let onset = 1_000u64;
+        let mk = |ts: u64, c: f64| -> PlrSample {
+            let rho = 0.20 * (1.0 - c);
+            PlrSample {
+                timestamp_ms: ts,
+                left_pupil_area_ratio: rho,
+                right_pupil_area_ratio: rho,
+                left_iris_radius_px: 12.0,
+                right_iris_radius_px: 12.0,
+                left_iris_reflectance: 100.0,
+                right_iris_reflectance: 100.0,
+                left_pupil_eff_px: 6.0,
+                right_pupil_eff_px: 6.0,
+                left_ear: 0.30,
+                right_ear: 0.30,
+                left_valid: true,
+                right_valid: true,
+            }
+        };
+
+        // 1. ambient_lux_known populated accurately on all early returns.
+        let r_bright = analyzer.analyze(onset, Some(250.0), &[]);
+        assert_eq!(
+            r_bright.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::BrightAmbient)
+        );
+        assert!(r_bright.ambient_lux_known);
+        let r_empty = analyzer.analyze(onset, None, &[]);
+        assert!(!r_empty.ambient_lux_known);
+        let r_nonmono = analyzer.analyze(onset, Some(40.0), &[mk(1_000, 0.0), mk(999, 0.0)]);
+        assert_eq!(
+            r_nonmono.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::NonMonotonicTimestamps)
+        );
+        assert!(r_nonmono.ambient_lux_known);
+
+        // 2. Single-frame baseline rejected (baseline.len() < 2).
+        let one_base = vec![
+            mk(1_000, 0.0),
+            mk(1_250, 0.12),
+            mk(1_500, 0.20),
+            mk(1_800, 0.28),
+            mk(2_000, 0.22),
+            mk(2_150, 0.18),
+        ];
+        let r_one_base = analyzer.analyze(onset, None, &one_base);
+        assert_eq!(
+            r_one_base.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples)
+        );
+        assert!(!r_one_base.ambient_lux_known);
+
+        // 3. Pass 1 drops endpoint spike at k=0 and k=last; post-filter coverage re-check rejects
+        // when dropping k=0 leaves first_post_t > onset_max (1450 ms).
+        let endpoint_cov_break = vec![
+            mk(900, 0.0),
+            mk(1_000, 0.0),
+            mk(1_250, 0.85), // endpoint spike k=0 -> dropped, leaving 1500 > 1450!
+            mk(1_500, 0.18),
+            mk(1_800, 0.26),
+            mk(2_000, 0.20),
+            mk(2_200, 0.15),
+        ];
+        let r_ep_cov = analyzer.analyze(onset, Some(40.0), &endpoint_cov_break);
+        assert_eq!(
+            r_ep_cov.outcome,
+            PlrOutcome::Abstain(PlrAbstainReason::InsufficientCleanSamples)
+        );
+        assert!(r_ep_cov.ambient_lux_known);
+
+        // Endpoint spike at k=last dropped cleanly without poisoning k=last-1.
+        let endpoint_last_spike = vec![
+            mk(900, 0.0),
+            mk(1_000, 0.0),
+            mk(1_250, 0.10),
+            mk(1_500, 0.20),
+            mk(1_800, 0.26),
+            mk(2_000, 0.20),
+            mk(2_100, 0.16),
+            mk(2_200, 0.90), // endpoint spike k=last -> dropped
+        ];
+        let r_ep_last = analyzer.analyze(onset, Some(40.0), &endpoint_last_spike);
+        assert_eq!(r_ep_last.outcome, PlrOutcome::LiveReflexConsistent);
+        assert!(r_ep_last.ambient_lux_known);
+        assert_eq!(r_ep_last.peak_time_ms, Some(800));
+
+        // 4. Large interior spike at k=1 (c=0.90) MUST drop k=1 without dropping clean k=0
+        // (Pass 1) or contaminating clean neighbor k=2 (Pass 2 median3); dropping k=2 would
+        // leave only 4 < 5 clean post-onset frames and spuriously abstain.
+        let interior_k1_spike = vec![
+            mk(900, 0.0),
+            mk(1_000, 0.0),
+            mk(1_250, 0.10), // clean k=0, must survive (onset = 250 ms)
+            mk(1_380, 0.90), // large interior spike k=1 -> dropped in Pass 2
+            mk(1_500, 0.20), // clean k=2, must survive median3 (5 clean post samples total)
+            mk(1_800, 0.26),
+            mk(2_000, 0.20),
+            mk(2_150, 0.16),
+        ];
+        let r_k1 = analyzer.analyze(onset, Some(40.0), &interior_k1_spike);
+        assert_eq!(r_k1.outcome, PlrOutcome::LiveReflexConsistent);
+        assert_eq!(r_k1.onset_latency_ms, Some(250));
+        assert_eq!(r_k1.peak_time_ms, Some(800));
+
+        // 5. combine_tier2_evidence propagates SpecDiff abstain reason when C_LR is CueUnavailable.
+        let propagated = combine_tier2_evidence(
+            CueVerdict::Abstain(Tier2AbstainReason::CueUnavailable),
+            CueVerdict::Abstain(Tier2AbstainReason::DirectionalAmbientUnsupported),
+            PlrOutcome::Abstain(PlrAbstainReason::BrightAmbient),
+        );
+        assert_eq!(
+            propagated.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::DirectionalAmbientUnsupported)
+        );
+        let preserved = combine_tier2_evidence(
+            CueVerdict::Abstain(Tier2AbstainReason::AmbientTooBright),
+            CueVerdict::Abstain(Tier2AbstainReason::DirectionalAmbientUnsupported),
+            PlrOutcome::Abstain(PlrAbstainReason::BrightAmbient),
+        );
+        assert_eq!(
+            preserved.verdict,
+            Tier2Verdict::Abstain(Tier2AbstainReason::AmbientTooBright)
         );
     }
 }

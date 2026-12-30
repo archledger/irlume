@@ -279,3 +279,19 @@ sunlight washout (where Track 2.1/2.2 abstains fail-neutral), and active
 IR-emitting spoofs remain documented residual risks outside single-emitter
 near-field shading. Clean-BOM rules for grant-capable models and shipped PAD
 models ([ADR-0013](0013-ship-pad-models-default-on.md)) remain unchanged.
+
+## Amendment 2026-12-30: Phase 5 Tier-2 remediation, opt-in V4L2 lock, and deferral
+
+Amended by [ADR-0053](0053-phase5-tier2-remediation-v4l2-lock-and-hardware-prerequisites.md).
+
+[ADR-0053](0053-phase5-tier2-remediation-v4l2-lock-and-hardware-prerequisites.md)
+remediates the Phase 5A Tier-2 active optics math, scheduler, PLR, and ablation
+harness defects, adds the default-OFF `IRLUME_PHASE5_TIER2` opt-in valve
+(`irlume_common::config::tier2_challenge_enabled()`), and adds an opt-in
+non-clobbering RAII V4L2 manual AE/AWB/gain lock primitive
+(`ManualCaptureLockGuard` in `crates/irlume-camera/src/lib.rs`) without
+altering default capture or authentication behavior. Headless-daemon display
+rendering, `Request::Tier2StepUp` IPC, and active `C_LR`, `SpecDiff`, and
+full-face NIR PLR auth gating remain formally deferred pending a consenting
+desktop client and attended hardware qualification
+([`2026-12-30-phase5b-tier2-remediation-and-hardware-prerequisites.md`](../../pad-results/2026-12-30-phase5b-tier2-remediation-and-hardware-prerequisites.md)).

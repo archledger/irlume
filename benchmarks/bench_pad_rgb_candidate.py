@@ -37,7 +37,6 @@ SWEEP = (0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.7)
 THRESHOLD = AUTHOR_THRESHOLD
 MEAN = np.array([151.2405, 119.5950, 107.8395], dtype=np.float32)
 SCALE = np.array([63.0105, 56.4570, 55.0035], dtype=np.float32)
-PROGRESS_EVERY = 2000
 
 
 def candidate_input(img: "np.ndarray", box: list[float]) -> "np.ndarray":

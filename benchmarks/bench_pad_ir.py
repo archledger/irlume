@@ -53,7 +53,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from letterbox import letterbox_image, restore_boxes
+from letterbox import best_face as _best_face
 
 OP_INPUT = 640
 OP_SCORE = 0.6
@@ -77,17 +77,7 @@ def collect_files(root: Path, exts: tuple[str, ...]) -> list[Path]:
 def best_face(det, img: "np.ndarray") -> list[float] | None:
     """YuNet at the 640 letterbox operating point; returns the best
     detection's [x1, y1, x2, y2] in original pixels, or None."""
-    canvas, params = letterbox_image(img, OP_INPUT)
-    _, faces = det.detect(canvas)
-    if faces is None or len(faces) == 0:
-        return None
-    h, w = img.shape[:2]
-    best_idx = int(np.argmax(faces[:, 14]))
-    f = faces[best_idx]
-    return restore_boxes(
-        [[float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])]],
-        params, w, h,
-    )[0]
+    return _best_face(det, img, OP_INPUT)
 
 
 def pad_ir_input(gray: "np.ndarray", bbox: list[float]) -> "np.ndarray":

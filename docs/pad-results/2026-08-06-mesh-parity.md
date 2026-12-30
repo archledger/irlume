@@ -6,7 +6,8 @@ to the artifact Google actually publishes?
 
 ## Method
 
-`crates/irlume-auth/examples/mesh_parity.rs`. Both models run in one process
+`crates/irlume-auth/examples/mesh_parity.rs` (historical instrument, retired in
+`b10d1933`; last present at `2a195b87`). Both models run in one process
 over the same frames: the shipped YuNet supplies one detector box per frame,
 both meshes get the identical square crop (margin 0.25, matching
 `FaceMesh::landmarks`), identical bilinear sampling, identical [0,1] NHWC

@@ -965,14 +965,14 @@ const fn camera_role_name(role: CameraRoleLabel) -> &'static str {
     }
 }
 
-const fn capture_schedule_name(value: CaptureSchedule) -> &'static str {
+pub(crate) const fn capture_schedule_name(value: CaptureSchedule) -> &'static str {
     match value {
         CaptureSchedule::Sequential => "sequential",
         CaptureSchedule::Concurrent => "concurrent",
     }
 }
 
-const fn capture_schedule_source_name(value: CaptureScheduleSource) -> &'static str {
+pub(crate) const fn capture_schedule_source_name(value: CaptureScheduleSource) -> &'static str {
     match value {
         CaptureScheduleSource::EnvironmentOverride => "environment_override",
         CaptureScheduleSource::StoredQualification => "stored_qualification",
@@ -982,7 +982,7 @@ const fn capture_schedule_source_name(value: CaptureScheduleSource) -> &'static 
     }
 }
 
-const fn qualification_state_name(value: QualificationState) -> &'static str {
+pub(crate) const fn qualification_state_name(value: QualificationState) -> &'static str {
     match value {
         QualificationState::QualifiedConcurrent => "qualified_concurrent",
         QualificationState::MeasuredSequential => "measured_sequential",
@@ -994,7 +994,7 @@ const fn qualification_state_name(value: QualificationState) -> &'static str {
     }
 }
 
-const fn qualification_reason_name(value: QualificationReason) -> &'static str {
+pub(crate) const fn qualification_reason_name(value: QualificationReason) -> &'static str {
     match value {
         QualificationReason::ConcurrentUnavailable => "concurrent_unavailable",
         QualificationReason::DeliveredRateShortfall => "delivered_rate_shortfall",
@@ -1010,7 +1010,7 @@ const fn qualification_reason_name(value: QualificationReason) -> &'static str {
     }
 }
 
-const fn runtime_violation_name(value: RuntimeViolationLabel) -> &'static str {
+pub(crate) const fn runtime_violation_name(value: RuntimeViolationLabel) -> &'static str {
     match value {
         RuntimeViolationLabel::ConcurrentCaptureFailure => "concurrent_capture_failure",
         RuntimeViolationLabel::PairOpenFailure => "pair_open_failure",

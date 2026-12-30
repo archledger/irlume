@@ -1864,6 +1864,26 @@ pub(crate) struct FdCameraContext {
     pub(crate) connection: UsbConnectionFacts,
 }
 
+#[cfg(test)]
+pub(crate) fn make_fd_context(vid: u16, pid: u16, driver: &str) -> FdCameraContext {
+    FdCameraContext {
+        identity: CameraIdentity {
+            descriptors: Vec::new(),
+            active_configuration: 1,
+            interface_number: 2,
+            vid,
+            pid,
+            serial: None,
+            usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-4".into(),
+        },
+        connection: UsbConnectionFacts {
+            controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
+            speed_millimbps: 480_000,
+            driver: driver.into(),
+        },
+    }
+}
+
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn identity_from_fd(fd: std::os::raw::c_int) -> std::io::Result<CameraIdentity> {
     let (iface_dir, dev_dir) = fd_usb_dirs(fd)?;

@@ -5944,7 +5944,8 @@ fn selinux(enable: bool, apply: bool) -> Result<String, String> {
     }
 }
 
-fn effective_uid() -> u32 {
+/// Effective uid read from `/proc/self/status`, falling back to `1000`.
+pub(crate) fn effective_uid() -> u32 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {

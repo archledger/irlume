@@ -8,7 +8,8 @@ repository.workspace = true
 
 [features]
 default = ["onnx", "tflite"]
-# ONNX inference (AuraFace embedder, YuNet detector). Off => align/cosine only.
+# ONNX inference (AuraFace embedder, YuNet detector). Off disables ONNX sessions
+# while keeping the unconditional CPU vision modules.
 # FaceMesh dispatches to the TFLite backend for the production mesh, so
 # enabling onnx requires the tflite binding (MR !3 review: the independent
 # combination stopped compiling).

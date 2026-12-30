@@ -261,27 +261,9 @@ mod tests {
     };
     use crate::frame_provenance::ValidatedFormatIdentity;
     use crate::sensor_mount::SensorRotation;
+    use crate::uvc_descriptor::make_fd_context;
     use crate::{IrDecoder, IrPixel, Spectrum};
     use v4l::format::Quantization;
-
-    fn make_fd_context(vid: u16, pid: u16, driver: &str) -> uvc_descriptor::FdCameraContext {
-        uvc_descriptor::FdCameraContext {
-            identity: uvc_descriptor::CameraIdentity {
-                descriptors: Vec::new(),
-                active_configuration: 1,
-                interface_number: 2,
-                vid,
-                pid,
-                serial: None,
-                usb_devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-4".into(),
-            },
-            connection: uvc_descriptor::UsbConnectionFacts {
-                controller_devpath: "/devices/pci0000:00/0000:00:14.0".into(),
-                speed_millimbps: 480_000,
-                driver: driver.into(),
-            },
-        }
-    }
 
     /// Build a synthetic `400x400` `YUYV` frame (`320,000` bytes) and its
     /// expected `340x340` center-cropped `L8` plane (`115,600` bytes).

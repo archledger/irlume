@@ -14,6 +14,8 @@ use std::sync::{Arc, OnceLock};
 
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 
+use crate::stats::median_f64;
+
 /// Minimum consecutive burst frame count required for PWM analysis (`M = N - 1 >= 4`).
 pub const PWM_MIN_BURST_FRAMES: usize = 5;
 
@@ -254,22 +256,6 @@ fn abs_sinc(x: f64) -> f64 {
     } else {
         let px = PI * x;
         px.sin().abs() / px.abs()
-    }
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper)
-    } else {
-        let hi = *upper;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
     }
 }
 

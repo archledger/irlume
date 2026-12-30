@@ -68,6 +68,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+#[path = "ablation_common/fs_helpers.rs"]
+mod ablation_fs;
+
+use ablation_fs::{list_sorted_dirs, list_sorted_images};
+
 const DEFAULT_SEED: u64 = 0x5A00_2026_1228_0001;
 const DEFAULT_MAX_PER_GROUP: usize = 40;
 const DEFAULT_MAX_SAMPLES: usize = 200;
@@ -521,36 +526,6 @@ fn load_images_chunked(paths: &[PathBuf], chunk_size: usize) -> Vec<Result<Loade
         .into_iter()
         .map(|slot| slot.unwrap_or_else(|| Err("missing image decode slot".to_string())))
         .collect()
-}
-
-fn has_ext(path: &Path, exts: &[&str]) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|s| exts.iter().any(|e| s.eq_ignore_ascii_case(e)))
-}
-
-fn list_sorted_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let p = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if p.is_dir() {
-            out.push(p);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-fn list_sorted_images(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let p = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if p.is_file() && has_ext(&p, exts) {
-            out.push(p);
-        }
-    }
-    out.sort();
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

@@ -90,7 +90,7 @@ const BOOT: Duration = Duration::from_secs(90);
 /// three seconds from the moment the startup thread has built the engine.
 const WATCHDOG: Duration = Duration::from_secs(4);
 
-/// The drop-in the supported package generates (`packaging/build-deb.sh`).
+/// The drop-in the supported package ships (`packaging/debian/10-ort.conf`).
 const DROP_IN_BYTES: &str = concat!(
     "[Service]\n",
     "Environment=\"ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so\"\n"

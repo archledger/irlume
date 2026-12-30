@@ -28,10 +28,6 @@
 //! qualified-absence authority, and root and unprivileged callers must feed
 //! the same source the same facts.
 
-// The restart gate uses `Running`; not every variant of the evidence contract
-// is produced by the system source.
-#![allow(dead_code)]
-
 mod loader;
 mod producer;
 mod system;

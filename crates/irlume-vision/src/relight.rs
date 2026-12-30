@@ -17,6 +17,7 @@ use crate::align::{estimate_similarity, Affine2, ARCFACE_REF_112, OUT_SIZE};
 use crate::photometry::{SkinZone, PHOTOMETRY_SKIN_MESH};
 use crate::quality::OFIQ_FACE_OVAL;
 use crate::radiometry::{CodeRange, InverseCrfLut, InverseCrfModel};
+use crate::stats::{median_f64, quantile_sorted_f64};
 
 const CHIP_SIZE: usize = OUT_SIZE as usize;
 const CHIP_LEN: usize = CHIP_SIZE * CHIP_SIZE;
@@ -309,33 +310,6 @@ fn linear_to_srgb_lut() -> &'static LinearToSrgbLut {
 #[inline]
 fn linear_to_srgb_u8(c: f64) -> u8 {
     linear_to_srgb_lut().encode(c)
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper)
-    } else {
-        let hi = *upper;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
-}
-
-fn quantile_sorted_f64(sorted: &[f64], p: f64) -> Option<f64> {
-    if sorted.is_empty() || !p.is_finite() {
-        return None;
-    }
-    let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - lo as f64;
-    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
 fn solve_9x9_cholesky(a: &[[f64; 9]; 9], g: &[f64; 9]) -> Option<[f64; 9]> {

@@ -10730,6 +10730,7 @@ fn root_hub_domain(id_product: &str) -> Option<RootHubDomain> {
     }
 }
 
+#[cfg(test)]
 impl UsbLocation {
     /// `controller` NUL `domain` NUL `dotted ports`, for embedding in a
     /// NUL-separated binding key. Injective: NUL appears in no component,

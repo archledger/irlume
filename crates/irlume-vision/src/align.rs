@@ -300,10 +300,11 @@ impl<'a> From<Grey8View<'a>> for FrameView<'a> {
 pub fn align_to_arcface(frame: &RgbView, src: &Landmarks5) -> irlume_common::Result<Vec<u8>> {
     // A NaN landmark slides through the least-squares fit as a NaN transform
     // that the pivoted solve does not always reject, and the sampler then
-    // returns an all-black chip as Ok (measured in the
-    // `landmark_failure_probe` example in `irlume-auth`). An alignment from
-    // coordinates that
-    // do not exist is the same refusal as a degenerate one.
+    // returns an all-black chip as Ok (measured with the historical
+    // `landmark_failure_probe` example in `irlume-auth`, retired in `b10d1933`
+    // / pre-removal tree `2a195b87`, archived in
+    // `docs/pad-results/2026-08-05-landmark-failure-modes.md`). An alignment
+    // from coordinates that do not exist is the same refusal as a degenerate one.
     if !src.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
         return Err(irlume_common::Error::Protocol(
             "degenerate landmark geometry".into(),
@@ -1409,8 +1410,10 @@ mod tests {
     fn nan_landmarks_are_refused_not_aligned_into_a_black_chip() {
         // Before the finite guard, NaN geometry slid through the similarity
         // fit into a NaN transform and the sampler returned an all-black chip
-        // as Ok (measured in the `landmark_failure_probe` example in
-        // `irlume-auth`); the
+        // as Ok (measured with the historical `landmark_failure_probe` example
+        // in `irlume-auth`, retired in `b10d1933` / pre-removal tree
+        // `2a195b87`, archived in
+        // `docs/pad-results/2026-08-05-landmark-failure-modes.md`); the
         // embedder then embeds a chip that came from no face at all.
         let data = vec![90u8; 64 * 48 * 3];
         let view = RgbView {

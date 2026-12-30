@@ -3,12 +3,15 @@
 
 //! Privacy-bounded support report collection, rendering, and publication.
 
+use crate::trace_summary::{
+    capture_schedule_name as schedule_name, capture_schedule_source_name as schedule_source_name,
+    qualification_reason_name, qualification_state_name, runtime_violation_name,
+};
 use crate::where_to_report::{self, OtherAccounts, ReportRun};
 use irlume_common::artifact::SecureArtifact;
 use irlume_common::diagnostics::{
-    format_usb_bcd, CaptureSchedule, CaptureScheduleSource, DigestToken, ExactStreamContract,
-    OperationClass, ProbeOutcome, ProbeRoleOutcome, QualificationReason, QualificationState,
-    RateShortfallEvidence, RateShortfallsByArm, RateShortfallsByRole, RuntimeViolationLabel,
+    format_usb_bcd, DigestToken, ExactStreamContract, OperationClass, ProbeOutcome,
+    ProbeRoleOutcome, RateShortfallEvidence, RateShortfallsByArm, RateShortfallsByRole,
     ShareSafeEventKind, SupportProbeResult, SupportSection, SupportSnapshot, SupportUnavailable,
     UnavailableReason,
 };
@@ -813,7 +816,7 @@ fn default_output_path() -> PathBuf {
     PathBuf::from(format!("irlume-support-{}.txt", utc_filename_timestamp()))
 }
 
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     #[expect(
         clippy::undocumented_unsafe_blocks,
         reason = "libc has no safe uid wrapper"
@@ -924,23 +927,6 @@ fn install_channel_name(value: InstallChannel) -> &'static str {
     }
 }
 
-fn schedule_name(value: CaptureSchedule) -> &'static str {
-    match value {
-        CaptureSchedule::Sequential => "sequential",
-        CaptureSchedule::Concurrent => "concurrent",
-    }
-}
-
-fn schedule_source_name(value: CaptureScheduleSource) -> &'static str {
-    match value {
-        CaptureScheduleSource::EnvironmentOverride => "environment_override",
-        CaptureScheduleSource::StoredQualification => "stored_qualification",
-        CaptureScheduleSource::SequentialDefault => "sequential_default",
-        CaptureScheduleSource::RuntimeHealth => "runtime_health",
-        CaptureScheduleSource::NoIrPair => "no_ir_pair",
-    }
-}
-
 fn probe_outcome_name(value: ProbeOutcome) -> &'static str {
     match value {
         ProbeOutcome::Captured => "captured",
@@ -1034,51 +1020,6 @@ fn stream_contract_text(value: &ExactStreamContract) -> String {
         value.interval.numerator.get(),
         value.interval.denominator.get(),
     )
-}
-
-fn qualification_state_name(value: QualificationState) -> &'static str {
-    match value {
-        QualificationState::QualifiedConcurrent => "qualified_concurrent",
-        QualificationState::MeasuredSequential => "measured_sequential",
-        QualificationState::UnqualifiedNoAuthority => "unqualified_no_authority",
-        QualificationState::UnqualifiedContextChanged => "unqualified_context_changed",
-        QualificationState::Inconclusive => "inconclusive",
-        QualificationState::Unreadable => "unreadable",
-        QualificationState::NoIrPair => "no_ir_pair",
-    }
-}
-
-fn qualification_reason_name(value: QualificationReason) -> &'static str {
-    match value {
-        QualificationReason::ConcurrentUnavailable => "concurrent_unavailable",
-        QualificationReason::DeliveredRateShortfall => "delivered_rate_shortfall",
-        QualificationReason::SignalLoss => "signal_loss",
-        QualificationReason::InvalidProvenance => "invalid_provenance",
-        QualificationReason::NoStoredAuthority => "no_stored_authority",
-        QualificationReason::ContextChanged => "context_changed",
-        QualificationReason::IncompleteRounds => "incomplete_rounds",
-        QualificationReason::DimScene => "dim_scene",
-        QualificationReason::ContractDrift => "contract_drift",
-        QualificationReason::MissingProvenance => "missing_provenance",
-        QualificationReason::StoreUnreadable => "store_unreadable",
-    }
-}
-
-fn runtime_violation_name(value: RuntimeViolationLabel) -> &'static str {
-    match value {
-        RuntimeViolationLabel::ConcurrentCaptureFailure => "concurrent_capture_failure",
-        RuntimeViolationLabel::PairOpenFailure => "pair_open_failure",
-        RuntimeViolationLabel::PairArmFailure => "pair_arm_failure",
-        RuntimeViolationLabel::PairRateEstablishmentFailure => "pair_rate_establishment_failure",
-        RuntimeViolationLabel::StreamRecovery => "stream_recovery",
-        RuntimeViolationLabel::MissingRuntimeContract => "missing_runtime_contract",
-        RuntimeViolationLabel::CameraGenerationChanged => "camera_generation_changed",
-        RuntimeViolationLabel::StreamContractMismatch => "stream_contract_mismatch",
-        RuntimeViolationLabel::DeliveredRateShortfall => "delivered_rate_shortfall",
-        RuntimeViolationLabel::ContinuityLoss => "continuity_loss",
-        RuntimeViolationLabel::ActiveIrMissing => "active_ir_missing",
-        RuntimeViolationLabel::ConfirmedSignalLoss => "confirmed_signal_loss",
-    }
 }
 
 /// Whether the daemon left other accounts' operations out of the recent
@@ -1179,9 +1120,10 @@ fn event_summary(value: &ShareSafeEventKind) -> String {
 mod tests {
     use super::*;
     use irlume_common::diagnostics::{
-        CameraRoleLabel, CaptureStatus, DigestToken, ExactFraction, ExactStreamContract, FourCc,
-        QualificationReason, QualificationState, RateShortfallEvidence, RateShortfallsByArm,
-        RateShortfallsByRole, RuntimeViolationLabel, SafeLabel, SanitizedCameraContext,
+        CameraRoleLabel, CaptureSchedule, CaptureScheduleSource, CaptureStatus, DigestToken,
+        ExactFraction, ExactStreamContract, FourCc, QualificationReason, QualificationState,
+        RateShortfallEvidence, RateShortfallsByArm, RateShortfallsByRole, RuntimeViolationLabel,
+        SafeLabel, SanitizedCameraContext,
     };
 
     /// #1460: `tpm_present` is irlumed's TPM. Only a device node or

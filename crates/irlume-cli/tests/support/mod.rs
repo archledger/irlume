@@ -156,25 +156,6 @@ pub(crate) fn isolated_mount_root_command(
     namespace_command(root, bin, args, tools, hidden, binds, Namespace::Mount)
 }
 
-/// [`isolated_root_command`] in the host's PID namespace, for a test whose
-/// command must see a process the test started outside it: a Unix socket
-/// peer's pid is reported as 0 across PID namespaces, and `/proc` shows
-/// only the namespace's own processes.
-#[allow(
-    dead_code,
-    reason = "cli_dispatch.rs shares this module and needs no host pid"
-)]
-pub(crate) fn isolated_root_command_with_host_pids(
-    root: &Path,
-    bin: &str,
-    args: &[&str],
-    tools: &[&str],
-    hidden: &[&str],
-    binds: &[(&Path, &str)],
-) -> Command {
-    namespace_command(root, bin, args, tools, hidden, binds, Namespace::HostPids)
-}
-
 /// Like [`isolated_root_command`], but preserves the invoking user's UID/GID
 /// inside the user namespace (no `--uid 0`) while still supplying private fixed
 /// `/usr/bin/<tool>` binds so non-root tests can mock fixed-prefix tools like

@@ -7,7 +7,7 @@
 //! score floors, and landmark stability can be aggregated offline and
 //! re-checked long after the session.
 //!
-//! Corpus layout (what capture-seg.sh wrote): `<root>/<segment>/rgb/*.ppm`
+//! Corpus layout (what `scripts/research/capture-stage3-segment.sh` wrote): `<root>/<segment>/rgb/*.ppm`
 //! and `<root>/<segment>/ir/*.pgm`. Every IR frame is emitted with its
 //! mean brightness; the strobe's lit/ambient split happens at aggregation,
 //! per burst, because a fixed floor mislabels bright-ambient rooms.

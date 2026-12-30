@@ -270,13 +270,7 @@ impl SplitPair {
     /// replacement unit with the same descriptor identity, plugged into the
     /// same controller port and assigned the same node path, satisfies every
     /// recorded fact and is indistinguishable (ADR-0032 §2).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "legacy key comparison tests; production uses the typed canonical pair key"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn binding_key(&self) -> String {
         // No fallback: both halves always carry a real location
         // (`CameraNode::location` is total), so there is no empty component

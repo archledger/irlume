@@ -9,7 +9,8 @@ measured this model through Google's runtime; this measures it through
 irlume's own decoder and preprocessing, which is what will actually run,
 and against a population #294 never captured: the empty scene.
 
-- **Instrument:** `examples/blaze_full_parity --floor 0.01` (the floor is
+- **Instrument (historical):** `examples/blaze_full_parity --floor 0.01`
+  (retired in `b10d1933`; last present at `2a195b87`; the floor is
   dropped so the sub-threshold distribution is visible; at the default 0.6
   every negative reads as a clean non-detection and the margin is
   invisible). Raw per-frame scores:

@@ -30,7 +30,8 @@
 //! RNG, zero new crates).
 
 use crate::align::Affine2;
-use crate::pnp::{CameraIntrinsics, Pose3D};
+use crate::pnp::{jacobi_svd, CameraIntrinsics, Pose3D};
+use crate::stats::median_f64;
 
 /// Number of curated rigid interior vertices in [`RIGID_STEREO_VERTICES`].
 pub const RIGID_STEREO_VERTEX_COUNT: usize = 246;
@@ -1510,8 +1511,6 @@ const MIN_STEREO_MATCHES: usize = 8;
 const HOMOG_IRLS_ITERS: usize = 6;
 const HUBER_C: f64 = 1.345;
 const MAD_TO_SIGMA: f64 = 1.4826;
-const JACOBI_TOL: f64 = 1e-14;
-const MAX_JACOBI_SWEEPS: usize = 40;
 const PIVOT_REL_FLOOR: f64 = 1e-12;
 const MIN_DLT_S7_OVER_S8: f64 = 2.2;
 const MAX_HESSIAN_COND: f64 = 1e7;
@@ -1692,96 +1691,6 @@ fn rodrigues_log(r: &[[f64; 3]; 3]) -> [f64; 3] {
         theta * axis[1] / n,
         theta * axis[2] / n,
     ]
-}
-
-struct JacobiSvd<const N: usize> {
-    w_cols: [[f64; N]; N],
-    sigmas: [f64; N],
-    v_cols: [[f64; N]; N],
-}
-
-/// One-sided Jacobi SVD on an `N x N` column-major matrix (`cols[col][row]`).
-fn jacobi_svd<const N: usize>(cols: &[[f64; N]; N]) -> Option<JacobiSvd<N>> {
-    let mut w = *cols;
-    let mut v = [[0.0; N]; N];
-    for (i, col) in v.iter_mut().enumerate() {
-        col[i] = 1.0;
-    }
-    for _ in 0..MAX_JACOBI_SWEEPS {
-        let mut rotated = false;
-        for p in 0..N {
-            for q in (p + 1)..N {
-                let mut alpha = 0.0;
-                let mut beta = 0.0;
-                let mut gamma = 0.0;
-                for r in 0..N {
-                    alpha += w[p][r] * w[p][r];
-                    beta += w[q][r] * w[q][r];
-                    gamma += w[p][r] * w[q][r];
-                }
-                if !alpha.is_finite() || !beta.is_finite() || !gamma.is_finite() {
-                    return None;
-                }
-                let threshold = JACOBI_TOL * (alpha * beta).sqrt();
-                if gamma.abs() <= threshold {
-                    continue;
-                }
-                rotated = true;
-                let tau = (beta - alpha) / (2.0 * gamma);
-                let hyp = tau.hypot(1.0);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + hyp)
-                } else {
-                    -1.0 / (-tau + hyp)
-                };
-                let c = 1.0 / t.hypot(1.0);
-                let s = c * t;
-                if !c.is_finite() || !s.is_finite() {
-                    return None;
-                }
-                for r in 0..N {
-                    let wp = w[p][r];
-                    let wq = w[q][r];
-                    w[p][r] = c * wp - s * wq;
-                    w[q][r] = s * wp + c * wq;
-                    let vp = v[p][r];
-                    let vq = v[q][r];
-                    v[p][r] = c * vp - s * vq;
-                    v[q][r] = s * vp + c * vq;
-                }
-            }
-        }
-        if !rotated {
-            break;
-        }
-    }
-    let mut sigmas = [0.0; N];
-    for c in 0..N {
-        let mut sum2 = 0.0;
-        for r in 0..N {
-            sum2 += w[c][r] * w[c][r];
-        }
-        let s = sum2.sqrt();
-        if !s.is_finite() {
-            return None;
-        }
-        sigmas[c] = s;
-    }
-    let mut order: [usize; N] = std::array::from_fn(|i| i);
-    order.sort_by(|&a, &b| sigmas[b].total_cmp(&sigmas[a]));
-    let mut w_sorted = [[0.0; N]; N];
-    let mut s_sorted = [0.0; N];
-    let mut v_sorted = [[0.0; N]; N];
-    for (dst, &src) in order.iter().enumerate() {
-        w_sorted[dst] = w[src];
-        s_sorted[dst] = sigmas[src];
-        v_sorted[dst] = v[src];
-    }
-    Some(JacobiSvd {
-        w_cols: w_sorted,
-        sigmas: s_sorted,
-        v_cols: v_sorted,
-    })
 }
 
 type Mat3 = [[f64; 3]; 3];
@@ -2003,22 +1912,6 @@ fn householder_qr_cols_9(rows: &mut [[f64; 9]]) -> Option<[[f64; 9]; 9]> {
         }
     }
     Some(r_cols)
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper_mid, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper_mid)
-    } else {
-        let hi = *upper_mid;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
 }
 
 fn hartley_normalize_2d_weighted(

@@ -4773,9 +4773,6 @@ mod tests {
         }
     }
 
-    /// ADR-0030 §2: the account-scoped recognition test is its own request
-    /// variant, so a daemon that predates it cannot mistake it for the
-    /// account-less `Identify`: it fails to parse (answered "bad request").
     /// ADR-0036 section 4: a request of its own, which an older daemon does
     /// not parse (it answers "bad request"), and a reply carrying the report.
     #[test]
@@ -4787,7 +4784,6 @@ mod tests {
             super::Request::TpmEndorsement
         ));
         #[derive(serde::Deserialize)]
-        #[allow(dead_code)]
         enum OldRequest {
             TpmReadiness,
         }
@@ -4838,6 +4834,9 @@ mod tests {
         }
     }
 
+    /// ADR-0030 §2: the account-scoped recognition test is its own request
+    /// variant, so a daemon that predates it cannot mistake it for the
+    /// account-less `Identify`: it fails to parse (answered "bad request").
     #[test]
     fn identify_for_names_its_account_and_is_unknown_to_an_older_daemon() {
         let wire = serde_json::to_string(&super::Request::IdentifyFor {

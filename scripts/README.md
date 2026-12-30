@@ -12,13 +12,13 @@ pages, so it must never move.
 |---|---|
 | `install.sh` | The one-step installer users run via a published `curl` URL. Detects the distro, installs from Copr, the PPA, the AUR or a checksum-verified `.deb`, and wires nothing into PAM. |
 | `test-install-script.sh` | Tests the channel `install.sh` chooses on Ubuntu, Debian and a derivative, and what it prints and its exit status: a success on Ubuntu and Debian, failures there and on Fedora and Arch, the verification failures, where to report a problem, a daemon that is not active, and what a run leaves in its temporary directory. Stand-ins on `PATH`: no network and no root. |
-| `install-host.sh` | Installs a locally built checkout onto this host: binaries and the systemd unit only. For developers, not users. |
-| `fetch-models.sh` | Fetches the ONNX weights from the `models-v2` release and verifies each sha256. Replaces `git lfs pull`; every packaging lane calls it before building. |
+| `install-host.sh` | Installs a locally built checkout onto this host: binaries, models, systemd service and socket units, tmpfiles, polkit, desktop integration, camera profiles, conditional AppArmor policy, LightDM integration, and the retry-reset PAM service if missing, then enables or restarts services. Does not enable face auth on existing login PAM stacks. For developers, not users. |
+| `fetch-models.sh` | Fetches the ONNX weights from the `models-v2` release and verifies each sha256. Replaces `git lfs pull` for local checkouts and Debian/PPA builds (Arch `PKGBUILD` and `nix/package.nix` fetch weights independently). |
 | `build-ppa-source.sh` | Builds the Ubuntu PPA **source** package. Launchpad's builders have no network, so the orig tarball carries vendored crates and the bundled runtime. |
 | `verify-ppa-publish.py` | Waits until a PPA upload is actually installable. `dput` saying "Successfully uploaded" only means Launchpad accepted it; build and publication happen after, and fail silently. |
 | `build-tflite-runtime.sh` | Builds the bundled TFLite C runtime from a pinned TensorFlow tag (`--check-floors <library>` runs the fail-closed symbol-floor gate standalone). Google publishes no stable Linux C-API artifact. |
 | `update-tpm-ek-anchors.py` | Refreshes the TPM vendor CA certificates irlume ships for the `tpm-endorsement` check (ADR-0036) from the vendors' own HTTPS PKI pages, verifies every intermediate chains to a listed root, and rewrites `crates/irlume-core/tpm-ek-anchors/` and the generated `shipped.rs`, keeping (as retained) any certificate its URL stops serving; `--check` verifies offline. Run before each release; CI runs `--check` and `test-update-tpm-ek-anchors.py`. |
-| `build-tflite-runtime-container.sh` | Runs the above inside `ubuntu:22.04`, the oldest system the universal `.deb` advertises, so the glibc and libstdc++ floors hold. |
+| `build-tflite-runtime-container.sh` | Runs `build-tflite-runtime.sh` inside `ubuntu:22.04`, the oldest system the universal `.deb` advertises, so the glibc and libstdc++ floors hold. |
 | `build-ort-runtime.sh` | Builds the bundled ONNX Runtime for Linux x64 from the unmodified upstream source at a pinned tag and commit, with upstream's own flags and `--no_telemetry`, and puts the gate on the packed archive before it is done. Its output is not claimed to be bit-reproducible; the recipe, the published digest and the gate on the published file are the trust chain (ADR-0044). |
 | `build-ort-runtime-container.sh` | Runs the above inside `ubuntu:22.04` pinned by digest, as an ordinary user. The wrapper downloads nothing and mounts the model weights, which must already be there; the build inside needs the network. `ort-runtime-smoke.c` beside it loads the archive's runtime by its path, as irlume does and after the telemetry switch is set, and runs one inference through API level 24; a library that gives no API table or version is refused. The build runs it on its own archive. |
 
@@ -51,11 +51,15 @@ Run by a maintainer against a specific box, usually while chasing a report.
 | `login-transaction-container-test.sh` | Exercises `login apply` / `verify` / `rollback` against a throwaway PAM tree in a container. |
 | `tpm-pcr-race-swtpm.sh` | Reproduces `TPM2_RC_PCR_CHANGED` in a software TPM and proves the retry rescues it. |
 | `timing-report.py` | Summarises camera capture timings from daemon debug logs. |
-| `deploy-keyring-unlock.sh` | Stages a rebuilt daemon, PAM module and CLI onto a test box, with the SELinux policy the greeter needs. |
+| `deploy-keyring-unlock.sh` | Stages a rebuilt daemon, PAM module and CLI onto a test box, loads the SELinux policy the greeter needs, edits the `plasmalogin` greeter and KDE lock-screen PAM stacks (`--revert` restores them), and restarts the daemon. |
 
-## `hardware/`: manual procedures that need a real camera
+## `hardware/`: attended hardware procedures and companion tests
 
-Run by hand on a machine with the hardware. Nothing automated calls them.
+Most scripts here are manual procedures run by hand on a machine with real
+camera hardware. CI runs `test-run-slice4-hardware.py` and
+`test-validate-slice4-hardware.py` against local fixtures, and
+`wait-camera-ready-test.sh` is a standalone local regression test that needs
+no hardware.
 
 | Script | What it does |
 |---|---|
@@ -71,6 +75,8 @@ Run by hand on a machine with the hardware. Nothing automated calls them.
 | `emitter-override-per-stream-test.sh` | Does an `IRLUME_IR_EMITTER` override reach the camera on every stream, or only the first after a daemon start? (#168) |
 | `emitter-selfclear-test.sh` | Does a control set once before streaming stay set for a whole capture window? (#168) |
 | `emitter-stream-record-hardware-test.sh` | The per-stream emitter record, on real hardware. |
+| `wait-camera-ready-test.sh` | Standalone local regression test for `wait-camera-ready.sh` (sourced by `emitter-stream-record-hardware-test.sh`) using a fake CLI and socket, no hardware needed. |
+| `test-run-slice4-hardware.py`, `test-validate-slice4-hardware.py` | Local fixture tests for the Slice 4 hardware runner and validator; CI executes both in `ci.yml`. |
 
 ## `research/`: the instruments behind the published numbers
 

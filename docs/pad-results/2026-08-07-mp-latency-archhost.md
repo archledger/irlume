@@ -7,7 +7,8 @@ one run is not a latency claim: the 2026-08-06 measurements saw ort move
 36% between runs on this machine.
 
 Input frame: `zenbook/frontal/rgb/rgb00.ppm` from the stage-3 corpus.
-Models pinned by the harness (`mp_latency_bench`).
+Models pinned by the historical harness (`mp_latency_bench`, retired in
+`b10d1933`; last present at `2a195b87`).
 
 What the runs show, run 2 and 3 agreeing within 2% on every row (run 1's
 detection rows carry cold-cache noise):

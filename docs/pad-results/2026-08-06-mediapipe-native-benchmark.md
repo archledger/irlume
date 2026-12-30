@@ -33,7 +33,8 @@ needs, so they were not benchmarked.
 
 ## Short-range BlazeFace: the shipped conversion is faithful
 
-Harness: `crates/irlume-auth/examples/blaze_short_parity.rs`. Both models run
+Harness (historical, retired in `b10d1933`; last present at `2a195b87`):
+`crates/irlume-auth/examples/blaze_short_parity.rs`. Both models run
 in one process on the identical input tensor (`blaze_letterbox_input`, the
 production preprocessing) through the identical decode
 (`decode_short_range_best`, the production decode), so the only difference
@@ -94,7 +95,8 @@ An earlier revision of this doc claimed the shipped ONNX mesh lacks them;
 that was wrong: the shipped `face_landmark.onnx` is the landmarker-generation
 conversion and emits all 478 points (measured on a corpus frame), so it can
 feed this model today. Iris parity, which the original #306 run skipped, is
-now measured too: the extended mesh_parity gate compares all 478 points and
+now measured too: the extended historical `mesh_parity` gate (retired in
+`b10d1933`; last present at `2a195b87`) compares all 478 points and
 the iris-only worst NME is 1.249e-6, as faithful as the body (addendum in
 2026-08-06-mesh-parity.md).
 
@@ -193,8 +195,8 @@ revision claimed otherwise), and the parity gate now covers all 478 points.
 Packaging cost:
 `face_landmarks_detector.tflite` (2.5MB) joins the model set on every lane,
 and the mesh loader grows a TFLite path behind the same pin discipline.
-Recommendation: do it as its own PR with the mesh_parity gate as the
-acceptance test.
+Recommendation: do it as its own PR with the historical `mesh_parity` gate
+(retired in `b10d1933`; last present at `2a195b87`) as the acceptance test.
 
 **Short-range Blaze runtime: no move needed.** The conversion is proven
 faithful to 2e-6, so the ONNX copy is not a correctness risk. If the
@@ -216,7 +218,8 @@ exists it is not a candidate for wiring.
   disagree on the short-range ordering, so a third machine would not be
   redundant.
 - Open/closed blendshape separation (no closed-eye frames in the corpus).
-- Multi-thread determinism is now answered for the mesh: mesh_parity at
+- Multi-thread determinism is now answered for the mesh: the historical
+  `mesh_parity` harness (retired in `b10d1933`; last present at `2a195b87`) at
   the production thread count (2) reproduces the 1-thread CSV
   byte-identically on this machine. The other tflite models' recorded
   parity runs remain single-threaded.

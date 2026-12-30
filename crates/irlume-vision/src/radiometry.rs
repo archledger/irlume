@@ -15,6 +15,7 @@
 //! `DetrendedMultiCycle` kernels.
 
 use crate::align::{Affine2, FaceCentroids3};
+use crate::stats::median_f64;
 
 /// Default maximum allowed bracket span in microseconds (matches
 /// `irlume_camera::MAX_AMBIENT_BRACKET_SPAN_US`).
@@ -2279,22 +2280,6 @@ fn interpolate_affine(a: &Affine2, b: &Affine2, alpha: f64) -> Affine2 {
         *dst = (oma * f64::from(ma) + alpha * f64::from(mb)) as f32;
     }
     Affine2 { m }
-}
-
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() || vals.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let len = vals.len();
-    let mid = len / 2;
-    let (_, upper_mid, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
-    if len % 2 == 1 {
-        Some(*upper_mid)
-    } else {
-        let hi = *upper_mid;
-        let lo = vals[..mid].iter().copied().max_by(f64::total_cmp)?;
-        Some(0.5 * (lo + hi))
-    }
 }
 
 #[inline]

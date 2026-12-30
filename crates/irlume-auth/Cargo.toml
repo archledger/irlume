@@ -45,15 +45,3 @@ irlume-core = { workspace = true, features = ["test-support"] }
 [lints]
 workspace = true
 
-[[example]]
-name = "calib_ablation"
-
-[[example]]
-name = "q15_parity_audit"
-
-[[example]]
-name = "norm_quality_audit"
-
-[[example]]
-name = "pitch_anchor_ablation"
-

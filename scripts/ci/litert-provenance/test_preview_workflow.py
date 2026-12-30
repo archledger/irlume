@@ -1,6 +1,5 @@
 """Keep the manually registered preview workflow within its reviewed scope."""
 import errno
-import fcntl
 import hashlib
 import os
 from pathlib import Path

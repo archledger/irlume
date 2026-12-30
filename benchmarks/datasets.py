@@ -6,6 +6,7 @@ extracted, then deleted unless --keep-archives.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -358,3 +359,29 @@ def get_dataset(name: str) -> DatasetSpec:
 
 def list_datasets() -> tuple[str, ...]:
     return tuple(sorted(_DATASETS))
+
+
+def lit_frames(d: Path) -> list[Path]:
+    mf = d / "means.txt"
+    if not mf.exists():
+        return []
+    means = {}
+    for line in mf.read_text().splitlines():
+        p = line.split()
+        if len(p) >= 2:
+            means[p[0]] = float(p[1])
+    if not means:
+        return []
+    mid = (max(means.values()) + min(means.values())) / 2
+    return [d / f"frame{i}.pgm" for i, m in sorted(means.items()) if m >= mid]
+
+
+def load_cbsr_gt(cbsr_root: Path) -> dict[str, tuple[tuple[float, float], tuple[float, float]]]:
+    gt = {}
+    for split in ("gallery", "probe"):
+        for line in (cbsr_root / f"{split}-groundtruth.txt").read_text().split():
+            name, lx, ly, rx, ry = line.strip().split(",")
+            p1, p2 = (float(lx), float(ly)), (float(rx), float(ry))
+            le, re = sorted((p1, p2))
+            gt[name] = (le, re)
+    return gt

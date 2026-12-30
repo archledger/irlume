@@ -6,7 +6,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the event adapter and frame/session consumers land next"
+        reason = "inventory, lifecycle, and supervisor tests consume fixture accessors and event helpers"
     )
 )]
 

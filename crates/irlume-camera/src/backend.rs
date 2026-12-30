@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::connected::{ConnectedPairs, ResolvedConnectedPairs};
+#[cfg(test)]
 use crate::contracts::CameraDescriptor;
 use crate::inventory::{
     CameraInventory, CameraInventoryError, CameraInventoryEvent, CameraObservation,
@@ -67,8 +68,9 @@ trait CameraBackend: Send + Sync + 'static {
 
 /// Process component that owns camera backend instances and routes operations.
 ///
-/// Inventory mutation is isolated from capture routing. Leases and hotplug event
-/// subscription remain later slices and therefore cannot alter behavior here.
+/// Inventory mutation is isolated from capture routing. Operation leases are
+/// acquired through [`Self::acquire_operation`] and the hotplug lifecycle
+/// monitor starts in [`default_camera_supervisor`].
 /// Scan, discovery and pairing answers it routes are also kept against the
 /// inventory generation they ran under, for the camera-free pairing view
 /// (ADR-0029 §1).
@@ -220,13 +222,7 @@ impl CameraSupervisor {
             .retire_topologies(topologies))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "later frame and session slices validate descriptors"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn validate_descriptor(
         &self,
         descriptor: &CameraDescriptor,

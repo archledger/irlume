@@ -3,9 +3,9 @@
 Convention: scale the longer side to `target`, center the short side with
 zero padding on a square canvas. `letterbox_params` returns
 (scale_x, scale_y, pad_x, pad_y) and `restore_boxes` undoes both scale and
-padding, clipping to the original frame bounds. `letterbox_image` is the
-only consumer of cv2/numpy; the math helpers stay dependency free so the
-letterbox unit tests run without OpenCV installed.
+padding, clipping to the original frame bounds. `letterbox_image` and
+`best_face` are the only consumers of cv2/numpy; the math helpers stay
+dependency free so the letterbox unit tests run without OpenCV installed.
 """
 
 
@@ -52,3 +52,21 @@ def restore_boxes(
         y2 = min(max(y2, 0.0), max_y)
         out.append([x1, y1, x2, y2])
     return out
+
+
+def best_face(det, img: "np.ndarray", target: int = 640) -> list[float] | None:
+    """Run YuNet at a square letterbox target and return the highest-scoring
+    detection's [x1, y1, x2, y2] in original pixels, or None."""
+    import numpy as np
+
+    canvas, params = letterbox_image(img, target)
+    _, faces = det.detect(canvas)
+    if faces is None or len(faces) == 0:
+        return None
+    h, w = img.shape[:2]
+    best_idx = int(np.argmax(faces[:, 14]))
+    f = faces[best_idx]
+    return restore_boxes(
+        [[float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])]],
+        params, w, h,
+    )[0]

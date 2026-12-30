@@ -338,11 +338,18 @@ impl App {
             let msg = if self.profiles_load.is_some() {
                 "\nLoading profiles…".to_string()
             } else if let Some(err) = &self.enroll_error {
-                // The load FAILED (daemon up, enrollment unreadable). The [e]
-                // prompt here invited overwriting an enrollment that exists;
-                // Repair carries the recovery guidance.
+                // Confirmed store/enrollment error. The [e] prompt here invited
+                // overwriting an enrollment that exists; Repair carries the
+                // recovery guidance.
                 format!(
                     "\nProfile list unreadable: {err}\n\nDo not re-enroll over it; see Diagnostics first."
+                )
+            } else if let Some(failure) = self.enroll_query_failure {
+                // Non-store refusal (authorization, starting, busy, unsupported):
+                // never imply store corruption, backup restore, or a stopped daemon (`R2-PARITY-004`).
+                format!(
+                    "\nProfile list unavailable: {}.\n\nRefresh this page or open Diagnostics to inspect access and daemon state.",
+                    crate::doctor::enrollment_unknown_detail(failure)
                 )
             } else if !self.profiles_loaded {
                 // Never answered (daemon unreachable): the enrollment may
@@ -384,15 +391,25 @@ impl App {
             );
             return;
         }
-        let face_buttons = vec![
-            widgets::ActionButton::primary("e", "Enroll Face"),
-            widgets::ActionButton::secondary("a", "Improve"),
-            widgets::ActionButton::secondary("R", "Refresh Scans"),
-            widgets::ActionButton::secondary("n", "Rename"),
-            widgets::ActionButton::secondary("t", "Test Auth"),
-            widgets::ActionButton::secondary("i", "Test RGB"),
-            widgets::ActionButton::destructive("d", "Delete"),
-        ];
+        let camera_observed_absent = !self.caps.rgb
+            && !self.reported_caps.rgb
+            && (self.probes_landed || self.health.is_some());
+        let face_buttons = if camera_observed_absent {
+            vec![
+                widgets::ActionButton::secondary("n", "Rename"),
+                widgets::ActionButton::destructive("d", "Delete"),
+            ]
+        } else {
+            vec![
+                widgets::ActionButton::primary("e", "Enroll Face"),
+                widgets::ActionButton::secondary("a", "Improve"),
+                widgets::ActionButton::secondary("R", "Refresh Scans"),
+                widgets::ActionButton::secondary("n", "Rename"),
+                widgets::ActionButton::secondary("t", "Test Auth"),
+                widgets::ActionButton::secondary("i", "Test RGB"),
+                widgets::ActionButton::destructive("d", "Delete"),
+            ]
+        };
         let action_h = u16::try_from(widgets::measure_action_bar_rows(
             &face_buttons,
             area.width,
@@ -763,7 +780,9 @@ impl App {
                     state.push_str(", selected");
                 }
                 if group.stale {
-                    state.push_str(", stale: re-add it");
+                    state.push_str(
+                        ", stale: remove ([d] or profiles remove-camera --group ID), then re-add",
+                    );
                 }
                 facts.push(state);
                 // A stale group cannot authenticate until it is added again
@@ -1042,7 +1061,7 @@ impl App {
                         },
                         if group.selected { ", selected" } else { "" },
                         if group.stale {
-                            ", stale (re-add required)"
+                            ", stale (remove stale group first, then re-add)"
                         } else {
                             ""
                         }
@@ -1055,6 +1074,13 @@ impl App {
                         theme.muted_style()
                     },
                 });
+                if group.stale {
+                    items.push(InspectorItem::Kv {
+                        label: "next step".into(),
+                        value: "Remove all retained stale groups ([d] here or `irlume profiles remove-camera --group <ID>`) before adding a secondary camera again.".into(),
+                        value_style: Style::new().fg(theme.warn),
+                    });
+                }
                 items.push(InspectorItem::Kv {
                     label: "generation".into(),
                     value: format!("{}", group.generation),

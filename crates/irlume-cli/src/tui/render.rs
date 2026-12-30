@@ -294,6 +294,7 @@ impl App {
         }
         if let Some(action) = matches.get(clamped_sel) {
             let desc_area = rows[2];
+            self.more_actions_desc_rect.set(desc_area);
             if desc_area.height > 0 && desc_area.width > 0 {
                 let raw_para = Paragraph::new(action.description).wrap(Wrap { trim: true });
                 let raw_lines = u16::try_from(raw_para.line_count(desc_area.width))
@@ -352,6 +353,10 @@ impl App {
                     f.render_widget(raw_para.scroll((dscroll, 0)), desc_area);
                 }
             }
+        } else {
+            self.more_actions_desc_rect.set(Rect::default());
+            self.more_actions_desc_max.set(0);
+            self.more_actions_desc_scroll.set(0);
         }
     }
 
@@ -642,10 +647,14 @@ impl App {
                         _ => false,
                     };
                     let what = self.webcam_setup_copy(face_setup, what);
+                    let body = match self.confirm_target_scope_line(act) {
+                        Some(scope) if !what.contains(&scope) => format!("{scope}\n\n{what}"),
+                        _ => what.into_owned(),
+                    };
                     self.modal(
                         f,
                         "Confirm",
-                        &what,
+                        &body,
                         &[
                             ("[Esc] Cancel", KeyCode::Esc),
                             (&format!("[y] {verb}"), KeyCode::Char('y')),
@@ -723,6 +732,100 @@ impl App {
             TopLayer::LogsDrawer => self.draw_logs_drawer(f),
             TopLayer::AuthTestSheet => self.draw_auth_test_sheet(f),
             TopLayer::ActivityHistory => {}
+        }
+    }
+
+    /// Compact affected-target scope line shown inside confirmation modal bodies
+    /// (`R2-TUI-UX-001`): names the configured pair, proposed pair, full account,
+    /// or `This computer` without secrets, raw `/dev/video*` paths, or scores.
+    pub(super) fn confirm_target_scope_line(&self, act: &ConfirmAct) -> Option<String> {
+        let pair_name_for = |rgb: &str, ir: &str| -> String {
+            self.pairs
+                .iter()
+                .find(|p| p.rgb == rgb && p.ir == ir)
+                .map(Self::camera_pair_safe_scope_name)
+                .unwrap_or_else(|| "selected camera pair".into())
+        };
+        match act {
+            ConfirmAct::Quit => None,
+            ConfirmAct::CameraQualification
+            | ConfirmAct::CameraDiagnostics
+            | ConfirmAct::InspectV4l2 => Some(self.configured_pair_scope_label()),
+            ConfirmAct::ImproveProfile { .. }
+            | ConfirmAct::TestRecognition
+            | ConfirmAct::AuthTest => Some(format!("Account: {}", printable(&self.user))),
+            ConfirmAct::SupportReport => Some("Target: This computer (read-only report)".into()),
+            ConfirmAct::Daemon(req) => match req {
+                Request::DeleteProfile { user, .. }
+                | Request::DeleteScan { user, .. }
+                | Request::RemoveCameraGroup { user, .. }
+                | Request::RefreshScan { user, .. }
+                | Request::RecoveryForget { user, .. } => {
+                    Some(format!("Account: {}", printable(user)))
+                }
+                _ => Some("Target: This computer".into()),
+            },
+            ConfirmAct::Sus(sus) => match sus {
+                Suspend::CameraTune | Suspend::IrSetup => Some(self.configured_pair_scope_label()),
+                Suspend::SetCameras(rgb, ir, _) => Some(format!(
+                    "Target: This computer | Proposed pair: {}",
+                    pair_name_for(rgb, ir)
+                )),
+                Suspend::EnrollAddCamera { choice, profile } => Some(match profile {
+                    Some(name) => format!(
+                        "Account: {} | Profile: {} | Proposed pair: {}",
+                        printable(&self.user),
+                        printable(name),
+                        pair_name_for(&choice.rgb, &choice.ir)
+                    ),
+                    None => format!(
+                        "Account: {} | Proposed pair: {}",
+                        printable(&self.user),
+                        pair_name_for(&choice.rgb, &choice.ir)
+                    ),
+                }),
+                Suspend::FingerprintAdd
+                | Suspend::FingerprintVerify
+                | Suspend::FingerprintReset
+                | Suspend::Diag => Some(format!("Account: {}", printable(&self.user))),
+                Suspend::DoctorAsRoot => Some(format!(
+                    "Target: This computer | Account: {}",
+                    printable(&self.user)
+                )),
+                Suspend::MoreAction(inv) => {
+                    if inv.action.per_user {
+                        Some(format!("Account: {}", printable(&self.user)))
+                    } else {
+                        Some("Target: This computer".into())
+                    }
+                }
+                Suspend::TraceRecord
+                | Suspend::LoginStatus
+                | Suspend::LoginEnable
+                | Suspend::RestartDaemon
+                | Suspend::RestartDaemonOnly
+                | Suspend::RestartFprintd
+                | Suspend::SelinuxLoad
+                | Suspend::Logs
+                | Suspend::Uninstall
+                | Suspend::BitwardenSetup
+                | Suspend::LoginEnableSudo
+                | Suspend::LoginEnablePolkit
+                | Suspend::LoginDisable
+                | Suspend::LoginReconcile
+                | Suspend::LogsDebug(_)
+                | Suspend::FingerprintEnable
+                | Suspend::FingerprintDisable
+                | Suspend::Update
+                | Suspend::PcrlockMakePolicy
+                | Suspend::Biopolicy(_)
+                | Suspend::PrivilegedConsent(_)
+                | Suspend::FaceSensorPolicy(_)
+                | Suspend::BackendSwitch(_)
+                | Suspend::SelfTestLiveness
+                | Suspend::ConfigSet { .. }
+                | Suspend::ConfigReset { .. } => Some("Target: This computer".into()),
+            },
         }
     }
 
@@ -1048,7 +1151,7 @@ impl App {
         self.enroll.is_none()
             && self.enrollment_result.is_none()
             && self.screen == SC_WELCOME
-            && self.caps.rgb
+            && self.face_method_active()
             && self.enrolled_known() == Some(false)
     }
 
@@ -1588,7 +1691,7 @@ impl App {
         use views::overview::OverviewReadiness as R;
         match self.overview_readiness() {
             R::Reconnecting => " ◐ Reconnecting to irlumed… ".to_string(),
-            R::CaptureBlocked | R::DaemonDown | R::FailedChecks => {
+            R::CaptureBlocked | R::DaemonAccessDenied | R::DaemonDown | R::FailedChecks => {
                 " ✕ Needs attention ".to_string()
             }
             R::Warnings(warns) => {
@@ -1598,7 +1701,8 @@ impl App {
             R::NeedsEnroll | R::NeedsLoginWiring | R::CameraUnconfirmed => {
                 " ◐ Finish setup ".to_string()
             }
-            R::LiveTransition
+            R::DaemonStarting
+            | R::LiveTransition
             | R::LiveUnavailable
             | R::CheckingLogin
             | R::CheckingObservations
@@ -2375,19 +2479,34 @@ impl App {
                 .style(th().muted_style()),
             context,
         );
+        let retention = self.activity.retention();
         let status = if let Some(op) = &self.op {
             format!("In progress: {} (history does not cancel it)", op.label)
         } else if self.enroll.is_some() {
             "Enrollment in progress (history does not cancel it)".to_string()
         } else if self.activity.following() {
-            "Following newest · ↑/PgUp to read earlier".to_string()
+            let full = format!("{retention} · Following newest · ↑/PgUp to read earlier");
+            if Line::raw(&full).width() <= usize::from(state.width) {
+                "Following newest · ↑/PgUp to read earlier".to_string()
+            } else {
+                "Following · ↑/PgUp scroll".to_string()
+            }
         } else {
-            "Reading history · End to follow newest".to_string()
+            let full = format!("{retention} · Reading history · End to follow newest");
+            if Line::raw(&full).width() <= usize::from(state.width) {
+                "Reading history · End to follow newest".to_string()
+            } else {
+                "Paused · End newest".to_string()
+            }
         };
+        let state_w = usize::from(state.width);
         f.render_widget(
             Paragraph::new(vec![
-                Line::raw(format!("{} · {status}", self.activity.retention())),
-                Line::raw(format!("{} · F4 details", self.live_summary())),
+                clip_line(Line::raw(format!("{retention} · {status}")), state_w),
+                clip_line(
+                    Line::raw(format!("{} · F4 details", self.live_summary())),
+                    state_w,
+                ),
             ]),
             state,
         );
@@ -3291,6 +3410,13 @@ pub(super) fn sanitize_linux_console_buffer(f: &mut Frame) {
         for x in area.left()..area.right() {
             let cell = &mut buf[(x, y)];
             cell.modifier.remove(Modifier::DIM);
+            // On bare Linux VGA consoles (`TERM=linux`), combining BOLD with
+            // REVERSED (`SGR 1;7`) renders VGA bright-black `#555555` over
+            // `#AAAAAA` (3.21:1). Normal-intensity REVERSED renders `#000000`
+            // over `#AAAAAA` (9.04:1), exceeding WCAG AA 4.5:1.
+            if cell.modifier.contains(Modifier::REVERSED) {
+                cell.modifier.remove(Modifier::BOLD);
+            }
             if !keep_no_color {
                 match cell.fg {
                     Color::DarkGray => {

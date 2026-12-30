@@ -575,19 +575,21 @@ impl App {
         let needs_restore = self
             .recovery
             .is_some_and(|r| r.encrypted && !r.key_present && r.recovery_set);
-        let buttons = vec![
-            if needs_restore {
+        let setup_blocked = self.recovery_setup_blocker().is_some();
+        let mut buttons = Vec::new();
+        if !setup_blocked {
+            buttons.push(if needs_restore {
                 widgets::ActionButton::secondary("s", "Set Passphrase")
             } else {
                 widgets::ActionButton::primary("s", "Set Passphrase")
-            },
-            if needs_restore {
-                widgets::ActionButton::primary("t", "Restore")
-            } else {
-                widgets::ActionButton::secondary("t", "Restore")
-            },
-            widgets::ActionButton::destructive("f", "Forget"),
-        ];
+            });
+        }
+        buttons.push(if needs_restore {
+            widgets::ActionButton::primary("t", "Restore")
+        } else {
+            widgets::ActionButton::secondary("t", "Restore")
+        });
+        buttons.push(widgets::ActionButton::destructive("f", "Forget"));
         let bar_w = if wide && body_area.width > 8 {
             body_area.width.saturating_sub(2)
         } else {
@@ -685,9 +687,10 @@ impl App {
         }
 
         let theme = th();
-        let tpm = self.probes.tpm_present;
-        let machine_usable = self.source_usable(Source::Machine);
-        let pipe_tone = if !machine_usable || self.keyring_armed.is_none() {
+        let tpm_state = self.tpm_presence();
+        let tpm = tpm_state.is_present();
+        let tpm_known = tpm_state != TpmPresence::Unknown;
+        let pipe_tone = if !tpm_known || self.keyring_armed.is_none() {
             widgets::CardTone::Neutral
         } else if !tpm {
             widgets::CardTone::Err
@@ -724,7 +727,7 @@ impl App {
                 .into_iter()
                 .find(|t| p.contains(t))
         });
-        let (n2_txt, n2_style) = if !machine_usable {
+        let (n2_txt, n2_style) = if !tpm_known {
             ("◐ TPM Checking".to_string(), Style::new().fg(theme.warn))
         } else if !tpm {
             (
@@ -912,8 +915,8 @@ impl App {
                 Span::styled("not armed; tier decided at arm time", theme.muted_style())
             }
         };
-        let tpm_val = if !machine_usable {
-            Span::styled(
+        let tpm_val = match tpm_state {
+            TpmPresence::Unknown => Span::styled(
                 if self
                     .freshness
                     .observation(Source::Machine)
@@ -926,11 +929,12 @@ impl App {
                     "◐ unknown (system checks pending)"
                 },
                 Style::new().fg(theme.warn),
-            )
-        } else if tpm {
-            Span::styled("● present", Style::new().fg(theme.ok))
-        } else {
-            Span::styled("✕ none", Style::new().fg(theme.err))
+            ),
+            TpmPresence::DaemonConfigured => {
+                Span::styled("● present (daemon-configured)", Style::new().fg(theme.ok))
+            }
+            TpmPresence::NodeObserved => Span::styled("● present", Style::new().fg(theme.ok)),
+            TpmPresence::Absent => Span::styled("✕ none", Style::new().fg(theme.err)),
         };
         lines.push(state_row("TPM", 10, tpm_val));
         lines.push(state_row("binding", 10, binding));
@@ -960,18 +964,28 @@ impl App {
                 WalletAuthTrigger::Unknown => {}
             }
             if armed {
-                if tier2 {
-                    lines.push(Line::from(Span::styled(
-                        "  Tier 2 seal survives kernel updates; refreshing the pcrlock policy updates boot measurements without re-arming. Resealing re-binds to the current PCRs.",
-                        theme.muted_style(),
-                    )));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        "  ⚠ A firmware/dbx update can move bound PCRs; resealing re-binds to the current PCRs with the same password.",
-                        Style::new().fg(theme.warn),
-                    )));
+                use irlume_common::KeyringSecretKind as K;
+                match (tier2, self.keyring_kind) {
+                    (_, Some(K::GnomeKeyringToken)) => {
+                        lines.push(Line::from(Span::styled(
+                            "  GNOME keyring token: resealing re-binds password or KDE wallet seals only, not a GNOME token. If PCRs drift, sign in once with your typed password on a wired login screen (keeping the existing envelope) and re-check PCRs.",
+                            Style::new().fg(theme.warn),
+                        )));
+                    }
+                    (true, _) => {
+                        lines.push(Line::from(Span::styled(
+                            "  Tier 2 seal survives kernel updates; refreshing the pcrlock policy updates boot measurements without re-arming. Resealing re-binds to the current PCRs.",
+                            theme.muted_style(),
+                        )));
+                    }
+                    (false, _) => {
+                        lines.push(Line::from(Span::styled(
+                            "  ⚠ A firmware/dbx update can move bound PCRs; resealing re-binds to the current PCRs with the same secret.",
+                            Style::new().fg(theme.warn),
+                        )));
+                    }
                 }
-                if self.keyring_kind == Some(irlume_common::KeyringSecretKind::LoginPassword) {
+                if self.keyring_kind == Some(K::LoginPassword) {
                     lines.push(Line::from(Span::styled(
                         "  Re-arm after a login password change so the new password is sealed.",
                         theme.muted_style(),
@@ -1211,30 +1225,43 @@ impl App {
                 let mut items = Vec::new();
                 match check {
                     Some(c) => {
-                        let (details, actions, manual) =
-                            repair_details(c, fail, !self.repair_expanded);
+                        let rechecking = self.is_repair_rechecking(&c.label);
                         items.push(InspectorItem::Section(c.label.clone()));
-                        for (row_idx, line) in details.into_iter().enumerate() {
-                            let action = actions
-                                .iter()
-                                .find(|(r, _)| *r == row_idx)
-                                .map(|(_, key)| *key);
-                            let required = manual == Some(row_idx);
+                        if rechecking {
                             items.push(InspectorItem::Text {
-                                line,
+                                line: Line::from(Span::styled(
+                                    "  ◐ Checking again… waiting for fresh post-repair observations.",
+                                    Style::new().fg(theme.warn),
+                                )),
                                 indent: 2,
-                                action,
-                                required,
+                                action: None,
+                                required: false,
                             });
-                        }
-                        if diagnostic_copy_command(c, &self.user).is_some() {
-                            items.push(InspectorItem::Blank);
-                            items.push(InspectorItem::Button {
-                                key: "y",
-                                label: "Copy Command".into(),
-                                variant: ButtonVariant::Secondary,
-                                click: Click::Key(KeyCode::Char('y')),
-                            });
+                        } else {
+                            let (details, actions, manual) =
+                                repair_details(c, fail, !self.repair_expanded);
+                            for (row_idx, line) in details.into_iter().enumerate() {
+                                let action = actions
+                                    .iter()
+                                    .find(|(r, _)| *r == row_idx)
+                                    .map(|(_, key)| *key);
+                                let required = manual == Some(row_idx);
+                                items.push(InspectorItem::Text {
+                                    line,
+                                    indent: 2,
+                                    action,
+                                    required,
+                                });
+                            }
+                            if diagnostic_copy_command(c, &self.user).is_some() {
+                                items.push(InspectorItem::Blank);
+                                items.push(InspectorItem::Button {
+                                    key: "y",
+                                    label: "Copy Command".into(),
+                                    variant: ButtonVariant::Secondary,
+                                    click: Click::Key(KeyCode::Char('y')),
+                                });
+                            }
                         }
                     }
                     None => {
@@ -1385,7 +1412,20 @@ impl App {
             let start = lines.len();
             let is_selected = selected == Some(i);
             let open = is_selected && self.repair_expanded;
-            let (row_line, fix_cols) = repair_row_with_fix_cols(c, width, open, is_selected);
+            let rechecking = self.is_repair_rechecking(&c.label);
+            let display_check;
+            let shown = if rechecking {
+                display_check = Check {
+                    label: c.label.clone(),
+                    sev: Sev::Unknown,
+                    detail: "Checking again… waiting for fresh observations".into(),
+                    fix: Fix::None,
+                };
+                &display_check
+            } else {
+                c
+            };
+            let (row_line, fix_cols) = repair_row_with_fix_cols(shown, width, open, is_selected);
             if let Some(cols) = fix_cols {
                 targets.push(PageTarget {
                     line: start,
@@ -1400,7 +1440,7 @@ impl App {
                 // The diagnosis under the row is explanatory text and never
                 // acts; only the fix's action row does.
                 let offset = lines.len();
-                let (details, actions, _) = repair_details(c, fail, true);
+                let (details, actions, _) = repair_details(shown, fail, true);
                 lines.extend(details);
                 targets.extend(
                     actions
@@ -1428,12 +1468,12 @@ impl App {
         } else {
             ("○", "n/a", th().warn)
         };
-        let (tpm_text, tpm_style) = if !self.probes_landed {
-            ("◐ TPM unknown", Style::new().fg(th().warn))
-        } else if self.probes.tpm_present {
-            ("● TPM", Style::new().fg(th().ok))
-        } else {
-            ("✕ no TPM", Style::new().fg(th().err))
+        let (tpm_text, tpm_style) = match self.tpm_presence() {
+            TpmPresence::Unknown => ("◐ TPM unknown", Style::new().fg(th().warn)),
+            TpmPresence::DaemonConfigured | TpmPresence::NodeObserved => {
+                ("● TPM", Style::new().fg(th().ok))
+            }
+            TpmPresence::Absent => ("✕ no TPM", Style::new().fg(th().err)),
         };
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
@@ -1502,11 +1542,13 @@ impl App {
         buttons.push(widgets::ActionButton::secondary("s", "Support Report"));
         buttons.push(widgets::ActionButton::secondary("c", "Filter"));
         if self.advanced {
-            let debug_lbl = match self.debug_tracing_state() {
-                DebugTracingState::Active => "Debug Logs (ON)",
-                DebugTracingState::Inactive => "Debug Logs (OFF)",
-                DebugTracingState::Unreadable => "Debug Logs (?)",
-                DebugTracingState::Unprobed => "Debug Logs",
+            let debug_lbl = match self.effective_debug_tracing() {
+                EffectiveDebugTracing::ActiveManaged
+                | EffectiveDebugTracing::ActiveRuntimeOnly { .. }
+                | EffectiveDebugTracing::PendingDropin => "Debug Logs (ON)",
+                EffectiveDebugTracing::Inactive => "Debug Logs (OFF)",
+                EffectiveDebugTracing::Unknown => "Debug Logs (?)",
+                EffectiveDebugTracing::Unprobed => "Debug Logs",
             };
             buttons.extend([
                 widgets::ActionButton::secondary("d", "Doctor"),
@@ -1534,6 +1576,29 @@ impl App {
         }
     }
 
+    /// Observed reason why setting a new recovery passphrase (`[s]`) cannot
+    /// succeed right now (`R2-PARITY-011`). Returns `None` when prerequisites
+    /// are satisfied or not yet observed.
+    pub(in crate::tui) fn recovery_setup_blocker(&self) -> Option<&'static str> {
+        if self.tpm_presence() == TpmPresence::Absent {
+            Some("Recovery passphrase is unavailable: no TPM detected (templates stay plaintext).")
+        } else if self.recovery.is_some_and(|r| r.encrypted && !r.key_present) {
+            Some(
+                "Template key is missing; use [t] Restore with your existing recovery passphrase or re-enroll on Faces.",
+            )
+        } else if self.enrolled_known() == Some(false) {
+            Some("Enroll a face profile on Faces before setting a recovery passphrase.")
+        } else {
+            None
+        }
+    }
+
+    /// True when local PAM write commands are disabled because this host is
+    /// managed declaratively by NixOS (`R2-PARITY-017`).
+    pub(in crate::tui) fn pam_writes_disabled_nixos(&self) -> bool {
+        self.is_nixos || self.pam_plan.as_ref().is_some_and(|p| p.is_nixos)
+    }
+
     /// Action key table for Login & Apps (`SC_PAM`), aligning Simple Mode
     /// wallet and recovery labels with the inline body rows.
     pub(in crate::tui) fn pam_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
@@ -1556,6 +1621,108 @@ impl App {
         } else {
             1u8
         };
+        if self.pam_writes_disabled_nixos() {
+            return match (bw, wallet, rec) {
+                (true, 1, 1) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set passphrase…"),
+                ],
+                (true, 1, 2) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Change passphrase…"),
+                ],
+                (true, 1, 3) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Restore template key…"),
+                ],
+                (true, 1, _) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                ],
+                (true, 2, 1) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Set passphrase…"),
+                ],
+                (true, 2, 2) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Change passphrase…"),
+                ],
+                (true, 2, 3) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Restore template key…"),
+                ],
+                (true, 2, _) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                ],
+                (true, _, 1) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("c", "Set passphrase…"),
+                ],
+                (true, _, 2) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("c", "Change passphrase…"),
+                ],
+                (true, _, 3) => &[
+                    ("b", "Configure App Unlock…"),
+                    ("s", "Show Status"),
+                    ("c", "Restore template key…"),
+                ],
+                (true, _, _) => &[("b", "Configure App Unlock…"), ("s", "Show Status")],
+                (false, 1, 1) => &[
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set passphrase…"),
+                ],
+                (false, 1, 2) => &[
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Change passphrase…"),
+                ],
+                (false, 1, 3) => &[
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Restore template key…"),
+                ],
+                (false, 1, _) => &[("s", "Show Status"), ("a", "Connect Wallet…")],
+                (false, 2, 1) => &[
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Set passphrase…"),
+                ],
+                (false, 2, 2) => &[
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Change passphrase…"),
+                ],
+                (false, 2, 3) => &[
+                    ("s", "Show Status"),
+                    ("a", "Manage Wallet…"),
+                    ("c", "Restore template key…"),
+                ],
+                (false, 2, _) => &[("s", "Show Status"), ("a", "Manage Wallet…")],
+                (false, _, 1) => &[("s", "Show Status"), ("c", "Set passphrase…")],
+                (false, _, 2) => &[("s", "Show Status"), ("c", "Change passphrase…")],
+                (false, _, 3) => &[("s", "Show Status"), ("c", "Restore template key…")],
+                (false, _, _) => &[("s", "Show Status")],
+            };
+        }
         match (bw, wallet, rec) {
             (true, 1, 1) => &[
                 ("w", "Connect Login…"),
@@ -1807,16 +1974,37 @@ impl App {
             Line::raw(format!("  {}", self.source_status(Source::Machine))),
         ];
 
-        let mut installed: Vec<(&str, bool, Option<&'static str>)> = Vec::new();
+        let nixos_pam = self.pam_writes_disabled_nixos();
+        let mut installed: Vec<(
+            &str,
+            bool,
+            Option<&'static str>,
+            crate::pamwire::SurfaceReadState,
+        )> = Vec::new();
         let mut absent: Vec<&str> = Vec::new();
         for (i, (label, present, wired)) in self.pam_cache.rows.iter().enumerate() {
             if *present {
                 let mode = self.pam_cache.row_modes.get(i).copied().flatten();
-                installed.push((label.as_str(), *wired, mode));
+                let read_state = self
+                    .pam_cache
+                    .row_read_states
+                    .get(i)
+                    .copied()
+                    .unwrap_or(crate::pamwire::SurfaceReadState::Readable);
+                installed.push((label.as_str(), *wired, mode, read_state));
             } else {
                 absent.push(label.as_str());
             }
         }
+        let remote_seat_blocked = |label: &str| -> bool {
+            self.pam_plan.as_ref().is_some_and(|plan| {
+                plan.surfaces.iter().any(|surface| {
+                    surface.face_blocked
+                        && (surface.id.eq_ignore_ascii_case(label)
+                            || (label == "polkit (apps)" && surface.role == "polkit"))
+                })
+            })
+        };
 
         let pam_role = |label: &str| -> &'static str {
             let lower = label.to_ascii_lowercase();
@@ -1911,9 +2099,32 @@ impl App {
             )));
         }
 
-        for (idx, &(label, wired, mode)) in installed.iter().enumerate() {
+        let mut any_unreadable = false;
+        let mut any_non_utf8 = false;
+        let mut any_remote_seat_excluded = false;
+        let mut has_cosmic_ondemand = false;
+        let mut has_standard_ondemand = false;
+
+        for (idx, &(label, wired, mode, read_state)) in installed.iter().enumerate() {
+            use crate::pamwire::SurfaceReadState;
             let is_sel = idx == clamped_sel;
             let row_line_idx = lines.len();
+            let blocked_remote = remote_seat_blocked(label);
+            if blocked_remote {
+                any_remote_seat_excluded = true;
+            }
+            match read_state {
+                SurfaceReadState::Unreadable => any_unreadable = true,
+                SurfaceReadState::NonUtf8 => any_non_utf8 = true,
+                SurfaceReadState::Readable => {}
+            }
+            if wired && mode == Some("on-demand") {
+                if label.eq_ignore_ascii_case("cosmic-greeter") {
+                    has_cosmic_ondemand = true;
+                } else {
+                    has_standard_ondemand = true;
+                }
+            }
             let lead = if is_sel {
                 if theme.uses_surface_elevation() {
                     Span::styled(
@@ -1937,29 +2148,78 @@ impl App {
             let badge_start = 2 + surf_w + badge_gap;
             let badge_end = badge_start + unwired_badge_w;
             let badge_fits_completely = badge_end <= row_w;
-            let status_span = if wired {
-                Span::styled(
-                    fit_columns("[ ● wired ]", stat_w),
-                    Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
-                )
-            } else if badge_fits_completely {
-                let lower = label.to_ascii_lowercase();
-                let key = if lower.contains("sudo") {
-                    KeyCode::Char('u')
-                } else if lower.contains("polkit") {
-                    KeyCode::Char('p')
-                } else {
-                    KeyCode::Char('w')
-                };
-                targets.push(PageTarget {
-                    line: row_line_idx,
-                    columns: Some((badge_start as u16, badge_end as u16)),
-                    click: Click::Key(key),
-                });
-                Span::styled(fit_columns(unwired_badge, stat_w), theme.muted_style())
-            } else {
-                // Ultra-narrow viewport: never expose a truncated inline button.
-                Span::styled("○ not wired", theme.muted_style())
+            let (status_span, mode_text, mode_style) = match read_state {
+                SurfaceReadState::Unreadable => (
+                    Span::styled(
+                        fit_columns("⚠ unverified", stat_w),
+                        Style::new().fg(theme.warn),
+                    ),
+                    "Unreadable",
+                    Style::new().fg(theme.warn),
+                ),
+                SurfaceReadState::NonUtf8 if wired => (
+                    Span::styled(
+                        fit_columns("⚠ wired*", stat_w),
+                        Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    "Non-UTF-8",
+                    Style::new().fg(theme.warn),
+                ),
+                SurfaceReadState::NonUtf8 => (
+                    Span::styled(
+                        fit_columns("⚠ unverified", stat_w),
+                        Style::new().fg(theme.warn),
+                    ),
+                    "Non-UTF-8",
+                    Style::new().fg(theme.warn),
+                ),
+                SurfaceReadState::Readable if wired => (
+                    Span::styled(
+                        fit_columns("[ ● wired ]", stat_w),
+                        Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    pam_mode(true, mode),
+                    Style::new().fg(theme.accent),
+                ),
+                SurfaceReadState::Readable if blocked_remote => (
+                    Span::styled(
+                        fit_columns("○ remote-seat", stat_w),
+                        Style::new().fg(theme.warn),
+                    ),
+                    "Excluded",
+                    Style::new().fg(theme.warn),
+                ),
+                SurfaceReadState::Readable if nixos_pam => (
+                    Span::styled(fit_columns("○ not wired", stat_w), theme.muted_style()),
+                    pam_mode(false, mode),
+                    theme.muted_style(),
+                ),
+                SurfaceReadState::Readable if badge_fits_completely => {
+                    let lower = label.to_ascii_lowercase();
+                    let key = if lower.contains("sudo") {
+                        KeyCode::Char('u')
+                    } else if lower.contains("polkit") {
+                        KeyCode::Char('p')
+                    } else {
+                        KeyCode::Char('w')
+                    };
+                    targets.push(PageTarget {
+                        line: row_line_idx,
+                        columns: Some((badge_start as u16, badge_end as u16)),
+                        click: Click::Key(key),
+                    });
+                    (
+                        Span::styled(fit_columns(unwired_badge, stat_w), theme.muted_style()),
+                        pam_mode(false, mode),
+                        theme.muted_style(),
+                    )
+                }
+                SurfaceReadState::Readable => (
+                    // Ultra-narrow viewport: never expose a truncated inline button.
+                    Span::styled("○ not wired", theme.muted_style()),
+                    pam_mode(false, mode),
+                    theme.muted_style(),
+                ),
             };
             let mut spans = vec![lead, surf_span];
             if badge_gap > 0 {
@@ -1967,14 +2227,7 @@ impl App {
             }
             spans.push(status_span);
             if show_mode {
-                spans.push(Span::styled(
-                    fit_columns(pam_mode(wired, mode), mode_w),
-                    if wired {
-                        Style::new().fg(theme.accent)
-                    } else {
-                        theme.muted_style()
-                    },
-                ));
+                spans.push(Span::styled(fit_columns(mode_text, mode_w), mode_style));
             }
             if show_role {
                 spans.push(Span::styled(pam_role(label), theme.muted_style()));
@@ -2068,6 +2321,48 @@ impl App {
             }
         }
 
+        // Read-state, governance, and on-demand trigger notices (`R2-PARITY-015/016/017`).
+        if any_unreadable {
+            lines.push(Line::from(Span::styled(
+                "  ⚠ Unreadable PAM file(s): wiring is unverified without administrator access; run `sudo irlume login status`.",
+                Style::new().fg(theme.warn),
+            )));
+        }
+        if any_non_utf8 {
+            lines.push(Line::from(Span::styled(
+                "  ⚠ Non-UTF-8 PAM file(s): parsed lossily (*); inspect with `sudo irlume login status` before modifying.",
+                Style::new().fg(theme.warn),
+            )));
+        }
+        if any_remote_seat_excluded {
+            lines.push(Line::from(Span::styled(
+                "  ⚠ Governed remote-seat exclusion: face login is excluded on LightDM while remote seats are configured; password login remains.",
+                Style::new().fg(theme.warn),
+            )));
+        }
+        if has_cosmic_ondemand {
+            lines.push(Line::from(Span::styled(
+                "  On-demand (COSMIC): type `yes` at the hidden password prompt to start face verification, or enter your password.",
+                theme.muted_style(),
+            )));
+        }
+        if has_standard_ondemand {
+            lines.push(Line::from(Span::styled(
+                "  On-demand: leave password empty and press Enter to start face verification, or enter your password.",
+                theme.muted_style(),
+            )));
+        }
+        if nixos_pam {
+            lines.push(Line::from(Span::styled(
+                "  NixOS manages PAM declaratively; local PAM edits are disabled on this host.",
+                Style::new().fg(theme.warn),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", crate::nixos::PAM_POINTER),
+                theme.muted_style(),
+            )));
+        }
+
         // The #200 advisory, same walk as `login status`: a wired greeter
         // whose released password nothing turns into an open wallet.
         for w in &self.pam_cache.handoffs {
@@ -2084,7 +2379,7 @@ impl App {
             lines.push(Line::from(Span::styled(detail, Style::new().fg(theme.err))));
         }
 
-        // LSM row is distro-aware: SELinux or AppArmor.
+        // LSM row is distro-aware: SELinux or AppArmor (`R2-DIAG-BUG-019`).
         if self.pam_cache.selinux_present {
             let sel = match self.pam_cache.selinux {
                 Some(true) => Span::styled("● loaded", Style::new().fg(theme.ok)),
@@ -2096,30 +2391,52 @@ impl App {
                 sel,
             ]));
         } else {
+            use crate::tui::observations::AppArmorProfilePresence;
             let aa = self.health.as_ref().and_then(|h| h.apparmor.as_deref());
+            let profile = self.pam_cache.observed_apparmor_profile();
             let val = match aa {
-                Some(l) if l.contains("unconfined") => Some(Span::styled(
-                    "⚠ daemon UNCONFINED (profile installed but not loaded)",
-                    Style::new().fg(theme.err),
-                )),
+                Some(l) if l.contains("unconfined") => Some(match profile {
+                    AppArmorProfilePresence::Present(path) => Span::styled(
+                        format!("⚠ daemon UNCONFINED (profile at {path} not loaded)"),
+                        Style::new().fg(theme.err),
+                    ),
+                    AppArmorProfilePresence::Absent => Span::styled(
+                        "⚠ daemon UNCONFINED (no irlume AppArmor profile installed)",
+                        Style::new().fg(theme.warn),
+                    ),
+                    AppArmorProfilePresence::Unknown => Span::styled(
+                        "⚠ daemon UNCONFINED (profile presence unverified)",
+                        Style::new().fg(theme.warn),
+                    ),
+                }),
                 Some(l) if l.contains("(complain)") => Some(Span::styled(
                     "◐ profile loaded in complain mode (not enforcing)",
-                    theme.muted_style(),
+                    Style::new().fg(theme.warn),
                 )),
-                Some(_) => Some(Span::styled(
+                Some(l) if l.contains("(enforce)") => Some(Span::styled(
                     "● daemon confined (enforce)",
                     Style::new().fg(theme.ok),
                 )),
-                None if self.pam_cache.apparmor_enabled => {
-                    Some(if self.pam_cache.apparmor_profiled {
-                        Span::styled("● irlume profile installed", Style::new().fg(theme.ok))
-                    } else {
-                        Span::styled(
-                            "active; irlume unconfined (profile optional)",
-                            theme.muted_style(),
-                        )
-                    })
-                }
+                Some(l) => Some(Span::styled(
+                    format!(
+                        "◐ daemon AppArmor state: {} (confinement mode unconfirmed)",
+                        printable(l)
+                    ),
+                    Style::new().fg(theme.warn),
+                )),
+                None if self.pam_cache.apparmor_enabled => Some(match profile {
+                    AppArmorProfilePresence::Present(_) => Span::styled(
+                        "irlume profile on disk (runtime confinement unobserved)",
+                        theme.muted_style(),
+                    ),
+                    AppArmorProfilePresence::Absent => {
+                        Span::styled("active; no irlume profile on disk", theme.muted_style())
+                    }
+                    AppArmorProfilePresence::Unknown => Span::styled(
+                        "active; irlume profile presence unverified",
+                        theme.muted_style(),
+                    ),
+                }),
                 None => None,
             };
             if let Some(val) = val {
@@ -2135,6 +2452,10 @@ impl App {
             if secure_face {
                 lines.push(Line::from(Span::styled(
                     "  IR greeter can TPM-unseal password; at sudo/apps type yes for one face attempt (unless hands-free). Services always fail-safe to the password.",
+                    theme.muted_style(),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "  On-demand greeters: leave password empty and press Enter (COSMIC: type yes).",
                     theme.muted_style(),
                 )));
             } else if webcam_only {
@@ -2171,16 +2492,23 @@ impl App {
         }
 
         lines.push(Line::raw(""));
-        let mut buttons = vec![
-            widgets::ActionButton::primary("w", "Connect Login"),
-            widgets::ActionButton::secondary("u", "Wire Sudo"),
-            widgets::ActionButton::secondary("p", "Wire Apps"),
-        ];
+        let mut buttons = Vec::new();
+        if !nixos_pam {
+            buttons.push(widgets::ActionButton::primary("w", "Connect Login"));
+            buttons.push(widgets::ActionButton::secondary("u", "Wire Sudo"));
+            buttons.push(widgets::ActionButton::secondary("p", "Wire Apps"));
+        }
         if self.bitwarden_setup_needed() {
             buttons.push(widgets::ActionButton::secondary("b", "Set up Bitwarden"));
         }
-        buttons.push(widgets::ActionButton::secondary("s", "Show Full Status"));
-        buttons.push(widgets::ActionButton::destructive("x", "Unwire All"));
+        buttons.push(if nixos_pam {
+            widgets::ActionButton::primary("s", "Show Full Status")
+        } else {
+            widgets::ActionButton::secondary("s", "Show Full Status")
+        });
+        if !nixos_pam {
+            buttons.push(widgets::ActionButton::destructive("x", "Unwire All"));
+        }
         self.push_action_bar_lines(
             &mut lines,
             &mut targets,
@@ -2492,7 +2820,7 @@ impl App {
         if self.observed_ir_pair() {
             items.push(InspectorItem::Kv {
                 label: "Greeter".into(),
-                value: "Face can TPM-unseal password for your configured wallet.".into(),
+                value: "Face can TPM-unseal password for your configured wallet. On-demand uses empty Enter (COSMIC: type yes); face-first scans immediately.".into(),
                 value_style: Style::new(),
             });
             items.push(InspectorItem::Kv {
@@ -2540,7 +2868,7 @@ impl App {
             action: None,
             required: false,
         });
-        if !self.pam_plan.as_ref().is_some_and(|p| p.is_nixos) {
+        if !self.pam_writes_disabled_nixos() {
             items.push(InspectorItem::Text {
                 line: Line::from(Span::styled(
                     "  Disconnect removes managed irlume PAM wiring across configured scopes.",

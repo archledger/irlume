@@ -77,15 +77,44 @@ pub(in crate::tui) const MAX_LOG_LINE_BYTES: usize = 4096;
 /// metadata and multi-kilobyte `MESSAGE` payloads while bounding memory strictly.
 pub(in crate::tui) const MAX_RAW_JSON_BYTES: usize = 65536;
 
-/// Arguments passed to `journalctl` for the in-TUI Authentication Logs drawer.
-/// Uses `--all` so systemd emits `> 4096`-byte `MESSAGE` payloads instead of
-/// `null`, uses the shared `crate::logs::PATTERN` upstream so helper-unit
-/// records (such as `irlume: another irlume PAM operation` from
-/// `irlume-reconcile.service` and `irlume-lightdm-*` units) reach Rust's
-/// stricter `is_relevant_journal_record` filter, and uses `--output-fields` to
-/// trim unrelated metadata before JSON parsing.
-pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
-    vec![
+/// Journal stream source selected inside [`LogsDrawer`] (`R2-DIAG-BUG-023` / `R2-VM-BACK-001`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::tui) enum LogSource {
+    /// General auth view: source-selected irlume systemd units plus known
+    /// irlume/PAM/keyring syslog identifiers (with no `-g` message prefilter).
+    #[default]
+    Auth,
+    /// Local helper view: selected strictly by local helper syslog identifiers
+    /// (`irlume-gkr-unlock`, `irlume-kwallet-init`, `irlume-password-verify`,
+    /// `irlume-fprintd`, `pam_irlume`, `pam_irlume_view`, keyring helpers)
+    /// without any `-g` message prefilter.
+    Helpers,
+}
+
+impl LogSource {
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::Auth => "Auth",
+            Self::Helpers => "Helpers",
+        }
+    }
+
+    pub(in crate::tui) const fn toggle(self) -> Self {
+        match self {
+            Self::Auth => Self::Helpers,
+            Self::Helpers => Self::Auth,
+        }
+    }
+}
+
+/// Source-aware arguments passed to `journalctl` for the in-TUI Authentication
+/// Logs drawer (`R2-VM-BACK-001` & `R2-DIAG-BUG-023`). Uses `--all` so systemd
+/// emits `> 4096`-byte `MESSAGE` payloads instead of `null`, and uses explicit
+/// unit and syslog-identifier matches without `-g` so records from known
+/// `irlume` units and helpers (like `irlume-gkr-unlock` timing lines) are never
+/// discarded before Rust's token-aware relevance and redaction pipeline runs.
+pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<&'static str> {
+    let mut args = vec![
         "--no-pager",
         "--all",
         "-b",
@@ -95,9 +124,85 @@ pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
         "-o",
         "json",
         "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
-        "-g",
-        crate::logs::PATTERN,
-    ]
+    ];
+    match source {
+        LogSource::Auth => {
+            args.extend([
+                "_SYSTEMD_UNIT=irlumed.service",
+                "_SYSTEMD_UNIT=irlume-reconcile.service",
+                "_SYSTEMD_UNIT=irlume-retry-reset.service",
+                "_SYSTEMD_UNIT=irlume-lightdm-prepare.service",
+                "_SYSTEMD_UNIT=irlume-lightdm-refresh.service",
+                "+",
+                "UNIT=irlumed.service",
+                "UNIT=irlumed.socket",
+                "UNIT=irlume-reconcile.service",
+                "UNIT=irlume-reconcile.timer",
+                "UNIT=irlume-reconcile.path",
+                "UNIT=irlume-retry-reset.service",
+                "UNIT=irlume-lightdm-prepare.service",
+                "UNIT=irlume-lightdm-refresh.service",
+                "UNIT=irlume-lightdm-refresh.path",
+                "UNIT=irlume-lightdm-refresh.timer",
+                "+",
+                "SYSLOG_IDENTIFIER=irlumed",
+                "SYSLOG_IDENTIFIER=irlume",
+                "SYSLOG_IDENTIFIER=pam_irlume",
+                "SYSLOG_IDENTIFIER=pam_irlume_view",
+                "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                "SYSLOG_IDENTIFIER=irlume-password-verify",
+                "SYSLOG_IDENTIFIER=irlume-fprintd",
+                "SYSLOG_IDENTIFIER=gkr-pam",
+                "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                "SYSLOG_IDENTIFIER=pam_kwallet5",
+                "SYSLOG_IDENTIFIER=pam_kwallet",
+                "SYSLOG_IDENTIFIER=pam_oo7",
+                "SYSLOG_IDENTIFIER=oo7-daemon",
+                "SYSLOG_IDENTIFIER=sudo",
+                "SYSLOG_IDENTIFIER=su",
+                "SYSLOG_IDENTIFIER=polkit-agent-helper-1",
+                "SYSLOG_IDENTIFIER=sddm",
+                "SYSLOG_IDENTIFIER=sddm-helper",
+                "SYSLOG_IDENTIFIER=plasmalogin",
+                "SYSLOG_IDENTIFIER=cosmic-greeter",
+                "SYSLOG_IDENTIFIER=gdm-password",
+                "SYSLOG_IDENTIFIER=gdm-fingerprint",
+                "SYSLOG_IDENTIFIER=lightdm",
+                "SYSLOG_IDENTIFIER=greetd",
+                "SYSLOG_IDENTIFIER=ly",
+                "SYSLOG_IDENTIFIER=kscreenlocker_greet",
+                "SYSLOG_IDENTIFIER=cinnamon-screensaver",
+                "SYSLOG_IDENTIFIER=hyprlock",
+                "SYSLOG_IDENTIFIER=swaylock",
+                "SYSLOG_IDENTIFIER=omarchy-lock-password",
+                "SYSLOG_IDENTIFIER=login",
+            ]);
+        }
+        LogSource::Helpers => {
+            args.extend([
+                "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                "SYSLOG_IDENTIFIER=irlume-password-verify",
+                "SYSLOG_IDENTIFIER=irlume-fprintd",
+                "SYSLOG_IDENTIFIER=pam_irlume",
+                "SYSLOG_IDENTIFIER=pam_irlume_view",
+                "SYSLOG_IDENTIFIER=gkr-pam",
+                "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                "SYSLOG_IDENTIFIER=pam_kwallet5",
+                "SYSLOG_IDENTIFIER=pam_kwallet",
+                "SYSLOG_IDENTIFIER=pam_oo7",
+                "SYSLOG_IDENTIFIER=oo7-daemon",
+            ]);
+        }
+    }
+    args
+}
+
+/// Default source-aware `journalctl` arguments for [`LogsDrawer`].
+#[cfg(test)]
+pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
+    journalctl_drawer_args_for(LogSource::Auth)
 }
 
 /// Bounded queue capacity between the `journalctl` worker and the UI thread.
@@ -524,52 +629,123 @@ fn is_irlume_syslog_identifier(ident: &str) -> bool {
             | "irlume"
             | "pam_irlume"
             | "pam_irlume_view"
+            | "irlume-gkr-unlock"
+            | "irlume-kwallet-init"
+            | "irlume-password-verify"
+            | "irlume-fprintd"
+            | "irlume-reconcile"
+            | "irlume-retry-reset"
+            | "irlume-pam-view"
             | "gkr-pam"
             | "oo7-daemon"
             | "pam_gnome_keyring"
             | "pam_oo7"
-    ) || lower.starts_with("irlume-")
+    ) || lower.starts_with("irlume-lightdm-")
         || lower.starts_with("pam_kwallet")
 }
 
+/// True when `ident` is a local PAM or keyring helper identifier (`R2-DIAG-BUG-023`).
+pub(in crate::tui) fn is_local_helper_identifier(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "irlume-gkr-unlock"
+            | "irlume-kwallet-init"
+            | "irlume-password-verify"
+            | "irlume-fprintd"
+            | "pam_irlume"
+            | "pam_irlume_view"
+            | "gkr-pam"
+            | "pam_gnome_keyring"
+            | "pam_oo7"
+            | "oo7-daemon"
+    ) || lower.starts_with("pam_kwallet")
+}
+
+fn is_ident_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Token-aware substring search: requires non-identifier boundaries before
+/// `token` (and after `token` for exact tokens, or allowing `-`/digits for
+/// helper/module prefixes) so `irlumed` never matches `irlumedemo` and
+/// `irlume-qa` never matches (`R2-VM-BACK-001`).
+fn contains_component_token(haystack: &str, token: &str, allow_suffix_segment: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !is_ident_word_char(bytes[idx - 1]);
+        if !before_ok {
+            continue;
+        }
+        let end = idx + token.len();
+        let after_ok = if end >= bytes.len() {
+            true
+        } else if allow_suffix_segment {
+            let next = bytes[end];
+            !next.is_ascii_alphabetic() && next != b'_'
+        } else {
+            !is_ident_word_char(bytes[end])
+        };
+        if after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Tokens inside a journal `MESSAGE` that indicate an irlume / PAM / keyring
-/// authentication event without matching an account name such as `irlume-qa`.
+/// authentication event without matching unrelated identifiers or usernames
+/// such as `irlumedemo` or `irlume-qa` (`R2-VM-BACK-001`).
 fn message_mentions_irlume_component(message: &str) -> bool {
-    const TOKENS: [&str; 14] = [
+    const EXACT_TOKENS: [&str; 9] = [
         "irlumed",
         "pam_irlume",
+        "pam_irlume_view",
         "irlume-reconcile",
         "irlume-retry-reset",
+        "pam_gnome_keyring",
+        "gkr-pam",
+        "pam_oo7",
+        "oo7-daemon",
+    ];
+    const PREFIX_TOKENS: [&str; 6] = [
         "irlume-lightdm",
         "irlume-gkr",
         "irlume-kwallet",
         "irlume-password",
         "irlume-fprintd",
         "pam_kwallet",
-        "pam_gnome_keyring",
-        "gkr-pam",
-        "pam_oo7",
-        "oo7-daemon",
     ];
     let lower = message.to_ascii_lowercase();
-    TOKENS.iter().any(|tok| lower.contains(tok))
+    EXACT_TOKENS
+        .iter()
+        .any(|tok| contains_component_token(&lower, tok, false))
+        || PREFIX_TOKENS
+            .iter()
+            .any(|tok| contains_component_token(&lower, tok, true))
 }
 
-/// True when a structured systemd journal record belongs in the authentication
-/// logs drawer rather than an unrelated session line mentioning a username.
-pub(in crate::tui) fn is_relevant_journal_record(
+/// True when a structured systemd journal record belongs in the selected log
+/// source rather than an unrelated session line mentioning a username.
+pub(in crate::tui) fn is_relevant_journal_record_for(
+    source: LogSource,
     systemd_unit: Option<&str>,
     target_unit: Option<&str>,
     syslog_identifier: Option<&str>,
     message: &str,
 ) -> bool {
-    if systemd_unit.is_some_and(is_irlume_systemd_unit)
-        || target_unit.is_some_and(is_irlume_systemd_unit)
-        || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
-    {
-        return true;
+    match source {
+        LogSource::Auth => {
+            if systemd_unit.is_some_and(is_irlume_systemd_unit)
+                || target_unit.is_some_and(is_irlume_systemd_unit)
+                || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
+            {
+                return true;
+            }
+            message_mentions_irlume_component(message)
+        }
+        LogSource::Helpers => syslog_identifier.is_some_and(is_local_helper_identifier),
     }
-    message_mentions_irlume_component(message)
 }
 
 fn parse_priority_str(s: &str) -> Option<LogLevel> {
@@ -896,12 +1072,18 @@ impl LogEntry {
     /// when the record carries no message.
     #[cfg(test)]
     pub(in crate::tui) fn parse_journal_json(raw: &str) -> Option<Self> {
+        Self::parse_journal_json_for(raw, LogSource::Auth)
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn parse_journal_json_for(raw: &str, source: LogSource) -> Option<Self> {
         let obj: serde_json::Value = serde_json::from_str(raw).ok()?;
-        Self::parse_journal_value(&obj)
+        Self::parse_journal_value_for(&obj, source)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_journal_entry(
+    fn build_journal_entry_for(
+        source: LogSource,
         unit: Option<&str>,
         target_unit: Option<&str>,
         ident: Option<&str>,
@@ -912,7 +1094,7 @@ impl LogEntry {
         force_truncated: bool,
     ) -> Option<Self> {
         let ident = ident.or(unit);
-        if !is_relevant_journal_record(unit, target_unit, ident, message) {
+        if !is_relevant_journal_record_for(source, unit, target_unit, ident, message) {
             return None;
         }
         let ts = realtime_ts.and_then(format_journal_utc_hms);
@@ -941,7 +1123,7 @@ impl LogEntry {
         Some(Self { text: clean, level })
     }
 
-    fn parse_journal_value(obj: &serde_json::Value) -> Option<Self> {
+    fn parse_journal_value_for(obj: &serde_json::Value, source: LogSource) -> Option<Self> {
         let map = obj.as_object()?;
         let message = map.get("MESSAGE").and_then(json_field_text)?;
         let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
@@ -950,7 +1132,8 @@ impl LogEntry {
         let pid = map.get("_PID").and_then(|v| v.as_str());
         let realtime_ts = map.get("__REALTIME_TIMESTAMP").and_then(|v| v.as_str());
         let priority = map.get("PRIORITY").and_then(level_from_journal_priority);
-        Self::build_journal_entry(
+        Self::build_journal_entry_for(
+            source,
             unit,
             target_unit,
             ident,
@@ -965,7 +1148,7 @@ impl LogEntry {
     /// Recover a bounded, filtered entry from an oversized `journalctl -o json`
     /// record truncated at `MAX_RAW_JSON_BYTES`, preserving real `PRIORITY` and
     /// relevance filtering while never dumping raw JSON metadata.
-    fn parse_truncated_journal_json(raw: &str) -> Option<Self> {
+    fn parse_truncated_journal_json_for(raw: &str, source: LogSource) -> Option<Self> {
         const META_CAP: usize = 256;
         const MSG_CAP: usize = MAX_LOG_LINE_BYTES + 512;
 
@@ -1100,7 +1283,8 @@ impl LogEntry {
         }
 
         let message = message?;
-        Self::build_journal_entry(
+        Self::build_journal_entry_for(
+            source,
             unit.as_deref(),
             target_unit.as_deref(),
             ident.as_deref(),
@@ -1116,13 +1300,18 @@ impl LogEntry {
     /// real `PRIORITY` and unit/identifier filtering; oversized truncated JSON
     /// records recover their bounded `MESSAGE` prefix when relevant and drop
     /// unrelated or malformed JSON objects rather than dumping raw metadata.
+    #[cfg(test)]
     pub(in crate::tui) fn parse_stream_line(raw: &str) -> Option<Self> {
+        Self::parse_stream_line_for(raw, LogSource::Auth)
+    }
+
+    pub(in crate::tui) fn parse_stream_line_for(raw: &str, source: LogSource) -> Option<Self> {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('{') {
             if let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                return Self::parse_journal_value(&obj);
+                return Self::parse_journal_value_for(&obj, source);
             }
-            return Self::parse_truncated_journal_json(trimmed);
+            return Self::parse_truncated_journal_json_for(trimmed, source);
         }
         Some(Self::parse(raw))
     }
@@ -1137,6 +1326,7 @@ pub(in crate::tui) enum LogStreamMsg {
 
 pub(in crate::tui) struct LogsDrawer {
     pub entries: VecDeque<LogEntry>,
+    pub source: LogSource,
     pub level_filter: LogLevelFilter,
     pub filter_query: String,
     pub filter_active: bool,
@@ -1151,6 +1341,10 @@ pub(in crate::tui) struct LogsDrawer {
     /// Inline feedback for drawer-local actions such as `[y]` copy so status
     /// never expires invisibly behind the drawer.
     pub feedback: Option<(String, bool)>,
+    /// Monotonic entry sequence IDs parallel to `entries`, used to detect
+    /// selection identity changes across evictions and stream updates (`R2-TUI-BUG-011`).
+    entry_seqs: VecDeque<u64>,
+    next_seq: u64,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<mpsc::Receiver<LogStreamMsg>>,
@@ -1164,6 +1358,10 @@ impl Drop for LogsDrawer {
 
 impl LogsDrawer {
     pub(in crate::tui) fn spawn() -> Self {
+        Self::spawn_for(LogSource::Auth)
+    }
+
+    pub(in crate::tui) fn spawn_for(source: LogSource) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
@@ -1172,10 +1370,11 @@ impl LogsDrawer {
         let _ = std::thread::Builder::new()
             .name("tui-logs-drawer".into())
             .spawn(move || {
-                run_journalctl_worker(stop_w, child_w, tx);
+                run_journalctl_worker(source, stop_w, child_w, tx);
             });
         Self {
             entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            source,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1188,6 +1387,8 @@ impl LogsDrawer {
             stream_error: None,
             streaming: true,
             feedback: None,
+            entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
+            next_seq: 1,
             stop,
             child: child_slot,
             rx: Some(rx),
@@ -1198,6 +1399,7 @@ impl LogsDrawer {
     pub(in crate::tui) fn from_receiver(rx: mpsc::Receiver<LogStreamMsg>) -> Self {
         Self {
             entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            source: LogSource::Auth,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1210,6 +1412,8 @@ impl LogsDrawer {
             stream_error: None,
             streaming: true,
             feedback: None,
+            entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
+            next_seq: 1,
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             rx: Some(rx),
@@ -1219,15 +1423,21 @@ impl LogsDrawer {
     #[cfg(test)]
     pub(in crate::tui) fn from_entries(lines: &[&str], permission_denied: Option<&str>) -> Self {
         let mut entries = VecDeque::with_capacity(MAX_LOG_LINES);
+        let mut entry_seqs = VecDeque::with_capacity(MAX_LOG_LINES);
+        let mut next_seq = 1u64;
         for line in lines {
             if entries.len() >= MAX_LOG_LINES {
                 entries.pop_front();
+                entry_seqs.pop_front();
             }
             entries.push_back(LogEntry::parse(line));
+            entry_seqs.push_back(next_seq);
+            next_seq = next_seq.wrapping_add(1);
         }
         let selected = entries.len().saturating_sub(1);
         Self {
             entries,
+            source: LogSource::Auth,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1240,6 +1450,8 @@ impl LogsDrawer {
             stream_error: None,
             streaming: false,
             feedback: None,
+            entry_seqs,
+            next_seq,
             stop: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             rx: None,
@@ -1259,21 +1471,82 @@ impl LogsDrawer {
         self.rx = None;
     }
 
+    /// Switch between the general auth view and the explicit local helper view
+    /// (`R2-DIAG-BUG-023`), terminating any previous stream cleanly and starting
+    /// a fresh bounded stream when live streaming was active.
+    pub(in crate::tui) fn toggle_source(&mut self) {
+        let next = self.source.toggle();
+        let was_live = self.rx.is_some() || self.streaming;
+        self.stop_and_reap();
+        self.source = next;
+        self.feedback = None;
+        if was_live {
+            self.entries.clear();
+            self.entry_seqs.clear();
+            self.selected = 0;
+            self.scroll = 0;
+            self.following = true;
+            self.permission_denied = None;
+            self.stream_error = None;
+            let stop = Arc::new(AtomicBool::new(false));
+            let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
+            let stop_w = Arc::clone(&stop);
+            let child_w = Arc::clone(&child_slot);
+            let _ = std::thread::Builder::new()
+                .name("tui-logs-drawer".into())
+                .spawn(move || {
+                    run_journalctl_worker(next, stop_w, child_w, tx);
+                });
+            self.stop = stop;
+            self.child = child_slot;
+            self.rx = Some(rx);
+            self.streaming = true;
+        } else {
+            self.clamp_view();
+        }
+    }
+
     fn entry_matches_filter(&self, entry: &LogEntry) -> bool {
+        if self.source == LogSource::Helpers {
+            let ident = entry
+                .text
+                .split_once(": ")
+                .map(|(head, _)| head)
+                .and_then(|head| head.split_whitespace().last())
+                .map(|tok| tok.split('[').next().unwrap_or(tok));
+            if !ident.is_some_and(is_local_helper_identifier) {
+                return false;
+            }
+        }
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.level_filter.matches(entry.level)
             && (q.is_empty() || entry.text.to_ascii_lowercase().contains(&q))
     }
 
+    /// Unique monotonic sequence ID of the currently selected filtered entry,
+    /// or `None` when no entry is selected. Used to invalidate copy feedback
+    /// whenever the selected record changes (`R2-TUI-BUG-011`).
+    pub(in crate::tui) fn selected_entry_seq(&self) -> Option<u64> {
+        let indices = self.filtered_indices();
+        let &idx = indices.get(self.selected)?;
+        self.entry_seqs.get(idx).copied()
+    }
+
     pub(in crate::tui) fn push_entry(&mut self, entry: LogEntry) {
+        let prev_seq = self.selected_entry_seq();
         let evicted_matched = if self.entries.len() >= MAX_LOG_LINES {
+            self.entry_seqs.pop_front();
             self.entries
                 .pop_front()
                 .is_some_and(|old| self.entry_matches_filter(&old))
         } else {
             false
         };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.entries.push_back(entry);
+        self.entry_seqs.push_back(seq);
         if self.following {
             let count = self.filtered_indices().len();
             let h = self.list_height.get().max(1);
@@ -1285,6 +1558,9 @@ impl LogsDrawer {
             self.selected = self.selected.saturating_sub(1);
             self.scroll = self.scroll.saturating_sub(1);
             self.clamp_view();
+        }
+        if self.selected_entry_seq() != prev_seq {
+            self.feedback = None;
         }
     }
 
@@ -1453,6 +1729,7 @@ impl LogsDrawer {
         let prev_scroll = self.scroll;
         let prev_selected = self.selected;
         let prev_following = self.following;
+        let prev_seq = self.selected_entry_seq();
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
@@ -1464,6 +1741,7 @@ impl LogsDrawer {
             self.scroll = self.scroll.saturating_add(delta as usize).min(max_off);
             if self.scroll >= max_off {
                 self.following = true;
+                self.selected = len.saturating_sub(1);
             }
         }
         if self.selected < self.scroll {
@@ -1476,18 +1754,23 @@ impl LogsDrawer {
         if self.scroll != prev_scroll
             || self.selected != prev_selected
             || self.following != prev_following
+            || self.selected_entry_seq() != prev_seq
         {
             self.feedback = None;
         }
     }
 
     pub(in crate::tui) fn toggle_follow(&mut self) {
+        let prev_seq = self.selected_entry_seq();
         self.following = !self.following;
         if self.following {
             let len = self.filtered_indices().len();
             let h = self.list_height.get().max(1);
             self.selected = len.saturating_sub(1);
             self.scroll = len.saturating_sub(h);
+        }
+        if self.selected_entry_seq() != prev_seq {
+            self.feedback = None;
         }
     }
 }
@@ -1545,6 +1828,7 @@ pub(in crate::tui) fn classify_journalctl_stderr_line(
 }
 
 fn run_journalctl_worker(
+    source: LogSource,
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     tx: mpsc::SyncSender<LogStreamMsg>,
@@ -1556,7 +1840,7 @@ fn run_journalctl_worker(
     let spawned = irlume_common::platform::SystemCommand::Journalctl
         .command()
         .and_then(|mut cmd| {
-            cmd.args(journalctl_drawer_args())
+            cmd.args(journalctl_drawer_args_for(source))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1640,7 +1924,7 @@ fn run_journalctl_worker(
                 Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
-                        let Some(entry) = LogEntry::parse_stream_line(trimmed) else {
+                        let Some(entry) = LogEntry::parse_stream_line_for(trimmed, source) else {
                             continue;
                         };
                         match tx.try_send(LogStreamMsg::Line(entry)) {
@@ -1780,6 +2064,11 @@ impl App {
             KeyCode::Char(' ') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
                     d.toggle_follow();
+                }
+            }
+            KeyCode::Char('h') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.toggle_source();
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1952,31 +2241,55 @@ impl App {
             pill_spans.push(Span::raw(" "));
             px = px.saturating_add(w).saturating_add(1);
         }
-        let follow_btn = if drawer.following {
-            "[Space] Pause"
-        } else {
-            "[Space] Follow"
-        };
-        let fw = u16::try_from(follow_btn.len()).unwrap_or(14);
-        let f_rect = Rect::new(
+        let src_btn = format!("[h] {}", drawer.source.label());
+        let sw = u16::try_from(src_btn.len()).unwrap_or(12);
+        let s_rect = Rect::new(
             px,
             pill_row.y,
-            fw.min(pill_row.right().saturating_sub(px)),
+            sw.min(pill_row.right().saturating_sub(px)),
             1,
         );
-        let f_style = if self.is_hovered(f_rect) {
+        let s_style = if self.is_hovered(s_rect) {
             button_hover_style()
-        } else if !drawer.streaming {
-            theme.muted_style()
-        } else if drawer.following {
-            Style::new().fg(theme.ok)
+        } else if drawer.source == LogSource::Helpers {
+            theme.pill_active_style()
         } else {
-            Style::new().fg(theme.warn)
+            theme.pill_inactive_style()
         };
-        if f_rect.width > 0 {
-            self.hit(f_rect, Click::LogsToggleFollow);
+        if s_rect.width > 0 {
+            self.hit(s_rect, Click::LogsToggleSource);
         }
-        pill_spans.push(Span::styled(follow_btn, f_style));
+        pill_spans.push(Span::styled(src_btn, s_style));
+        pill_spans.push(Span::raw(" "));
+        px = px.saturating_add(sw).saturating_add(1);
+
+        if drawer.streaming {
+            let follow_btn = if drawer.following {
+                "[Space] Pause"
+            } else {
+                "[Space] Follow"
+            };
+            let fw = u16::try_from(follow_btn.len()).unwrap_or(14);
+            let f_rect = Rect::new(
+                px,
+                pill_row.y,
+                fw.min(pill_row.right().saturating_sub(px)),
+                1,
+            );
+            let f_style = if self.is_hovered(f_rect) {
+                button_hover_style()
+            } else if drawer.following {
+                Style::new().fg(theme.ok)
+            } else {
+                Style::new().fg(theme.warn)
+            };
+            if f_rect.width > 0 {
+                self.hit(f_rect, Click::LogsToggleFollow);
+            }
+            pill_spans.push(Span::styled(follow_btn, f_style));
+        } else {
+            pill_spans.push(Span::styled("Stream ended", theme.muted_style()));
+        }
         f.render_widget(Paragraph::new(Line::from(pill_spans)), pill_row);
 
         // `/` inline TextInput filter bar: clickable in idle, committed, and editing states.
@@ -2191,11 +2504,36 @@ impl App {
             f.render_widget(Paragraph::new(fb_line), feedback_row);
         }
 
-        let footer_text = format!(
-            "{}/{} lines · / filter · 1-4 level · Space pause · y copy · Esc close",
-            filtered.len(),
-            drawer.entries.len()
-        );
+        let footer_text = if drawer.filter_active {
+            let esc_hint = if drawer.filter_query.is_empty() {
+                "Esc leave filter"
+            } else {
+                "Esc clear"
+            };
+            format!(
+                "{}/{} lines · Enter apply · {esc_hint}",
+                filtered.len(),
+                drawer.entries.len()
+            )
+        } else {
+            let space_hint = if !drawer.streaming {
+                ""
+            } else if drawer.following {
+                " · Space pause"
+            } else {
+                " · Space follow"
+            };
+            let esc_hint = if drawer.filter_query.is_empty() {
+                "Esc close"
+            } else {
+                "Esc clear filter"
+            };
+            format!(
+                "{}/{} lines · / filter · 1-4 level · h source{space_hint} · y copy · {esc_hint}",
+                filtered.len(),
+                drawer.entries.len()
+            )
+        };
         f.render_widget(
             Paragraph::new(clip_line(
                 Line::from(Span::styled(footer_text, theme.muted_style())),

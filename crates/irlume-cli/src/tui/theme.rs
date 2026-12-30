@@ -220,7 +220,13 @@ impl Theme {
         measured_bg: Option<(u8, u8, u8)>,
         linux_console: bool,
     ) -> Self {
-        let chip = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        let chip = if linux_console {
+            // Normal-intensity REVERSED renders `#000000` over `#AAAAAA` (9.04:1)
+            // on Linux VGA console, avoiding SGR 1;7's `#555555` over `#AAAAAA` (3.21:1).
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        };
         if depth == ColorDepth::Monochrome || high_contrast {
             return Self {
                 polarity,
@@ -429,9 +435,16 @@ impl Theme {
             && matches!(self.polarity, ThemePolarity::Dark | ThemePolarity::Light)
     }
 
-    /// Focused control/button style: reversed + bold (+ underline in high contrast).
+    /// Focused control/button style: reversed + bold (+ underline in high contrast),
+    /// keeping normal intensity on `TERM=linux` so VGA `SGR 1;7` never drops to 3.21:1.
     pub(super) fn selected_style(self) -> Style {
-        if self.high_contrast {
+        if self.linux_console {
+            if self.high_contrast {
+                Style::new().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
+            } else {
+                Style::new().add_modifier(Modifier::REVERSED)
+            }
+        } else if self.high_contrast {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED | Modifier::UNDERLINED)
         } else {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -469,7 +482,11 @@ impl Theme {
 
     /// Pointer hover style for chips and dialog buttons.
     pub(super) fn button_hover_style(self) -> Style {
-        Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED)
+        if self.linux_console {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
+        } else {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED)
+        }
     }
 
     /// Box border style: CP437/plain box drawing (`┌─┐│└┘`) on `TERM=linux`

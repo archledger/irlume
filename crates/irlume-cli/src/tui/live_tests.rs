@@ -28,6 +28,7 @@ fn live_test_health() -> HealthInfo {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     }
 }
 

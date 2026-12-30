@@ -78,7 +78,7 @@ pub(crate) fn cause_phrase(cause: Option<OutcomeCause>) -> &'static str {
         OutcomeCause::PrivacyShutter => "camera shutter closed",
         OutcomeCause::CameraUnavailable => "camera unavailable",
         OutcomeCause::NotEnrolledOnThisCamera => "not enrolled on this camera",
-        OutcomeCause::SetupUnavailable => "nothing enrolled to compare with",
+        OutcomeCause::SetupUnavailable => "Could not use the enrollment. Check Faces and Recovery.",
         OutcomeCause::Cancelled => "cancelled",
         OutcomeCause::TimedOut => "timed out",
         OutcomeCause::MethodNotAvailable => "face unlock is not the configured method",

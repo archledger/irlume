@@ -254,7 +254,11 @@ fn wave1_diagnostics_surfaces_off_thread_debug_tracing_and_apparmor() {
         .find(|c| c.label == "Debug tracing")
         .expect("Debug tracing check row");
     assert_eq!(debug_row.sev, Sev::Warn);
-    assert_eq!(debug_row.detail, crate::logs::DEBUG_ACTIVE_DETAIL);
+    assert!(
+        debug_row.detail.contains(crate::logs::DEBUG_ACTIVE_DETAIL),
+        "active drop-in detail should retain DEBUG_ACTIVE_DETAIL: {}",
+        debug_row.detail
+    );
     assert!(matches!(debug_row.fix, Fix::Root(RootFix::DisableDebugLogs)));
 
     // Unreadable drop-in directory emits Sev::Unknown with DEBUG_UNKNOWN_DETAIL

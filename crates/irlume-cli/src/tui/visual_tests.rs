@@ -50,6 +50,7 @@ fn visual_fixture(screen: usize) -> App {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     app.fp_present = true;
     app.fp = FpInfo {

@@ -638,7 +638,10 @@ fn faces_added_camera_rows_state_calibration_and_connection() {
     assert!(second.ends_with(" · not connected, selected"), "{second}");
     let third = left_col("added camera #3");
     assert!(third.contains(" · no IR calibration · "), "{third}");
-    assert!(third.ends_with(" · connected, stale: re-add it"), "{third}");
+    assert!(
+        third.ends_with(" · connected, stale: remove ([d] or profiles remove-camera --group ID), then re-add"),
+        "{third}"
+    );
     let fg = |needle: &str| {
         let y = text.lines().position(|line| line.contains(needle)).unwrap();
         // The "a" of "added camera".
@@ -2391,11 +2394,8 @@ fn faces_card_pose_spread_renders_when_present_and_hides_when_absent_at_80x24() 
 fn cameras_view_renders_read_only_split_trust_states_without_privileged_leakage() {
     let _guard = dead_socket();
     let cases = [
-        (
-            Some(Some(true)),
-            "⚠ experimental (sudo irlume split status)",
-        ),
-        (Some(Some(false)), "○ disabled (irlume split experimental)"),
+        (Some(Some(true)), "⚠ running (split experimental status)"),
+        (Some(Some(false)), "○ off (running; split experimental status)"),
         (Some(None), "◐ unsupported (older daemon)"),
         (None, "◐ unobserved (see Diagnostics)"),
     ];

@@ -342,6 +342,16 @@ fn footer_lists_each_screens_action_keys() {
     ];
     for (screen, primary, in_overlay) in cases {
         app.screen = screen;
+        if screen == SC_RECOVERY {
+            // Recovery setup requires TPM + an enrolled face profile; verify
+            // blocked hosts omit Set Recovery while eligible hosts advertise it.
+            assert!(
+                !footer(&app).contains("Set Recovery"),
+                "blocked Recovery screen must omit Set Recovery from footer"
+            );
+            app.probes.tpm_present = true;
+            app.profiles = vec![profile("default", &["s1"])];
+        }
         assert!(
             app.help_body().contains(in_overlay),
             "[?] overlay for screen {screen} misses '{in_overlay}':\n{}",

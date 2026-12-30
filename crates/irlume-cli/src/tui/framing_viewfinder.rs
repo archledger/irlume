@@ -63,7 +63,9 @@ fn finite_f32(v: f32, default: f32) -> f32 {
 /// `--high-contrast`.
 pub(super) fn canvas_marker() -> Marker {
     let t = theme::th();
-    if t.depth == ColorDepth::Monochrome || t.high_contrast {
+    if t.linux_console {
+        Marker::HalfBlock
+    } else if t.depth == ColorDepth::Monochrome || t.high_contrast {
         Marker::Braille
     } else {
         Marker::HalfBlock
@@ -140,7 +142,7 @@ pub(super) fn draw_stack_with_telemetry(
                     frame.render_widget(cue, row_area(cue_y, cue_rows));
                     let guide_rect =
                         Rect::new(area.x + area.width / 2 - WIDTH / 2, guide_y, WIDTH, HEIGHT);
-                    if let Some(rep) = report {
+                    if let Some(rep) = report.filter(|_| !theme::th().linux_console) {
                         draw_canvas_guide(frame, guide_rect, rep, marker);
                     } else {
                         draw(frame, guide_rect, marker);
@@ -250,6 +252,10 @@ pub(super) fn draw_canvas_guide(
         return;
     }
     let t = theme::th();
+    if t.linux_console {
+        draw(frame, area, position);
+        return;
+    }
     let mono = t.depth == ColorDepth::Monochrome;
     let marker = canvas_marker();
 
@@ -557,8 +563,9 @@ pub(super) fn draw_auth_viewfinder(
         ),
     };
 
-    // Text-only fallback under IRLUME_REDUCE_MOTION=1 or short panes.
-    if reduce_motion || area.height < 8 || area.width < 34 {
+    // Text-only fallback under TERM=linux (stock VGA fonts lack Braille/half-block
+    // glyphs), IRLUME_REDUCE_MOTION=1, or short panes.
+    if t.linux_console || reduce_motion || area.height < 8 || area.width < 34 {
         let style = if mono {
             Style::default().add_modifier(Modifier::BOLD)
         } else {

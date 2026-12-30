@@ -681,7 +681,7 @@ fn wave2_page_context_menus_route_all_mutations_through_confirm() {
     app.on_key_event(KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera(_))))
+        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera { .. })))
     ));
     assert!(app.suspend.is_none(), "must not suspend before confirmation");
     app.confirm = None;
@@ -1013,7 +1013,7 @@ fn wave2_faces_refresh_scans_and_cameras_add_secondary_confirmations() {
     app.on_key_event(KeyCode::Char('a'), KeyModifiers::NONE);
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera(_))))
+        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera { .. })))
     ));
 }
 
@@ -1238,9 +1238,16 @@ fn wave2_review_terminal_modes_env_gating_and_kitty_short_circuit() {
         None
     ));
 
-    // In a non-TTY unit test runner, TerminalModes must not enable any escape
-    // mode and leave() must cleanly no-op without emitting unexpected disables.
-    let mut modes = TerminalModes::enter(true);
+    // Under a disallowed terminal (`TERM=dumb`) or non-TTY runner,
+    // TerminalModes must not enable any escape mode and leave() must cleanly
+    // no-op without emitting unexpected disables (and without leaking escape
+    // sequences when tests run inside a real PTY with TERM=xterm-256color).
+    let mut modes = {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestoreGuard::capture(&["TERM"]);
+        std::env::set_var("TERM", "dumb");
+        TerminalModes::enter(true)
+    };
     assert!(!modes.modes_allowed);
     assert!(!modes.bracketed_paste);
     assert!(!modes.focus_change);
@@ -1388,7 +1395,7 @@ fn wave2_review_cameras_add_secondary_capture_blocked_missing_choice_and_hotplug
     app.on_key_event(KeyCode::Char('a'), KeyModifiers::NONE);
     assert!(matches!(
         app.confirm,
-        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera(_))))
+        Some((_, _, ConfirmAct::Sus(Suspend::EnrollAddCamera { .. })))
     ));
     assert!(app.camera_confirmation.is_some());
     snap.cameras.candidates[0].generation += 1;

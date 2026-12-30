@@ -12,7 +12,8 @@ use super::super::*;
 use super::camera_diag_sheet::draw_sheet_scrollbar;
 use super::{render_sheet_frame, sheet_bounds};
 use crate::doctor_report::{
-    Check as DoctorCheck, Note as DoctorNote, Report as DoctorReport, State as DoctorState,
+    Check as DoctorCheck, CheckReason, Note as DoctorNote, Report as DoctorReport,
+    State as DoctorState,
 };
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use std::cell::Cell;
@@ -62,6 +63,7 @@ pub(in crate::tui) struct DoctorCheckRow {
     pub id: String,
     pub state: DoctorState,
     pub detail: Option<String>,
+    pub reason: Option<CheckReason>,
     pub fix_command: Option<String>,
 }
 
@@ -75,16 +77,18 @@ impl DoctorCheckRow {
         check: DoctorCheck,
         target_user: Option<&str>,
     ) -> Self {
-        let fix_command = extract_fix_command_for_user(
+        let fix_command = extract_fix_command_with_reason_for_user(
             check.id,
             check.detail.as_deref(),
             check.state,
+            check.reason,
             target_user,
         );
         Self {
             id: check.id.to_string(),
             state: check.state,
             detail: check.detail.map(|d| printable(&d)),
+            reason: check.reason,
             fix_command,
         }
     }
@@ -597,7 +601,16 @@ fn extract_safe_command_from_text(text: &str) -> Option<String> {
     None
 }
 
-fn default_fix_command(id: &str, state: DoctorState) -> Option<String> {
+fn default_fix_command(
+    id: &str,
+    state: DoctorState,
+    reason: Option<CheckReason>,
+    detail: Option<&str>,
+) -> Option<String> {
+    let lower_detail = detail.map(str::to_ascii_lowercase).unwrap_or_default();
+    if lower_detail.contains("template key observation complete") {
+        return None;
+    }
     match state {
         DoctorState::Fail | DoctorState::Warn => {
             if id.contains("daemon") || id.contains("service") {
@@ -606,13 +619,26 @@ fn default_fix_command(id: &str, state: DoctorState) -> Option<String> {
                 Some("sudo irlume selinux load".into())
             } else if id.contains("pam") || id.contains("login") {
                 Some("sudo irlume login reconcile".into())
-            } else if id.contains("tpm") || id.contains("lockout") {
+            } else if reason == Some(CheckReason::RequiresAdmin)
+                || id.contains("tpm")
+                || id.contains("lockout")
+            {
                 Some("sudo irlume doctor".into())
             } else {
                 Some("irlume doctor".into())
             }
         }
-        DoctorState::Unknown => Some("sudo irlume doctor".into()),
+        DoctorState::Unknown => {
+            if reason == Some(CheckReason::RequiresAdmin)
+                || lower_detail.contains("needs root")
+                || lower_detail.contains("requires root")
+                || lower_detail.contains("administrator")
+            {
+                Some("sudo irlume doctor".into())
+            } else {
+                None
+            }
+        }
         DoctorState::Pass | DoctorState::Info => None,
     }
 }
@@ -626,7 +652,7 @@ pub(in crate::tui) fn extract_fix_command(
     detail: Option<&str>,
     state: DoctorState,
 ) -> Option<String> {
-    extract_fix_command_for_user(id, detail, state, None)
+    extract_fix_command_with_reason_for_user(id, detail, state, None, None)
 }
 
 /// Extract a share-safe suggested CLI fix command from a doctor check's detail
@@ -638,12 +664,22 @@ pub(in crate::tui) fn extract_fix_command_for_user(
     state: DoctorState,
     target_user: Option<&str>,
 ) -> Option<String> {
+    extract_fix_command_with_reason_for_user(id, detail, state, None, target_user)
+}
+
+pub(in crate::tui) fn extract_fix_command_with_reason_for_user(
+    id: &str,
+    detail: Option<&str>,
+    state: DoctorState,
+    reason: Option<CheckReason>,
+    target_user: Option<&str>,
+) -> Option<String> {
     if detail.is_some_and(|d| suppresses_cli_fix(id, d)) {
         return None;
     }
     let base = detail
         .and_then(extract_safe_command_from_text)
-        .or_else(|| default_fix_command(id, state))?;
+        .or_else(|| default_fix_command(id, state, reason, detail))?;
     Some(match target_user {
         Some(user) => scope_fix_command_to_user(&base, user),
         None => base,
@@ -957,6 +993,7 @@ pub(in crate::tui) fn rows_from_report_for_user(
         rows.push(DoctorCheckRow {
             id: "diagnostic-advisory".into(),
             state,
+            reason: None,
             detail: Some(body),
             fix_command,
         });
@@ -1128,6 +1165,11 @@ impl DoctorSheet {
         self.checks.get(idx)
     }
 
+    /// Stable identity of the currently selected check row (`R2-TUI-BUG-011`).
+    pub(in crate::tui) fn selected_check_id(&self) -> Option<String> {
+        self.selected_check().map(|c| c.id.clone())
+    }
+
     pub(in crate::tui) fn copyable_fix_command(&self, check: &DoctorCheckRow) -> Option<String> {
         check
             .fix_command
@@ -1137,10 +1179,14 @@ impl DoctorSheet {
 
     pub(in crate::tui) fn set_filter(&mut self, filter: DoctorFilter) {
         if self.filter != filter {
+            let prev_id = self.selected_check_id();
             self.filter = filter;
             self.selected = 0;
             self.scroll.set(0);
             self.detail_scroll = 0;
+            if self.selected_check_id() != prev_id {
+                self.feedback = None;
+            }
         }
     }
 
@@ -1174,6 +1220,7 @@ impl DoctorSheet {
 
     pub(in crate::tui) fn clamp_selection(&mut self) {
         let prev = self.selected;
+        let prev_id = self.selected_check_id();
         let len = self.filtered_indices().len();
         if len == 0 {
             self.selected = 0;
@@ -1185,6 +1232,9 @@ impl DoctorSheet {
         if self.selected != prev {
             self.detail_scroll = 0;
         }
+        if self.selected_check_id() != prev_id {
+            self.feedback = None;
+        }
     }
 
     pub(in crate::tui) fn move_selection(&mut self, delta: isize) {
@@ -1192,6 +1242,7 @@ impl DoctorSheet {
         if len == 0 {
             return;
         }
+        let prev_id = self.selected_check_id();
         let next = if delta < 0 {
             self.selected.saturating_sub(delta.unsigned_abs())
         } else {
@@ -1204,11 +1255,15 @@ impl DoctorSheet {
             self.detail_scroll = 0;
         }
         self.clamp_selection();
+        if self.selected_check_id() != prev_id {
+            self.feedback = None;
+        }
     }
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
         let prev = self.selected;
         let prev_scroll = self.scroll.get();
+        let prev_id = self.selected_check_id();
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
@@ -1224,11 +1279,11 @@ impl DoctorSheet {
         } else if self.selected >= next + h {
             self.selected = (next + h).saturating_sub(1).min(len.saturating_sub(1));
         }
-        if self.selected != prev || next != prev_scroll {
-            self.feedback = None;
-        }
         if self.selected != prev {
             self.detail_scroll = 0;
+        }
+        if self.selected != prev || next != prev_scroll || self.selected_check_id() != prev_id {
+            self.feedback = None;
         }
     }
 
@@ -1731,23 +1786,44 @@ impl App {
         if detail_area.height > 0 {
             let mut dlines = Vec::new();
             if let Some(sel) = sheet.selected_check() {
-                dlines.push(Line::from(vec![
+                let mut header_spans = vec![
                     Span::styled("Check: ", theme.muted_style()),
                     Span::styled(
                         format!("{} ({})", sel.title(), sel.id),
                         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ),
-                ]));
+                ];
+                if sel.reason == Some(CheckReason::RequiresAdmin) {
+                    header_spans.push(Span::styled(
+                        " · requires admin",
+                        Style::new().fg(theme.warn),
+                    ));
+                }
+                dlines.push(Line::from(header_spans));
                 let body = sel.detail.as_deref().unwrap_or(match sel.state {
+                    DoctorState::Unknown if sel.reason == Some(CheckReason::RequiresAdmin) => {
+                        "Requires administrator privileges; run Doctor (sudo) [D] or `sudo irlume doctor`."
+                    }
                     DoctorState::Unknown => {
-                        "Observation unavailable (may require administrator privileges or a running daemon)."
+                        "Observation unavailable (not established in this run)."
                     }
                     _ => "No additional details reported.",
                 });
                 dlines.push(Line::raw(body.to_string()));
                 if let Some(cmd) = sheet.copyable_fix_command(sel) {
+                    let is_generic_recheck =
+                        cmd == "irlume doctor" || cmd.starts_with("irlume doctor --user ");
+                    let (prefix, style) = if is_generic_recheck {
+                        ("Check again: ", theme.muted_style())
+                    } else if sel.reason == Some(CheckReason::RequiresAdmin)
+                        && cmd.starts_with("sudo irlume doctor")
+                    {
+                        ("Run as admin: ", Style::new().fg(theme.warn))
+                    } else {
+                        ("Fix: ", Style::new().fg(theme.ok))
+                    };
                     dlines.push(Line::from(vec![
-                        Span::styled("Fix: ", Style::new().fg(theme.ok)),
+                        Span::styled(prefix, style),
                         Span::raw(printable(&cmd)),
                         Span::styled("  ([y] copy)", theme.muted_style()),
                     ]));

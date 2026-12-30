@@ -744,6 +744,7 @@ fn run_checks_trusts_daemon_health_over_local_probes() {
     let mut app = test_app();
     // The "no face enrolled yet" verdict needs an observed empty list.
     app.profiles_loaded = true;
+    app.probes.active_backend = Some(Backend::Hybrid);
     app.health = Some(HealthInfo {
         tier: "secure".into(),
         rgb_dev: Some("/dev/video0".into()),
@@ -756,6 +757,7 @@ fn run_checks_trusts_daemon_health_over_local_probes() {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     app.run_checks();
     let find = |label: &str| {
@@ -827,6 +829,7 @@ fn run_checks_flags_version_skew_and_corrupt_enrollment() {
         apparmor: None,
         split_trust: None,
         model_cache: None,
+        debug_logging_active: None,
     });
     let mut snapshot = live_test_snapshot();
     snapshot.cameras.candidates[0].endpoint_paths =
@@ -888,6 +891,7 @@ fn run_checks_reports_only_the_pad_paths_a_missing_model_disables() {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
 
     app.run_checks();
@@ -923,6 +927,7 @@ fn run_checks_treats_legacy_pad_health_as_unknown() {
         apparmor: None,
         split_trust: None,
         model_cache: None,
+        debug_logging_active: None,
     });
 
     app.run_checks();

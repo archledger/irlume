@@ -367,6 +367,8 @@ enum Click {
     LogsRow(usize),
     /// Toggle live follow/pause inside `LogsDrawer`.
     LogsToggleFollow,
+    /// Toggle between general auth logs and local helper logs inside `LogsDrawer`.
+    LogsToggleSource,
     /// Trigger confirmed `sudo irlume logs` handoff from `LogsDrawer` on permission denied.
     LogsSudoHandoff,
     /// Jump the `LogsDrawer` scroll offset via its scrollbar track.
@@ -780,6 +782,8 @@ impl DiagnosticsTab {
 pub(super) enum ConfigResetTarget {
     Key(irlume_common::settings::SettingKey),
     Section(irlume_common::settings::SettingSection),
+    /// Reset every key across both Camera Controls and Preferences in one atomic CLI call (`--all`).
+    All,
 }
 
 /// Result from the off-thread settings observation worker.
@@ -825,8 +829,10 @@ pub(super) struct CommandPaletteState {
 pub(super) enum PaletteAction {
     GotoScreen(usize),
     JumpSetting(irlume_common::settings::SettingKey),
+    CustomGraceMs,
     InspectV4l2,
     ResetSection(irlume_common::settings::SettingSection),
+    ResetAllSettings,
     IrPreflight,
     RestartDaemon,
     OpenDoctorSheet,
@@ -903,6 +909,16 @@ enum Pending {
     EnrollName,
     RenameProfile(String),
     RenameScan(String, String),
+    /// Custom millisecond entry (`0..=60000`, blank resets to per-service defaults)
+    /// for `grace_ms` (`R2-PARITY-023`).
+    GraceMs,
+    /// Target profile selection when adding a secondary camera pair on an account
+    /// with 2+ profiles (`R2-PARITY-034`).
+    SecondaryCameraProfile {
+        pair_name: String,
+        choice: irlume_common::live_camera::EnrollmentCameraChoice,
+        status_note: String,
+    },
     // Masked password/passphrase entry, handled in-TUI (sent to the root daemon
     // over the socket; no sudo, no screen teardown). The first entry is held in
     // a Zeroizing<String> across the double-entry confirm so it is wiped from
@@ -1014,8 +1030,11 @@ enum Suspend {
         target: ConfigResetTarget,
         needs_yes: bool,
     },
-    /// Enroll a verified secondary camera pair via `irlume enroll --add-camera --camera-choice`.
-    EnrollAddCamera(irlume_common::live_camera::EnrollmentCameraChoice),
+    /// Enroll a verified secondary camera pair via `irlume enroll --add-camera [--name <profile>] --camera-choice`.
+    EnrollAddCamera {
+        choice: irlume_common::live_camera::EnrollmentCameraChoice,
+        profile: Option<String>,
+    },
 }
 
 /// What a y/n confirm modal executes on `[y]`: a daemon request (async, the
@@ -1153,6 +1172,15 @@ enum ResumeEnroll {
     Named(String),
 }
 
+/// Tracks an explicit Diagnostics repair until fresh observations settle (`R2-TUI-UX-002`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RepairRecheck {
+    pub(super) label: String,
+    pub(super) light_completed: Option<Instant>,
+    pub(super) machine_completed: Option<Instant>,
+    pub(super) profiles_completed: Option<Instant>,
+}
+
 /// One Repair-tab diagnostic row.
 #[derive(Clone)]
 struct Check {
@@ -1211,6 +1239,9 @@ struct HealthInfo {
     /// Host-local prepacked ONNX model cache status (ADR-0047).
     /// `None` when the daemon predates this field or runs `Backend::LiteRt`.
     model_cache: Option<irlume_common::ModelCacheStatus>,
+    /// Live runtime debug-tracing state reported by `Response::Health`.
+    /// `None` when the daemon predates this field.
+    debug_logging_active: Option<bool>,
 }
 
 /// Template-encryption + recovery status (`RecoveryStatus`).
@@ -1872,6 +1903,10 @@ struct App {
     /// Last IR liveness self-test result, shown on the Repair screen.
     /// Repair-tab diagnostics + selection.
     repair: Vec<Check>,
+    /// Active post-repair `"Checking again"` state (`R2-TUI-UX-002`).
+    repair_recheck: Option<RepairRecheck>,
+    /// Check label awaiting confirmation from Diagnostics `apply_fix`.
+    pending_repair_label: Option<String>,
     repair_sel: usize,
     repair_tab: DiagnosticsTab,
     /// The selected Diagnostics check is open in place (ADR-0030 §1.7):
@@ -1914,9 +1949,12 @@ struct App {
     /// Recovery reads, so a failed read is the running daemon's answer only
     /// when this poll saw it running.
     light_reach: crate::commands::DaemonReach,
-    /// Last ListProfiles error (corrupt enrollment / missing template key);
+    /// Last ListProfiles store error (corrupt enrollment / missing template key);
     /// distinguishes "file broken" from "no profiles" on the Repair tab.
     enroll_error: Option<String>,
+    /// Typed non-store ListProfiles failure (authorization, starting, busy,
+    /// transport, unsupported) kept distinct from store corruption (`R2-PARITY-004`).
+    enroll_query_failure: Option<crate::doctor::DaemonQueryFailure>,
     /// Daemon self-report (Request::Health): its camera tier and loaded models:
     /// ground truth for the Repair rows (static path probes lie when the daemon
     /// runs with its own env, e.g. a packaged install).
@@ -1942,6 +1980,8 @@ struct App {
     cam_ctrl_sel: usize,
     /// Scroll offset for Camera Controls list rendering.
     cam_ctrl_scroll: std::cell::Cell<usize>,
+    /// Visible row capacity of the Camera Controls list on the last draw pass.
+    cam_ctrl_page_h: std::cell::Cell<usize>,
     /// Narrow-viewport inline detail expansion toggle on Camera Controls (`Enter`).
     cam_ctrl_details_expanded: bool,
     /// Active category filter sub-tab on Settings (Preferences).
@@ -2012,9 +2052,10 @@ struct App {
     /// Current scroll offset and visible page height of `F2` More actions list.
     more_actions_scroll: std::cell::Cell<usize>,
     more_actions_page_h: std::cell::Cell<usize>,
-    /// Description preview scroll offset and max scroll for `F2` More actions.
+    /// Description preview scroll offset, max scroll, and painted rect for `F2` More actions.
     more_actions_desc_scroll: std::cell::Cell<u16>,
     more_actions_desc_max: std::cell::Cell<u16>,
+    more_actions_desc_rect: std::cell::Cell<Rect>,
     /// Separate Cameras summary vs details mode/selection scroll state.
     cam_page_mode: std::cell::Cell<(bool, usize)>,
     cam_summary_scroll: std::cell::Cell<u16>,
@@ -2358,6 +2399,8 @@ impl App {
             resume_new_enroll_on_load: None,
             identify_result: None,
             repair: Vec::new(),
+            repair_recheck: None,
+            pending_repair_label: None,
             repair_sel: 0,
             repair_tab: DiagnosticsTab::All,
             repair_expanded: false,
@@ -2376,6 +2419,7 @@ impl App {
             daemon_reach: crate::commands::DaemonReach::Down,
             light_reach: crate::commands::DaemonReach::Down,
             enroll_error: None,
+            enroll_query_failure: None,
             health: None,
             preferences: None,
             preferences_observed_at: None,
@@ -2388,6 +2432,7 @@ impl App {
             cam_ctrl_tab: CameraControlsTab::All,
             cam_ctrl_sel: 0,
             cam_ctrl_scroll: std::cell::Cell::new(0),
+            cam_ctrl_page_h: std::cell::Cell::new(1),
             cam_ctrl_details_expanded: false,
             settings_tab: SettingsControlsTab::All,
             settings_sel: 0,
@@ -2425,6 +2470,7 @@ impl App {
             more_actions_page_h: std::cell::Cell::new(8),
             more_actions_desc_scroll: std::cell::Cell::new(0),
             more_actions_desc_max: std::cell::Cell::new(0),
+            more_actions_desc_rect: std::cell::Cell::new(Rect::default()),
             cam_page_mode: std::cell::Cell::new((false, 0)),
             cam_summary_scroll: std::cell::Cell::new(0),
             cam_candidate_scroll: std::cell::Cell::new(0),
@@ -2550,6 +2596,56 @@ impl App {
             },
             &self.repair,
         );
+        // Account maintenance without an attached camera (`R2-PARITY-013`):
+        // existing face enrollments or encrypted recovery state stay reachable
+        // for inspection, deletion, or key restore even when the camera is
+        // unplugged or absent.
+        let has_face_maintenance = !self.profiles.is_empty()
+            || !self.camera_groups.is_empty()
+            || self.enroll.is_some()
+            || self.enrollment_result.is_some();
+        if has_face_maintenance && !self.visible.contains(&SC_PROFILES) {
+            let insert_at = self
+                .visible
+                .iter()
+                .position(|screen| *screen == SC_WELCOME)
+                .map_or(0, |pos| pos + 1);
+            self.visible.insert(insert_at, SC_PROFILES);
+        }
+        let has_recovery_maintenance =
+            self.recovery.is_some_and(|r| r.encrypted || r.recovery_set) || has_face_maintenance;
+        if self.advanced && self.keyring_armed == Some(true) && !self.visible.contains(&SC_KEYRING)
+        {
+            let insert_at = self
+                .visible
+                .iter()
+                .position(|screen| {
+                    matches!(
+                        *screen,
+                        SC_RECOVERY
+                            | SC_PAM
+                            | SC_REPAIR
+                            | SC_CAMERAS
+                            | SC_CAMERA_CONTROLS
+                            | SC_SETTINGS
+                    )
+                })
+                .unwrap_or(self.visible.len());
+            self.visible.insert(insert_at, SC_KEYRING);
+        }
+        if self.advanced && has_recovery_maintenance && !self.visible.contains(&SC_RECOVERY) {
+            let insert_at = self
+                .visible
+                .iter()
+                .position(|screen| {
+                    matches!(
+                        *screen,
+                        SC_PAM | SC_REPAIR | SC_CAMERAS | SC_CAMERA_CONTROLS | SC_SETTINGS
+                    )
+                })
+                .unwrap_or(self.visible.len());
+            self.visible.insert(insert_at, SC_RECOVERY);
+        }
         if ((self.advanced && self.current_inventory().is_some()) || self.screen == SC_CAMERAS)
             && !self.visible.contains(&SC_CAMERAS)
         {
@@ -2582,13 +2678,24 @@ impl App {
                 .unwrap_or((*selected).min(self.visible.len() - 1));
         }
         if !self.visible.contains(&self.screen) {
-            let cur = self.screen;
-            self.screen = self
-                .visible
-                .iter()
-                .copied()
-                .min_by_key(|&s| s.abs_diff(cur))
-                .unwrap_or(0);
+            let lost = self.screen;
+            self.screen = if self.visible.contains(&SC_WELCOME) {
+                SC_WELCOME
+            } else {
+                self.visible.first().copied().unwrap_or(0)
+            };
+            // Explain hardware-driven unavailability when a screen vanishes while
+            // active, instead of silently snapping onto an unrelated page (`R2-VM-VIS-002`).
+            if lost != SC_WELCOME && (self.advanced || !Self::is_advanced_only_screen(lost)) {
+                let reason = self.hidden_section_reason(lost);
+                let repair_title = self.screen_title(SC_REPAIR);
+                let msg = format!(
+                    "{} is unavailable: {reason}. Open {repair_title} (6) for details.",
+                    self.screen_title(lost)
+                );
+                self.log('·', &msg);
+                self.show_toast_kind(msg, ToastKind::Warn);
+            }
         }
         // Clamp the hub selection into the list it now has.
         let rows = self.hub_rows().len();
@@ -2629,6 +2736,12 @@ impl App {
             (health.last_success.is_some() || health.last_request_failed())
                 && (live.last_success.is_some() || live.last_request_failed())
         };
+        let profiles_observed = {
+            let profiles = self.freshness.observation(Source::Profiles);
+            self.profiles_loaded
+                || profiles.last_success.is_some()
+                || profiles.last_request_failed()
+        };
         let fp_observed = {
             let fp = self.freshness.observation(Source::FingerprintReader);
             let machine = self.freshness.observation(Source::Machine);
@@ -2638,7 +2751,14 @@ impl App {
                 || machine.last_request_failed()
         };
         match dest {
-            SC_PROFILES | SC_RECOVERY => camera_observed,
+            SC_PROFILES | SC_RECOVERY => {
+                let confirmed_camera = camera_observed
+                    && (self.caps.rgb
+                        || self.caps.ir_pair
+                        || self.reported_caps.rgb
+                        || self.reported_caps.ir_pair);
+                confirmed_camera || (camera_observed && (profiles_observed || !self.daemon_up))
+            }
             SC_FINGERPRINT => fp_observed,
             SC_KEYRING => {
                 let confirmed_ir =
@@ -2659,11 +2779,14 @@ impl App {
             && !self.freshness.cycle(Worker::Live).pending()
             && self.freshness.cycle(Worker::Light).completed.is_some()
             && self.freshness.cycle(Worker::Live).completed.is_some();
+        let profiles_settled = self.profiles_load.is_none()
+            && !self.freshness.cycle(Worker::Profiles).pending()
+            && (self.freshness.cycle(Worker::Profiles).completed.is_some() || !self.daemon_up);
         let fp_settled = self.probes_load.is_none()
             && !self.freshness.cycle(Worker::Machine).pending()
             && self.freshness.cycle(Worker::Machine).completed.is_some();
         match dest {
-            SC_PROFILES | SC_RECOVERY => camera_settled,
+            SC_PROFILES | SC_RECOVERY => camera_settled && profiles_settled,
             SC_FINGERPRINT => fp_settled,
             SC_KEYRING => camera_settled && fp_settled,
             _ => false,
@@ -3326,4 +3449,5 @@ mod tests {
     include!("tui/wave3_tests.rs");
     include!("tui/camera_controls_tests.rs");
     include!("tui/batch_c6_tests.rs");
+    include!("tui/r2_pr3_tests.rs");
 }

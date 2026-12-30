@@ -295,6 +295,7 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
     };
     let del = fps_value(ev.delivered_num, ev.delivered_den);
     let flr = fps_value(u64::from(ev.floor_num), u64::from(ev.floor_den));
+    let eff_flr = flr * f64::from(ev.tolerance_percent) / 100.0;
     lines.push(Line::from(vec![
         Span::styled("  format     ", theme.muted_style()),
         Span::raw(fmt),
@@ -302,7 +303,10 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
     lines.push(Line::from(vec![
         Span::styled("  delivered  ", theme.muted_style()),
         Span::styled(
-            format!("{del:.1} fps (floor {flr:.1} fps)"),
+            format!(
+                "{del:.1} fps (floor {flr:.1} fps, {}% = {eff_flr:.1} fps)",
+                ev.tolerance_percent
+            ),
             Style::new().fg(if ev.meets_floor { theme.ok } else { theme.err }),
         ),
     ]));
@@ -333,11 +337,16 @@ fn format_evidence_lines(title: &str, role: &CameraRoleDiagnostic) -> Vec<Line<'
         }
         (None, None) => {}
     }
+    let span_s = ev.window_span_us as f64 / 1_000_000.0;
     lines.push(Line::from(vec![
-        Span::styled("  drops/win  ", theme.muted_style()),
+        Span::styled("  window     ", theme.muted_style()),
+        Span::raw(format!("{} deltas over {span_s:.2} s", ev.window_count)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  drops      ", theme.muted_style()),
         Span::raw(format!(
-            "{} drops · {} frames",
-            ev.cumulative_drops, ev.window_count
+            "{} cumulative drops (latest gap {})",
+            ev.cumulative_drops, ev.sequence_gap
         )),
     ]));
     if let Some(parked) = ev.parked_startup_buffers {
@@ -516,6 +525,16 @@ impl App {
             KeyCode::PageDown => {
                 if let Some(sheet) = self.camera_diag_sheet.as_mut() {
                     sheet.scroll_by(6);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                    sheet.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(sheet) = self.camera_diag_sheet.as_mut() {
+                    sheet.scroll = sheet.max_scroll.get();
                 }
             }
             KeyCode::Char('r') => {

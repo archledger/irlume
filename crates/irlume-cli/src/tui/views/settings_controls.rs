@@ -131,10 +131,10 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
             "Require 'yes' confirmation at sudo/polkit prompts (OFF = hands-free)"
         }
         SettingKey::EnforceBiopolicy => {
-            "Restrict keyring release to login/elevation; password always stays available"
+            "Enforce full service-class auth policy (keyring release, lock-screen, elevation)"
         }
         SettingKey::PrivilegedGroupedPadEvidence => {
-            "Use grouped PAD collection & grace window on privileged prompts"
+            "Permit grouped PAD evidence on eligible sequential/concurrent privileged prompts"
         }
         SettingKey::AllowExternalSplitCameras => {
             "Permit split camera pairs on devices not reported as fixed"
@@ -168,16 +168,16 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
             "Escape hatch for faulty ACPI lid switches. Takes effect live on checks while keeping the persistent PrepareForSleep D-Bus monitor active."
         }
         SettingKey::FaceSensorPolicy => {
-            "Experimental IR-only skips RGB liveness checks and is not qualified; run IR-only preflight before enabling. Enabled policy does not guarantee readiness or a successful login."
+            "Experimental IR-only skips RGB liveness checks and is not qualified. While Dual is selected, check prerequisites manually (IR pair, enrollment, calibrated IR ratio) before opting in; `irlume auth sensor preflight` validates IR-only once selected (exits non-zero under Dual). Enabled policy does not guarantee readiness or a successful login."
         }
         SettingKey::PrivilegedFaceConsent => {
             "Machine-wide for sudo/polkit: both pam_irlume and irlumed evaluate this policy and must agree. ON requires typing 'yes' before one face attempt; OFF enables hands-free prompts. An environment override (IRLUME_PRIVILEGED_FACE_CONSENT) locks the saved setting."
         }
         SettingKey::EnforceBiopolicy => {
-            "Opt-in operation-class gate: restricts keyring release to Login/Elevation while lock screens stay verify-only; password always remains available. An environment override (IRLUME_ENFORCE_BIOPOLICY) locks the saved setting."
+            "Opt-in service-class gate: restricts keyring release to Login/Elevation while lock screens stay verify-only. When OFF, separate RGB-only login and polkit service limits still apply; password always remains available. An environment override (IRLUME_ENFORCE_BIOPOLICY) locks the saved setting."
         }
         SettingKey::PrivilegedGroupedPadEvidence => {
-            "When ON (default), privileged prompts use grouped concurrent PAD collection and the longer grace window."
+            "When ON (default), privileged prompts permit grouped PAD evidence collection on eligible sequential or concurrent capture routes within the privileged grace window."
         }
         SettingKey::AllowExternalSplitCameras => {
             "Permits split camera pairs not reported as fixed; forbid_external_cameras=1 still blocks external cameras."
@@ -407,18 +407,59 @@ impl App {
             .flatten()
     }
 
+    /// Action key table for Camera Controls (`SC_CAMERA_CONTROLS`), omitting
+    /// row-bound `space`/`enter` when filtering leaves zero matching rows.
+    pub(in crate::tui) fn camera_controls_screen_actions(
+        &self,
+    ) -> &'static [(&'static str, &'static str)] {
+        match (self.camera_controls_row_count() > 0, self.restart_needed) {
+            (true, true) => &[
+                ("space", "Toggle Setting…"),
+                ("f", "Filter Category"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("r", "Refresh"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, false) => &[
+                ("space", "Toggle Setting…"),
+                ("f", "Filter Category"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+                ("r", "Refresh"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, true) => &[
+                ("f", "Filter Category"),
+                ("r", "Refresh"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+            ],
+            (false, false) => &[
+                ("f", "Filter Category"),
+                ("r", "Refresh"),
+                ("p", "Inspect V4L2…"),
+                ("R", "Reset Defaults…"),
+            ],
+        }
+    }
+
     /// Action key table for Preferences (`SC_SETTINGS`), unifying `[o]` as
     /// `Sensor Policy…` and `[c]` as `Readiness…` across buttons, F6, footer,
-    /// and Help.
+    /// and Help, and omitting row-bound `space`/`enter` when zero rows match.
     pub(in crate::tui) fn settings_screen_actions(
         &self,
     ) -> &'static [(&'static str, &'static str)] {
+        let has_rows = self.settings_section_row_count() > 0;
         match (
             self.consent_override_active(),
             self.biopolicy_override_active(),
             self.restart_needed,
+            has_rows,
         ) {
-            (true, true, true) => &[
+            (true, true, true, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -428,7 +469,15 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, true, false) => &[
+            (true, true, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+            ],
+            (true, true, false, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -437,7 +486,14 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, false, true) => &[
+            (true, true, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+            ],
+            (true, false, true, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -448,7 +504,16 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, false, false) => &[
+            (true, false, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+            ],
+            (true, false, false, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -458,7 +523,15 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, true, true) => &[
+            (true, false, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+            ],
+            (false, true, true, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -469,7 +542,16 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, true, false) => &[
+            (false, true, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+            ],
+            (false, true, false, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -479,7 +561,15 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, false, true) => &[
+            (false, true, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+            ],
+            (false, false, true, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -491,7 +581,17 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, false, false) => &[
+            (false, false, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+            ],
+            (false, false, false, true) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -501,6 +601,15 @@ impl App {
                 ("R", "Reset Defaults…"),
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
+            ],
+            (false, false, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
             ],
         }
     }
@@ -713,6 +822,12 @@ impl App {
             );
             self.log('·', msg.clone());
             self.show_toast_kind(msg, ToastKind::Warn);
+        } else {
+            self.log(
+                '·',
+                "No matching setting selected (press Esc to clear filter or f to change category)",
+            );
+            self.show_toast("No matching setting selected", false);
         }
     }
 
@@ -741,17 +856,13 @@ impl App {
         if let Some(idx) = row_idx {
             self.settings_filter_anchor = None;
             match self.screen {
-                SC_CAMERA_CONTROLS => {
-                    if self.cam_ctrl_sel != idx {
-                        self.cam_ctrl_sel = idx;
-                        self.inspector_scroll = 0;
-                    }
+                SC_CAMERA_CONTROLS if self.cam_ctrl_sel != idx => {
+                    self.cam_ctrl_sel = idx;
+                    self.inspector_scroll = 0;
                 }
-                SC_SETTINGS => {
-                    if self.settings_sel != idx {
-                        self.settings_sel = idx;
-                        self.inspector_scroll = 0;
-                    }
+                SC_SETTINGS if self.settings_sel != idx => {
+                    self.settings_sel = idx;
+                    self.inspector_scroll = 0;
                 }
                 _ => {}
             }
@@ -1382,6 +1493,7 @@ impl App {
                 .filter(|d| d.section() == section)
                 .map(|d| d.key)
                 .collect(),
+            ConfigResetTarget::All => ALL_SETTINGS.iter().map(|d| d.key).collect(),
         };
         if let Some((key, env_var)) = affected_keys
             .iter()
@@ -1406,12 +1518,13 @@ impl App {
         }
         let needs_yes = match target {
             ConfigResetTarget::Key(key) => key.def().requires_confirmation_for_reset(),
-            ConfigResetTarget::Section(_) => true,
+            ConfigResetTarget::Section(_) | ConfigResetTarget::All => true,
         };
         let body = self.build_reset_confirm_body(target, needs_yes);
         let verb = match target {
             ConfigResetTarget::Key(_) => "Reset Key",
             ConfigResetTarget::Section(_) => "Reset Defaults",
+            ConfigResetTarget::All => "Reset All",
         };
         self.confirm = Some((
             body,
@@ -1516,6 +1629,20 @@ impl App {
                 lines.push(String::new());
                 lines.push(format!("Command: {cmd}"));
             }
+            ConfigResetTarget::All => {
+                let flag = if needs_yes { " --yes" } else { "" };
+                let cmd = format!("sudo irlume config reset --all{flag}");
+                lines.push(
+                    "Reset ALL Camera Controls and Settings to built-in defaults?".to_owned(),
+                );
+                lines.push(String::new());
+                lines.push(
+                    "Removes every saved key across both sections in /etc/irlume/settings.conf in one atomic operation (including any security hardening overrides). Comments stay intact."
+                        .to_owned(),
+                );
+                lines.push(String::new());
+                lines.push(format!("Command: {cmd}"));
+            }
         }
         lines.join("\n")
     }
@@ -1535,8 +1662,8 @@ impl App {
         }
         let copied = emitted.is_some();
         if copied {
-            self.log('·', format!("copied CLI command: {cmd}"));
-            self.show_toast(format!("Copied: {cmd}"), false);
+            self.log('·', format!("clipboard request sent (CLI command): {cmd}"));
+            self.show_toast(format!("Clipboard request sent: {cmd}"), false);
         } else {
             let msg = format!("CLI command (clipboard unavailable): {cmd}");
             self.log('·', msg.clone());
@@ -1622,6 +1749,19 @@ impl App {
                 if !self.advanced {
                     self.enable_session_advanced();
                 }
+                // `R2-PARITY-024`: saved Camera Controls settings stay reachable
+                // offline from Command Palette (settings-only view, matching
+                // `--page camera-controls`), while live V4L2 probes remain gated.
+                if target_screen == SC_CAMERA_CONTROLS
+                    && !self.visible.contains(&SC_CAMERA_CONTROLS)
+                {
+                    let insert_at = self
+                        .visible
+                        .iter()
+                        .position(|screen| *screen == SC_SETTINGS)
+                        .unwrap_or(self.visible.len());
+                    self.visible.insert(insert_at, SC_CAMERA_CONTROLS);
+                }
                 if !self.visible.contains(&target_screen) {
                     let msg = format!(
                         "{} is unavailable: {}",
@@ -1655,7 +1795,17 @@ impl App {
                     self.settings_reveal.set(true);
                 }
             }
+            PaletteAction::CustomGraceMs => {
+                self.record_palette_recent(action);
+                self.open_custom_grace_ms_prompt();
+            }
             PaletteAction::InspectV4l2 => {
+                if !self.camera_controls_available() {
+                    let msg = "Live V4L2 inspection requires a detected camera.";
+                    self.log('·', msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 if !self.advanced {
                     self.enable_session_advanced();
                 }
@@ -1677,6 +1827,10 @@ impl App {
             PaletteAction::ResetSection(section) => {
                 self.record_palette_recent(action);
                 self.request_setting_reset(ConfigResetTarget::Section(section));
+            }
+            PaletteAction::ResetAllSettings => {
+                self.record_palette_recent(action);
+                self.request_setting_reset(ConfigResetTarget::All);
             }
             PaletteAction::IrPreflight => {
                 self.record_palette_recent(action);
@@ -1773,7 +1927,32 @@ impl App {
         ));
     }
 
-    /// Execute one item (`0..3`) of the open right-click Context Menu.
+    /// Open the validated custom millisecond prompt for `grace_ms` (`0..=60000`,
+    /// where `0` enables single-attempt behavior and blank resets to defaults)
+    /// (`R2-PARITY-023`).
+    pub(in crate::tui) fn open_custom_grace_ms_prompt(&mut self) {
+        if !self.guard_settings_writable(SettingKey::GraceMs.as_str()) {
+            return;
+        }
+        let obs = self.setting_observation(SettingKey::GraceMs);
+        let initial = obs.effective_value.unwrap_or_default();
+        self.input = Some((
+            "Auth grace window in milliseconds (0..=60000; 0 = single attempt, blank = per-service defaults):".into(),
+            initial,
+            Pending::GraceMs,
+        ));
+    }
+
+    /// Number of items shown in the settings row right-click context menu.
+    pub(in crate::tui) fn context_menu_item_count(key: SettingKey) -> usize {
+        if key == SettingKey::GraceMs {
+            CONTEXT_MENU_LABELS.len() + 1
+        } else {
+            CONTEXT_MENU_LABELS.len()
+        }
+    }
+
+    /// Execute one item of the open right-click Context Menu.
     pub(in crate::tui) fn execute_context_menu_item(&mut self, idx: usize) {
         let Some(menu) = self.context_menu.take() else {
             return;
@@ -1784,21 +1963,43 @@ impl App {
             2 => {
                 let _ = self.copy_setting_cli_command(menu.key);
             }
+            3 if menu.key == SettingKey::GraceMs => self.open_custom_grace_ms_prompt(),
             _ => {}
         }
     }
 
     /// Open the floating Context Menu if a right-click landed on a rendered setting row.
+    /// Routes through `top_layer()` so open context menus, sheets, modals, and
+    /// floating toasts never fall through to underlying rows (`R2-TUI-BUG-006`/`010`).
     pub(in crate::tui) fn on_right_click(&mut self, col: u16, row: u16, _area: Rect) {
-        if self.dialog_open()
-            || self.palette.is_some()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open
-            || self.active_sheet_open()
-            || self.enroll.is_some()
-            || self.daemon_task_running()
-        {
+        match self.top_layer() {
+            TopLayer::ContextMenu => {
+                if !self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    self.context_menu = None;
+                }
+                return;
+            }
+            TopLayer::PageContextMenu => {
+                if !self
+                    .overlay_rect
+                    .get()
+                    .is_some_and(|r| r.contains((col, row).into()))
+                {
+                    self.page_context_menu = None;
+                }
+                return;
+            }
+            TopLayer::Page => {}
+            _ => return,
+        }
+        if self.enroll.is_some() || self.daemon_task_running() {
+            return;
+        }
+        if self.toast_hit_at(col, row).is_some() {
             return;
         }
         let hit = self
@@ -1894,6 +2095,7 @@ impl App {
         // Render scrollable Camera Controls list with VerticalRight scrollbar.
         let row_height: u16 = if list_pane.height >= 8 { 2 } else { 1 };
         let visible_capacity = usize::from(list_pane.height / row_height).max(1);
+        self.cam_ctrl_page_h.set(visible_capacity);
         let show_scrollbar =
             total_rows > visible_capacity && list_pane.width > 5 && list_pane.height >= 2;
         let list_draw_area = if show_scrollbar {
@@ -3776,8 +3978,9 @@ impl App {
         let bounds = self.modal_bounds(f.area());
         let max_w = bounds.width.saturating_sub(2).max(1);
         let max_h = bounds.height.saturating_sub(1).max(3).min(bounds.height);
-        let width: u16 = 30u16.min(max_w);
-        let height: u16 = 5u16.min(max_h);
+        let item_count = Self::context_menu_item_count(menu.key);
+        let width: u16 = 34u16.min(max_w);
+        let height: u16 = u16::try_from(item_count + 2).unwrap_or(6).min(max_h);
         if width < 6 || height < 3 {
             // Keep outside-click dismissal functional even in an undersized viewport.
             self.overlay_rect.set(Some(Rect::default()));
@@ -3827,11 +4030,11 @@ impl App {
             self.hit(cr, Click::DialogKey(KeyCode::Esc));
         }
 
-        for (idx, label) in CONTEXT_MENU_LABELS
-            .iter()
-            .enumerate()
-            .take(usize::from(inner.height))
-        {
+        let mut labels: Vec<&str> = CONTEXT_MENU_LABELS.to_vec();
+        if menu.key == SettingKey::GraceMs {
+            labels.push("Enter custom ms (0..=60000)…");
+        }
+        for (idx, label) in labels.iter().enumerate().take(usize::from(inner.height)) {
             let row_rect = Rect::new(inner.x, inner.y.saturating_add(idx as u16), inner.width, 1);
             let hovered = self.is_hovered(row_rect);
             let style = if idx == menu.selected {

@@ -1672,6 +1672,25 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 app.poll();
             }
 
+            // Camera absence alone must still wait for Worker::Profiles so an
+            // existing enrollment can keep Faces/Recovery reachable (`R2-PARITY-013`).
+            assert_eq!(app.screen, SC_WELCOME);
+            assert_eq!(app.launch_destination, Some((SC_WELCOME, dest)));
+
+            let (tx, rx) = mpsc::channel();
+            app.profiles_load = Some(rx);
+            app.freshness.cycle_mut(Worker::Profiles).begin();
+            let _ = tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
+                profiles: Vec::new(),
+                camera_groups: Vec::new(),
+                camera_store_error: None,
+                primary_camera: None,
+                ir_ratio_calibrated: false,
+                require_eyes_open: false,
+            });
+            app.poll();
+
             // Once settled unavailable: stay on Overview (never silently jump to
             // Cameras or Login & Apps) and explain why in Activity + toast, using
             // the current mode's label for SC_REPAIR (`Health & Help` vs `Diagnostics`).

@@ -13,6 +13,8 @@ pub(in crate::tui) enum OverviewReadiness {
     Reconnecting,
     CaptureBlocked,
     LiveTransition,
+    DaemonAccessDenied,
+    DaemonStarting,
     DaemonDown,
     LiveUnavailable,
     FailedChecks,
@@ -68,12 +70,12 @@ impl App {
         // Overview subsystem tiles (Faces, Login & Apps, Password Wallet,
         // Diagnostics) first for the 2x2 interactive tile grid, followed by
         // Recovery and Fingerprint when visible.
+        let compatible_scans = self.live_scans();
+        let face_ready = self
+            .profiles_loaded
+            .then_some(scans > 0 && compatible_scans != Some(0));
         let all: [(&'static str, Option<bool>, usize); 6] = [
-            (
-                "Faces",
-                self.profiles_loaded.then_some(scans > 0),
-                SC_PROFILES,
-            ),
+            ("Faces", face_ready, SC_PROFILES),
             ("Login & Apps", self.login_wired_known(), SC_PAM),
             ("Password Wallet", self.keyring_armed, SC_KEYRING),
             (self.screen_title(SC_REPAIR), diagnostics, SC_REPAIR),
@@ -124,7 +126,7 @@ impl App {
     /// checklist row.
     pub(in crate::tui) fn welcome_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
         let primary = self.overview_primary().0;
-        let has_cam = self.caps.rgb;
+        let has_cam = self.face_method_active();
         let checklist = self.simple_checklist_active();
         // 0 = hidden, 1 = Set passphrase, 2 = Change passphrase, 3 = Restore template key
         let rec_kind = if !self.simple_checklist_recovery_visible() {
@@ -137,6 +139,13 @@ impl App {
             1u8
         };
         match (primary, has_cam, checklist, rec_kind) {
+            ("9", _, _, _) => &[
+                ("9", "Open Fingerprint"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
             ("d", true, true, 3) => &[
                 ("d", "Open Diagnostics"),
                 ("e", "Enroll Face"),
@@ -355,16 +364,41 @@ impl App {
             return ("e", "Enroll Face");
         }
         if has_failure {
-            ("d", "Open Diagnostics")
-        } else if self.caps.rgb && self.enrolled_known() == Some(false) {
+            return ("d", "Open Diagnostics");
+        }
+        if self.overview_fingerprint_only() {
+            let fp_enrolled = self
+                .source_usable(Source::Fingerprint)
+                .then_some(!self.fp.enrolled.is_empty());
+            return if fp_enrolled == Some(false) {
+                if self.visible.contains(&SC_FINGERPRINT) {
+                    ("9", "Open Fingerprint")
+                } else {
+                    ("r", "Refresh Status")
+                }
+            } else if fp_enrolled == Some(true)
+                && self.login_wired_known() == Some(false)
+                && !self.pam_writes_disabled_nixos()
+            {
+                ("w", "Connect Login")
+            } else if self.repair.iter().any(|c| c.sev == Sev::Warn) {
+                ("d", "Open Diagnostics")
+            } else {
+                ("r", "Refresh Status")
+            };
+        }
+        if self.face_method_active() && self.enrolled_known() == Some(false) {
             ("e", "Enroll Face")
-        } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
+        } else if self.enrolled_known() == Some(true)
+            && self.login_wired_known() == Some(false)
+            && !self.pam_writes_disabled_nixos()
+        {
             ("w", "Connect Login")
         } else if self.repair.iter().any(|c| c.sev == Sev::Warn) {
             ("d", "Open Diagnostics")
         } else if self.enrolled_known().is_none() {
             ("r", "Refresh Status")
-        } else if self.caps.rgb {
+        } else if self.face_method_active() {
             ("i", "Test Recognition (RGB)")
         } else {
             ("r", "Refresh Status")
@@ -565,11 +599,18 @@ impl App {
         ))
     }
 
-    /// True when face authentication is not applicable on this host and a
-    /// fingerprint reader is observed as the primary biometric method.
-    fn overview_fingerprint_only(&self) -> bool {
-        let face_applicable = self.caps.rgb && self.fp.method != "fingerprint";
-        !face_applicable && (self.fp_present || self.fp.available)
+    /// True when face authentication is the active/applicable biometric method
+    /// (camera available AND the user has not selected fingerprint-only mode).
+    pub(in crate::tui) fn face_method_active(&self) -> bool {
+        self.caps.rgb && self.fp.method != "fingerprint"
+    }
+
+    /// True when face authentication is not applicable on this host (either no
+    /// face camera or `method = fingerprint`) and fingerprint is the active
+    /// biometric path (`R2-PARITY-031`).
+    pub(in crate::tui) fn overview_fingerprint_only(&self) -> bool {
+        self.fp.method == "fingerprint"
+            || (!self.caps.rgb && (self.fp_present || self.fp.available))
     }
 
     /// Compute the unified readiness verdict shared between the Simple Mode
@@ -608,7 +649,13 @@ impl App {
         } else if live_transition {
             OverviewReadiness::LiveTransition
         } else if !self.daemon_up {
-            OverviewReadiness::DaemonDown
+            match self.daemon_reach {
+                crate::commands::DaemonReach::AccessDenied => OverviewReadiness::DaemonAccessDenied,
+                crate::commands::DaemonReach::Starting => OverviewReadiness::DaemonStarting,
+                crate::commands::DaemonReach::Down | crate::commands::DaemonReach::Running => {
+                    OverviewReadiness::DaemonDown
+                }
+            }
         } else if !live_ready {
             OverviewReadiness::LiveUnavailable
         } else if fails > 0 {
@@ -636,6 +683,8 @@ impl App {
             }
         } else if face_applicable && self.enrolled_known() == Some(false) {
             OverviewReadiness::NeedsEnroll
+        } else if self.enrolled_known() == Some(true) && self.live_scans() == Some(0) {
+            OverviewReadiness::Warnings(warns.max(1))
         } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
             OverviewReadiness::NeedsLoginWiring
         } else if self.enrolled_known() == Some(true) && self.login_wired_known().is_none() {
@@ -678,6 +727,18 @@ impl App {
                 "The daemon responded; its work state is changing or unavailable. F4 shows the current observation.",
                 widgets::CardTone::Neutral,
                 "Checking",
+            ),
+            OverviewReadiness::DaemonAccessDenied => (
+                "Daemon socket access denied",
+                "This user cannot connect to irlumed (EACCES). Open Diagnostics to check permissions or SELinux.",
+                widgets::CardTone::Err,
+                "Action Needed",
+            ),
+            OverviewReadiness::DaemonStarting => (
+                "Daemon is starting",
+                "irlumed is loading models; wait a few seconds and refresh.",
+                widgets::CardTone::Neutral,
+                "Starting",
             ),
             OverviewReadiness::DaemonDown => (
                 "Irlume needs attention",
@@ -894,11 +955,11 @@ impl App {
 
         let (primary_key, primary_label) = self.overview_primary();
         let mut hero_buttons = vec![widgets::ActionButton::primary(primary_key, primary_label)];
-        if self.caps.rgb
+        if self.face_method_active()
             && (primary_key == "i" || (primary_key == "d" && self.enrolled_known() == Some(false)))
         {
             hero_buttons.push(widgets::ActionButton::secondary("e", "Enroll Face"));
-        } else if primary_key == "w" && self.caps.rgb {
+        } else if primary_key == "w" && self.face_method_active() {
             hero_buttons.push(widgets::ActionButton::secondary(
                 "i",
                 "Test Recognition (RGB)",
@@ -1502,12 +1563,16 @@ impl App {
             }
             SC_KEYRING => {
                 let line1 = Line::from(self.overview_row_badge(SC_KEYRING, ok, scans));
-                let tpm_span = if !self.source_usable(Source::Machine) {
-                    Span::styled("◐ TPM checking", Style::new().fg(theme.warn))
-                } else if self.probes.tpm_present {
-                    Span::styled("● TPM 2.0 present", Style::new().fg(theme.ok))
-                } else {
-                    Span::styled("✕ No TPM detected", Style::new().fg(theme.err))
+                let tpm_span = match self.tpm_presence() {
+                    TpmPresence::Unknown => {
+                        Span::styled("◐ TPM checking", Style::new().fg(theme.warn))
+                    }
+                    TpmPresence::DaemonConfigured | TpmPresence::NodeObserved => {
+                        Span::styled("● TPM 2.0 present", Style::new().fg(theme.ok))
+                    }
+                    TpmPresence::Absent => {
+                        Span::styled("✕ No TPM detected", Style::new().fg(theme.err))
+                    }
                 };
                 vec![line1, Line::from(tpm_span)]
             }

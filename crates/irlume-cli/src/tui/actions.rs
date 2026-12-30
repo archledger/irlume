@@ -74,17 +74,52 @@ impl Invocation {
 }
 
 impl Field {
-    pub fn validate(&self, value: &str) -> Result<(), &'static str> {
+    /// Strictly parse a negative duration offset (such as `-90s`, `-10m`, `-2h`,
+    /// `-1d`) for the `logs --since` field only, normalizing to the positive
+    /// relative form (`90s`, `10m`, `2h`, `1d`) that `irlume logs` converts to
+    /// `"<N> <unit> ago"` (`R2-PARITY-029`). Option-shaped tokens like `--foo`,
+    /// `-f`, `-0s`, or `-90x` are rejected.
+    fn normalize_logs_negative_since(value: &str) -> Option<String> {
+        let rest = value.strip_prefix('-')?;
+        let unit_pos = rest.find(|c: char| !c.is_ascii_digit())?;
+        let digits = &rest[..unit_pos];
+        let unit = &rest[unit_pos..];
+        if digits.is_empty() || !digits.parse::<u64>().is_ok_and(|n| n > 0) {
+            return None;
+        }
+        let valid_unit = matches!(
+            unit,
+            "s" | "sec" | "m" | "min" | "h" | "hr" | "d" | "day" | "w" | "week"
+        );
+        valid_unit.then(|| format!("{digits}{unit}"))
+    }
+
+    pub fn validate_and_normalize_for(
+        &self,
+        action: Option<&Action>,
+        value: &str,
+    ) -> Result<String, &'static str> {
         if value.is_empty() {
             return if self.optional {
-                Ok(())
+                Ok(String::new())
             } else {
                 Err("Enter a value or press Esc to cancel.")
             };
         }
-        // Fields are values, not additional options. In particular a profile
-        // named --reset must not turn ordinary enrollment into replacement.
-        if value.starts_with('-') || value.chars().any(char::is_control) || value.len() > 1024 {
+        if value.chars().any(char::is_control) || value.len() > 1024 {
+            return Err(
+                "Use a value without control characters or a leading '-'; paths can start with ./.",
+            );
+        }
+        // Only `logs` `--since` accepts strictly parsed negative duration offsets (`R2-PARITY-029`).
+        let is_logs_since =
+            self.flag == Some("--since") && action.is_some_and(|a| a.args.first() == Some(&"logs"));
+        if value.starts_with('-') {
+            if is_logs_since {
+                if let Some(normalized) = Self::normalize_logs_negative_since(value) {
+                    return Ok(normalized);
+                }
+            }
             return Err(
                 "Use a value without control characters or a leading '-'; paths can start with ./.",
             );
@@ -94,7 +129,14 @@ impl Field {
         {
             return Err("Enter a positive whole number.");
         }
-        Ok(())
+        if self.flag == Some("--rgb-format") {
+            let lower = value.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "auto" | "yuyv" | "nv12" | "mjpg") {
+                return Err("Enter one of: auto, yuyv, nv12, or mjpg.");
+            }
+            return Ok(lower);
+        }
+        Ok(value.to_string())
     }
 }
 
@@ -148,7 +190,7 @@ pub(super) const SELINUX_STATUS: Action = Action {
     per_user: false,
     fields: &[],
 };
-pub(super) const SENSOR_PREFLIGHT: Action = Action { label: "Check IR-only readiness", description: "Checks this account's IR-only prerequisites without opening the camera or attempting authentication.", args: &["auth", "sensor", "preflight"], root: false, per_user: true, fields: &[] };
+pub(super) const SENSOR_PREFLIGHT: Action = Action { label: "Check IR-only readiness", description: "Checks this account's IR-only prerequisites when IR-only is selected (exits non-zero under Dual) without opening the camera or attempting authentication.", args: &["auth", "sensor", "preflight"], root: false, per_user: true, fields: &[] };
 pub(super) const WALLET_FORGET: Action = Action { label: "Forget wallet secret safely", description: "Removes a sealed login password or KDE wallet key. GNOME token disarm is unavailable; its envelope is retained.", args: &["keyring", "forget"], root: false, per_user: true, fields: &[] };
 pub(super) const WALLET_RESEAL: Action = Action { label: "Reseal wallet secret", description: "Uses the existing seal type to choose the safe recovery path after boot measurements change; may ask for your password privately.", args: &["reseal"], root: false, per_user: true, fields: &[] };
 pub(super) const CLEAR_EYES_OPEN: Action = Action {
@@ -166,38 +208,45 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Enroll with a chosen scan count", description: "Captures a face profile. Approve the OS authorization prompt when asked.", args: &["enroll"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Replace face enrollment", description: "Captures a replacement, then replaces existing profiles and camera binding only after success. Keeps the template key and recovery setup. Requires OS authorization.", args: &["enroll", "--reset"], root: false, per_user: true, fields: &[NAME, SCANS] },
     Action { label: "Add a chosen number of scans", description: "Captures additional scans for an existing profile. Requires OS authorization.", args: &["profiles", "add-scan"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
-    Action { label: "Refresh oldest scans (improve)", description: "Engages the camera. Captures fresh scans and replaces the oldest scans on a full profile (generational refresh). Requires OS authorization.", args: &["enroll", "--improve", "--refresh"], root: false, per_user: true, fields: &[PROFILE_OPT, SCANS] },
-    Action { label: "Refresh oldest scans on a profile", description: "Engages the camera. Captures scans and prunes the oldest scans on the named profile when at the 30-scan limit. Requires OS authorization.", args: &["profiles", "add-scan", "--refresh"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
-    Action { label: "Enroll secondary camera pair", description: "Engages the camera. Enrolls the active secondary camera pair for this account after OS authorization (primary enrollment is preserved).", args: &["enroll", "--add-camera"], root: false, per_user: true, fields: &[NAME, SCANS] },
-    Action { label: "Remove scans for a recognizer", description: "Requires OS approval. Deletes that recognizer's scans and calibrations across this account. Empty profiles are deleted; removing the last profile also erases the added cameras' scans and recovery. This cannot be undone.", args: &["profiles", "forget-model"], root: false, per_user: true, fields: &[Field { label: "Recognizer tag: shipped or embed:<sha256> (see profile listing)", flag: None, optional: false }] },
+    Action { label: "Refresh oldest scans (improve)", description: "Engages the camera. Generational refresh on the primary profile only: appends while under 30 scans, or replaces the oldest eligible scans while keeping the protected baseline. Requires OS authorization.", args: &["enroll", "--improve", "--refresh"], root: false, per_user: true, fields: &[PROFILE_OPT, SCANS] },
+    Action { label: "Refresh oldest scans on a profile", description: "Engages the camera. Generational refresh on the primary profile only: appends while under the 30-scan limit, or replaces the oldest eligible scans while keeping the protected baseline. Requires OS authorization.", args: &["profiles", "add-scan", "--refresh"], root: false, per_user: true, fields: &[PROFILE, SCANS] },
+    Action { label: "Enroll secondary camera pair", description: "Engages the camera. Enrolls the active secondary camera pair for this account after OS authorization (primary enrollment is preserved; remove any stale secondary camera groups first).", args: &["enroll", "--add-camera"], root: false, per_user: true, fields: &[NAME, SCANS] },
+    Action { label: "Remove scans for a recognizer", description: "Requires OS approval. Deletes that recognizer's scans and calibrations across this account. Empty profiles are deleted; removing the last profile also retires the template key, recovery passphrase, and added cameras' scans. Account password, password wallet, and retry state stay untouched. This cannot be undone.", args: &["profiles", "forget-model"], root: false, per_user: true, fields: &[Field { label: "Recognizer tag: shipped or embed:<sha256> (see profile listing)", flag: None, optional: false }] },
     CLEAR_EYES_OPEN,
     Action { label: "List profiles and recognizer tags", description: "Shows profiles and scans for the selected account, including recognizer ownership.", args: &["profiles", "list"], root: false, per_user: true, fields: &[] },
     Action { label: "List all camera devices", description: "Read-only camera census, including unsupported devices and classification evidence.", args: &["camera", "census"], root: false, per_user: false, fields: &[] },
     Action { label: "Show full capture qualification", description: "Shows the daemon's active schedule, qualification reason and exact camera context.", args: &["camera-mode"], root: false, per_user: false, fields: &[] },
     Action { label: "Run camera diagnostics", description: "Opens the camera and captures gated samples to measure delivered-rate, negotiated format, skew, and stream evidence in a human-readable report.", args: &["camera", "diagnostics"], root: false, per_user: false, fields: &[] },
+    Action { label: "Run camera diagnostics (chosen RGB format)", description: "Opens the camera and measures diagnostics with a specific decodable RGB format (auto, yuyv, nv12, or mjpg) without changing saved qualifications.", args: &["camera", "diagnostics"], root: false, per_user: false, fields: &[Field { label: "RGB format: auto, yuyv, nv12, or mjpg", flag: Some("--rgb-format"), optional: false }] },
     Action { label: "Run concurrent camera diagnostics", description: "Opens RGB and IR cameras together and captures gated samples under one paired diagnostic lease (refused on RGB-only or split pairs).", args: &["camera", "diagnostics", "--concurrent"], root: false, per_user: false, fields: &[] },
     Action { label: "Compare camera RGB formats", description: "Opens the camera and measures every advertised decodable RGB format (YUYV, NV12, MJPG) in order without changing saved qualifications.", args: &["camera", "diagnostics", "--compare-formats"], root: false, per_user: false, fields: &[] },
+    Action { label: "Compare camera RGB formats concurrently", description: "Opens RGB and IR cameras together and compares every advertised decodable RGB format under one paired diagnostic lease (refused on RGB-only or split pairs).", args: &["camera", "diagnostics", "--concurrent", "--compare-formats"], root: false, per_user: false, fields: &[] },
     Action { label: "List split camera authorizations", description: "Read-only listing of authorized split RGB + IR camera pairs and current candidates.", args: &["split", "list"], root: false, per_user: false, fields: &[] },
+    Action { label: "Compare saved vs running split-camera status", description: "Compares the saved split-camera opt-in in settings.conf against the running daemon latch. Reading settings.conf may require administrator access.", args: &["split", "experimental", "status"], root: true, per_user: false, fields: &[] },
     Action { label: "Split camera authorization status", description: "Shows the split camera authorization store state, record count, and selection status. Requires administrator access.", args: &["split", "status"], root: true, per_user: false, fields: &[] },
     Action { label: "Tune capture with a chosen round count", description: "Engages RGB and IR cameras and stores qualification for the exact device context. Requires administrator access.", args: &["camera-tune"], root: true, per_user: false, fields: &[Field { label: "Measurement rounds (blank uses the CLI default)", flag: Some("--rounds"), optional: true }] },
-    Action { label: "Record a diagnostic trace", description: "Requires administrator access. Records sensitive diagnostic measurements for a bounded duration, with no frames, embeddings or credentials. Review before sharing.", args: &["trace", "record"], root: true, per_user: false, fields: &[Field { label: "Duration, e.g. 60s (blank uses 60s; maximum 5m)", flag: Some("--duration"), optional: true }, OUTPUT] },
-    Action { label: "Explain a recorded trace", description: "Validates a trace file and displays its timeline. Sensitive diagnostic measurements may appear. No camera capture.", args: &["trace", "explain"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
-    Action { label: "Summarize a recorded trace", description: "Produces a share-safe trace summary from a recorded .jsonl trace file without opening the camera.", args: &["trace", "summary"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
-    Action { label: "Analyze a recorded trace", description: "Analyzes a recorded .jsonl trace file (schema 5 or newer) for stage timings and stream diagnostics without opening the camera.", args: &["trace", "analyze"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Tune capture and emit qualification record", description: "Engages RGB and IR cameras, stores qualification, and writes a qualification measurement record JSON file. Requires administrator access.", args: &["camera-tune"], root: true, per_user: false, fields: &[Field { label: "Record file path (.json)", flag: Some("--emit-record"), optional: false }, Field { label: "Measurement rounds (blank uses the CLI default)", flag: Some("--rounds"), optional: true }] },
+    Action { label: "Replay and verify a qualification record", description: "Engages RGB and IR cameras using the reference record's round count and compares against the saved qualification record. Requires administrator access.", args: &["camera-tune"], root: true, per_user: false, fields: &[Field { label: "Reference record file path (.json)", flag: Some("--verify-record"), optional: false }] },
+    Action { label: "Record a diagnostic trace", description: "Requires administrator access. Writes a root-owned 0600 raw trace file containing sensitive diagnostic measurements (no frames, embeddings, or credentials). Keep raw traces local and private; only share a reviewed trace summary.", args: &["trace", "record"], root: true, per_user: false, fields: &[Field { label: "Duration, e.g. 60s (blank uses 60s; maximum 5m)", flag: Some("--duration"), optional: true }, OUTPUT] },
+    Action { label: "Summarize a recorded trace (admin, share-safe)", description: "Requires administrator access to read root-owned 0600 trace files without relaxing permissions. Produces a share-safe summary; review before sharing.", args: &["trace", "summary"], root: true, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Summarize a recorded trace (readable file)", description: "Produces a share-safe summary from a user-readable .jsonl trace file without opening the camera. Default recorded traces are root-owned 0600; use the admin summary route for those.", args: &["trace", "summary"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Explain a recorded trace", description: "Validates a user-readable trace file and displays its timeline (private; do not share raw timelines). Default recorded traces are root-owned 0600 and need `sudo irlume trace explain <file>` in a terminal; use the share-safe summary for reports.", args: &["trace", "explain"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
+    Action { label: "Analyze a recorded trace", description: "Analyzes a user-readable .jsonl trace file (schema 5+) for stage timings and stream diagnostics (private; do not share raw output). Default recorded traces are root-owned 0600 and need `sudo irlume trace analyze <file>` in a terminal.", args: &["trace", "analyze"], root: false, per_user: false, fields: &[TRACE_FILE, OUTPUT] },
     Action { label: "Create a support report with options", description: "Read-only report from share-safe facts. No camera capture. Output must end in .txt; existing files are preserved.", args: &["support-report"], root: false, per_user: false, fields: &[OUTPUT, SINCE] },
     Action { label: "Create a support report with camera probe", description: "Engages the camera for one bounded probe. Requires administrator access. Review the report before sharing.", args: &["support-report", "--probe"], root: true, per_user: false, fields: &[OUTPUT, SINCE] },
-    Action { label: "Follow authentication logs", description: "Shows live system logs until Ctrl-C. Debug logs may contain sensitive measurements. Returns to the TUI afterward.", args: &["logs", "-f"], root: true, per_user: false, fields: &[Field { label: "Since, e.g. 10 min ago (blank uses the CLI default)", flag: Some("--since"), optional: true }] },
+    Action { label: "Follow authentication logs", description: "Shows live system logs until Ctrl-C. Debug logs may contain sensitive measurements. Returns to the TUI afterward.", args: &["logs", "-f"], root: true, per_user: false, fields: &[Field { label: "Since, e.g. -90s or 10 min ago (blank uses the CLI default)", flag: Some("--since"), optional: true }] },
     FINGERPRINT_ONLY,
     Action { label: "Reconcile login wiring", description: "Reapplies saved system login wiring after distribution PAM regeneration. Requires administrator access.", args: &["login", "reconcile"], root: true, per_user: false, fields: &[] },
     Action { label: "Preview login wiring", description: "Read-only preview of the default login integration, without applying it.", args: &["login", "enable"], root: true, per_user: false, fields: &[] },
     Action { label: "Verify a login transaction", description: "Checks whether a recorded login transaction still matches the system. Displays a JSON report.", args: &["login", "verify", "--json"], root: true, per_user: false, fields: &[TRANSACTION] },
+    Action { label: "Preview login transaction rollback", description: "Read-only dry run of rolling back a recorded login transaction without applying changes. Displays a JSON report.", args: &["login", "rollback", "--json"], root: true, per_user: false, fields: &[TRANSACTION] },
     Action { label: "Roll back a login transaction", description: "Restores the recorded login configuration using the CLI's transaction checks. Requires administrator access. Displays a JSON report.", args: &["login", "rollback", "--apply", "--json"], root: true, per_user: false, fields: &[TRANSACTION] },
     Action { label: "Show runtime dependencies", description: "Checks installed runtime libraries and model files.", args: &["deps"], root: false, per_user: false, fields: &[] },
     Action { label: "Show installed model inventory", description: "Shows the machine-readable shipped model inventory. Third-party model loading is retired.", args: &["models", "list", "--json"], root: false, per_user: false, fields: &[] },
     Action { label: "Check for updates", description: "Checks the installation channel and available version without installing an update. Uses the network.", args: &["update", "--check"], root: false, per_user: false, fields: &[] },
     Action { label: "Show version", description: "Shows the version of the executable running this TUI.", args: &["version"], root: false, per_user: false, fields: &[] },
     Action { label: "Uninstall while keeping enrollment data", description: "Removes system integration while preserving enrollment data. The CLI asks its own uninstall confirmations in the terminal. Requires administrator access.", args: &["uninstall", "--keep-data"], root: true, per_user: false, fields: &[] },
-    Action { label: "Show log history", description: "Shows system authentication logs for a chosen time window. Debug logs may include sensitive measurements.", args: &["logs"], root: true, per_user: false, fields: &[Field { label: "Since, e.g. 10 min ago (blank uses the CLI default)", flag: Some("--since"), optional: true }] },
+    Action { label: "Show log history", description: "Shows system authentication logs for a chosen time window. Debug logs may include sensitive measurements.", args: &["logs"], root: true, per_user: false, fields: &[Field { label: "Since, e.g. -90s or 10 min ago (blank uses the CLI default)", flag: Some("--since"), optional: true }] },
     Action { label: "Connect login, sudo and app prompts", description: "Applies login wiring with both optional sudo and polkit integration. Requires administrator access; retains password fallback.", args: &["login", "enable", "--with-sudo", "--with-polkit", "--apply"], root: true, per_user: false, fields: &[] },
     Action { label: "Preview a login transaction", description: "Produces a machine-readable plan ID without applying a change.", args: &["login", "plan", "--json"], root: true, per_user: false, fields: &[Field { label: "Action: enable or disable", flag: Some("--action"), optional: false }] },
     Action { label: "Apply a prepared login transaction", description: "Applies a previously reviewed plan with the CLI's freshness and rollback checks. Requires administrator access.", args: &["login", "apply", "--json"], root: true, per_user: false, fields: &[Field { label: "Action: enable or disable", flag: Some("--action"), optional: false }, Field { label: "Plan ID from login plan", flag: Some("--plan-id"), optional: false }] },
@@ -207,8 +256,8 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Restore the enrollment key", description: "Asks for the recovery passphrase privately in the terminal and restores this account's template key.", args: &["recovery", "restore"], root: false, per_user: true, fields: &[] },
     Action { label: "Forget recovery setup", description: "Deletes this account's recovery wrap. Stored face profiles are retained. This removes the recovery route.", args: &["recovery", "forget"], root: false, per_user: true, fields: &[] },
     Action { label: "Rename a profile or scan", description: "Renames the selected account's profile, or the named scan within it. No camera required.", args: &["profiles", "rename"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank renames the whole profile)", flag: Some("--scan"), optional: true }, Field { label: "New name", flag: Some("--name"), optional: false }] },
-    Action { label: "Delete a profile or scan", description: "Permanently deletes the specified profile or scan for this account. A blank scan field means the WHOLE profile and all its scans.", args: &["profiles", "delete"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank deletes the WHOLE profile)", flag: Some("--scan"), optional: true }] },
-    Action { label: "Delete ALL face profiles and scans", description: "DESTRUCTIVE: permanently deletes all face profiles (primary and added cameras); cannot be undone. Password remains available. Requires OS authorization.", args: &["profiles", "delete", "--all"], root: false, per_user: true, fields: &[] },
+    Action { label: "Delete a profile or scan", description: "Permanently deletes the specified profile or scan for this account (requires OS approval). A blank scan field deletes the WHOLE profile and all its scans; removing the last profile also retires the template key, recovery passphrase, and added cameras' scans. Account password, password wallet, and retry state stay untouched.", args: &["profiles", "delete"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank deletes the WHOLE profile)", flag: Some("--scan"), optional: true }] },
+    Action { label: "Delete ALL face profiles and scans", description: "DESTRUCTIVE: permanently deletes all face profiles and scans across both backends (Hybrid and LiteRT), added cameras, template keys, and recovery; cannot be undone. Password remains available; wallet and retry state stay untouched. Requires OS authorization.", args: &["profiles", "delete", "--all"], root: false, per_user: true, fields: &[] },
 
     SENSOR_PREFLIGHT,
     WALLET_FORGET,

@@ -345,6 +345,92 @@ for v in "$spec_v" "$arch_v" "$nfpm_v"; do
     fail=1
   fi
 done
+# Compare the embedded KDE KCM plugin metadata version (`KPlugin.Version`)
+# against Cargo.toml structurally, and run embedded drift self-tests so a
+# stale plugin version cannot slip past candidate preparation.
+python3 - <<'PY' || fail=1
+import json
+from pathlib import Path
+import sys
+import tempfile
+import tomllib
+
+
+def cargo_package_version(manifest_path: Path) -> str:
+    doc = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    ver = doc.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(ver, str) or not ver.strip():
+        ver = doc.get("package", {}).get("version")
+    if not isinstance(ver, str) or not ver.strip():
+        raise ValueError(f"{manifest_path}: missing package version")
+    return ver.strip()
+
+
+def check_kcm_plugin_version(cargo_ver: str, metadata_path: Path) -> tuple[str | None, str | None]:
+    try:
+        raw = metadata_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"{metadata_path}: unreadable ({exc})"
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, f"{metadata_path}: invalid JSON ({exc})"
+    if not isinstance(meta, dict):
+        return None, f"{metadata_path}: top-level JSON must be an object"
+    kplugin = meta.get("KPlugin")
+    if not isinstance(kplugin, dict):
+        return None, f"{metadata_path}: missing KPlugin object"
+    plugin_ver = kplugin.get("Version")
+    if not isinstance(plugin_ver, str) or not plugin_ver.strip():
+        return None, f"{metadata_path}: missing or non-string KPlugin.Version"
+    if plugin_ver != cargo_ver:
+        return (
+            plugin_ver,
+            f"{metadata_path}: KPlugin.Version ({plugin_ver!r}) disagrees with Cargo.toml ({cargo_ver!r})",
+        )
+    return plugin_ver, None
+
+
+# Embedded drift tests: verify matching passes and drift/malformed metadata fail.
+with tempfile.TemporaryDirectory(prefix="irlume-kcm-ver-parity-") as tmp:
+    tmp_path = Path(tmp)
+    ok_meta = tmp_path / "ok.json"
+    ok_meta.write_text(json.dumps({"KPlugin": {"Version": "0.21.0"}}), encoding="utf-8")
+    got_ver, got_err = check_kcm_plugin_version("0.21.0", ok_meta)
+    assert got_ver == "0.21.0" and got_err is None, (got_ver, got_err)
+
+    drift_meta = tmp_path / "drift.json"
+    drift_meta.write_text(json.dumps({"KPlugin": {"Version": "0.20.0"}}), encoding="utf-8")
+    got_ver, got_err = check_kcm_plugin_version("0.21.0", drift_meta)
+    assert got_ver == "0.20.0" and got_err is not None and "disagrees" in got_err, (got_ver, got_err)
+
+    padded_meta = tmp_path / "padded.json"
+    padded_meta.write_text(json.dumps({"KPlugin": {"Version": " 0.21.0 "}}), encoding="utf-8")
+    got_ver, got_err = check_kcm_plugin_version("0.21.0", padded_meta)
+    assert got_ver == " 0.21.0 " and got_err is not None and "disagrees" in got_err, (got_ver, got_err)
+
+    missing_meta = tmp_path / "missing.json"
+    missing_meta.write_text(json.dumps({"KPlugin": {"Name": "irlume"}}), encoding="utf-8")
+    _, got_err = check_kcm_plugin_version("0.21.0", missing_meta)
+    assert got_err is not None and "KPlugin.Version" in got_err, got_err
+
+    bad_type_meta = tmp_path / "bad_type.json"
+    bad_type_meta.write_text(json.dumps({"KPlugin": {"Version": 21}}), encoding="utf-8")
+    _, got_err = check_kcm_plugin_version("0.21.0", bad_type_meta)
+    assert got_err is not None and "KPlugin.Version" in got_err, got_err
+
+    malformed_meta = tmp_path / "malformed.json"
+    malformed_meta.write_text("{not json", encoding="utf-8")
+    _, got_err = check_kcm_plugin_version("0.21.0", malformed_meta)
+    assert got_err is not None and "invalid JSON" in got_err, got_err
+
+cargo_ver = cargo_package_version(Path("Cargo.toml"))
+kcm_ver, kcm_err = check_kcm_plugin_version(cargo_ver, Path("kcm/src/kcm_irlume.json"))
+print(f"  kcm_irlume.json {kcm_ver or '<invalid>'}")
+if kcm_err is not None:
+    print(f"  ERROR: {kcm_err}")
+    sys.exit(1)
+PY
 # Packit otherwise uses the latest release tag and silently relabels a newer
 # candidate as that old version. Require the documented spec-version action;
 # the spec/Cargo comparison above then covers the value Packit consumes.

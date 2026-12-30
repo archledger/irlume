@@ -58,6 +58,18 @@ KCMUtils.SimpleKCM {
         && root.statusDoc.data ? root.statusDoc.data : null
     readonly property bool captureBlocked: !!root.status && !!root.status.camera
         && root.status.camera.capture_blocked === true
+    readonly property bool daemonReady: !!root.status && root.status.daemon === "running"
+    readonly property bool hasCameraRgb: !!root.status && !!root.status.camera
+        && root.status.camera.known === true && root.status.camera.rgb === true
+    readonly property bool hasIrPair: root.hasCameraRgb && root.status.camera.ir === true
+    readonly property bool rgbOnly: root.hasCameraRgb && root.status.camera.ir !== true
+    readonly property bool fpPresent: !!root.status && root.status.fingerprint_known === true
+        && root.status.fingerprint === true
+    readonly property bool fpAbsent: !!root.status && root.status.fingerprint_known === true
+        && root.status.fingerprint === false
+    readonly property bool tpmAbsent: !!root.status && !!root.status.recovery
+        && root.status.recovery.known === true && root.status.recovery.tpm_present === false
+    readonly property bool walletHardwareReady: root.hasIrPair || root.fpPresent
 
     // Sub-objects are guaranteed by the contract, but a short or malformed
     // document must degrade to "not determined" rows, never a TypeError.
@@ -81,20 +93,46 @@ KCMUtils.SimpleKCM {
     readonly property bool faceEnrolled: !!root.status && !!root.status.enrollment
         && root.status.enrollment.known === true && typeof root.status.enrollment.profiles === "number"
         && root.status.enrollment.profiles > 0
+    // Confirmed zero compatible scans for the active recognizer (Contract 1
+    // additive boolean; omitted when unknown/legacy/empty so unknown != 0).
+    readonly property bool enrollmentIncompatible: root.faceEnrolled
+        && root.status.enrollment.has_compatible_scans === false
     readonly property var enrollmentRow: {
         const e = (root.status && root.status.enrollment) || {};
         if (e.known !== true || typeof e.profiles !== "number") {
-            return {level: L.UNKNOWN, value: "not determined"};
+            return {level: L.UNKNOWN, value: "not determined", hint: ""};
         }
         if (e.profiles > 0) {
             const scans = typeof e.scans === "number" ? (", " + L.plural(e.scans, "scan", "scans")) : "";
-            return {level: L.GOOD, value: L.plural(e.profiles, "profile", "profiles") + scans};
+            if (root.enrollmentIncompatible) {
+                return {
+                    level: root.status.face_disabled === true ? L.NEUTRAL : L.ATTENTION,
+                    value: L.plural(e.profiles, "profile", "profiles") + scans
+                        + " (none compatible with active recognizer)",
+                    hint: "Stored profiles belong to another recognizer or backend. Enroll for the active recognizer or review backends in irlume."
+                };
+            }
+            return {level: L.GOOD, value: L.plural(e.profiles, "profile", "profiles") + scans, hint: ""};
         }
         if (root.status.face_disabled === true) {
-            return {level: L.NEUTRAL, value: "no face enrolled"};
+            return {level: L.NEUTRAL, value: "no face enrolled", hint: ""};
         }
-        return {level: L.ATTENTION, value: "no face enrolled yet"};
+        return {level: L.ATTENTION, value: "no face enrolled yet", hint: ""};
     }
+    readonly property string enrollmentActionText: {
+        if (!root.daemonReady || root.captureBlocked) {
+            return "";
+        }
+        if (root.faceEnrolled) {
+            return root.hasCameraRgb ? "Manage faces" : "Open irlume";
+        }
+        if (root.hasCameraRgb && root.status && root.status.face_disabled !== true
+                && root.status.enrollment && root.status.enrollment.known === true) {
+            return "Enroll face";
+        }
+        return "";
+    }
+    readonly property string enrollmentActionTarget: root.hasCameraRgb ? "faces" : "overview"
     readonly property bool keyringArmed: !!root.status && !!root.status.keyring
         && root.status.keyring.armed === true
     readonly property var keyringRow: {
@@ -104,10 +142,42 @@ KCMUtils.SimpleKCM {
             return {level: L.GOOD, value: "armed", hint: policy};
         }
         if (k.armed === false) {
+            if (root.tpmAbsent) {
+                return {
+                    level: L.NEUTRAL,
+                    value: "not armed",
+                    hint: "No TPM is available on this host to seal wallet unlock."
+                };
+            }
+            if (root.status && root.status.camera && root.status.camera.known === true
+                    && !root.hasIrPair && root.fpAbsent) {
+                return {
+                    level: L.NEUTRAL,
+                    value: "not armed",
+                    hint: "Wallet unlock requires an RGB + IR camera pair or a fingerprint reader."
+                };
+            }
             return {level: L.NEUTRAL, value: "not armed", hint: ""};
         }
         return {level: L.UNKNOWN, value: "not determined", hint: ""};
     }
+    readonly property string walletActionText: {
+        if (!root.daemonReady) {
+            return "";
+        }
+        if (root.keyringArmed) {
+            return "Manage wallet unlock";
+        }
+        const k = root.status && root.status.keyring;
+        if (!k || k.known !== true || k.armed !== false) {
+            return "";
+        }
+        if (root.tpmAbsent || !root.walletHardwareReady) {
+            return "";
+        }
+        return "Arm wallet unlock";
+    }
+    readonly property string walletActionTarget: root.walletHardwareReady ? "wallet" : "overview"
     readonly property bool passphraseSet: !!root.status && !!root.status.recovery
         && root.status.recovery.passphrase_set === true
     readonly property bool templateKeyMissing: !!root.status && root.status.templates === "encrypted"
@@ -155,8 +225,12 @@ KCMUtils.SimpleKCM {
             if (r.key_present === false) {
                 return {level: L.PROBLEM, value: "encrypted, key missing",
                         hint: r.passphrase_set === true
-                              ? "The templates cannot be opened. Run irlume recovery restore to recreate the key from the recovery passphrase."
-                              : "The templates cannot be opened. Enroll again to use face login."};
+                              ? (r.tpm_present === false
+                                  ? "The templates cannot be opened, and no TPM is available on this host to restore the sealed key."
+                                  : "The templates cannot be opened. Run irlume recovery restore to recreate the key from the recovery passphrase.")
+                              : (root.captureBlocked
+                                  ? "The templates cannot be opened. Clear the camera capture block before re-enrolling."
+                                  : "The templates cannot be opened. Enroll again to use face login.")};
             }
             return {level: L.GOOD, value: "encrypted", hint: ""};
         case "plaintext":
@@ -171,10 +245,50 @@ KCMUtils.SimpleKCM {
                     hint: ""};
         }
     }
+    readonly property string templatesActionText: {
+        if (!root.daemonReady || !root.templateKeyMissing) {
+            return "";
+        }
+        if (root.passphraseSet) {
+            return root.tpmAbsent ? "" : "Restore key";
+        }
+        if (root.captureBlocked || !root.hasCameraRgb) {
+            return "";
+        }
+        return "Enroll again";
+    }
+    readonly property string templatesActionTarget: root.passphraseSet
+        ? (root.hasCameraRgb ? "recovery" : "overview") : "faces"
     readonly property var recoveryRow: {
         const s = root.status || {};
         const r = s.recovery || {};
         if (r.passphrase_set === true) {
+            if (root.templateKeyMissing) {
+                if (r.tpm_present === false) {
+                    return {
+                        level: L.ATTENTION,
+                        value: "set (no TPM found)",
+                        hint: "A recovery backup exists, but no TPM is available on this host to restore the sealed template key."
+                    };
+                }
+                return {level: L.GOOD, value: "set", hint: ""};
+            }
+            if (root.recoverySetupState === "no") {
+                return {
+                    level: L.NEUTRAL,
+                    value: "set",
+                    hint: r.tpm_present === false
+                        ? "A recovery backup exists, but no TPM is available on this host to change the passphrase."
+                        : "A recovery backup exists, but prerequisites to change the passphrase are not currently met."
+                };
+            }
+            if (root.recoverySetupState === "unknown") {
+                return {
+                    level: L.GOOD,
+                    value: "set",
+                    hint: "Prerequisites to change the recovery passphrase could not be confirmed. Open irlume to check."
+                };
+            }
             return {level: L.GOOD, value: "set", hint: ""};
         }
         if (r.passphrase_set === false) {
@@ -182,7 +296,9 @@ KCMUtils.SimpleKCM {
                 return {
                     level: L.NEUTRAL,
                     value: "not set",
-                    hint: "Enroll again before setting a recovery passphrase (the sealed template key is missing)."
+                    hint: root.captureBlocked
+                        ? "The sealed template key is missing; clear the camera capture block before re-enrolling and setting a recovery passphrase."
+                        : "Enroll again before setting a recovery passphrase (the sealed template key is missing)."
                 };
             }
             if (root.recoverySetupState === "yes") {
@@ -211,14 +327,14 @@ KCMUtils.SimpleKCM {
         return {level: L.UNKNOWN, value: "not determined", hint: ""};
     }
     readonly property string recoveryActionText: {
-        if (root.templateKeyMissing) {
-            return root.passphraseSet ? "Restore recovery key" : "";
+        if (!root.daemonReady) {
+            return "";
         }
-        if (root.passphraseSet) {
-            return "Change recovery passphrase";
+        if (root.templateKeyMissing) {
+            return root.passphraseSet && !root.tpmAbsent ? "Restore recovery key" : "";
         }
         if (root.recoverySetupState === "yes") {
-            return "Set recovery passphrase";
+            return root.passphraseSet ? "Change recovery passphrase" : "Set recovery passphrase";
         }
         if (root.recoverySetupState === "unknown" && root.status && root.status.recovery
                 && root.status.recovery.known === true) {
@@ -226,18 +342,21 @@ KCMUtils.SimpleKCM {
         }
         return "";
     }
+    readonly property string recoveryActionTarget: root.hasCameraRgb ? "recovery" : "overview"
     readonly property var sensorsRow: {
         const s = root.status || {};
         const cam = s.camera || {};
-        if (s.face_disabled === true) {
-            return {level: L.NEUTRAL, value: "not used (the sign-in method is fingerprint only)", hint: ""};
-        }
         if (cam.capture_blocked === true) {
             return {
                 level: L.PROBLEM,
-                value: "capture blocked",
+                value: s.face_disabled === true
+                    ? "capture blocked (face sign-in disabled)"
+                    : "capture blocked",
                 hint: "The daemon could not confirm a camera stream stopped and refuses further capture. Disconnect the camera if possible, keep your session open, and use your password. After checking that no sign-in is underway (see the troubleshooting guide for integrated cameras), inspect Diagnostics and restart irlumed."
             };
+        }
+        if (s.face_disabled === true) {
+            return {level: L.NEUTRAL, value: "not used (the sign-in method is fingerprint only)", hint: ""};
         }
         if (cam.known === true) {
             if (cam.rgb === true && cam.ir === true) {
@@ -247,7 +366,11 @@ KCMUtils.SimpleKCM {
                 return {level: L.GOOD, value: "IR", hint: ""};
             }
             if (cam.rgb === true) {
-                return {level: L.ATTENTION, value: "RGB only", hint: ""};
+                return {
+                    level: L.ATTENTION,
+                    value: "RGB only",
+                    hint: "Standard tier without IR anti-spoofing: eligible live-session lock screens only, not login or wallet unlock."
+                };
             }
             return {level: L.PROBLEM, value: "none classified", hint: ""};
         }
@@ -260,6 +383,13 @@ KCMUtils.SimpleKCM {
             : s.daemon === "unreachable" ? " (daemon not reachable)"
             : "";
         return {level: L.UNKNOWN, value: configured + ", not checked" + why, hint: ""};
+    }
+    readonly property string sensorsActionText: {
+        if (!root.daemonReady || root.captureBlocked
+                || (root.status && root.status.face_disabled === true)) {
+            return "";
+        }
+        return "Choose cameras";
     }
     readonly property bool showFingerprintRow: {
         const s = root.status;
@@ -324,6 +454,26 @@ KCMUtils.SimpleKCM {
                 secondaryNav: ""
             };
         }
+        if (root.captureBlocked) {
+            let extra = "";
+            if (s.face_disabled === true && root.fpPresent) {
+                extra += " Fingerprint sign-in remains configured.";
+            }
+            if (root.templateKeyMissing) {
+                extra += " The sealed template key is also missing.";
+            }
+            return {
+                level: L.PROBLEM,
+                title: "Camera capture is blocked",
+                detail: "The daemon could not confirm a camera stream stopped and refuses further face capture. Disconnect the camera if possible, keep your session open, and use your password. After checking that no sign-in is underway (see the troubleshooting guide for integrated cameras), inspect diagnostics and restart irlumed." + extra,
+                primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                primaryTarget: hasDiag ? "" : "diagnostics",
+                primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                secondaryText: hasDiag ? "Open irlume" : "",
+                secondaryTarget: hasDiag ? "diagnostics" : "",
+                secondaryNav: ""
+            };
+        }
         if (s.face_disabled === true) {
             if (root.fingerprintRow.level === L.UNKNOWN || root.daemonRow.level === L.UNKNOWN) {
                 return {
@@ -342,28 +492,37 @@ KCMUtils.SimpleKCM {
                 return {
                     level: L.ATTENTION,
                     title: "Fingerprint sign-in needs a reader",
-                    detail: "No fingerprint reader was found while the sign-in method is set to fingerprint only.",
-                    primaryText: "Open preferences",
-                    primaryTarget: "settings",
-                    primaryNav: "",
-                    secondaryText: "",
-                    secondaryTarget: "",
+                    detail: "No fingerprint reader was found while the sign-in method is set to fingerprint only. Inspect diagnostics to check fprintd and reader status. Your password always remains available.",
+                    primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
+                    primaryTarget: hasDiag ? "" : "diagnostics",
+                    primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                    secondaryText: hasDiag ? "Open irlume" : "",
+                    secondaryTarget: hasDiag ? "diagnostics" : "",
                     secondaryNav: ""
                 };
             }
             if (root.templateKeyMissing) {
+                const canRestore = root.passphraseSet && !root.tpmAbsent;
                 return {
                     level: L.PROBLEM,
                     title: "Stored face templates cannot be unlocked",
-                    detail: root.passphraseSet
+                    detail: canRestore
                         ? "Fingerprint sign-in is active, but the sealed face template key is missing. Restore it with your recovery passphrase or open preferences. Your password still works."
-                        : "Fingerprint sign-in is active, but the sealed face template key is missing and no recovery passphrase is set. Open preferences or enroll again if you switch back to face login. Your password still works.",
-                    primaryText: root.passphraseSet ? "Restore in irlume" : "Open preferences",
-                    primaryTarget: root.passphraseSet ? "recovery" : "settings",
-                    primaryNav: "",
-                    secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                        : (root.passphraseSet && root.tpmAbsent
+                            ? "Fingerprint sign-in is active, but the sealed face template key is missing and no TPM is available on this host to restore it. Your password still works."
+                            : "Fingerprint sign-in is active, but the sealed face template key is missing and no recovery passphrase is set. Open preferences or enroll again if you switch back to face login. Your password still works."),
+                    primaryText: canRestore ? "Restore in irlume"
+                        : (root.passphraseSet && root.tpmAbsent
+                            ? (hasDiag ? "Inspect diagnostics" : "Open irlume")
+                            : "Open preferences"),
+                    primaryTarget: canRestore ? (root.hasCameraRgb ? "recovery" : "overview")
+                        : (root.passphraseSet && root.tpmAbsent
+                            ? (hasDiag ? "" : "diagnostics")
+                            : "settings"),
+                    primaryNav: root.passphraseSet && root.tpmAbsent && hasDiag ? "DiagnosticsPage.qml" : "",
+                    secondaryText: !(root.passphraseSet && root.tpmAbsent) && hasDiag ? "Inspect diagnostics" : "",
                     secondaryTarget: "",
-                    secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+                    secondaryNav: !(root.passphraseSet && root.tpmAbsent) && hasDiag ? "DiagnosticsPage.qml" : ""
                 };
             }
             return {
@@ -379,26 +538,24 @@ KCMUtils.SimpleKCM {
             };
         }
         if (root.templateKeyMissing) {
-            return {
-                level: L.PROBLEM,
-                title: "Face templates cannot be unlocked",
-                detail: root.passphraseSet
-                    ? "The sealed template key is missing. Restore it with your recovery passphrase. Your password still works."
-                    : "The sealed template key is missing and no recovery passphrase is set. Enroll again in irlume. Your password still works.",
-                primaryText: root.passphraseSet ? "Restore in irlume" : "Enroll face",
-                primaryTarget: root.passphraseSet ? "recovery" : "faces",
-                primaryNav: "",
-                secondaryText: hasDiag ? "Inspect diagnostics" : "",
-                secondaryTarget: "",
-                secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
-            };
-        }
-        if (root.sensorsRow.level === L.PROBLEM) {
-            if (root.captureBlocked) {
+            if (root.passphraseSet && !root.tpmAbsent) {
                 return {
                     level: L.PROBLEM,
-                    title: "Camera capture is blocked",
-                    detail: "The daemon could not confirm a camera stream stopped and refuses further face capture. Disconnect the camera if possible, keep your session open, and use your password. After checking that no sign-in is underway (see the troubleshooting guide for integrated cameras), inspect diagnostics and restart irlumed.",
+                    title: "Face templates cannot be unlocked",
+                    detail: "The sealed template key is missing. Restore it with your recovery passphrase. Your password still works.",
+                    primaryText: "Restore in irlume",
+                    primaryTarget: root.hasCameraRgb ? "recovery" : "overview",
+                    primaryNav: "",
+                    secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                    secondaryTarget: "",
+                    secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+                };
+            }
+            if (root.passphraseSet && root.tpmAbsent) {
+                return {
+                    level: L.PROBLEM,
+                    title: "Face templates cannot be unlocked",
+                    detail: "The sealed template key is missing and no TPM is available on this host to restore it. Inspect diagnostics. Your password still works.",
                     primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
                     primaryTarget: hasDiag ? "" : "diagnostics",
                     primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
@@ -407,6 +564,22 @@ KCMUtils.SimpleKCM {
                     secondaryNav: ""
                 };
             }
+            return {
+                level: L.PROBLEM,
+                title: "Face templates cannot be unlocked",
+                detail: root.hasCameraRgb
+                    ? "The sealed template key is missing and no recovery passphrase is set. Enroll again in irlume. Your password still works."
+                    : "The sealed template key is missing and no recovery passphrase is set, and no RGB camera is currently available to re-enroll. Inspect diagnostics. Your password still works.",
+                primaryText: root.hasCameraRgb ? "Enroll face"
+                    : (hasDiag ? "Inspect diagnostics" : "Open irlume"),
+                primaryTarget: root.hasCameraRgb ? "faces" : (hasDiag ? "" : "diagnostics"),
+                primaryNav: !root.hasCameraRgb && hasDiag ? "DiagnosticsPage.qml" : "",
+                secondaryText: root.hasCameraRgb && hasDiag ? "Inspect diagnostics" : "",
+                secondaryTarget: "",
+                secondaryNav: root.hasCameraRgb && hasDiag ? "DiagnosticsPage.qml" : ""
+            };
+        }
+        if (root.sensorsRow.level === L.PROBLEM) {
             return {
                 level: L.PROBLEM,
                 title: "No supported face camera classified",
@@ -419,7 +592,48 @@ KCMUtils.SimpleKCM {
                 secondaryNav: root.caps.indexOf("camera-census") >= 0 ? "CamerasPage.qml" : ""
             };
         }
-        if (root.enrollmentRow.level === L.ATTENTION) {
+        if (root.enrollmentIncompatible) {
+            return {
+                level: L.ATTENTION,
+                title: "Stored face profiles need compatible scans",
+                detail: "Stored profiles exist, but none of their scans match the active recognizer. Enroll for the active recognizer or review backends in irlume. Your password always remains available.",
+                primaryText: root.hasCameraRgb ? "Manage faces in irlume" : "Open irlume",
+                primaryTarget: root.hasCameraRgb ? "faces" : "overview",
+                primaryNav: "",
+                secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                secondaryTarget: "",
+                secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+            };
+        }
+        if (root.enrollmentRow.level === L.ATTENTION && root.sensorsRow.level !== L.UNKNOWN) {
+            if (!root.hasCameraRgb) {
+                return {
+                    level: L.ATTENTION,
+                    title: "Face enrollment requires an RGB camera",
+                    detail: "No face is enrolled yet, and no RGB camera is classified to capture enrollment scans. Inspect cameras or diagnostics in irlume. Your password always remains available.",
+                    primaryText: hasDiag ? "Inspect diagnostics" : "Choose cameras",
+                    primaryTarget: hasDiag ? "" : "cameras",
+                    primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
+                    secondaryText: hasDiag ? "Choose cameras" : "Open irlume",
+                    secondaryTarget: hasDiag ? "cameras" : "overview",
+                    secondaryNav: ""
+                };
+            }
+            if (root.rgbOnly) {
+                return {
+                    level: L.ATTENTION,
+                    title: "Enroll your face for lock-screen unlock",
+                    detail: root.fpPresent
+                        ? "RGB-only cameras support eligible live-session lock screens only, not login or wallet unlock (your fingerprint reader can handle sign-in and wallet unlock). Enroll your face in irlume, then wire your lock screen. Your password always remains available."
+                        : "RGB-only cameras support eligible live-session lock screens only, not login or wallet unlock. Enroll your face in irlume, then wire your lock screen. Your password always remains available.",
+                    primaryText: "Enroll face in irlume",
+                    primaryTarget: "faces",
+                    primaryNav: "",
+                    secondaryText: "Open setup",
+                    secondaryTarget: "overview",
+                    secondaryNav: ""
+                };
+            }
             return {
                 level: L.ATTENTION,
                 title: "Finish setup: enroll your face",
@@ -452,14 +666,17 @@ KCMUtils.SimpleKCM {
             const detail = root.recoveryRow.level === L.ATTENTION
                 ? "Set a recovery passphrase so templates stay recoverable after a TPM or firmware reset."
                 : (root.sensorsRow.level === L.ATTENTION
-                    ? "Running on RGB only (standard tier without IR anti-spoofing). Your password always remains available."
+                    ? ("Running on RGB only (standard tier without IR anti-spoofing): face unlock is limited to eligible live-session lock screens, not login or wallet unlock"
+                        + (root.fpPresent ? " (fingerprint remains available for sign-in)" : "")
+                        + ". Your password always remains available.")
                     : "Face templates are not encrypted yet. Open irlume to review encryption and recovery.");
             return {
                 level: L.ATTENTION,
                 title: "Face authentication needs attention",
                 detail: detail,
                 primaryText: root.recoveryRow.level === L.ATTENTION ? "Set recovery passphrase" : "Open irlume",
-                primaryTarget: root.recoveryRow.level === L.ATTENTION ? "recovery" : "overview",
+                primaryTarget: root.recoveryRow.level === L.ATTENTION
+                    ? (root.hasCameraRgb ? "recovery" : "overview") : "overview",
                 primaryNav: "",
                 secondaryText: "Login & apps",
                 secondaryTarget: hasLogin ? "" : "login",
@@ -735,8 +952,10 @@ KCMUtils.SimpleKCM {
                 label: "Enrollment"
                 level: root.enrollmentRow.level
                 value: root.enrollmentRow.value
-                actionText: root.faceEnrolled ? "Manage faces" : "Enroll face"
-                onActionTriggered: root.launch("faces")
+                hint: L.text(root.enrollmentRow.hint)
+                actionObjectName: "enrollmentButton"
+                actionText: root.enrollmentActionText
+                onActionTriggered: root.launch(root.enrollmentActionTarget)
             }
             StatusRow {
                 objectName: "sensorsRow"
@@ -746,7 +965,8 @@ KCMUtils.SimpleKCM {
                 level: root.sensorsRow.level
                 value: root.sensorsRow.value
                 hint: root.sensorsRow.hint
-                actionText: "Choose cameras"
+                actionObjectName: "camerasButton"
+                actionText: root.sensorsActionText
                 onActionTriggered: root.launch("cameras")
             }
             StatusRow {
@@ -758,8 +978,8 @@ KCMUtils.SimpleKCM {
                 value: root.keyringRow.value
                 hint: root.keyringRow.hint
                 actionObjectName: "walletButton"
-                actionText: root.keyringArmed ? "Manage wallet unlock" : "Arm wallet unlock"
-                onActionTriggered: root.launch("wallet")
+                actionText: root.walletActionText
+                onActionTriggered: root.launch(root.walletActionTarget)
             }
             StatusRow {
                 objectName: "templatesRow"
@@ -769,9 +989,10 @@ KCMUtils.SimpleKCM {
                 level: root.templatesRow.level
                 value: root.templatesRow.value
                 hint: root.templatesRow.hint
-                actionText: root.templateKeyMissing ? (root.passphraseSet ? "Restore key" : "Enroll again") : ""
-                actionHighlighted: root.templateKeyMissing
-                onActionTriggered: root.launch(root.passphraseSet ? "recovery" : "faces")
+                actionObjectName: "templatesButton"
+                actionText: root.templatesActionText
+                actionHighlighted: root.templateKeyMissing && root.templatesActionText.length > 0
+                onActionTriggered: root.launch(root.templatesActionTarget)
             }
             StatusRow {
                 objectName: "recoveryRow"
@@ -783,7 +1004,7 @@ KCMUtils.SimpleKCM {
                 hint: root.recoveryRow.hint
                 actionObjectName: "recoveryButton"
                 actionText: root.recoveryActionText
-                onActionTriggered: root.launch("recovery")
+                onActionTriggered: root.launch(root.recoveryActionTarget)
             }
             StatusRow {
                 objectName: "fingerprintRow"
@@ -793,7 +1014,8 @@ KCMUtils.SimpleKCM {
                 label: "Fingerprint reader"
                 level: root.fingerprintRow.level
                 value: root.fingerprintRow.value
-                actionText: root.status && root.status.fingerprint === true ? "Manage fingerprint" : ""
+                actionObjectName: "fingerprintButton"
+                actionText: root.fpPresent ? "Manage fingerprint" : ""
                 onActionTriggered: root.launch("fingerprint")
             }
         }

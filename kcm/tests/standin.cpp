@@ -42,6 +42,16 @@ QString IrlumeFixtureKcm::irlumePath() const
     return QStringLiteral("/usr/bin/irlume");
 }
 
+bool IrlumeFixtureKcm::hasTerminalLauncher() const
+{
+    return m_hasTerminalLauncher;
+}
+
+void IrlumeFixtureKcm::setHasTerminalLauncher(bool available)
+{
+    m_hasTerminalLauncher = available;
+}
+
 int IrlumeFixtureKcm::outstanding() const
 {
     return m_outstanding;
@@ -124,6 +134,11 @@ void IrlumeFixtureKcm::copyToClipboard(const QString &text)
 void IrlumeFixtureKcm::failLaunch(const QString &origin, const QString &reason)
 {
     Q_EMIT launchFailed(origin, reason);
+}
+
+void IrlumeFixtureKcm::notifyLaunchFallback(const QString &origin, const QString &page)
+{
+    Q_EMIT launchFallbackUsed(origin, page);
 }
 
 void IrlumeFixtureKcm::emitDocumentReady(const QString &name, const QVariantMap &doc)

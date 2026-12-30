@@ -25,6 +25,7 @@ KCMUtils.SimpleKCM {
     property string launchFailure: ""
 
     readonly property bool loaded: root.doc !== null && root.doc.ok === true
+        && root.doc.contract_version === 1
     readonly property bool cliFound: kcm.irlumePath().length > 0
     readonly property real cardMaxWidth: Kirigami.Units.gridUnit * 38
     readonly property real cardWidth: Math.min(root.cardMaxWidth,
@@ -35,11 +36,36 @@ KCMUtils.SimpleKCM {
     readonly property var services: root.manager ? L.list(root.manager.services) : []
     readonly property var allSurfaces: L.list(root.loginData.surfaces).filter(s => !!s)
     readonly property var surfaces: root.allSurfaces.filter(
-        s => s.present === true || s.wired === true || L.text(s.read_error).length > 0)
+        s => s.present === true || s.wired === true
+            || L.text(s.read_error).length > 0
+            || s.blocked_reason === "remote_seat_lightdm")
     // Services the login manager consults that have no surface entry: irlume
     // has no wiring recipe for them (MACHINE-API.md).
     readonly property var unmapped: root.services.filter(
         service => !root.allSurfaces.some(s => s.id === service))
+
+    readonly property bool isDeclarativeNixOs: root.loaded && root.loginData.declarative_pam === true
+    readonly property string declarativeGuidance: root.isDeclarativeNixOs
+        ? "NixOS manages PAM declaratively. Configure services.irlume.pam.services in your system configuration and rebuild; imperative wiring changes are disabled on this host."
+        : ""
+    readonly property var excludedSurfaces: root.loaded
+        ? root.surfaces.filter(s => s && s.blocked_reason === "remote_seat_lightdm")
+        : []
+    readonly property bool hasRemoteSeatLightdmExclusion: root.excludedSurfaces.length > 0
+    readonly property bool managerExcluded: root.loaded
+        && root.excludedSurfaces.some(s => root.services.indexOf(L.text(s.id)) >= 0)
+    readonly property string governedExclusionText: {
+        if (!root.hasRemoteSeatLightdmExclusion) {
+            return "";
+        }
+        const target = root.managerExcluded && root.manager && L.text(root.manager.name).length > 0
+            ? L.text(root.manager.name)
+            : root.excludedSurfaces.map(s => L.text(s.id)).filter(id => id.length > 0).join(", ");
+        const reason = L.loginBlockedReason("remote_seat_lightdm");
+        return (target.length > 0 ? (target + ": ") : "")
+            + reason
+            + ". Your password still works, and other surfaces remain usable.";
+    }
 
     readonly property var managerRow: {
         const m = root.manager;
@@ -58,6 +84,9 @@ KCMUtils.SimpleKCM {
         }
         if (m.recognized !== true) {
             return {level: L.UNKNOWN, value: name, badge: ""};
+        }
+        if (root.managerExcluded) {
+            return {level: L.ATTENTION, value: name + " (face and fingerprint kept off for remote seats)", badge: "Excluded"};
         }
         return {level: L.GOOD, value: name, badge: "Supported"};
     }
@@ -94,7 +123,9 @@ KCMUtils.SimpleKCM {
         function onDocumentReady(name, document) {
             if (name === "login") {
                 root.doc = document;
-                root.failure = "";
+                root.failure = (document && document.ok === true && document.contract_version !== 1)
+                    ? "the login wiring document uses an incompatible Machine API contract version"
+                    : "";
                 root.pending = false;
             }
         }
@@ -138,6 +169,22 @@ KCMUtils.SimpleKCM {
             type: Kirigami.MessageType.Warning
             text: "irlume has no wiring recipe for " + root.unmapped.join(", ")
                 + ", which the login manager uses."
+        }
+        Kirigami.InlineMessage {
+            objectName: "declarativeMessage"
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: root.isDeclarativeNixOs
+            type: Kirigami.MessageType.Information
+            text: L.escapeStyled(root.declarativeGuidance)
+        }
+        Kirigami.InlineMessage {
+            objectName: "governedExclusionMessage"
+            Layout.fillWidth: true
+            position: Kirigami.InlineMessage.Position.Header
+            visible: root.hasRemoteSeatLightdmExclusion
+            type: Kirigami.MessageType.Warning
+            text: L.escapeStyled(root.governedExclusionText)
         }
     }
 
@@ -200,7 +247,9 @@ KCMUtils.SimpleKCM {
             objectName: "surfacesCard"
             headerObjectName: "surfacesSection"
             title: "Authentication surfaces"
-            caption: "Changes verify & roll back in irlume"
+            caption: root.isDeclarativeNixOs
+                ? "Managed declaratively via services.irlume.pam.services"
+                : "Changes verify & roll back in irlume"
             maxWidth: root.cardMaxWidth
             cardWidth: root.cardWidth
             visible: root.loaded
@@ -243,7 +292,11 @@ KCMUtils.SimpleKCM {
                         readonly property bool wired: surface.modelData.wired === true
                         readonly property string readError: L.text(surface.modelData.read_error)
                         readonly property bool ownLoginScreen: root.services.indexOf(surface.surfaceId) >= 0
-                        readonly property string modeWord: surface.wired ? L.loginMode(surface.modelData.mode, surface.surfaceId) : ""
+                        readonly property string modeWord: surface.wired
+                            ? L.loginMode(surface.modelData.mode, surface.surfaceId, surface.modelData.role) : ""
+                        readonly property string blockedReason: L.text(surface.modelData.blocked_reason).trim()
+                        readonly property bool surfaceExcluded: surface.blockedReason === "remote_seat_lightdm"
+                        readonly property string surfaceExclusionReason: L.loginBlockedReason(surface.blockedReason)
                         readonly property var rowState: {
                             if (surface.readError === "unreadable") {
                                 return {
@@ -266,6 +319,15 @@ KCMUtils.SimpleKCM {
                                     level: L.ATTENTION,
                                     badge: surface.wired ? "Wired" : "Unreadable",
                                     hint: surface.surfaceId + modePart + " · PAM read error (" + surface.readError + ")"
+                                };
+                            }
+                            if (surface.surfaceExcluded) {
+                                const modePart = surface.wired && surface.modeWord.length > 0
+                                    ? (" · " + surface.modeWord) : "";
+                                return {
+                                    level: L.ATTENTION,
+                                    badge: surface.wired ? "Wired (excluded)" : "Excluded",
+                                    hint: surface.surfaceId + modePart + " · " + surface.surfaceExclusionReason
                                 };
                             }
                             return {
@@ -298,7 +360,7 @@ KCMUtils.SimpleKCM {
         busy: root.pending
         busyText: root.doc === null ? "" : "Reading the login wiring…"
         active: root.isCurrentPage
-        actionText: root.loaded ? "Change wiring in irlume" : ""
+        actionText: root.loaded && !root.isDeclarativeNixOs ? "Change wiring in irlume" : ""
         onActionTriggered: root.launch()
         onRefreshRequested: root.refresh()
     }

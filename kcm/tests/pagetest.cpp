@@ -504,13 +504,17 @@ void checkOverview(const Ctx &c)
     } else if (c.set == QLatin1String("edge")) {
         // edge/status.json is fingerprint-only with no reader found and a missing
         // face template key: the hero leads with the missing fingerprint reader
-        // while keeping the missing template key flagged on its own row.
+        // and routes to Diagnostics (not Settings) while keeping the missing
+        // template key flagged on its own row.
         c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
         c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Fingerprint sign-in needs a reader"));
-        c.textContains(QStringLiteral("readinessPrimaryButton"), QStringLiteral("Open preferences"));
+        c.textContains(QStringLiteral("readinessPrimaryButton"), QStringLiteral("Inspect diagnostics"));
+        check(c.page->property("readiness").toMap().value(QStringLiteral("primaryNav")).toString()
+                  == QLatin1String("DiagnosticsPage.qml"),
+              QStringLiteral("edge fingerprint-only hero routes to DiagnosticsPage.qml"));
         check(c.page->property("readiness").toMap().value(QStringLiteral("primaryTarget")).toString()
-                  == QLatin1String("settings"),
-              QStringLiteral("edge fingerprint-only hero targets settings"));
+                  != QLatin1String("settings"),
+              QStringLiteral("edge fingerprint-only hero does not route to settings"));
         c.level(QStringLiteral("templatesRow"), QStringLiteral("problem"));
         // Encrypted with missing key and no backup: recovery setup cannot run
         // without a template key, so the button must not offer setup.
@@ -537,6 +541,9 @@ void checkOverview(const Ctx &c)
         c.level(QStringLiteral("daemonRow"), QStringLiteral("good"));
         c.level(QStringLiteral("sensorsRow"), QStringLiteral("problem"));
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("capture blocked"));
+        c.visible(QStringLiteral("enrollmentButton"), false);
+        c.visible(QStringLiteral("camerasButton"), false);
+        c.visible(QStringLiteral("templatesButton"), false);
         // Both capture-blocked surfaces must lead with the disconnect,
         // keep-session-open, and password precautions before restarting irlumed.
         const QString heroDetail = c.page->property("readiness").toMap().value(QStringLiteral("detail")).toString();
@@ -699,6 +706,7 @@ void checkDiagnostics(const Ctx &c)
         QQuickItem *copySummaryBtn = c.item(QStringLiteral("footerSecondaryAction"));
         check(shown(copySummaryBtn) && copySummaryBtn->isEnabled(),
               QStringLiteral("footerSecondaryAction button is visible and enabled"));
+        c.textContains(QStringLiteral("footerSecondaryAction"), QStringLiteral("Copy check IDs and states"));
         if (copySummaryBtn != nullptr) {
             check(QMetaObject::invokeMethod(copySummaryBtn, "clicked"),
                   QStringLiteral("footerSecondaryAction button activates cleanly"));
@@ -708,9 +716,14 @@ void checkDiagnostics(const Ctx &c)
                   && copiedSummary.contains(QLatin1String("Passing: 21, Informational: 7"))
                   && !copiedSummary.contains(QLatin1String("Permission denied"))
                   && !copiedSummary.contains(QLatin1String("/usr/")),
-              QStringLiteral("footer Copy summary button copies a check-ID-only share-safe diagnostics summary"));
+              QStringLiteral("footer Copy check IDs and states button copies a check-ID-only share-safe diagnostics summary"));
+        c.visible(QStringLiteral("supportReportCard"));
+        c.textContains(QStringLiteral("supportReportButton"),
+                       QStringLiteral("Open Diagnostics to create a support report"));
+        c.textContains(QStringLiteral("supportReportNotice"), QStringLiteral("truncated"));
     } else if (c.set == QLatin1String("edge")) {
-        check(sections.first() == QLatin1String("Failing (1)") && sections.last() == QLatin1String("Other (1)"),
+        check(!sections.isEmpty() && sections.first() == QLatin1String("Failing (1)")
+                  && sections.last() == QLatin1String("Other (1)"),
               QStringLiteral("failing first, unknown states last (%1)").arg(sections.join(QStringLiteral(", "))));
         static const QStringList newerMappedIds = {
             QStringLiteral("secure-boot-certificates"), QStringLiteral("pcr7-binding"),
@@ -810,6 +823,8 @@ void checkLogin(const Ctx &c)
         c.level(QStringLiteral("surface-plasmalogin"), QStringLiteral("good"));
         c.showsText(QStringLiteral("surface-plasmalogin"), QStringLiteral("Login screen"));
         c.showsText(QStringLiteral("surface-plasmalogin"), QStringLiteral("Wired"));
+        c.showsTextContaining(QStringLiteral("surface-sudo"), QStringLiteral("type yes unless hands-free"));
+        c.showsTextContaining(QStringLiteral("surface-polkit-1"), QStringLiteral("type yes unless hands-free"));
         c.outsideContent(QStringLiteral("footerAction"));
         c.textContains(QStringLiteral("footerAction"), QStringLiteral("Change wiring"));
     } else if (c.set == QLatin1String("edge")) {
@@ -1090,6 +1105,7 @@ void runSyntheticPage(const std::shared_ptr<QQmlEngine> &engine, const QString &
     waitSettled(module.get());
     waitLayoutStable(current);
     Ctx ctx{current, module.get(), scenarioName};
+    checkBounds(ctx);
     checkPlainText(ctx);
     verify(ctx);
 
@@ -1223,15 +1239,25 @@ int main(int argc, char **argv)
             "        {id: \"tpm\", state: \"pass\", detail: \"SYNTH_PASS_DETAIL_991\"}\n"
             "    ])\n"
             "    readonly property bool adminReasonTpm: L.checkNeedsAdmin({id: \"tpm-endorsement\", state: \"unknown\", reason: \"requires_admin\"})\n"
-            "    readonly property bool adminLegacyEmitter: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\"})\n"
-            "    readonly property bool adminEmitterTimeoutNotAdmin: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\", reason: \"timeout\"})\n"
-            "    readonly property bool adminTimeoutNotAdmin: L.checkNeedsAdmin({id: \"tpm-endorsement\", state: \"unknown\", reason: \"timeout\"})\n"
+            "    readonly property bool adminReasonEmitterUndo: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\", reason: \"requires_admin\", detail: \"/var/lib/irlume/ir-emitter-journal: Permission denied (os error 13)\"})\n"
+            "    readonly property bool adminReasonEmitterStream: L.checkNeedsAdmin({id: \"emitter-stream-pending\", state: \"unknown\", reason: \"requires_admin\", detail: \"/var/lib/irlume/ir-emitter-stream: Operation not permitted (os error 1)\"})\n"
+            "    readonly property bool adminLegacyEmitterUndo: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\", detail: \"/var/lib/irlume/ir-emitter-journal: Permission denied (os error 13)\"})\n"
+            "    readonly property bool adminLegacyEmitterStream: L.checkNeedsAdmin({id: \"emitter-stream-pending\", state: \"unknown\", detail: \"/var/lib/irlume/ir-emitter-stream: Operation not permitted (os error 1)\"})\n"
+            "    readonly property bool adminEmitterNotDirNotAdmin: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\", detail: \"/var/lib/irlume/ir-emitter-journal: Not a directory (os error 20)\"})\n"
+            "    readonly property bool adminEmitterIoNotAdmin: L.checkNeedsAdmin({id: \"emitter-stream-pending\", state: \"unknown\", detail: \"/var/lib/irlume/ir-emitter-stream: Input/output error (os error 5)\"})\n"
+            "    readonly property bool adminEmitterBareNotAdmin: L.checkNeedsAdmin({id: \"emitter-undo-pending\", state: \"unknown\"})\n"
+            "    readonly property bool adminTpmProseNotAdmin: L.checkNeedsAdmin({id: \"tpm-firmware\", state: \"unknown\", detail: \"Permission denied (os error 13)\"})\n"
             "    readonly property bool adminPlainUnknownNotAdmin: L.checkNeedsAdmin({id: \"tpm-firmware\", state: \"unknown\"})\n"
             "    readonly property bool adminPassIgnored: L.checkNeedsAdmin({id: \"tpm-endorsement\", state: \"pass\", reason: \"requires_admin\"})\n"
             "    readonly property string modeCosmic: L.loginMode(\"on-demand\", \"cosmic-greeter\")\n"
             "    readonly property string modeCosmicPath: L.loginMode(\"on-demand\", \"/etc/pam.d/cosmic-greeter\")\n"
             "    readonly property string modePlasma: L.loginMode(\"on-demand\", \"plasmalogin\")\n"
+            "    readonly property string modeSddm: L.loginMode(\"on-demand\", \"sddm\")\n"
             "    readonly property string modeDefault: L.loginMode(\"on-demand\")\n"
+            "    readonly property string modeVerifySudo: L.loginMode(\"verify\", \"sudo\", \"sudo\")\n"
+            "    readonly property string modeVerifyPolkit: L.loginMode(\"verify\", \"polkit-1\", \"polkit\")\n"
+            "    readonly property string modeVerifyLock: L.loginMode(\"verify\", \"omarchy-lock-password\", \"lock-screen\")\n"
+            "    readonly property string modeVerifyGeneric: L.loginMode(\"verify\")\n"
             "}\n"),
             QUrl(QStringLiteral("qrc:/kcm/kcm_irlume/labels_test.qml")));
         std::unique_ptr<QObject> probe(comp.create());
@@ -1339,12 +1365,22 @@ int main(int argc, char **argv)
             }
             check(probe->property("adminReasonTpm").toBool(),
                   QStringLiteral("checkNeedsAdmin recognizes reason=requires_admin on unknown checks"));
-            check(probe->property("adminLegacyEmitter").toBool(),
-                  QStringLiteral("checkNeedsAdmin keeps legacy fallback for emitter-undo-pending"));
-            check(!probe->property("adminEmitterTimeoutNotAdmin").toBool(),
-                  QStringLiteral("checkNeedsAdmin respects non-admin explicit reason even on legacy emitter check IDs"));
-            check(!probe->property("adminTimeoutNotAdmin").toBool(),
-                  QStringLiteral("checkNeedsAdmin does not classify timeout unknowns as requires_admin"));
+            check(probe->property("adminReasonEmitterUndo").toBool(),
+                  QStringLiteral("checkNeedsAdmin recognizes reason=requires_admin on emitter-undo-pending"));
+            check(probe->property("adminReasonEmitterStream").toBool(),
+                  QStringLiteral("checkNeedsAdmin recognizes reason=requires_admin on emitter-stream-pending"));
+            check(probe->property("adminLegacyEmitterUndo").toBool(),
+                  QStringLiteral("checkNeedsAdmin recognizes legacy permission-denied detail on emitter-undo-pending"));
+            check(probe->property("adminLegacyEmitterStream").toBool(),
+                  QStringLiteral("checkNeedsAdmin recognizes legacy operation-not-permitted detail on emitter-stream-pending"));
+            check(!probe->property("adminEmitterNotDirNotAdmin").toBool(),
+                  QStringLiteral("checkNeedsAdmin does not hide reasonless not-a-directory detail on emitter-undo-pending"));
+            check(!probe->property("adminEmitterIoNotAdmin").toBool(),
+                  QStringLiteral("checkNeedsAdmin does not hide reasonless I/O detail on emitter-stream-pending"));
+            check(!probe->property("adminEmitterBareNotAdmin").toBool(),
+                  QStringLiteral("checkNeedsAdmin does not hide bare reasonless emitter unknown without permission prose"));
+            check(!probe->property("adminTpmProseNotAdmin").toBool(),
+                  QStringLiteral("checkNeedsAdmin does not match legacy prose on non-emitter check IDs"));
             check(!probe->property("adminPlainUnknownNotAdmin").toBool(),
                   QStringLiteral("checkNeedsAdmin does not hide plain TPM unknowns without reason=requires_admin"));
             check(!probe->property("adminPassIgnored").toBool(),
@@ -1355,8 +1391,22 @@ int main(int argc, char **argv)
                   QStringLiteral("loginMode handles path-qualified cosmic-greeter surface id"));
             check(probe->property("modePlasma").toString() == QLatin1String("face on an empty Enter"),
                   QStringLiteral("loginMode keeps empty-Enter wording for plasmalogin"));
+            check(probe->property("modeSddm").toString() == QLatin1String("face on an empty Enter"),
+                  QStringLiteral("loginMode keeps empty-Enter wording for sddm"));
             check(probe->property("modeDefault").toString() == QLatin1String("face on an empty Enter"),
                   QStringLiteral("loginMode defaults to empty-Enter wording when surface id is omitted"));
+            check(probe->property("modeVerifySudo").toString()
+                      == QLatin1String("type yes unless hands-free, password as fallback"),
+                  QStringLiteral("loginMode distinguishes sudo verify trigger"));
+            check(probe->property("modeVerifyPolkit").toString()
+                      == QLatin1String("type yes unless hands-free, password as fallback"),
+                  QStringLiteral("loginMode distinguishes polkit verify trigger"));
+            check(probe->property("modeVerifyLock").toString()
+                      == QLatin1String("face at the prompt, password as fallback"),
+                  QStringLiteral("loginMode keeps generic verify wording for non-privileged lock surface"));
+            check(probe->property("modeVerifyGeneric").toString()
+                      == QLatin1String("face at the prompt, password as fallback"),
+                  QStringLiteral("loginMode keeps generic verify wording when role and id are omitted"));
         }
     }
     // Synthetic page-level regressions for Track 6 PR 6C (DIAG-BUG-013,
@@ -1381,7 +1431,7 @@ int main(int argc, char **argv)
             });
 
         // DIAG-BUG-022 + DIAG-IMP-004: normal user with ONLY privilege unknowns
-        // (legacy emitter + typed reason=requires_admin on TPM checks) plus
+        // (explicit reason=requires_admin on emitter + TPM checks) plus
         // synthetic privacy markers in details/extra fields.
         runSyntheticPage(
             engine, modulePath, hostPath, QStringLiteral("diag-admin-only-and-privacy"), diagPage,
@@ -1390,7 +1440,7 @@ int main(int argc, char **argv)
                   "{\"contract_version\":1,\"engine_version\":\"0.21.0\","
                   "\"command\":\"doctor\",\"ok\":true,\"data\":{\"checks\":["
                   "{\"id\":\"tpm\",\"state\":\"pass\",\"detail\":\"SYNTH_PASS_992\"},"
-                  "{\"id\":\"emitter-undo-pending\",\"state\":\"unknown\",\"detail\":\"/var/lib/irlume/ir-emitter-journal: SYNTH_EMITTER_992\"},"
+                  "{\"id\":\"emitter-undo-pending\",\"state\":\"unknown\",\"reason\":\"requires_admin\",\"detail\":\"/var/lib/irlume/ir-emitter-journal: SYNTH_EMITTER_992\"},"
                   "{\"id\":\"tpm-firmware\",\"state\":\"unknown\",\"reason\":\"requires_admin\",\"detail\":\"SYNTH_ACCT_992 root required\",\"extra\":{\"secret\":\"SYNTH_EXTRA_992\"}},"
                   "{\"id\":\"tpm-endorsement\",\"state\":\"unknown\",\"reason\":\"requires_admin\",\"detail\":\"SYNTH_HOST_992 /home/synth992 /dev/video99 0.912345\"}"
                   "]}}")}},
@@ -1428,8 +1478,9 @@ int main(int argc, char **argv)
                 }
             });
 
-        // DIAG-BUG-022 mixed case: 3 privilege unknowns + 1 non-admin unknown
-        // (timeout / unavailable) must keep needsLook true and count only 3 admin.
+        // DIAG-BUG-022 / R2-DIAG-BUG-010 mixed case: 3 privilege unknowns
+        // (legacy emitter Permission denied + typed requires_admin TPM checks)
+        // + 1 reasonless non-admin unknown must keep needsLook true and count only 3 admin.
         runSyntheticPage(
             engine, modulePath, hostPath, QStringLiteral("diag-admin-mixed"), diagPage,
             {{QStringLiteral("doctor.json"),
@@ -1437,10 +1488,10 @@ int main(int argc, char **argv)
                   "{\"contract_version\":1,\"engine_version\":\"0.21.0\","
                   "\"command\":\"doctor\",\"ok\":true,\"data\":{\"checks\":["
                   "{\"id\":\"tpm\",\"state\":\"pass\"},"
-                  "{\"id\":\"emitter-undo-pending\",\"state\":\"unknown\"},"
+                  "{\"id\":\"emitter-undo-pending\",\"state\":\"unknown\",\"detail\":\"/var/lib/irlume/ir-emitter-journal: Permission denied (os error 13)\"},"
                   "{\"id\":\"tpm-firmware\",\"state\":\"unknown\",\"reason\":\"requires_admin\"},"
                   "{\"id\":\"tpm-endorsement\",\"state\":\"unknown\",\"reason\":\"requires_admin\"},"
-                  "{\"id\":\"tpm-lockout\",\"state\":\"unknown\",\"reason\":\"timeout\",\"detail\":\"daemon timed out\"}"
+                  "{\"id\":\"tpm-lockout\",\"state\":\"unknown\",\"detail\":\"irlumed did not answer\"}"
                   "]}}")}},
             [](const Ctx &c) {
                 const QVariantMap counts = c.page->property("counts").toMap();
@@ -1472,6 +1523,7 @@ int main(int argc, char **argv)
                 c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
                 c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Face sensors are ready"));
                 c.visible(QStringLiteral("recoveryButton"), false);
+                c.visible(QStringLiteral("walletButton"), false);
                 c.textContains(QStringLiteral("templatesRow"), QStringLiteral("no TPM"));
             });
 
@@ -1580,8 +1632,663 @@ int main(int argc, char **argv)
                 c.nowhere(QStringLiteral("Set recovery passphrase"));
                 c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
                 c.visible(QStringLiteral("recoveryButton"), false);
+                c.visible(QStringLiteral("walletButton"), false);
                 c.textContains(QStringLiteral("templatesRow"), QStringLiteral("no TPM"));
                 c.textContains(QStringLiteral("recoveryRow"), QStringLiteral("no TPM"));
+            });
+
+        const Page loginPage{QStringLiteral("login"), QStringLiteral("LoginPage.qml")};
+
+        // R2-DIAG-BUG-010 / R2-PARITY-006: reasonless emitter I/O and non-directory
+        // errors stay visible as actionable unknowns and keep clipboard ID/state-only.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-diag-emitter-io-not-admin"), diagPage,
+            {{QStringLiteral("doctor.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\","
+                  "\"command\":\"doctor\",\"ok\":true,\"data\":{\"checks\":["
+                  "{\"id\":\"tpm\",\"state\":\"pass\"},"
+                  "{\"id\":\"emitter-undo-pending\",\"state\":\"unknown\","
+                  "\"detail\":\"/var/lib/irlume/ir-emitter-journal: Not a directory (os error 20)\"},"
+                  "{\"id\":\"emitter-stream-pending\",\"state\":\"unknown\","
+                  "\"detail\":\"/var/lib/irlume/ir-emitter-stream: Input/output error (os error 5)\"},"
+                  "{\"id\":\"tpm-endorsement\",\"state\":\"unknown\",\"reason\":\"requires_admin\","
+                  "\"detail\":\"root required\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                const QVariantMap counts = c.page->property("counts").toMap();
+                check(counts.value(QStringLiteral("unknown")).toInt() == 3,
+                      QStringLiteral("emitter I/O scenario counts 3 unknowns"));
+                check(counts.value(QStringLiteral("admin")).toInt() == 1,
+                      QStringLiteral("only explicit requires_admin is counted in admin (%1)")
+                          .arg(counts.value(QStringLiteral("admin")).toInt()));
+                check(c.page->property("needsLook").toBool(),
+                      QStringLiteral("reasonless emitter I/O errors set needsLook true"));
+                c.visible(QStringLiteral("check-emitter-undo-pending"));
+                c.visible(QStringLiteral("check-emitter-stream-pending"));
+                c.visible(QStringLiteral("check-tpm"), false);
+                c.showsTextContaining(QStringLiteral("check-emitter-undo-pending"),
+                                      QStringLiteral("Not a directory (os error 20)"));
+                c.showsTextContaining(QStringLiteral("check-emitter-stream-pending"),
+                                      QStringLiteral("Input/output error (os error 5)"));
+                c.showsTextContaining(QStringLiteral("check-tpm-endorsement"),
+                                      QStringLiteral("administrator rights"));
+                QQuickItem *copyBtn = c.item(QStringLiteral("footerSecondaryAction"));
+                if (copyBtn != nullptr) {
+                    QMetaObject::invokeMethod(copyBtn, "clicked");
+                }
+                const QString copied = c.module->property("lastCopied").toString();
+                check(copied == QLatin1String("irlume 0.22.0 diagnostics summary\n"
+                                              "[UNKNOWN] emitter-undo-pending\n"
+                                              "[UNKNOWN] emitter-stream-pending\n"
+                                              "[UNKNOWN] tpm-endorsement\n"
+                                              "Passing: 1, Informational: 0"),
+                      QStringLiteral("clipboard keeps exact ID/state bytes only: %1").arg(copied));
+            });
+
+        // R2-PARITY-012 Case 1: capture_blocked surfaces above fingerprint-only mode
+        // and suppresses unusable capture CTAs while keeping fingerprint management.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-capture-blocked-fingerprint-only"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"fingerprint\",\"face_disabled\":true,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true,\"capture_blocked\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":true,\"policy\":\"Tier 2 pcrlock\"},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":true,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Camera capture is blocked"));
+                c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("Disconnect the camera"));
+                c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("Fingerprint sign-in remains configured"));
+                c.nowhere(QStringLiteral("Fingerprint sign-in configured"));
+                c.level(QStringLiteral("sensorsRow"), QStringLiteral("problem"));
+                c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("capture blocked"));
+                c.visible(QStringLiteral("enrollmentButton"), false);
+                c.visible(QStringLiteral("camerasButton"), false);
+                c.visible(QStringLiteral("fingerprintButton"));
+            });
+
+        // R2-PARITY-012 Case 2: capture_blocked outranks missing template key without
+        // recovery backup and suppresses Enroll face / Enroll again CTAs.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-capture-blocked-key-missing-no-backup"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true,\"capture_blocked\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Camera capture is blocked"));
+                c.nowhere(QStringLiteral("Enroll face"));
+                c.nowhere(QStringLiteral("Enroll again"));
+                c.visible(QStringLiteral("templatesButton"), false);
+                c.visible(QStringLiteral("enrollmentButton"), false);
+                c.visible(QStringLiteral("camerasButton"), false);
+            });
+
+        // R2-PARITY-012 Case 3: capture_blocked with missing key AND recovery backup
+        // still leads with capture block while keeping non-capture Restore key action.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-capture-blocked-key-missing-with-backup"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true,\"capture_blocked\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Camera capture is blocked"));
+                c.textContains(QStringLiteral("templatesButton"), QStringLiteral("Restore key"));
+                c.textContains(QStringLiteral("recoveryButton"), QStringLiteral("Restore recovery key"));
+                c.visible(QStringLiteral("camerasButton"), false);
+            });
+
+        // R2-PARITY-012 Case 4: capture_blocked preserves BOTH fingerprint-only
+        // status and missing-key warning when they co-occur.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-capture-blocked-fp-and-key-missing"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"fingerprint\",\"face_disabled\":true,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true,\"capture_blocked\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":true,\"policy\":\"Tier 2 pcrlock\"},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":true,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Camera capture is blocked"));
+                c.showsTextContaining(QStringLiteral("readinessCard"),
+                                      QStringLiteral("Fingerprint sign-in remains configured."));
+                c.showsTextContaining(QStringLiteral("readinessCard"),
+                                      QStringLiteral("The sealed template key is also missing."));
+            });
+
+        // R2-PARITY-013 Case 1: absent required fingerprint reader without doctor-json
+        // capability launches TUI diagnostics (never settings).
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-deeplink-fp-absent-no-diag-cap"), overviewPage,
+            {{QStringLiteral("version.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"version\",\"ok\":true,"
+                  "\"data\":{\"capabilities\":[\"version-json\",\"status-json\"],"
+                  "\"contract_versions\":{\"min\":1,\"max\":1},\"limits\":{\"max_profiles\":3}}}")},
+             {QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"fingerprint\",\"face_disabled\":true,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":0,\"scans\":0},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                check(c.page->property("readiness").toMap().value(QStringLiteral("primaryTarget")).toString()
+                          == QLatin1String("diagnostics"),
+                      QStringLiteral("absent fingerprint reader without doctor-json launches diagnostics"));
+            });
+
+        // R2-PARITY-013 Case 2: unknown camera hardware + empty enrollment + absent TPM
+        // must not offer Faces, Wallet arm, or Recovery setup deep links.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-deeplink-unknown-camera-no-tpm"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":false,\"rgb\":false,\"ir\":false},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":0,\"scans\":0},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":false,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("unknown"));
+                c.nowhere(QStringLiteral("Finish setup: enroll your face"));
+                c.nowhere(QStringLiteral("Arm wallet unlock"));
+                c.visible(QStringLiteral("enrollmentButton"), false);
+                c.visible(QStringLiteral("walletButton"), false);
+                c.visible(QStringLiteral("recoveryButton"), false);
+            });
+
+        // R2-PARITY-013 Case 3: RGB-only without fingerprint reader does not offer Wallet arm.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-deeplink-rgb-only-no-fp-wallet"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":false},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":6},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.visible(QStringLiteral("walletButton"), false);
+                c.showsTextContaining(QStringLiteral("keyringRow"),
+                                      QStringLiteral("RGB + IR camera pair or a fingerprint reader"));
+            });
+
+        // R2-PARITY-013 Case 4: missing key with backup on an unplugged camera routes
+        // Restore to overview instead of unreachable recovery tab.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-deeplink-restore-unplugged"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":false,\"ir\":false},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":6},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                check(c.page->property("readiness").toMap().value(QStringLiteral("primaryTarget")).toString()
+                          == QLatin1String("overview"),
+                      QStringLiteral("restore hero routes to overview when RGB camera is absent"));
+                check(c.page->property("recoveryActionTarget").toString() == QLatin1String("overview"),
+                      QStringLiteral("recovery row routes to overview when RGB camera is absent"));
+                check(c.page->property("templatesActionTarget").toString() == QLatin1String("overview"),
+                      QStringLiteral("templates row restore routes to overview when RGB camera is absent"));
+            });
+
+        // R2-PARITY-013 Case 5: IR-only camera with zero enrolled faces must stay
+        // ATTENTION (never falling through to GOOD "Face sensors are ready" or
+        // "Face templates are not encrypted yet") and never deep-link to "faces".
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-ir-only-zero-enrollment"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":false,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":0,\"scans\":0},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":false,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                c.showsText(QStringLiteral("readinessCard"),
+                            QStringLiteral("Face enrollment requires an RGB camera"));
+                c.nowhere(QStringLiteral("Face sensors are ready"));
+                c.nowhere(QStringLiteral("Face templates are not encrypted yet"));
+                c.visible(QStringLiteral("enrollmentButton"), false);
+                const QVariantMap readiness = c.page->property("readiness").toMap();
+                check(readiness.value(QStringLiteral("primaryTarget")).toString() != QLatin1String("faces"),
+                      QStringLiteral("IR-only zero enrollment primary CTA never targets faces"));
+                check(readiness.value(QStringLiteral("secondaryTarget")).toString() != QLatin1String("faces"),
+                      QStringLiteral("IR-only zero enrollment secondary CTA never targets faces"));
+            });
+
+        // R2-PARITY-013 Case 6: IR-only camera with zero enrolled faces and TPM present
+        // still reports missing RGB camera for enrollment rather than plaintext templates.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-ir-only-zero-enrollment-plaintext-tpm"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":false,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":0,\"scans\":0},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                c.showsText(QStringLiteral("readinessCard"),
+                            QStringLiteral("Face enrollment requires an RGB camera"));
+                c.nowhere(QStringLiteral("Face sensors are ready"));
+                c.nowhere(QStringLiteral("Face templates are not encrypted yet"));
+                check(c.page->property("readiness").toMap().value(QStringLiteral("primaryTarget")).toString()
+                          != QLatin1String("faces"),
+                      QStringLiteral("IR-only zero enrollment with TPM never targets faces"));
+            });
+
+        // R2-PARITY-014 Case 1: RGB-only empty enrollment tailors CTA & copy to
+        // eligible live-session lock screens (never tells user to wire login + wallet).
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-rgb-only-empty-enrollment"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":false},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":0,\"scans\":0},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":false,\"key_present\":false,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                c.showsText(QStringLiteral("readinessCard"),
+                            QStringLiteral("Enroll your face for lock-screen unlock"));
+                c.showsTextContaining(QStringLiteral("readinessCard"),
+                                      QStringLiteral("eligible live-session lock screens only"));
+                c.nowhere(QStringLiteral("wire your login and lock screens"));
+            });
+
+        // R2-PARITY-014 Case 2: RGB-only enrolled user sees explicit surface limitation
+        // and fingerprint alternative when a reader is present.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-rgb-only-enrolled"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":false},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":true,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                c.showsTextContaining(QStringLiteral("readinessCard"),
+                                      QStringLiteral("eligible live-session lock screens, not login or wallet unlock"));
+                c.showsTextContaining(QStringLiteral("readinessCard"),
+                                      QStringLiteral("fingerprint remains available"));
+            });
+
+        // R2-PARITY-011 Case 1: Change recovery passphrase respects recovery prerequisites
+        // (hidden when TPM is absent / recovery_setup_available is false).
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-recovery-change-tpm-absent"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":false,"
+                  "\"tpm_present\":false,\"recovery_setup_available\":false},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.visible(QStringLiteral("recoveryButton"), false);
+                c.nowhere(QStringLiteral("Change recovery passphrase"));
+                c.showsTextContaining(QStringLiteral("recoveryRow"), QStringLiteral("no TPM is available"));
+            });
+
+        // R2-PARITY-011 Case 2: Older reply with passphrase_set:true and unknown plaintext
+        // prerequisites shows neutral "Open recovery", never "Change recovery passphrase".
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-recovery-change-unknown-legacy"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.14.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":8},"
+                  "\"keyring\":{\"known\":true,\"armed\":false,\"policy\":null},"
+                  "\"templates\":\"plaintext\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.textContains(QStringLiteral("recoveryButton"), QStringLiteral("Open recovery"));
+                c.nowhere(QStringLiteral("Change recovery passphrase"));
+            });
+
+        // R2-PARITY-020 Case 1: Stored foreign-recognizer profiles with
+        // has_compatible_scans:false must warn instead of claiming "Face sensors are ready".
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-enrollment-foreign-recognizer"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":6,\"has_compatible_scans\":false},"
+                  "\"keyring\":{\"known\":true,\"armed\":true,\"policy\":\"Tier 2 pcrlock\"},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("enrollmentRow"), QStringLiteral("attention"));
+                c.textContains(QStringLiteral("enrollmentRow"), QStringLiteral("none compatible with active recognizer"));
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Stored face profiles need compatible scans"));
+                c.nowhere(QStringLiteral("Face sensors are ready"));
+                c.nowhere(QStringLiteral("Finish setup: enroll your face"));
+            });
+
+        // R2-PARITY-020 Case 2: Profiles with has_compatible_scans:true stay GOOD.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-enrollment-compatible-scans"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":6,\"has_compatible_scans\":true},"
+                  "\"keyring\":{\"known\":true,\"armed\":true,\"policy\":\"Tier 2 pcrlock\"},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("enrollmentRow"), QStringLiteral("good"));
+                c.textContains(QStringLiteral("enrollmentRow"), QStringLiteral("1 profile, 6 scans"));
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Face sensors are ready"));
+            });
+
+        // R2-PARITY-020 Case 3: Legacy/unknown replies omitting has_compatible_scans
+        // preserve unknown != 0 (neither incompatible warning nor empty enrollment).
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-enrollment-compat-omitted"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.21.0\",\"command\":\"status\",\"ok\":true,"
+                  "\"data\":{\"daemon\":\"running\",\"auth_method\":\"auto\",\"face_disabled\":false,"
+                  "\"camera\":{\"known\":true,\"rgb\":true,\"ir\":true},"
+                  "\"enrollment\":{\"known\":true,\"profiles\":1,\"scans\":6},"
+                  "\"keyring\":{\"known\":true,\"armed\":true,\"policy\":\"Tier 2 pcrlock\"},"
+                  "\"templates\":\"encrypted\","
+                  "\"recovery\":{\"known\":true,\"passphrase_set\":true,\"key_present\":true,"
+                  "\"tpm_present\":true,\"recovery_setup_available\":true},"
+                  "\"fingerprint\":false,\"fingerprint_known\":true}}")}},
+            [](const Ctx &c) {
+                c.level(QStringLiteral("enrollmentRow"), QStringLiteral("good"));
+                c.nowhere(QStringLiteral("none compatible with active recognizer"));
+                c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
+                c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Face sensors are ready"));
+            });
+
+        // R2-PARITY-015: LoginPage distinguishes privileged sudo/polkit verify
+        // triggers from non-privileged verify and COSMIC vs SDDM on-demand.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-login-verify-triggers"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"login_manager\":{\"known\":true,\"name\":\"sddm\",\"recognized\":true,\"services\":[\"sddm\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"sddm\",\"role\":\"login-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"},"
+                  "{\"id\":\"cosmic-greeter\",\"role\":\"login-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"},"
+                  "{\"id\":\"omarchy-lock-password\",\"role\":\"lock-screen\",\"present\":true,\"wired\":true,\"mode\":\"verify\"},"
+                  "{\"id\":\"sudo\",\"role\":\"sudo\",\"present\":true,\"wired\":true,\"mode\":\"verify\"},"
+                  "{\"id\":\"polkit-1\",\"role\":\"polkit\",\"present\":true,\"wired\":true,\"mode\":\"verify\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                c.showsTextContaining(QStringLiteral("surface-sddm"), QStringLiteral("face on an empty Enter"));
+                c.showsTextContaining(QStringLiteral("surface-cosmic-greeter"), QStringLiteral("type yes at the prompt for face"));
+                c.showsTextContaining(QStringLiteral("surface-omarchy-lock-password"),
+                                      QStringLiteral("face at the prompt, password as fallback"));
+                c.showsTextContaining(QStringLiteral("surface-sudo"),
+                                      QStringLiteral("type yes unless hands-free, password as fallback"));
+                c.showsTextContaining(QStringLiteral("surface-polkit-1"),
+                                      QStringLiteral("type yes unless hands-free, password as fallback"));
+            });
+
+        // R2-PARITY-017 Case 1: Governed remote-seat LightDM exclusion surfaced via
+        // canonical per-surface blocked_reason, keeping wired lock screen intact.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-login-lightdm-remote-seat"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"login_manager\":{\"known\":true,\"name\":\"lightdm\",\"recognized\":true,"
+                  "\"services\":[\"lightdm\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"lightdm\",\"role\":\"login-screen\",\"present\":true,\"wired\":false,"
+                  "\"blocked_reason\":\"remote_seat_lightdm\"},"
+                  "{\"id\":\"kde\",\"role\":\"lock-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                c.visible(QStringLiteral("governedExclusionMessage"));
+                c.textContains(QStringLiteral("governedExclusionMessage"), QStringLiteral("lightdm"));
+                c.textContains(QStringLiteral("governedExclusionMessage"), QStringLiteral("XDMCP/VNC"));
+                c.nowhere(QStringLiteral("remote_seat_lightdm"));
+                c.showsText(QStringLiteral("managerRow"), QStringLiteral("Excluded"));
+                c.showsText(QStringLiteral("surface-lightdm"), QStringLiteral("Excluded"));
+                c.showsTextContaining(QStringLiteral("surface-lightdm"),
+                                      QStringLiteral("LightDM serves remote login screens (XDMCP/VNC)"));
+                c.level(QStringLiteral("surface-kde"), QStringLiteral("good"));
+                c.showsText(QStringLiteral("surface-kde"), QStringLiteral("Wired"));
+            });
+
+        // R2-PARITY-017 Case 2: NixOS declarative PAM ownership via canonical
+        // declarative_pam:true shows rebuild guidance and disables imperative CTA.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-login-nixos-declarative"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"declarative_pam\":true,"
+                  "\"login_manager\":{\"known\":true,\"name\":\"sddm\",\"recognized\":true,\"services\":[\"sddm\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"sddm\",\"role\":\"login-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"},"
+                  "{\"id\":\"kde\",\"role\":\"lock-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                c.visible(QStringLiteral("declarativeMessage"));
+                c.textContains(QStringLiteral("declarativeMessage"), QStringLiteral("services.irlume.pam.services"));
+                c.visible(QStringLiteral("footerAction"), false);
+                c.level(QStringLiteral("surface-sddm"), QStringLiteral("good"));
+                c.level(QStringLiteral("surface-kde"), QStringLiteral("good"));
+            });
+
+        // Incompatible contract_version on LoginPage refuses to render surfaces.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-login-incompatible-contract"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":2,\"engine_version\":\"2.0.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"login_manager\":{\"known\":true,\"name\":\"sddm\",\"recognized\":true,\"services\":[\"sddm\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"sddm\",\"role\":\"login-screen\",\"present\":true,\"wired\":true,\"mode\":\"on-demand\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                check(!c.page->property("loaded").toBool(),
+                      QStringLiteral("contract_version 2 login doc is rejected"));
+                c.visible(QStringLiteral("requestMessage"));
+                c.textContains(QStringLiteral("requestMessage"), QStringLiteral("incompatible"));
+                c.visible(QStringLiteral("loginForm"), false);
+                c.visible(QStringLiteral("surfacesCard"), false);
+                c.visible(QStringLiteral("unavailable"));
+            });
+
+        // Incompatible contract_version on CamerasPage refuses to render camera cards.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-cameras-incompatible-contract"), camerasPage,
+            {{QStringLiteral("census.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":2,\"engine_version\":\"2.0.0\",\"command\":\"camera.census\",\"ok\":true,"
+                  "\"data\":{\"entries\":["
+                  "{\"node\":\"/dev/video0\",\"class\":\"uvc_rgb\",\"verdict\":\"supported\",\"paired\":false,"
+                  "\"evidence\":[\"USB 3277:0059\",\"internal\"]}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                check(!c.page->property("loaded").toBool(),
+                      QStringLiteral("contract_version 2 census doc is rejected"));
+                c.visible(QStringLiteral("requestMessage"));
+                c.textContains(QStringLiteral("requestMessage"), QStringLiteral("incompatible"));
+                c.visible(QStringLiteral("deviceList"), false);
+                c.visible(QStringLiteral("empty"));
+            });
+
+        // R2-DIAG-IMP-012 Case 1: Support report handoff launches diagnostics explicitly
+        // (zero probes/clipboard side-effects) and shows manual fallback when desktop-entry only.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-diag-support-handoff"), diagPage,
+            {{QStringLiteral("doctor.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\","
+                  "\"command\":\"doctor\",\"ok\":true,\"data\":{\"checks\":["
+                  "{\"id\":\"tpm\",\"state\":\"pass\",\"detail\":\"SYNTH_PRIVATE_DETAIL_012\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                c.textContains(QStringLiteral("footerSecondaryAction"), QStringLiteral("Copy check IDs and states"));
+                c.visible(QStringLiteral("supportReportCard"));
+                c.textContains(QStringLiteral("supportReportButton"),
+                               QStringLiteral("Open Diagnostics to create a support report"));
+                c.textContains(QStringLiteral("supportReportNotice"), QStringLiteral("truncated"));
+                c.visible(QStringLiteral("supportReportFallbackNotice"), false);
+                const int reqsBefore = c.module->property("requests").toStringList().size();
+                QQuickItem *handoffBtn = c.item(QStringLiteral("supportReportButton"));
+                if (handoffBtn != nullptr) {
+                    QMetaObject::invokeMethod(handoffBtn, "clicked");
+                }
+                check(c.module->property("launches").toStringList() == QStringList{QStringLiteral("diagnostics")},
+                      QStringLiteral("support report button hands off to diagnostics page"));
+                check(c.module->property("lastCopied").toString().isEmpty(),
+                      QStringLiteral("support report handoff does not touch clipboard automatically"));
+                check(c.module->property("requests").toStringList().size() == reqsBefore,
+                      QStringLiteral("support report handoff triggers zero automatic probes or requests"));
+                QMetaObject::invokeMethod(c.module, "notifyLaunchFallback",
+                                          Q_ARG(QString, QStringLiteral("diagnostics")),
+                                          Q_ARG(QString, QStringLiteral("diagnostics")));
+                waitLayoutStable(c.page);
+                check(c.page->property("terminalLauncherPresent").toBool(),
+                      QStringLiteral("launch fallback signal does not falsely clear terminalLauncherPresent"));
+                c.visible(QStringLiteral("supportReportFallbackNotice"));
+                c.textContains(QStringLiteral("supportReportFallbackNotice"),
+                               QStringLiteral("Opened via the desktop entry"));
+                c.textContains(QStringLiteral("supportReportFallbackNotice"),
+                               QStringLiteral("Diagnostics -> Create Support Report"));
+                // Proactive desktop-entry-only check on refresh when xdg-terminal-exec is absent.
+                QMetaObject::invokeMethod(c.module, "setHasTerminalLauncher", Q_ARG(bool, false));
+                QMetaObject::invokeMethod(c.page, "refresh");
+                waitSettled(c.module);
+                waitLayoutStable(c.page);
+                check(!c.page->property("terminalLauncherPresent").toBool(),
+                      QStringLiteral("refresh updates terminalLauncherPresent when launcher is absent"));
+                c.visible(QStringLiteral("supportReportFallbackNotice"));
+                c.textContains(QStringLiteral("supportReportFallbackNotice"),
+                               QStringLiteral("xdg-terminal-exec not found"));
+                c.textContains(QStringLiteral("supportReportFallbackNotice"),
+                               QStringLiteral("Diagnostics -> Create Support Report"));
+            });
+
+        // R2-DIAG-IMP-012 Case 2: Incompatible contract_version on doctor document
+        // refuses to render checks or support report handoff.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-diag-incompatible-contract"), diagPage,
+            {{QStringLiteral("doctor.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":2,\"engine_version\":\"2.0.0\","
+                  "\"command\":\"doctor\",\"ok\":true,\"data\":{\"checks\":["
+                  "{\"id\":\"tpm\",\"state\":\"pass\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                check(!c.page->property("loaded").toBool(),
+                      QStringLiteral("contract_version 2 doctor doc is rejected"));
+                c.visible(QStringLiteral("requestMessage"));
+                c.textContains(QStringLiteral("requestMessage"), QStringLiteral("incompatible"));
+                c.visible(QStringLiteral("summaryMessage"), false);
+                c.visible(QStringLiteral("supportReportCard"), false);
+                c.visible(QStringLiteral("empty"));
+            });
+
+        // R2-DIAG-IMP-012 Case 3: Diagnostics timeout failure keeps support handoff hidden.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r2-diag-timeout"), diagPage,
+            {{QStringLiteral("doctor.fail.txt"),
+              QByteArrayLiteral("irlume did not answer in time\n")}},
+            [](const Ctx &c) {
+                check(!c.page->property("loaded").toBool(),
+                      QStringLiteral("timed-out doctor request leaves loaded false"));
+                c.visible(QStringLiteral("requestMessage"));
+                c.textContains(QStringLiteral("requestMessage"), QStringLiteral("did not answer in time"));
+                c.visible(QStringLiteral("supportReportCard"), false);
             });
     }
     // Exercise the production IrlumeKcm::copyToClipboard() directly on the real

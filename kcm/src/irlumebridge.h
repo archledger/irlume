@@ -62,6 +62,10 @@ public:
     /// one: that one is killed and never reports.
     void request(const QString &name);
 
+    /// Whether xdg-terminal-exec is available to deep-link `irlume tui --page`.
+    /// When false, launching falls back to the desktop entry without a page argument.
+    [[nodiscard]] static bool hasTerminalLauncher();
+
     /// Launch `irlume tui` (optionally deep-linked to a page) via
     /// xdg-terminal-exec, by the same absolute path the machine requests
     /// use. Returns false when that launcher or the irlume CLI is

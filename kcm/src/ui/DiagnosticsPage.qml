@@ -25,8 +25,11 @@ KCMUtils.SimpleKCM {
     property string failure: ""
     property string launchFailure: ""
     property string copyNotice: ""
+    property bool terminalLauncherPresent: kcm.hasTerminalLauncher()
+    property bool desktopEntryFallback: false
 
     readonly property bool loaded: root.doc !== null && root.doc.ok === true
+        && root.doc.contract_version === 1
     readonly property bool cliFound: kcm.irlumePath().length > 0
     readonly property real cardMaxWidth: Kirigami.Units.gridUnit * 38
     readonly property real cardWidth: Math.min(root.cardMaxWidth,
@@ -109,7 +112,7 @@ KCMUtils.SimpleKCM {
     function copySummary() {
         const ver = root.doc && root.doc.engine_version ? L.text(root.doc.engine_version) : "";
         kcm.copyToClipboard(L.formatDiagnosticsSummary(ver, checks));
-        root.copyNotice = "Copied diagnostics summary to clipboard.";
+        root.copyNotice = "Copied check IDs and states to clipboard.";
     }
 
     // The model is built from the document alone (never from the theme),
@@ -118,7 +121,11 @@ KCMUtils.SimpleKCM {
         checks.clear();
         const c = {fail: 0, warn: 0, unknown: 0, pass: 0, info: 0, other: 0, admin: 0};
         const doc = root.doc;
-        const data = doc !== null && doc.ok === true && doc.data ? doc.data : {};
+        // Read directly from `doc` rather than the `root.loaded` binding:
+        // onDocChanged invokes rebuild() synchronously before dependent
+        // bindings re-evaluate.
+        const data = doc !== null && doc.ok === true && doc.contract_version === 1 && doc.data
+            ? doc.data : {};
         const rows = [];
         const all = L.list(data.checks);
         const keys = ["fail", "warn", "unknown", "pass", "info"];
@@ -204,12 +211,15 @@ KCMUtils.SimpleKCM {
     function refresh() {
         root.failure = "";
         root.copyNotice = "";
+        root.desktopEntryFallback = false;
+        root.terminalLauncherPresent = kcm.hasTerminalLauncher();
         root.pending = true;
         kcm.request("doctor");
     }
 
     function launch() {
         root.launchFailure = "";
+        root.desktopEntryFallback = false;
         kcm.launchTui("diagnostics", "diagnostics");
     }
 
@@ -226,7 +236,9 @@ KCMUtils.SimpleKCM {
         function onDocumentReady(name, document) {
             if (name === "doctor") {
                 root.doc = document;
-                root.failure = "";
+                root.failure = (document && document.ok === true && document.contract_version !== 1)
+                    ? "the diagnostics document uses an incompatible Machine API contract version"
+                    : "";
                 root.pending = false;
             }
         }
@@ -240,6 +252,11 @@ KCMUtils.SimpleKCM {
         function onLaunchFailed(origin, reason) {
             if (origin === "diagnostics") {
                 root.launchFailure = reason;
+            }
+        }
+        function onLaunchFallbackUsed(origin, page) {
+            if (origin === "diagnostics") {
+                root.desktopEntryFallback = true;
             }
         }
     }
@@ -553,6 +570,90 @@ KCMUtils.SimpleKCM {
                     }
                 }
             }
+
+            // Explicit handoff to create a share-safe support report in the
+            // terminal UI (zero automatic report creation or camera probes).
+            SectionCard {
+                id: supportReportCard
+                objectName: "supportReportCard"
+                title: "Support report"
+                caption: "Created explicitly in irlume"
+                maxWidth: root.cardMaxWidth
+                cardWidth: root.cardWidth
+                visible: root.loaded && checks.count > 0
+
+                readonly property real innerRoom: Math.max(Kirigami.Units.gridUnit * 10,
+                    root.cardWidth - 2 * (Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing) - 2)
+
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: supportBody.implicitHeight + 2 * Kirigami.Units.largeSpacing
+
+                    ColumnLayout {
+                        id: supportBody
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.leftMargin: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                        anchors.rightMargin: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
+                        anchors.topMargin: Kirigami.Units.largeSpacing
+                        spacing: Kirigami.Units.smallSpacing
+
+                        SecondaryLabel {
+                            objectName: "supportReportNotice"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            wrapMode: Text.Wrap
+                            text: "No report is created automatically and no camera probe runs from here. "
+                                + "In irlume, choose Create Support Report explicitly. "
+                                + "The in-terminal preview can be truncated; inspect the full file before sharing."
+                        }
+
+                        SecondaryLabel {
+                            objectName: "supportReportFallbackNotice"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            visible: root.desktopEntryFallback || !root.terminalLauncherPresent
+                            wrapMode: Text.Wrap
+                            text: root.desktopEntryFallback
+                                ? "Opened via the desktop entry without a page link: in irlume, open Diagnostics -> Create Support Report."
+                                : "Desktop entry fallback only (xdg-terminal-exec not found): after irlume opens, go to Diagnostics -> Create Support Report."
+                        }
+
+                        Controls.Button {
+                            id: supportReportButton
+                            objectName: "supportReportButton"
+                            Layout.alignment: Qt.AlignLeft
+                            Layout.maximumWidth: supportReportCard.innerRoom
+                            text: "Open Diagnostics to create a support report"
+                            Accessible.name: supportReportButton.text
+                            onClicked: root.launch()
+
+                            contentItem: RowLayout {
+                                spacing: Kirigami.Units.smallSpacing
+
+                                Kirigami.Icon {
+                                    implicitWidth: Kirigami.Units.iconSizes.small
+                                    implicitHeight: Kirigami.Units.iconSizes.small
+                                    source: "utilities-terminal"
+                                    Accessible.ignored: true
+                                }
+
+                                Controls.Label {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    text: supportReportButton.text
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: supportReportButton.down || supportReportButton.highlighted
+                                        ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+                                    Accessible.ignored: true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -561,7 +662,7 @@ KCMUtils.SimpleKCM {
         busyText: root.doc === null ? "" : "Running the diagnostics…"
         noticeText: root.copyNotice
         active: root.isCurrentPage
-        secondaryActionText: root.loaded && checks.count > 0 ? "Copy summary" : ""
+        secondaryActionText: root.loaded && checks.count > 0 ? "Copy check IDs and states" : ""
         secondaryActionIcon: "edit-copy"
         actionText: root.loaded && !root.needsLook ? "Open irlume" : ""
         onSecondaryActionTriggered: root.copySummary()

@@ -88,6 +88,14 @@ function breakable(value, max) {
         .replace(/([^\s\u200B]{24})(?=[^\s\u200B])/g, "$1\u200B");
 }
 
+// Escape characters Kirigami.InlineMessage interprets as StyledText markup.
+function escapeStyled(value) {
+    return text(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+
 // A list from a document, or an empty one. Document lists arrive as
 // sequence wrappers, which Array.isArray does not recognise.
 function list(value) {
@@ -193,9 +201,17 @@ var checkTitles = {
 // Documented as a reserved legacy check that is always `info`.
 var hiddenChecks = ["credential-release-challenge"];
 
-// Checks that read a root-only store: `unknown` for every run that is not
-// root, by contract (legacy fallback for engines that do not emit `reason`).
+// Checks that read a root-only store. Legacy engines (before typed `reason`)
+// emitted `unknown` with the OS permission refusal in `detail` and no `reason`.
 var rootOnlyChecks = ["emitter-undo-pending", "emitter-stream-pending"];
+
+function isLegacyEmitterAdminDetail(detail) {
+    const lower = text(detail).toLowerCase();
+    return lower.indexOf("permission denied") >= 0
+        || lower.indexOf("operation not permitted") >= 0
+        || lower.indexOf("(os error 13)") >= 0
+        || lower.indexOf("(os error 1)") >= 0;
+}
 
 function checkTitle(id) {
     const title = checkTitles[id];
@@ -214,7 +230,8 @@ function checkNeedsAdmin(check) {
     if (reason.length > 0) {
         return reason === "requires_admin";
     }
-    return rootOnlyChecks.indexOf(check.id) >= 0;
+    return rootOnlyChecks.indexOf(check.id) >= 0
+        && isLegacyEmitterAdminDetail(check.detail);
 }
 
 // Section order: problems first.
@@ -485,7 +502,7 @@ function loginRole(role) {
     }
 }
 
-function loginMode(mode, surfaceId) {
+function loginMode(mode, surfaceId, role) {
     switch (mode) {
     case "face-first": return "face starts at the prompt";
     case "on-demand": {
@@ -498,7 +515,25 @@ function loginMode(mode, surfaceId) {
         return "face on an empty Enter";
     }
     case "keyring": return "fingerprint keyring unlock";
-    case "verify": return "face at the prompt, password as fallback";
+    case "verify": {
+        const r = text(role);
+        const id = text(surfaceId);
+        const slash = id.lastIndexOf("/");
+        const base = slash >= 0 ? id.slice(slash + 1) : id;
+        if (r === "sudo" || r === "polkit"
+                || (r.length === 0 && (base === "sudo" || base === "polkit-1"))) {
+            return "type yes unless hands-free, password as fallback";
+        }
+        return "face at the prompt, password as fallback";
+    }
     default: return text(mode);
     }
+}
+
+function loginBlockedReason(code) {
+    const reason = text(code).trim();
+    if (reason === "remote_seat_lightdm") {
+        return "LightDM serves remote login screens (XDMCP/VNC); face and fingerprint are kept off this surface";
+    }
+    return "";
 }

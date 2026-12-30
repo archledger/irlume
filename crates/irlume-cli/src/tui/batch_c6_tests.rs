@@ -392,7 +392,7 @@ fn c6_diagnostics_health_bar_category_tabs_inline_fix_and_copy_cmd() {
     let text = rendered(&term);
     assert!(
         text.contains("● 1 ok")
-            && text.contains("▲ 1 advisory")
+            && text.contains("⚠ 1 advisory")
             && text.contains("✕ 1 fail")
             && text.contains("◐ 1 unknown"),
         "segmented health bar counts missing:\n{text}"
@@ -872,8 +872,8 @@ fn c6_overview_hero_badge_is_semantic_in_monochrome_and_high_contrast() {
             setup.probes.login_wired = false;
             let setup_text = draw_text_at(&setup, 140, 42);
             assert!(
-                setup_text.contains("▲ Setup Needed") && !setup_text.contains("Action Needed"),
-                "{label}: setup-needed Overview must show `▲ Setup Needed`, never `Action Needed`:\n{setup_text}"
+                setup_text.contains("⚠ Setup Needed") && !setup_text.contains("Action Needed"),
+                "{label}: setup-needed Overview must show `⚠ Setup Needed`, never `Action Needed`:\n{setup_text}"
             );
         });
     }

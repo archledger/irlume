@@ -1387,8 +1387,7 @@ impl App {
             PaletteAction::ResetSplitRatio => {
                 self.record_palette_recent(action);
                 self.split_ratio_pct = None;
-                let _ = self.persist_ui_prefs();
-                self.show_toast("Split layout reset to default", false);
+                self.persist_split_layout(Some("Split layout reset to default"));
             }
             PaletteAction::RefreshStatus => {
                 self.record_palette_recent(action);

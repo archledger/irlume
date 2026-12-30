@@ -11,7 +11,7 @@
 
 use ratatui::layout::{Offset, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::Shadow;
+use ratatui::widgets::{BorderType, Shadow};
 use ratatui::Frame;
 use std::sync::OnceLock;
 #[cfg(not(test))]
@@ -40,6 +40,10 @@ pub(super) struct Theme {
     pub(super) polarity: ThemePolarity,
     pub(super) depth: ColorDepth,
     pub(super) high_contrast: bool,
+    /// True on bare Linux virtual consoles (`TERM=linux` / `linux-*`), where
+    /// `Modifier::DIM` renders as low-contrast `#555555` on black and stock
+    /// console fonts lack rounded corners and geometric Unicode marks.
+    pub(super) linux_console: bool,
     pub(super) accent: Color,
     pub(super) blue: Color,
     pub(super) ok: Color,
@@ -79,8 +83,8 @@ fn xterm256_index_to_rgb(idx: u8) -> (u8, u8, u8) {
     }
 }
 
-/// WCAG 2.1 contrast ratio between two sRGB triples (`1.0` to `21.0`).
-fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+/// WCAG 2.2 relative luminance for an sRGB triple (`0.0` black to `1.0` white).
+pub(super) fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
     let linear = |channel: u8| {
         let s = f64::from(channel) / 255.0;
         if s <= 0.04045 {
@@ -89,8 +93,12 @@ fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = |(r, g, b)| 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
-    let (l1, l2) = (lum(a), lum(b));
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+/// WCAG 2.2 contrast ratio between two sRGB triples (`1.0` to `21.0`).
+fn wcag_contrast_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let (l1, l2) = (relative_luminance(a), relative_luminance(b));
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -179,11 +187,37 @@ impl Theme {
     /// Resolve a palette while adapting semantic foreground tokens to meet
     /// WCAG AA contrast against an optional OSC 11 measured terminal background
     /// RGB (and against `#C0C0C0` silver terminals on Light).
+    #[cfg(test)]
     pub(super) fn resolve_with_bg(
         polarity: ThemePolarity,
         depth: ColorDepth,
         high_contrast: bool,
         measured_bg: Option<(u8, u8, u8)>,
+    ) -> Self {
+        Self::resolve_with_options(polarity, depth, high_contrast, measured_bg, false)
+    }
+
+    /// Resolve a palette for a bare Linux virtual console (`TERM=linux`),
+    /// keeping normal intensity (zero `Modifier::DIM` / `Color::DarkGray`) and
+    /// readable VGA colors (`>= 4.5:1` on black) while honoring `NO_COLOR` and
+    /// `--high-contrast`.
+    #[cfg(test)]
+    pub(super) fn resolve_linux_console(depth: ColorDepth, high_contrast: bool) -> Self {
+        Self::resolve_with_options(
+            ThemePolarity::AnsiFallback,
+            depth,
+            high_contrast,
+            None,
+            true,
+        )
+    }
+
+    pub(super) fn resolve_with_options(
+        polarity: ThemePolarity,
+        depth: ColorDepth,
+        high_contrast: bool,
+        measured_bg: Option<(u8, u8, u8)>,
+        linux_console: bool,
     ) -> Self {
         let chip = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
         if depth == ColorDepth::Monochrome || high_contrast {
@@ -191,6 +225,7 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast,
+                linux_console,
                 accent: Color::Reset,
                 blue: Color::Reset,
                 ok: Color::Reset,
@@ -206,11 +241,50 @@ impl Theme {
                 chip,
             };
         }
+        if linux_console {
+            // Linux kernel VGA `tty` maps SGR 2 (`DIM`) to `#555555` (2.82:1
+            // on black), non-bold Yellow to brown `#AA5500` (4.01:1), Red to
+            // `#AA0000` (2.72:1), and Blue to `#0000AA` (1.58:1). Use normal
+            // intensity plus bright VGA accents that all exceed 4.5:1 on black.
+            return Self {
+                polarity: ThemePolarity::AnsiFallback,
+                depth: ColorDepth::Ansi16,
+                high_contrast: false,
+                linux_console: true,
+                accent: Color::Cyan,
+                blue: Color::Cyan,
+                ok: Color::Green,
+                err: Color::LightRed,
+                warn: Color::LightYellow,
+                muted: Color::Reset,
+                bg_elevated: Color::Reset,
+                bg_selected: Color::Reset,
+                bg_hover: Color::Reset,
+                bg_scrim: Color::Reset,
+                bg_shadow: Color::Reset,
+                border_muted: Color::Reset,
+                chip,
+            };
+        }
+        // When an OSC 11 background RGB is measured, verify the chosen surface
+        // family can reach WCAG AA (`>= 4.5:1`) against that base; if not
+        // (for example, `#777777..#7F7F7F` or `#FF00FF` passed with Dark),
+        // switch the whole surface family to the higher-contrast polarity.
+        let polarity = match (polarity, measured_bg) {
+            (ThemePolarity::Dark, Some(bg)) if wcag_contrast_rgb((255, 255, 255), bg) < 4.5 => {
+                classify_rgb_polarity(bg)
+            }
+            (ThemePolarity::Light, Some(bg)) if wcag_contrast_rgb((0, 0, 0), bg) < 4.5 => {
+                classify_rgb_polarity(bg)
+            }
+            _ => polarity,
+        };
         let mut theme = match (depth, polarity) {
             (ColorDepth::TrueColor, ThemePolarity::Dark) => Self {
                 polarity,
                 depth,
                 high_contrast: false,
+                linux_console: false,
                 // Breeze Dark-aligned WCAG AA foregrounds on dark surfaces.
                 accent: Color::Rgb(61, 174, 233),        // #3DAEE9
                 blue: Color::Rgb(96, 165, 250),          // #60A5FA
@@ -230,6 +304,7 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
+                linux_console: false,
                 // Breeze Light-aligned WCAG AA foregrounds calibrated for both
                 // bright Breeze Light (#EFF0F1) and silver (#C0C0C0) terminals.
                 accent: Color::Rgb(6, 76, 120),         // #064C78
@@ -250,6 +325,7 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
+                linux_console: false,
                 accent: Color::Indexed(75),
                 blue: Color::Indexed(75),
                 ok: Color::Indexed(78),
@@ -268,6 +344,7 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
+                linux_console: false,
                 accent: Color::Indexed(19),
                 blue: Color::Indexed(20),
                 ok: Color::Indexed(22),
@@ -288,6 +365,7 @@ impl Theme {
                 polarity,
                 depth,
                 high_contrast: false,
+                linux_console: false,
                 accent: Color::Cyan,
                 blue: Color::Blue,
                 ok: Color::Green,
@@ -382,6 +460,16 @@ impl Theme {
         Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED)
     }
 
+    /// Box border style: CP437/plain box drawing (`┌─┐│└┘`) on `TERM=linux`
+    /// where stock console fonts lack rounded corners, and `Rounded` elsewhere.
+    pub(super) fn border_type(self) -> BorderType {
+        if self.linux_console {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        }
+    }
+
     /// Border style for active cards and dialogs.
     pub(super) fn active_border_style(self) -> Style {
         if self.high_contrast {
@@ -395,7 +483,7 @@ impl Theme {
     pub(super) fn inactive_border_style(self) -> Style {
         if self.uses_surface_elevation() {
             Style::new().fg(self.border_muted)
-        } else if self.high_contrast {
+        } else if self.high_contrast || self.linux_console {
             Style::new()
         } else {
             Style::new().dim()
@@ -403,12 +491,12 @@ impl Theme {
     }
 
     /// Secondary/muted prose style: uses `fg(self.muted)` on elevated surfaces,
-    /// plain un-dimmed text in `--high-contrast` (never `Modifier::DIM`), and
-    /// `Modifier::DIM` on legacy 16-color / monochrome terminals.
+    /// plain un-dimmed text in `--high-contrast` and on `TERM=linux` (never
+    /// `Modifier::DIM`), and `Modifier::DIM` on other 16-color / monochrome terminals.
     pub(super) fn muted_style(self) -> Style {
         if self.uses_surface_elevation() {
             Style::new().fg(self.muted)
-        } else if self.high_contrast {
+        } else if self.high_contrast || self.linux_console {
             Style::new()
         } else {
             Style::new().dim()
@@ -431,7 +519,7 @@ impl Theme {
     pub(super) fn pill_inactive_style(self) -> Style {
         if self.uses_surface_elevation() {
             Style::new().fg(self.muted)
-        } else if self.high_contrast {
+        } else if self.high_contrast || self.linux_console {
             Style::new()
         } else {
             Style::new().dim()
@@ -655,14 +743,14 @@ impl Theme {
 
     /// Overlay drop shadow for elevated modals. Emits zero color SGR codes on
     /// `NO_COLOR`, `Ansi16`, `AnsiFallback`, and `--high-contrast` (and omits
-    /// `Modifier::DIM` in `--high-contrast`).
+    /// `Modifier::DIM` in `--high-contrast` and on `TERM=linux`).
     pub(super) fn modal_shadow(self) -> Shadow {
         let style = if self.uses_surface_elevation() {
             Style::new()
                 .bg(self.bg_shadow)
                 .fg(self.muted)
                 .add_modifier(Modifier::DIM)
-        } else if self.high_contrast {
+        } else if self.high_contrast || self.linux_console {
             Style::new()
         } else {
             Style::new().add_modifier(Modifier::DIM)
@@ -678,6 +766,14 @@ std::thread_local! {
     static TEST_THEME: std::cell::Cell<Option<Theme>> = const { std::cell::Cell::new(None) };
 }
 
+/// True for bare Linux virtual consoles (`TERM=linux` or `TERM=linux-*`).
+pub(super) fn is_linux_console(term: Option<&str>) -> bool {
+    term.is_some_and(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower == "linux" || lower.starts_with("linux-")
+    })
+}
+
 /// Detect terminal color depth from `NO_COLOR`, `COLORTERM`, and `TERM`.
 pub(super) fn detect_color_depth(
     no_color: bool,
@@ -691,6 +787,9 @@ pub(super) fn detect_color_depth(
         if term.eq_ignore_ascii_case("dumb") {
             return ColorDepth::Monochrome;
         }
+    }
+    if is_linux_console(term) {
+        return ColorDepth::Ansi16;
     }
     if let Some(ct) = colorterm {
         let lower = ct.to_ascii_lowercase();
@@ -797,18 +896,19 @@ fn parse_osc11_channel(hex: &str) -> Option<u8> {
     })
 }
 
-/// Classify an RGB background color as light or dark using ITU-R BT.709
-/// luminance.
-pub(super) fn classify_rgb_polarity((r, g, b): (u8, u8, u8)) -> ThemePolarity {
-    let luminance = 2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b);
-    if luminance >= 128 * 10_000 {
+/// Classify an RGB background color as light or dark using WCAG 2.2 linear
+/// relative luminance by comparing contrast to black vs white directly
+/// (crossover at `L = sqrt(0.0525) - 0.05 ~= 0.17912878`, guaranteeing
+/// `>= 4.58:1` achievable contrast on every sRGB color).
+pub(super) fn classify_rgb_polarity(rgb: (u8, u8, u8)) -> ThemePolarity {
+    if wcag_contrast_rgb(rgb, (0, 0, 0)) >= wcag_contrast_rgb(rgb, (255, 255, 255)) {
         ThemePolarity::Light
     } else {
         ThemePolarity::Dark
     }
 }
 
-/// Classify an OSC 11 reply as light or dark using ITU-R BT.709 luminance.
+/// Classify an OSC 11 reply as light or dark using WCAG 2.2 linear luminance.
 #[cfg(test)]
 pub(super) fn parse_osc11_polarity(response: &[u8]) -> Option<ThemePolarity> {
     parse_osc11_rgb(response).map(classify_rgb_polarity)
@@ -918,9 +1018,10 @@ fn detect_from_env(high_contrast: bool, probed_bg: Option<(u8, u8, u8)>) -> Them
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let colorterm = std::env::var("COLORTERM").ok();
     let term = std::env::var("TERM").ok();
+    let linux_console = is_linux_console(term.as_deref());
     let depth = detect_color_depth(no_color, colorterm.as_deref(), term.as_deref());
     let probed_polarity = probed_bg.map(classify_rgb_polarity);
-    let polarity = if depth == ColorDepth::Monochrome || high_contrast {
+    let polarity = if depth == ColorDepth::Monochrome || high_contrast || linux_console {
         ThemePolarity::AnsiFallback
     } else {
         probed_polarity
@@ -931,7 +1032,7 @@ fn detect_from_env(high_contrast: bool, probed_bg: Option<(u8, u8, u8)>) -> Them
             })
             .unwrap_or(ThemePolarity::AnsiFallback)
     };
-    Theme::resolve_with_bg(polarity, depth, high_contrast, probed_bg)
+    Theme::resolve_with_options(polarity, depth, high_contrast, probed_bg, linux_console)
 }
 
 /// Initialize the process-wide TUI theme once at startup (after raw mode is
@@ -1033,7 +1134,7 @@ pub(super) fn dim_backdrop(f: &mut Frame, modal: Rect) {
                 continue;
             }
             let cell = &mut buf[(x, y)];
-            if !theme.high_contrast {
+            if !theme.high_contrast && !theme.linux_console {
                 cell.modifier.insert(Modifier::DIM);
             }
             cell.modifier.remove(Modifier::BOLD | Modifier::REVERSED);
@@ -1487,5 +1588,148 @@ mod tests {
         );
         assert_eq!(mono.accent, Color::Reset);
         assert!(!mono.uses_surface_elevation());
+    }
+
+    #[test]
+    fn measured_bg_sweep_meets_wcag_aa_across_all_256_grays_and_saturated_colors() {
+        // Every neutral gray 0..=255 (including #777777..#7F7F7F where encoded
+        // brightness 128 previously failed all 6 inks) and saturated inputs
+        // like #FF00FF must achieve >= 4.5:1 for all 6 semantic text roles and
+        // >= 3.0:1 for border_muted in both TrueColor and Ansi256.
+        let mut inputs: Vec<(String, (u8, u8, u8))> = (0u8..=255)
+            .map(|g| (format!("#{g:02X}{g:02X}{g:02X}"), (g, g, g)))
+            .collect();
+        inputs.extend([
+            ("#FF00FF".to_string(), (0xFF, 0x00, 0xFF)),
+            ("#00FF00".to_string(), (0x00, 0xFF, 0x00)),
+            ("#FFFF00".to_string(), (0xFF, 0xFF, 0x00)),
+            ("#00FFFF".to_string(), (0x00, 0xFF, 0xFF)),
+            ("#FF0000".to_string(), (0xFF, 0x00, 0x00)),
+            ("#0000FF".to_string(), (0x00, 0x00, 0xFF)),
+            ("#FF8000".to_string(), (0xFF, 0x80, 0x00)),
+            ("#8000FF".to_string(), (0x80, 0x00, 0xFF)),
+            ("#232629".to_string(), (0x23, 0x26, 0x29)),
+            ("#EFF0F1".to_string(), (0xEF, 0xF0, 0xF1)),
+        ]);
+
+        // Linear luminance places #777777, #7F7F7F, and #FF00FF on the Light
+        // branch where black beats white by WCAG 2.2 contrast.
+        assert_eq!(
+            classify_rgb_polarity((0x75, 0x75, 0x75)),
+            ThemePolarity::Dark
+        );
+        assert_eq!(
+            classify_rgb_polarity((0x77, 0x77, 0x77)),
+            ThemePolarity::Light
+        );
+        assert_eq!(
+            classify_rgb_polarity((0x7F, 0x7F, 0x7F)),
+            ThemePolarity::Light
+        );
+        assert_eq!(
+            classify_rgb_polarity((0xFF, 0x00, 0xFF)),
+            ThemePolarity::Light
+        );
+
+        for (depth_label, depth) in [
+            ("TrueColor", ColorDepth::TrueColor),
+            ("Ansi256", ColorDepth::Ansi256),
+        ] {
+            for (bg_name, bg) in &inputs {
+                let polarity = classify_rgb_polarity(*bg);
+                let theme = Theme::resolve_with_bg(polarity, depth, false, Some(*bg));
+                let surfaces = [
+                    ("base", *bg),
+                    ("bg_elevated", color_to_rgb(theme.bg_elevated)),
+                    ("bg_selected", color_to_rgb(theme.bg_selected)),
+                    ("bg_hover", color_to_rgb(theme.bg_hover)),
+                ];
+                for (fg_name, fg) in [
+                    ("accent", color_to_rgb(theme.accent)),
+                    ("blue", color_to_rgb(theme.blue)),
+                    ("ok", color_to_rgb(theme.ok)),
+                    ("warn", color_to_rgb(theme.warn)),
+                    ("err", color_to_rgb(theme.err)),
+                    ("muted", color_to_rgb(theme.muted)),
+                ] {
+                    for (surf_name, surf) in surfaces {
+                        let ratio = wcag_contrast(fg, surf);
+                        assert!(
+                            ratio >= 4.5,
+                            "{depth_label} {bg_name} ({polarity:?}): {fg_name} {fg:?} on {surf_name} {surf:?} contrast {ratio:.4}:1 < 4.5:1"
+                        );
+                    }
+                }
+                let border = color_to_rgb(theme.border_muted);
+                for (surf_name, surf) in surfaces {
+                    let ratio = wcag_contrast(border, surf);
+                    assert!(
+                        ratio >= 3.0,
+                        "{depth_label} {bg_name} ({polarity:?}): border_muted {border:?} on {surf_name} {surf:?} contrast {ratio:.4}:1 < 3.0:1"
+                    );
+                }
+            }
+
+            // Even if a caller passes a mismatched polarity hint (Dark for #7F7F7F
+            // or #FF00FF), resolve_with_bg switches the surface family so >= 4.5:1 holds.
+            for bg in [(0x7F, 0x7F, 0x7F), (0xFF, 0x00, 0xFF)] {
+                let recovered = Theme::resolve_with_bg(ThemePolarity::Dark, depth, false, Some(bg));
+                assert_eq!(recovered.polarity, ThemePolarity::Light);
+                for fg in [
+                    recovered.accent,
+                    recovered.blue,
+                    recovered.ok,
+                    recovered.warn,
+                    recovered.err,
+                    recovered.muted,
+                ] {
+                    assert!(wcag_contrast(color_to_rgb(fg), bg) >= 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linux_console_theme_avoids_dim_and_low_contrast_vga_hues() {
+        assert!(is_linux_console(Some("linux")));
+        assert!(is_linux_console(Some("LINUX")));
+        assert!(is_linux_console(Some("linux-16color")));
+        assert!(!is_linux_console(Some("xterm-256color")));
+        assert_eq!(
+            detect_color_depth(false, Some("truecolor"), Some("linux")),
+            ColorDepth::Ansi16
+        );
+        assert_eq!(
+            detect_color_depth(true, Some("truecolor"), Some("linux")),
+            ColorDepth::Monochrome
+        );
+
+        let console = Theme::resolve_linux_console(ColorDepth::Ansi16, false);
+        assert!(console.linux_console);
+        assert_eq!(console.border_type(), BorderType::Plain);
+        assert!(!console.muted_style().add_modifier.contains(Modifier::DIM));
+        assert!(!console
+            .inactive_border_style()
+            .add_modifier
+            .contains(Modifier::DIM));
+        assert!(!console
+            .pill_inactive_style()
+            .add_modifier
+            .contains(Modifier::DIM));
+        assert_ne!(console.muted, Color::DarkGray);
+        assert_eq!(console.warn, Color::LightYellow);
+        assert_eq!(console.err, Color::LightRed);
+        assert_ne!(console.blue, Color::Blue);
+
+        // NO_COLOR on TERM=linux still emits zero color SGR while keeping console-safe borders.
+        let mono_console = Theme::resolve_linux_console(ColorDepth::Monochrome, false);
+        assert!(mono_console.linux_console);
+        assert_eq!(mono_console.border_type(), BorderType::Plain);
+        assert_eq!(mono_console.accent, Color::Reset);
+        assert_eq!(mono_console.warn, Color::Reset);
+        assert!(!mono_console
+            .muted_style()
+            .add_modifier
+            .contains(Modifier::DIM));
     }
 }

@@ -511,6 +511,7 @@ impl App {
             .border_style(self.split_divider_style(area));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        self.inspector_pane_rect.set((self.screen, area));
         if inner.width == 0 || inner.height == 0 {
             self.inspector_view.set((self.screen, area, 0, 0));
             return false;

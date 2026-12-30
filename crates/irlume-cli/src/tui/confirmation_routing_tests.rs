@@ -1665,3 +1665,206 @@ fn welcome_enroll_and_identify_without_camera_explain_instead_of_noop() {
     assert!(app.op.is_none(), "identify must not start without a camera");
     assert_eq!(app.activity.len(), before + 1);
 }
+
+#[test]
+fn p0_blocking_quit_confirm_owns_top_layer_over_help_more_actions_and_sections() {
+    let _sock = dead_socket();
+    let area = Rect::new(0, 0, 80, 24);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+
+    for overlay_kind in ["help", "more_actions", "sections"] {
+        let mut app = test_app();
+        inert_workers(&mut app);
+        app.advanced = true;
+        app.recompute_visible();
+        app.screen = SC_REPAIR;
+
+        // Attach a synthetic in-flight background support report receiver.
+        let (tx, rx) = mpsc::channel();
+        app.support_report_bg = Some((app.now(), rx));
+        assert!(app.support_report_running());
+
+        let mut saved_help_scroll = 0u16;
+        match overlay_kind {
+            "help" => {
+                app.show_help = true;
+                term.draw(|f| app.draw(f)).unwrap();
+                app.on_key(KeyCode::End);
+                saved_help_scroll = app.dialog_scroll.get();
+                assert!(saved_help_scroll > 0, "Help must scroll at 80x24");
+            }
+            "more_actions" => {
+                app.more_actions = Some(("status".into(), 1));
+                term.draw(|f| app.draw(f)).unwrap();
+            }
+            "sections" => {
+                app.sections = Some(2);
+                term.draw(|f| app.draw(f)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        // Ctrl+Q opens blocking ConfirmAct::Quit while keeping the underlying
+        // overlay suspended underneath.
+        app.on_key_event(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(
+            matches!(app.confirm, Some((_, _, ConfirmAct::Quit))),
+            "{overlay_kind}: Ctrl+Q must arm Quit confirmation"
+        );
+        assert_eq!(app.top_layer(), TopLayer::Confirm);
+
+        term.draw(|f| app.draw(f)).unwrap();
+        let text = rendered(&term);
+        assert!(
+            text.contains("support report is still being written")
+                && text.contains("[Esc] Cancel")
+                && text.contains("[y] Quit"),
+            "{overlay_kind}: blocking Quit confirmation must paint on top at 80x24:\n{text}"
+        );
+
+        // Underlying overlay targets (ActionRow / SectionRow) must NOT exist
+        // while the blocking Quit dialog owns the top layer.
+        let targets = app.click_targets.borrow().clone();
+        assert!(
+            !targets
+                .iter()
+                .any(|(_, c)| matches!(c, Click::ActionRow(_) | Click::SectionRow(_))),
+            "{overlay_kind}: underlying overlay hit targets must not overwrite Confirm"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|(_, c)| matches!(c, Click::DialogKey(KeyCode::Esc))),
+            "{overlay_kind}: Confirm Cancel button must be clickable"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|(_, c)| matches!(c, Click::DialogKey(KeyCode::Char('y')))),
+            "{overlay_kind}: Confirm Quit button must be clickable"
+        );
+
+        // Paste and stray keys must NOT leak into More actions behind Confirm.
+        app.on_paste("leaked");
+        app.on_key(KeyCode::Char('x'));
+        if overlay_kind == "more_actions" {
+            assert_eq!(
+                app.more_actions.as_ref().map(|(q, s)| (q.as_str(), *s)),
+                Some(("status", 1)),
+                "More actions query/selection must stay frozen while Confirm is on top"
+            );
+        }
+
+        // Outside click locks without dismissing Confirm or underlying overlay.
+        app.on_click(0, 0, area);
+        assert!(app.confirm.is_some());
+        assert!(app.dialog_lock_hint);
+
+        // Esc cancels Confirm and cleanly restores the underlying overlay state.
+        app.on_key(KeyCode::Esc);
+        assert!(app.confirm.is_none());
+        term.draw(|f| app.draw(f)).unwrap();
+        match overlay_kind {
+            "help" => {
+                assert!(app.show_help);
+                assert_eq!(app.top_layer(), TopLayer::Help);
+                assert_eq!(
+                    app.dialog_scroll.get(),
+                    saved_help_scroll,
+                    "cancelling Quit confirm must restore Help scroll position"
+                );
+            }
+            "more_actions" => {
+                assert_eq!(
+                    app.more_actions.as_ref().map(|(q, s)| (q.as_str(), *s)),
+                    Some(("status", 1))
+                );
+                assert_eq!(app.top_layer(), TopLayer::MoreActions);
+            }
+            "sections" => {
+                assert_eq!(app.sections, Some(2));
+                assert_eq!(app.top_layer(), TopLayer::Sections);
+            }
+            _ => unreachable!(),
+        }
+
+        // Re-open Quit confirm, then finish the background support report:
+        // poll() must retire the obsolete Quit confirm and restore the overlay.
+        app.on_key_event(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(matches!(app.confirm, Some((_, _, ConfirmAct::Quit))));
+        let _ = tx.send(Err("synthetic completion".into()));
+        app.poll();
+        assert!(
+            app.confirm.is_none(),
+            "{overlay_kind}: obsolete Quit confirm must retire when support report finishes"
+        );
+        match overlay_kind {
+            "help" => assert_eq!(app.top_layer(), TopLayer::Help),
+            "more_actions" => assert_eq!(app.top_layer(), TopLayer::MoreActions),
+            "sections" => assert_eq!(app.top_layer(), TopLayer::Sections),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn p0_help_owns_printable_keys_without_toggling_activity_or_losing_scroll() {
+    let area = Rect::new(0, 0, 80, 24);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+
+    for initial_activity in [false, true] {
+        let mut app = test_app();
+        app.advanced = true;
+        app.recompute_visible();
+        app.screen = SC_REPAIR;
+        app.activity_open = initial_activity;
+
+        app.on_key(KeyCode::Char('?'));
+        assert!(app.show_help);
+        term.draw(|f| app.draw(f)).unwrap();
+
+        app.on_key(KeyCode::End);
+        let scrolled = app.dialog_scroll.get();
+        assert!(scrolled > 0, "Help must scroll to bottom on End");
+
+        // Pressing `A` and other unrelated printable keys must NOT toggle
+        // Activity behind Help and must NOT reset Help's reading offset.
+        for key in [
+            KeyCode::Char('A'),
+            KeyCode::Char('L'),
+            KeyCode::Char('x'),
+            KeyCode::Char('1'),
+            KeyCode::Char('v'),
+        ] {
+            app.on_key(key);
+            assert!(app.show_help, "key {key:?} must not dismiss Help");
+            assert_eq!(
+                app.activity_open, initial_activity,
+                "key {key:?} must not toggle Activity behind Help"
+            );
+            assert_eq!(
+                app.dialog_scroll.get(),
+                scrolled,
+                "key {key:?} must preserve Help reading offset"
+            );
+        }
+
+        // PageUp still scrolls Help cleanly.
+        app.on_key(KeyCode::PageUp);
+        assert!(
+            app.dialog_scroll.get() < scrolled,
+            "PageUp must scroll Help upward"
+        );
+
+        // Closing Help and re-opening resets scroll to 0.
+        app.on_key(KeyCode::Esc);
+        assert!(!app.show_help);
+        app.on_key(KeyCode::Char('?'));
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(
+            app.dialog_scroll.get(),
+            0,
+            "re-opening Help must start at the top"
+        );
+    }
+}

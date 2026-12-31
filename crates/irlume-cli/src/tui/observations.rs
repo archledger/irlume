@@ -499,6 +499,7 @@ impl LightState {
                 split_trust,
                 model_cache,
                 capture_blocked,
+                debug_logging_active: _,
             }) => {
                 out.capture_blocked = capture_blocked;
                 Some(HealthInfo {

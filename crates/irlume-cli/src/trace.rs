@@ -207,17 +207,24 @@ fn parse_record_args(args: &[String]) -> Result<RecordOptions, &'static str> {
                 index += 2;
             }
             value if value.starts_with("--duration=") && duration.is_none() => {
-                duration = Some(parse_duration(value.trim_start_matches("--duration="))?);
+                let raw = value.strip_prefix("--duration=").unwrap_or_default();
+                duration = Some(parse_duration(raw)?);
                 index += 1;
             }
             "--output" if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.get(index + 1).ok_or("--output requires a path")?,
-                ));
+                let raw = args.get(index + 1).ok_or("--output requires a path")?;
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 2;
             }
             value if value.starts_with("--output=") && output.is_none() => {
-                output = Some(PathBuf::from(value.trim_start_matches("--output=")));
+                let raw = value.strip_prefix("--output=").unwrap_or_default();
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 1;
             }
             _ => return Err("usage: irlume trace [record] [--duration 60s] [--output FILE.jsonl]"),
@@ -303,14 +310,19 @@ fn parse_summary_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'s
     while index < args.len() {
         match args[index].as_str() {
             "--output" if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.get(index + 1).ok_or("--output requires a path")?,
-                ));
+                let raw = args.get(index + 1).ok_or("--output requires a path")?;
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 2;
             }
             value => {
                 if let Some(path) = value.strip_prefix("--output=") {
                     if output.is_none() {
+                        if path.is_empty() {
+                            return Err("--output requires a path");
+                        }
                         output = Some(PathBuf::from(path));
                         index += 1;
                         continue;
@@ -375,13 +387,19 @@ fn parse_analyze_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'s
     while index < args.len() {
         match args[index].as_str() {
             "--output" if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.get(index + 1).ok_or("--output requires a path")?,
-                ));
+                let raw = args.get(index + 1).ok_or("--output requires a path")?;
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 2;
             }
             value if value.starts_with("--output=") && output.is_none() => {
-                output = Some(PathBuf::from(value.trim_start_matches("--output=")));
+                let raw = value.strip_prefix("--output=").unwrap_or_default();
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 1;
             }
             _ => return Err("usage: irlume trace analyze FILE.jsonl [--output FILE.txt]"),
@@ -465,13 +483,19 @@ fn parse_explain_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'s
     while index < args.len() {
         match args[index].as_str() {
             "--output" if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.get(index + 1).ok_or("--output requires a path")?,
-                ));
+                let raw = args.get(index + 1).ok_or("--output requires a path")?;
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 2;
             }
             value if value.starts_with("--output=") && output.is_none() => {
-                output = Some(PathBuf::from(value.trim_start_matches("--output=")));
+                let raw = value.strip_prefix("--output=").unwrap_or_default();
+                if raw.is_empty() {
+                    return Err("--output requires a path");
+                }
+                output = Some(PathBuf::from(raw));
                 index += 1;
             }
             _ => return Err("usage: irlume trace explain FILE.jsonl [--output FILE.txt]"),
@@ -562,7 +586,7 @@ fn render_timeline(records: &[TraceRecord], include_summaries: bool) -> String {
         .unwrap();
         if include_summaries {
             if let Some(status) = ir_washout_summary(&operation_records) {
-                let exposure_suffix = ir_washout_exposure_suffix(&operation_records);
+                let exposure_suffix = ir_washout_exposure_suffix(&operation_records, dropped);
                 writeln!(
                     output,
                     "  IR face-region washout: {status}{exposure_suffix}"
@@ -623,22 +647,28 @@ pub(crate) fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static st
 
 /// Share-safe categorical exposure-response suffix for IR washout summaries.
 ///
-/// Reflects whether Schema 8 native-IR Face-AE ROI was applied (and settled)
-/// within `records`, preserving `"; exposure response not tested"` whenever no
-/// applied Face-AE ROI or ROI settle stage was recorded.
-pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord]) -> &'static str {
+/// Reflects whether Schema 8+ native-IR Face-AE ROI was applied within
+/// `records`. Drain counts alone cannot establish auto-exposure convergence, so
+/// current schemas report drained IR/lit/RGB counts with `"convergence unknown"`.
+/// When no applied ROI was observed, dropped trace events prevent claiming
+/// `"exposure response not tested"` categorically.
+pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord], dropped: u64) -> String {
     let mut applied = false;
-    let mut settled = false;
+    let mut drain_counts: Option<(u32, u32, u32)> = None;
     for record in records {
         match record.event {
             TraceEventKind::IrFaceRoi {
                 outcome: irlume_common::diagnostics::IrFaceRoiTraceOutcome::Applied,
                 settle_ir_frames,
+                settle_lit_frames,
+                settle_rgb_frames,
                 ..
             } => {
                 applied = true;
-                if settle_ir_frames.is_some_and(|n| n > 0) {
-                    settled = true;
+                if let (Some(ir), Some(lit), Some(rgb)) =
+                    (settle_ir_frames, settle_lit_frames, settle_rgb_frames)
+                {
+                    drain_counts = Some((ir, lit, rgb));
                 }
             }
             TraceEventKind::StageTiming {
@@ -650,12 +680,16 @@ pub(crate) fn ir_washout_exposure_suffix(records: &[&TraceRecord]) -> &'static s
             _ => {}
         }
     }
-    if settled {
-        "; IR Face-AE ROI applied and settled"
+    if let Some((ir, lit, rgb)) = drain_counts {
+        format!(
+            "; IR Face-AE ROI applied; drained {ir} IR, {lit} lit, {rgb} RGB; convergence unknown"
+        )
     } else if applied {
-        "; IR Face-AE ROI applied"
+        "; IR Face-AE ROI applied; convergence unknown".to_owned()
+    } else if dropped > 0 {
+        "; exposure response unknown (events dropped before recording)".to_owned()
     } else {
-        "; exposure response not tested"
+        "; exposure response not tested".to_owned()
     }
 }
 
@@ -1503,16 +1537,16 @@ mod tests {
                 summaries,
                 [
                     "Operation 01010101010101010101010101010101 (Authentication)",
-                    "  IR face-region washout: saturation observed above the recorded limit; exposure response not tested",
+                    "  IR face-region washout: saturation observed above the recorded limit; exposure response unknown (events dropped before recording)",
                     "Operation 02020202020202020202020202020202 (Enrollment)",
-                    "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response not tested",
+                    "  IR face-region washout: recorded clipping values did not exceed their recorded limits; exposure response unknown (events dropped before recording)",
                     "Operation 03030303030303030303030303030303 (Identification)",
-                    "  IR face-region washout: insufficient evidence (no usable recorded clipping measurement); exposure response not tested",
+                    "  IR face-region washout: insufficient evidence (no usable recorded clipping measurement); exposure response unknown (events dropped before recording)",
                     "Operation 09090909090909090909090909090909 (Lifecycle)",
                 ],
                 "{output}"
             );
-            let rate_line = "  +         0 us  #0  RateEvidence { role: Ir, decision: ProbeAdmitted, deltas: 5, probe_deltas: None, offset_us: 30, elapsed_us: 40, parked_startup_buffers: None }";
+            let rate_line = "  +      1000 us  #1  RateEvidence { role: Ir, decision: ProbeAdmitted, deltas: 5, probe_deltas: None, offset_us: 30, elapsed_us: 40, parked_startup_buffers: None }";
             assert_eq!(
                 output.lines().filter(|line| *line == rate_line).count(),
                 usize::from(schema >= V6_TRACE_SCHEMA_VERSION),
@@ -1622,12 +1656,17 @@ mod tests {
         schema: u32,
         records: Vec<(u8, OperationClass, TraceEventKind)>,
     ) {
+        let started = TraceEventKind::TraceStarted {
+            limits: TraceLimits::bounded(60_000),
+            warning: TraceWarning::PrivilegedDiagnosticOracle,
+        };
         let finished = TraceEventKind::Finished {
             outcome: CategoricalOutcome::Completed,
         };
         let mut bytes = Vec::new();
-        for (sequence, (id, operation, event)) in records
+        for (sequence, (id, operation, event)) in [(9, OperationClass::Lifecycle, started)]
             .into_iter()
+            .chain(records)
             .chain([(9, OperationClass::Lifecycle, finished)])
             .enumerate()
         {
@@ -2746,6 +2785,14 @@ mod tests {
         let mut records = vec![
             fixture_record(
                 0,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(60_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            fixture_record(
+                1,
                 TraceEventKind::StageTiming {
                     stage: TraceStage::CameraOpen,
                     elapsed_us: 50_000,
@@ -2753,7 +2800,7 @@ mod tests {
                 false,
             ),
             fixture_record(
-                1,
+                2,
                 TraceEventKind::StageTiming {
                     stage: TraceStage::Finalization,
                     elapsed_us: 10_000,
@@ -2761,7 +2808,7 @@ mod tests {
                 false,
             ),
             fixture_record(
-                2,
+                3,
                 TraceEventKind::Shared {
                     transition: ShareSafeEventKind::OperationFinished {
                         outcome: CategoricalOutcome::Completed,
@@ -2770,19 +2817,20 @@ mod tests {
                 false,
             ),
             fixture_record(
-                3,
+                4,
                 TraceEventKind::Finished {
                     outcome: CategoricalOutcome::Completed,
                 },
                 true,
             ),
         ];
-        let times = [100_000_u64, 115_000, 118_000, 120_000];
+        let times = [100_000_u64, 100_000, 115_000, 118_000, 120_000];
         for (record, time) in records.iter_mut().zip(times) {
             record.monotonic_us = time;
         }
-        // The stream's terminal record belongs to the trace's control
+        // The stream's start and terminal records belong to the trace's control
         // group, not this operation.
+        records[0].operation_id = irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
         records.last_mut().unwrap().operation_id =
             irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
         let (dir, _sandbox) = sandbox("analyze-partial");
@@ -2826,6 +2874,14 @@ mod tests {
         let mut records = vec![
             fixture_record(
                 0,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(60_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            fixture_record(
+                1,
                 TraceEventKind::StageTiming {
                     stage: TraceStage::CameraOpen,
                     elapsed_us: 1_000,
@@ -2833,19 +2889,42 @@ mod tests {
                 false,
             ),
             fixture_record(
-                1,
+                2,
                 TraceEventKind::Finished {
                     outcome: CategoricalOutcome::Completed,
                 },
                 true,
             ),
         ];
+        records[0].operation_id = irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
         for record in &mut records {
             record.trace_schema = V4_TRACE_SCHEMA_VERSION;
         }
-        // Every sub-fixture's stream terminal record belongs to the
-        // trace's control group, matching production traces.
+        // Every sub-fixture's stream control records belong to the trace's
+        // control group, matching production traces.
         let write = |path: &Path, records: &mut Vec<TraceRecord>| {
+            if !matches!(
+                records.first().map(|r| &r.event),
+                Some(TraceEventKind::TraceStarted { .. })
+            ) {
+                let mut start = fixture_record(
+                    0,
+                    TraceEventKind::TraceStarted {
+                        limits: TraceLimits::bounded(60_000),
+                        warning: TraceWarning::PrivilegedDiagnosticOracle,
+                    },
+                    false,
+                );
+                if let Some(first) = records.first() {
+                    start.trace_schema = first.trace_schema;
+                    start.monotonic_us = first.monotonic_us;
+                }
+                records.insert(0, start);
+                for (seq, record) in records.iter_mut().enumerate() {
+                    record.sequence = seq as u64;
+                }
+            }
+            records[0].operation_id = irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
             records.last_mut().unwrap().operation_id =
                 irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
             let mut bytes = Vec::new();
@@ -2869,13 +2948,19 @@ mod tests {
         // Dropped events make every decomposition incomplete: refuse rather
         // than render authoritative-looking numbers.
         let dropped = dir.join("dropped.jsonl");
-        let mut dropped_records = vec![fixture_record(
-            0,
-            TraceEventKind::EventsDropped { count: 3 },
-            false,
-        )];
+        let mut dropped_records = vec![
+            fixture_record(
+                0,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(60_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            fixture_record(1, TraceEventKind::EventsDropped { count: 3 }, false),
+        ];
         dropped_records.push(fixture_record(
-            1,
+            2,
             TraceEventKind::StageTiming {
                 stage: TraceStage::CameraOpen,
                 elapsed_us: 1_000,
@@ -2883,7 +2968,7 @@ mod tests {
             false,
         ));
         dropped_records.push(fixture_record(
-            2,
+            3,
             TraceEventKind::Finished {
                 outcome: CategoricalOutcome::Completed,
             },
@@ -2898,11 +2983,19 @@ mod tests {
         // threshold in release builds.
         let wrapping = dir.join("wrapping.jsonl");
         let mut wrapping_records = vec![
-            fixture_record(0, TraceEventKind::EventsDropped { count: u64::MAX }, false),
-            fixture_record(1, TraceEventKind::EventsDropped { count: 1 }, false),
+            fixture_record(
+                0,
+                TraceEventKind::TraceStarted {
+                    limits: TraceLimits::bounded(60_000),
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            fixture_record(1, TraceEventKind::EventsDropped { count: u64::MAX }, false),
+            fixture_record(2, TraceEventKind::EventsDropped { count: 1 }, false),
         ];
         wrapping_records.push(fixture_record(
-            2,
+            3,
             TraceEventKind::StageTiming {
                 stage: TraceStage::CameraOpen,
                 elapsed_us: 1_000,
@@ -2910,7 +3003,7 @@ mod tests {
             false,
         ));
         wrapping_records.push(fixture_record(
-            3,
+            4,
             TraceEventKind::Finished {
                 outcome: CategoricalOutcome::Completed,
             },
@@ -3621,8 +3714,10 @@ mod tests {
         use irlume_common::diagnostics::{
             CameraRoleLabel, CaptureSchedule, CaptureScheduleSource, IrFaceRoiTraceOutcome,
             RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION,
+            V8_TRACE_SCHEMA_VERSION,
         };
         let write = |path: &Path, records: &mut Vec<TraceRecord>| {
+            records[0].operation_id = irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
             records.last_mut().unwrap().operation_id =
                 irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
             let mut bytes = Vec::new();
@@ -3637,10 +3732,19 @@ mod tests {
             V5_TRACE_SCHEMA_VERSION,
             V6_TRACE_SCHEMA_VERSION,
             V7_TRACE_SCHEMA_VERSION,
+            V8_TRACE_SCHEMA_VERSION,
             CURRENT_TRACE_SCHEMA_VERSION,
         ] {
             // Stream arm 30 ms after its start, the pair fill 8.417 s later.
             let mut records = vec![
+                fixture_record(
+                    0,
+                    TraceEventKind::TraceStarted {
+                        limits: TraceLimits::bounded(60_000),
+                        warning: TraceWarning::PrivilegedDiagnosticOracle,
+                    },
+                    false,
+                ),
                 fixture_record(
                     0,
                     TraceEventKind::Shared {
@@ -3689,7 +3793,7 @@ mod tests {
                 }
                 records.push(fixture_record(0, ev, false));
             }
-            if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+            if schema >= V8_TRACE_SCHEMA_VERSION {
                 records.push(fixture_record(
                     0,
                     TraceEventKind::StageTiming {
@@ -3746,17 +3850,19 @@ mod tests {
             ]);
             // The sequence is each record's place in the stream and the
             // monotonic time its end on the daemon's clock.
-            let ends_us: &[u64] = if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+            let ends_us: &[u64] = if schema >= V8_TRACE_SCHEMA_VERSION {
                 &[
-                    1_000_000, 1_030_000, 9_447_000, 9_447_010, 10_647_000, 10_647_010, 10_657_000,
-                    10_662_000, 10_662_010, 10_662_020,
+                    900_000, 1_000_000, 1_030_000, 9_447_000, 9_447_010, 10_647_000, 10_647_010,
+                    10_657_000, 10_662_000, 10_662_010, 10_662_020,
                 ]
             } else if schema >= V6_TRACE_SCHEMA_VERSION {
                 &[
-                    1_000_000, 1_030_000, 9_447_000, 9_447_010, 9_447_020, 9_447_030,
+                    900_000, 1_000_000, 1_030_000, 9_447_000, 9_447_010, 9_447_020, 9_447_030,
                 ]
             } else {
-                &[1_000_000, 1_030_000, 9_447_000, 9_447_020, 9_447_030]
+                &[
+                    900_000, 1_000_000, 1_030_000, 9_447_000, 9_447_020, 9_447_030,
+                ]
             };
             for (index, record) in records.iter_mut().enumerate() {
                 record.sequence = index as u64;
@@ -3771,7 +3877,7 @@ mod tests {
                 rendered.contains("  sequential_union_us=0\n"),
                 "schema {schema} concurrent stages must keep sequential_union_us=0: {rendered}"
             );
-            if schema >= CURRENT_TRACE_SCHEMA_VERSION {
+            if schema >= V8_TRACE_SCHEMA_VERSION {
                 assert!(
                     rendered.contains("  stage_union_us=9662000\n"),
                     "schema {schema}: {rendered}"
@@ -4247,17 +4353,20 @@ mod tests {
             .collect();
         assert_eq!(washout_lines.len(), 4, "{rendered}");
         assert!(
-            washout_lines[0].ends_with("; IR Face-AE ROI applied and settled"),
+            washout_lines[0].ends_with(
+                "; IR Face-AE ROI applied; drained 20 IR, 10 lit, 8 RGB; convergence unknown"
+            ),
             "{:?}",
             washout_lines[0]
         );
         assert!(
-            !washout_lines[0].contains("exposure response not tested"),
+            !washout_lines[0].contains("settled")
+                && !washout_lines[0].contains("exposure response not tested"),
             "{:?}",
             washout_lines[0]
         );
         assert!(
-            washout_lines[1].ends_with("; IR Face-AE ROI applied"),
+            washout_lines[1].ends_with("; IR Face-AE ROI applied; convergence unknown"),
             "{:?}",
             washout_lines[1]
         );
@@ -4267,14 +4376,440 @@ mod tests {
             washout_lines[1]
         );
         assert!(
-            washout_lines[2].ends_with("; IR Face-AE ROI applied"),
-            "settle_ir_frames=Some(0) must not claim settled: {:?}",
+            washout_lines[2].ends_with(
+                "; IR Face-AE ROI applied; drained 0 IR, 0 lit, 0 RGB; convergence unknown"
+            ),
+            "settle_ir_frames=Some(0) must report drained counts with convergence unknown: {:?}",
             washout_lines[2]
         );
         assert!(
             washout_lines[3].ends_with("; exposure response not tested"),
             "{:?}",
             washout_lines[3]
+        );
+    }
+
+    #[test]
+    fn ir_washout_exposure_suffix_covers_unlit_frame_zero_error_and_dropped_events() {
+        use irlume_common::diagnostics::{
+            CategoricalOutcome, IrFaceRoiTraceOutcome, OperationClass, OperationId,
+            ShareSafeEventKind, TraceEventKind, TraceLimits, TraceRecord, TraceWarning,
+            CURRENT_TRACE_SCHEMA_VERSION,
+        };
+
+        let make = |seq: u64, mono: u64, op: [u8; 16], class: OperationClass, event| {
+            let terminal = matches!(event, TraceEventKind::Finished { .. });
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: seq,
+                monotonic_us: mono,
+                utc_unix_ms: 1_700_000_000_000 + seq,
+                operation_id: OperationId::from_bytes(op),
+                operation: class,
+                event,
+                terminal,
+            }
+        };
+
+        let ctrl = [0x00; 16];
+        let op_unlit = [0x11; 16];
+        let op_error = [0x22; 16];
+        let op_untested = [0x33; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        let records = vec![
+            make(
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+            ),
+            make(
+                1,
+                10_000,
+                op_unlit,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: Some(1),
+                    settle_lit_frames: Some(0),
+                    settle_rgb_frames: Some(0),
+                },
+            ),
+            make(
+                2,
+                15_000,
+                op_unlit,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+            ),
+            make(
+                3,
+                20_000,
+                op_error,
+                OperationClass::Authentication,
+                TraceEventKind::IrFaceRoi {
+                    outcome: IrFaceRoiTraceOutcome::Applied,
+                    proactive: false,
+                    settle_ir_frames: None,
+                    settle_lit_frames: None,
+                    settle_rgb_frames: None,
+                },
+            ),
+            make(
+                4,
+                25_000,
+                op_error,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Failed,
+                    },
+                },
+            ),
+            make(
+                5,
+                30_000,
+                op_untested,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Denied,
+                    },
+                },
+            ),
+            make(
+                6,
+                40_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            ),
+        ];
+
+        let rendered = render_timeline(&records, true);
+        let washout: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.contains("IR face-region washout:"))
+            .collect();
+        assert_eq!(washout.len(), 3, "{rendered}");
+        assert!(
+            washout[0].ends_with(
+                "; IR Face-AE ROI applied; drained 1 IR, 0 lit, 0 RGB; convergence unknown"
+            ),
+            "1/0/0 unlit drain must never claim settled: {:?}",
+            washout[0]
+        );
+        assert!(!washout[0].contains("settled"), "{:?}", washout[0]);
+        assert!(
+            washout[1].ends_with("; IR Face-AE ROI applied; convergence unknown"),
+            "drain error (None counts) must report convergence unknown: {:?}",
+            washout[1]
+        );
+        assert!(
+            washout[2].ends_with("; exposure response not tested"),
+            "{:?}",
+            washout[2]
+        );
+
+        // With dropped events, absence of an IrFaceRoi record cannot claim "not tested".
+        let mut dropped = records;
+        dropped.insert(
+            1,
+            make(
+                1,
+                5_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::EventsDropped { count: 1 },
+            ),
+        );
+        for (i, rec) in dropped.iter_mut().enumerate() {
+            rec.sequence = i as u64;
+        }
+        let rendered_dropped = render_timeline(&dropped, true);
+        let dropped_washout: Vec<&str> = rendered_dropped
+            .lines()
+            .filter(|line| line.contains("IR face-region washout:"))
+            .collect();
+        assert_eq!(dropped_washout.len(), 3, "{rendered_dropped}");
+        assert!(
+            dropped_washout[2]
+                .ends_with("; exposure response unknown (events dropped before recording)"),
+            "dropped events must suppress categorical 'exposure response not tested': {:?}",
+            dropped_washout[2]
+        );
+    }
+
+    #[test]
+    fn offline_readers_reject_end_only_and_malformed_framing_but_accept_idle_pair() {
+        use irlume_common::diagnostics::{
+            CategoricalOutcome, OperationClass, OperationId, TraceEventKind, TraceLimits,
+            TraceRecord, TraceWarning, CURRENT_TRACE_SCHEMA_VERSION,
+        };
+
+        let (dir, _sandbox) = sandbox("framing-readers");
+        let limits = TraceLimits::bounded(60_000);
+        let ctrl = OperationId::from_bytes([0x00; 16]);
+        let rec = |sequence: u64, event: TraceEventKind, terminal: bool| TraceRecord {
+            trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+            sequence,
+            monotonic_us: sequence * 1000,
+            utc_unix_ms: 1_700_000_000_000 + sequence,
+            operation_id: ctrl,
+            operation: OperationClass::Status,
+            event,
+            terminal,
+        };
+        let started = |seq| {
+            rec(
+                seq,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            )
+        };
+        let finished = |seq, terminal| {
+            rec(
+                seq,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                terminal,
+            )
+        };
+        let write_case = |name: &str, recs: &[TraceRecord]| -> PathBuf {
+            let path = dir.join(name);
+            let mut body = Vec::new();
+            for r in recs {
+                serde_json::to_writer(&mut body, r).unwrap();
+                body.push(b'\n');
+            }
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+
+        let end_only = write_case("end-only.jsonl", &[finished(0, true)]);
+        let missing_start = write_case(
+            "missing-start.jsonl",
+            &[
+                rec(
+                    0,
+                    TraceEventKind::StageTiming {
+                        stage: TraceStage::Detection,
+                        elapsed_us: 100,
+                    },
+                    false,
+                ),
+                finished(1, true),
+            ],
+        );
+        let dup_start = write_case(
+            "dup-start.jsonl",
+            &[started(0), started(1), finished(2, true)],
+        );
+        let nonterminal_finish = write_case(
+            "nonterminal-finish.jsonl",
+            &[started(0), finished(1, false), finished(2, true)],
+        );
+        for bad in [&end_only, &missing_start, &dup_start, &nonterminal_finish] {
+            assert!(summary(bad, None).is_err(), "summary accepted {bad:?}");
+            assert!(explain(bad, None).is_err(), "explain accepted {bad:?}");
+            assert!(analyze(bad).is_err(), "analyze accepted {bad:?}");
+        }
+
+        let idle_pair = write_case("idle.jsonl", &[started(0), finished(1, true)]);
+        assert!(summary(&idle_pair, None).is_ok());
+        assert!(explain(&idle_pair, None).is_ok());
+        assert!(analyze(&idle_pair).is_ok());
+    }
+
+    #[test]
+    fn inline_flag_parsers_strip_at_most_one_prefix_and_validate_empty_values() {
+        let s = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // Record: nested --output= strips only once; nested --duration= fails; = inside path works.
+        let rec_nested =
+            parse_record_args(&s(&["trace", "record", "--output=--output=case.jsonl"])).unwrap();
+        assert_eq!(
+            rec_nested.output,
+            Some(PathBuf::from("--output=case.jsonl"))
+        );
+        let rec_eq = parse_record_args(&s(&["trace", "--output=dir/a=b.jsonl"])).unwrap();
+        assert_eq!(rec_eq.output, Some(PathBuf::from("dir/a=b.jsonl")));
+        assert!(parse_record_args(&s(&["trace", "--duration=--duration=10s"])).is_err());
+        assert!(parse_record_args(&s(&["trace", "--duration="])).is_err());
+        assert!(parse_record_args(&s(&["trace", "--output="])).is_err());
+        assert!(parse_record_args(&s(&["trace", "--output", ""])).is_err());
+
+        // Analyze & explain: match summary single-prefix strip, = inside paths, reject empty.
+        for (verb, parser) in [
+            (
+                "summary",
+                parse_summary_args
+                    as fn(&[String]) -> Result<(PathBuf, Option<PathBuf>), &'static str>,
+            ),
+            (
+                "analyze",
+                parse_analyze_args
+                    as fn(&[String]) -> Result<(PathBuf, Option<PathBuf>), &'static str>,
+            ),
+            (
+                "explain",
+                parse_explain_args
+                    as fn(&[String]) -> Result<(PathBuf, Option<PathBuf>), &'static str>,
+            ),
+        ] {
+            let nested = parser(&s(&[
+                "trace",
+                verb,
+                "in.jsonl",
+                "--output=--output=case.txt",
+            ]))
+            .unwrap_or_else(|e| panic!("{verb}: {e}"));
+            assert_eq!(nested.1, Some(PathBuf::from("--output=case.txt")), "{verb}");
+            let with_eq = parser(&s(&["trace", verb, "in.jsonl", "--output=a=b.txt"]))
+                .unwrap_or_else(|e| panic!("{verb}: {e}"));
+            assert_eq!(with_eq.1, Some(PathBuf::from("a=b.txt")), "{verb}");
+            assert!(
+                parser(&s(&["trace", verb, "in.jsonl", "--output="])).is_err(),
+                "{verb}"
+            );
+            assert!(
+                parser(&s(&["trace", verb, "in.jsonl", "--output", ""])).is_err(),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_places_speculative_identity_at_worker_completion_not_vote5_consumption() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, CategoricalOutcome, OperationClass,
+            OperationId, ShareSafeEventKind, SpeculativeIdentityOutcome, TraceEventKind,
+            TraceLimits, TraceRecord, TraceWarning, CURRENT_TRACE_SCHEMA_VERSION,
+        };
+
+        let limits = TraceLimits::bounded(60_000);
+        let ctrl = OperationId::from_bytes([0x00; 16]);
+        let op = OperationId::from_bytes([0x55; 16]);
+        let rec = |seq: u64, mono: u64, id: OperationId, class: OperationClass, event| {
+            let terminal = matches!(event, TraceEventKind::Finished { .. });
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: seq,
+                monotonic_us: mono,
+                utc_unix_ms: 1_700_000_000_000 + seq,
+                operation_id: id,
+                operation: class,
+                event,
+                terminal,
+            }
+        };
+
+        // Speculative worker runs [10_000..30_000] overlapping Vote-5 capture
+        // [10_000..45_000], then Vote-5 consumes at t=70_000 without emitting
+        // a misplaced IdentityInference at [50_000..70_000].
+        let records = vec![
+            rec(
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+            ),
+            rec(
+                1,
+                10_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::CaptureScheduleSelected {
+                        schedule: CaptureSchedule::Concurrent,
+                        source: CaptureScheduleSource::StoredQualification,
+                    },
+                },
+            ),
+            rec(
+                2,
+                30_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 20_000,
+                },
+            ),
+            rec(
+                3,
+                45_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::RgbCapture,
+                    elapsed_us: 35_000,
+                },
+            ),
+            rec(
+                4,
+                70_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                },
+            ),
+            rec(
+                5,
+                75_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+            ),
+            rec(
+                6,
+                80_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+            ),
+        ];
+
+        let analysis = render_analysis(&records);
+        assert!(
+            analysis.contains("10000..45000") && analysis.contains("stage_union_us=35000"),
+            "worker [10000..30000] overlapped inside capture [10000..45000] must keep union=35000 (not shifted to 50000..70000): {analysis}"
+        );
+        assert!(
+            analysis.contains("sequential_union_us=0"),
+            "speculative concurrent stage must not count toward sequential_union_us: {analysis}"
         );
     }
 }

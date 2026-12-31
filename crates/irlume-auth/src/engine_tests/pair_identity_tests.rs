@@ -1712,12 +1712,21 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         request_cancelled: None,
         deadline: None,
     };
+    let worker_sink = RecordingSink::default();
     let spec_result = managed_pad::run_speculative_pair_identity(
         &mut engine.emb,
         &mut engine.ir_adapter,
         candidate,
         &active,
+        &worker_sink,
     );
+    assert!(matches!(
+        worker_sink.traces().as_slice(),
+        [TraceEventKind::StageTiming {
+            stage: TraceStage::SpeculativeIdentityInference,
+            elapsed_us,
+        }] if *elapsed_us == spec_result.elapsed_us
+    ));
     let expected_embs = spec_result.outcome.as_ref().unwrap().clone();
     assert_eq!(
         expected_embs.0.map(f32::to_bits),
@@ -1740,7 +1749,7 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
     );
 
     // Vote 5 with matching bbox consumes speculative embedding without calling Vote-5 materialize
-    // and emits exactly one TraceStage::IdentityInference timing event.
+    // and emits SpeculativeIdentity(Consumed) without duplicating IdentityInference.
     let mut vote5 = visible_pair_sample(engine, 4, 0.20, false);
     vote5.assessment.sequential_pair = false;
     vote5.assessment.split_pair = false;
@@ -1787,9 +1796,8 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
     );
     assert!(matches!(
         sink.traces().as_slice(),
-        [TraceEventKind::StageTiming {
-            stage: TraceStage::IdentityInference,
-            ..
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Consumed,
         }]
     ));
 
@@ -1823,9 +1831,15 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         .unwrap();
     assert_eq!(fallback_calls, 1, "shifted Vote 5 must fall back cleanly");
     assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
 
     // Case C: Vote 5 Spoof discards speculative Err without masking Spoof precedence
-    // and emits no speculative IdentityInference trace.
+    // and emits Discarded with no speculative IdentityInference trace.
     engine.vit_scores = vec![0.90, 0.90, 0.90, 0.90];
     let mut spoof_v5 = visible_pair_sample(engine, 4, 0.95, false);
     spoof_v5.assessment.verdict = Verdict::Spoof;
@@ -1858,7 +1872,12 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         prepared,
         PreparedPairAuthentication::Ready(a) if a.verdict == Verdict::Spoof
     ));
-    assert!(sink.traces().is_empty());
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
 
     // Case D: speculative_enabled = false (IRLUME_SPECULATIVE_IDENTITY=0) never stashes at Vote 4.
     engine.vit_scores = vec![0.20, 0.20, 0.20];
@@ -1938,7 +1957,12 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         stashed_for_clear.is_none(),
         "PresenceRefused must clear any stashed candidate"
     );
-    assert!(sink.traces().is_empty());
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
 
     // Case F: Dark-IR (!has_rgb && has_ir) discards speculative Err and keeps eager path.
     engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
@@ -1972,7 +1996,12 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         .unwrap();
     assert_eq!(fallback_calls, calls_before + 1);
     assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
-    assert!(sink.traces().is_empty());
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
 
     // Case G: Live Vote 5 with speculative non-cancel Err falls back cleanly to Vote-5 materialize,
     // while Preempted propagates immediately, and sequential_pair == true discards speculative Ok.
@@ -2013,7 +2042,12 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         .unwrap();
     assert_eq!(fallback_calls, calls_before + 1);
     assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
-    assert!(sink.traces().is_empty());
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
 
     engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
     let mut live_cancel_v5 = visible_pair_sample(engine, 4, 0.20, false);
@@ -2075,7 +2109,282 @@ fn managed_speculative_consumes_on_live_vote5_and_falls_back_or_discards_fail_cl
         "sequential Vote 5 must discard speculative Ok and materialize Vote 5"
     );
     assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
-    assert!(sink.traces().is_empty());
+    assert!(matches!(
+        sink.traces().as_slice(),
+        [TraceEventKind::SpeculativeIdentity {
+            outcome: irlume_common::diagnostics::SpeculativeIdentityOutcome::Discarded,
+        }]
+    ));
+
+    // Case I (DIAG-BUG-008): delayed Vote-5 consumption must NOT shift Vote-4
+    // worker inference timing to consumption time, for both accepted and
+    // discarded work.
+    {
+        use irlume_common::diagnostics::{DiagnosticSink, SpeculativeIdentityOutcome};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        struct ClockedSink {
+            clock_us: AtomicU64,
+            events: Mutex<Vec<(u64, TraceEventKind)>>,
+        }
+        impl DiagnosticSink for ClockedSink {
+            fn emit_trace(&self, kind: TraceEventKind) {
+                let ts = self.clock_us.load(Ordering::SeqCst);
+                self.events.lock().unwrap().push((ts, kind));
+            }
+        }
+
+        let make_candidate = |eng: &mut Engine| -> managed_pad::SpeculativeIdentityCandidate {
+            eng.vit_scores = vec![0.20, 0.20, 0.20];
+            let mut v4 = visible_pair_sample(eng, 3, 0.20, false);
+            v4.assessment.sequential_pair = false;
+            v4.assessment.split_pair = false;
+            v4.assessment.ir_center_edge_ratio = 1.30;
+            let mut stash = None;
+            let _ = eng
+                .prepare_pair_authentication_with_speculative(
+                    v4,
+                    Some(1.10),
+                    true,
+                    &mut stash,
+                    None,
+                    &(),
+                    |_, ev| Ok(materialize_synthetic_pair(ev)),
+                )
+                .unwrap();
+            stash.expect("Vote 4 must stash candidate")
+        };
+
+        // Accepted delayed consumption: worker finishes at t=30_000us, Vote-5
+        // processing delays until t=70_000us before consuming.
+        let sink = ClockedSink {
+            clock_us: AtomicU64::new(30_000),
+            events: Mutex::new(Vec::new()),
+        };
+        let candidate = make_candidate(engine);
+        let spec_ok = managed_pad::run_speculative_pair_identity(
+            &mut engine.emb,
+            &mut engine.ir_adapter,
+            candidate,
+            &active,
+            &sink,
+        );
+        // Simulate Vote-5 capture/detect/liveness running between t=30ms and t=70ms.
+        sink.clock_us.store(70_000, Ordering::SeqCst);
+        engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+        let mut v5_accept = visible_pair_sample(engine, 4, 0.20, false);
+        v5_accept.assessment.sequential_pair = false;
+        v5_accept.assessment.split_pair = false;
+        v5_accept.assessment.ir_center_edge_ratio = 1.30;
+        let mut stash = None;
+        let _ = engine
+            .prepare_pair_authentication_with_speculative(
+                v5_accept,
+                Some(1.10),
+                true,
+                &mut stash,
+                Some(spec_ok),
+                &sink,
+                |_, _| panic!("accepted speculative work must not invoke Vote-5 materialize"),
+            )
+            .unwrap();
+        let accepted_events = sink.events.lock().unwrap().clone();
+        assert_eq!(accepted_events.len(), 2, "{accepted_events:?}");
+        assert!(
+            matches!(
+                accepted_events[0],
+                (
+                    30_000,
+                    TraceEventKind::StageTiming {
+                        stage: TraceStage::SpeculativeIdentityInference,
+                        ..
+                    }
+                )
+            ),
+            "worker timing must be stamped at worker completion (30_000us), not consumption (70_000us): {accepted_events:?}"
+        );
+        assert_eq!(
+            accepted_events[1],
+            (
+                70_000,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                }
+            )
+        );
+        assert!(
+            !accepted_events.iter().any(|(_, ev)| matches!(
+                ev,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IdentityInference,
+                    ..
+                }
+            )),
+            "accepted speculative path must not emit a duplicate IdentityInference: {accepted_events:?}"
+        );
+
+        // Discarded delayed consumption: worker finishes at t=30_000us, Vote 5
+        // shifts face at t=70_000us, discards speculative work, and runs real
+        // Vote-5 materialization at t=90_000us.
+        let sink = ClockedSink {
+            clock_us: AtomicU64::new(30_000),
+            events: Mutex::new(Vec::new()),
+        };
+        let candidate = make_candidate(engine);
+        let mut spec_shift = managed_pad::run_speculative_pair_identity(
+            &mut engine.emb,
+            &mut engine.ir_adapter,
+            candidate,
+            &active,
+            &sink,
+        );
+        spec_shift.rgb_norm_bbox = [0.80, 0.80, 0.99, 0.99];
+        spec_shift.ir_norm_bbox = [0.80, 0.80, 0.99, 0.99];
+        sink.clock_us.store(70_000, Ordering::SeqCst);
+        engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+        let mut v5_shift = visible_pair_sample(engine, 4, 0.20, false);
+        v5_shift.assessment.sequential_pair = false;
+        v5_shift.assessment.split_pair = false;
+        let _ = engine
+            .prepare_pair_authentication_with_speculative(
+                v5_shift,
+                Some(1.10),
+                true,
+                &mut stash,
+                Some(spec_shift),
+                &sink,
+                |_, ev| {
+                    sink.clock_us.store(90_000, Ordering::SeqCst);
+                    sink.emit_trace(TraceEventKind::StageTiming {
+                        stage: TraceStage::IdentityInference,
+                        elapsed_us: 20_000,
+                    });
+                    Ok(materialize_synthetic_pair(ev))
+                },
+            )
+            .unwrap();
+        let discarded_events = sink.events.lock().unwrap().clone();
+        assert_eq!(discarded_events.len(), 3, "{discarded_events:?}");
+        assert!(matches!(
+            discarded_events[0],
+            (
+                30_000,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    ..
+                }
+            )
+        ));
+        assert_eq!(
+            discarded_events[1],
+            (
+                70_000,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Discarded,
+                }
+            )
+        );
+        assert_eq!(
+            discarded_events[2],
+            (
+                90_000,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::IdentityInference,
+                    elapsed_us: 20_000,
+                }
+            )
+        );
+
+        // Early exit after worker completion (before prepare_pair_authentication_with_speculative):
+        // SpeculativeResultGuard must still pair SpeculativeIdentityInference with Discarded.
+        let sink = ClockedSink {
+            clock_us: AtomicU64::new(30_000),
+            events: Mutex::new(Vec::new()),
+        };
+        let early_exit_result: Result<(), &'static str> = {
+            let candidate = make_candidate(engine);
+            let spec_early = managed_pad::run_speculative_pair_identity(
+                &mut engine.emb,
+                &mut engine.ir_adapter,
+                candidate,
+                &active,
+                &sink,
+            );
+            let _guard = managed_pad::SpeculativeResultGuard::new(Some(spec_early), &sink);
+            sink.clock_us.store(55_000, Ordering::SeqCst);
+            Err("cancelled before vote 5 preparation")
+        };
+        assert!(early_exit_result.is_err());
+        let early_events = sink.events.lock().unwrap().clone();
+        assert_eq!(early_events.len(), 2, "{early_events:?}");
+        assert!(matches!(
+            early_events[0],
+            (
+                30_000,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    ..
+                }
+            )
+        ));
+        assert_eq!(
+            early_events[1],
+            (
+                55_000,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Discarded,
+                }
+            )
+        );
+
+        // Handing off via SpeculativeResultGuard::take must NOT double-emit on drop.
+        let sink = ClockedSink {
+            clock_us: AtomicU64::new(30_000),
+            events: Mutex::new(Vec::new()),
+        };
+        let candidate = make_candidate(engine);
+        let spec_taken = managed_pad::run_speculative_pair_identity(
+            &mut engine.emb,
+            &mut engine.ir_adapter,
+            candidate,
+            &active,
+            &sink,
+        );
+        let mut guard = managed_pad::SpeculativeResultGuard::new(Some(spec_taken), &sink);
+        sink.clock_us.store(70_000, Ordering::SeqCst);
+        engine.vit_scores = vec![0.20, 0.20, 0.20, 0.20];
+        let mut v5_taken = visible_pair_sample(engine, 4, 0.20, false);
+        v5_taken.assessment.sequential_pair = false;
+        v5_taken.assessment.split_pair = false;
+        let _ = engine
+            .prepare_pair_authentication_with_speculative(
+                v5_taken,
+                Some(1.10),
+                true,
+                &mut stash,
+                guard.take(),
+                &sink,
+                |_, _| panic!("must reuse taken speculative identity"),
+            )
+            .unwrap();
+        drop(guard);
+        let taken_events = sink.events.lock().unwrap().clone();
+        assert_eq!(
+            taken_events.len(),
+            2,
+            "dropping a taken guard must not emit an extra Discarded event: {taken_events:?}"
+        );
+        assert_eq!(
+            taken_events[1],
+            (
+                70_000,
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Consumed,
+                }
+            )
+        );
+    }
 
     // Case H: IRLUME_SPECULATIVE_IDENTITY rollback valve parsing.
     {

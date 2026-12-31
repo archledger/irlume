@@ -1674,6 +1674,7 @@ fn pamwrap_privileged_tier_observation_preserves_policy_and_older_daemons() {
                 split_trust,
                 model_cache: None,
                 capture_blocked: None,
+                debug_logging_active: None,
             },
             Request::FaceSensorStatus { user: None } => match policy {
                 Some(policy) => Response::FaceSensorStatus {

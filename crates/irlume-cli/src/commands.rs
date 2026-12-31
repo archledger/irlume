@@ -1669,6 +1669,18 @@ fn usable_scans(profiles: &[irlume_common::ProfileSummary]) -> Option<usize> {
         .try_fold(0usize, |acc, n| n.map(|n| acc + n))
 }
 
+fn daemon_status_line(reach: DaemonReach, socket_path: &std::path::Path) -> String {
+    match reach {
+        DaemonReach::Running => format!("running {OK}"),
+        DaemonReach::Starting => format!("starting (loading models) {WARN}; retry shortly"),
+        DaemonReach::AccessDenied => format!(
+            "socket access denied; readiness unknown {WARN} (EACCES on {})",
+            socket_path.display()
+        ),
+        DaemonReach::Down => format!("NOT reachable {NO} (systemctl status irlumed)"),
+    }
+}
+
 pub fn status(args: &[String]) -> ExitCode {
     let user = user_arg(args);
     println!("irlume status for '{user}'");
@@ -1679,29 +1691,28 @@ pub fn status(args: &[String]) -> ExitCode {
     );
 
     // Daemon + method.
-    let reach = daemon_reach();
+    let ping_reply = irlume_common::client::request(&Request::Ping);
+    let ping_absent = ping_reply
+        .as_ref()
+        .err()
+        .is_some_and(irlume_common::client::proves_daemon_absent);
+    let reach = classify_reach(ping_reply);
+    let socket_path = irlume_common::client::socket_path();
     println!(
         "  daemon        : {}",
-        match reach {
-            DaemonReach::Running => format!("running {OK}"),
-            DaemonReach::Starting => format!("starting (loading models) {WARN}; retry shortly"),
-            DaemonReach::AccessDenied => format!(
-                "running, but this user may not connect {WARN} (EACCES on {})",
-                irlume_common::client::socket_path().display()
-            ),
-            DaemonReach::Down => format!("NOT reachable {NO} (systemctl status irlumed)"),
-        }
+        daemon_status_line(reach, &socket_path)
     );
-    match crate::logs::debug_state() {
-        Some(true) => println!(
-            "  debug tracing : ON {WARN} ({})",
-            crate::logs::DEBUG_ACTIVE_DETAIL
-        ),
-        Some(false) => {}
-        None => println!(
-            "  debug tracing : unknown {WARN} ({})",
-            crate::logs::DEBUG_UNKNOWN_DETAIL
-        ),
+    let daemon_debug = match reach {
+        DaemonReach::Running => crate::logs::observe_daemon_debug(),
+        DaemonReach::AccessDenied => crate::logs::DaemonDebugObservation::AccessDenied,
+        DaemonReach::Starting => crate::logs::DaemonDebugObservation::Unobserved,
+        DaemonReach::Down if ping_absent => crate::logs::DaemonDebugObservation::NotRunning,
+        DaemonReach::Down => crate::logs::DaemonDebugObservation::Unobserved,
+    };
+    if let Some(line) =
+        crate::logs::status_debug_tracing_line(crate::logs::debug_state(), daemon_debug)
+    {
+        println!("  debug tracing : {line}");
     }
     let method = irlume_core::policy::method();
     println!(
@@ -1714,14 +1725,71 @@ pub fn status(args: &[String]) -> ExitCode {
         }
     );
 
+    if reach == DaemonReach::AccessDenied {
+        // Socket access was already refused on Ping: skip follow-up daemon
+        // RPCs that cannot observe anything, and reuse the same cause across
+        // dependent observations.
+        println!("  enrollment    : unknown (socket access denied)");
+        println!("  keyring unlock: unknown (socket access denied)");
+        let preferences = irlume_common::PreferencesState::observe();
+        println!("  preferences   : local observation; daemon socket access denied");
+        println!(
+            "  hands-free    : {}",
+            crate::preferences::toggle_label(
+                preferences
+                    .privileged_face_consent
+                    .map(|required| !required)
+            )
+        );
+        println!(
+            "  biopolicy     : {}",
+            match preferences.enforce_biopolicy {
+                Some(true) => format!("ENFORCING {OK} (operation-class gate)"),
+                Some(false) => "off (default)".into(),
+                None => "unknown: root-only setting, re-run with sudo".into(),
+            }
+        );
+        println!(
+            "  external cams : {}",
+            match status_forbid_external_cameras(&preferences) {
+                Some(true) => format!("FORBIDDEN {OK} (internal cameras only)"),
+                Some(false) => "allowed (default)".to_string(),
+                None => "unknown: root-only setting, re-run with sudo".to_string(),
+            }
+        );
+        match irlume_camera::configured_pair_no_probe() {
+            Some((rgb, ir)) => println!(
+                "  cameras       : rgb={rgb} ir={ir} (configured; daemon socket access denied)"
+            ),
+            None => println!("  cameras       : unknown (socket access denied)"),
+        }
+        let fp = irlume_fingerprint::device_name()
+            .map(|n| format!("{n} {OK}"))
+            .unwrap_or_else(|| {
+                if irlume_fingerprint::available() {
+                    format!("present {OK}")
+                } else {
+                    "none".into()
+                }
+            });
+        println!("  fingerprint   : {fp}");
+        return ExitCode::SUCCESS;
+    }
+
     // Enrollment.
-    match daemon_request(&Request::ListProfiles {
+    let list_profiles_req = Request::ListProfiles {
         user: user.clone(),
         // Human output: keep the daemon's prose, it is written to be read.
         structured_errors: false,
         handles: false,
         report_backend_generation: false,
-    }) {
+    };
+    match irlume_common::client::request_with_timeout(
+        &list_profiles_req,
+        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(
+            &list_profiles_req,
+        )),
+    ) {
         Ok(Response::Enrollment {
             profiles,
             require_eyes_open,
@@ -1767,6 +1835,9 @@ pub fn status(args: &[String]) -> ExitCode {
             }
         }
         Ok(Response::Error(e)) => println!("  enrollment    : error: {e}"),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            println!("  enrollment    : unknown (socket access denied)");
+        }
         _ => println!("  enrollment    : unknown (daemon unreachable)"),
     }
 
@@ -2566,11 +2637,179 @@ fn ort_on_disk(exists: impl Fn(&str) -> bool) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum DepsRow {
     Present,
+    /// Asset is unused by the confirmed active backend (for example, Hybrid
+    /// ONNX fallback files while LiteRT is confirmed active): neither present
+    /// nor failing.
+    NotRequired(String),
     /// Missing, failing `deps`, with its hint.
     Missing(String),
-    /// irlumed has it configured and this caller could not verify it: not
+    /// Present-or-configured state could not be verified from this shell: not
     /// missing, and not "all present".
     Unverified(String),
+}
+
+/// Passive `/dev/video<N>` directory listing result (never opens devices).
+#[derive(Debug, PartialEq, Eq)]
+enum VideoNodePresence {
+    Present(usize),
+    Empty,
+    ListingFailed(String),
+}
+
+/// Enumerate numeric `/dev/video<N>` nodes passively using the same directory
+/// listing rule as `irlume-camera` without opening any device node.
+fn list_video_nodes_in(dir: &std::path::Path) -> VideoNodePresence {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return VideoNodePresence::ListingFailed(error.to_string()),
+    };
+    let mut count = 0usize;
+    let mut entry_error: Option<String> = None;
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name();
+                if let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("video")) {
+                    if !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && rest.parse::<u32>().is_ok()
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                if entry_error.is_none() {
+                    entry_error = Some(error.to_string());
+                }
+            }
+        }
+    }
+    if count > 0 {
+        VideoNodePresence::Present(count)
+    } else if let Some(error) = entry_error {
+        VideoNodePresence::ListingFailed(error)
+    } else {
+        VideoNodePresence::Empty
+    }
+}
+
+fn deps_video_row(presence: &VideoNodePresence) -> DepsRow {
+    match presence {
+        VideoNodePresence::Present(_) => DepsRow::Present,
+        VideoNodePresence::Empty => {
+            DepsRow::Missing("no /dev/video* nodes present (node-presence check)".to_owned())
+        }
+        VideoNodePresence::ListingFailed(why) => DepsRow::Unverified(format!(
+            "could not list /dev video nodes ({why}); node presence unknown"
+        )),
+    }
+}
+
+/// Build the runtime and Hybrid ONNX model rows for `irlume deps` without
+/// treating a bare `Health` reply as proof that ONNX Runtime or `.onnx` files
+/// exist when LiteRT is active or the active backend is unconfirmed.
+fn deps_asset_rows(
+    active_backend: Option<irlume_common::backend::Backend>,
+    daemon_healthy: bool,
+    ort_found_locally: bool,
+    local_models: [(&'static str, bool); 2],
+) -> Vec<(&'static str, DepsRow)> {
+    use irlume_common::backend::Backend;
+    const LITERT_FALLBACK_NOTE: &str =
+        "not installed locally; unused while LiteRT is active (Hybrid fallback only)";
+    const UNCONFIRMED_HEALTH_NOTE: &str =
+        "not found in this shell; daemon answered Health, but active backend is unconfirmed (Hybrid vs LiteRT)";
+
+    let mut rows = Vec::new();
+    match active_backend {
+        Some(Backend::LiteRt) => {
+            rows.push(("litert backend", DepsRow::Present));
+            rows.push((
+                "onnxruntime",
+                if ort_found_locally {
+                    DepsRow::Present
+                } else {
+                    DepsRow::NotRequired(LITERT_FALLBACK_NOTE.to_owned())
+                },
+            ));
+            for (model, found) in local_models {
+                rows.push((
+                    model,
+                    if found {
+                        DepsRow::Present
+                    } else {
+                        DepsRow::NotRequired(LITERT_FALLBACK_NOTE.to_owned())
+                    },
+                ));
+            }
+        }
+        Some(Backend::Hybrid) => {
+            const HYBRID_UNVERIFIED_HEALTH_NOTE: &str =
+                "not found in this shell; Hybrid backend is confirmed active, but daemon health could not be verified here";
+            rows.push((
+                "onnxruntime",
+                if ort_found_locally || daemon_healthy {
+                    DepsRow::Present
+                } else {
+                    DepsRow::Unverified(HYBRID_UNVERIFIED_HEALTH_NOTE.to_owned())
+                },
+            ));
+            for (model, found) in local_models {
+                rows.push((
+                    model,
+                    if found || daemon_healthy {
+                        DepsRow::Present
+                    } else {
+                        DepsRow::Unverified(HYBRID_UNVERIFIED_HEALTH_NOTE.to_owned())
+                    },
+                ));
+            }
+        }
+        None if daemon_healthy => {
+            rows.push((
+                "onnxruntime",
+                if ort_found_locally {
+                    DepsRow::Present
+                } else {
+                    DepsRow::Unverified(UNCONFIRMED_HEALTH_NOTE.to_owned())
+                },
+            ));
+            for (model, found) in local_models {
+                rows.push((
+                    model,
+                    if found {
+                        DepsRow::Present
+                    } else {
+                        DepsRow::Unverified(UNCONFIRMED_HEALTH_NOTE.to_owned())
+                    },
+                ));
+            }
+        }
+        None => {
+            rows.push((
+                "onnxruntime",
+                if ort_found_locally {
+                    DepsRow::Present
+                } else {
+                    DepsRow::Missing("install onnxruntime or set ORT_DYLIB_PATH".to_owned())
+                },
+            ));
+            for (model, found) in local_models {
+                rows.push((
+                    model,
+                    if found {
+                        DepsRow::Present
+                    } else {
+                        DepsRow::Missing(
+                            "install the irlume package (or run from the repo)".to_owned(),
+                        )
+                    },
+                ));
+            }
+        }
+    }
+    rows
 }
 
 /// `irlume deps`' TPM row. The row is the TPM irlumed seals with, not the
@@ -2606,71 +2845,78 @@ fn deps_tpm_row(presence: &crate::tpm_presence::TpmPresence) -> DepsRow {
 /// (exit 1); an unverified row alone neither fails nor reads "all present".
 fn deps_report(rows: &[(&str, DepsRow)]) -> (String, u8) {
     let mut text = String::new();
-    let (mut missing, mut unverified) = (false, false);
+    let mut missing = false;
+    let mut not_required = false;
+    let mut unverified_tpm = false;
+    let mut unverified_other = false;
     for (label, row) in rows {
         let state = match row {
             DepsRow::Present => OK.to_owned(),
+            DepsRow::NotRequired(note) => {
+                not_required = true;
+                format!("not required ({note})")
+            }
             DepsRow::Missing(hint) => {
                 missing = true;
                 format!("{NO} {hint}")
             }
             DepsRow::Unverified(note) => {
-                unverified = true;
+                if *label == "TPM" {
+                    unverified_tpm = true;
+                } else {
+                    unverified_other = true;
+                }
                 format!("{WARN} {note}")
             }
         };
         text.push_str(&format!("  {label:<14}: {state}\n"));
     }
-    let summary = match (missing, unverified) {
-        (false, false) => format!("all present {OK}"),
-        (false, true) => format!("none missing; irlumed's TPM not verified here {WARN}"),
-        (true, _) => format!("missing dependencies {WARN}"),
+    let summary = match (missing, unverified_tpm, unverified_other, not_required) {
+        (true, _, _, _) => format!("missing dependencies {WARN}"),
+        (false, true, false, _) => {
+            format!("none missing; irlumed's TPM not verified here {WARN}")
+        }
+        (false, _, true, _) => {
+            format!("none missing; some dependencies could not be verified here {WARN}")
+        }
+        (false, false, false, true) => format!("all required dependencies present {OK}"),
+        (false, false, false, false) => format!("all present {OK}"),
     };
     text.push_str(&format!("deps: {summary}\n"));
     (text, u8::from(missing))
 }
 
 pub fn deps(_args: &[String]) -> ExitCode {
-    let row = |present: bool, hint: &str| {
-        if present {
-            DepsRow::Present
-        } else {
-            DepsRow::Missing(hint.to_owned())
-        }
-    };
-    // The daemon can't load models or run without ONNX Runtime, so a running
-    // daemon is proof onnxruntime is present; authoritative and cross-distro
-    // (avoids false "missing" on Debian/Ubuntu multiarch, where the lib lives at
-    // /usr/lib/x86_64-linux-gnu and the daemon's ORT_DYLIB_PATH env isn't in the
-    // user's shell). Fall back to an explicit path or a well-known location.
-    let loaded = daemon_models_loaded() == Some(true);
+    let backend_obs = crate::backend_control::read_backend_observation();
+    let active_backend = backend_obs.active.map(|selection| selection.backend);
+    let daemon_healthy = daemon_models_loaded() == Some(true);
     let ort_env = std::env::var("ORT_DYLIB_PATH")
         .ok()
         .filter(|p| std::path::Path::new(p).exists());
     let ort_sys = ort_on_disk(|p| std::path::Path::new(p).exists());
-    let mut rows = vec![(
-        "onnxruntime",
-        row(
-            loaded || ort_env.is_some() || ort_sys,
-            "install onnxruntime or set ORT_DYLIB_PATH",
+    let local_models = [
+        (
+            REQUIRED_MODELS[0].0,
+            resolve_model(REQUIRED_MODELS[0].0, REQUIRED_MODELS[0].1).is_some(),
         ),
-    )];
-    for (f, env) in REQUIRED_MODELS {
-        rows.push((
-            f,
-            row(
-                loaded || resolve_model(f, env).is_some(),
-                "install the irlume package (or run from the repo)",
-            ),
-        ));
-    }
+        (
+            REQUIRED_MODELS[1].0,
+            resolve_model(REQUIRED_MODELS[1].0, REQUIRED_MODELS[1].1).is_some(),
+        ),
+    ];
+    let mut rows = deps_asset_rows(
+        active_backend,
+        daemon_healthy,
+        ort_env.is_some() || ort_sys,
+        local_models,
+    );
     // irlumed's TPM, as the doctor's `tpm` check reads it (#1460).
     rows.push((
         "TPM",
         deps_tpm_row(&crate::tpm_presence::of_this_host(&user_arg(&[]))),
     ));
-    let have_video = (0..10).any(|n| std::path::Path::new(&format!("/dev/video{n}")).exists());
-    rows.push(("camera (v4l)", row(have_video, "no /dev/video* nodes")));
+    let video_presence = list_video_nodes_in(std::path::Path::new("/dev"));
+    rows.push(("camera (v4l)", deps_video_row(&video_presence)));
     let (text, code) = deps_report(&rows);
     print!("{text}");
     ExitCode::from(code)
@@ -3536,7 +3782,10 @@ mod reach_tests {
 
 #[cfg(test)]
 mod tpm_line_tests {
-    use super::{deps_report, deps_tpm_row, diag_tpm_text, DepsRow, NO, OK, WARN};
+    use super::{
+        daemon_status_line, deps_asset_rows, deps_report, deps_tpm_row, deps_video_row,
+        diag_tpm_text, list_video_nodes_in, DaemonReach, DepsRow, VideoNodePresence, NO, OK, WARN,
+    };
     use crate::tpm_presence::TpmPresence;
 
     const REFUSED: &str = "irlumed: not authorized to query 'synthetic-account'";
@@ -3684,6 +3933,145 @@ mod tpm_line_tests {
             text.ends_with(&format!("deps: missing dependencies {WARN}\n")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn deps_asset_rows_distinguish_active_litert_hybrid_and_unconfirmed_health() {
+        use irlume_common::backend::Backend;
+        let absent_models = [
+            ("glintr100.onnx", false),
+            ("face_detection_yunet_2023mar.onnx", false),
+        ];
+        let present_models = [
+            ("glintr100.onnx", true),
+            ("face_detection_yunet_2023mar.onnx", true),
+        ];
+
+        // Confirmed active LiteRT with absent local ONNX assets: never fakes Present
+        // and never fails deps because Hybrid fallback files are unused.
+        let litert_rows = deps_asset_rows(Some(Backend::LiteRt), true, false, absent_models);
+        assert_eq!(litert_rows[0], ("litert backend", DepsRow::Present));
+        for (_, row) in &litert_rows[1..] {
+            assert!(
+                matches!(row, DepsRow::NotRequired(note) if note.contains("LiteRT")),
+                "{row:?}"
+            );
+        }
+        let (text, code) = deps_report(&litert_rows);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("all required dependencies present"), "{text}");
+
+        // Confirmed active LiteRT with locally installed Hybrid fallback files: marks them Present.
+        let litert_with_fallback =
+            deps_asset_rows(Some(Backend::LiteRt), true, true, present_models);
+        assert!(litert_with_fallback
+            .iter()
+            .all(|(_, row)| *row == DepsRow::Present));
+
+        // Confirmed active Hybrid: healthy daemon confirms ONNX assets even without shell env;
+        // if Health was not verified (e.g. EACCES on /run/irlume.sock while backend-status
+        // confirmed Ready(Hybrid)), report Unverified rather than falsely claiming Missing.
+        let hybrid_rows = deps_asset_rows(Some(Backend::Hybrid), true, false, absent_models);
+        assert_eq!(hybrid_rows.len(), 3);
+        assert!(hybrid_rows.iter().all(|(_, row)| *row == DepsRow::Present));
+
+        let hybrid_unverified_rows =
+            deps_asset_rows(Some(Backend::Hybrid), false, false, absent_models);
+        assert_eq!(hybrid_unverified_rows.len(), 3);
+        for (_, row) in &hybrid_unverified_rows {
+            assert!(
+                matches!(row, DepsRow::Unverified(note) if note.contains("Hybrid backend is confirmed active")),
+                "{row:?}"
+            );
+        }
+
+        // Unconfirmed active backend (older daemon or changed selection) answering Health:
+        // never infers ONNX files as Present from generic Health alone.
+        let unconfirmed_rows = deps_asset_rows(None, true, false, absent_models);
+        for (_, row) in &unconfirmed_rows {
+            assert!(
+                matches!(row, DepsRow::Unverified(note) if note.contains("active backend is unconfirmed")),
+                "{row:?}"
+            );
+        }
+        let (text, code) = deps_report(&unconfirmed_rows);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("some dependencies could not be verified here"),
+            "{text}"
+        );
+
+        // Daemon down + absent files: fails with Missing.
+        let down_rows = deps_asset_rows(None, false, false, absent_models);
+        assert!(down_rows
+            .iter()
+            .all(|(_, row)| matches!(row, DepsRow::Missing(_))));
+        let (_, code) = deps_report(&down_rows);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn list_video_nodes_in_enumerates_high_numbers_ignores_nonnumeric_and_reports_errors() {
+        let base =
+            std::env::temp_dir().join(format!("irlume-deps-video-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Empty directory.
+        assert_eq!(list_video_nodes_in(&base), VideoNodePresence::Empty);
+        assert!(matches!(
+            deps_video_row(&VideoNodePresence::Empty),
+            DepsRow::Missing(ref msg) if msg.contains("node-presence check")
+        ));
+
+        // Non-numeric names only must not count.
+        for name in ["video", "video-ir", "video12a", "video+1", "notvideo0"] {
+            std::fs::write(base.join(name), b"").unwrap();
+        }
+        assert_eq!(list_video_nodes_in(&base), VideoNodePresence::Empty);
+
+        // Numeric nodes 0, 12, 100 are all detected passively without opening devices.
+        for name in ["video12", "video100", "video0"] {
+            let sub = base.join(format!("only-{name}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(name), b"").unwrap();
+            assert_eq!(
+                list_video_nodes_in(&sub),
+                VideoNodePresence::Present(1),
+                "{name}"
+            );
+            assert_eq!(
+                deps_video_row(&VideoNodePresence::Present(1)),
+                DepsRow::Present
+            );
+        }
+
+        // Listing failure (nonexistent directory) reports ListingFailed -> Unverified, not Missing.
+        let missing_dir = base.join("does-not-exist");
+        let failed = list_video_nodes_in(&missing_dir);
+        assert!(
+            matches!(failed, VideoNodePresence::ListingFailed(_)),
+            "{failed:?}"
+        );
+        assert!(matches!(
+            deps_video_row(&failed),
+            DepsRow::Unverified(ref msg) if msg.contains("node presence unknown")
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn daemon_status_line_never_claims_running_on_access_denied() {
+        let sock = std::path::Path::new("/run/irlume.sock");
+        let denied = daemon_status_line(DaemonReach::AccessDenied, sock);
+        assert!(
+            denied.contains("socket access denied; readiness unknown"),
+            "{denied}"
+        );
+        assert!(!denied.contains("running"), "{denied}");
+        assert!(daemon_status_line(DaemonReach::Running, sock).contains("running"));
+        assert!(daemon_status_line(DaemonReach::Down, sock).contains("NOT reachable"));
     }
 }
 

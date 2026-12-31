@@ -41,8 +41,12 @@ pub const V6_TRACE_SCHEMA_VERSION: u32 = 6;
 /// evidence without ADR-0048 Face-AE ROI outcome events or settle timings.
 /// Kept addressable so schema-7 clients keep working.
 pub const V7_TRACE_SCHEMA_VERSION: u32 = 7;
+/// The tier that added ADR-0048 Face-AE ROI outcome events and settle timings
+/// without distinct Vote-4 speculative identity timing and outcome events.
+/// Kept addressable so schema-8 clients keep working.
+pub const V8_TRACE_SCHEMA_VERSION: u32 = 8;
 /// Latest trace vocabulary, requested explicitly by current clients.
-pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 9;
 /// Current schema for callers constructing new records, not a subscription default.
 pub const TRACE_SCHEMA_VERSION: u32 = CURRENT_TRACE_SCHEMA_VERSION;
 pub const DEFAULT_TRACE_DURATION_MS: u64 = 60_000;
@@ -994,6 +998,10 @@ diagnostic_enum!(TraceWarning {
 // pairs, reported whether the drain succeeds or fails) alongside the
 // `IrFaceRoi` outcome event. Neither carries face coordinates, brightness, or
 // biometric scores.
+// Schema 9 adds `SpeculativeIdentityInference` (emitted at Vote-4 speculative
+// worker completion rather than Vote-5 consumption time so the stage interval
+// reflects actual worker execution) alongside the `SpeculativeIdentity`
+// consumed/discarded outcome event. Neither carries scores or coordinates.
 diagnostic_enum!(TraceStage {
     CameraOpen,
     StreamArm,
@@ -1021,6 +1029,7 @@ diagnostic_enum!(TraceStage {
     SequentialIrRelease,
     GroupedEvaluation,
     IrFaceRoiSettle,
+    SpeculativeIdentityInference,
 });
 diagnostic_enum!(TraceRefusalReason {
     RgbPadPending,
@@ -1077,6 +1086,12 @@ diagnostic_enum!(IrFaceRoiTraceOutcome {
     Rejected,
     Contended,
     CircuitBroken,
+});
+// Share-safe disposition of an overlapped Vote-4 speculative identity result
+// at Vote-5 decision time (schema 9). Never carries embeddings, boxes, or scores.
+diagnostic_enum!(SpeculativeIdentityOutcome {
+    Consumed,
+    Discarded,
 });
 // Schema 6 adds `RateEvidence`, one record per stream after a pair's
 // rate establishment: whether the stream paid its full delivered-rate
@@ -1207,6 +1222,11 @@ pub enum TraceEventKind {
         stage: TraceStage,
         elapsed_us: u64,
     },
+    /// Whether an overlapped Vote-4 speculative identity computation was
+    /// consumed or discarded at Vote-5 decision time (schema 9).
+    SpeculativeIdentity {
+        outcome: SpeculativeIdentityOutcome,
+    },
     DetectorCount {
         role: CameraRoleLabel,
         count: u32,
@@ -1290,7 +1310,9 @@ impl TraceEventKind {
             // startup counts; schema 7+ adds `parked_startup_buffers`.
             return match schema {
                 V6_TRACE_SCHEMA_VERSION => parked_startup_buffers.is_none(),
-                V7_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION => true,
+                V7_TRACE_SCHEMA_VERSION
+                | V8_TRACE_SCHEMA_VERSION
+                | CURRENT_TRACE_SCHEMA_VERSION => true,
                 _ => false,
             };
         }
@@ -1299,6 +1321,19 @@ impl TraceEventKind {
             Self::IrFaceRoi { .. }
                 | Self::StageTiming {
                     stage: TraceStage::IrFaceRoiSettle,
+                    ..
+                }
+        ) {
+            return matches!(
+                schema,
+                V8_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION
+            );
+        }
+        if matches!(
+            self,
+            Self::SpeculativeIdentity { .. }
+                | Self::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
                     ..
                 }
         ) {
@@ -1343,6 +1378,7 @@ impl TraceEventKind {
             V5_TRACE_SCHEMA_VERSION
             | V6_TRACE_SCHEMA_VERSION
             | V7_TRACE_SCHEMA_VERSION
+            | V8_TRACE_SCHEMA_VERSION
             | CURRENT_TRACE_SCHEMA_VERSION => true,
             _ => false,
         }
@@ -1458,22 +1494,35 @@ impl TraceValidator {
             return Err(TraceParseError::Sequence);
         }
         validate_trace_event(&record.event)?;
-        self.trace_schema = Some(record.trace_schema);
-        self.terminal_seen = record.terminal;
-        if record.terminal && !matches!(record.event, TraceEventKind::Finished { .. }) {
+        let is_start = matches!(record.event, TraceEventKind::TraceStarted { .. });
+        let is_finished = matches!(record.event, TraceEventKind::Finished { .. });
+        // Sequence 0 must be a unique non-terminal TraceStarted; later records
+        // must never repeat TraceStarted. Terminal flag and Finished event
+        // must agree in both directions.
+        if self.records == 0 {
+            if !is_start {
+                return Err(TraceParseError::InvalidEvent);
+            }
+        } else if is_start {
+            return Err(TraceParseError::InvalidEvent);
+        }
+        if record.terminal != is_finished {
             return Err(TraceParseError::Terminal);
         }
+        self.trace_schema = Some(record.trace_schema);
+        self.terminal_seen = record.terminal;
         self.records = self.records.saturating_add(1);
         Ok(record)
     }
 
-    /// Confirm the stream ended after exactly one final terminal record.
+    /// Confirm the stream ended after a leading start record and exactly one
+    /// final terminal record.
     ///
     /// # Errors
     ///
-    /// Refuses an empty or truncated stream.
+    /// Refuses an empty, start-only, end-only, or truncated stream.
     pub fn finish(self) -> Result<(), TraceParseError> {
-        if self.records == 0 || !self.terminal_seen {
+        if self.records < 2 || !self.terminal_seen {
             return Err(TraceParseError::Terminal);
         }
         Ok(())
@@ -2051,6 +2100,28 @@ mod tests {
         }
     }
 
+    fn trace_start_record(schema: u32, limits: TraceLimits) -> TraceRecord {
+        let mut record = trace_record(
+            0,
+            TraceEventKind::TraceStarted {
+                limits,
+                warning: TraceWarning::PrivilegedDiagnosticOracle,
+            },
+            false,
+        );
+        record.trace_schema = schema;
+        record
+    }
+
+    fn started_validator(schema: u32, limits: TraceLimits) -> TraceValidator {
+        let mut validator = TraceValidator::new(limits).unwrap();
+        let start = trace_start_record(schema, limits);
+        validator
+            .push_line(&serde_json::to_vec(&start).unwrap())
+            .unwrap();
+        validator
+    }
+
     fn trace_jsonl(records: &[TraceRecord]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for record in records {
@@ -2145,9 +2216,9 @@ mod tests {
                 .expect("schema 2 closed event vocabulary must deserialize");
             assert_eq!(serde_json::to_value(&typed).unwrap(), event);
             for schema in [1, 2] {
-                let mut record = trace_record(0, typed.clone(), false);
+                let mut record = trace_record(1, typed.clone(), false);
                 record.trace_schema = schema;
-                let mut validator = TraceValidator::new(limits).unwrap();
+                let mut validator = started_validator(schema, limits);
                 let result = validator.push_line(&serde_json::to_vec(&record).unwrap());
                 assert_eq!(result.is_ok(), schema == 2, "{event} under schema {schema}");
                 if schema == 1 {
@@ -2273,9 +2344,9 @@ mod tests {
                 .expect("schema 5 closed event vocabulary must deserialize");
             assert_eq!(serde_json::to_value(&typed).unwrap(), event);
             assert!(typed.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
-            let mut record = trace_record(0, typed.clone(), false);
+            let mut record = trace_record(1, typed.clone(), false);
             record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
-            let mut validator = TraceValidator::new(limits).unwrap();
+            let mut validator = started_validator(CURRENT_TRACE_SCHEMA_VERSION, limits);
             assert!(validator
                 .push_line(&serde_json::to_vec(&record).unwrap())
                 .is_ok());
@@ -2287,7 +2358,7 @@ mod tests {
             ] {
                 assert!(!typed.supports_schema(schema), "{event} under {schema}");
                 record.trace_schema = schema;
-                let mut validator = TraceValidator::new(limits).unwrap();
+                let mut validator = started_validator(schema, limits);
                 assert!(
                     matches!(
                         validator.push_line(&serde_json::to_vec(&record).unwrap()),
@@ -2347,9 +2418,9 @@ mod tests {
                 .expect("schema 6 closed event vocabulary must deserialize");
             assert_eq!(serde_json::to_value(&typed).unwrap(), event);
             assert!(typed.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
-            let mut record = trace_record(0, typed.clone(), false);
+            let mut record = trace_record(1, typed.clone(), false);
             record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
-            let mut validator = TraceValidator::new(limits).unwrap();
+            let mut validator = started_validator(CURRENT_TRACE_SCHEMA_VERSION, limits);
             assert!(validator
                 .push_line(&serde_json::to_vec(&record).unwrap())
                 .is_ok());
@@ -2362,7 +2433,7 @@ mod tests {
             ] {
                 assert!(!typed.supports_schema(schema), "{event} under {schema}");
                 record.trace_schema = schema;
-                let mut validator = TraceValidator::new(limits).unwrap();
+                let mut validator = started_validator(schema, limits);
                 assert!(
                     matches!(
                         validator.push_line(&serde_json::to_vec(&record).unwrap()),
@@ -2423,10 +2494,9 @@ mod tests {
                 elapsed_us: 1_000,
                 parked_startup_buffers: None,
             };
-            let mut record = trace_record(0, event, false);
+            let mut record = trace_record(1, event, false);
             record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
-            TraceValidator::new(TraceLimits::bounded(1000))
-                .unwrap()
+            started_validator(CURRENT_TRACE_SCHEMA_VERSION, TraceLimits::bounded(1000))
                 .push_line(&serde_json::to_vec(&record).unwrap())
         };
         for decision in [FullWindow, StaleFullWindow, DisabledFullWindow] {
@@ -2535,6 +2605,16 @@ mod tests {
     #[test]
     fn trace_parser_rejects_gaps_duplicate_terminal_and_oversize() {
         let limits = TraceLimits::bounded(60_000);
+        let started = |sequence| {
+            trace_record(
+                sequence,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            )
+        };
         let finished = |sequence| {
             trace_record(
                 sequence,
@@ -2550,7 +2630,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_trace(
-                std::io::Cursor::new(trace_jsonl(&[finished(0), finished(1)])),
+                std::io::Cursor::new(trace_jsonl(&[started(0), finished(1), finished(2)])),
                 limits
             ),
             Err(TraceParseError::Terminal)
@@ -2560,6 +2640,119 @@ mod tests {
             parse_trace(std::io::Cursor::new(oversized), limits),
             Err(TraceParseError::Limit)
         ));
+    }
+
+    #[test]
+    fn trace_parser_requires_unique_leading_start_and_terminal_finish_agreement() {
+        let limits = TraceLimits::bounded(60_000);
+        let started = |sequence, terminal| {
+            trace_record(
+                sequence,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                terminal,
+            )
+        };
+        let finished = |sequence, terminal| {
+            trace_record(
+                sequence,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                terminal,
+            )
+        };
+        let stage = |sequence| {
+            trace_record(
+                sequence,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::Detection,
+                    elapsed_us: 100,
+                },
+                false,
+            )
+        };
+
+        // End-only trace (single Finished at seq 0, terminal=true) must be rejected.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[finished(0, true)])),
+                limits
+            ),
+            Err(TraceParseError::InvalidEvent)
+        ));
+        // Missing start (StageTiming at seq 0 followed by Finished at seq 1) must be rejected.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[stage(0), finished(1, true)])),
+                limits
+            ),
+            Err(TraceParseError::InvalidEvent)
+        ));
+        // Start-only trace (no terminal Finished) must be rejected.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[started(0, false)])),
+                limits
+            ),
+            Err(TraceParseError::Terminal)
+        ));
+        // Terminal TraceStarted must be rejected.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[started(0, true)])),
+                limits
+            ),
+            Err(TraceParseError::Terminal)
+        ));
+        // Duplicate / late TraceStarted at seq 1 must be rejected.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[
+                    started(0, false),
+                    started(1, false),
+                    finished(2, true),
+                ])),
+                limits
+            ),
+            Err(TraceParseError::InvalidEvent)
+        ));
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[
+                    started(0, false),
+                    stage(1),
+                    started(2, false),
+                    finished(3, true),
+                ])),
+                limits
+            ),
+            Err(TraceParseError::InvalidEvent)
+        ));
+        // Non-terminal Finished event must be rejected even if followed by a terminal Finished.
+        assert!(matches!(
+            parse_trace(
+                std::io::Cursor::new(trace_jsonl(&[
+                    started(0, false),
+                    finished(1, false),
+                    finished(2, true),
+                ])),
+                limits
+            ),
+            Err(TraceParseError::Terminal)
+        ));
+        // Valid idle start + finish pair stays accepted across every supported schema.
+        for schema in 1..=CURRENT_TRACE_SCHEMA_VERSION {
+            let mut pair = vec![started(0, false), finished(1, true)];
+            for rec in &mut pair {
+                rec.trace_schema = schema;
+            }
+            let parsed = parse_trace(std::io::Cursor::new(trace_jsonl(&pair)), limits)
+                .unwrap_or_else(|err| panic!("idle pair failed on schema {schema}: {err}"));
+            assert_eq!(parsed.records().len(), 2);
+        }
     }
 
     #[test]
@@ -2615,25 +2808,30 @@ mod tests {
 
     #[test]
     fn trace_parser_accepts_exact_line_and_total_limits_with_or_without_final_newline() {
+        let base_limits = TraceLimits::bounded(1000);
+        let start = trace_start_record(CURRENT_TRACE_SCHEMA_VERSION, base_limits);
+        let start_line = trace_jsonl(std::slice::from_ref(&start));
         let limits = TraceLimits {
-            max_bytes: MAX_TRACE_LINE_BYTES as u64,
-            ..TraceLimits::bounded(1000)
+            max_bytes: start_line.len() as u64 + MAX_TRACE_LINE_BYTES as u64,
+            ..base_limits
         };
         let finished = trace_record(
-            0,
+            1,
             TraceEventKind::Finished {
                 outcome: CategoricalOutcome::Completed,
             },
             true,
         );
         for terminated in [false, true] {
-            let mut input = serde_json::to_vec(&finished).unwrap();
-            input.resize(MAX_TRACE_LINE_BYTES, b' ');
+            let mut finished_line = serde_json::to_vec(&finished).unwrap();
+            finished_line.resize(MAX_TRACE_LINE_BYTES, b' ');
             if terminated {
-                *input.last_mut().unwrap() = b'\n';
+                *finished_line.last_mut().unwrap() = b'\n';
             }
+            let mut input = start_line.clone();
+            input.extend_from_slice(&finished_line);
             let parsed = parse_trace(std::io::Cursor::new(input), limits).unwrap();
-            assert_eq!(parsed.records(), std::slice::from_ref(&finished));
+            assert_eq!(parsed.records(), &[start.clone(), finished.clone()]);
         }
     }
 
@@ -2688,22 +2886,22 @@ mod tests {
         assert!(validate_trace_event(&parked).is_ok());
 
         let limits = TraceLimits::bounded(1000);
-        let mut record = trace_record(0, parked.clone(), false);
+        let mut record = trace_record(1, parked.clone(), false);
         record.trace_schema = V6_TRACE_SCHEMA_VERSION;
-        let mut validator = TraceValidator::new(limits).unwrap();
+        let mut validator = started_validator(V6_TRACE_SCHEMA_VERSION, limits);
         assert!(matches!(
             validator.push_line(&serde_json::to_vec(&record).unwrap()),
             Err(TraceParseError::Schema)
         ));
 
         record.trace_schema = V7_TRACE_SCHEMA_VERSION;
-        let mut validator = TraceValidator::new(limits).unwrap();
+        let mut validator = started_validator(V7_TRACE_SCHEMA_VERSION, limits);
         assert!(validator
             .push_line(&serde_json::to_vec(&record).unwrap())
             .is_ok());
 
         record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
-        let mut validator = TraceValidator::new(limits).unwrap();
+        let mut validator = started_validator(CURRENT_TRACE_SCHEMA_VERSION, limits);
         assert!(validator
             .push_line(&serde_json::to_vec(&record).unwrap())
             .is_ok());
@@ -2984,18 +3182,80 @@ mod tests {
             );
         }
 
-        // Offline parser rejects schema-8 events in schema-7 records.
+        // Offline parser rejects schema-8 events in schema-7 records and accepts
+        // them in schema 8 and current schema 9.
         let limits = TraceLimits::bounded(1_000);
         for event in [applied, proactive_applied, settle_stage] {
-            let mut record = trace_record(0, event, false);
+            let mut record = trace_record(1, event, false);
             record.trace_schema = V7_TRACE_SCHEMA_VERSION;
-            let mut validator = TraceValidator::new(limits).unwrap();
+            let mut validator = started_validator(V7_TRACE_SCHEMA_VERSION, limits);
             assert!(matches!(
                 validator.push_line(&serde_json::to_vec(&record).unwrap()),
                 Err(TraceParseError::Schema)
             ));
+            for accepted in [V8_TRACE_SCHEMA_VERSION, CURRENT_TRACE_SCHEMA_VERSION] {
+                record.trace_schema = accepted;
+                let mut validator = started_validator(accepted, limits);
+                assert!(validator
+                    .push_line(&serde_json::to_vec(&record).unwrap())
+                    .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn schema_9_speculative_identity_stage_and_outcome_respect_schema_tiers() {
+        let stage = TraceEventKind::StageTiming {
+            stage: TraceStage::SpeculativeIdentityInference,
+            elapsed_us: 18_500,
+        };
+        let consumed = TraceEventKind::SpeculativeIdentity {
+            outcome: SpeculativeIdentityOutcome::Consumed,
+        };
+        let discarded = TraceEventKind::SpeculativeIdentity {
+            outcome: SpeculativeIdentityOutcome::Discarded,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&stage).unwrap(),
+            serde_json::json!({
+                "event": "stage_timing",
+                "stage": "speculative_identity_inference",
+                "elapsed_us": 18_500
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&consumed).unwrap(),
+            serde_json::json!({
+                "event": "speculative_identity",
+                "outcome": "consumed"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&discarded).unwrap(),
+            serde_json::json!({
+                "event": "speculative_identity",
+                "outcome": "discarded"
+            })
+        );
+
+        let limits = TraceLimits::bounded(1_000);
+        for event in [&stage, &consumed, &discarded] {
+            assert!(event.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+            for older in 1..=V8_TRACE_SCHEMA_VERSION {
+                assert!(!event.supports_schema(older), "schema {older}: {event:?}");
+                assert!(event.clone().for_schema(older).is_none());
+                let mut record = trace_record(1, event.clone(), false);
+                record.trace_schema = older;
+                let mut validator = started_validator(older, limits);
+                assert!(matches!(
+                    validator.push_line(&serde_json::to_vec(&record).unwrap()),
+                    Err(TraceParseError::Schema)
+                ));
+            }
+            let mut record = trace_record(1, event.clone(), false);
             record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
-            let mut validator = TraceValidator::new(limits).unwrap();
+            let mut validator = started_validator(CURRENT_TRACE_SCHEMA_VERSION, limits);
             assert!(validator
                 .push_line(&serde_json::to_vec(&record).unwrap())
                 .is_ok());

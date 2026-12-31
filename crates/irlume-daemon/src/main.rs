@@ -8842,6 +8842,7 @@ fn dispatch_status_with_diagnostics(
                 split_trust: Some(irlume_auth::experimental_split_trust()),
                 model_cache: redact_model_cache_status(bits.model_cache.clone(), peer.uid),
                 capture_blocked: Some(irlume_auth::capture_blocked()),
+                debug_logging_active: Some(irlume_common::dbglog::on()),
             }
         }
         // The peer's right to ask about this account was settled by the

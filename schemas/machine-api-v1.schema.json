@@ -751,6 +751,12 @@
         "detail": {
           "description": "English elaboration for a support report. NOT stable and NOT for matching. A consumer that branches on this text has reintroduced the problem this command removes.",
           "type": "string"
+        },
+        "reason": {
+          "description": "Optional typed cause for a check outcome when a consumer needs to classify it without parsing `detail`. `requires_admin` is emitted only on an actual privilege refusal, never for timeouts, absent daemons, or measurement errors. Absent, never null, when no typed reason applies.",
+          "enum": [
+            "requires_admin"
+          ]
         }
       }
     },

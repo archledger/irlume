@@ -636,11 +636,19 @@ fn the_tpm_check_claims_a_tpm_only_when_irlumed_read_one() {
             (State::Fail, TPM_NONE_LINE.to_owned())
         );
     }
-    // irlumed is absent: today's text.
-    assert_eq!(
-        tpm_check(None, "alice", &absent(), |_| absent()),
-        (State::Fail, TPM_NONE_LINE.to_owned())
+    // irlumed is absent: distinct unanswered failure line, never "TPM 2.0: none" (DIAG-BUG-021).
+    let (state, line, detail, reason) = tpm_check_report(None, "alice", &absent(), |_| absent());
+    assert_eq!(state, State::Fail);
+    assert!(!line.starts_with("[doctor] TPM 2.0: none"), "{line}");
+    assert!(
+        line.contains("irlumed gave no TPM answer (irlumed is not running)"),
+        "{line}"
     );
+    assert!(line.contains("is not ruled out"), "{line}");
+    let detail = detail.expect("unanswered must carry sanitized machine detail");
+    assert!(detail.contains("not ruled out"), "{detail}");
+    assert!(!detail.contains("alice"), "{detail}");
+    assert_eq!(reason, None);
 }
 
 /// No reply ever leads the CLI to the TPM: each way of getting none is
@@ -4431,4 +4439,405 @@ fn decode_os_args_rejects_non_utf8_and_machine_route_skips_option_values() {
         .collect();
     let (cmd3, _) = super::machine_route(&missing_val).expect("should route to profiles.list");
     assert_eq!(cmd3, "profiles.list");
+}
+
+#[test]
+fn doctor_arg_parser_rejects_unknown_duplicate_and_dangling_flags() {
+    let args = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(parse_doctor_args(&args(&[])), Ok(false));
+    assert_eq!(parse_doctor_args(&args(&["doctor"])), Ok(false));
+    assert_eq!(parse_doctor_args(&args(&["doctor", "--check"])), Ok(true));
+    assert_eq!(
+        parse_doctor_args(&args(&["doctor", "--user", "alice"])),
+        Ok(false)
+    );
+    assert_eq!(
+        parse_doctor_args(&args(&["doctor", "--user=alice", "--check"])),
+        Ok(true)
+    );
+    assert_eq!(
+        parse_doctor_args(&args(&["doctor", "--check", "--user="])),
+        Ok(true)
+    );
+
+    for bad in [
+        &["doctor", "--chek"][..],
+        &["doctor", "--check=1"][..],
+        &["doctor", "--check", "--check"][..],
+        &["doctor", "--user"][..],
+        &["doctor", "--user", "--check"][..],
+        &["doctor", "--user", "alice", "--user", "bob"][..],
+        &["doctor", "extra"][..],
+    ] {
+        assert!(
+            parse_doctor_args(&args(bad)).is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_tflite_outcome_reports_winning_path_or_loaded_path_unknown() {
+    use crate::doctor_report::{Mode, Report, State};
+    use irlume_vision::tflite::TfliteUnavailable;
+    use std::path::Path;
+
+    let mut r = Report::new(Mode::Collect);
+    report_tflite_runtime_outcome(
+        &mut r,
+        Ok(Some(Path::new("/usr/lib64/libtensorflowlite_c.so"))),
+    );
+    report_tflite_runtime_outcome(&mut r, Ok(None));
+    let invalid = TfliteUnavailable::OverrideInvalid {
+        path: "relative/lib.so".into(),
+        reason: "must be an absolute path".into(),
+    };
+    report_tflite_runtime_outcome(&mut r, Err(&invalid));
+    let not_found = TfliteUnavailable::NotFound {
+        attempts: vec![(
+            std::path::PathBuf::from("/usr/share/irlume/tflite/libtensorflowlite_c.so"),
+            "missing".into(),
+        )],
+    };
+    report_tflite_runtime_outcome(&mut r, Err(&not_found));
+
+    let checks = r.into_checks();
+    assert_eq!(checks[0].state, State::Pass);
+    assert_eq!(
+        checks[0].detail.as_deref(),
+        Some("/usr/lib64/libtensorflowlite_c.so")
+    );
+    assert_eq!(checks[1].state, State::Pass);
+    assert_eq!(checks[1].detail.as_deref(), Some("loaded, path unknown"));
+    assert_eq!(checks[2].state, State::Fail);
+    assert_eq!(checks[3].state, State::Warn);
+}
+
+#[test]
+fn doctor_onnx_checks_treat_missing_assets_as_info_under_active_litert() {
+    use crate::doctor_report::State;
+    use irlume_common::backend::Backend;
+
+    let missing_err = Err("not found".to_owned());
+    let (litert_state, litert_detail, litert_human) = onnxruntime_check_outcome(
+        "system libonnxruntime.so",
+        &missing_err,
+        Some(Backend::LiteRt),
+    );
+    assert_eq!(litert_state, State::Info);
+    assert!(
+        litert_detail.contains("LiteRT is confirmed active"),
+        "{litert_detail}"
+    );
+    assert!(!litert_human.contains("UNUSABLE"), "{litert_human}");
+
+    let (hybrid_state, _, _) = onnxruntime_check_outcome(
+        "system libonnxruntime.so",
+        &missing_err,
+        Some(Backend::Hybrid),
+    );
+    assert_eq!(hybrid_state, State::Fail);
+
+    let (unconfirmed_state, _, _) =
+        onnxruntime_check_outcome("system libonnxruntime.so", &missing_err, None);
+    assert_eq!(unconfirmed_state, State::Fail);
+
+    let stage = crate::models::StageStatus {
+        stage: "recognition",
+        file: Some("glintr100.onnx"),
+        resolved: None,
+        required: true,
+    };
+    let (litert_stage, litert_line) =
+        stage_model_check(&stage, "glintr100.onnx", Some(Backend::LiteRt));
+    assert_eq!(litert_stage, State::Info);
+    assert!(
+        litert_line.contains("Hybrid fallback only"),
+        "{litert_line}"
+    );
+    let (hybrid_stage, _) = stage_model_check(&stage, "glintr100.onnx", Some(Backend::Hybrid));
+    assert_eq!(hybrid_stage, State::Fail);
+}
+
+#[test]
+fn doctor_camera_checks_report_unknown_on_listing_failure_while_preserving_positive_evidence() {
+    use crate::doctor_report::State;
+
+    // Failed /dev listing with zero classified nodes -> Unknown (not Fail!),
+    // so --check does not count a failure.
+    let (state, detail) = camera_nodes_check(false, true, false, true);
+    assert_eq!(state, State::Unknown);
+    assert!(detail.unwrap().contains("incomplete or failed"));
+
+    // Partial listing with RGB only (no IR seen) -> Unknown (cannot rule out IR).
+    let (state, _) = camera_nodes_check(false, false, false, true);
+    assert_eq!(state, State::Unknown);
+
+    // Positive IR evidence (classified or hardened) still passes even with partial listing error.
+    assert_eq!(camera_nodes_check(true, false, false, true).0, State::Pass);
+    assert_eq!(camera_nodes_check(false, true, true, true).0, State::Pass);
+
+    // Clean scan retains Fail on empty and Warn on RGB-only.
+    assert_eq!(camera_nodes_check(false, true, false, false).0, State::Fail);
+    assert_eq!(
+        camera_nodes_check(false, false, false, false).0,
+        State::Warn
+    );
+
+    // ir-node-access: listing error with empty rows must be Unknown, never negative Info.
+    let (state, detail) = ir_node_access_check(&[], true);
+    assert_eq!(state, State::Unknown);
+    assert!(detail.contains("incomplete or failed"), "{detail}");
+
+    // Clean empty rows still produce Info.
+    let (state, _) = ir_node_access_check(&[], false);
+    assert_eq!(state, State::Info);
+
+    // Positive Warn stays Warn even if listing was partial; Pass downgrades to Unknown.
+    let warn_rows = vec![(State::Warn, "5986:1141: shared".to_owned())];
+    let (state, detail) = ir_node_access_check(&warn_rows, true);
+    assert_eq!(state, State::Warn);
+    assert!(detail.contains("incomplete"), "{detail}");
+    let pass_rows = vec![(State::Pass, "5986:1141: hardened".to_owned())];
+    let (state, _) = ir_node_access_check(&pass_rows, true);
+    assert_eq!(state, State::Unknown);
+}
+
+#[test]
+fn doctor_enrollment_and_store_errors_stay_unknown_and_sanitized() {
+    use crate::doctor_report::State;
+    use irlume_common::{OperationErrorCode, OutcomeCause, Response};
+
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error("store metadata corrupted".into()))),
+        DaemonQueryFailure::StoreError
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "failed to open store: Permission denied (os error 13)".into()
+        ))),
+        DaemonQueryFailure::StoreError
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "recovery_status requires root (peer uid 1000)".into()
+        ))),
+        DaemonQueryFailure::PermissionRefused
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "irlumed is still starting (loading models); retry, or use your password".into()
+        ))),
+        DaemonQueryFailure::DaemonStarting
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::OperationError {
+            code: OperationErrorCode::OperationFailed,
+            retryable: true,
+            cause: Some(OutcomeCause::DaemonStarting),
+        })),
+        DaemonQueryFailure::DaemonStarting
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "daemon busy: too many open connections".into()
+        ))),
+        DaemonQueryFailure::DaemonBusy
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error("bad request".into()))),
+        DaemonQueryFailure::DaemonUnsupported
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "not authorized to query 'alice'".into()
+        ))),
+        DaemonQueryFailure::PermissionRefused
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::OperationError {
+            code: OperationErrorCode::NotAuthorized,
+            retryable: false,
+            cause: None,
+        })),
+        DaemonQueryFailure::PermissionRefused
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Err(std::io::ErrorKind::PermissionDenied.into())),
+        DaemonQueryFailure::SocketAccessDenied
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Err(std::io::ErrorKind::NotFound.into())),
+        DaemonQueryFailure::Unreachable
+    );
+
+    for (failure, expected_phrase) in [
+        (DaemonQueryFailure::DaemonStarting, "still starting"),
+        (DaemonQueryFailure::DaemonBusy, "daemon is busy"),
+        (DaemonQueryFailure::DaemonUnsupported, "predates this query"),
+    ] {
+        let (human, machine) = recovery_unknown_lines("alice", failure);
+        assert!(human.contains(expected_phrase), "{failure:?}: {human}");
+        assert!(
+            !human.contains("store") && !human.contains("metadata"),
+            "{failure:?} must not blame storage: {human}"
+        );
+        assert!(machine.contains(expected_phrase), "{failure:?}: {machine}");
+        assert!(!machine.contains("alice"), "{failure:?}: {machine}");
+        let enroll_detail = enrollment_unknown_detail(failure);
+        assert!(
+            enroll_detail.contains(expected_phrase)
+                && !enroll_detail.contains("store")
+                && !enroll_detail.contains("metadata"),
+            "{failure:?}: {enroll_detail}"
+        );
+    }
+
+    let (human, machine) = recovery_unknown_lines("alice", DaemonQueryFailure::StoreError);
+    assert!(human.contains("store or metadata error"), "{human}");
+    assert!(!human.contains("daemon not reachable"), "{human}");
+    assert!(!machine.contains("alice"), "{machine}");
+
+    let unknown_store = EnrollmentObservation::Unknown(DaemonQueryFailure::StoreError);
+    let empty = EnrollmentObservation::Known {
+        enrolled: false,
+        ir_ratio_calibrated: false,
+        camera_groups: Vec::new(),
+        camera_store_error: None,
+    };
+    let populated_uncalibrated = EnrollmentObservation::Known {
+        enrolled: true,
+        ir_ratio_calibrated: false,
+        camera_groups: Vec::new(),
+        camera_store_error: None,
+    };
+
+    // IR calibration: unknown store on IR pair is Unknown (never Info "not applicable").
+    let (state, detail) = ir_calibration_check(&unknown_store, true);
+    assert_eq!(state, State::Unknown);
+    assert!(detail.unwrap().contains("store or metadata error"));
+    assert_eq!(ir_calibration_check(&empty, true).0, State::Info);
+    assert_eq!(
+        ir_calibration_check(&populated_uncalibrated, true).0,
+        State::Warn
+    );
+    assert_eq!(ir_calibration_check(&unknown_store, false).0, State::Info);
+
+    // Login wiring: independently established active wiring still Passes; unwired + unknown store is Unknown.
+    assert_eq!(login_wiring_check(true, &unknown_store).0, State::Pass);
+    assert_eq!(login_wiring_check(false, &unknown_store).0, State::Unknown);
+    assert_eq!(login_wiring_check(false, &empty).0, State::Info);
+    assert_eq!(
+        login_wiring_check(false, &populated_uncalibrated).0,
+        State::Warn
+    );
+}
+
+#[test]
+fn doctor_requires_admin_reason_applies_only_to_actual_privilege_refusals() {
+    use crate::doctor_report::{CheckReason, State};
+    use irlume_common::Response;
+
+    // TpmReadiness privilege refusal vs timeout / absent / older daemon.
+    let refused = tpm_readiness(|_| {
+        Ok(Response::Error(
+            "TPM readiness requires root (peer uid 1000)".into(),
+        ))
+    });
+    assert!(refused.privilege_refused);
+    for reply in [
+        Ok(Response::Error("bad request".into())),
+        Ok(Response::Error("TPM handle busy".into())),
+        Err(std::io::ErrorKind::TimedOut.into()),
+        Err(std::io::ErrorKind::NotFound.into()),
+    ] {
+        let report = tpm_readiness(|_| reply);
+        assert!(!report.privilege_refused);
+    }
+
+    // tpm_check_report: ConfiguredUnverified carries RequiresAdmin on root refusal,
+    // not on older-daemon "bad request".
+    let configured_status = |_: &irlume_common::Request| {
+        Ok(Response::RecoveryStatus {
+            encrypted: false,
+            recovery_set: false,
+            tpm_present: true,
+            key_present: true,
+        })
+    };
+    let (state, _, _, reason) = tpm_check_report(
+        None,
+        "alice",
+        &Ok(Response::Error(
+            "TPM readiness requires root (peer uid 1000)".into(),
+        )),
+        configured_status,
+    );
+    assert_eq!(state, State::Unknown);
+    assert_eq!(reason, Some(CheckReason::RequiresAdmin));
+
+    let (state, _, _, reason) = tpm_check_report(
+        None,
+        "alice",
+        &Ok(Response::Error("bad request".into())),
+        configured_status,
+    );
+    assert_eq!(state, State::Unknown);
+    assert_eq!(reason, None);
+
+    // Unanswered with account-naming refusal keeps account name out of machine detail.
+    let (_, human, detail, reason) = tpm_check_report(
+        None,
+        "secret-account-name",
+        &Ok(Response::Error(
+            "TPM readiness requires root (peer uid 1000)".into(),
+        )),
+        |_| {
+            Ok(Response::Error(
+                "not authorized to query 'secret-account-name'".into(),
+            ))
+        },
+    );
+    assert!(human.contains("gave no TPM answer"), "{human}");
+    let detail = detail.expect("sanitized detail");
+    assert!(!detail.contains("secret-account-name"), "{detail}");
+    assert_eq!(reason, None);
+
+    // pcr7-binding: NotRoot -> RequiresAdmin; NoSecurityfs / Unreadable -> None.
+    assert_eq!(
+        pcr7_binding_check_with_reason(&EventLogRead::NotRoot).2,
+        Some(CheckReason::RequiresAdmin)
+    );
+    assert_eq!(
+        pcr7_binding_check_with_reason(&EventLogRead::NoSecurityfs).2,
+        None
+    );
+    assert_eq!(
+        pcr7_binding_check_with_reason(&EventLogRead::Unreadable("I/O error".into())).2,
+        None
+    );
+
+    // Emitter stores: EACCES/EPERM -> RequiresAdmin; EIO/ENOTDIR -> None.
+    assert_eq!(
+        emitter_unreadable_reason(
+            "/var/lib/irlume/emitter-journal: Permission denied (os error 13)"
+        ),
+        Some(CheckReason::RequiresAdmin)
+    );
+    assert_eq!(
+        emitter_unreadable_reason(
+            "/var/lib/irlume/emitter-journal: Operation not permitted (os error 1)"
+        ),
+        Some(CheckReason::RequiresAdmin)
+    );
+    assert_eq!(
+        emitter_unreadable_reason(
+            "/var/lib/irlume/emitter-journal: Input/output error (os error 5)"
+        ),
+        None
+    );
+    assert_eq!(
+        emitter_unreadable_reason("/var/lib/irlume/emitter-journal: Not a directory (os error 20)"),
+        None
+    );
 }

@@ -1398,6 +1398,35 @@ class ContractTests(unittest.TestCase):
                     f"open validator must reject malformed shape {label}",
                 )
 
+    def test_doctor_check_reason_is_optional_and_strictly_validated(self):
+        validate_strict, strict_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        validate_open, open_note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=False
+        )
+        self.assertIsNotNone(validate_strict, strict_note)
+        self.assertIsNotNone(validate_open, open_note)
+
+        base = fixture("doctor.json")
+        self.assertEqual(validate_strict(base), [])
+
+        with_reason = copy.deepcopy(base)
+        with_reason["data"]["checks"][0]["reason"] = "requires_admin"
+        self.assertEqual(validate_open(with_reason), [])
+        self.assertEqual(validate_strict(with_reason), [])
+
+        additive = copy.deepcopy(with_reason)
+        additive["data"]["checks"][0]["future_meta"] = True
+        self.assertEqual(validate_open(additive), [])
+        self.assertTrue(validate_strict(additive))
+
+        for bad_reason in (None, "timeout", "unknown", 1, True):
+            with self.subTest(bad_reason=bad_reason):
+                bad = copy.deepcopy(base)
+                bad["data"]["checks"][0]["reason"] = bad_reason
+                self.assertTrue(validate_strict(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

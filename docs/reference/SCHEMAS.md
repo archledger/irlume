@@ -8,7 +8,7 @@ the current doctor check ID registry.
 ## Machine API envelope
 
 [machine-api-v1.schema.json](../../schemas/machine-api-v1.schema.json)
-<!-- canonical JSON sha256: 173c47bcd2d23bcdb5b6595111ab92ef595a16b90e87f16a357565194181b952 -->
+<!-- canonical JSON sha256: e74233180e95d99e7a8d66c3ad27d87f65cd26da9295865a7e0e3a66c29c08f5 -->
 
 | Field | Unconditionally required | Schema |
 |---|---|---|
@@ -64,6 +64,7 @@ the current doctor check ID registry.
 |---|---|---|
 | `detail` | no | `string` |
 | `id` | yes | `string` |
+| `reason` | no | `"requires_admin"` |
 | `state` | yes | `"pass"`, `"warn"`, `"fail"`, `"unknown"`, `"info"` |
 
 ## Nightly candidate record

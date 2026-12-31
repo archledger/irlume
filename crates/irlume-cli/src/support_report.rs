@@ -5292,6 +5292,7 @@ mod tests {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         };
         let unconfirmed_obs = BackendObservation {
             configured: Ok(hybrid_sel),
@@ -5331,6 +5332,7 @@ mod tests {
             split_trust: Some(false),
             model_cache: None,
             capture_blocked: Some(false),
+            debug_logging_active: None,
         };
         let litert = build_readiness("0.22.0", Some(&litert_health), None, &litert_obs);
         assert_eq!(litert.configured_backend, InferenceBackendState::Litert);
@@ -5356,6 +5358,7 @@ mod tests {
                 reason: "/var/cache/irlume/secret-path-error".into(),
             }),
             capture_blocked: Some(true),
+            debug_logging_active: None,
         };
         let hybrid_fail = build_readiness("0.22.0", Some(&missing_ir_pad), None, &unconfirmed_obs);
         assert_eq!(
@@ -5384,6 +5387,7 @@ mod tests {
             split_trust: None,
             model_cache: Some(ModelCacheStatus::Disabled),
             capture_blocked: Some(false),
+            debug_logging_active: None,
         };
         let rgb_ready = build_readiness("0.22.0", Some(&rgb_only_health), None, &unconfirmed_obs);
         assert_eq!(rgb_ready.required_pad_ready, RequiredPadState::Ready);
@@ -5973,6 +5977,7 @@ Id=irlume-reconcile.timer\nLoadState=loaded\nActiveState=inactive\nUnitFileState
                 reason: format!("{MARKER_HOME} {MARKER_PROSE} score={MARKER_SCORE}"),
             }),
             capture_blocked: Some(false),
+            debug_logging_active: None,
         };
         let readiness = build_readiness("0.22.0", Some(&health), None, &obs);
 

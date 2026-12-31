@@ -1901,6 +1901,7 @@ fn serve_tpm(sb: &Sandbox, tpm: FakeTpm) -> std::sync::Arc<std::sync::Mutex<Vec<
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         (FakeTpm::Read, Request::TpmReadiness) => readiness(Ok(TpmIdentity {
             manufacturer: "SW".into(),
@@ -4445,6 +4446,7 @@ fn login_changes_on_nixos_name_the_module_and_touch_nothing() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5029,6 +5031,7 @@ impl LegacyLogin {
                 split_trust: None,
                 model_cache: None,
                 capture_blocked: None,
+                debug_logging_active: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -5848,6 +5851,7 @@ session    optional                     pam_irlume.so reseal\n";
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -6052,6 +6056,7 @@ impl LightdmBed {
                 split_trust: None,
                 model_cache: None,
                 capture_blocked: None,
+                debug_logging_active: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -6837,6 +6842,7 @@ fn status_takes_the_camera_pair_from_the_daemon_not_a_local_probe() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -8393,6 +8399,7 @@ fn setup_walks_every_step_noninteractively() {
             split_trust: None,
             model_cache: None,
             capture_blocked: None,
+            debug_logging_active: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
             backend_generation: None,

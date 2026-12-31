@@ -10,7 +10,7 @@ use irlume_common::diagnostics::{
     TraceWarning, UnavailableReason, CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION,
     MAX_HISTORY_MS, MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION,
     V3_TRACE_SCHEMA_VERSION, V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION,
-    V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION,
+    V6_TRACE_SCHEMA_VERSION, V7_TRACE_SCHEMA_VERSION, V8_TRACE_SCHEMA_VERSION,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -448,6 +448,7 @@ impl DiagnosticState {
                 | V5_TRACE_SCHEMA_VERSION
                 | V6_TRACE_SCHEMA_VERSION
                 | V7_TRACE_SCHEMA_VERSION
+                | V8_TRACE_SCHEMA_VERSION
                 | CURRENT_TRACE_SCHEMA_VERSION
         ) {
             return Err(TraceSubscribeError::UnsupportedSchema);
@@ -1207,6 +1208,12 @@ impl DiagnosticSink for OperationScope {
                     span.closed_us = span.closed_us.saturating_add(*elapsed_us);
                     span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
                 }
+                // Vote-4 speculative identity inference runs on a background
+                // worker concurrently with Vote-5 RGB/IR capture; its
+                // completion can land between RgbCapture and IrCapture and
+                // must neither mark capture reached nor split an open
+                // concurrent capture round.
+                TraceStage::SpeculativeIdentityInference => {}
                 // Any other stage reporting means the round's capture is over.
                 _ => span.close_round(),
             }
@@ -2508,6 +2515,41 @@ mod tests {
     }
 
     #[test]
+    fn capture_evidence_keeps_concurrent_round_merged_across_speculative_inference() {
+        use irlume_common::diagnostics::TraceStage;
+        let state = DiagnosticState::default();
+        let scope = state.begin(OperationClass::Authentication);
+        let stage = |stage: TraceStage, elapsed_us: u64| {
+            scope.emit_trace(TraceEventKind::StageTiming { stage, elapsed_us })
+        };
+
+        // Background speculative inference before capture starts must not mark
+        // the camera reached or invent capture time.
+        stage(TraceStage::SpeculativeIdentityInference, 50_000);
+        assert_eq!(scope.capture_evidence(), CaptureEvidence::NONE);
+
+        // Speculative inference completing between concurrent RgbCapture and
+        // IrCapture must keep the round merged (wall-clock union ~200 ms, not
+        // the 400 ms split sum).
+        let before = std::time::Instant::now();
+        stage(TraceStage::RgbCapture, 200_000);
+        stage(TraceStage::SpeculativeIdentityInference, 150_000);
+        stage(TraceStage::IrCapture, 200_000);
+        let after = std::time::Instant::now();
+        let slack_ms =
+            u64::try_from(after.saturating_duration_since(before).as_millis()).unwrap_or(u64::MAX);
+
+        let evidence = scope.capture_evidence();
+        assert!(evidence.reached);
+        let capture_ms = evidence.capture_ms.expect("capture stages reported");
+        assert!(
+            (200..=200_u64.saturating_add(slack_ms).saturating_add(1)).contains(&capture_ms)
+                && capture_ms < 400,
+            "SpeculativeIdentityInference must not split an overlapping capture round: capture_ms={capture_ms}, slack_ms={slack_ms}"
+        );
+    }
+
+    #[test]
     fn trace_subscriber_honors_schemas_6_and_7_projects_parked_and_refuses_unknown() {
         use irlume_common::diagnostics::{
             CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
@@ -2987,5 +3029,58 @@ mod tests {
                 .events_truncated_by_cap(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn schema_9_speculative_identity_delivers_to_v9_and_omits_for_v8_without_drop_or_seq_drift() {
+        use irlume_common::diagnostics::{SpeculativeIdentityOutcome, TraceStage};
+        let stage_ev = TraceEventKind::StageTiming {
+            stage: TraceStage::SpeculativeIdentityInference,
+            elapsed_us: 20_000,
+        };
+        let consumed_ev = TraceEventKind::SpeculativeIdentity {
+            outcome: SpeculativeIdentityOutcome::Consumed,
+        };
+
+        // Schema 9 delivers both in monotonic sequence order.
+        let state9 = DiagnosticState::default();
+        let sub9 = state9
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op9 = state9.begin(OperationClass::Authentication);
+        op9.emit_trace(stage_ev.clone());
+        op9.emit_trace(consumed_ev.clone());
+        let mut records9: Vec<_> = sub9.receiver.try_iter().collect();
+        records9.extend(sub9.finish(CategoricalOutcome::Completed));
+        assert!(records9
+            .iter()
+            .all(|r| r.trace_schema == CURRENT_TRACE_SCHEMA_VERSION));
+        assert_eq!(records9[1].event, stage_ev);
+        assert_eq!(records9[2].event, consumed_ev);
+        assert!(records9[1].monotonic_us <= records9[2].monotonic_us);
+        assert_eq!(records9[0].sequence, 0);
+        assert_eq!(records9[1].sequence, 1);
+        assert_eq!(records9[2].sequence, 2);
+        assert_eq!(records9[3].sequence, 3);
+
+        // Schema 8 omits both before backpressure: zero drops, sequence stays contiguous.
+        let state8 = DiagnosticState::default();
+        let sub8 = state8
+            .subscribe_trace_with_capacity(0, 60_000, Some(V8_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op8 = state8.begin(OperationClass::Authentication);
+        op8.emit_trace(stage_ev.clone());
+        op8.emit_trace(consumed_ev.clone());
+        let mut records8: Vec<_> = sub8.receiver.try_iter().collect();
+        records8.extend(sub8.finish(CategoricalOutcome::Completed));
+        assert!(records8
+            .iter()
+            .all(|r| r.trace_schema == V8_TRACE_SCHEMA_VERSION));
+        assert!(!records8
+            .iter()
+            .any(|r| matches!(r.event, TraceEventKind::EventsDropped { .. })));
+        assert_eq!(records8.len(), 2);
+        assert_eq!(records8[0].sequence, 0);
+        assert_eq!(records8[1].sequence, 1);
     }
 }

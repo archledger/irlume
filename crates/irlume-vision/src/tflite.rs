@@ -73,6 +73,7 @@ const REQUIRED_TFLITE_SYMBOLS: &[&CStr] = &[
 #[derive(Debug)]
 struct LoadedTflite {
     library: Library,
+    display_path: PathBuf,
     _trusted: Option<crate::trusted_lib::TrustedLibrary>,
 }
 
@@ -289,6 +290,7 @@ fn load_and_validate_trusted_in(
         }
         return Ok(LoadedTflite {
             library,
+            display_path: display_path.to_path_buf(),
             _trusted: None,
         });
     }
@@ -317,6 +319,7 @@ fn load_and_validate_trusted_in(
     }
     Ok(LoadedTflite {
         library,
+        display_path: display_path.to_path_buf(),
         _trusted: Some(trusted),
     })
 }
@@ -357,6 +360,7 @@ fn load_override_in(
     }
     Ok(LoadedTflite {
         library,
+        display_path: path.to_path_buf(),
         _trusted: None,
     })
 }
@@ -384,8 +388,41 @@ fn load_packaged_in(
     validate_tflite_symbols(&library).map_err(|e| e.to_string())?;
     Ok(LoadedTflite {
         library,
+        display_path: path.to_path_buf(),
         _trusted: None,
     })
+}
+
+fn resolve_tflite_in(
+    fs_root: &Path,
+    env_override: Option<&OsStr>,
+    packaged: &[&Path],
+    trust_uid: Option<u32>,
+) -> Result<LoadedTflite, TfliteUnavailable> {
+    if let Some(value) = env_override {
+        if !override_is_unset(value) {
+            let path = explicit_library_path(value)?;
+            return load_override_in(fs_root, &path, trust_uid);
+        }
+    }
+    let mut attempts = Vec::new();
+    for path in packaged {
+        match load_packaged_in(fs_root, path, trust_uid) {
+            Ok(loaded) => return Ok(loaded),
+            Err(reason) => attempts.push((path.to_path_buf(), reason)),
+        }
+    }
+    Err(TfliteUnavailable::NotFound { attempts })
+}
+
+/// The display path of the loaded TFLite C library, if [`tflite_runtime`] has
+/// succeeded in this process.
+///
+/// Reflects the candidate that actually passed trust, `dlopen`, and symbol
+/// validation, never a recomputed first-existing candidate path.
+#[must_use]
+pub fn loaded_tflite_library_path() -> Option<&'static Path> {
+    LIB.get().map(|loaded| loaded.display_path.as_path())
 }
 
 /// The process-wide runtime handle, loaded once on first success.
@@ -407,22 +444,10 @@ pub fn tflite_runtime() -> Result<&'static Library, TfliteUnavailable> {
     }
     let trust_uid = crate::trusted_lib::root_trust_uid();
     let fs_root = Path::new("/");
-    if let Some(value) = std::env::var_os(TFLITE_LIB_ENV) {
-        if !override_is_unset(&value) {
-            let path = explicit_library_path(&value)?;
-            let loaded = load_override_in(fs_root, &path, trust_uid)?;
-            return Ok(&LIB.get_or_init(|| loaded).library);
-        }
-    }
-    let mut attempts = Vec::new();
-    for raw in PACKAGED_TFLITE_LIBS {
-        let path = PathBuf::from(raw);
-        match load_packaged_in(fs_root, &path, trust_uid) {
-            Ok(loaded) => return Ok(&LIB.get_or_init(|| loaded).library),
-            Err(reason) => attempts.push((path, reason)),
-        }
-    }
-    Err(TfliteUnavailable::NotFound { attempts })
+    let env_override = std::env::var_os(TFLITE_LIB_ENV);
+    let packaged: Vec<&Path> = PACKAGED_TFLITE_LIBS.iter().map(Path::new).collect();
+    let loaded = resolve_tflite_in(fs_root, env_override.as_deref(), &packaged, trust_uid)?;
+    Ok(&LIB.get_or_init(|| loaded).library)
 }
 
 /// One loaded, allocation-ready `.tflite` model with a single input tensor.
@@ -1002,6 +1027,66 @@ mod tests {
         let loaded = load_override_in(root, &complete_so, Some(uid))
             .expect("DSO exporting all required classic TFLite symbols should pass validation");
         assert!(loaded._trusted.is_some());
+        assert_eq!(loaded.display_path, complete_so);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolver_retains_winning_second_candidate_path_and_never_falls_through_invalid_override() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let uid = std::fs::metadata(root).unwrap().uid();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_first = root.join("bad_first.so");
+        std::fs::write(&bad_first, b"not-an-elf").unwrap();
+        std::fs::set_permissions(&bad_first, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut complete_src = String::new();
+        for sym in REQUIRED_TFLITE_SYMBOLS {
+            complete_src.push_str(&format!("void {}(void) {{}}\n", sym.to_string_lossy()));
+        }
+        let valid_second = compile_test_dso(root, "valid_second", &complete_src, &[]);
+        std::fs::set_permissions(&valid_second, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let packaged = [bad_first.as_path(), valid_second.as_path()];
+        let loaded = resolve_tflite_in(root, None, &packaged, Some(uid))
+            .expect("valid second candidate should load after rejected first");
+        assert_eq!(
+            loaded.display_path, valid_second,
+            "loaded display_path must credit the winning second candidate, not the rejected first"
+        );
+
+        // Cached loaded path stays stable even if the candidate list later changes.
+        let cache: OnceLock<LoadedTflite> = OnceLock::new();
+        let cached = cache.get_or_init(|| loaded);
+        let third_first = root.join("new_first.so");
+        std::fs::write(&third_first, b"newly-placed").unwrap();
+        assert_eq!(cached.display_path, valid_second);
+
+        // An explicit invalid override must fail and never fall through to valid_second.
+        let bad_override =
+            resolve_tflite_in(root, Some(bad_first.as_os_str()), &packaged, Some(uid));
+        assert!(
+            matches!(bad_override, Err(TfliteUnavailable::OverrideFailed { ref path, .. }) if path == &bad_first),
+            "invalid explicit override must fail instead of falling through: {bad_override:?}"
+        );
+
+        let relative_override = resolve_tflite_in(
+            root,
+            Some(OsStr::new("libtensorflowlite_c.so")),
+            &packaged,
+            Some(uid),
+        );
+        assert!(
+            matches!(
+                relative_override,
+                Err(TfliteUnavailable::OverrideInvalid { .. })
+            ),
+            "relative override must fail as OverrideInvalid: {relative_override:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

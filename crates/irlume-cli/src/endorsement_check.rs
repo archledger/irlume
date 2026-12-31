@@ -11,7 +11,7 @@
 //! bounded line (ADR-0036 section 7). The report holds no EK public key,
 //! hash, serial or fingerprint, so none can reach doctor's output.
 
-use crate::doctor_report::State;
+use crate::doctor_report::{CheckReason, State};
 use irlume_common::tpm_endorsement::{
     EndorsementCertificate, EndorsementReport, EndorsementState, SkippedKind, TpmTransportKind,
     CLIENT_BUDGET,
@@ -23,49 +23,116 @@ use irlume_common::{Request, Response};
 const MAX_FIELD: usize = 64;
 const MAX_DETAIL: usize = 320;
 
-/// Ask irlumed through the socket, within the request's own budget.
-pub(crate) fn from_irlumed() -> Result<EndorsementReport, String> {
-    ask(|request| irlume_common::client::request_with_timeout(request, CLIENT_BUDGET))
+/// Whether a daemon `Response::Error` string is an actual root-privilege
+/// refusal on a root-only diagnostic RPC (`TpmReadiness` or `TpmEndorsement`).
+pub(crate) fn is_root_privilege_refusal(error: &str) -> bool {
+    error.contains("requires root")
+}
+
+/// Failure from asking irlumed for its endorsement report, keeping whether the
+/// failure was an actual root-privilege refusal distinct from timeouts, absent
+/// daemons, older daemons, and unreadable replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EndorsementError {
+    pub(crate) message: String,
+    pub(crate) privilege_refused: bool,
+}
+
+/// Ask irlumed through the socket, preserving privilege-refusal classification.
+pub(crate) fn from_irlumed_classified() -> Result<EndorsementReport, EndorsementError> {
+    ask_classified(|request| irlume_common::client::request_with_timeout(request, CLIENT_BUDGET))
 }
 
 /// Ask irlumed for the check. Every way of getting no report (an older
 /// daemon, an absent one, a refusal, an unreadable reply) is the reason.
+#[cfg(test)]
 pub(crate) fn ask(
-    ask: impl FnOnce(&Request) -> std::io::Result<Response>,
+    ask_fn: impl FnOnce(&Request) -> std::io::Result<Response>,
 ) -> Result<EndorsementReport, String> {
-    match ask(&Request::TpmEndorsement) {
+    ask_classified(ask_fn).map_err(|error| error.message)
+}
+
+/// Ask irlumed for the check, preserving whether a failure was an actual root
+/// privilege refusal.
+pub(crate) fn ask_classified(
+    ask_fn: impl FnOnce(&Request) -> std::io::Result<Response>,
+) -> Result<EndorsementReport, EndorsementError> {
+    match ask_fn(&Request::TpmEndorsement) {
         Ok(Response::TpmEndorsement(report)) => Ok(report),
-        Ok(Response::Error(error)) if error == "bad request" => {
-            Err("irlumed predates the endorsement check".to_owned())
-        }
-        Ok(Response::Error(error)) => Err(format!("irlumed: {}", visible(&error, MAX_DETAIL))),
+        Ok(Response::Error(error)) if error == "bad request" => Err(EndorsementError {
+            message: "irlumed predates the endorsement check".to_owned(),
+            privilege_refused: false,
+        }),
+        Ok(Response::Error(error)) => Err(EndorsementError {
+            privilege_refused: is_root_privilege_refusal(&error),
+            message: format!("irlumed: {}", visible(&error, MAX_DETAIL)),
+        }),
         Err(error) if irlume_common::client::proves_daemon_absent(&error) => {
-            Err("irlumed is not running".to_owned())
+            Err(EndorsementError {
+                message: "irlumed is not running".to_owned(),
+                privilege_refused: false,
+            })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(format!(
-            "irlumed did not answer within {} seconds",
-            CLIENT_BUDGET.as_secs()
-        )),
-        Err(error) => Err(format!("irlumed's reply could not be read: {error}")),
-        Ok(_) => Err("irlumed returned an unexpected reply".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(EndorsementError {
+            message: format!(
+                "irlumed did not answer within {} seconds",
+                CLIENT_BUDGET.as_secs()
+            ),
+            privilege_refused: false,
+        }),
+        Err(error) => Err(EndorsementError {
+            message: format!("irlumed's reply could not be read: {error}"),
+            privilege_refused: false,
+        }),
+        Ok(_) => Err(EndorsementError {
+            message: "irlumed returned an unexpected reply".to_owned(),
+            privilege_refused: false,
+        }),
     }
 }
 
 /// The `tpm-endorsement` check from irlumed's report, as of `now` (unix
 /// seconds), against which a CA's end date is reported as passed.
+#[cfg(test)]
 pub(crate) fn check(report: &Result<EndorsementReport, String>, now: u64) -> (State, String) {
-    let report = match report {
-        Ok(report) => report,
-        Err(reason) => {
-            return (
-                State::Unknown,
-                format!(
-                    "EK certificates not read: {reason}; TPM transport: {}",
-                    TpmTransportKind::Unknown.detail()
-                ),
-            )
+    match report {
+        Ok(report) => check_report(report, now),
+        Err(reason) => (
+            State::Unknown,
+            format!(
+                "EK certificates not read: {reason}; TPM transport: {}",
+                TpmTransportKind::Unknown.detail()
+            ),
+        ),
+    }
+}
+
+/// The `tpm-endorsement` check with a typed [`CheckReason::RequiresAdmin`]
+/// emitted only on actual privilege refusals.
+pub(crate) fn check_with_reason(
+    report: &Result<EndorsementReport, EndorsementError>,
+    now: u64,
+) -> (State, String, Option<CheckReason>) {
+    match report {
+        Ok(report) => {
+            let (state, detail) = check_report(report, now);
+            (state, detail, None)
         }
-    };
+        Err(error) => (
+            State::Unknown,
+            format!(
+                "EK certificates not read: {}; TPM transport: {}",
+                error.message,
+                TpmTransportKind::Unknown.detail()
+            ),
+            error
+                .privilege_refused
+                .then_some(CheckReason::RequiresAdmin),
+        ),
+    }
+}
+
+fn check_report(report: &EndorsementReport, now: u64) -> (State, String) {
     let state = match report.state {
         EndorsementState::Pass => State::Pass,
         EndorsementState::Warn => State::Warn,
@@ -455,5 +522,41 @@ mod tests {
             refused.chars().all(|c| c.is_ascii_graphic() || c == ' '),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn check_with_reason_emits_requires_admin_only_on_privilege_refusal() {
+        let (state, detail, reason) = check_with_reason(
+            &ask_classified(|_| {
+                Ok(Response::Error(
+                    "TPM endorsement requires root (peer uid 1000)".into(),
+                ))
+            }),
+            NOW,
+        );
+        assert_eq!(state, State::Unknown);
+        assert!(detail.contains("requires root"), "{detail}");
+        assert_eq!(reason, Some(CheckReason::RequiresAdmin));
+
+        for reply in [
+            Err(std::io::ErrorKind::TimedOut.into()),
+            Err(std::io::ErrorKind::NotFound.into()),
+            Err(std::io::ErrorKind::InvalidData.into()),
+            Ok(Response::Error("bad request".into())),
+            Ok(Response::Error("TPM handle busy".into())),
+            Ok(Response::Pong),
+        ] {
+            let (state, _, reason) = check_with_reason(&ask_classified(|_| reply), NOW);
+            assert_eq!(state, State::Unknown);
+            assert_eq!(
+                reason, None,
+                "non-privilege failure must never emit requires_admin"
+            );
+        }
+
+        let stopped = EndorsementReport::stopped("endorsement hierarchy authorization set");
+        let (state, _, reason) = check_with_reason(&Ok(stopped), NOW);
+        assert_eq!(state, State::Unknown);
+        assert_eq!(reason, None);
     }
 }

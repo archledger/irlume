@@ -272,16 +272,19 @@ fn wave3_doctor_sheet_filter_chips_expand_and_osc52_copy() {
             id: "daemon_service",
             state: DoctorState::Fail,
             detail: Some("irlumed stopped; run `sudo systemctl restart irlumed`".into()),
+            reason: None,
         }),
         DoctorCheckRow::from_report_check(DoctorCheck {
             id: "models_cache",
             state: DoctorState::Warn,
             detail: Some("model cache stale".into()),
+            reason: None,
         }),
         DoctorCheckRow::from_report_check(DoctorCheck {
             id: "platform_os",
             state: DoctorState::Pass,
             detail: Some("Arch Linux".into()),
+            reason: None,
         }),
     ];
     app.doctor_sheet = Some(DoctorSheet::from_checks("alice", rows));
@@ -2722,6 +2725,7 @@ fn wave3_pr1693_group_d_cam_diag_doctor_notes_bg_scroll_support_toctou_and_globa
                 "Line one of a very long TPM diagnosis. ".repeat(14)
                     + "TAIL_MARKER_REACHABLE `sudo irlume doctor`",
             ),
+            reason: None,
         })])
         .unwrap();
     app.poll();
@@ -3719,6 +3723,7 @@ fn wave3_passive_doctor_emits_usb_streaming_mipi_entries_and_uses_daemon_health_
             split_trust: Some(false),
             model_cache: None,
             capture_blocked: Some(false),
+            debug_logging_active: None,
         },
         Duration::ZERO,
     );
@@ -3846,6 +3851,7 @@ fn wave3_passive_doctor_never_sends_capture_mode_status_or_camera_requests() {
                             split_trust: Some(false),
                             model_cache: None,
                             capture_blocked: Some(false),
+                            debug_logging_active: None,
                         },
                         Request::SettingsStatus => Response::SettingsStatus(SettingsSnapshot {
                             schema_version: SETTINGS_SNAPSHOT_SCHEMA,
@@ -4022,6 +4028,7 @@ fn wave3_doctor_sheet_footer_renders_untruncated_esc_close() {
             id: "platform",
             state: DoctorState::Pass,
             detail: Some("Arch Linux".into()),
+            reason: None,
         })],
     ));
 
@@ -4341,6 +4348,7 @@ fn wave3_doctor_sheet_failed_worker_shows_explicit_failure_with_retry_under_all_
             id: "platform_os",
             state: DoctorState::Pass,
             detail: Some("Arch Linux".into()),
+            reason: None,
         })]
     });
     app.on_key(KeyCode::Char('r'));
@@ -4367,6 +4375,7 @@ fn wave3_doctor_sheet_expanding_bottom_visible_row_keeps_selection_in_view() {
                 id: "check",
                 state: DoctorState::Pass,
                 detail: Some(format!("ROW-MARKER-{i:02}")),
+                reason: None,
             })
         })
         .collect();
@@ -4441,6 +4450,7 @@ fn c5_02_sheets_and_context_menus_render_unbroken_top_borders() {
             id: "platform",
             state: DoctorState::Pass,
             detail: Some("Arch Linux".into()),
+            reason: None,
         })],
     ));
     let wide = draw_text_at(&app, 120, 36);
@@ -4800,6 +4810,7 @@ fn c5_06_high_contrast_emits_zero_modifier_dim_across_all_screens_sheets_and_mod
                 id: "platform",
                 state: DoctorState::Pass,
                 detail: Some("Arch Linux".into()),
+                reason: None,
             })],
         ));
         assert_zero_dim("DoctorSheet", &app);
@@ -5219,16 +5230,19 @@ fn c5_08_p2_interactions_and_polish_regressions() {
                 id: "pass_check",
                 state: DoctorState::Pass,
                 detail: Some("ok".into()),
+                reason: None,
             }),
             DoctorCheckRow::from_report_check(DoctorCheck {
                 id: "warn_check",
                 state: DoctorState::Warn,
                 detail: Some("advisory".into()),
+                reason: None,
             }),
             DoctorCheckRow::from_report_check(DoctorCheck {
                 id: "unk_check",
                 state: DoctorState::Unknown,
                 detail: Some("needs root".into()),
+                reason: None,
             }),
         ],
     );

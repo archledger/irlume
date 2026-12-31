@@ -2511,6 +2511,7 @@ fn light_state_gather_preserves_daemon_split_trust_from_health() {
                             split_trust,
                             model_cache: None,
                             capture_blocked: None,
+                            debug_logging_active: None,
                         };
                         let mut val = serde_json::to_value(&reply).unwrap();
                         // For the older-daemon case (None), omit split_trust

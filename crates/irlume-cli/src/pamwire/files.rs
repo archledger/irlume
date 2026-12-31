@@ -561,7 +561,10 @@ pub(crate) fn surface_state(path: &Path) -> String {
 pub(super) fn surface_state_for(svc: &Svc) -> String {
     let state = surface_state(Path::new(svc.etc));
     match svc.vendor {
-        Some(vendor) => format!("{state} {}", surface_digest(Path::new(vendor))),
+        Some(vendor) => {
+            let resolved = super::resolve_vendor_path(vendor);
+            format!("{state} {}", surface_digest(Path::new(&resolved)))
+        }
         None => state,
     }
 }
@@ -797,7 +800,7 @@ pub(super) fn service_present(s: &Svc) -> Option<PathBuf> {
         return Some(PathBuf::from(s.etc));
     }
     s.vendor
-        .filter(|v| Path::new(v).exists())
+        .filter(|v| Path::new(&super::resolve_vendor_path(v)).exists())
         .map(|_| PathBuf::from(s.etc))
 }
 

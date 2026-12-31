@@ -41,7 +41,7 @@ pub(crate) fn token_delivery_refusal(user: &str) -> Option<String> {
 /// The stack PAM reads for `service`: the `/etc/pam.d` file, else the vendor
 /// copy. `None` when neither exists.
 fn read_stack(service: &str) -> Result<Option<String>, String> {
-    for dir in ["/etc/pam.d", "/usr/lib/pam.d"] {
+    for dir in ["/etc/pam.d", "/usr/lib/pam.d", "/usr/etc/pam.d"] {
         let path = Path::new(dir).join(service);
         match read_stack_file(&path) {
             Ok(text) => return Ok(Some(text)),

@@ -64,7 +64,7 @@ pub(super) fn surface_fact(
 }
 
 /// Keep the reported service identity separate from borrowed filesystem paths.
-fn surface_fact_from_sources(
+pub(super) fn surface_fact_from_sources(
     etc: &'static str,
     role: &'static str,
     source: &str,
@@ -73,7 +73,10 @@ fn surface_fact_from_sources(
     // service_present names the /etc write destination even for vendor-only
     // services. Reporting must instead read the effective source. An existing
     // but unreadable override must not fall through to the vendor's contents.
-    let raw = read_surface_source(source).or_else(|| vendor.and_then(read_surface_source));
+    let raw = read_surface_source(source).or_else(|| {
+        let resolved = vendor.map(super::resolve_vendor_path);
+        resolved.as_deref().and_then(read_surface_source)
+    });
     match raw {
         None => surface_fact_from(etc, role, false, ""),
         Some(Ok(bytes)) => match String::from_utf8(bytes) {
@@ -554,8 +557,9 @@ fn keyring_handoff_warning_from_sources(
     etc: &str,
     vendor: Option<&str>,
 ) -> Option<HandoffWarning> {
+    let resolved = vendor.map(super::resolve_vendor_path);
     let bytes = read_surface_source(etc)
-        .or_else(|| vendor.and_then(read_surface_source))?
+        .or_else(|| resolved.as_deref().and_then(read_surface_source))?
         .ok()?;
     let content = String::from_utf8(bytes).ok()?;
     if !content_has_module(&content) {

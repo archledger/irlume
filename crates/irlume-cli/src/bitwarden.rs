@@ -34,7 +34,7 @@
 //! polkitd watches the actions directory (GFileMonitor), so a newly written
 //! file is live immediately; no service restart.
 
-use irlume_common::platform::SystemCommand;
+use irlume_common::platform::{ImmutableKind, SystemCommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -343,10 +343,63 @@ pub(crate) fn action_present() -> bool {
     dir.join(POLICY_FILE).exists() || dir.join(SNAPD_POLICY_FILE).exists()
 }
 
-/// Whether this boot is an ostree/immutable system (Silverblue, Kinoite…),
-/// where /usr is read-only and no writable actions directory exists.
-fn ostree_booted() -> bool {
-    Path::new("/run/ostree-booted").exists()
+/// Tailored refusal message when `irlume bitwarden setup` runs on an immutable
+/// host where `/usr/share/polkit-1/actions` is read-only or declaratively owned.
+pub(crate) fn immutable_setup_refusal(kind: ImmutableKind) -> String {
+    match kind {
+        ImmutableKind::Ostree => format!(
+            "[bitwarden] this is an ostree/bootc immutable system: /usr is read-only and polkit \
+             reads actions only from {ACTIONS_DIR}. Install the policy subpackage:\n  \
+             sudo rpm-ostree install irlume-bitwarden-polkit && sudo systemctl reboot\n\
+             On a custom bootc image, install `irlume-bitwarden-polkit` in your Containerfile. \
+             See docs/user/APP-INTEGRATION.md and docs/user/IMMUTABLE.md."
+        ),
+        ImmutableKind::NixOs => format!(
+            "[bitwarden] this is NixOS: {ACTIONS_DIR} is managed declaratively by the system \
+             configuration. Provide `{POLICY_FILE}` through your NixOS `security.polkit` / \
+             system packages configuration and run `sudo nixos-rebuild switch`. \
+             See docs/user/NIXOS.md and docs/user/APP-INTEGRATION.md."
+        ),
+        ImmutableKind::TransactionalUpdate => format!(
+            "[bitwarden] this is an openSUSE transactional-update system: {ACTIONS_DIR} is \
+             read-only on the live root. Install {ACTIONS_DIR}/{POLICY_FILE} inside a \
+             `sudo transactional-update shell` transaction (or package) and reboot. \
+             See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+        ),
+        ImmutableKind::SteamOs => format!(
+            "[bitwarden] this is SteamOS: {ACTIONS_DIR} is read-only and A/B updates wipe /usr. \
+             Deliver {ACTIONS_DIR}/{POLICY_FILE} via a systemd-sysext image (or temporarily \
+             unlock with `sudo steamos-readonly disable`, knowing the next OS update will remove \
+             it). See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+        ),
+        ImmutableKind::AbRoot => format!(
+            "[bitwarden] this is Vanilla OS (ABRoot): {ACTIONS_DIR} is read-only on the live \
+             root. Install {ACTIONS_DIR}/{POLICY_FILE} via an `abroot shell` transaction or a \
+             systemd-sysext extension, then reboot. See docs/user/IMMUTABLE.md and \
+             docs/user/APP-INTEGRATION.md."
+        ),
+        ImmutableKind::ReadOnlyUsr => format!(
+            "[bitwarden] /usr is mounted read-only on this immutable host and polkit reads \
+             actions only from {ACTIONS_DIR}. Deliver {ACTIONS_DIR}/{POLICY_FILE} through a \
+             systemd-sysext extension or your distribution's image/update mechanism. \
+             See docs/user/IMMUTABLE.md and docs/user/APP-INTEGRATION.md."
+        ),
+    }
+}
+
+/// Concise remediation line for `irlume doctor` when Bitwarden is installed
+/// without its host polkit action.
+pub(crate) fn doctor_missing_action_fix() -> &'static str {
+    match crate::immutable::host_immutable_kind() {
+        Some(ImmutableKind::Ostree) => {
+            "sudo rpm-ostree install irlume-bitwarden-polkit; then reboot"
+        }
+        Some(ImmutableKind::NixOs) => {
+            "declare the Bitwarden polkit action in NixOS configuration and rebuild"
+        }
+        Some(_) => "irlume bitwarden setup (shows immutable host instructions)",
+        None => "sudo irlume bitwarden setup --apply",
+    }
 }
 
 // ---- status ------------------------------------------------------------------
@@ -384,10 +437,13 @@ fn status() -> ExitCode {
                 );
             }
         }
-        Ok(PolicyState::Absent) => println!(
-            "[bitwarden] polkit action: not installed (biometric unlock will not work); \
-             run: sudo irlume bitwarden setup --apply"
-        ),
+        Ok(PolicyState::Absent) => {
+            let fix = doctor_missing_action_fix();
+            println!(
+                "[bitwarden] polkit action: not installed (biometric unlock will not work); \
+                 fix: {fix}"
+            );
+        }
         Err(e) => {
             eprintln!(
                 "[bitwarden] polkit action: could not read {}/{POLICY_FILE}: {e}",
@@ -464,16 +520,12 @@ fn setup(apply: bool) -> ExitCode {
         }
     }
 
-    // ostree: /usr is read-only and polkitd reads actions ONLY from
+    // Immutable host: /usr is read-only and polkitd reads actions ONLY from
     // /usr/share/polkit-1/actions (compiled in; no /etc fallback). Writing
-    // would just fail with EROFS; explain the supported route instead.
-    if ostree_booted() {
-        println!(
-            "[bitwarden] this is an ostree/immutable system: /usr is read-only and polkit \
-             has no other actions directory. Install the policy by layering a small rpm \
-             that owns {ACTIONS_DIR}/{POLICY_FILE} (rpm-ostree install --apply-live), \
-             then restart polkit. See docs/user/APP-INTEGRATION.md."
-        );
+    // would fail with EROFS or conflict with declarative/A/B ownership;
+    // explain the distro's supported route instead.
+    if let Some(kind) = crate::immutable::host_immutable_kind() {
+        println!("{}", immutable_setup_refusal(kind));
         return ExitCode::FAILURE;
     }
 
@@ -723,5 +775,36 @@ mod tests {
         assert!(none.is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn immutable_setup_refusal_gives_tailored_guidance_for_each_immutable_kind() {
+        use super::immutable_setup_refusal;
+        use irlume_common::platform::ImmutableKind;
+
+        let ostree = immutable_setup_refusal(ImmutableKind::Ostree);
+        assert!(ostree.contains("irlume-bitwarden-polkit"), "{ostree}");
+        assert!(ostree.contains("rpm-ostree install"), "{ostree}");
+        assert!(ostree.contains("Containerfile"), "{ostree}");
+
+        let nixos = immutable_setup_refusal(ImmutableKind::NixOs);
+        assert!(nixos.contains("security.polkit"), "{nixos}");
+        assert!(nixos.contains("nixos-rebuild switch"), "{nixos}");
+
+        let tu = immutable_setup_refusal(ImmutableKind::TransactionalUpdate);
+        assert!(tu.contains("transactional-update"), "{tu}");
+        assert!(tu.contains("/usr/share/polkit-1/actions"), "{tu}");
+
+        let steamos = immutable_setup_refusal(ImmutableKind::SteamOs);
+        assert!(steamos.contains("SteamOS"), "{steamos}");
+        assert!(steamos.contains("systemd-sysext"), "{steamos}");
+
+        let abroot = immutable_setup_refusal(ImmutableKind::AbRoot);
+        assert!(abroot.contains("abroot"), "{abroot}");
+        assert!(abroot.contains("systemd-sysext"), "{abroot}");
+
+        let ro = immutable_setup_refusal(ImmutableKind::ReadOnlyUsr);
+        assert!(ro.contains("read-only"), "{ro}");
+        assert!(ro.contains("systemd-sysext"), "{ro}");
     }
 }

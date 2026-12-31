@@ -34,6 +34,7 @@ mod enroll_cmd;
 mod fingerprint;
 mod fs_walk;
 mod gkr_session;
+mod immutable;
 mod keyring_cmd;
 mod logintx;
 mod logs;

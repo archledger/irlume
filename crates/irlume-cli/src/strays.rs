@@ -69,8 +69,11 @@ pub fn report(report: &mut crate::doctor_report::Report, origin: &InstallOrigin)
 /// see it. This is the more dangerous variant of the overlay it does catch (a
 /// PATH shadow, not an in-place overwrite), so flag it with the one-line fix.
 fn report_shadow(report: &mut crate::doctor_report::Report, origin: &InstallOrigin) -> bool {
-    // A source install has no package to be shadowed; the local build IS it.
-    if matches!(origin, InstallOrigin::Source) {
+    // A source, NixOS, or systemd-sysext install has no /usr/bin package to shadow.
+    if matches!(
+        origin,
+        InstallOrigin::Source | InstallOrigin::NixOs | InstallOrigin::SystemdSysext(_)
+    ) {
         return false;
     }
     let mut found = false;
@@ -237,6 +240,21 @@ fn report_overlay(report: &mut crate::doctor_report::Report, origin: &InstallOri
             &["-V", "irlume"],
             "sudo dnf reinstall irlume",
         ),
+        InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::OstreeLocalRpm(_) => (
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo rpm-ostree upgrade",
+        ),
+        InstallOrigin::BootcImage(_) => {
+            (SystemCommand::Rpm, &["-V", "irlume"], "sudo bootc upgrade")
+        }
+        InstallOrigin::TransactionalRpm => (
+            SystemCommand::Rpm,
+            &["-V", "irlume"],
+            "sudo transactional-update pkg in --force irlume",
+        ),
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => (
             SystemCommand::Dpkg,
             &["--verify", "irlume"],
@@ -253,8 +271,11 @@ fn report_overlay(report: &mut crate::doctor_report::Report, origin: &InstallOri
             &["-Qkk", "irlume"],
             "rebuild irlume-git (yay -S irlume-git)",
         ),
-        // No package to verify against; a source install IS the hand-install.
-        InstallOrigin::Source => return false,
+        // No package to verify against; source, NixOS, and systemd-sysext installs
+        // do not verify via a mutable package DB.
+        InstallOrigin::Source | InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => {
+            return false;
+        }
     };
     let Some(out) = cmd_output_lossy(cmd, args) else {
         return false; // verify clean (no output) or tool failed: nothing to report

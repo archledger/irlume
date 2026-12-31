@@ -124,6 +124,21 @@ pub fn update(args: &[String]) -> ExitCode {
             InstallOrigin::Copr => {
                 println!("  updates come from the Copr: sudo dnf upgrade --refresh irlume")
             }
+            InstallOrigin::OstreeCopr => {
+                println!("  updates come from the Copr: sudo rpm-ostree upgrade (then reboot to activate)")
+            }
+            InstallOrigin::BootcImage(_) => {
+                println!("  updates come with the OS image: sudo bootc upgrade (or rebuild your custom Containerfile)")
+            }
+            InstallOrigin::TransactionalRpm => {
+                println!("  updates come via transactional-update: sudo transactional-update pkg up irlume (then reboot)")
+            }
+            InstallOrigin::SystemdSysext(_) => {
+                println!("  replace the extension image in /var/lib/extensions/ and run: sudo systemd-sysext refresh")
+            }
+            InstallOrigin::NixOs => {
+                println!("  updates come from your NixOS flake: nix flake update && sudo nixos-rebuild switch (docs/user/NIXOS.md)")
+            }
             InstallOrigin::Ppa => {
                 println!("  updates come with the system: sudo apt update && sudo apt upgrade")
             }
@@ -140,6 +155,55 @@ pub fn update(args: &[String]) -> ExitCode {
             } else {
                 println!("[update] updating from the Copr (the channel this was installed from):");
                 return run_pkg_steps(&[(SystemCommand::Dnf, &["upgrade", "--refresh", "irlume"])]);
+            }
+        }
+        InstallOrigin::OstreeCopr => {
+            if check_only {
+                for line in update_check_guidance(&origin) {
+                    println!("{line}");
+                }
+            } else {
+                println!(
+                    "[update] updating from the Copr via rpm-ostree (the channel this was installed from):"
+                );
+                let code = run_pkg_steps(&[(SystemCommand::RpmOstree, &["upgrade"])]);
+                if code == ExitCode::SUCCESS {
+                    println!("[update] reboot to activate the new deployment: systemctl reboot");
+                }
+                return code;
+            }
+        }
+        InstallOrigin::OstreeLocalRpm(_) => {
+            for line in update_check_guidance(&origin) {
+                println!("{line}");
+            }
+            recommend_channel(&origin);
+        }
+        InstallOrigin::BootcImage(_) => {
+            for line in update_check_guidance(&origin) {
+                println!("{line}");
+            }
+        }
+        InstallOrigin::TransactionalRpm => {
+            if check_only {
+                for line in update_check_guidance(&origin) {
+                    println!("{line}");
+                }
+            } else {
+                println!("[update] updating via transactional-update:");
+                let code = run_pkg_steps(&[(
+                    SystemCommand::TransactionalUpdate,
+                    &["pkg", "up", "irlume"],
+                )]);
+                if code == ExitCode::SUCCESS {
+                    println!("[update] reboot to activate the new snapshot: systemctl reboot");
+                }
+                return code;
+            }
+        }
+        InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => {
+            for line in update_check_guidance(&origin) {
+                println!("{line}");
             }
         }
         InstallOrigin::Ppa => {
@@ -189,7 +253,10 @@ pub fn update(args: &[String]) -> ExitCode {
             );
             println!("  (local/source builds: makepkg -si  in packaging/arch/)");
         }
-        InstallOrigin::CoprNightly | InstallOrigin::PpaNightly | InstallOrigin::ArchGit => {
+        InstallOrigin::CoprNightly
+        | InstallOrigin::OstreeCoprNightly
+        | InstallOrigin::PpaNightly
+        | InstallOrigin::ArchGit => {
             unreachable!("nightly lanes update through nightly_update")
         }
         InstallOrigin::Source => {
@@ -203,6 +270,59 @@ pub fn update(args: &[String]) -> ExitCode {
     }
     println!("  Release notes: https://github.com/archledger/irlume/releases");
     ExitCode::SUCCESS
+}
+
+/// Pure, unit-testable `irlume update --check` guidance lines for immutable
+/// and image-based install origins.
+fn update_check_guidance(origin: &InstallOrigin) -> Vec<String> {
+    match origin {
+        InstallOrigin::OstreeCopr => vec![
+            "  would run: sudo rpm-ostree upgrade".into(),
+            "  (reboot afterward to activate the staged deployment)".into(),
+        ],
+        InstallOrigin::OstreeCoprNightly => vec![
+            "  would run: sudo rpm-ostree upgrade".into(),
+            "  (reboot afterward to activate the staged deployment)".into(),
+            "  Back to releases: remove /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume-nightly.repo".into(),
+            "    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo".into(),
+            "    then run: sudo rpm-ostree uninstall irlume && sudo rpm-ostree install irlume && sudo systemctl reboot".into(),
+        ],
+        InstallOrigin::OstreeLocalRpm(_) => vec![
+            "  Local RPM layered with rpm-ostree. Either switch to the signed Copr repo below".into(),
+            "  or re-run the installer with `IRLUME_UPDATE=1` to layer the new release RPM, then reboot.".into(),
+        ],
+        InstallOrigin::BootcImage(img) => {
+            let mut lines = vec![
+                "  bootc OCI image install (irlume is baked into the base image):".into(),
+                "    sudo bootc upgrade".into(),
+                "  If you maintain a custom Containerfile, rebuild and push the image, then run `sudo bootc upgrade` and reboot.".into(),
+            ];
+            if !img.is_empty() {
+                lines.push(format!("  Booted image: {img}"));
+            }
+            lines
+        }
+        InstallOrigin::TransactionalRpm => vec![
+            "  would run: sudo transactional-update pkg up irlume".into(),
+            "  (reboot afterward to activate the new snapshot)".into(),
+        ],
+        InstallOrigin::SystemdSysext(path) => {
+            let mut lines = vec![
+                "  systemd-sysext install: replace the extension image in /var/lib/extensions/ and run:".into(),
+                "    sudo systemd-sysext refresh && sudo systemctl restart irlumed".into(),
+            ];
+            if !path.is_empty() {
+                lines.push(format!("  Detected extension: {path}"));
+            }
+            lines
+        }
+        InstallOrigin::NixOs => vec![
+            "  NixOS declarative install: update your flake input and rebuild:".into(),
+            "    nix flake update && sudo nixos-rebuild switch".into(),
+            "  See docs/user/NIXOS.md.".into(),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// `irlume update` on a nightly lane (ADR-0037 §4): the lane's own upgrade
@@ -227,6 +347,32 @@ fn nightly_update(origin: &InstallOrigin, check_only: bool) -> ExitCode {
             // --skip-unavailable lets it name one that is not installed.
             println!(
                 "    && sudo dnf distro-sync --skip-unavailable irlume irlume-selinux irlume-kcm"
+            );
+            status
+        }
+        InstallOrigin::OstreeCoprNightly => {
+            let status = if check_only {
+                println!("  would run: sudo rpm-ostree upgrade");
+                println!("  (reboot afterward to activate the staged deployment)");
+                ExitCode::SUCCESS
+            } else {
+                println!(
+                    "[update] updating from the nightly Copr via rpm-ostree (the channel this was installed from):"
+                );
+                let code = run_pkg_steps(&[(SystemCommand::RpmOstree, &["upgrade"])]);
+                if code == ExitCode::SUCCESS {
+                    println!("[update] reboot to activate the new deployment: systemctl reboot");
+                }
+                code
+            };
+            println!(
+                "  Back to releases: remove /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume-nightly.repo"
+            );
+            println!(
+                "    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo"
+            );
+            println!(
+                "    && sudo rpm-ostree uninstall irlume && sudo rpm-ostree install irlume && sudo systemctl reboot"
             );
             status
         }
@@ -293,6 +439,20 @@ pub enum InstallOrigin {
     /// rpm-owned but not from the Copr (hand-built / local rpm). Carries
     /// dnf's `from_repo` string for display (may be empty or a history hash).
     LocalRpm(String),
+    /// Fedora Atomic / Universal Blue `rpm-ostree` layered from stable Copr.
+    OstreeCopr,
+    /// Fedora Atomic / Universal Blue `rpm-ostree` layered from nightly Copr.
+    OstreeCoprNightly,
+    /// `rpm-ostree` layered from a local RPM or non-Copr repository.
+    OstreeLocalRpm(String),
+    /// Baked directly into a `bootc` / ostree OCI base image (not layered).
+    BootcImage(String),
+    /// openSUSE MicroOS / Aeon / Kalpa `transactional-update` RPM install.
+    TransactionalRpm,
+    /// `systemd-sysext` extension image (carries detected extension path).
+    SystemdSysext(String),
+    /// NixOS declarative flake module (`nixosModules.irlume`).
+    NixOs,
     /// Launchpad PPA, the recommended Ubuntu channel.
     Ppa,
     /// The nightly PPA, `ppa:archledger/irlume-nightly` (ADR-0037).
@@ -312,7 +472,10 @@ impl InstallOrigin {
     pub fn is_nightly(&self) -> bool {
         matches!(
             self,
-            InstallOrigin::CoprNightly | InstallOrigin::PpaNightly | InstallOrigin::ArchGit
+            InstallOrigin::CoprNightly
+                | InstallOrigin::OstreeCoprNightly
+                | InstallOrigin::PpaNightly
+                | InstallOrigin::ArchGit
         )
     }
 
@@ -320,6 +483,24 @@ impl InstallOrigin {
         match self {
             InstallOrigin::Copr => "Fedora Copr (archledger/irlume)".into(),
             InstallOrigin::CoprNightly => "Fedora Copr nightly (archledger/irlume-nightly)".into(),
+            InstallOrigin::OstreeCopr => "rpm-ostree Copr (archledger/irlume)".into(),
+            InstallOrigin::OstreeCoprNightly => {
+                "rpm-ostree Copr nightly (archledger/irlume-nightly)".into()
+            }
+            InstallOrigin::OstreeLocalRpm(detail) if detail.is_empty() => {
+                "rpm-ostree local RPM (not from the Copr)".into()
+            }
+            InstallOrigin::OstreeLocalRpm(detail) => format!("rpm-ostree local RPM ({detail})"),
+            InstallOrigin::BootcImage(img) if img.is_empty() => {
+                "bootc OCI image (baked into base image)".into()
+            }
+            InstallOrigin::BootcImage(img) => format!("bootc OCI image ({img})"),
+            InstallOrigin::TransactionalRpm => "openSUSE transactional-update RPM".into(),
+            InstallOrigin::SystemdSysext(path) if path.is_empty() => {
+                "systemd-sysext extension image".into()
+            }
+            InstallOrigin::SystemdSysext(path) => format!("systemd-sysext extension ({path})"),
+            InstallOrigin::NixOs => "NixOS declarative package (nixosModules.irlume)".into(),
             InstallOrigin::PpaNightly => {
                 "Launchpad PPA nightly (ppa:archledger/irlume-nightly)".into()
             }
@@ -473,23 +654,123 @@ fn cmd_query_output(
 /// misclassifying the install as [`InstallOrigin::Source`].
 pub(crate) fn detect_install_origin() -> Result<InstallOrigin, String> {
     use irlume_common::platform::distro_family;
-    detect_install_origin_with(distro_family(), cmd_query_output, cmd_stdout)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    detect_install_origin_for(
+        distro_family(),
+        crate::immutable::host_immutable_kind(),
+        cmd_query_output,
+        cmd_stdout,
+        || crate::immutable::query_ostree_status_until(deadline),
+        || crate::immutable::detect_copr_repo_in(std::path::Path::new("/etc/yum.repos.d")),
+        || crate::immutable::detect_sysext_in(std::path::Path::new("/")),
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn detect_install_origin_with<Q, S>(
     family: irlume_common::platform::DistroFamily,
-    mut query: Q,
-    mut probe_stdout: S,
+    query: Q,
+    probe_stdout: S,
 ) -> Result<InstallOrigin, String>
 where
     Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
     S: FnMut(SystemCommand, &[&str]) -> Option<String>,
 {
-    use irlume_common::platform::DistroFamily;
+    detect_install_origin_for(
+        family,
+        None,
+        query,
+        probe_stdout,
+        || Err("not an ostree host".to_owned()),
+        || None,
+        || None,
+    )
+}
+
+fn classify_ostree_installed_origin(
+    nevra: &str,
+    status: &crate::immutable::OstreeStatus,
+    copr_repo: impl FnOnce() -> Option<crate::immutable::CoprChannel>,
+) -> InstallOrigin {
+    if status.has_layered_base_irlume() {
+        if let Some(local) = status.layered_local_base_irlume() {
+            InstallOrigin::OstreeLocalRpm(local.to_owned())
+        } else {
+            match copr_repo() {
+                Some(crate::immutable::CoprChannel::Stable) => InstallOrigin::OstreeCopr,
+                Some(crate::immutable::CoprChannel::Nightly) => InstallOrigin::OstreeCoprNightly,
+                None => InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
+            }
+        }
+    } else {
+        InstallOrigin::BootcImage(status.container_image.clone().unwrap_or_default())
+    }
+}
+
+pub(crate) fn detect_install_origin_for<Q, S, O, C, E>(
+    family: irlume_common::platform::DistroFamily,
+    immutable: Option<irlume_common::platform::ImmutableKind>,
+    mut query: Q,
+    mut probe_stdout: S,
+    ostree_status: O,
+    copr_repo: C,
+    sysext: E,
+) -> Result<InstallOrigin, String>
+where
+    Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
+    S: FnMut(SystemCommand, &[&str]) -> Option<String>,
+    O: FnOnce() -> Result<crate::immutable::OstreeStatus, String>,
+    C: FnOnce() -> Option<crate::immutable::CoprChannel>,
+    E: FnOnce() -> Option<String>,
+{
+    use irlume_common::platform::{DistroFamily, ImmutableKind};
+    match immutable {
+        Some(ImmutableKind::NixOs) => return Ok(InstallOrigin::NixOs),
+        Some(ImmutableKind::Ostree) => {
+            let nevra = match classify_pkg_query(
+                DistroFamily::Fedora,
+                query(SystemCommand::Rpm, &["-q", "irlume"]),
+            ) {
+                PkgQueryOutcome::Absent => {
+                    return Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext));
+                }
+                PkgQueryOutcome::Failed(reason) => return Err(reason),
+                PkgQueryOutcome::Installed(nevra) => nevra,
+            };
+            let status = ostree_status()
+                .map_err(|reason| format!("could not query rpm-ostree/bootc status: {reason}"))?;
+            return Ok(classify_ostree_installed_origin(&nevra, &status, copr_repo));
+        }
+        Some(ImmutableKind::TransactionalUpdate) => {
+            return match classify_pkg_query(
+                DistroFamily::Fedora,
+                query(SystemCommand::Rpm, &["-q", "irlume"]),
+            ) {
+                PkgQueryOutcome::Installed(_) => Ok(InstallOrigin::TransactionalRpm),
+                PkgQueryOutcome::Absent => {
+                    Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext))
+                }
+                PkgQueryOutcome::Failed(reason) => {
+                    if let Some(ext) = sysext() {
+                        Ok(InstallOrigin::SystemdSysext(ext))
+                    } else {
+                        Err(reason)
+                    }
+                }
+            };
+        }
+        Some(ImmutableKind::SteamOs | ImmutableKind::AbRoot | ImmutableKind::ReadOnlyUsr) => {
+            return Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext));
+        }
+        None => {}
+    }
+
     match family {
         DistroFamily::Fedora => {
             match classify_pkg_query(family, query(SystemCommand::Rpm, &["-q", "irlume"])) {
-                PkgQueryOutcome::Absent => return Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Absent => {
+                    return Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext));
+                }
                 PkgQueryOutcome::Failed(reason) => return Err(reason),
                 PkgQueryOutcome::Installed(_) => {}
             }
@@ -522,7 +803,9 @@ where
                     &["-W", "-f", "${Status}", "irlume"],
                 ),
             ) {
-                PkgQueryOutcome::Absent => return Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Absent => {
+                    return Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext));
+                }
                 PkgQueryOutcome::Failed(reason) => return Err(reason),
                 PkgQueryOutcome::Installed(_) => {}
             }
@@ -539,11 +822,15 @@ where
         DistroFamily::Arch => {
             match classify_pkg_query(family, query(SystemCommand::Pacman, &["-Qq", "irlume"])) {
                 PkgQueryOutcome::Installed(name) => Ok(arch_origin(&name)),
-                PkgQueryOutcome::Absent => Ok(InstallOrigin::Source),
+                PkgQueryOutcome::Absent => {
+                    Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext))
+                }
                 PkgQueryOutcome::Failed(reason) => Err(reason),
             }
         }
-        DistroFamily::Other => Ok(InstallOrigin::Source),
+        DistroFamily::Other => {
+            Ok(sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext))
+        }
     }
 }
 
@@ -616,36 +903,163 @@ fn cmd_stdout_until(
 }
 
 /// Bounded install-origin observation sharing a caller-supplied monotonic
-/// deadline (at most [`INSTALL_ORIGIN_HELPER_TIMEOUT`] per helper).
+/// deadline (at most [`INSTALL_ORIGIN_HELPER_TIMEOUT`] per helper). Uses the
+/// real host os-release (ignoring `IRLUME_OS_RELEASE`), suitable for
+/// `support-report`.
 pub(crate) fn observe_install_origin_until(
     deadline: std::time::Instant,
 ) -> InstallOriginObservation {
-    use irlume_common::platform::distro_family;
-    observe_install_origin_with(
+    use irlume_common::platform::{detect_immutable_host, distro_family};
+    observe_install_origin_for(
         distro_family(),
+        detect_immutable_host(),
         |prog, args| cmd_query_output_until(prog, args, deadline),
         |prog, args| cmd_stdout_until(prog, args, deadline),
+        || crate::immutable::query_ostree_status_until(deadline),
+        || crate::immutable::detect_copr_repo_in(std::path::Path::new("/etc/yum.repos.d")),
+        || crate::immutable::detect_sysext_in(std::path::Path::new("/")),
+    )
+    .0
+}
+
+/// Bounded install-origin observation plus `pending_reboot_for_irlume` flag
+/// from a single bounded `rpm-ostree status --json` query, for `doctor`.
+pub(crate) fn observe_install_origin_with_ostree_until(
+    deadline: std::time::Instant,
+) -> (InstallOriginObservation, bool) {
+    use irlume_common::platform::distro_family;
+    observe_install_origin_for(
+        distro_family(),
+        crate::immutable::host_immutable_kind(),
+        |prog, args| cmd_query_output_until(prog, args, deadline),
+        |prog, args| cmd_stdout_until(prog, args, deadline),
+        || crate::immutable::query_ostree_status_until(deadline),
+        || crate::immutable::detect_copr_repo_in(std::path::Path::new("/etc/yum.repos.d")),
+        || crate::immutable::detect_sysext_in(std::path::Path::new("/")),
     )
 }
 
+#[cfg(test)]
 pub(crate) fn observe_install_origin_with<Q, S>(
     family: irlume_common::platform::DistroFamily,
-    mut query: Q,
-    mut probe_stdout: S,
+    query: Q,
+    probe_stdout: S,
 ) -> InstallOriginObservation
 where
     Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
     S: FnMut(SystemCommand, &[&str]) -> Result<String, String>,
 {
-    use irlume_common::platform::DistroFamily;
-    match family {
+    observe_install_origin_for(
+        family,
+        None,
+        query,
+        probe_stdout,
+        || Err("not an ostree host".to_owned()),
+        || None,
+        || None,
+    )
+    .0
+}
+
+pub(crate) fn observe_install_origin_for<Q, S, O, C, E>(
+    family: irlume_common::platform::DistroFamily,
+    immutable: Option<irlume_common::platform::ImmutableKind>,
+    mut query: Q,
+    mut probe_stdout: S,
+    ostree_status: O,
+    copr_repo: C,
+    sysext: E,
+) -> (InstallOriginObservation, bool)
+where
+    Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
+    S: FnMut(SystemCommand, &[&str]) -> Result<String, String>,
+    O: FnOnce() -> Result<crate::immutable::OstreeStatus, String>,
+    C: FnOnce() -> Option<crate::immutable::CoprChannel>,
+    E: FnOnce() -> Option<String>,
+{
+    use irlume_common::platform::{DistroFamily, ImmutableKind};
+    match immutable {
+        Some(ImmutableKind::NixOs) => {
+            return (
+                InstallOriginObservation::Confirmed(InstallOrigin::NixOs),
+                false,
+            );
+        }
+        Some(ImmutableKind::Ostree) => {
+            let nevra = match classify_pkg_query(
+                DistroFamily::Fedora,
+                query(SystemCommand::Rpm, &["-q", "irlume"]),
+            ) {
+                PkgQueryOutcome::Absent => {
+                    let pending = ostree_status()
+                        .map(|s| s.pending_reboot_for_irlume)
+                        .unwrap_or(false);
+                    let origin =
+                        sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext);
+                    return (InstallOriginObservation::Confirmed(origin), pending);
+                }
+                PkgQueryOutcome::Failed(reason) => {
+                    return (InstallOriginObservation::Unverified(reason), false);
+                }
+                PkgQueryOutcome::Installed(nevra) => nevra,
+            };
+            return match ostree_status() {
+                Ok(status) => {
+                    let origin = classify_ostree_installed_origin(&nevra, &status, copr_repo);
+                    let pending = status.pending_reboot_for_irlume
+                        || (matches!(origin, InstallOrigin::BootcImage(_))
+                            && status.pending_base_image_update);
+                    (InstallOriginObservation::Confirmed(origin), pending)
+                }
+                Err(_) => (
+                    InstallOriginObservation::InstalledRepoUnverified(
+                        InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
+                    ),
+                    false,
+                ),
+            };
+        }
+        Some(ImmutableKind::TransactionalUpdate) => {
+            let obs = match classify_pkg_query(
+                DistroFamily::Fedora,
+                query(SystemCommand::Rpm, &["-q", "irlume"]),
+            ) {
+                PkgQueryOutcome::Installed(_) => {
+                    InstallOriginObservation::Confirmed(InstallOrigin::TransactionalRpm)
+                }
+                PkgQueryOutcome::Absent => InstallOriginObservation::Confirmed(
+                    sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext),
+                ),
+                PkgQueryOutcome::Failed(reason) => {
+                    if let Some(ext) = sysext() {
+                        InstallOriginObservation::Confirmed(InstallOrigin::SystemdSysext(ext))
+                    } else {
+                        InstallOriginObservation::Unverified(reason)
+                    }
+                }
+            };
+            return (obs, false);
+        }
+        Some(ImmutableKind::SteamOs | ImmutableKind::AbRoot | ImmutableKind::ReadOnlyUsr) => {
+            let origin = sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext);
+            return (InstallOriginObservation::Confirmed(origin), false);
+        }
+        None => {}
+    }
+
+    let obs = match family {
         DistroFamily::Fedora => {
             match classify_pkg_query(family, query(SystemCommand::Rpm, &["-q", "irlume"])) {
                 PkgQueryOutcome::Absent => {
-                    return InstallOriginObservation::Confirmed(InstallOrigin::Source);
+                    return (
+                        InstallOriginObservation::Confirmed(
+                            sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext),
+                        ),
+                        false,
+                    );
                 }
                 PkgQueryOutcome::Failed(reason) => {
-                    return InstallOriginObservation::Unverified(reason);
+                    return (InstallOriginObservation::Unverified(reason), false);
                 }
                 PkgQueryOutcome::Installed(_) => {}
             }
@@ -684,10 +1098,15 @@ where
                 ),
             ) {
                 PkgQueryOutcome::Absent => {
-                    return InstallOriginObservation::Confirmed(InstallOrigin::Source);
+                    return (
+                        InstallOriginObservation::Confirmed(
+                            sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext),
+                        ),
+                        false,
+                    );
                 }
                 PkgQueryOutcome::Failed(reason) => {
-                    return InstallOriginObservation::Unverified(reason);
+                    return (InstallOriginObservation::Unverified(reason), false);
                 }
                 PkgQueryOutcome::Installed(_) => {}
             }
@@ -710,14 +1129,17 @@ where
                 PkgQueryOutcome::Installed(name) => {
                     InstallOriginObservation::Confirmed(arch_origin(&name))
                 }
-                PkgQueryOutcome::Absent => {
-                    InstallOriginObservation::Confirmed(InstallOrigin::Source)
-                }
+                PkgQueryOutcome::Absent => InstallOriginObservation::Confirmed(
+                    sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext),
+                ),
                 PkgQueryOutcome::Failed(reason) => InstallOriginObservation::Unverified(reason),
             }
         }
-        DistroFamily::Other => InstallOriginObservation::Confirmed(InstallOrigin::Source),
-    }
+        DistroFamily::Other => InstallOriginObservation::Confirmed(
+            sysext().map_or(InstallOrigin::Source, InstallOrigin::SystemdSysext),
+        ),
+    };
+    (obs, false)
 }
 
 /// Bounded install-origin detail helper so nightly package-version queries
@@ -727,7 +1149,7 @@ pub(crate) fn origin_detail_until(origin: &InstallOrigin, deadline: std::time::I
         return origin.describe();
     }
     let version = match origin {
-        InstallOrigin::CoprNightly => cmd_stdout_until(
+        InstallOrigin::CoprNightly | InstallOrigin::OstreeCoprNightly => cmd_stdout_until(
             SystemCommand::Rpm,
             &["-q", "--qf", "%{VERSION}-%{RELEASE}", "irlume"],
             deadline,
@@ -1443,6 +1865,11 @@ fn recommend_channel(origin: &InstallOrigin) {
             println!("    sudo dnf copr enable archledger/irlume");
             println!("    sudo dnf install irlume");
         }
+        InstallOrigin::OstreeLocalRpm(_) => {
+            println!("  Recommended: Fedora Atomic's release channel is the signed Copr .repo:");
+            println!("    install /etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo");
+            println!("    then switch to layered Copr updates via `sudo rpm-ostree upgrade` (see docs/user/IMMUTABLE.md)");
+        }
         InstallOrigin::LocalDeb => {
             let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
             let Some(codename) = ubuntu_codename(&os) else {
@@ -1660,12 +2087,17 @@ fn installed_version_opt(
     pacman: Option<std::process::Command>,
 ) -> String {
     let pkg = match origin {
-        InstallOrigin::Copr | InstallOrigin::LocalRpm(_) => {
+        InstallOrigin::Copr
+        | InstallOrigin::LocalRpm(_)
+        | InstallOrigin::OstreeCopr
+        | InstallOrigin::OstreeLocalRpm(_)
+        | InstallOrigin::BootcImage(_)
+        | InstallOrigin::TransactionalRpm => {
             rpm.and_then(|c| cmd_output(c, &["-q", "--qf", "%{VERSION}", "irlume"]))
         }
         // A nightly RPM keeps the release's Version; Packit's Release suffix
         // is what names the build (ADR-0037 §2).
-        InstallOrigin::CoprNightly => {
+        InstallOrigin::CoprNightly | InstallOrigin::OstreeCoprNightly => {
             rpm.and_then(|c| cmd_output(c, &["-q", "--qf", "%{VERSION}-%{RELEASE}", "irlume"]))
         }
         InstallOrigin::Ppa | InstallOrigin::PpaNightly | InstallOrigin::LocalDeb => {
@@ -1678,7 +2110,7 @@ fn installed_version_opt(
                 .and_then(|c| cmd_output(c, &["-Q", "irlume"]))
                 .and_then(|s| s.split_whitespace().nth(1).map(str::to_string))
         }
-        InstallOrigin::Source => None,
+        InstallOrigin::Source | InstallOrigin::SystemdSysext(_) | InstallOrigin::NixOs => None,
     };
     pkg.map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -7335,5 +7767,283 @@ irlume:
             super::classify_setup_token_refusal("gdm-password is not wired".into()),
             super::SetupKeyringPreflight::DeferForWiring(_)
         ));
+    }
+
+    #[test]
+    fn immutable_install_origin_detection_never_invokes_dnf_and_distinguishes_bootc_baked() {
+        use super::{
+            detect_install_origin_for, observe_install_origin_for, update_check_guidance,
+            InstallOrigin, InstallOriginObservation, SystemCommand,
+        };
+        use crate::immutable::{CoprChannel, OstreeStatus};
+        use irlume_common::platform::{DistroFamily, ImmutableKind};
+
+        let no_dnf = |cmd: SystemCommand, _: &[&str]| -> Option<String> {
+            panic!("immutable detection must never invoke {}", cmd.basename());
+        };
+        let no_dnf_res = |cmd: SystemCommand, _: &[&str]| -> Result<String, String> {
+            panic!("immutable observation must never invoke {}", cmd.basename());
+        };
+        let rpm_installed = |cmd: SystemCommand, _: &[&str]| {
+            assert_eq!(cmd, SystemCommand::Rpm);
+            Ok((
+                Some(0),
+                "irlume-0.22.0-1.fc44.x86_64\n".into(),
+                String::new(),
+            ))
+        };
+        let rpm_absent = |cmd: SystemCommand, _: &[&str]| {
+            assert_eq!(cmd, SystemCommand::Rpm);
+            Ok((
+                Some(1),
+                "package irlume is not installed\n".into(),
+                String::new(),
+            ))
+        };
+
+        // 1. Silverblue layered stable Copr.
+        let layered_status = OstreeStatus {
+            layered_irlume_packages: vec!["irlume".into(), "irlume-kcm".into()],
+            container_image: None,
+            pending_reboot_for_irlume: false,
+            pending_base_image_update: false,
+            staged_deployment_present: false,
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(layered_status.clone()),
+            || Some(CoprChannel::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::OstreeCopr);
+        assert!(!origin.is_nightly());
+
+        // 2. Silverblue layered nightly Copr.
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(layered_status.clone()),
+            || Some(CoprChannel::Nightly),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::OstreeCoprNightly);
+        assert!(origin.is_nightly());
+
+        // 3. Silverblue layered local RPM (requested-local-packages NEVRA).
+        let local_rpm_status = OstreeStatus {
+            layered_irlume_packages: vec!["irlume-0.22.0-1.fc44.x86_64".into()],
+            container_image: None,
+            pending_reboot_for_irlume: false,
+            pending_base_image_update: false,
+            staged_deployment_present: false,
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(local_rpm_status),
+            || Some(CoprChannel::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.fc44.x86_64".into())
+        );
+
+        // 4. Universal Blue / bootc image-baked irlume (even when only a subpackage
+        // like irlume-bitwarden-polkit is layered on top!) with staged base OS update.
+        let bootc_baked = OstreeStatus {
+            layered_irlume_packages: vec!["irlume-bitwarden-polkit".into()],
+            container_image: Some(
+                "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
+            ),
+            pending_reboot_for_irlume: false,
+            pending_base_image_update: true,
+            staged_deployment_present: true,
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(bootc_baked.clone()),
+            || None,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::BootcImage(
+                "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into()
+            )
+        );
+        let (obs, pending) = observe_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf_res,
+            || Ok(bootc_baked.clone()),
+            || None,
+            || None,
+        );
+        assert_eq!(obs, InstallOriginObservation::Confirmed(origin.clone()));
+        assert!(pending, "BootcImage must warn on staged base image update");
+
+        // 4b. Unrelated bootc base OS update must NOT trigger pending reboot warning
+        // when irlume is Source or SystemdSysext (RPM absent).
+        let (obs, pending) = observe_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf_res,
+            || Ok(bootc_baked.clone()),
+            || None,
+            || None,
+        );
+        assert_eq!(
+            obs,
+            InstallOriginObservation::Confirmed(InstallOrigin::Source)
+        );
+        assert!(
+            !pending,
+            "Source on bootc must not warn on unrelated base OS update"
+        );
+        let (obs, pending) = observe_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf_res,
+            || Ok(bootc_baked),
+            || None,
+            || Some("/run/extensions/irlume".into()),
+        );
+        assert_eq!(
+            obs,
+            InstallOriginObservation::Confirmed(InstallOrigin::SystemdSysext(
+                "/run/extensions/irlume".into()
+            ))
+        );
+        assert!(
+            !pending,
+            "SystemdSysext on bootc must not warn on unrelated base OS update"
+        );
+
+        // 4c. Freshly staged `rpm-ostree install irlume` (RPM absent on running boot,
+        // pending_reboot_for_irlume == true) MUST warn.
+        let staged_new_irlume = OstreeStatus {
+            layered_irlume_packages: Vec::new(),
+            container_image: Some(
+                "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
+            ),
+            pending_reboot_for_irlume: true,
+            pending_base_image_update: false,
+            staged_deployment_present: true,
+        };
+        let (obs, pending) = observe_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf_res,
+            || Ok(staged_new_irlume),
+            || None,
+            || None,
+        );
+        assert_eq!(
+            obs,
+            InstallOriginObservation::Confirmed(InstallOrigin::Source)
+        );
+        assert!(
+            pending,
+            "freshly staged rpm-ostree install irlume must warn before reboot"
+        );
+
+        // 5. NixOS never queries any distro package manager.
+        let origin = detect_install_origin_for(
+            DistroFamily::Other,
+            Some(ImmutableKind::NixOs),
+            |cmd, _| panic!("NixOS must not query {}", cmd.basename()),
+            no_dnf,
+            || panic!("NixOS must not query ostree"),
+            || None,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::NixOs);
+
+        // 6. openSUSE MicroOS / Aeon transactional-update RPM.
+        let origin = detect_install_origin_for(
+            DistroFamily::Other,
+            Some(ImmutableKind::TransactionalUpdate),
+            rpm_installed,
+            no_dnf,
+            || panic!("openSUSE must not query ostree"),
+            || None,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::TransactionalRpm);
+
+        // 7. systemd-sysext on SteamOS / read-only /usr / ostree absent RPM.
+        let origin = detect_install_origin_for(
+            DistroFamily::Arch,
+            Some(ImmutableKind::SteamOs),
+            |cmd, _| panic!("SteamOS must not query {}", cmd.basename()),
+            no_dnf,
+            || panic!("SteamOS must not query ostree"),
+            || None,
+            || Some("/var/lib/extensions/irlume-0.22.0.raw".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::SystemdSysext("/var/lib/extensions/irlume-0.22.0.raw".into())
+        );
+
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_absent,
+            no_dnf,
+            || panic!("absent RPM skips ostree lookup in detect"),
+            || None,
+            || Some("/run/extensions/irlume".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            origin,
+            InstallOrigin::SystemdSysext("/run/extensions/irlume".into())
+        );
+
+        // 8. `update --check` guidance covers all immutable origins accurately.
+        let ostree_lines = update_check_guidance(&InstallOrigin::OstreeCopr).join("\n");
+        assert!(ostree_lines.contains("sudo rpm-ostree upgrade") && !ostree_lines.contains("dnf"));
+        let nightly_lines = update_check_guidance(&InstallOrigin::OstreeCoprNightly).join("\n");
+        assert!(
+            nightly_lines.contains("rpm-ostree upgrade")
+                && nightly_lines.contains("irlume-nightly.repo")
+        );
+        let bootc_lines =
+            update_check_guidance(&InstallOrigin::BootcImage("ghcr.io/x:y".into())).join("\n");
+        assert!(
+            bootc_lines.contains("sudo bootc upgrade") && bootc_lines.contains("Containerfile")
+        );
+        let tu_lines = update_check_guidance(&InstallOrigin::TransactionalRpm).join("\n");
+        assert!(tu_lines.contains("sudo transactional-update pkg up irlume"));
+        let sysext_lines = update_check_guidance(&InstallOrigin::SystemdSysext(
+            "/run/extensions/irlume".into(),
+        ))
+        .join("\n");
+        assert!(sysext_lines.contains("sudo systemd-sysext refresh"));
+        let nix_lines = update_check_guidance(&InstallOrigin::NixOs).join("\n");
+        assert!(nix_lines.contains("nixos-rebuild switch"));
     }
 }

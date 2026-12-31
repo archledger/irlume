@@ -2711,6 +2711,55 @@ pub(crate) fn doctor_run_passive_tui(
     doctor_run_inner(report, args, Some(ir_pair))
 }
 
+fn classify_install_origin_check(
+    origin_obs: &commands::InstallOriginObservation,
+    pending_reboot_for_irlume: bool,
+    detail_fn: impl FnOnce(&commands::InstallOrigin) -> String,
+) -> (
+    crate::doctor_report::State,
+    String,
+    Option<commands::InstallOrigin>,
+) {
+    use crate::doctor_report::State;
+    match origin_obs {
+        commands::InstallOriginObservation::Confirmed(origin) => {
+            let base = detail_fn(origin);
+            if pending_reboot_for_irlume {
+                (
+                    State::Warn,
+                    format!("{base} (staged deployment pending reboot)"),
+                    Some(origin.clone()),
+                )
+            } else {
+                (State::Info, base, Some(origin.clone()))
+            }
+        }
+        commands::InstallOriginObservation::InstalledRepoUnverified(origin) => {
+            let base = detail_fn(origin);
+            if pending_reboot_for_irlume {
+                (
+                    State::Warn,
+                    format!(
+                        "{base} (repository origin query failed or timed out; staged deployment pending reboot)"
+                    ),
+                    Some(origin.clone()),
+                )
+            } else {
+                (
+                    State::Info,
+                    format!("{base} (repository origin query failed or timed out)"),
+                    Some(origin.clone()),
+                )
+            }
+        }
+        commands::InstallOriginObservation::Unverified(_) => (
+            State::Unknown,
+            "unknown (package manager query failed or timed out)".to_owned(),
+            None,
+        ),
+    }
+}
+
 fn doctor_run_inner(
     report: &mut crate::doctor_report::Report,
     args: &[String],
@@ -2731,28 +2780,17 @@ fn doctor_run_inner(
         irlume_common::platform::distro_family().as_str(),
     );
     let origin_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let origin_obs = commands::observe_install_origin_until(origin_deadline);
-    let (origin_state, origin_detail, strays_origin) = match &origin_obs {
-        commands::InstallOriginObservation::Confirmed(origin) => (
-            State::Info,
-            commands::origin_detail_until(origin, origin_deadline),
-            Some(origin.clone()),
-        ),
-        commands::InstallOriginObservation::InstalledRepoUnverified(origin) => (
-            State::Info,
-            format!(
-                "{} (repository origin query failed or timed out)",
-                commands::origin_detail_until(origin, origin_deadline)
-            ),
-            Some(origin.clone()),
-        ),
-        commands::InstallOriginObservation::Unverified(_) => (
-            State::Unknown,
-            "unknown (package manager query failed or timed out)".to_owned(),
-            None,
-        ),
-    };
-    dout!(report, "[doctor] install origin: {origin_detail}");
+    let (origin_obs, pending_reboot_for_irlume) =
+        commands::observe_install_origin_with_ostree_until(origin_deadline);
+    let (origin_state, origin_detail, strays_origin) =
+        classify_install_origin_check(&origin_obs, pending_reboot_for_irlume, |origin| {
+            commands::origin_detail_until(origin, origin_deadline)
+        });
+    if origin_state == State::Warn {
+        dout!(report, "[doctor] \u{26a0} install origin: {origin_detail}");
+    } else {
+        dout!(report, "[doctor] install origin: {origin_detail}");
+    }
     report.check_detail("install-origin", origin_state, origin_detail);
     // `irlume logs debug on` persists across reboots, and while active the
     // journal gets exact scores and liveness measurements (DIAG-BUG-015).
@@ -3410,10 +3448,11 @@ fn doctor_run_inner(
         // Bitwarden is installed without its polkit action, so its biometric
         // unlock silently falls back to the password. One command fixes it.
         if !bitwarden_action && bitwarden::app_detected() {
+            let fix = bitwarden::doctor_missing_action_fix();
             dout!(
                 report,
                 "[doctor] Bitwarden is installed but its polkit action is not; its biometric \
-                 unlock\n     falls back to the password. Fix: sudo irlume bitwarden setup --apply"
+                 unlock\n     falls back to the password. Fix: {fix}"
             );
         }
     } else {
@@ -4391,5 +4430,35 @@ mod model_cache_report_tests {
                 && rendered.contains("separate from system pam_faillock"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn install_origin_doctor_check_warns_only_when_ostree_reboot_is_pending() {
+        use super::classify_install_origin_check;
+        use crate::commands::{InstallOrigin, InstallOriginObservation};
+        use crate::doctor_report::State;
+
+        let obs = InstallOriginObservation::Confirmed(InstallOrigin::OstreeCopr);
+        let (state, detail, strays) =
+            classify_install_origin_check(&obs, false, InstallOrigin::describe);
+        assert_eq!(state, State::Info);
+        assert_eq!(detail, "rpm-ostree Copr (archledger/irlume)");
+        assert_eq!(strays, Some(InstallOrigin::OstreeCopr));
+
+        let (state, detail, strays) =
+            classify_install_origin_check(&obs, true, InstallOrigin::describe);
+        assert_eq!(state, State::Warn);
+        assert_eq!(
+            detail,
+            "rpm-ostree Copr (archledger/irlume) (staged deployment pending reboot)"
+        );
+        assert_eq!(strays, Some(InstallOrigin::OstreeCopr));
+
+        let unverified = InstallOriginObservation::Unverified("rpm failed".into());
+        let (state, detail, strays) =
+            classify_install_origin_check(&unverified, true, InstallOrigin::describe);
+        assert_eq!(state, State::Unknown);
+        assert!(detail.contains("unknown"));
+        assert_eq!(strays, None);
     }
 }

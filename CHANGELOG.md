@@ -54,6 +54,19 @@ All notable changes to irlume are documented here. This project adheres to
   `norm_quality_audit`, and `pitch_anchor_ablation` in
   `crates/irlume-auth/examples/` (ADR-0049, ADR-0004 amendment 2026-12-27).
 
+- Add immutable Linux host detection (`ImmutableKind`) and atomic lifecycle
+  support across `irlume-common` and `irlume-cli`: detect `rpm-ostree` /
+  `bootc`, NixOS, SteamOS, openSUSE `transactional-update`, Vanilla OS
+  `abroot`, and generic read-only `/usr` hosts; parse `rpm-ostree` and `bootc`
+  status (separating `irlume`-specific staged reboots from unrelated base OCI
+  updates), Copr `.repo` channels with safe single-section non-symlink removal,
+  and `systemd-sysext` extensions; wire immutable-aware `update`, `update
+  --check`, `uninstall`, `doctor` (`install-origin` pending-reboot warning),
+  `support-report`, and `bitwarden` guidance while preserving Contract 1 JSON
+  and 51-check KCM parity; and extend `pamwire` vendor lookup to
+  `/usr/etc/pam.d` with fail-closed validation on dangling symlinks,
+  directories, FIFOs, and oversized files.
+
 - Add immutable-host routing and guards in `scripts/install.sh` (NixOS
   declarative `nixosModules.irlume` guidance, Fedora Atomic and Universal Blue
   signed Copr `.repo` validation and atomic `rpm-ostree` layering with

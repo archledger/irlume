@@ -1498,6 +1498,9 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
         "sudo tpm2_evictcontrol -C o -c 0x80000001",
         "mokutil --disable-validation",
         "sudo dnf install evil",
+        "sudo rpm-ostree install evil",
+        "sudo bootc switch ghcr.io/evil/image",
+        "sudo transactional-update pkg in evil",
         "sudo apt install evil",
         "sudo pacman -S evil",
         "sudo aa-enforce /tmp/evil",
@@ -1522,6 +1525,10 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
         "sudo tpm2_dictionarylockout --clear-lockout --auth=file:-",
         "sudo mokutil --enable-validation",
         "sudo dnf reinstall irlume",
+        "sudo rpm-ostree upgrade",
+        "sudo rpm-ostree install irlume-bitwarden-polkit",
+        "sudo bootc upgrade",
+        "sudo transactional-update pkg in --force irlume",
         "sudo apt install --reinstall irlume",
         "sudo pacman -S irlume",
         "sudo aa-enforce /etc/apparmor.d/usr.bin.irlumed",
@@ -1531,6 +1538,14 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
             "legitimate allowlisted remediation must pass: {accepted:?}"
         );
     }
+    assert_eq!(
+        sheets::doctor_sheet::extract_fix_command(
+            "install-origin",
+            Some("rpm-ostree Copr (archledger/irlume) (staged deployment pending reboot)"),
+            DoctorState::Warn,
+        ),
+        None
+    );
     assert_eq!(
         scope_fix_command_to_user("sudo irlume fingerprint enable --fingerprint-only", "bob"),
         "sudo irlume fingerprint enable --fingerprint-only --user 'bob'"
@@ -1659,6 +1674,26 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
             .fix_command
             .as_deref(),
         Some("sudo dnf reinstall irlume")
+    );
+
+    // 4. Ostree Bitwarden doctor advisory splits cleanly on `;` and extracts the allowlisted command.
+    let mut ostree_bw_report = DoctorReport::new_collecting_notes();
+    crate::dout!(
+        ostree_bw_report,
+        "[doctor] Bitwarden is installed but its polkit action is not; its biometric unlock\n     falls back to the password. Fix: sudo rpm-ostree install irlume-bitwarden-polkit; then reboot"
+    );
+    let (ob_checks, ob_notes) = ostree_bw_report.into_checks_and_notes();
+    let ob_rows = rows_from_report_for_user(ob_checks, ob_notes, Some("bob"));
+    let ob_bw = ob_rows
+        .iter()
+        .find(|r| {
+            r.id == "diagnostic-advisory"
+                && r.detail.as_deref().is_some_and(|d| d.contains("Bitwarden"))
+        })
+        .unwrap();
+    assert_eq!(
+        ob_bw.fix_command.as_deref(),
+        Some("sudo rpm-ostree install irlume-bitwarden-polkit")
     );
 
     // 4. DoctorSheet scopes per-user commands with single-quoted target user on render & copy.

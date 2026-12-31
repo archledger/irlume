@@ -106,6 +106,7 @@ sudo apt install ./irlume_*.deb
 ```
 
 - **Ubuntu 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary):** download the universal `.deb` from GitHub [Releases](https://github.com/archledger/irlume/releases) and verify `SHA256SUMS.asc`, or use the verified installer script below.
+- **Immutable and atomic Linux (Fedora Atomic, Universal Blue, `bootc`, openSUSE Atomic, SteamOS, Vanilla OS):** see [docs/user/IMMUTABLE.md](docs/user/IMMUTABLE.md) for `rpm-ostree` layering via `install.sh`, custom `bootc` Containerfiles, `irlume-bitwarden-polkit`, and experimental `systemd-sysext` builds.
 - **NixOS:** use `nixosModules.irlume` from this flake ([docs/user/NIXOS.md](docs/user/NIXOS.md)).
 - **Direct signed downloads & channel table:** GitHub [Releases](https://github.com/archledger/irlume/releases) attach the universal `.deb` and Arch `.pkg.tar.zst` packages alongside `SHA256SUMS.asc`, SBOMs, VEX, and provenance (verify `SHA256SUMS.asc` before installing downloaded packages; see [Verification](docs/security/VERIFY.md)). For Fedora (Copr), Ubuntu 26.04 (PPA), Arch (AUR), and NixOS (flake), see [install lanes per distro](docs/user/PLATFORMS.md#install-lane-per-distro).
 - **Nightly builds:** to test fixes before the next release, see the [nightly channel](docs/user/PLATFORMS.md#nightly-channel) (unreleased: no release checks, and it can break face login; your password still works).

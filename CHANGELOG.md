@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add the immutable and atomic Linux user guide (`docs/user/IMMUTABLE.md`)
+  covering Fedora Atomic Desktops, Universal Blue and custom `bootc` OCI
+  images, NixOS, openSUSE Atomic (`transactional-update` and `/usr/etc/pam.d`
+  overrides), SteamOS, Vanilla OS (`abroot`), and generic read-only `/usr`
+  (`systemd-sysext`, including `--sysext-level` and non-`_any` version rules),
+  with cross-links across `PLATFORMS.md`, `SETUP.md`, `DISABLE.md`,
+  `APP-INTEGRATION.md`, `PACKAGING.md`, `docs/README.md`, `README.md`,
+  `packaging/bootc/README.md`, and `scripts/install.sh`.
+
 - Add bounded low-light / soft-frame coaching (`AttemptSituation::SoftLighting`
   -> `"soft lighting"` on failed RGB+IR and RGB-only frames with
   `rgb_sharpness < 50.0` after operational, framing, `IR source`,

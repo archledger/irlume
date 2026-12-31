@@ -702,27 +702,27 @@ handle_non_ostree_immutable() {
       say "SteamOS detected (A/B immutable root filesystem): SteamOS updates wipe /usr,"
       say "so pacman/yay/paru installs do not survive OS updates."
       say "Use the systemd-sysext workflow (packaging/sysext/build-sysext.sh) instead:"
-      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      say "  https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       die "refusing mutable Arch/pacman install on SteamOS."
       ;;
     transactional)
       say "openSUSE MicroOS / Aeon / Kalpa detected (transactional read-only root)."
       say "No hosted openSUSE RPM repository exists for irlume yet."
-      say "See supported distro channels and source/sysext options:"
-      say "  https://github.com/${REPO}/blob/main/docs/user/PLATFORMS.md"
+      say "See transactional-update, from-source, and systemd-sysext instructions:"
+      say "  https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       die "refusing mutable dnf/zypper install on transactional-update host."
       ;;
     abroot)
       say "Vanilla OS detected (A/B immutable root managed by abroot)."
       say "Mutable apt-get installs cannot modify the read-only root directly."
-      say "See abroot and systemd-sysext packaging options (packaging/sysext/build-sysext.sh):"
-      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      say "See abroot and systemd-sysext instructions (packaging/sysext/build-sysext.sh):"
+      say "  https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       die "refusing mutable apt-get install on Vanilla OS (abroot)."
       ;;
     readonly-usr)
       say "Read-only /usr detected: mutable package managers cannot install into /usr."
       say "Use the systemd-sysext workflow (packaging/sysext/build-sysext.sh):"
-      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      say "  https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       die "refusing mutable install on read-only /usr host."
       ;;
   esac
@@ -1346,10 +1346,10 @@ ostree_refuse_if_baked() {
   case "$ostree_state" in
     layered) return 0 ;;
     baked_bootc)
-      die "irlume is baked into the bootc base image (not layered via rpm-ostree). Refusing to layer over it; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+      die "irlume is baked into the bootc base image (not layered via rpm-ostree). Refusing to layer over it; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       ;;
     baked_ostree)
-      die "irlume is baked into the ostree base image (not layered via rpm-ostree). Refusing to layer over it; update your base image instead. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+      die "irlume is baked into the ostree base image (not layered via rpm-ostree). Refusing to layer over it; update your base image instead. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       ;;
     *)
       die "could not determine whether irlume is layered or baked from 'rpm-ostree status --json'; refusing to layer over an unknown deployment state."
@@ -1565,11 +1565,11 @@ update_from_release() {
       need env
       need mv
       if ! command -v rpm-ostree >/dev/null 2>&1; then
-        die "bootc/ostree host without rpm-ostree; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+        die "bootc/ostree host without rpm-ostree; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
       fi
       case "$family" in
         *" fedora "*) ;;
-        *) die "rpm-ostree host (ID=${ID:-?}) has no Fedora release RPM lane; update via your image build. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md" ;;
+        *) die "rpm-ostree host (ID=${ID:-?}) has no Fedora release RPM lane; update via your image build. See https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md" ;;
       esac
       ostree_staged=0
       install_rpm_ostree_release
@@ -1715,7 +1715,7 @@ main() {
   if [ "$immutable_kind" = "ostree" ]; then
     if ! command -v rpm-ostree >/dev/null 2>&1; then
       if command -v bootc >/dev/null 2>&1; then
-        die "bootc host without rpm-ostree detected; bake irlume into your bootc Containerfile (see packaging/bootc/Containerfile.example and https://github.com/${REPO}/blob/main/packaging/bootc/README.md)."
+        die "bootc host without rpm-ostree detected; bake irlume into your bootc Containerfile (see packaging/bootc/Containerfile.example and https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md)."
       fi
       handle_non_ostree_immutable readonly-usr
     fi
@@ -1744,7 +1744,7 @@ main() {
         fi
         ;;
       *)
-        die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; Copr builds Fedora chroots only. Build from source or a custom bootc Containerfile: https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+        die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; Copr builds Fedora chroots only. Build from source or a custom bootc Containerfile: https://github.com/${REPO}/blob/main/docs/user/IMMUTABLE.md"
         ;;
     esac
   elif [ "${ID:-}" = ubuntu ]; then

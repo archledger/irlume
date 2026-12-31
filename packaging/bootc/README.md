@@ -6,7 +6,7 @@ using the signed `archledger/irlume` Copr repository.
 
 For day-to-day layering on an existing Fedora Atomic or Universal Blue host
 without building a custom image, use `scripts/install.sh` or `rpm-ostree`
-directly (see `docs/user/PLATFORMS.md`).
+directly (see [docs/user/IMMUTABLE.md](../../docs/user/IMMUTABLE.md)).
 
 ## Build an image
 

@@ -49,7 +49,9 @@ Behavior per installation format:
 | Flatpak | Installs the host policy file under `/usr/share/polkit-1/actions` (required because the Flatpak sandbox cannot write it). |
 | Snap | Nothing needed (`snapd` connects `bitwarden:polkit` since 2025.3; if missing, run `sudo snap connect bitwarden:polkit`). |
 | `.deb` / `.rpm` / Arch | Installs the policy file without needing `pkexec` or SELinux tooling. |
-| Immutable / ostree (Silverblue, Kinoite) | Explains how to layer an RPM owning the file (`rpm-ostree install --apply-live`) and restart polkit because `/usr` is read-only. |
+| Fedora Atomic / Universal Blue (`rpm-ostree`) | Refuses `/usr` writes and directs you to layer `sudo rpm-ostree install irlume-bitwarden-polkit && sudo systemctl reboot`. |
+| Custom `bootc` image | Refuses `/usr` writes; add `irlume-bitwarden-polkit` to your `Containerfile`, rebuild, run `sudo bootc upgrade`, and reboot. |
+| NixOS / openSUSE Atomic / SteamOS / Vanilla OS / read-only `/usr` | Refuses `/usr` writes and prints the host's declarative (`environment.systemPackages` / `security.polkit`), `transactional-update shell`, `abroot shell`, or `systemd-sysext` route ([IMMUTABLE.md](IMMUTABLE.md#bitwarden-polkit-on-immutable-hosts), [NIXOS.md](NIXOS.md)). |
 
 The policy file ships inside irlume (matching upstream `com.bitwarden.desktop.policy`), so nothing is downloaded. Existing modified policy files are left untouched, and `setup` verifies registration via `pkaction`.
 

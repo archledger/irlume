@@ -25,6 +25,7 @@ use std::process::{Command, ExitCode};
 
 const DROPIN_DIR: &str = "/etc/systemd/system/irlumed.service.d";
 const DROPIN: &str = "/etc/systemd/system/irlumed.service.d/50-irlume-debug.conf";
+#[cfg(test)]
 pub(crate) const PATTERN: &str = "irlume|pam_kwallet|pam_gnome_keyring|gkr-pam|pam_oo7|oo7-daemon";
 
 /// Whether the debug-logging drop-in is in place, `None` when this user

@@ -1619,6 +1619,157 @@ fn d4_doctor_sheet_preserves_managed_user_and_blocks_install_hygiene_injection()
 }
 
 #[test]
+fn doctor_sheet_rejects_negated_and_non_applicable_login_commands() {
+    use crate::doctor_report::{Report as DoctorReport, State as DoctorState};
+    use sheets::doctor_sheet::{is_safe_cli_fix, rows_from_report_for_user, DoctorSheet};
+
+    // Bare `irlume login enable` (dry-run without `--apply`) is not an actionable fix.
+    assert!(!is_safe_cli_fix("irlume login enable"));
+    assert!(!is_safe_cli_fix("sudo irlume login enable"));
+    assert!(is_safe_cli_fix("sudo irlume login enable --apply"));
+    assert!(is_safe_cli_fix("sudo irlume login reconcile"));
+
+    // 1. Remote-seat LightDM exclusion: real `face_kept_off_login_line` warns
+    // that `irlume login enable` does not change that; must neither extract
+    // `irlume login enable` nor keep the default `sudo irlume login reconcile`.
+    let mut remote_report = DoctorReport::new_collecting_notes();
+    remote_report.check("login-wiring", DoctorState::Warn);
+    crate::dout!(
+        remote_report,
+        "{}",
+        crate::doctor::face_kept_off_login_line("bob", "lightdm")
+    );
+    remote_report.check_detail(
+        "display-manager",
+        DoctorState::Warn,
+        "lightdm; irlume keeps face and fingerprint off it: LightDM XDMCP/VNC server is enabled",
+    );
+    // Real standalone note from doctor/mod.rs:2739-2746 when LightDM serves
+    // remote login screens: mentions `sudo irlume login enable --apply` only
+    // after disabling the remote server in LightDM config, so it must NOT
+    // surface a copyable `login enable --apply` fix while blocked.
+    crate::dout!(
+        remote_report,
+        "[doctor] ⚠ LightDM XDMCP/VNC server is enabled.\n     \
+         irlume keeps face and fingerprint off lightdm's login screen while that is so; your\n     \
+         password works, and a GNOME keyring token is still handed over. To use face\n     \
+         there, turn that server off in LightDM's configuration and restart LightDM (it\n     \
+         keeps the configuration it started with); the reconcile unit then puts the face\n     \
+         lines back, or run `sudo irlume login enable --apply`."
+    );
+    let (checks, notes) = remote_report.into_checks_and_notes();
+    let rows = rows_from_report_for_user(checks, notes, Some("bob"));
+    let wiring = rows.iter().find(|r| r.id == "login-wiring").unwrap();
+    assert_eq!(
+        wiring.fix_command, None,
+        "remote-seat login-wiring must not offer a copyable command: {wiring:?}"
+    );
+    let dm = rows.iter().find(|r| r.id == "display-manager").unwrap();
+    assert_eq!(
+        dm.fix_command, None,
+        "remote-seat display-manager must not offer a copyable command: {dm:?}"
+    );
+    let remote_advisory = rows
+        .iter()
+        .find(|r| {
+            r.id == "diagnostic-advisory"
+                && r.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("LightDM XDMCP/VNC server is enabled"))
+        })
+        .expect("standalone LightDM remote-seat advisory row");
+    assert_eq!(
+        remote_advisory.fix_command, None,
+        "standalone LightDM remote-seat advisory must not extract `login enable --apply`: {remote_advisory:?}"
+    );
+
+    // Pressing `y` on that row in DoctorSheet reports no remediation command.
+    let mut app = app_with_user("bob");
+    app.toasts.clear();
+    app.doctor_sheet = Some(DoctorSheet::from_checks("bob", vec![wiring.clone()]));
+    app.on_key(KeyCode::Char('y'));
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message.contains("No remediation command")),
+        "copying a non-actionable row must refuse with toast: {:?}",
+        app.toasts
+    );
+
+    // 2. Declarative NixOS unwired login and polkit notices must suppress
+    // generic `sudo irlume login reconcile` / `irlume doctor` fallbacks.
+    let mut nix_report = DoctorReport::new_collecting_notes();
+    nix_report.check("login-wiring", DoctorState::Warn);
+    crate::dout!(
+        nix_report,
+        "{}",
+        crate::doctor::unwired_login_line("bob", true)
+    );
+    crate::dout!(
+        nix_report,
+        "{}",
+        crate::doctor::polkit_unwired_line(true, true)
+    );
+    let (checks, notes) = nix_report.into_checks_and_notes();
+    let rows = rows_from_report_for_user(checks, notes, Some("bob"));
+    let nix_wiring = rows.iter().find(|r| r.id == "login-wiring").unwrap();
+    assert_eq!(
+        nix_wiring.fix_command, None,
+        "NixOS declarative login-wiring must not offer login reconcile: {nix_wiring:?}"
+    );
+    for adv in rows.iter().filter(|r| r.id == "diagnostic-advisory") {
+        assert_eq!(
+            adv.fix_command, None,
+            "NixOS declarative advisory must not fabricate a fix command: {adv:?}"
+        );
+    }
+
+    // 3. Actionable non-NixOS unwired login + per-user recovery setup still
+    // produce copyable commands and preserve managed `--user` scoping.
+    let mut actionable_report = DoctorReport::new_collecting_notes();
+    actionable_report.check("login-wiring", DoctorState::Warn);
+    crate::dout!(
+        actionable_report,
+        "{}",
+        crate::doctor::unwired_login_line("bob", false)
+    );
+    crate::dout!(
+        actionable_report,
+        "[doctor] ⚠ recovery passphrase not set (run `irlume recovery setup`)"
+    );
+    actionable_report.check("recovery-passphrase", DoctorState::Warn);
+    let (checks, notes) = actionable_report.into_checks_and_notes();
+    let rows = rows_from_report_for_user(checks, notes, Some("bob"));
+    let wiring = rows.iter().find(|r| r.id == "login-wiring").unwrap();
+    assert_eq!(
+        wiring.fix_command.as_deref(),
+        Some("sudo irlume login enable --apply")
+    );
+    let rec = rows.iter().find(|r| r.id == "recovery-passphrase").unwrap();
+    assert_eq!(
+        rec.fix_command.as_deref(),
+        Some("irlume recovery setup --user 'bob'")
+    );
+
+    // 4. Negated command even with `--apply` is skipped in favor of no fix.
+    let mut neg_report = DoctorReport::new_collecting_notes();
+    neg_report.check("login-wiring", DoctorState::Warn);
+    crate::dout!(
+        neg_report,
+        "[doctor] ⚠ `sudo irlume login enable --apply` does not change that."
+    );
+    let (checks, notes) = neg_report.into_checks_and_notes();
+    let rows = rows_from_report_for_user(checks, notes, Some("bob"));
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.id == "login-wiring")
+            .unwrap()
+            .fix_command,
+        None
+    );
+}
+
+#[test]
 fn d4_reconnect_cancels_parked_enrollment_on_navigation_or_interaction() {
     let _sock = dead_socket();
     let mut app = live_test_app();

@@ -21,7 +21,7 @@ Errors render as structured status banners with a **Retry** action when retryabl
 
 ## Making changes
 
-The KCM never edits configuration or PAM files directly. Action buttons (**Enroll face**, **Arm/Manage wallet unlock**, **Set/Change recovery passphrase**, **Choose cameras**, and wiring controls) launch `irlume tui` in a terminal, deep-linked to the matching page when `xdg-terminal-exec` is available.
+The KCM never edits configuration or PAM files directly. Action buttons (**Enroll face**, **Arm/Manage wallet unlock**, recovery actions, **Choose cameras**, and wiring controls) launch `irlume tui` in a terminal, deep-linked to the matching page when `xdg-terminal-exec` is available. On the Recovery passphrase row, the button adapts to the reported state: **Restore recovery key** when the sealed template key is missing and a backup passphrase is set, **Set recovery passphrase** or **Change recovery passphrase** when recovery setup or rotation is available, **Open recovery** when an older or incomplete status reply does not determine prerequisites, and hidden when prerequisites (such as a TPM, face enrollment, or a backup passphrase when the sealed key is missing) are absent.
 
 Because `irlume tui` is single-instance ([TUI reference](../reference/TUI.md)), clicking multiple buttons switches pages inside the existing terminal rather than spawning duplicates. Launch failures are displayed in a banner at the top of the requesting page.
 

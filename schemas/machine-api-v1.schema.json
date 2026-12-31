@@ -666,6 +666,14 @@
             "key_present": {
               "description": "Whether a sealed template key currently exists. false with templates=encrypted means the templates cannot currently be opened. If passphrase_set is true, irlume recovery restore can recreate the sealed key from the recovery envelope; otherwise re-enrollment is required. Documented in MACHINE-API.md; added within contract 1 (additive field).",
               "type": "boolean"
+            },
+            "tpm_present": {
+              "description": "Whether irlumed has a TPM device node or explicit IRLUME_TCTI transport configured to seal template keys with (configuration only, not proof the TPM answers). Optional for compatibility with older contract 1 engines.",
+              "type": "boolean"
+            },
+            "recovery_setup_available": {
+              "description": "Whether observed status prerequisites for `irlume recovery setup` are met: `tpm_present` must be true alongside either `templates=\"encrypted\"` with `key_present=true`, or `templates=\"plaintext\"` with at least one enrolled profile. Omitted when plaintext enrollment count is unknown or on older contract 1 engines; consumers should stay neutral when absent.",
+              "type": "boolean"
             }
           }
         },

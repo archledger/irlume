@@ -134,6 +134,26 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Fix setup, keyring, split selection, TUI diagnostic wording, KDE KCM status
+  and privacy checks, and Machine API reference documentation: report generic
+  `RetryThrottled` attempts without advising users to wait through a cumulative
+  stop; stop offering negated or non-applicable `irlume login enable` /
+  `login reconcile` commands in the TUI doctor sheet; separate observed
+  AppArmor runtime confinement from on-disk profile paths in TUI diagnostics;
+  make `irlume setup` match `daemon_reach()`, preserve unknown enrollment on
+  listing failures, number steps cleanly (`1/6` to `6/6`), mark manual steps,
+  tailor login trigger advice to the desktop, and return non-zero with a
+  partial-completion summary when a requested step fails; reject blank
+  positional keys in `irlume split select`; surface `PCR DRIFT` warnings and
+  unverified drift / unknown kind provenance in `irlume keyring status`; expose
+  optional `recovery.tpm_present` and `recovery.recovery_setup_available` in
+  `status --json` so the KDE module avoids recommending recovery setup when no
+  template key or TPM exists, shows `Camera list incomplete` on census listing
+  errors, counts `reason="requires_admin"` checks under administrator checks,
+  and leads `capture_blocked` guidance with camera-disconnect and password
+  precautions; and align `INTEGRATION.md`, `COMMANDS.md`, and `MACHINE-API.md`
+  with all 16 advertised capabilities and actual `pam-faillock` behavior.
+
 - Polish TUI views, sheets, filters, and action consistency: compact the
   Preferences inference-backend summary at 80x24 and 90x24 so actionable
   settings stay visible on entry, reveal offscreen selected rows before
@@ -183,6 +203,26 @@ All notable changes to irlume are documented here. This project adheres to
   `.service` on final removal across PPA, Arch, Arch-Git, and Fedora, and skip
   redundant `try-restart` after fresh Debian installs start `irlumed.service`
   (#1751).
+
+- Remediate Phase 5A Tier-2 active optics math, scheduler, PLR, and ablation
+  harness defects (ADR-0053): switch `tier2_challenge` rolling-shutter
+  top/bottom drift to relative error with a `1.0` floor, add cumulative
+  `hold_anchor_luma` AE drift rejection, add
+  `observe_frame_with_presentation_offset` with raw-timestamp safety charging
+  and monotonic `effective_dt`, split `UnifiedClrAndSpecDiff` flash offset
+  accounting at `TransitionToB`, add scoped `complete_early` for
+  `RampDown | BaselinePost`, require `baseline.len() >= 2` plus
+  `ambient_lux_known` and 2-pass endpoint impulse filtering in
+  `PlrTraceAnalyzer::analyze`, and propagate `SpecDiff` abstain reasons when
+  `C_LR` is `CueUnavailable`; align corneal frames per validated 478-point eye
+  center without clamping, add bounded `DisplayGeometryCm` with clamped
+  `(tx, ty)` head translation, symmetrize the `SpecDiff` Z-axis ambient guard,
+  label un-pumped asymmetric background loss as `BackgroundUnavailable`, and
+  use `min_nose_dipole_equal_flux` for `EqualFluxNeutral` mirror-step
+  classification in `tier2_photometry`; thread `scheduler.timing()` into
+  `tier2_shadow` PLR onset gating and validate pairwise NIR monotonicity and
+  gaps; and remove tautological glare/small-iris `pass` predicates and
+  zero-denominator `1.0` fallbacks in `phase5_ablation`.
 
 - Debian packages built with nFPM report `Installed-Size` in KiB, rounding
   each file and symlink separately and counting each directory.
@@ -700,26 +740,6 @@ All notable changes to irlume are documented here. This project adheres to
   (`#1722`).
 
 ### Fixed
-
-- Remediate Phase 5A Tier-2 active optics math, scheduler, PLR, and ablation
-  harness defects (ADR-0053): switch `tier2_challenge` rolling-shutter
-  top/bottom drift to relative error with a `1.0` floor, add cumulative
-  `hold_anchor_luma` AE drift rejection, add
-  `observe_frame_with_presentation_offset` with raw-timestamp safety charging
-  and monotonic `effective_dt`, split `UnifiedClrAndSpecDiff` flash offset
-  accounting at `TransitionToB`, add scoped `complete_early` for
-  `RampDown | BaselinePost`, require `baseline.len() >= 2` plus
-  `ambient_lux_known` and 2-pass endpoint impulse filtering in
-  `PlrTraceAnalyzer::analyze`, and propagate `SpecDiff` abstain reasons when
-  `C_LR` is `CueUnavailable`; align corneal frames per validated 478-point eye
-  center without clamping, add bounded `DisplayGeometryCm` with clamped
-  `(tx, ty)` head translation, symmetrize the `SpecDiff` Z-axis ambient guard,
-  label un-pumped asymmetric background loss as `BackgroundUnavailable`, and
-  use `min_nose_dipole_equal_flux` for `EqualFluxNeutral` mirror-step
-  classification in `tier2_photometry`; thread `scheduler.timing()` into
-  `tier2_shadow` PLR onset gating and validate pairwise NIR monotonicity and
-  gaps; and remove tautological glare/small-iris `pass` predicates and
-  zero-denominator `1.0` fallbacks in `phase5_ablation`.
 
 - Fix CLI rollback snapshot generations, PAM line assembly, non-root backup
   checks, dpkg status classification, and Bitwarden TUI state reporting

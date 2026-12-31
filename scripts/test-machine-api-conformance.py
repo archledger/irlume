@@ -69,7 +69,12 @@ class ContractTests(unittest.TestCase):
         self.assertIsNotNone(validate, note)
         original = fixture("status-daemon-running.json")
         self.assertEqual(validate(original), [])
-        for parent, key in [("camera", "known"), (None, "fingerprint_known")]:
+        for parent, key in [
+            ("camera", "known"),
+            ("recovery", "tpm_present"),
+            ("recovery", "recovery_setup_available"),
+            (None, "fingerprint_known"),
+        ]:
             for value in [True, False, None, 0, "false", [], {}]:
                 with self.subTest(field=key, value=value):
                     document = copy.deepcopy(original)

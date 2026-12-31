@@ -208,7 +208,9 @@ fn is_safe_irlume_fix_args(tokens: &[&str]) -> bool {
                 if is_optional_user_flag(tail)
         ),
         "login" => match rest {
-            ["enable", tail @ ..] => tail.iter().all(|tok| LOGIN_ENABLE_FLAGS.contains(tok)),
+            ["enable", tail @ ..] => {
+                tail.contains(&"--apply") && tail.iter().all(|tok| LOGIN_ENABLE_FLAGS.contains(tok))
+            }
             ["reconcile"] | ["status"] => true,
             _ => false,
         },
@@ -487,29 +489,94 @@ pub(in crate::tui) fn extract_manual_cli_fix(text: &str) -> Option<String> {
     None
 }
 
+/// True when the prose immediately surrounding a backticked command states
+/// that running it does not apply or will not help (for example,
+/// "`irlume login enable` does not change that").
+fn is_negated_backtick_command(before: &str, after: &str) -> bool {
+    let after_lower = after
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ':' | ';'))
+        .to_ascii_lowercase();
+    if [
+        "does not",
+        "doesn't",
+        "will not",
+        "won't",
+        "cannot",
+        "can't",
+        "has no effect",
+        "leaves it",
+        "refuses",
+        "is not supported",
+        "is unavailable",
+    ]
+    .iter()
+    .any(|prefix| after_lower.starts_with(prefix))
+    {
+        return true;
+    }
+    let before_lower = before.trim_end().to_ascii_lowercase();
+    [
+        "do not run",
+        "don't run",
+        "never run",
+        "avoid",
+        "instead of",
+        "rather than",
+        "re-running",
+        "without running",
+    ]
+    .iter()
+    .any(|suffix| before_lower.ends_with(suffix))
+}
+
+/// True when a check detail or attached doctor note explains a non-actionable
+/// exclusion condition where neither extracted commands nor synthesized default
+/// CLI fallbacks (such as `sudo irlume login reconcile`) should be offered:
+/// remote-seat LightDM exclusions, declarative NixOS PAM ownership, unsupported
+/// display managers, or explicit command negations.
+fn suppresses_cli_fix(id: &str, text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("on nixos the system configuration owns")
+        || lower.contains("services.irlume.pam.services")
+        || lower.contains("keeps face off")
+        || lower.contains("keeps face and fingerprint off")
+        || lower.contains("serves remote login screens")
+        || lower.contains("no pam wiring recipe for the active display manager")
+    {
+        return true;
+    }
+    (id.contains("login") || id.contains("pam") || id == "display-manager")
+        && (lower.contains("does not change that") || lower.contains("will not change"))
+}
+
 /// Extract a strictly allowlisted CLI remediation command directly from a
 /// single trusted doctor note or check detail string (without synthesizing a
 /// default fallback).
 fn extract_safe_command_from_text(text: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(start) = rest.find('`') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('`') else {
+    let mut offset = 0usize;
+    while let Some(rel_start) = text[offset..].find('`') {
+        let start = offset + rel_start;
+        let after_open = &text[start + 1..];
+        let Some(rel_end) = after_open.find('`') else {
             break;
         };
-        let candidate = after[..end].trim();
-        if is_safe_cli_fix(candidate) {
+        let end = start + 1 + rel_end;
+        let candidate = after_open[..rel_end].trim();
+        let before = &text[..start];
+        let after = &text[end + 1..];
+        if is_safe_cli_fix(candidate) && !is_negated_backtick_command(before, after) {
             return Some(printable(candidate));
         }
-        rest = &after[end + 1..];
+        offset = end + 1;
     }
-    // Also support plain `fix:`, `clear it:`, `enable it:`, `re-wire with:`,
-    // and `restore the packaged build with:` advisories.
+    // Also support plain `fix:`, `clear it:`, `enable it:`, `enable with:`,
+    // `re-wire with:`, and `restore the packaged build with:` advisories.
     let lower = text.to_ascii_lowercase();
     for marker in [
         "fix:",
         "clear it:",
         "enable it:",
+        "enable with:",
         "enforce it:",
         "re-wire with:",
         "restore the packaged build with:",
@@ -571,6 +638,9 @@ pub(in crate::tui) fn extract_fix_command_for_user(
     state: DoctorState,
     target_user: Option<&str>,
 ) -> Option<String> {
+    if detail.is_some_and(|d| suppresses_cli_fix(id, d)) {
+        return None;
+    }
     let base = detail
         .and_then(extract_safe_command_from_text)
         .or_else(|| default_fix_command(id, state))?;
@@ -685,6 +755,11 @@ fn attach_detail_to_row(
         if !*has_explicit_fix {
             row.fix_command = None;
         }
+        return;
+    }
+    if suppresses_cli_fix(&row.id, text) {
+        *has_explicit_fix = true;
+        row.fix_command = None;
         return;
     }
     if !*has_explicit_fix {

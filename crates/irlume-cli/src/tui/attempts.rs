@@ -84,7 +84,9 @@ pub(crate) fn cause_phrase(cause: Option<OutcomeCause>) -> &'static str {
         OutcomeCause::MethodNotAvailable => "face unlock is not the configured method",
         OutcomeCause::Policy => "refused by policy",
         OutcomeCause::Configuration => "configuration problem",
-        OutcomeCause::RetryThrottled => "too many attempts; wait a moment",
+        OutcomeCause::RetryThrottled => {
+            "Face attempt limited; use your password. Check irlume retry status."
+        }
         OutcomeCause::DaemonStarting => "the daemon was still starting",
         OutcomeCause::CameraInUse => "camera in use by another app",
         OutcomeCause::LidClosed => "laptop lid closed",
@@ -372,10 +374,11 @@ pub(super) fn block(
 /// inner cells). Returns `(line, is_primary)` tuples:
 /// - If line 0 already fits `width`, keep it unchanged.
 /// - Otherwise first drop the redundant `"Last "` prefix (e.g. `"  Last login"`
-///   -> `"  Login"`).
+///   -> `"  Login"`) if doing so lets the banner fit on a single line.
 /// - If it still exceeds `width`, place the outcome/cause (`refused: ...`,
 ///   `did not complete: ...`, or `granted`) on its own word-wrapped primary
-///   line(s) so every cause in [`cause_phrase`] stays complete.
+///   line(s) so every cause in [`cause_phrase`] stays complete while preserving
+///   the `"Last "` prefix on the header line whenever it fits `width`.
 pub(super) fn fit_banner_lines(lines: Vec<String>, width: usize) -> Vec<(String, bool)> {
     let mut out = Vec::with_capacity(lines.len().saturating_add(1));
     let mut iter = lines.into_iter();
@@ -386,8 +389,13 @@ pub(super) fn fit_banner_lines(lines: Vec<String>, width: usize) -> Vec<(String,
             let shortened = shorten_last_prefix(&first);
             if cells(&shortened) <= width {
                 out.push((shortened, true));
-            } else if let Some((head, result)) = split_attempt_result(&shortened) {
-                out.push((head.to_string(), true));
+            } else if let Some((head, result)) = split_attempt_result(&first) {
+                let header = if cells(head) <= width {
+                    head.to_string()
+                } else {
+                    shorten_last_prefix(head)
+                };
+                out.push((header, true));
                 for wrapped in wrap_indented(result, "    ", width) {
                     out.push((wrapped, true));
                 }
@@ -1063,9 +1071,17 @@ mod tests {
         assert_eq!(
             record_lines(&early, NOW, &|_| 0, None, 60, true),
             [
-                "  Last unlock · 2 h ago · refused: too many attempts; wait a moment",
+                "  Last unlock · 2 h ago · refused: Face attempt limited; use your password. Check irlume retry status.",
                 "    before a camera was chosen",
             ]
+        );
+        assert_eq!(
+            cause_phrase(Some(OutcomeCause::RetryThrottled)),
+            "Face attempt limited; use your password. Check irlume retry status."
+        );
+        assert!(
+            !cause_phrase(Some(OutcomeCause::RetryThrottled)).contains("wait a moment"),
+            "generic RetryThrottled must not advise waiting for a cumulative stop"
         );
     }
 

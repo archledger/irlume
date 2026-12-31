@@ -1646,10 +1646,6 @@ pub(crate) fn daemon_reach() -> DaemonReach {
     classify_reach(irlume_common::client::request(&Request::Ping))
 }
 
-fn daemon_up() -> bool {
-    daemon_reach() == DaemonReach::Running
-}
-
 /// `irlume status`: one-shot health dashboard. Always exits 0 (it reports state,
 /// it doesn't gate anything); use `irlume detect` for script-friendly exit codes.
 /// How many enrolled scans the CURRENTLY LOADED recognizer could match, summed
@@ -2920,179 +2916,507 @@ pub(crate) fn prompt_login_password() -> Option<zeroize::Zeroizing<String>> {
     Some(pw)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupStepOutcome {
+    Succeeded,
+    Failed,
+    Skipped,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SetupLoginSurface<'a> {
+    id: &'a str,
+    role: &'a str,
+    present: bool,
+    wired: bool,
+    mode: Option<&'a str>,
+}
+
+fn setup_daemon_reach_error(reach: DaemonReach) -> Option<&'static str> {
+    match reach {
+        DaemonReach::Running => None,
+        DaemonReach::Starting => Some(
+            "daemon is still starting (loading models); wait a few seconds and retry `irlume setup`.",
+        ),
+        DaemonReach::AccessDenied => Some(
+            "could not establish access to the daemon socket (permission denied); verify socket access or run from an authorized account.",
+        ),
+        DaemonReach::Down => Some(
+            "daemon not reachable; start it first (check `systemctl status irlumed`, or run `sudo systemctl enable --now irlumed`).",
+        ),
+    }
+}
+
+fn setup_login_guidance_lines(
+    nixos: bool,
+    manager_name: Option<&str>,
+    manager_services: &[&str],
+    surfaces: &[SetupLoginSurface<'_>],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if nixos {
+        lines.push(
+            "on NixOS the system configuration owns PAM: list the services under \
+             `services.irlume.pam.services` and rebuild (docs/user/NIXOS.md)."
+                .into(),
+        );
+    } else {
+        lines.push(
+            "preview the changes with `irlume login enable` (dry-run), then apply with \
+             `sudo irlume login enable --apply` to wire greeters and lock screen."
+                .into(),
+        );
+    }
+
+    let is_login_or_lock = |role: &str| matches!(role, "login-screen" | "lock-screen");
+    let has_cosmic = manager_services.contains(&"cosmic-greeter")
+        || manager_name.is_some_and(|n| n.eq_ignore_ascii_case("cosmic-greeter"))
+        || surfaces
+            .iter()
+            .any(|s| s.id == "cosmic-greeter" && (s.present || s.wired));
+    let has_face_first = surfaces
+        .iter()
+        .any(|s| is_login_or_lock(s.role) && s.wired && s.mode == Some("face-first"));
+    let has_standard_on_demand = surfaces.iter().any(|s| {
+        is_login_or_lock(s.role)
+            && s.id != "cosmic-greeter"
+            && s.wired
+            && s.mode == Some("on-demand")
+    });
+    let has_non_cosmic_manager =
+        manager_name.is_some() && manager_services.iter().any(|s| *s != "cosmic-greeter");
+
+    if has_cosmic {
+        lines.push(
+            "on COSMIC (`cosmic-greeter`), type `yes` at the password prompt to start face \
+             authentication (empty Enter does not trigger face there; typing your password \
+             uses password sign-in)."
+                .into(),
+        );
+    }
+    if has_face_first {
+        lines.push(
+            "a wired login/lock surface is in face-first mode (scans automatically at the \
+             prompt without extra input; typing your password falls back to password sign-in)."
+                .into(),
+        );
+    }
+    if has_standard_on_demand || (!has_face_first && has_non_cosmic_manager) {
+        lines.push(
+            "on standard on-demand greeters/lock screens, leave the password empty and press \
+             Enter to use your face (typing a password never starts the camera)."
+                .into(),
+        );
+    }
+    if !has_cosmic && !has_face_first && !has_standard_on_demand && !has_non_cosmic_manager {
+        lines.push(
+            "login triggers depend on your desktop and PAM mode (standard on-demand greeters \
+             use empty Enter; COSMIC expects `yes`; face-first scans immediately; typing a \
+             password uses password sign-in)."
+                .into(),
+        );
+    }
+    lines.push("run `irlume login status` to confirm the active trigger mode per surface.".into());
+    lines
+}
+
+/// Format a per-user CLI follow-up command inside `irlume setup` with a
+/// shell-single-quoted `--user` argument so copy-pasted recovery and manual
+/// steps target the same account that `setup` is configuring.
+fn setup_scoped_cmd(command: &str, user: &str) -> String {
+    format!("{command} --user {}", crate::shell_single_quote(user))
+}
+
 /// `irlume setup`: guided onboarding that ties the existing pieces together:
-/// preflight → camera pick → enroll → keyring arm → recovery → fingerprint →
-/// login wiring. Each step is opt-in (y/N) on a terminal. With stdin piped
-/// this is the SCRIPTED path: every prompt takes its documented default, so
-/// enrolment and keyring arming do proceed, which is what makes an unattended
-/// `irlume setup` possible.
+/// preflight, face enrollment, keyring unlock, and manual follow-up steps for
+/// recovery, fingerprint, and PAM login wiring. Interactive prompts default on
+/// empty input; with piped stdin each prompt takes its documented default so
+/// scripted onboarding completes without stalling. Returns non-zero if
+/// preflight cannot reach a ready daemon or if any requested action fails.
 pub fn setup(args: &[String]) -> ExitCode {
     let user = user_arg(args);
     println!("=== irlume setup for '{user}' ===\n");
 
+    let mut steps: Vec<(&'static str, SetupStepOutcome, String)> = Vec::new();
+
     // 1. Preflight.
-    println!("[1/7] Preflight");
-    if !daemon_up() {
-        eprintln!("  daemon not reachable; start it first: sudo systemctl enable --now irlumed");
+    println!("[1/6] Preflight");
+    let reach = daemon_reach();
+    if let Some(err) = setup_daemon_reach_error(reach) {
+        eprintln!("  {err}");
         return ExitCode::FAILURE;
     }
     println!("  daemon running {OK}");
     let _ = deps(args);
     let (rgb, ir) = crate::camera_pair();
     println!("  cameras: rgb={rgb} ir={ir}");
+    steps.push((
+        "Preflight",
+        SetupStepOutcome::Succeeded,
+        "daemon ready".into(),
+    ));
 
     // 2. Enroll (reset if already enrolled and the user wants a clean start).
-    println!("\n[2/7] Face enrollment");
-    let enrolled = matches!(
-        daemon_request(&Request::ListProfiles {
-            user: user.clone(),
-            structured_errors: false,
-            handles: false,
-            report_backend_generation: false,
-        }),
-        Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty());
-    if enrolled {
-        println!("  already enrolled.");
-        if yes_no(
-            "  Re-enroll from scratch (wipes existing profiles)?",
-            /* default_yes: */ false,
-        ) {
-            run_enroll(&user, true);
+    println!("\n[2/6] Face enrollment");
+    enum EnrollmentCheck {
+        Enrolled,
+        NotEnrolled,
+        Unknown(String),
+    }
+    let enrollment_check = match daemon_request(&Request::ListProfiles {
+        user: user.clone(),
+        structured_errors: false,
+        handles: false,
+        report_backend_generation: false,
+    }) {
+        Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty() => {
+            EnrollmentCheck::Enrolled
         }
-    } else if yes_no("  Enroll your face now?", /* default_yes: */ true) {
-        run_enroll(&user, false);
+        Ok(Response::Enrollment { .. }) => EnrollmentCheck::NotEnrolled,
+        Ok(Response::Error(e)) => EnrollmentCheck::Unknown(e),
+        Ok(other) => EnrollmentCheck::Unknown(format!("unexpected response: {other:?}")),
+        Err(e) => EnrollmentCheck::Unknown(e),
+    };
+    match enrollment_check {
+        EnrollmentCheck::Enrolled => {
+            println!("  already enrolled.");
+            if yes_no(
+                "  Re-enroll from scratch (wipes existing profiles)?",
+                /* default_yes: */ false,
+            ) {
+                if run_enroll(&user, true) {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Succeeded,
+                        "re-enrolled".into(),
+                    ));
+                } else {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Failed,
+                        format!(
+                            "re-enrollment failed; retry with `{}`",
+                            setup_scoped_cmd("irlume enroll --reset", &user)
+                        ),
+                    ));
+                }
+            } else {
+                steps.push((
+                    "Face enrollment",
+                    SetupStepOutcome::Skipped,
+                    "already enrolled (kept existing profiles)".into(),
+                ));
+            }
+        }
+        EnrollmentCheck::NotEnrolled => {
+            if yes_no("  Enroll your face now?", /* default_yes: */ true) {
+                if run_enroll(&user, false) {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Succeeded,
+                        "enrolled".into(),
+                    ));
+                } else {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Failed,
+                        format!(
+                            "enrollment failed; retry with `{}`",
+                            setup_scoped_cmd("irlume enroll", &user)
+                        ),
+                    ));
+                }
+            } else {
+                steps.push((
+                    "Face enrollment",
+                    SetupStepOutcome::Skipped,
+                    "declined".into(),
+                ));
+            }
+        }
+        EnrollmentCheck::Unknown(reason) => {
+            eprintln!("  could not check enrollment status: {reason}");
+            let profiles_cmd = setup_scoped_cmd("irlume profiles list", &user);
+            let enroll_cmd = setup_scoped_cmd("irlume enroll", &user);
+            println!(
+                "  enrollment status is unknown; skipping automatic enrollment. \
+                 Check `{profiles_cmd}` and run `{enroll_cmd}` if needed."
+            );
+            steps.push((
+                "Face enrollment",
+                SetupStepOutcome::Failed,
+                format!("could not check enrollment status (unknown); run `{profiles_cmd}`"),
+            ));
+        }
     }
 
-    // 3. The print defence, offered here because the user has just enrolled the
-    // face a printed photograph of it can currently impersonate. Default yes:
-    // on the measurements this is the only cue that has ever refused that
-    // attack, so the user should have to decline it rather than discover it.
-    // The license and provenance are shown either way; irlume does not warrant
-    // these weights and says so before fetching them (ADR-0001).
+    // 3. Keyring unlock.
     // Anti-spoof coverage is shipped and default-on since ADR-0013 (ViT RGB
-    // PAD + FLIR IR PAD in models-v1), so the old opt-in offer step is gone.
-    println!("\n[4/7] Keyring unlock (face login opens your wallet)");
+    // PAD + FLIR IR PAD in models-v1), so no opt-in model step exists.
+    println!("\n[3/6] Keyring unlock (face login opens your wallet)");
+    let keyring_arm_cmd = setup_scoped_cmd("irlume keyring arm", &user);
+    let keyring_status_cmd = setup_scoped_cmd("irlume keyring status", &user);
     // On NixOS an account that has or would get a kind other than the login
     // password skips this step before anything is asked.
-    let arm = match crate::nixos::seal_kind(&user) {
+    match crate::nixos::seal_kind(&user) {
         Ok(seal) => {
-            let yes = yes_no(
+            let wants_arm = yes_no(
                 "  Arm keyring unlock now (you'll enter your login password; a GNOME keyring \
                  token arm cannot be undone in this release)?",
                 /* default_yes: */ true,
             );
-            yes.then_some(seal)
+            if !wants_arm {
+                steps.push((
+                    "Keyring unlock",
+                    SetupStepOutcome::Skipped,
+                    "declined".into(),
+                ));
+            } else if let Some(pw) = prompt_login_password() {
+                match seal.request_fields(&user) {
+                    Err(e) => {
+                        eprintln!("  arm failed: {e}");
+                        steps.push((
+                            "Keyring unlock",
+                            SetupStepOutcome::Failed,
+                            format!("arm failed; retry with `{keyring_arm_cmd}`"),
+                        ));
+                    }
+                    Ok((kind, wallet_salt)) => {
+                        // On NixOS the module's rules decide (a login password).
+                        // Elsewhere the daemon judges from what the user has, unless oo7
+                        // runs this session's Secret Service (it takes the login
+                        // password); an armed GNOME keyring token stops the arm there
+                        // before anything is sent.
+                        let kind = match kind {
+                            Some(kind) => Ok(Some(kind)),
+                            None => crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()),
+                        };
+                        // Where the daemon judges, it may mint a GNOME keyring token, so
+                        // this is asked before sealing, as `keyring arm` does: a token
+                        // this session could never deliver is not minted. A requested
+                        // login password mints no token and skips the check.
+                        let kind = match kind {
+                            Ok(None) => match crate::gkr_session::token_arm_refusal(
+                                &user,
+                                wallet_salt.as_ref(),
+                            ) {
+                                Some(why) => Err(format!("{why}. Nothing was changed.")),
+                                None => Ok(None),
+                            },
+                            kind => kind,
+                        };
+                        let reply = kind.and_then(|kind| {
+                            daemon_request(&Request::SealPassword {
+                                kind,
+                                user: user.clone(),
+                                // `pw` has to outlive this request for the token branch
+                                // below, so the bytes are copied rather than moved. The
+                                // old `.clone()` here left a whole second password on
+                                // the heap unwiped.
+                                password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+                                wallet_salt,
+                                wallet_salt_checked: true,
+                            })
+                        });
+                        match reply {
+                            Ok(Response::PasswordSealed) => {
+                                println!("  armed {OK}");
+                                crate::print_seal_storage_note(&user);
+                                steps.push((
+                                    "Keyring unlock",
+                                    SetupStepOutcome::Succeeded,
+                                    "armed".into(),
+                                ));
+                            }
+                            // GNOME token arm: the wizard runs in the user's session, so
+                            // it can finish the re-key exactly like `keyring arm`.
+                            Ok(Response::TokenSealed { token, minted }) => {
+                                match crate::finish_token_arm(
+                                    &user,
+                                    pw.as_bytes(),
+                                    token.expose(),
+                                    minted,
+                                ) {
+                                    Ok(()) => {
+                                        println!("  armed with a keyring token {OK}");
+                                        crate::print_token_upgrade_notice(&user);
+                                        crate::print_seal_storage_note(&user);
+                                        steps.push((
+                                            "Keyring unlock",
+                                            SetupStepOutcome::Succeeded,
+                                            "armed with a keyring token".into(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        eprintln!("  arm failed: {e}");
+                                        steps.push((
+                                            "Keyring unlock",
+                                            SetupStepOutcome::Failed,
+                                            format!(
+                                                "token arm failed; inspect `{keyring_status_cmd}`"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            // The daemon's refusals say what to do next, so show the
+                            // text, not the reply's debug form.
+                            Ok(Response::Error(e)) | Err(e) => {
+                                eprintln!("  arm failed: {e}");
+                                steps.push((
+                                    "Keyring unlock",
+                                    SetupStepOutcome::Failed,
+                                    format!("arm failed; retry with `{keyring_arm_cmd}`"),
+                                ));
+                            }
+                            Ok(other) => {
+                                eprintln!("  arm failed: unexpected response: {other:?}");
+                                steps.push((
+                                    "Keyring unlock",
+                                    SetupStepOutcome::Failed,
+                                    format!("arm failed; retry with `{keyring_arm_cmd}`"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                steps.push((
+                    "Keyring unlock",
+                    SetupStepOutcome::Failed,
+                    format!(
+                        "aborted (password entry failed or empty); retry with `{keyring_arm_cmd}`"
+                    ),
+                ));
+            }
         }
         Err(refusal) => {
             eprintln!("  {refusal}");
-            None
-        }
-    };
-    if let Some(seal) = arm {
-        if let Some(pw) = prompt_login_password() {
-            let (kind, wallet_salt) = match seal.request_fields(&user) {
-                Ok(fields) => fields,
-                Err(e) => {
-                    eprintln!("  arm failed: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            // On NixOS the module's rules decide (a login password).
-            // Elsewhere the daemon judges from what the user has, unless oo7
-            // runs this session's Secret Service (it takes the login
-            // password); an armed GNOME keyring token stops the arm there
-            // before anything is sent.
-            let kind = match kind {
-                Some(kind) => Ok(Some(kind)),
-                None => crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()),
-            };
-            // Where the daemon judges, it may mint a GNOME keyring token, so
-            // this is asked before sealing, as `keyring arm` does: a token
-            // this session could never deliver is not minted. A requested
-            // login password mints no token and skips the check.
-            let kind = match kind {
-                Ok(None) => {
-                    match crate::gkr_session::token_arm_refusal(&user, wallet_salt.as_ref()) {
-                        Some(why) => Err(format!("{why}. Nothing was changed.")),
-                        None => Ok(None),
-                    }
-                }
-                kind => kind,
-            };
-            let reply = kind.and_then(|kind| {
-                daemon_request(&Request::SealPassword {
-                    kind,
-                    user: user.clone(),
-                    // `pw` has to outlive this request for the token branch
-                    // below, so the bytes are copied rather than moved. The
-                    // old `.clone()` here left a whole second password on
-                    // the heap unwiped.
-                    password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
-                    wallet_salt,
-                    wallet_salt_checked: true,
-                })
-            });
-            match reply {
-                Ok(Response::PasswordSealed) => {
-                    println!("  armed {OK}");
-                    crate::print_seal_storage_note(&user);
-                }
-                // GNOME token arm: the wizard runs in the user's session, so
-                // it can finish the re-key exactly like `keyring arm`.
-                Ok(Response::TokenSealed { token, minted }) => {
-                    match crate::finish_token_arm(&user, pw.as_bytes(), token.expose(), minted) {
-                        Ok(()) => {
-                            println!("  armed with a keyring token {OK}");
-                            crate::print_token_upgrade_notice(&user);
-                            crate::print_seal_storage_note(&user);
-                        }
-                        Err(e) => eprintln!("  arm failed: {e}"),
-                    }
-                }
-                // The daemon's refusals say what to do next, so show the
-                // text, not the reply's debug form.
-                Ok(Response::Error(e)) | Err(e) => eprintln!("  arm failed: {e}"),
-                Ok(other) => eprintln!("  arm failed: unexpected response: {other:?}"),
+            if refusal.contains("on NixOS irlume seals only the login password") {
+                steps.push((
+                    "Keyring unlock",
+                    SetupStepOutcome::Skipped,
+                    "not applicable on NixOS for this wallet kind (see docs/user/NIXOS.md)".into(),
+                ));
+            } else {
+                steps.push((
+                    "Keyring unlock",
+                    SetupStepOutcome::Failed,
+                    format!(
+                        "could not prepare keyring unlock; inspect the error above and retry with \
+                         `{keyring_arm_cmd}`"
+                    ),
+                ));
             }
         }
     }
 
-    // 4. Recovery passphrase + template encryption.
-    println!("\n[5/7] Recovery passphrase (encrypts templates; backstop for TPM/firmware changes)");
-    if yes_no(
-        "  Set a recovery passphrase now?",
-        /* default_yes: */ true,
-    ) {
-        println!("  (run `irlume recovery setup`; it prompts for a separate recovery passphrase)");
-    }
+    // 4. Recovery passphrase (manual follow-up).
+    let recovery_setup_cmd = setup_scoped_cmd("irlume recovery setup", &user);
+    println!(
+        "\n[4/6] Recovery passphrase (manual step; encrypts templates as a TPM/firmware backstop)"
+    );
+    println!(
+        "  this command does not set the passphrase directly; run `{recovery_setup_cmd}` \
+         after enrollment (prompts for a separate recovery passphrase; requires a TPM)."
+    );
+    steps.push((
+        "Recovery passphrase",
+        SetupStepOutcome::Manual,
+        format!("run `{recovery_setup_cmd}`"),
+    ));
 
-    // 5. Fingerprint.
-    println!("\n[6/7] Fingerprint (optional companion factor)");
+    // 5. Fingerprint (optional manual companion factor).
+    println!("\n[5/6] Fingerprint (optional companion factor; manual step)");
     match irlume_fingerprint::device_name() {
         Some(n) => {
-            println!("  reader '{n}' present; manage with `irlume fingerprint add` / `enable`")
+            let fp_add_cmd = setup_scoped_cmd("irlume fingerprint add", &user);
+            let fp_enable_cmd = setup_scoped_cmd("sudo irlume fingerprint enable", &user);
+            println!(
+                "  reader '{n}' present; manage manually with `{fp_add_cmd}` / `{fp_enable_cmd}`"
+            );
+            steps.push((
+                "Fingerprint",
+                SetupStepOutcome::Manual,
+                format!("run `{fp_add_cmd}` / `{fp_enable_cmd}`"),
+            ));
         }
-        None => println!("  no fingerprint reader detected; skipping"),
+        None => {
+            println!("  no fingerprint reader detected; skipping");
+            steps.push((
+                "Fingerprint",
+                SetupStepOutcome::Skipped,
+                "no fingerprint reader detected".into(),
+            ));
+        }
     }
 
-    // 6. Login wiring.
-    println!("\n[7/7] PAM login wiring");
-    if crate::nixos::host_is_nixos() {
-        println!("  on NixOS the system configuration owns PAM: list the services under");
-        println!("  `services.irlume.pam.services` and rebuild (docs/user/NIXOS.md).");
-    } else {
-        println!("  preview the changes with `irlume login enable` (dry-run), then apply with");
-        println!("  `sudo irlume login enable --apply` to wire greeters + lock screen.");
+    // 6. Login wiring (manual follow-up).
+    println!("\n[6/6] PAM login wiring (manual step)");
+    let nixos = crate::nixos::host_is_nixos();
+    let manager = crate::pamwire::login_manager_fact();
+    let raw_surfaces = crate::pamwire::surface_facts();
+    let surface_views: Vec<SetupLoginSurface<'_>> = raw_surfaces
+        .iter()
+        .map(|s| SetupLoginSurface {
+            id: s.id,
+            role: s.role,
+            present: s.present,
+            wired: s.wired,
+            mode: s.mode,
+        })
+        .collect();
+    for line in setup_login_guidance_lines(
+        nixos,
+        manager.name.as_deref(),
+        &manager.services,
+        &surface_views,
+    ) {
+        println!("  {line}");
     }
-    println!("  once wired: at the greeter/lock, leave the password empty and press Enter");
-    println!("  to use your face (typing a password never starts the camera).");
+    steps.push((
+        "PAM login wiring",
+        SetupStepOutcome::Manual,
+        if nixos {
+            "configure `services.irlume.pam.services` and rebuild".into()
+        } else {
+            "run `irlume login enable` then `sudo irlume login enable --apply`".into()
+        },
+    ));
 
-    println!("\n=== setup complete. Check `irlume status` any time. Troubleshoot with `irlume logs`. ===");
+    // Summary of succeeded, failed, skipped, and manual steps.
+    println!("\nSetup summary:");
+    let mut failed_count = 0usize;
+    for (name, outcome, note) in &steps {
+        let tag = match outcome {
+            SetupStepOutcome::Succeeded => "ok",
+            SetupStepOutcome::Failed => {
+                failed_count += 1;
+                "failed"
+            }
+            SetupStepOutcome::Skipped => "skipped",
+            SetupStepOutcome::Manual => "manual",
+        };
+        println!("  [{tag}] {name}: {note}");
+    }
+
+    let status_cmd = setup_scoped_cmd("irlume status", &user);
+    if failed_count > 0 {
+        eprintln!(
+            "\n=== setup incomplete: {failed_count} step(s) failed. Follow the recovery notes above and check `{status_cmd}`. ==="
+        );
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "\n=== setup complete (manual follow-up steps listed above). Check `{status_cmd}` and `irlume login status` any time. Troubleshoot with `irlume logs`. ==="
+    );
     ExitCode::SUCCESS
 }
 
 /// Enroll via the daemon (capture happens daemon-side; no camera contention).
-fn run_enroll(user: &str, reset: bool) {
+fn run_enroll(user: &str, reset: bool) -> bool {
     eprintln!("  capturing: stay in frame, look at the camera…");
     // Same notice as `irlume enroll`: the daemon's one-time capture-mode
     // probe (#340) can hold this step for up to a minute before the scans.
@@ -3128,8 +3452,16 @@ fn run_enroll(user: &str, reset: bool) {
                      ({total} total) {OK}"
                 );
             }
+            true
         }
-        r => eprintln!("  enroll failed: {r:?}"),
+        Ok(Response::Error(e)) | Err(e) => {
+            eprintln!("  enroll failed: {e}");
+            false
+        }
+        Ok(other) => {
+            eprintln!("  enroll failed: unexpected response: {other:?}");
+            false
+        }
     }
 }
 
@@ -5345,5 +5677,153 @@ irlume:
         assert!(origin
             .describe()
             .contains("Launchpad PPA nightly (ppa:archledger/irlume-nightly)"));
+    }
+
+    #[test]
+    fn setup_daemon_reach_error_distinguishes_all_four_states() {
+        use super::{setup_daemon_reach_error, DaemonReach};
+        assert_eq!(setup_daemon_reach_error(DaemonReach::Running), None);
+
+        let starting = setup_daemon_reach_error(DaemonReach::Starting).unwrap();
+        assert!(
+            starting.contains("still starting") && !starting.contains("systemctl enable --now"),
+            "starting daemon must not tell user to enable service: {starting}"
+        );
+
+        let denied = setup_daemon_reach_error(DaemonReach::AccessDenied).unwrap();
+        assert!(
+            denied.contains("access") && !denied.contains("systemctl enable --now"),
+            "access-denied socket must not tell user to enable service: {denied}"
+        );
+
+        let down = setup_daemon_reach_error(DaemonReach::Down).unwrap();
+        assert!(
+            down.contains("daemon not reachable") && down.contains("systemctl status irlumed"),
+            "{down}"
+        );
+    }
+
+    #[test]
+    fn setup_login_guidance_adapts_to_desktop_mode_and_nixos() {
+        use super::{setup_login_guidance_lines, SetupLoginSurface};
+        // 1. COSMIC: must instruct `yes`, never empty Enter.
+        let cosmic = setup_login_guidance_lines(
+            false,
+            Some("cosmic-greeter"),
+            &["cosmic-greeter"],
+            &[SetupLoginSurface {
+                id: "cosmic-greeter",
+                role: "login-screen",
+                present: true,
+                wired: true,
+                mode: Some("on-demand"),
+            }],
+        )
+        .join("\n");
+        assert!(
+            cosmic.contains("type `yes`") && cosmic.contains("irlume login status"),
+            "{cosmic}"
+        );
+        assert!(
+            !cosmic.contains("leave the password empty and press Enter"),
+            "COSMIC guidance must not advise empty Enter: {cosmic}"
+        );
+
+        // 2. Standard on-demand (plasmalogin).
+        let plasma = setup_login_guidance_lines(
+            false,
+            Some("plasmalogin"),
+            &["plasmalogin"],
+            &[SetupLoginSurface {
+                id: "plasmalogin",
+                role: "login-screen",
+                present: true,
+                wired: true,
+                mode: Some("on-demand"),
+            }],
+        )
+        .join("\n");
+        assert!(
+            plasma.contains("leave the password empty and press Enter")
+                && plasma.contains("irlume login status"),
+            "{plasma}"
+        );
+
+        // 3. Face-first wired stack: must not prescribe empty Enter.
+        let face_first = setup_login_guidance_lines(
+            false,
+            Some("sddm"),
+            &["sddm"],
+            &[SetupLoginSurface {
+                id: "sddm",
+                role: "login-screen",
+                present: true,
+                wired: true,
+                mode: Some("face-first"),
+            }],
+        )
+        .join("\n");
+        assert!(
+            face_first.contains("face-first mode") && face_first.contains("irlume login status"),
+            "{face_first}"
+        );
+        assert!(
+            !face_first.contains("leave the password empty and press Enter"),
+            "face-first guidance must not advise empty Enter: {face_first}"
+        );
+
+        // 4. NixOS: directs to declarative module config, not `login enable --apply`.
+        let nixos =
+            setup_login_guidance_lines(true, Some("gdm"), &["gdm-password"], &[]).join("\n");
+        assert!(
+            nixos.contains("services.irlume.pam.services")
+                && !nixos.contains("sudo irlume login enable --apply")
+                && nixos.contains("irlume login status"),
+            "{nixos}"
+        );
+
+        // 5. Dual-DE host: active GDM with `cosmic-greeter` installed on disk
+        // still gets standard on-demand guidance alongside the COSMIC note.
+        let dual_de = setup_login_guidance_lines(
+            false,
+            Some("gdm"),
+            &["gdm-password"],
+            &[SetupLoginSurface {
+                id: "cosmic-greeter",
+                role: "login-screen",
+                present: true,
+                wired: false,
+                mode: None,
+            }],
+        )
+        .join("\n");
+        assert!(
+            dual_de.contains("type `yes`")
+                && dual_de.contains("leave the password empty and press Enter")
+                && dual_de.contains("irlume login status"),
+            "dual-DE active GDM host with cosmic-greeter installed must keep standard guidance: {dual_de}"
+        );
+
+        // 6. No active manager and no wired surfaces: neutral trigger overview.
+        let headless = setup_login_guidance_lines(false, None, &[], &[]).join("\n");
+        assert!(
+            headless.contains("depend on your desktop and PAM mode")
+                && headless.contains("COSMIC")
+                && headless.contains("irlume login status"),
+            "{headless}"
+        );
+    }
+
+    #[test]
+    fn setup_scoped_cmd_preserves_and_quotes_target_user() {
+        use super::setup_scoped_cmd;
+        assert_eq!(
+            setup_scoped_cmd("irlume enroll --reset", "alice"),
+            "irlume enroll --reset --user 'alice'"
+        );
+        assert_eq!(
+            setup_scoped_cmd("irlume recovery setup", "o'brien;id"),
+            "irlume recovery setup --user 'o'\"'\"'brien;id'"
+        );
     }
 }

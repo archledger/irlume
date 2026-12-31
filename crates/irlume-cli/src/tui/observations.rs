@@ -24,6 +24,60 @@ pub(super) enum ProfilesOutcome {
     Transport(String),
 }
 
+/// Packaged AppArmor profile path for `irlumed`.
+pub(super) const APPARMOR_PACKAGE_PROFILE: &str = "/etc/apparmor.d/usr.bin.irlumed";
+/// Source-install AppArmor profile path for `irlumed`.
+pub(super) const APPARMOR_SOURCE_PROFILE: &str = "/etc/apparmor.d/usr.local.bin.irlumed";
+
+/// Observed on-disk presence of an `irlumed` AppArmor profile file.
+///
+/// Separate from live runtime confinement (`Health.apparmor`): a profile file
+/// on disk does not prove it is loaded, and an unconfined daemon does not
+/// prove a profile file exists at a specific path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AppArmorProfilePresence {
+    /// Not probed yet, or profile directory access failed (for example EACCES).
+    #[default]
+    Unknown,
+    /// Neither candidate profile path exists on disk.
+    Absent,
+    /// A candidate profile file was observed on disk at this exact path.
+    Present(&'static str),
+}
+
+impl AppArmorProfilePresence {
+    /// Probe the two standard candidate paths (package install, then source
+    /// install) without blocking on UI render or guessing a path on I/O errors.
+    pub(super) fn probe() -> Self {
+        Self::probe_candidates([
+            (
+                APPARMOR_PACKAGE_PROFILE,
+                std::path::Path::new(APPARMOR_PACKAGE_PROFILE),
+            ),
+            (
+                APPARMOR_SOURCE_PROFILE,
+                std::path::Path::new(APPARMOR_SOURCE_PROFILE),
+            ),
+        ])
+    }
+
+    pub(super) fn probe_candidates(candidates: [(&'static str, &std::path::Path); 2]) -> Self {
+        let mut saw_error = false;
+        for (label, path) in candidates {
+            match path.try_exists() {
+                Ok(true) => return Self::Present(label),
+                Ok(false) => {}
+                Err(_) => saw_error = true,
+            }
+        }
+        if saw_error {
+            Self::Unknown
+        } else {
+            Self::Absent
+        }
+    }
+}
+
 /// Everything the PAM screen renders, gathered off the draw path.
 #[derive(Default, Clone)]
 pub(super) struct PamCache {
@@ -40,9 +94,24 @@ pub(super) struct PamCache {
     pub(super) apparmor_enabled: bool,
     /// An irlume AppArmor profile is installed on disk.
     pub(super) apparmor_profiled: bool,
+    /// Observed on-disk profile path state (separate from live confinement).
+    pub(super) apparmor_profile: AppArmorProfilePresence,
     /// Wired greeters whose released password nothing turns into an open
     /// wallet (#200's advisory, the same walk `login status` prints).
     pub(super) handoffs: Vec<crate::pamwire::HandoffWarning>,
+}
+
+impl PamCache {
+    /// Effective on-disk profile presence, preserving compatibility with tests
+    /// that toggle only the boolean `apparmor_profiled` field.
+    pub(super) fn observed_apparmor_profile(&self) -> AppArmorProfilePresence {
+        match self.apparmor_profile {
+            AppArmorProfilePresence::Unknown if self.apparmor_profiled => {
+                AppArmorProfilePresence::Present(APPARMOR_PACKAGE_PROFILE)
+            }
+            other => other,
+        }
+    }
 }
 
 /// Every observation of the MACHINE the diagnostics and screens read,
@@ -275,6 +344,7 @@ impl Probes {
             method: irlume_core::policy::method().as_str().to_string(),
         };
         let pam_status = crate::pamwire::status_report_with_modes();
+        let apparmor_profile = AppArmorProfilePresence::probe();
         let pam_cache = PamCache {
             rows: pam_status.rows,
             row_modes: pam_status.modes,
@@ -283,8 +353,8 @@ impl Probes {
             apparmor_enabled: std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
                 .map(|s| s.trim() == "Y")
                 .unwrap_or(false),
-            apparmor_profiled: std::path::Path::new("/etc/apparmor.d/usr.bin.irlumed").exists()
-                || std::path::Path::new("/etc/apparmor.d/usr.local.bin.irlumed").exists(),
+            apparmor_profiled: matches!(apparmor_profile, AppArmorProfilePresence::Present(_)),
+            apparmor_profile,
             handoffs: crate::pamwire::keyring_handoff_warnings(),
         };
         let (profile_rgb_enabled, profile_rgb_blc_enabled, profile_ctx) =

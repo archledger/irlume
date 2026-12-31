@@ -202,8 +202,10 @@ KCMUtils.SimpleKCM {
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             visible: root.devices.length === 0 && !(root.doc === null && root.pending)
-            icon.name: root.loaded ? "camera-video" : "dialog-warning"
-            text: root.loaded ? "No cameras found" : "No camera list available"
+            icon.name: root.loaded && root.listingError.length === 0 ? "camera-video" : "dialog-warning"
+            text: !root.loaded ? "No camera list available"
+                : root.listingError.length > 0 ? "Camera list incomplete"
+                : "No cameras found"
             explanation: !root.loaded ? "The message at the top says why. Refresh to ask again."
                 : root.listingError.length > 0 ? "The device list could not be read completely."
                 : root.asides.length > 0 ? "Only devices that are not cameras were found."

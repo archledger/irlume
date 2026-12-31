@@ -4396,3 +4396,212 @@ fn login_verify_gates_rollback_available_on_nixos_and_routes_option_values_clean
         "NixOS must gate rollback_available to false: {verify_doc}"
     );
 }
+
+#[test]
+fn status_json_exposes_tpm_present_and_recovery_setup_available() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    struct Case {
+        tag: &'static str,
+        encrypted: bool,
+        recovery_set: bool,
+        key_present: Option<bool>,
+        tpm_present: bool,
+        profiles: usize,
+        expected_setup_available: Option<bool>,
+    }
+
+    let cases = [
+        Case {
+            tag: "tpm-absent-plaintext",
+            encrypted: false,
+            recovery_set: false,
+            key_present: Some(false),
+            tpm_present: false,
+            profiles: 1,
+            expected_setup_available: Some(false),
+        },
+        Case {
+            tag: "pre-09-omitted-key-present-tpm-absent",
+            encrypted: false,
+            recovery_set: false,
+            key_present: None,
+            tpm_present: false,
+            profiles: 1,
+            expected_setup_available: Some(false),
+        },
+        Case {
+            tag: "encrypted-key-present-tpm-disabled",
+            encrypted: true,
+            recovery_set: false,
+            key_present: Some(true),
+            tpm_present: false,
+            profiles: 1,
+            expected_setup_available: Some(false),
+        },
+        Case {
+            tag: "encrypted-key-missing",
+            encrypted: true,
+            recovery_set: false,
+            key_present: Some(false),
+            tpm_present: true,
+            profiles: 1,
+            expected_setup_available: Some(false),
+        },
+        Case {
+            tag: "encrypted-usable-key",
+            encrypted: true,
+            recovery_set: false,
+            key_present: Some(true),
+            tpm_present: true,
+            profiles: 1,
+            expected_setup_available: Some(true),
+        },
+        Case {
+            tag: "plaintext-tpm-enrolled",
+            encrypted: false,
+            recovery_set: false,
+            key_present: Some(false),
+            tpm_present: true,
+            profiles: 1,
+            expected_setup_available: Some(true),
+        },
+        Case {
+            tag: "plaintext-tpm-not-enrolled",
+            encrypted: false,
+            recovery_set: false,
+            key_present: Some(false),
+            tpm_present: true,
+            profiles: 0,
+            expected_setup_available: Some(false),
+        },
+    ];
+
+    for case in cases {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-status-rec-{}-{}.sock",
+            std::process::id(),
+            case.tag
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            while !server_done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let reply = if req == serde_json::json!("Ping") {
+                            serde_json::json!("Pong")
+                        } else if req.get("RecoveryStatus").is_some() {
+                            let mut body = serde_json::json!({
+                                "encrypted": case.encrypted,
+                                "recovery_set": case.recovery_set,
+                                "tpm_present": case.tpm_present,
+                            });
+                            if let Some(kp) = case.key_present {
+                                body["key_present"] = serde_json::json!(kp);
+                            }
+                            serde_json::json!({ "RecoveryStatus": body })
+                        } else if req.get("ListProfiles").is_some() {
+                            let profiles: Vec<Value> = (0..case.profiles)
+                                .map(|i| {
+                                    serde_json::json!({
+                                        "id": format!("p{i}"),
+                                        "name": format!("Face {i}"),
+                                        "scans": [],
+                                        "created_at": 0,
+                                        "updated_at": 0,
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "Enrollment": {
+                                    "profiles": profiles,
+                                    "require_eyes_open": false,
+                                    "closure_calibrated": false,
+                                    "ir_ratio_calibrated": false,
+                                    "camera_groups": [],
+                                }
+                            })
+                        } else {
+                            serde_json::json!({ "Error": "unsupported" })
+                        };
+                        let mut out = serde_json::to_vec(&reply).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        });
+
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["status", "--json"])
+            .env("IRLUME_SOCKET", &path)
+            .output()
+            .unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(output.status.success(), "{}: {:?}", case.tag, output);
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rec = &doc["data"]["recovery"];
+        assert_eq!(rec["known"], true, "{}: {doc}", case.tag);
+        assert_eq!(rec["tpm_present"], case.tpm_present, "{}: {doc}", case.tag);
+        assert_eq!(
+            rec.get("recovery_setup_available").and_then(Value::as_bool),
+            case.expected_setup_available,
+            "{}: {doc}",
+            case.tag
+        );
+    }
+}
+
+#[test]
+fn integration_doc_lists_every_advertised_capability() {
+    let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["version", "--json"])
+        .output()
+        .expect("run irlume version --json");
+    assert!(output.status.success(), "{output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("valid version json");
+    let caps = doc["data"]["capabilities"]
+        .as_array()
+        .expect("capabilities array");
+    let integration = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/reference/INTEGRATION.md"
+    ))
+    .expect("read INTEGRATION.md");
+    for cap in caps {
+        let name = cap.as_str().expect("capability string");
+        assert!(
+            integration.contains(&format!("`{name}`")),
+            "INTEGRATION.md must document advertised capability `{name}`"
+        );
+    }
+    assert!(
+        !integration.contains("--events/jsonl"),
+        "INTEGRATION.md must spell the event flag as --events=jsonl"
+    );
+}

@@ -557,20 +557,9 @@ pub fn status(args: &[String]) -> ExitCode {
         }
         _ => json!({ "known": false }),
     };
-    let (templates, recovery) = match observe(&Request::RecoveryStatus { user: user.clone() }) {
-        Some(Response::RecoveryStatus {
-            encrypted,
-            recovery_set,
-            key_present,
-            ..
-        }) => (
-            json!(if encrypted { "encrypted" } else { "plaintext" }),
-            json!({ "known": true, "passphrase_set": recovery_set, "key_present": key_present }),
-        ),
-        _ => (json!("unknown"), json!({ "known": false })),
-    };
+    let recovery_obs = observe(&Request::RecoveryStatus { user: user.clone() });
     let method = irlume_core::policy::method();
-    let enrollment = match observe(&Request::ListProfiles {
+    let (enrollment, enrolled_profiles) = match observe(&Request::ListProfiles {
         user: user.clone(),
         structured_errors: true,
         handles: false,
@@ -578,11 +567,45 @@ pub fn status(args: &[String]) -> ExitCode {
     }) {
         Some(Response::Enrollment { profiles, .. }) => {
             let scans: usize = profiles.iter().map(|p| p.scans.len()).sum();
-            json!({ "known": true, "profiles": profiles.len(), "scans": scans })
+            let count = profiles.len();
+            (
+                json!({ "known": true, "profiles": count, "scans": scans }),
+                Some(count),
+            )
         }
         // Unknown is not zero. A consumer must be able to tell "this account has
         // no face enrolled" from "we could not find out".
-        _ => json!({ "known": false }),
+        _ => (json!({ "known": false }), None),
+    };
+    let (templates, recovery) = match recovery_obs {
+        Some(Response::RecoveryStatus {
+            encrypted,
+            recovery_set,
+            key_present,
+            tpm_present,
+        }) => {
+            let setup_available = if !tpm_present {
+                Some(false)
+            } else if encrypted {
+                Some(key_present)
+            } else {
+                enrolled_profiles.map(|count| count > 0)
+            };
+            let mut rec = json!({
+                "known": true,
+                "passphrase_set": recovery_set,
+                "key_present": key_present,
+                "tpm_present": tpm_present,
+            });
+            if let Some(available) = setup_available {
+                rec["recovery_setup_available"] = json!(available);
+            }
+            (
+                json!(if encrypted { "encrypted" } else { "plaintext" }),
+                rec,
+            )
+        }
+        _ => (json!("unknown"), json!({ "known": false })),
     };
 
     let fingerprint = irlume_fingerprint::available_until(deadline);

@@ -295,10 +295,16 @@ fn a_refusal_before_a_camera_was_selected_says_so() {
     );
     throttled.camera = None;
     throttled.capture_ms = None;
-    let rows = overview_content(&attempts_app(attempt_record(throttled)), 160, 40);
+    let rows = overview_content(&attempts_app(attempt_record(throttled.clone())), 160, 40);
     assert_eq!(
         rows[0],
-        "Last login · 2 h ago · before a camera was chosen · refused: too many attempts; wait a moment · 1.2 s"
+        "Last login · 2 h ago · refused: Face attempt limited; use your password. Check irlume retry status. · 1.2 s"
+    );
+    assert_eq!(rows[1], "before a camera was chosen");
+    let wide = overview_content(&attempts_app(attempt_record(throttled)), 200, 40);
+    assert_eq!(
+        wide[0],
+        "Last login · 2 h ago · before a camera was chosen · refused: Face attempt limited; use your password. Check irlume retry status. · 1.2 s"
     );
 }
 

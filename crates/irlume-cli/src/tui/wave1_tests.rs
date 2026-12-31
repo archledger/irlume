@@ -304,6 +304,193 @@ fn wave1_diagnostics_surfaces_off_thread_debug_tracing_and_apparmor() {
 }
 
 #[test]
+fn apparmor_unconfined_separates_runtime_confinement_from_on_disk_profile_paths() {
+    use observations::{
+        AppArmorProfilePresence, APPARMOR_PACKAGE_PROFILE, APPARMOR_SOURCE_PROFILE,
+    };
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    let mut health = live_test_health();
+    health.apparmor = Some("unconfined".into());
+    app.health = Some(health);
+
+    // 1. Unconfined with no profile file on disk: never claim a file is
+    // installed or recommend /etc/apparmor.d/usr.bin.irlumed.
+    app.probes.pam_cache.apparmor_enabled = true;
+    app.probes.pam_cache.apparmor_profiled = false;
+    app.probes.pam_cache.apparmor_profile = AppArmorProfilePresence::Absent;
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (absent)");
+    assert_eq!(row.sev, Sev::Warn);
+    assert!(
+        row.detail.starts_with("daemon running unconfined")
+            && row.detail.contains("no irlume AppArmor profile file found"),
+        "{}",
+        row.detail
+    );
+    match &row.fix {
+        Fix::Manual(msg) => {
+            assert!(
+                !msg.contains(APPARMOR_PACKAGE_PROFILE) && !msg.contains(APPARMOR_SOURCE_PROFILE),
+                "absent profile must not suggest an unobserved profile path: {msg}"
+            );
+        }
+        _ => panic!("expected Fix::Manual for absent AppArmor profile"),
+    }
+
+    // 2. Unconfined with package profile path observed on disk.
+    app.probes.pam_cache.apparmor_profiled = true;
+    app.probes.pam_cache.apparmor_profile =
+        AppArmorProfilePresence::Present(APPARMOR_PACKAGE_PROFILE);
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (package path)");
+    assert!(
+        row.detail.starts_with("daemon running unconfined")
+            && row.detail.contains(APPARMOR_PACKAGE_PROFILE),
+        "{}",
+        row.detail
+    );
+    assert_eq!(
+        diagnostic_copy_command(row, "alice").as_deref(),
+        Some("sudo apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed")
+    );
+
+    // 3. Unconfined with source-install profile path observed on disk.
+    app.probes.pam_cache.apparmor_profile =
+        AppArmorProfilePresence::Present(APPARMOR_SOURCE_PROFILE);
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (source path)");
+    assert!(
+        row.detail.starts_with("daemon running unconfined")
+            && row.detail.contains(APPARMOR_SOURCE_PROFILE)
+            && !row.detail.contains(APPARMOR_PACKAGE_PROFILE),
+        "{}",
+        row.detail
+    );
+    assert_eq!(
+        diagnostic_copy_command(row, "alice").as_deref(),
+        Some("sudo apparmor_parser -r /etc/apparmor.d/usr.local.bin.irlumed")
+    );
+
+    // 4. Unconfined with unknown profile presence (e.g. unreadable directory).
+    app.probes.pam_cache.apparmor_profiled = false;
+    app.probes.pam_cache.apparmor_profile = AppArmorProfilePresence::Unknown;
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (unknown)");
+    assert!(
+        row.detail.starts_with("daemon running unconfined")
+            && row.detail.contains("could not be verified"),
+        "{}",
+        row.detail
+    );
+    assert_eq!(diagnostic_copy_command(row, "alice"), None);
+
+    // 5a. Old daemon (Health reply present, `apparmor: None`): heuristic stays
+    // visibly distinct from live confinement across absent and present states.
+    let mut old_health = live_test_health();
+    old_health.apparmor = None;
+    app.health = Some(old_health);
+    app.probes.pam_cache.apparmor_profile = AppArmorProfilePresence::Absent;
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (old daemon absent)");
+    assert_eq!(row.sev, Sev::Warn);
+    assert!(
+        row.detail.contains("runtime confinement unknown (older daemon)")
+            && !row.detail.contains(APPARMOR_PACKAGE_PROFILE),
+        "{}",
+        row.detail
+    );
+
+    app.probes.pam_cache.apparmor_profile =
+        AppArmorProfilePresence::Present(APPARMOR_SOURCE_PROFILE);
+    app.probes.pam_cache.apparmor_profiled = true;
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (old daemon source)");
+    assert_eq!(row.sev, Sev::Ok);
+    assert!(
+        row.detail.contains("runtime confinement unknown (older daemon)")
+            && row.detail.contains(APPARMOR_SOURCE_PROFILE),
+        "{}",
+        row.detail
+    );
+
+    // 5b. No Health reply (`app.health == None`): must not blame daemon age.
+    app.health = None;
+    app.run_checks();
+    let row = app
+        .repair
+        .iter()
+        .find(|c| c.label == "AppArmor")
+        .expect("AppArmor row (health unavailable)");
+    assert_eq!(row.sev, Sev::Ok);
+    assert!(
+        row.detail
+            .contains("runtime confinement unknown (daemon health unavailable)")
+            && !row.detail.contains("older daemon")
+            && row.detail.contains(APPARMOR_SOURCE_PROFILE),
+        "{}",
+        row.detail
+    );
+
+    // 6. Candidate probe distinguishes package, source, and absent files.
+    let tmp = std::env::temp_dir().join(format!("irlume-aa-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pkg = tmp.join("usr.bin.irlumed");
+    let src = tmp.join("usr.local.bin.irlumed");
+    assert_eq!(
+        AppArmorProfilePresence::probe_candidates([
+            (APPARMOR_PACKAGE_PROFILE, pkg.as_path()),
+            (APPARMOR_SOURCE_PROFILE, src.as_path()),
+        ]),
+        AppArmorProfilePresence::Absent
+    );
+    std::fs::write(&src, "# source").unwrap();
+    assert_eq!(
+        AppArmorProfilePresence::probe_candidates([
+            (APPARMOR_PACKAGE_PROFILE, pkg.as_path()),
+            (APPARMOR_SOURCE_PROFILE, src.as_path()),
+        ]),
+        AppArmorProfilePresence::Present(APPARMOR_SOURCE_PROFILE)
+    );
+    std::fs::write(&pkg, "# pkg").unwrap();
+    assert_eq!(
+        AppArmorProfilePresence::probe_candidates([
+            (APPARMOR_PACKAGE_PROFILE, pkg.as_path()),
+            (APPARMOR_SOURCE_PROFILE, src.as_path()),
+        ]),
+        AppArmorProfilePresence::Present(APPARMOR_PACKAGE_PROFILE)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn wave1_disable_debug_logs_fix_routes_through_confirmation() {
     let _sock = dead_socket();
     let mut app = test_app();

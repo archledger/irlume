@@ -61,27 +61,51 @@ behaviour. The version string is not.
 
 ## What contract 1 offers
 
-Twelve capabilities. Nine of them only read: they never enroll, wire PAM,
-write to the system, or capture an image, and the camera facts in
-`status --json` come from enumerating device nodes, not from opening a stream.
-The exceptions a consumer should know before invoking them: `auth test
---events/jsonl` and `camera diagnostics --json` each open the camera for a
-bounded, gated capture, and `login apply` (with `login rollback --apply`)
-rewrites the PAM stack. (`support-report --json` itself is read-only and
-accepts only `--since`; the human `--probe` capture flag is not part of the
-machine API.)
+Sixteen capability strings: fourteen command capabilities and two streaming
+guidance extensions (`auth-test-guidance` and `auth-test-detailed-guidance`).
+Eleven command capabilities are read-only: they never enroll, wire PAM, write
+to the system, or start a capture stream. In `status --json`, camera facts come
+from `irlumed`'s `Health` reply (`camera.known: true`), or from checking
+whether configured device paths exist when the daemon did not answer
+(`camera.known: false`), without opening camera nodes. (`camera census --json`
+performs a read-only V4L2/sysfs classification without streaming; `config list
+--json` and `config get <key> --json` query `irlumed` first and report their
+provenance in `origin` alongside `file_state`, falling back to local
+observation when the daemon is unreachable or predates `SettingsStatus`.)
+
+The three command capabilities with capture or write effects that a consumer
+should know before invoking them: `auth test --events=jsonl` and
+`camera diagnostics --json` each open the camera for a bounded, gated capture,
+and `login apply` (with `login rollback --apply`) rewrites the PAM stack.
+(`support-report --json` itself is read-only, camera-free, and accepts only
+`--since`; the human `--probe` capture flag and `--output` are rejected in JSON
+mode.)
+
+### Command capabilities
 
 | Command | Capability | Answers |
 |---|---|---|
 | `irlume version --json` | `version-json` | capabilities, contract range, limits |
-| `irlume status --json [--user U]` | `status-json` | daemon reachability, enrollment counts, keyring arming, recovery, camera capability |
-| `irlume doctor --json` | `doctor-json` | every readiness check as an id and a state |
+| `irlume status --json [--user U]` | `status-json` | daemon reachability, enrollment counts, keyring arming, recovery and TPM readiness, camera capability |
+| `irlume doctor --json` | `doctor-json` | readiness checks as ids and states (always-on plus documented conditional checks) |
 | `irlume profiles list --json [--user U]` | `profiles-list-json` | profile and scan display names, per-user liveness flags |
-| `irlume login status --json` | `login-status-json` | which PAM surfaces carry face auth |
+| `irlume login status --json` | `login-status-json` | login manager identity, SELinux module state, and which PAM surfaces carry face auth |
 | `irlume models list --json` | `models-list-json` | every pipeline stage's model candidate (all stages closed to third-party models since ADR-0015) |
+| `irlume camera census --json` | `camera-census` | read-only V4L2/sysfs classification of camera hardware, privacy shutters, and listing errors |
+| `irlume camera diagnostics --json` | `camera-diagnostics` | bounded, gated daemon camera capture diagnostics; opens the camera via `irlumed` |
+| `irlume support-report --json [--since D]` | `support-report-json` | share-safe, camera-free diagnostic snapshot; emits one document and creates no file |
+| `irlume config list [--section S] --json` | `config-list-json` | registered settings with effective values, provenance (`origin`), `file_state`, env overrides, and apply modes |
+| `irlume config get <key> --json` | `config-get-json` | provenance (`origin`), `file_state`, saved value, default, env override, and apply mode for one setting |
 | `irlume auth test --events=jsonl` | `auth-test-events` | does the caller's live face match its own enrolment, as a stream of events; captures from the camera, releases nothing |
 | `irlume login plan --action A --json` | `login-plan-json` | what `login enable` or `disable` would change, without changing anything |
 | `irlume login apply` / `verify` / `rollback` | `login-transactions` | carry out, check, and undo a planned PAM change; `apply` and `rollback --apply` write to the system and need root, `verify` only reads |
+
+### Streaming extensions
+
+| Extension capability | Applies to | Adds |
+|---|---|---|
+| `auth-test-guidance` | `irlume auth test --events=jsonl` | non-terminal categorical framing guidance events during live verification |
+| `auth-test-detailed-guidance` | `irlume auth test --events=jsonl` | finer-grained categorical coaching hints (`coaching`) alongside `hint` |
 
 Three rules run through all of them:
 
@@ -89,12 +113,22 @@ Three rules run through all of them:
 daemon carries `known`, and when it is false the counts are absent rather than
 `0`. A consumer that renders "could not find out" as "nothing enrolled" tells
 users to enroll a face they already have. `doctor` states work the same way:
-`unknown` means the check could not run, not that it found a problem.
+`unknown` means the check could not run, not that it found a problem. Similarly,
+`config list --json` and `config get --json` report `origin` (`daemon` vs local
+fallback states) and `file_state` (`readable`, `absent`, `unreadable`,
+`unknown`) so a consumer never confuses an unreadable or local fallback view
+with confirmed live daemon settings.
 
-**Lists are complete.** Every doctor check reports on every run, and every PAM
-surface irlume can wire appears in `login status` even when the service does not
-exist on that machine. So an id you know about and cannot find means this engine
-version does not have it, not that it is fine.
+**Lists are complete for always-on entries.** Every always-on doctor check
+reports on every run, and every PAM surface irlume can wire appears in
+`login status` even when the service does not exist on that machine. Four
+doctor checks are explicitly conditional (`camera-groups`, `pam-faillock`,
+`capture-blocked`, and `model-cache`; see the conditional list in
+[MACHINE-API.md](MACHINE-API.md#irlume-doctor---json)): an absent conditional
+id means its emission condition was not met (or the caller lacked root), and
+never proves either a pass or an unsupported engine. For always-on ids, an id
+you know about and cannot find means this engine version does not have it, not
+that it is fine.
 
 **`detail` and display names are not identifiers.** `detail` is English for a
 support report, and it changes. Profile display names are whatever the user

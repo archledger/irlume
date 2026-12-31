@@ -22,6 +22,8 @@ tflite = ["dep:edgefirst-tflite"]
 # Adds the pinned CPU backend to the existing model interfaces; does not
 # change what their shipped constructors load.
 litert-backend = ["onnx"]
+# Deferred Phase 4/5 ablation research modules (ADR-0052/0053).
+ablation-research = []
 
 [dependencies]
 libc.workspace = true   # dlopen/dlsym probe: prove a library is loadable ort BEFORE ort can park on it (#266)

@@ -10,6 +10,8 @@ repository.workspace = true
 default = []
 # Read-only account snapshots for the non-granting developer evaluator.
 ir-only-evaluation = []
+# Deferred Phase 4/5 ablation research modules (ADR-0052/0053).
+ablation-research = []
 # The cross-crate test seams (template_key::test_support): a dependent crate's
 # test binary enables this from dev-dependencies to pin what `tpm_available()`
 # and `tpm_reachable()` answer. Resolver 2 keeps it out of release builds, so

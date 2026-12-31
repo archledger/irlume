@@ -680,7 +680,10 @@ impl LivenessGate {
     ) -> (Verdict, Cues, String) {
         let mut cues = Cues::default();
 
-        let Some(rgb) = s.rgb_face.filter(|f| f.score >= MIN_FACE_SCORE) else {
+        let Some(rgb) = s
+            .rgb_face
+            .filter(|f| f.score.is_finite() && f.score >= MIN_FACE_SCORE)
+        else {
             return (
                 Verdict::Uncertain,
                 cues,
@@ -691,7 +694,10 @@ impl LivenessGate {
 
         // Core anti-screen cue: a real face reflects the IR emitter and is
         // detectable in IR; a phone/print does not.
-        let Some(ir) = s.ir_face.filter(|f| f.score >= MIN_FACE_SCORE) else {
+        let Some(ir) = s
+            .ir_face
+            .filter(|f| f.score.is_finite() && f.score >= MIN_FACE_SCORE)
+        else {
             cues.deny_cause = DenyCause::NoIrFace;
             return (
                 Verdict::Spoof,
@@ -734,7 +740,8 @@ impl LivenessGate {
         // turned away or tilted yields a poor representation. Quality issue, not
         // a spoof -> Uncertain ("face the camera"). Also rejects off-angle frames
         // at enrollment, keeping templates frontal.
-        cues.frontal_ok = s.head_yaw_asym <= YAW_ASYM_MAX
+        cues.frontal_ok = s.head_yaw_asym.is_finite()
+            && s.head_yaw_asym <= YAW_ASYM_MAX
             && (PITCH_FRAC_MIN..=PITCH_FRAC_MAX).contains(&s.head_pitch_frac);
         if !cues.frontal_ok {
             return (
@@ -752,7 +759,8 @@ impl LivenessGate {
         }
 
         // IR skin reflectance: the face region must be brightly lit.
-        cues.ir_reflectance_ok = s.ir_face_brightness >= IR_FACE_MIN_BRIGHTNESS;
+        cues.ir_reflectance_ok =
+            s.ir_face_brightness.is_finite() && s.ir_face_brightness >= IR_FACE_MIN_BRIGHTNESS;
         if !cues.ir_reflectance_ok {
             let reason = if s.persistent_ir_source_overwhelms() {
                 persistent_ir_source_reason()
@@ -768,7 +776,8 @@ impl LivenessGate {
         }
 
         // Anti-flat: a real 3D face shows center-vs-edge IR falloff.
-        cues.center_edge_ratio_ok = s.ir_center_edge_ratio >= MIN_CENTER_EDGE_RATIO;
+        cues.center_edge_ratio_ok =
+            s.ir_center_edge_ratio.is_finite() && s.ir_center_edge_ratio >= MIN_CENTER_EDGE_RATIO;
         if !cues.center_edge_ratio_ok {
             let reason = if s.persistent_ir_source_overwhelms() {
                 persistent_ir_source_reason()
@@ -787,7 +796,9 @@ impl LivenessGate {
 
         // Corneal glint: supporting only; logged, never decisive on its own.
         cues.glint_readable = s.ir_eye_glint.is_some();
-        cues.glint_present = s.ir_eye_glint.is_some_and(|g| g >= GLINT_MIN);
+        cues.glint_present = s
+            .ir_eye_glint
+            .is_some_and(|g| g.is_finite() && g >= GLINT_MIN);
 
         (
             Verdict::Live,
@@ -804,7 +815,10 @@ impl LivenessGate {
     /// their face for the RGB camera to see them.
     pub fn evaluate_rgb_only(&self, s: &Signals) -> (Verdict, Cues, String) {
         let mut cues = Cues::default();
-        let Some(_rgb) = s.rgb_face.filter(|f| f.score >= MIN_FACE_SCORE) else {
+        let Some(_rgb) = s
+            .rgb_face
+            .filter(|f| f.score.is_finite() && f.score >= MIN_FACE_SCORE)
+        else {
             return (
                 Verdict::Uncertain,
                 cues,
@@ -812,7 +826,8 @@ impl LivenessGate {
             );
         };
         cues.face_in_rgb = true;
-        cues.frontal_ok = s.head_yaw_asym <= YAW_ASYM_MAX
+        cues.frontal_ok = s.head_yaw_asym.is_finite()
+            && s.head_yaw_asym <= YAW_ASYM_MAX
             && (PITCH_FRAC_MIN..=PITCH_FRAC_MAX).contains(&s.head_pitch_frac);
         if !cues.frontal_ok {
             return (
@@ -821,30 +836,38 @@ impl LivenessGate {
                 "not facing the camera; look directly at it".into(),
             );
         }
-        if s.rgb_face_brightness < RGB_FACE_MIN_BRIGHTNESS {
+        let brightness_min_ok = s.rgb_face_brightness >= RGB_FACE_MIN_BRIGHTNESS;
+        if !brightness_min_ok {
             return (
                 Verdict::Uncertain,
                 cues,
                 "too dark: add light on your face (RGB-only mode needs a lit face)".into(),
             );
         }
-        if s.rgb_face_brightness > RGB_FACE_MAX_BRIGHTNESS {
+        let brightness_max_ok = s.rgb_face_brightness <= RGB_FACE_MAX_BRIGHTNESS;
+        if !brightness_max_ok {
             return (
                 Verdict::Uncertain,
                 cues,
                 "overexposed; reduce the light/backlight".into(),
             );
         }
-        if s.rgb_specular_frac > RGB_SPECULAR_MAX {
+        if !(s.rgb_specular_frac.is_finite() && s.rgb_specular_frac <= RGB_SPECULAR_MAX) {
             return (
                 Verdict::Spoof,
                 cues,
                 "screen/glare detected (blown-out highlights); RGB-only anti-spoof".into(),
             );
         }
-        if s.rgb_moire_score > rgb_moire_max() {
-            return (Verdict::Spoof, cues,
-                format!("screen pixel-grid/moiré pattern detected (peakiness {:.0}); RGB-only anti-spoof", s.rgb_moire_score));
+        if !(s.rgb_moire_score.is_finite() && s.rgb_moire_score <= rgb_moire_max()) {
+            return (
+                Verdict::Spoof,
+                cues,
+                format!(
+                    "screen pixel-grid/moiré pattern detected (peakiness {:.0}); RGB-only anti-spoof",
+                    s.rgb_moire_score
+                ),
+            );
         }
         (
             Verdict::Live,
@@ -862,7 +885,10 @@ impl LivenessGate {
     /// basis Windows Hello uses in the dark.
     pub fn evaluate_ir_only(&self, s: &Signals) -> (Verdict, Cues, String) {
         let mut cues = Cues::default();
-        if s.ir_face.filter(|f| f.score >= MIN_FACE_SCORE).is_none() {
+        if s.ir_face
+            .filter(|f| f.score.is_finite() && f.score >= MIN_FACE_SCORE)
+            .is_none()
+        {
             cues.deny_cause = DenyCause::NoIrFace;
             return (Verdict::Uncertain, cues, "no face in IR".into());
         }
@@ -870,7 +896,8 @@ impl LivenessGate {
         if let Some((verdict, reason)) = exposure_refusal(s, &mut cues) {
             return (verdict, cues, reason);
         }
-        cues.ir_reflectance_ok = s.ir_face_brightness >= IR_FACE_MIN_BRIGHTNESS;
+        cues.ir_reflectance_ok =
+            s.ir_face_brightness.is_finite() && s.ir_face_brightness >= IR_FACE_MIN_BRIGHTNESS;
         if !cues.ir_reflectance_ok {
             let reason = if s.persistent_ir_source_overwhelms() {
                 persistent_ir_source_reason()
@@ -881,7 +908,8 @@ impl LivenessGate {
             };
             return (Verdict::Spoof, cues, reason);
         }
-        cues.center_edge_ratio_ok = s.ir_center_edge_ratio >= MIN_CENTER_EDGE_RATIO;
+        cues.center_edge_ratio_ok =
+            s.ir_center_edge_ratio.is_finite() && s.ir_center_edge_ratio >= MIN_CENTER_EDGE_RATIO;
         if !cues.center_edge_ratio_ok {
             let reason = if s.persistent_ir_source_overwhelms() {
                 persistent_ir_source_reason()
@@ -895,7 +923,9 @@ impl LivenessGate {
             return (Verdict::Spoof, cues, reason);
         }
         cues.glint_readable = s.ir_eye_glint.is_some();
-        cues.glint_present = s.ir_eye_glint.is_some_and(|g| g >= GLINT_MIN);
+        cues.glint_present = s
+            .ir_eye_glint
+            .is_some_and(|g| g.is_finite() && g >= GLINT_MIN);
         (
             Verdict::Live,
             cues,
@@ -1112,7 +1142,7 @@ fn exposure_refusal(s: &Signals, cues: &mut Cues) -> Option<(Verdict, String)> {
 
     cues.ir_exposure_ok = s
         .ir_saturated_frac
-        .is_some_and(|f| f <= IR_SATURATED_FRAC_MAX);
+        .is_some_and(|f| f.is_finite() && f <= IR_SATURATED_FRAC_MAX);
     if cues.ir_exposure_ok {
         return None;
     }
@@ -2168,6 +2198,215 @@ mod tests {
             assert_eq!(v_ok, Verdict::Live);
             assert!(c_ok.cross_spectrum_aligned);
             assert!(c_ok.cross_spectrum_overlap.is_none());
+        }
+    }
+
+    #[test]
+    fn evaluate_rgb_only_fails_closed_on_nan_and_inf_inputs() {
+        let base = Signals {
+            rgb_face: Some(fb(0.5, 0.5)),
+            rgb_face_brightness: 120.0,
+            rgb_specular_frac: 0.02,
+            rgb_moire_score: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(LivenessGate.evaluate_rgb_only(&base).0, Verdict::Live);
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = base.clone();
+            s.rgb_face = Some(FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: non_finite,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Uncertain,
+                "rgb_face.score={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.head_yaw_asym = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Uncertain,
+                "head_yaw_asym={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.head_pitch_frac = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Uncertain,
+                "head_pitch_frac={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.rgb_face_brightness = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Uncertain,
+                "rgb_face_brightness={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.rgb_specular_frac = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Spoof,
+                "rgb_specular_frac={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.rgb_moire_score = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_rgb_only(&s).0,
+                Verdict::Spoof,
+                "rgb_moire_score={non_finite:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_calibrated_fails_closed_on_nan_and_inf_inputs() {
+        let base = live_signals();
+        assert_eq!(
+            LivenessGate.evaluate_calibrated(&base, None).0,
+            Verdict::Live
+        );
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = base.clone();
+            s.rgb_face = Some(FaceBox {
+                cx: 0.5,
+                cy: 0.5,
+                score: non_finite,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "rgb_face.score={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_face = Some(FaceBox {
+                cx: 0.52,
+                cy: 0.49,
+                score: non_finite,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Spoof,
+                "ir_face.score={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.rgb_face = Some(FaceBox {
+                cx: non_finite,
+                cy: 0.5,
+                score: 0.9,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "rgb_face.cx={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_face = Some(FaceBox {
+                cx: 0.52,
+                cy: non_finite,
+                score: 0.9,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "ir_face.cy={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.head_yaw_asym = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "head_yaw_asym={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.head_pitch_frac = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "head_pitch_frac={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_saturated_frac = Some(non_finite);
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Uncertain,
+                "ir_saturated_frac={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_face_brightness = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Spoof,
+                "ir_face_brightness={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_center_edge_ratio = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_calibrated(&s, None).0,
+                Verdict::Spoof,
+                "ir_center_edge_ratio={non_finite:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_ir_only_fails_closed_on_nan_and_inf_inputs() {
+        let base = live_signals();
+        assert_eq!(LivenessGate.evaluate_ir_only(&base).0, Verdict::Live);
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = base.clone();
+            s.ir_face = Some(FaceBox {
+                cx: 0.52,
+                cy: 0.49,
+                score: non_finite,
+            });
+            assert_eq!(
+                LivenessGate.evaluate_ir_only(&s).0,
+                Verdict::Uncertain,
+                "ir_face.score={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_saturated_frac = Some(non_finite);
+            assert_eq!(
+                LivenessGate.evaluate_ir_only(&s).0,
+                Verdict::Uncertain,
+                "ir_saturated_frac={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_face_brightness = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_ir_only(&s).0,
+                Verdict::Spoof,
+                "ir_face_brightness={non_finite:?}"
+            );
+
+            let mut s = base.clone();
+            s.ir_center_edge_ratio = non_finite;
+            assert_eq!(
+                LivenessGate.evaluate_ir_only(&s).0,
+                Verdict::Spoof,
+                "ir_center_edge_ratio={non_finite:?}"
+            );
         }
     }
 }

@@ -14,7 +14,7 @@ path = "src/main.rs"
 sha2.workspace = true
 hmac.workspace = true   # support-report context tokens, keyed per report (ADR-0008)
 zeroize.workspace = true
-irlume-common.workspace = true
+irlume-common = { workspace = true, features = ["pacman-mtree"] }
 irlume-vision.workspace = true
 irlume-camera.workspace = true
 irlume-liveness.workspace = true

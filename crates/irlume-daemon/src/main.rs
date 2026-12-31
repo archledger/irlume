@@ -1729,7 +1729,7 @@ fn main() {
             irlume_auth::initialize_camera_monitor();
             note_startup_progress();
             // Persistent systemd-logind monitor for LidClosed + PrepareForSleep
-            // (skips D-Bus when IRLUME_IGNORE_LID_STATE=1 or IRLUME_LOGIND_MONITOR=0).
+            // (skips D-Bus only when IRLUME_LOGIND_MONITOR=0; ignore_lid_state applies in observe()).
             lid_state::start_monitor(std::sync::Arc::new(|| {
                 irlume_auth::notify_host_resumed();
                 onnx_cache::request_model_prefetch();
@@ -2710,14 +2710,22 @@ const fn socket_loss_exit_code(is_socket_activated: bool) -> i32 {
 }
 
 /// Bounded penalty box for throttled connections. Shared with a janitor thread
-/// so held connections close on expiry even when no later client arrives. If
-/// spawning the janitor fails, holding is disabled so sockets close immediately
-/// instead of leaking descriptors permanently.
+/// that parks on a `Condvar` while empty and wakes only on new entries, the
+/// earliest hold expiry, or shutdown. If spawning the janitor fails, holding is
+/// disabled so sockets close immediately instead of leaking descriptors.
+struct PenaltyBoxState {
+    entries: Vec<(UnixStream, std::time::Instant)>,
+    stopped: bool,
+    #[cfg(test)]
+    wakeups: usize,
+}
+
 struct PenaltyBox {
-    held: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, std::time::Instant)>>>,
+    state: std::sync::Arc<(std::sync::Mutex<PenaltyBoxState>, std::sync::Condvar)>,
     hold_duration: std::time::Duration,
     max_held: usize,
     active: bool,
+    janitor: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PenaltyBox {
@@ -2726,41 +2734,87 @@ impl PenaltyBox {
             std::thread::Builder::new()
                 .name("irlume-penalty".into())
                 .spawn(task)
-                .map(|_| ())
+                .map(Some)
         })
     }
 
     fn start_with(
         hold_duration: std::time::Duration,
         max_held: usize,
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<Option<std::thread::JoinHandle<()>>>,
     ) -> Self {
-        let held: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, std::time::Instant)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let box_ref = std::sync::Arc::clone(&held);
-        let active = match spawn(Box::new(move || loop {
-            std::thread::sleep(hold_duration / 2);
-            let now = std::time::Instant::now();
-            let mut entries = match box_ref.lock() {
-                Ok(h) => h,
-                Err(e) => e.into_inner(),
-            };
-            entries.retain(|(_, until)| now < *until);
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(PenaltyBoxState {
+                entries: Vec::new(),
+                stopped: false,
+                #[cfg(test)]
+                wakeups: 0,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let box_ref = std::sync::Arc::clone(&state);
+        let (active, janitor) = match spawn(Box::new(move || {
+            let (lock, cvar) = &*box_ref;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let now = std::time::Instant::now();
+                let mut expired = Vec::new();
+                let mut i = 0;
+                while i < guard.entries.len() {
+                    if now >= guard.entries[i].1 {
+                        expired.push(guard.entries.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !expired.is_empty() {
+                    drop(guard);
+                    drop(expired);
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if guard.stopped {
+                    return;
+                }
+                let earliest = guard.entries.iter().map(|(_, until)| *until).min();
+                match earliest {
+                    None => {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(until) => {
+                        let wait = until.saturating_duration_since(now);
+                        if wait.is_zero() {
+                            continue;
+                        }
+                        guard = cvar
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }
+                #[cfg(test)]
+                {
+                    guard.wakeups += 1;
+                }
+            }
         })) {
-            Ok(()) => true,
+            Ok(handle) => (true, handle),
             Err(e) => {
                 jout_warn!(
                     "irlumed: could not start penalty-box janitor thread ({e}); \
                      closing throttled connections immediately instead of retaining sockets"
                 );
-                false
+                (false, None)
             }
         };
         Self {
-            held,
+            state,
             hold_duration,
             max_held,
             active,
+            janitor,
         }
     }
 
@@ -2769,12 +2823,26 @@ impl PenaltyBox {
             drop(stream);
             return;
         }
-        let mut held = match self.held.lock() {
-            Ok(h) => h,
-            Err(e) => e.into_inner(),
-        };
-        if held.len() < self.max_held {
-            held.push((stream, std::time::Instant::now() + self.hold_duration));
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.len() < self.max_held {
+            guard
+                .entries
+                .push((stream, std::time::Instant::now() + self.hold_duration));
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for PenaltyBox {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stopped = true;
+        cvar.notify_all();
+        drop(guard);
+        if let Some(handle) = self.janitor.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -27188,7 +27256,7 @@ mod tests {
             .unwrap();
         pbox.hold(server);
         assert!(
-            pbox.held.lock().unwrap().is_empty(),
+            pbox.state.0.lock().unwrap().entries.is_empty(),
             "failed janitor spawn must never retain sockets in the penalty box"
         );
         let mut buf = [0u8; 1];
@@ -27196,6 +27264,66 @@ mod tests {
             client.read(&mut buf).unwrap(),
             0,
             "peer must observe immediate EOF when janitor is absent"
+        );
+    }
+
+    #[test]
+    fn penalty_box_parks_when_idle_wakes_on_expiry_and_shuts_down_cleanly() {
+        use std::io::Read as _;
+
+        let pbox = PenaltyBox::start(std::time::Duration::from_millis(60), 64);
+        assert!(pbox.active);
+
+        // Idle with zero held sockets: janitor must stay parked on its Condvar.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            pbox.state.0.lock().unwrap().wakeups,
+            0,
+            "empty PenaltyBox must not wake while idle"
+        );
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let held_at = std::time::Instant::now();
+        pbox.hold(server);
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            client.read(&mut buf).unwrap(),
+            0,
+            "held socket must close promptly when its hold expires"
+        );
+        assert!(
+            held_at.elapsed() >= std::time::Duration::from_millis(40)
+                && held_at.elapsed() < std::time::Duration::from_secs(1),
+            "unexpected hold expiry duration: {:?}",
+            held_at.elapsed()
+        );
+
+        // Wait briefly for janitor to finish sweeping and park again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !pbox.state.0.lock().unwrap().entries.is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(pbox.state.0.lock().unwrap().entries.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let wakeups_after_expiry = pbox.state.0.lock().unwrap().wakeups;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            pbox.state.0.lock().unwrap().wakeups,
+            wakeups_after_expiry,
+            "PenaltyBox janitor must re-park with zero wakeups once empty again"
+        );
+
+        // Drop must wake the parked janitor and join promptly without hanging.
+        let drop_start = std::time::Instant::now();
+        drop(pbox);
+        assert!(
+            drop_start.elapsed() < std::time::Duration::from_secs(1),
+            "PenaltyBox::drop must shut down cleanly"
         );
     }
 

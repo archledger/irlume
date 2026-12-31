@@ -58,10 +58,11 @@ mod waiter;
 mod credential_tests;
 
 use irlume_common::gkr_wire::{self, Op};
-use std::ffi::{CString, OsString};
+use irlume_common::helper_priv::{enter_user, harden_process, privileged, User};
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::AsFd as _;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -134,6 +135,12 @@ struct Args {
 }
 
 fn main() -> std::process::ExitCode {
+    // Harden before reading stdin so the credential never sits in dumpable
+    // memory or core files, even during argument/user validation.
+    if let Err(e) = harden_process() {
+        eprintln!("irlume-gkr-unlock: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
     // The session line's moment; delivery times are counted from here.
     let started = Instant::now();
     let args = match parse_args(std::env::args_os().skip(1)) {
@@ -255,9 +262,12 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
     // connecting peer's uid against its own, and root pathname work inside a
     // user-owned directory is the CVE-2018-10380 shape this codebase refuses
     // to repeat. In particular, checking whether `keyring` exists must happen
-    // only after `drop_privileges` and `harden`.
-    drop_privileges(&pw)?;
-    harden()?;
+    // only after `enter_user` and re-asserting `harden_process`.
+    enter_user(&pw)?;
+    // Re-assert non-dumpability after credential transition in case
+    // fs.suid_dumpable reset the dumpable flag during setuid/setgid.
+    harden_process()?;
+    set_waiter_process_name();
 
     // Refuse when there is no login keyring to unlock.
     //
@@ -285,41 +295,8 @@ fn prepare(user: &str, input_mode: InputMode) -> Result<Target, String> {
     })
 }
 
-/// Keep the token out of reach of other processes running as the user, for
-/// the up to two minutes the waiter may hold it: not dumpable (no ptrace and
-/// no `/proc/<pid>/mem` for the same uid, whatever `fs.suid_dumpable` says),
-/// no core file, and a name that says what it is.
-fn harden() -> Result<(), String> {
-    // SAFETY: PR_SET_DUMPABLE takes one scalar argument (padded to 4 variadic
-    // c_ulong args for prctl(2)) and changes only this process's attribute.
-    if unsafe {
-        libc::prctl(
-            libc::PR_SET_DUMPABLE,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-        )
-    } != 0
-    {
-        return Err(format!(
-            "prctl(PR_SET_DUMPABLE): {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let no_core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: setrlimit reads the struct it is given; lowering a limit
-    // needs no privilege.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
-        return Err(format!(
-            "setrlimit(RLIMIT_CORE): {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // The thread name is cosmetic (`ps`, `pgrep`), so a failure is ignored.
+/// Label the detached waiter thread (`ps`, `pgrep`). Cosmetic, so failure is ignored.
+fn set_waiter_process_name() {
     // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes;
     // the remaining variadic prctl(2) arguments are zeroed c_ulong values.
     unsafe {
@@ -331,7 +308,6 @@ fn harden() -> Result<(), String> {
             0 as libc::c_ulong,
         )
     };
-    Ok(())
 }
 
 /// Where the waiter's log lines go.
@@ -753,110 +729,6 @@ fn login_keyring_path(pw: &User) -> Result<PathBuf, String> {
     Ok(home.join(".local/share/keyrings/login.keyring"))
 }
 
-#[repr(C)]
-struct CapHeader {
-    version: u32,
-    pid: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CapData {
-    effective: u32,
-    permitted: u32,
-    inheritable: u32,
-}
-
-#[derive(Clone, Copy)]
-struct ProcessPrivilege {
-    uids: [libc::uid_t; 3],
-    gids: [libc::gid_t; 3],
-    at_secure: libc::c_ulong,
-    cap_eff: u64,
-    cap_prm: u64,
-    cap_amb: u64,
-}
-
-fn is_privileged_state(state: &ProcessPrivilege) -> bool {
-    state.uids.contains(&0)
-        || state.uids[0] != state.uids[1]
-        || state.uids[0] != state.uids[2]
-        || state.gids.contains(&0)
-        || state.gids[0] != state.gids[1]
-        || state.gids[0] != state.gids[2]
-        || state.at_secure != 0
-        || state.cap_eff != 0
-        || state.cap_prm != 0
-        || state.cap_amb != 0
-}
-
-fn current_process_privilege() -> Option<ProcessPrivilege> {
-    let mut uids = [0 as libc::uid_t; 3];
-    let mut gids = [0 as libc::gid_t; 3];
-    // SAFETY: `uids` points to three valid writable uid_t slots for getresuid.
-    if unsafe { libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]) } != 0 {
-        return None;
-    }
-    // SAFETY: `gids` points to three valid writable gid_t slots for getresgid.
-    if unsafe { libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]) } != 0 {
-        return None;
-    }
-    // SAFETY: getauxval takes a scalar auxv key and returns 0 when absent.
-    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) };
-
-    let mut header = CapHeader {
-        version: 0x2008_0522,
-        pid: 0,
-    };
-    let mut data = [CapData {
-        effective: 0,
-        permitted: 0,
-        inheritable: 0,
-    }; 2];
-    // SAFETY: `header` uses _LINUX_CAPABILITY_VERSION_3 and `data` has 2
-    // CapData elements as required by capget(2).
-    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let cap_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
-    let cap_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
-
-    let mut cap_amb = 0u64;
-    for capability in 0..64u64 {
-        // SAFETY: PR_CAP_AMBIENT_IS_SET reads only this process's ambient set
-        // for a scalar capability number.
-        let held = unsafe {
-            libc::prctl(
-                libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
-                capability as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            )
-        };
-        if held > 0 {
-            cap_amb |= 1u64 << capability;
-        } else if held < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
-            return None;
-        }
-    }
-
-    Some(ProcessPrivilege {
-        uids,
-        gids,
-        at_secure,
-        cap_eff,
-        cap_prm,
-        cap_amb,
-    })
-}
-
-/// Whether this process holds privilege that the environment must not steer.
-/// Fails closed if credentials or capabilities cannot be inspected.
-fn privileged() -> bool {
-    current_process_privilege().is_none_or(|state| is_privileged_state(&state))
-}
-
 /// Where the target user's control socket lives.
 ///
 /// Derived from the uid, NOT from `XDG_RUNTIME_DIR`. When this runs from the
@@ -911,93 +783,8 @@ fn runtime_dir_choice(
     }
 }
 
-/// Become the target user, permanently. Same order and same paranoia as
-/// `irlume-kwallet-init`: groups and gid before uid, then verify the drop
-/// took, because a drop that silently failed would leave the control-socket
-/// connection coming from root and everything below running with privilege it
-/// must not have.
-fn drop_privileges(pw: &User) -> Result<(), String> {
-    // Already the target user (the test harness, and any future caller that
-    // runs in-session): there is nothing to drop, and `initgroups` would fail
-    // with EPERM for an unprivileged process. Verified below either way, so
-    // this cannot skip a drop that was actually needed.
-    // SAFETY: getuid, geteuid, getgid and getegid take no arguments, read
-    // only the calling process's own credentials, and are specified as
-    // always succeeding, so none has a precondition for the caller to uphold.
-    let already = unsafe { libc::getuid() } == pw.uid
-        && unsafe { libc::geteuid() } == pw.uid
-        && unsafe { libc::getgid() } == pw.gid
-        && unsafe { libc::getegid() } == pw.gid;
-    if already {
-        return Ok(());
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    if unsafe { libc::initgroups(pw.name.as_ptr(), pw.gid) } != 0 {
-        return Err(format!("initgroups: {}", std::io::Error::last_os_error()));
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    if unsafe { libc::setgid(pw.gid) } != 0 {
-        return Err(format!("setgid: {}", std::io::Error::last_os_error()));
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    if unsafe { libc::setuid(pw.uid) } != 0 {
-        return Err(format!("setuid: {}", std::io::Error::last_os_error()));
-    }
-    // SAFETY: getuid, geteuid, getgid and getegid take no arguments, read
-    // only the calling process's own credentials, and are specified as
-    // always succeeding, so none has a precondition for the caller to uphold.
-    if unsafe { libc::getuid() } != pw.uid
-        // SAFETY: takes no arguments, reads only this process's own
-        // credentials, and is specified as always succeeding.
-        || unsafe { libc::geteuid() } != pw.uid
-        // SAFETY: takes no arguments, reads only this process's own
-        // credentials, and is specified as always succeeding.
-        || unsafe { libc::getgid() } != pw.gid
-        // SAFETY: takes no arguments, reads only this process's own
-        // credentials, and is specified as always succeeding.
-        || unsafe { libc::getegid() } != pw.gid
-    {
-        return Err("privilege drop did not take effect".into());
-    }
-    Ok(())
-}
-
-struct User {
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    name: CString,
-    /// Home directory, read from NSS rather than `$HOME`: this may run as root
-    /// with the login stack's environment, where `$HOME` is not yet the user's.
-    home: std::ffi::OsString,
-}
-
 fn lookup_user(user: &str) -> Result<User, String> {
-    let cname = CString::new(user).map_err(|_| "username contains a NUL".to_string())?;
-    // SAFETY: getpwnam returns a pointer into a static buffer, read before any
-    // further libc call that could overwrite it.
-    let pw = unsafe { libc::getpwnam(cname.as_ptr()) };
-    if pw.is_null() {
-        return Err(format!("no such user: {user}"));
-    }
-    #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
-    if uid == 0 {
-        return Err("refusing to unlock a keyring for uid 0".to_string());
-    }
-    // SAFETY: same static buffer as above, still valid; copied out immediately.
-    let home = unsafe {
-        let d = (*pw).pw_dir;
-        if d.is_null() {
-            return Err(format!("no home directory for {user}"));
-        }
-        std::ffi::OsString::from_vec(std::ffi::CStr::from_ptr(d).to_bytes().to_vec())
-    };
-    Ok(User {
-        uid,
-        gid,
-        name: cname,
-        home,
-    })
+    irlume_common::helper_priv::lookup_user(user, "refusing to unlock a keyring for uid 0")
 }
 
 #[cfg(test)]
@@ -1460,6 +1247,7 @@ mod tests {
 
     #[test]
     fn privilege_detection_catches_saved_ids_at_secure_and_capabilities() {
+        use irlume_common::helper_priv::{is_privileged_state, ProcessPrivilege};
         let base = ProcessPrivilege {
             uids: [1000, 1000, 1000],
             gids: [1000, 1000, 1000],
@@ -1505,6 +1293,72 @@ mod tests {
         ];
         for case in cases {
             assert!(is_privileged_state(&case));
+        }
+    }
+
+    #[test]
+    fn enter_user_verifies_credentials_and_rejects_mismatched_target() {
+        use irlume_common::helper_priv::{
+            classify_enter_user, verify_credentials, EnterUserAction,
+        };
+        use std::ffi::{CStr, CString};
+
+        assert_eq!(
+            classify_enter_user(0, 1000, 1000, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
+        assert_eq!(
+            classify_enter_user(1000, 0, 1000, 1000, 1000, 1000),
+            EnterUserAction::Reject
+        );
+
+        // SAFETY: `getuid` takes no arguments and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        if uid != 0 {
+            // SAFETY: `libc::passwd` is a plain-old-data C struct initialized
+            // before `getpwuid_r` populates it.
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                // SAFETY: `pwd`, `result`, and `buf` are valid writable buffers
+                // for the duration of `getpwuid_r`.
+                let rc = unsafe {
+                    libc::getpwuid_r(
+                        uid,
+                        &mut pwd,
+                        buf.as_mut_ptr().cast::<libc::c_char>(),
+                        buf.len(),
+                        &mut result,
+                    )
+                };
+                if rc == libc::EINTR {
+                    continue;
+                }
+                if rc == libc::ERANGE {
+                    let next_len = buf.len() * 2;
+                    assert!(next_len <= 1024 * 1024, "getpwuid_r buffer exceeded 1 MiB");
+                    buf.resize(next_len, 0);
+                    continue;
+                }
+                assert_eq!(rc, 0, "getpwuid_r failed for current uid {uid}: rc={rc}");
+                assert!(!result.is_null(), "current uid {uid} must resolve in NSS");
+                break;
+            }
+            assert!(!pwd.pw_name.is_null(), "pw_name must not be null");
+            // SAFETY: `getpwuid_r` populated `pwd.pw_name` as a NUL-terminated
+            // string inside `buf`, which stays live across the copy.
+            let name = unsafe { CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned() };
+            let current = lookup_user(&name).expect("lookup current user");
+            enter_user(&current).expect("self mode must clear capabilities and verify credentials");
+            verify_credentials(&current).expect("current credentials must pass verification");
+            let wrong = User {
+                uid: current.uid.saturating_add(1),
+                gid: current.gid,
+                name: CString::new("other").unwrap(),
+                home: "/nonexistent".into(),
+            };
+            assert!(enter_user(&wrong).is_err());
         }
     }
 

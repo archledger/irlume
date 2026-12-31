@@ -46,6 +46,7 @@ pub(crate) mod replacement;
 pub mod storage;
 pub mod storage_key;
 pub mod template_key;
+#[cfg(feature = "ablation-research")]
 pub mod tier2_challenge;
 pub mod tpm;
 pub mod tpm_credential;

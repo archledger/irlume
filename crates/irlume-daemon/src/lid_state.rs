@@ -16,6 +16,8 @@
 //! or sender mismatch fails open safely to [`LidState::OpenOrUnknown`].
 
 use std::collections::VecDeque;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,7 +39,6 @@ const LID_CLOSED_PROPERTY: &str = "LidClosed";
 const QUERY_BUDGET: Duration = Duration::from_millis(200);
 const POLL_STEP: Duration = Duration::from_millis(10);
 const LID_CLOSE_DEBOUNCE: Duration = Duration::from_millis(500);
-const MONITOR_POLL_STEP: Duration = Duration::from_millis(200);
 const MONITOR_RECONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
 const LID_SYNC_RETRY_BACKOFF_MS: [u64; 5] = [250, 500, 1_000, 2_000, 5_000];
 const MONITOR_STABLE_RESET: Duration = Duration::from_secs(30);
@@ -73,9 +74,6 @@ fn ignore_lid_state() -> bool {
 }
 
 pub(crate) fn logind_monitor_enabled() -> bool {
-    if ignore_lid_state() {
-        return false;
-    }
     !matches!(std::env::var("IRLUME_LOGIND_MONITOR"), Ok(v) if v.trim() == "0")
 }
 
@@ -707,6 +705,8 @@ struct MonitorSnapshot {
     lid_synced: bool,
     debounce: LidDebounceState,
     shutdown: bool,
+    #[cfg(test)]
+    poll_wakeups: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -716,11 +716,82 @@ struct MonitorOptions {
     retry_backoff_ms: &'static [u64],
 }
 
+/// Wait on the D-Bus channel file descriptor and the shutdown wake socket via
+/// `poll(2)`. Blocks indefinitely (`timeout = None` -> `-1`) when no debounce
+/// or sync retry deadline is pending so an idle monitor produces zero timer
+/// wakeups. Returns `Ok(true)` when woken by shutdown, `Ok(false)` otherwise.
+fn poll_channel_or_wake(
+    channel: &Channel,
+    wake_read: &UnixStream,
+    timeout: Option<Duration>,
+) -> Result<bool, &'static str> {
+    let watch = channel.watch();
+    let mut dbus_events: libc::c_short = 0;
+    if watch.read {
+        dbus_events |= libc::POLLIN;
+    }
+    if watch.write {
+        dbus_events |= libc::POLLOUT;
+    }
+    let timeout_ms = match timeout {
+        None => -1,
+        Some(d) if d.is_zero() => 0,
+        Some(d) => i32::try_from(d.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(i32::MAX)
+            .max(1),
+    };
+    let mut fds = [
+        libc::pollfd {
+            fd: watch.fd,
+            events: dbus_events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `fds` is a valid 2-element `pollfd` array live for the call;
+    // `watch.fd` belongs to `channel` and `wake_read` is the monitor's open
+    // wake socket.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+    if ready < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err("system bus poll failed");
+    }
+    if ready == 0 {
+        return Ok(false);
+    }
+    if fds[1].revents != 0 {
+        use std::io::Read as _;
+        let mut drain = [0u8; 64];
+        let mut reader = wake_read;
+        loop {
+            match reader.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        return Ok(true);
+    }
+    if fds[0].revents != 0 && channel.read_write(Some(Duration::ZERO)).is_err() {
+        return Err("system bus read_write failed");
+    }
+    Ok(false)
+}
+
 /// Persistent `systemd-logind` D-Bus monitor tracking `LidClosed` (with
 /// asymmetric debounce) and `PrepareForSleep(false)` on a single background
 /// thread pinned to the fixed system bus socket.
 struct LogindMonitor {
     shared: Arc<(Mutex<MonitorSnapshot>, Condvar)>,
+    wake_write: Option<UnixStream>,
     #[cfg(test)]
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -747,12 +818,18 @@ impl LogindMonitor {
         on_resume: Arc<dyn Fn() + Send + Sync>,
         options: MonitorOptions,
     ) -> Result<Self, &'static str> {
+        let (wake_read, wake_write) =
+            UnixStream::pair().map_err(|_| "create logind monitor wake socket failed")?;
+        let _ = wake_read.set_nonblocking(true);
+        let _ = wake_write.set_nonblocking(true);
         let shared = Arc::new((
             Mutex::new(MonitorSnapshot {
                 bus_connected: false,
                 lid_synced: false,
                 debounce: LidDebounceState::with_debounce(options.close_debounce),
                 shutdown: false,
+                #[cfg(test)]
+                poll_wakeups: 0,
             }),
             Condvar::new(),
         ));
@@ -760,13 +837,14 @@ impl LogindMonitor {
         let handle = std::thread::Builder::new()
             .name("irlume-logind-mon".into())
             .spawn(move || {
-                Self::run_loop(&address, &worker_shared, &on_resume, options);
+                Self::run_loop(&address, &worker_shared, &on_resume, options, &wake_read);
             })
             .map_err(|_| "spawn logind monitor thread failed")?;
         #[cfg(not(test))]
         let _ = handle;
         Ok(Self {
             shared,
+            wake_write: Some(wake_write),
             #[cfg(test)]
             handle: Some(handle),
         })
@@ -827,10 +905,18 @@ impl LogindMonitor {
         shared: &(Mutex<MonitorSnapshot>, Condvar),
         on_resume: &Arc<dyn Fn() + Send + Sync>,
         options: MonitorOptions,
+        wake_read: &UnixStream,
     ) {
         let mut backoff_idx = 0usize;
         while !Self::is_shutdown(shared) {
-            match Self::run_session(address, shared, on_resume, options, &mut backoff_idx) {
+            match Self::run_session(
+                address,
+                shared,
+                on_resume,
+                options,
+                &mut backoff_idx,
+                wake_read,
+            ) {
                 Ok(()) => return,
                 Err(reason) => {
                     Self::mark_disconnected(shared);
@@ -857,10 +943,11 @@ impl LogindMonitor {
         on_resume: &Arc<dyn Fn() + Send + Sync>,
         options: MonitorOptions,
         backoff_idx: &mut usize,
+        wake_read: &UnixStream,
     ) -> Result<(), &'static str> {
         let connect_budget = Duration::from_secs(2);
         let setup_deadline = Instant::now() + connect_budget;
-        let channel = Channel::open_private(address).map_err(|_| "open system bus failed")?;
+        let mut channel = Channel::open_private(address).map_err(|_| "open system bus failed")?;
         let hello = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "Hello")
             .map_err(|_| "build Hello message failed")?;
         let _ = bus_call(&channel, hello, setup_deadline)?;
@@ -892,19 +979,21 @@ impl LogindMonitor {
         {
             Self::schedule_lid_sync_retry(&mut pending_sync, options.retry_backoff_ms, false);
         }
+        if !channel.is_connected() {
+            return Err("system bus disconnected");
+        }
+        channel.set_watch_enabled(true);
         let connected_since = Instant::now();
 
-        let base_poll =
-            MONITOR_POLL_STEP.min(options.close_debounce.max(Duration::from_millis(20)));
         loop {
             if Self::is_shutdown(shared) {
                 return Ok(());
             }
-            if !channel.is_connected() {
-                return Err("system bus disconnected");
-            }
             if *backoff_idx != 0 && connected_since.elapsed() >= MONITOR_STABLE_RESET {
                 *backoff_idx = 0;
+            }
+            if !channel.is_connected() {
+                return Err("system bus disconnected");
             }
 
             if let Some(pending) = pending_sync {
@@ -929,7 +1018,7 @@ impl LogindMonitor {
                 }
             }
 
-            let wait = {
+            let next_wait = {
                 let Ok(mut state) = shared.0.lock() else {
                     return Ok(());
                 };
@@ -941,18 +1030,35 @@ impl LogindMonitor {
                     .and_then(|d| d.checked_duration_since(now));
                 let retry_wait =
                     pending_sync.map(|p| p.next_attempt.saturating_duration_since(now));
-                let next_wait = match (debounce_wait, retry_wait) {
+                match (debounce_wait, retry_wait) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
-                };
-                next_wait.map_or(base_poll, |rem| {
-                    rem.min(base_poll).max(Duration::from_millis(5))
-                })
+                }
             };
 
-            if buffered_signals.is_empty() && channel.read_write(Some(wait)).is_err() {
-                return Err("system bus read_write failed");
+            if buffered_signals.is_empty() {
+                if let Some(msg) = channel.pop_message() {
+                    buffered_signals.push_back(msg);
+                }
+            }
+            if buffered_signals.is_empty() {
+                let shutdown_woken = match poll_channel_or_wake(&channel, wake_read, next_wait) {
+                    Ok(woken) => woken,
+                    Err(err) => {
+                        if *backoff_idx != 0 && connected_since.elapsed() >= MONITOR_STABLE_RESET {
+                            *backoff_idx = 0;
+                        }
+                        return Err(err);
+                    }
+                };
+                #[cfg(test)]
+                if let Ok(mut state) = shared.0.lock() {
+                    state.poll_wakeups += 1;
+                }
+                if shutdown_woken && Self::is_shutdown(shared) {
+                    return Ok(());
+                }
             }
 
             let mut processed = 0usize;
@@ -1112,14 +1218,18 @@ impl LogindMonitor {
     }
 }
 
-#[cfg(test)]
 impl Drop for LogindMonitor {
     fn drop(&mut self) {
+        use std::io::Write as _;
         let (lock, cvar) = &*self.shared;
         if let Ok(mut state) = lock.lock() {
             state.shutdown = true;
             cvar.notify_all();
         }
+        if let Some(mut wake) = self.wake_write.take() {
+            let _ = wake.write_all(&[1]);
+        }
+        #[cfg(test)]
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1129,8 +1239,10 @@ impl Drop for LogindMonitor {
 static MONITOR: OnceLock<LogindMonitor> = OnceLock::new();
 
 /// Start the process-wide persistent `systemd-logind` monitor once at daemon
-/// startup. Skips connecting to D-Bus entirely when `IRLUME_IGNORE_LID_STATE=1`
-/// or `IRLUME_LOGIND_MONITOR=0`.
+/// startup. Skips connecting to D-Bus only when `IRLUME_LOGIND_MONITOR=0`;
+/// `ignore_lid_state` is applied inside [`observe`] so `PrepareForSleep(false)`
+/// resume hooks and live toggling of `ignore_lid_state` keep working without a
+/// daemon restart.
 pub(crate) fn start_monitor(on_resume: Arc<dyn Fn() + Send + Sync>) {
     if !logind_monitor_enabled() {
         return;
@@ -1148,9 +1260,12 @@ pub(crate) fn start_monitor(on_resume: Arc<dyn Fn() + Send + Sync>) {
                             lid_synced: false,
                             debounce: LidDebounceState::new(),
                             shutdown: true,
+                            #[cfg(test)]
+                            poll_wakeups: 0,
                         }),
                         Condvar::new(),
                     )),
+                    wake_write: None,
                     #[cfg(test)]
                     handle: None,
                 }
@@ -1953,9 +2068,15 @@ mod tests {
         {
             let _a = EnvVarGuard::set("IRLUME_LOGIND_MONITOR", "1");
             let _b = EnvVarGuard::set("IRLUME_IGNORE_LID_STATE", "1");
+            let _forced = LidOverrideGuard::set(LidState::Closed);
             assert!(
-                !logind_monitor_enabled(),
-                "IRLUME_IGNORE_LID_STATE=1 must skip persistent D-Bus monitor"
+                logind_monitor_enabled(),
+                "IRLUME_IGNORE_LID_STATE=1 must keep the persistent logind monitor enabled for PrepareForSleep resume hooks"
+            );
+            assert_eq!(
+                observe(),
+                LidState::OpenOrUnknown,
+                "IRLUME_IGNORE_LID_STATE=1 must still force observe() to OpenOrUnknown"
             );
         }
         let _ = std::fs::remove_dir_all(&cfg_dir);
@@ -1978,7 +2099,10 @@ mod tests {
 
         std::fs::write(dir.join("settings.conf"), "ignore_lid_state=1\n").unwrap();
         assert_eq!(observe(), LidState::OpenOrUnknown);
-        assert!(!logind_monitor_enabled());
+        assert!(
+            logind_monitor_enabled(),
+            "ignore_lid_state=1 in settings.conf must keep LogindMonitor enabled for PrepareForSleep and live toggle-back"
+        );
 
         let _env_off = EnvVarGuard::set("IRLUME_IGNORE_LID_STATE", "0");
         assert_eq!(observe(), LidState::Closed);
@@ -2447,6 +2571,86 @@ mod tests {
             resumes.load(Ordering::SeqCst),
             1,
             "PrepareForSleep(false) must fire once the later owner is pinned"
+        );
+    }
+
+    #[test]
+    fn persistent_monitor_parks_when_idle_fires_resume_under_ignore_lid_state_and_shuts_down_cleanly(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _env = crate::tests::env_lock();
+        let _mon_env = EnvVarGuard::unset("IRLUME_LOGIND_MONITOR");
+        let _ign_env = EnvVarGuard::set("IRLUME_IGNORE_LID_STATE", "1");
+        assert!(
+            logind_monitor_enabled(),
+            "ignore_lid_state=1 must keep LogindMonitor enabled"
+        );
+
+        let (_bus, address) = bus();
+        let owner = dbus::blocking::Connection::new_address(&address).unwrap();
+        owner
+            .request_name(LOGIND_SERVICE, false, true, false)
+            .unwrap();
+        let owner_addr = address.clone();
+        let server = std::thread::spawn(move || {
+            answer_one_lid_get(&owner, true);
+            owner
+        });
+
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let resumes_cb = Arc::clone(&resumes);
+        let monitor = LogindMonitor::spawn_at(
+            owner_addr,
+            Arc::new(move || {
+                resumes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            Duration::from_millis(40),
+        )
+        .expect("spawn persistent monitor");
+        let owner = server.join().unwrap();
+
+        let sync_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < sync_deadline && monitor.observed_state() != Some(LidState::Closed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(monitor.observed_state(), Some(LidState::Closed));
+        assert_eq!(
+            observe(),
+            LidState::OpenOrUnknown,
+            "observe() must still honor ignore_lid_state=1"
+        );
+
+        // Once synced with no pending debounce or retry, poll(2) blocks indefinitely
+        // with zero idle wakeups across a 300 ms quiet window.
+        std::thread::sleep(Duration::from_millis(20));
+        let idle_wakeups_before = monitor.shared.0.lock().unwrap().poll_wakeups;
+        std::thread::sleep(Duration::from_millis(300));
+        let idle_wakeups_after = monitor.shared.0.lock().unwrap().poll_wakeups;
+        assert_eq!(
+            idle_wakeups_after, idle_wakeups_before,
+            "idle LogindMonitor must stay blocked in poll(-1) without 200 ms timer wakeups"
+        );
+
+        // PrepareForSleep(false) wakes the parked monitor immediately and runs on_resume.
+        let resume_sent = Instant::now();
+        emit_prepare_for_sleep(&owner, false);
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < resume_deadline && resumes.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(resumes.load(Ordering::SeqCst), 1);
+        assert!(
+            resume_sent.elapsed() < Duration::from_secs(1),
+            "PrepareForSleep(false) must wake parked monitor immediately"
+        );
+
+        // Dropping while parked must signal wake_write and join cleanly without hanging.
+        let drop_start = Instant::now();
+        drop(monitor);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "LogindMonitor::drop must wake poll(-1) and join promptly"
         );
     }
 }

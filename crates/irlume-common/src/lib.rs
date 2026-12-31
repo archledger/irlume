@@ -24,6 +24,7 @@ pub mod dbglog;
 pub mod diagnostics;
 pub mod event_log;
 pub mod gkr_wire;
+pub mod helper_priv;
 pub mod journal_out;
 pub mod live;
 pub mod live_camera;
@@ -438,6 +439,12 @@ pub fn restrict(path: &std::path::Path, mode: u32) -> std::result::Result<(), St
         .map_err(|e| format!("chmod {}: {e}", path.display()))
 }
 
+fn parent_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
 /// Remove `path` and make its absence durable.
 ///
 /// The counterpart to [`write_0600_atomic`] for a record whose whole meaning is
@@ -452,7 +459,7 @@ pub fn remove_durable(path: &std::path::Path) -> std::result::Result<(), String>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("remove {}: {e}", path.display())),
     }
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = parent_dir(path);
     fsync_dir(dir)
 }
 
@@ -616,7 +623,7 @@ pub fn write_atomic_reporting_if(
     {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt;
-        let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let dir = parent_dir(path);
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -5564,6 +5571,55 @@ mod tests {
         // Idempotent: a caller resuming after a crash must not fail here.
         assert_eq!(super::remove_durable(&path), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_relative_filename_writes_and_removes_durably() {
+        const ENV_KEY: &str = "IRLUME_TEST_BARE_RELATIVE_IO";
+        if std::env::var_os(ENV_KEY).is_some() {
+            let bare = std::path::Path::new("bare-relative.conf");
+            assert_eq!(bare.parent(), Some(std::path::Path::new("")));
+            let outcome = super::write_atomic_reporting_if(bare, b"payload", 0o600, || Ok(()))
+                .expect("write bare relative filename");
+            assert!(
+                matches!(outcome, super::AtomicWrite::Durable),
+                "bare relative write must fsync current directory and report Durable, got {outcome:?}"
+            );
+            assert_eq!(std::fs::read(bare).expect("read bare file"), b"payload");
+            assert_eq!(super::remove_durable(bare), Ok(()));
+            assert!(!bare.exists());
+            assert_eq!(super::remove_durable(bare), Ok(()));
+            println!("bare-relative-io-passed");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("irlume-bare-relative-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp cwd");
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(&exe)
+            .current_dir(&dir)
+            .args([
+                "tests::bare_relative_filename_writes_and_removes_durably",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn child test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "bare relative child failed; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("bare-relative-io-passed"),
+            "bare relative child did not execute"
+        );
     }
 
     // --- cross-version wire compatibility for typed operation errors --------

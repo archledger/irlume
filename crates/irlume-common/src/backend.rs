@@ -416,8 +416,10 @@ impl Shipped {
 }
 
 /// Largest pacman `files` list read for one package.
+#[cfg(feature = "pacman-mtree")]
 const MAX_PACMAN_FILES: u64 = 32 << 20;
 /// Largest decompressed pacman `mtree` read for one package.
+#[cfg(feature = "pacman-mtree")]
 const MAX_PACMAN_MTREE: u64 = 64 << 20;
 /// Largest dpkg reply read.
 const MAX_DPKG_REPLY: usize = 32 << 20;
@@ -437,6 +439,7 @@ const MAX_DPKG_REPLY: usize = 32 << 20;
 /// whose mtree, entry for the file or digest is missing or malformed: the
 /// record is not there to compare with. `Ok(None)` when no package owns the
 /// path.
+#[cfg(feature = "pacman-mtree")]
 pub fn pacman_shipped(db_dir: &Path, path: &Path) -> io::Result<Option<Shipped>> {
     pacman_shipped_with(db_dir, path, &|file| {
         crate::backend_receipt::trusted_open(file)
@@ -448,6 +451,7 @@ pub fn pacman_shipped(db_dir: &Path, path: &Path) -> io::Result<Option<Shipped>>
 ///
 /// # Errors
 /// As [`pacman_shipped`].
+#[cfg(feature = "pacman-mtree")]
 pub fn pacman_shipped_with(
     db_dir: &Path,
     path: &Path,
@@ -524,6 +528,7 @@ pub fn pacman_shipped_with(
 
 /// The paths a pacman `files` list names under `%FILES%`, without their
 /// leading `/`, as pacman writes them.
+#[cfg(feature = "pacman-mtree")]
 fn pacman_files_list(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut section = false;
     text.split(|byte| *byte == b'\n').filter(move |line| {
@@ -539,6 +544,7 @@ fn pacman_files_list(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// the one line whose first field, with libarchive's `\ooo` escapes
 /// decoded, is `./<relative>`. `None` when there is no such line, more than
 /// one, or no well-formed digest on it.
+#[cfg(feature = "pacman-mtree")]
 fn mtree_sha256(text: &[u8], relative: &str) -> Option<[u8; 32]> {
     let wanted = format!("./{relative}");
     let mut found = None;
@@ -562,6 +568,7 @@ fn mtree_sha256(text: &[u8], relative: &str) -> Option<[u8; 32]> {
 }
 
 /// A libarchive mtree name with its `\ooo` octal escapes decoded.
+#[cfg(feature = "pacman-mtree")]
 fn mtree_unescape(name: &str) -> Option<String> {
     let bytes = name.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -4488,6 +4495,7 @@ mod tests {
 
     /// A pacman database with one package owning `owned`, its mtree written
     /// as makepkg writes it: gzip, a `/set` line, then one line per entry.
+    #[cfg(feature = "pacman-mtree")]
     fn pacman_db(dir: &Path, owned: &str, mtree_line: &str) {
         use std::io::Write as _;
         let package = dir.join("local/pambase-20260616-1");
@@ -4513,10 +4521,12 @@ mod tests {
         fs::write(package.join("mtree"), gz.finish().unwrap()).unwrap();
     }
 
+    #[cfg(feature = "pacman-mtree")]
     fn plain(path: &Path) -> io::Result<File> {
         File::open(path)
     }
 
+    #[cfg(feature = "pacman-mtree")]
     #[test]
     fn pacman_records_come_from_the_owners_mtree() {
         let fixture = Fixture::new();

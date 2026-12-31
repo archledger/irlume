@@ -78,3 +78,62 @@ fn unknown_flags_are_usage_errors() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option"));
 }
+
+#[test]
+fn hardens_process_before_reading_secret_from_stdin() {
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_irlume-gkr-unlock"))
+        .args(["--password", NO_SUCH_USER])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let limits_path = format!("/proc/{pid}/limits");
+    let mem_path = format!("/proc/{pid}/mem");
+
+    // Wait until the helper has entered `main()`, run `harden_process()`, and
+    // blocked waiting for stdin (before any secret byte has been written).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut core_zero = false;
+    while Instant::now() < deadline {
+        if let Ok(limits) = std::fs::read_to_string(&limits_path) {
+            if limits.lines().any(|line| {
+                let Some(rest) = line.strip_prefix("Max core file size") else {
+                    return false;
+                };
+                let mut cols = rest.split_whitespace();
+                cols.next() == Some("0") && cols.next() == Some("0")
+            }) {
+                core_zero = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        core_zero,
+        "RLIMIT_CORE must be lowered to 0 before stdin secret is read"
+    );
+
+    // SAFETY: `geteuid` takes no arguments and always succeeds.
+    if unsafe { libc::geteuid() } != 0 {
+        // With PR_SET_DUMPABLE=0, a same-uid unprivileged parent cannot open
+        // /proc/<pid>/mem (kernel enforces dumpability check before returning).
+        let mem_err = std::fs::File::open(&mem_path)
+            .expect_err("PR_SET_DUMPABLE=0 must deny same-uid /proc/<pid>/mem before stdin");
+        assert_eq!(mem_err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"synthetic-pre-harden-check")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no such user"));
+}

@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Process hardening, privilege inspection, and permanent privilege-drop
+//! helpers shared by root-to-user login helpers (`irlume-kwallet-init`,
+//! `irlume-gkr-unlock`).
+
+use std::ffi::{CString, OsString};
+use std::os::unix::ffi::OsStringExt as _;
+
+/// Target account record resolved from NSS before dropping privileges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// Target numeric user ID (never 0 when constructed via [`lookup_user`]).
+    pub uid: libc::uid_t,
+    /// Target primary group ID.
+    pub gid: libc::gid_t,
+    /// NUL-terminated account name for `initgroups` / `getgrouplist` / `envp`.
+    pub name: CString,
+    /// Absolute home directory path from NSS, not from `$HOME`.
+    pub home: OsString,
+}
+
+/// Decision for transitioning process credentials to a target user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnterUserAction {
+    /// Running as root (`ruid == 0 && euid == 0`); drop groups, gid, and uid.
+    DropPrivileges,
+    /// Already running with exact target uid/euid/gid/egid.
+    AlreadyTarget,
+    /// Mixed or unexpected credentials; refuse to proceed.
+    Reject,
+}
+
+/// Classify whether the process must drop root privileges, is already running
+/// as the target user, or holds mixed/wrong credentials that must be rejected.
+#[must_use]
+pub fn classify_enter_user(
+    ruid: libc::uid_t,
+    euid: libc::uid_t,
+    rgid: libc::gid_t,
+    egid: libc::gid_t,
+    target_uid: libc::uid_t,
+    target_gid: libc::gid_t,
+) -> EnterUserAction {
+    if ruid == 0 && euid == 0 {
+        EnterUserAction::DropPrivileges
+    } else if ruid == target_uid && euid == target_uid && rgid == target_gid && egid == target_gid {
+        EnterUserAction::AlreadyTarget
+    } else {
+        EnterUserAction::Reject
+    }
+}
+
+/// Keep secrets out of core dumps and out of reach of same-uid `ptrace` or
+/// `/proc/<pid>/mem` readers, whatever `fs.suid_dumpable` says.
+///
+/// Call this at the top of `main` before reading secrets from stdin, and again
+/// immediately after [`enter_user`] in case the credential transition resets
+/// the dumpable flag under `fs.suid_dumpable`.
+///
+/// # Errors
+/// Returns an error if `prctl(PR_SET_DUMPABLE)` or `setrlimit(RLIMIT_CORE)`
+/// fails.
+pub fn harden_process() -> Result<(), String> {
+    // Block ptrace and `/proc/<pid>/mem` first so any observer that later sees
+    // `RLIMIT_CORE == 0` is guaranteed to observe `PR_SET_DUMPABLE == 0` too.
+    // SAFETY: `PR_SET_DUMPABLE` takes one scalar argument (padded to 4 variadic
+    // `c_ulong` args for `prctl(2)`) and updates only this process's dumpable flag.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "prctl(PR_SET_DUMPABLE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `setrlimit` reads the initialized `rlimit` struct it is given;
+    // lowering `RLIMIT_CORE` to zero requires no privilege.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        return Err(format!(
+            "setrlimit(RLIMIT_CORE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a raw NSS home directory is non-empty and absolute (`/`).
+///
+/// # Errors
+/// Returns an error if `home` is empty or does not begin with `/`.
+pub fn validate_home_dir(home: &[u8], user: &str) -> Result<OsString, String> {
+    if home.is_empty() || home[0] != b'/' {
+        return Err(format!("invalid home directory for {user}"));
+    }
+    Ok(OsString::from_vec(home.to_vec()))
+}
+
+/// Resolve a non-root local user account via thread-safe NSS (`getpwnam_r`).
+///
+/// # Errors
+/// Returns an error if `user` contains a NUL byte, does not exist in NSS,
+/// resolves to uid 0 (returning `uid0_refusal`), or has a missing or relative
+/// home directory.
+pub fn lookup_user(user: &str, uid0_refusal: &str) -> Result<User, String> {
+    const INITIAL_BUF_LEN: usize = 4096;
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+    let cname = CString::new(user).map_err(|_| "username contains a NUL".to_string())?;
+    // SAFETY: `libc::passwd` is a C plain-old-data struct; all-zero bytes are
+    // a valid initial representation overwritten by `getpwnam_r`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; INITIAL_BUF_LEN];
+    loop {
+        // SAFETY: `cname` is NUL-terminated, `pwd` and `result` are valid
+        // writable out-parameters, and `buf` provides `buf.len()` writable
+        // bytes cast to `*mut libc::c_char` (same 1-byte layout/alignment).
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::EINTR {
+            continue;
+        }
+        if rc == libc::ERANGE {
+            let Some(next_len) = buf.len().checked_mul(2).filter(|&n| n <= MAX_BUF_LEN) else {
+                return Err(format!("no such user: {user}"));
+            };
+            buf.resize(next_len, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return Err(format!("no such user: {user}"));
+        }
+        break;
+    }
+    let dir = pwd.pw_dir;
+    if dir.is_null() {
+        return Err(format!("no home directory for {user}"));
+    }
+    // SAFETY: `getpwnam_r` returned 0 with non-null `result` pointing to `pwd`,
+    // and `dir` is a non-null NUL-terminated string inside `buf` which stays
+    // live until after `to_vec()`.
+    let home = unsafe { std::ffi::CStr::from_ptr(dir).to_bytes().to_vec() };
+    let uid = pwd.pw_uid;
+    let gid = pwd.pw_gid;
+    if uid == 0 {
+        return Err(uid0_refusal.to_string());
+    }
+    let home = validate_home_dir(&home, user)?;
+    Ok(User {
+        uid,
+        gid,
+        name: cname,
+        home,
+    })
+}
+
+/// Become the target user permanently, clear all Linux capability sets, and
+/// verify real/effective/saved/filesystem IDs, supplementary groups, and
+/// capabilities.
+///
+/// # Errors
+/// Returns an error if credentials are mixed or mismatched, dropping
+/// privileges fails, clearing capabilities fails, or post-drop verification
+/// detects any retained privilege or group mismatch.
+pub fn enter_user(pw: &User) -> Result<(), String> {
+    // SAFETY: `getuid`, `geteuid`, `getgid`, and `getegid` take no arguments,
+    // read only this process's own IDs, and always succeed.
+    let (ruid, euid, rgid, egid) = unsafe {
+        (
+            libc::getuid(),
+            libc::geteuid(),
+            libc::getgid(),
+            libc::getegid(),
+        )
+    };
+    match classify_enter_user(ruid, euid, rgid, egid, pw.uid, pw.gid) {
+        EnterUserAction::DropPrivileges => drop_privileges(pw)?,
+        EnterUserAction::AlreadyTarget => {}
+        EnterUserAction::Reject => return Err("mixed or wrong credentials".into()),
+    }
+    clear_capabilities()?;
+    verify_credentials(pw)
+}
+
+/// Become the target user permanently: supplementary groups and gid before uid.
+fn drop_privileges(pw: &User) -> Result<(), String> {
+    // SAFETY: `pw.name` is a valid NUL-terminated C string and `pw.gid` is a scalar gid.
+    if unsafe { libc::initgroups(pw.name.as_ptr(), pw.gid) } != 0 {
+        return Err(format!("initgroups: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `setgid` takes a scalar gid and mutates only this process's group IDs.
+    if unsafe { libc::setgid(pw.gid) } != 0 {
+        return Err(format!("setgid: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `setuid` takes a scalar uid and mutates only this process's user IDs.
+    if unsafe { libc::setuid(pw.uid) } != 0 {
+        return Err(format!("setuid: {}", std::io::Error::last_os_error()));
+    }
+    // Checked rather than assumed: a drop that silently did not take would leave
+    // every path below running as root.
+    // SAFETY: `getuid`, `geteuid`, `getgid`, and `getegid` take no arguments,
+    // read only this process's own credentials, and always succeed.
+    let (ruid, euid, rgid, egid) = unsafe {
+        (
+            libc::getuid(),
+            libc::geteuid(),
+            libc::getgid(),
+            libc::getegid(),
+        )
+    };
+    if ruid != pw.uid || euid != pw.uid || rgid != pw.gid || egid != pw.gid {
+        return Err("privilege drop did not take effect".into());
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// Clear effective, permitted, inheritable, and ambient Linux capability sets
+/// for the current thread/process.
+///
+/// # Errors
+/// Returns an error if `capset(2)` or `prctl(PR_CAP_AMBIENT_CLEAR_ALL)` fails.
+pub fn clear_capabilities() -> Result<(), String> {
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` uses `_LINUX_CAPABILITY_VERSION_3` (`pid == 0` targets
+    // the calling thread) and `data` has 2 initialized `CapData` elements as
+    // required by `capset(2)`.
+    let capset_rc = unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) };
+    // SAFETY: `PR_CAP_AMBIENT_CLEAR_ALL` takes only zeroed scalar arguments
+    // and clears this process's ambient capability set.
+    let ambient_rc = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if capset_rc != 0 || ambient_rc != 0 {
+        return Err("could not clear capabilities".into());
+    }
+    Ok(())
+}
+
+/// Verify that real, effective, saved, and filesystem UIDs/GIDs, supplementary
+/// groups, and all Linux capability sets match `pw` with zero retained
+/// privileges.
+///
+/// # Errors
+/// Returns an error if any credential query fails, any UID/GID/fsuid/fsgid
+/// differs from `pw`, supplementary groups differ from NSS, or any effective,
+/// permitted, inheritable, or ambient capability remains set.
+pub fn verify_credentials(pw: &User) -> Result<(), String> {
+    let mut uids = [0 as libc::uid_t; 3];
+    let mut gids = [0 as libc::gid_t; 3];
+    // SAFETY: `uids` points to three writable `uid_t` slots for `getresuid`.
+    let ruid_rc = unsafe { libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]) };
+    // SAFETY: `gids` points to three writable `gid_t` slots for `getresgid`.
+    let rgid_rc = unsafe { libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]) };
+    if ruid_rc != 0 || rgid_rc != 0 || uids != [pw.uid; 3] || gids != [pw.gid; 3] {
+        return Err("saved credentials retained".into());
+    }
+    // SAFETY: Passing `uid_t::MAX` / `gid_t::MAX` (-1) queries the current
+    // filesystem UID/GID without modifying it.
+    let fsuid = unsafe { libc::setfsuid(libc::uid_t::MAX) };
+    // SAFETY: Passing `gid_t::MAX` (-1) queries the current fsgid without modifying it.
+    let fsgid = unsafe { libc::setfsgid(libc::gid_t::MAX) };
+    if fsuid as libc::uid_t != pw.uid || fsgid as libc::gid_t != pw.gid {
+        return Err("filesystem credentials differ".into());
+    }
+    verify_groups(pw)?;
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` uses `_LINUX_CAPABILITY_VERSION_3` and `data` provides
+    // two writable `CapData` structs as required by `capget(2)`.
+    let capget_rc = unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) };
+    if capget_rc != 0
+        || data
+            .iter()
+            .any(|x| x.effective != 0 || x.permitted != 0 || x.inheritable != 0)
+    {
+        return Err("capabilities retained".into());
+    }
+    for capability in 0..64u64 {
+        // SAFETY: `PR_CAP_AMBIENT_IS_SET` inspects only this process's ambient
+        // capability set for a scalar capability number.
+        let held = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                capability as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if held > 0 {
+            return Err("ambient capability retained".into());
+        } else if held < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            return Err("could not inspect ambient capabilities".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_groups(pw: &User) -> Result<(), String> {
+    let mut count = 0;
+    // SAFETY: `pw.name` is NUL-terminated; zero capacity asks for the group
+    // count without writing through the null pointer.
+    unsafe { libc::getgrouplist(pw.name.as_ptr(), pw.gid, std::ptr::null_mut(), &mut count) };
+    if count <= 0 {
+        return Err("account groups unavailable".into());
+    }
+    let mut expected = vec![0; count as usize];
+    // SAFETY: `expected` has room for `count` gids and remains live throughout the call.
+    if unsafe { libc::getgrouplist(pw.name.as_ptr(), pw.gid, expected.as_mut_ptr(), &mut count) }
+        < 0
+    {
+        return Err("account groups changed".into());
+    }
+    expected.truncate(count as usize);
+    // SAFETY: a zero size queries the count and does not write through the null pointer.
+    let actual_count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if actual_count < 0 {
+        return Err("process groups unavailable".into());
+    }
+    let mut actual = vec![0; actual_count as usize];
+    // SAFETY: `actual` has room for `actual_count` gids and stays live throughout the call.
+    let n = unsafe { libc::getgroups(actual_count, actual.as_mut_ptr()) };
+    if n < 0 {
+        return Err("process groups unavailable".into());
+    }
+    actual.truncate(n as usize);
+    expected.sort_unstable();
+    expected.dedup();
+    actual.sort_unstable();
+    actual.dedup();
+    if actual != expected {
+        return Err("supplementary groups differ".into());
+    }
+    Ok(())
+}
+
+/// Snapshot of credentials and Linux capability masks used to decide whether a
+/// process is privileged (and must therefore ignore environment overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessPrivilege {
+    /// Real, effective, and saved UIDs (`getresuid`).
+    pub uids: [libc::uid_t; 3],
+    /// Real, effective, and saved GIDs (`getresgid`).
+    pub gids: [libc::gid_t; 3],
+    /// `getauxval(AT_SECURE)` value.
+    pub at_secure: libc::c_ulong,
+    /// Effective Linux capability bitmask.
+    pub cap_eff: u64,
+    /// Permitted Linux capability bitmask.
+    pub cap_prm: u64,
+    /// Ambient Linux capability bitmask.
+    pub cap_amb: u64,
+}
+
+/// Pure classifier for [`ProcessPrivilege`]: returns `true` if any UID/GID is
+/// 0 or mismatched across real/effective/saved, if `AT_SECURE` is nonzero, or
+/// if any effective, permitted, or ambient capability is present.
+#[must_use]
+pub fn is_privileged_state(state: &ProcessPrivilege) -> bool {
+    state.uids.contains(&0)
+        || state.uids[0] != state.uids[1]
+        || state.uids[0] != state.uids[2]
+        || state.gids.contains(&0)
+        || state.gids[0] != state.gids[1]
+        || state.gids[0] != state.gids[2]
+        || state.at_secure != 0
+        || state.cap_eff != 0
+        || state.cap_prm != 0
+        || state.cap_amb != 0
+}
+
+/// Inspect the current process's real/effective/saved IDs, `AT_SECURE`, and
+/// effective/permitted/ambient capabilities. Returns `None` if any probe fails.
+#[must_use]
+pub fn current_process_privilege() -> Option<ProcessPrivilege> {
+    let mut uids = [0 as libc::uid_t; 3];
+    let mut gids = [0 as libc::gid_t; 3];
+    // SAFETY: `uids` points to three valid writable `uid_t` slots for `getresuid`.
+    if unsafe { libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: `gids` points to three valid writable `gid_t` slots for `getresgid`.
+    if unsafe { libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]) } != 0 {
+        return None;
+    }
+    // SAFETY: `getauxval` takes a scalar auxv key and returns 0 when absent.
+    let at_secure = unsafe { libc::getauxval(libc::AT_SECURE) };
+
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` uses `_LINUX_CAPABILITY_VERSION_3` and `data` has 2
+    // `CapData` elements as required by `capget(2)`.
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let cap_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
+    let cap_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
+
+    let mut cap_amb = 0u64;
+    for capability in 0..64u64 {
+        // SAFETY: `PR_CAP_AMBIENT_IS_SET` inspects only this process's ambient
+        // set for a scalar capability number.
+        let held = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                capability as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if held > 0 {
+            cap_amb |= 1u64 << capability;
+        } else if held < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            return None;
+        }
+    }
+
+    Some(ProcessPrivilege {
+        uids,
+        gids,
+        at_secure,
+        cap_eff,
+        cap_prm,
+        cap_amb,
+    })
+}
+
+/// Whether this process holds privilege that the environment must not steer.
+/// Fails closed (`true`) if credentials or capabilities cannot be inspected.
+#[must_use]
+pub fn privileged() -> bool {
+    current_process_privilege().is_none_or(|state| is_privileged_state(&state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_enter_user_covers_root_target_and_mixed_credentials() {
+        assert_eq!(
+            classify_enter_user(0, 0, 0, 0, 1000, 1000),
+            EnterUserAction::DropPrivileges
+        );
+        assert_eq!(
+            classify_enter_user(0, 0, 1000, 1000, 1000, 1000),
+            EnterUserAction::DropPrivileges
+        );
+        assert_eq!(
+            classify_enter_user(1000, 1000, 1000, 1000, 1000, 1000),
+            EnterUserAction::AlreadyTarget
+        );
+        for (ruid, euid, rgid, egid) in [
+            (0, 1000, 1000, 1000),
+            (1000, 0, 1000, 1000),
+            (1000, 1000, 0, 1000),
+            (1001, 1001, 1000, 1000),
+        ] {
+            assert_eq!(
+                classify_enter_user(ruid, euid, rgid, egid, 1000, 1000),
+                EnterUserAction::Reject
+            );
+        }
+    }
+
+    #[test]
+    fn privilege_detection_catches_saved_ids_at_secure_and_capabilities() {
+        let base = ProcessPrivilege {
+            uids: [1000, 1000, 1000],
+            gids: [1000, 1000, 1000],
+            at_secure: 0,
+            cap_eff: 0,
+            cap_prm: 0,
+            cap_amb: 0,
+        };
+        assert!(!is_privileged_state(&base));
+        for case in [
+            ProcessPrivilege {
+                uids: [0, 1000, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 0, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                uids: [1000, 1001, 1001],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1000, 0],
+                ..base
+            },
+            ProcessPrivilege {
+                gids: [1000, 1001, 1000],
+                ..base
+            },
+            ProcessPrivilege {
+                at_secure: 1,
+                ..base
+            },
+            ProcessPrivilege { cap_eff: 1, ..base },
+            ProcessPrivilege { cap_prm: 2, ..base },
+            ProcessPrivilege { cap_amb: 4, ..base },
+        ] {
+            assert!(is_privileged_state(&case));
+        }
+    }
+
+    #[test]
+    fn lookup_user_rejects_root_and_nul_and_validates_home_dir() {
+        assert!(lookup_user("bad\0name", "no root").is_err());
+        let err = lookup_user("root", "refusing uid 0").unwrap_err();
+        assert_eq!(err, "refusing uid 0");
+        assert!(validate_home_dir(b"", "alice").is_err());
+        assert!(validate_home_dir(b"relative/home", "alice").is_err());
+        assert_eq!(
+            validate_home_dir(b"/home/alice", "alice").unwrap(),
+            OsString::from("/home/alice")
+        );
+    }
+
+    #[test]
+    fn harden_process_disables_dumpable_and_core_dumps_in_child() {
+        const ENV_KEY: &str = "IRLUME_TEST_HELPER_PRIV_HARDEN";
+        if std::env::var_os(ENV_KEY).is_some() {
+            harden_process().expect("harden_process");
+            // SAFETY: `PR_GET_DUMPABLE` reads only this process's own flag.
+            let dumpable = unsafe {
+                libc::prctl(
+                    libc::PR_GET_DUMPABLE,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(dumpable, 0);
+            let mut limit = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            // SAFETY: `limit` is valid writable storage for `getrlimit`.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+            assert_eq!(limit.rlim_cur, 0);
+            assert_eq!(limit.rlim_max, 0);
+            println!("helper-priv-harden-passed");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "helper_priv::tests::harden_process_disables_dumpable_and_core_dumps_in_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("helper-priv-harden-passed"));
+    }
+}

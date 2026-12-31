@@ -743,70 +743,9 @@ fn spawn_retrying_etxtbsy(
     }
 }
 
-fn enqueue_background_reap(mut child: std::process::Child) {
-    use std::sync::{Arc, Condvar, Mutex};
-
-    #[derive(Default)]
-    struct Reaper {
-        pending: Mutex<Vec<std::process::Child>>,
-        wake: Condvar,
-    }
-
-    static REAPER: Mutex<Option<Arc<Reaper>>> = Mutex::new(None);
-    let reaper = {
-        let mut slot = REAPER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_ref() {
-            Some(Arc::clone(existing))
-        } else {
-            let candidate = Arc::new(Reaper::default());
-            let worker = Arc::clone(&candidate);
-            match std::thread::Builder::new()
-                .name("irlume-fprint-reaper".into())
-                .spawn(move || {
-                    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        while pending.is_empty() {
-                            pending = worker.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
-                        }
-                        // Retain only still-running children (`Ok(None)`). Both
-                        // reaped children (`Ok(Some(_))`) and unwaitable errors
-                        // (such as `ECHILD`) are dropped so the worker never spins.
-                        pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-                        if pending.is_empty() {
-                            continue;
-                        }
-                        pending = worker
-                            .wake
-                            .wait_timeout(pending, Duration::from_millis(10))
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
-                    }
-                }) {
-                Ok(_) => {
-                    *slot = Some(Arc::clone(&candidate));
-                    Some(candidate)
-                }
-                Err(_) => None,
-            }
-        }
-    };
-    if let Some(reaper) = reaper {
-        reaper
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(child);
-        reaper.wake.notify_one();
-    } else {
-        // Thread spawn failed transiently; do not cache a worker-less reaper,
-        // and attempt one final bounded non-blocking reap before returning.
-        let _ = child.try_wait();
-    }
-}
-
 /// Kill the direct child and reap it within a short bounded window, falling
-/// back to a shared non-blocking reaper thread if the kernel has not finished
-/// exiting it yet.
+/// back to the shared non-blocking reaper in `irlume-common` if the kernel has
+/// not finished exiting it yet.
 fn reap_after_kill(mut child: std::process::Child) {
     let _ = child.kill();
     let reap_deadline = std::time::Instant::now() + Duration::from_millis(100);
@@ -819,7 +758,7 @@ fn reap_after_kill(mut child: std::process::Child) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    enqueue_background_reap(child);
+    irlume_common::process::enqueue_reap(child);
 }
 
 const MAX_LIVE_FORWARD_QUEUE: usize = 64;

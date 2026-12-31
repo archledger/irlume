@@ -6,6 +6,13 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Reads pacman's gzip-compressed per-package mtree (CLI backend admission only).
+pacman-mtree = ["dep:flate2"]
+# Deferred Phase 4/5 ablation research modules (ADR-0052/0053).
+ablation-research = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -13,7 +20,7 @@ thiserror.workspace = true
 zeroize.workspace = true
 libc.workspace = true
 sha2.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

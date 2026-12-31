@@ -20,9 +20,10 @@
 //! and no emitter fired. The scan is the worker's background camera work: the
 //! arbiter refuses it while an authentication is pending, and an
 //! authentication arriving during it stops it before the next node. The
-//! publication is read in memory every [`POLL`]; nothing is opened while every
-//! camera has its roles. Authentication itself stays camera-free until its
-//! capture.
+//! classifier thread parks on the camera supervisor's inventory-change
+//! `Condvar` while every camera has its roles and wakes on inventory changes
+//! or scheduled retry/spacing deadlines; nothing is opened while every camera
+//! has its roles. Authentication itself stays camera-free until its capture.
 
 use irlume_auth::ConnectedPairs;
 use irlume_common::live_camera::CameraInventoryState;
@@ -197,22 +198,82 @@ impl RoleClassifier {
         }
         exhausted
     }
+
+    /// Time until the next scheduled classification attempt, or `None` when no
+    /// timer is pending (idle, non-Current inventory, or all unclassified
+    /// cameras exhausted [`MAX_TRIES`]) and the worker should park until the
+    /// camera inventory changes.
+    pub(crate) fn next_wake(
+        &self,
+        view: &ConnectedPairs,
+        now: Instant,
+        scan_deferred: bool,
+    ) -> Option<Duration> {
+        if view.state != CameraInventoryState::Current || view.unclassified.is_empty() {
+            return None;
+        }
+        if scan_deferred {
+            return Some(POLL);
+        }
+        let mut earliest: Option<Instant> = None;
+        for camera in &view.unclassified {
+            let key = (camera.instance_id.clone(), camera.generation);
+            let retry_at = match self.tries.get(&key) {
+                None => now,
+                Some((made, last)) => match RETRY_AFTER.get(made - 1) {
+                    Some(wait) => *last + *wait,
+                    None => continue,
+                },
+            };
+            let run_at = match self.runs.get(&camera.topology) {
+                None => now,
+                Some(run) => {
+                    let gap = SCAN_GAP[run.scans.min(SCAN_GAP.len()) - 1];
+                    (run.scanned + gap).min(run.scanned + RUN_ENDS_AFTER)
+                }
+            };
+            let mut ready_at = retry_at.max(run_at);
+            if let Some(run) = self.runs.get(&camera.topology) {
+                // Keep active runs alive across waits >= SCAN_HELD (30 s): wake
+                // at half the hold window so `due()` refreshes `run.unclassified`
+                // before `SCAN_HELD` evicts the run and resets spacing back to 2 s.
+                if ready_at >= run.unclassified + SCAN_HELD {
+                    ready_at = run.unclassified + SCAN_HELD / 2;
+                }
+            }
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(ready_at),
+                None => ready_at,
+            });
+        }
+        earliest.map(|at| {
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(10))
+        })
+    }
 }
 
-/// One poll at `now`: when a camera is due a try and `permitted` (read only
-/// then) allows it, `scan` classifies the capture nodes of exactly the due
-/// cameras; it answers whether the scan ran to the end. A scan refused or
-/// stopped for an authentication is not a try. Returns the cameras tried.
-pub(crate) fn tick(
+/// One pass at `now`: returns the cameras tried, the inventory sequence read
+/// before the decisive view, and the optional timer until the next due retry
+/// (`None` means park until the camera inventory changes).
+pub(crate) fn tick_with_wait(
     classifier: &mut RoleClassifier,
     permitted: &dyn Fn() -> bool,
     scan: &dyn Fn(Vec<String>) -> bool,
     now: Instant,
-) -> Vec<CameraKey> {
+) -> (Vec<CameraKey>, u64, Option<Duration>) {
+    let seq = irlume_auth::inventory_change_seq();
     let view = irlume_auth::connected_pairs();
     let due = classifier.due(&view, now);
-    if due.is_empty() || !permitted() {
-        return Vec::new();
+    if due.is_empty() {
+        let next_wait = classifier.next_wake(&view, now, false);
+        return (Vec::new(), seq, next_wait);
+    }
+    if !permitted() {
+        // Park with no timer while sensor policy forbids classification (0 Hz
+        // idle wakeups): policy re-evaluates on the next inventory event, which
+        // trades immediate pickup of a live policy toggle for zero idle polling.
+        return (Vec::new(), seq, None);
     }
     let cameras: Vec<_> = view
         .unclassified
@@ -230,7 +291,7 @@ pub(crate) fn tick(
     topologies.sort();
     topologies.dedup();
     if !scan(endpoints) {
-        return Vec::new();
+        return (Vec::new(), seq, Some(POLL));
     }
     // Backoff counts from the end of the scan: one slowed by busy nodes must
     // not use up its own wait. (`now` is later than the clock in tests.)
@@ -252,7 +313,9 @@ pub(crate) fn tick(
     }
     // A last try that classified the camera leaves nothing to warn about.
     let exhausted = classifier.tried(&due, now);
-    for (instance, _) in still_unclassified(exhausted, &irlume_auth::connected_pairs()) {
+    let after_seq = irlume_auth::inventory_change_seq();
+    let after = irlume_auth::connected_pairs();
+    for (instance, _) in still_unclassified(exhausted, &after) {
         irlume_common::jout_warn!(
             "irlumed: camera {} is still unclassified after {MAX_TRIES} tries; \
              face authentication cannot route to it until it is replugged \
@@ -260,7 +323,22 @@ pub(crate) fn tick(
             crate::journal_safe(&instance)
         );
     }
-    due
+    let next_wait = classifier.next_wake(&after, now, false);
+    (due, after_seq, next_wait)
+}
+
+/// One poll at `now`: when a camera is due a try and `permitted` (read only
+/// then) allows it, `scan` classifies the capture nodes of exactly the due
+/// cameras; it answers whether the scan ran to the end. A scan refused or
+/// stopped for an authentication is not a try. Returns the cameras tried.
+#[cfg(test)]
+pub(crate) fn tick(
+    classifier: &mut RoleClassifier,
+    permitted: &dyn Fn() -> bool,
+    scan: &dyn Fn(Vec<String>) -> bool,
+    now: Instant,
+) -> Vec<CameraKey> {
+    tick_with_wait(classifier, permitted, scan, now).0
 }
 
 /// The worker's scan of `endpoints`: true when it ran to the end, false when
@@ -322,11 +400,30 @@ pub(crate) fn scan_on_worker<T: Send + 'static>(
     }
 }
 
+/// Event-driven worker loop: parks on `wait(seen_seq, next_wait)` until an
+/// inventory change or scheduled retry deadline, returning when `wait` signals
+/// `false` (shutdown).
+fn run_worker_loop(
+    classifier: &mut RoleClassifier,
+    mut initial_seq: u64,
+    mut initial_wait: Option<Duration>,
+    permitted: &dyn Fn() -> bool,
+    scan: &dyn Fn(Vec<String>) -> bool,
+    mut wait: impl FnMut(u64, Option<Duration>) -> bool,
+) {
+    while wait(initial_seq, initial_wait) {
+        let (_, seq, next_wait) = tick_with_wait(classifier, permitted, scan, Instant::now());
+        initial_seq = seq;
+        initial_wait = next_wait;
+    }
+}
+
 /// Run a first pass and wait for it, then start the classifier thread, which
-/// hands its scans to `arbiter`'s camera worker. Called once the worker runs
-/// and before the daemon reports ready. `permitted` is read only when a camera is due a try: the face
-/// sensor policy decides, as for background requalification, so the IR-only
-/// policy's "no discovery" stays true.
+/// hands its scans to `arbiter`'s camera worker and parks on the camera
+/// supervisor's inventory-change `Condvar` while idle. Called once the worker
+/// runs and before the daemon reports ready. `permitted` is read only when a
+/// camera is due a try: the face sensor policy decides, as for background
+/// requalification, so the IR-only policy's "no discovery" stays true.
 pub(crate) fn spawn<T: Send + 'static>(
     arbiter: std::sync::Arc<crate::arbiter::Arbiter<T>>,
     permitted: fn() -> bool,
@@ -334,7 +431,7 @@ pub(crate) fn spawn<T: Send + 'static>(
     // The first pass at once, before the daemon reports ready, so the first
     // authentication finds the cameras already classified.
     let mut classifier = RoleClassifier::default();
-    {
+    let (_, initial_seq, initial_wait) = {
         let scan = |endpoints| {
             scan_on_worker(
                 &arbiter,
@@ -343,8 +440,8 @@ pub(crate) fn spawn<T: Send + 'static>(
                 irlume_auth::classify_endpoints,
             )
         };
-        tick(&mut classifier, &permitted, &scan, Instant::now());
-    }
+        tick_with_wait(&mut classifier, &permitted, &scan, Instant::now())
+    };
     let spawned = std::thread::Builder::new()
         .name("irlume-camera-roles".into())
         .spawn(move || {
@@ -356,10 +453,17 @@ pub(crate) fn spawn<T: Send + 'static>(
                     irlume_auth::classify_endpoints,
                 )
             };
-            loop {
-                std::thread::sleep(POLL);
-                tick(&mut classifier, &permitted, &scan, Instant::now());
-            }
+            run_worker_loop(
+                &mut classifier,
+                initial_seq,
+                initial_wait,
+                &permitted,
+                &scan,
+                |seq, timeout| {
+                    let _ = irlume_auth::wait_for_inventory_change(seq, timeout);
+                    true
+                },
+            );
         });
     if let Err(error) = spawned {
         irlume_common::jout_warn!(
@@ -1118,5 +1222,264 @@ mod tests {
         assert!(classifier.due(&only_b, now + POLL).is_empty());
         assert_eq!(classifier.tries.len(), 1);
         assert_eq!(classifier.due(&only_b, now + RETRY_AFTER[0]), [key("b", 1)]);
+    }
+
+    #[test]
+    fn next_wake_is_none_when_idle_non_current_or_exhausted_and_matches_backoff() {
+        let mut classifier = RoleClassifier::default();
+        let now = Instant::now();
+
+        // Classified / idle inventory -> indefinite park (None).
+        assert_eq!(
+            classifier.next_wake(&view(CameraInventoryState::Current, &[]), now, false),
+            None
+        );
+        // Non-Current inventory -> indefinite park (None).
+        assert_eq!(
+            classifier.next_wake(
+                &view(CameraInventoryState::Refreshing, &[("a", 1)]),
+                now,
+                false
+            ),
+            None
+        );
+        // Deferred scan (auth in flight) -> bounded retry at POLL.
+        let listed = view(CameraInventoryState::Current, &[("a", 1)]);
+        assert_eq!(classifier.next_wake(&listed, now, true), Some(POLL));
+
+        // After try #1, next_wake matches RETRY_AFTER[0] rather than polling at 2 s.
+        classifier.tried(&[key("a", 1)], now);
+        assert_eq!(
+            classifier.next_wake(&listed, now, false),
+            Some(RETRY_AFTER[0])
+        );
+
+        // Once MAX_TRIES is exhausted, next_wake returns None (park until replug).
+        for _ in 1..MAX_TRIES {
+            classifier.tried(&[key("a", 1)], now);
+        }
+        assert_eq!(classifier.next_wake(&listed, now, false), None);
+    }
+
+    #[test]
+    fn next_wake_refreshes_active_runs_before_scan_held_across_scan_gap_and_retry_backoff() {
+        // 1. Stepping `now += next_wake(...)` across all SCAN_GAP tiers
+        // (2s -> 2s -> 2s -> 10s -> 60s -> 300s -> 600s) must never evict the
+        // run at SCAN_HELD (30 s) and must reach the 600 s spacing cap.
+        let mut classifier = RoleClassifier::default();
+        let mut now = Instant::now();
+        let mut gen = 1u64;
+        let first_view = view(CameraInventoryState::Current, &[("a", gen)]);
+        let due = classifier.due(&first_view, now);
+        assert_eq!(due, [key("a", gen)]);
+        assert_eq!(classifier.scanned(&[topology("a")], now), 1);
+        classifier.tried(&due, now);
+
+        let mut scan_intervals = Vec::new();
+        let mut last_scan = now;
+        for expected_scans in 2..=(SCAN_GAP.len() + 1) {
+            gen += 1;
+            let current = view(CameraInventoryState::Current, &[("a", gen)]);
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                assert!(
+                    steps <= 100,
+                    "stuck waiting for scan {expected_scans} at {:?}",
+                    now.saturating_duration_since(last_scan)
+                );
+                let wait = classifier
+                    .next_wake(&current, now, false)
+                    .expect("unclassified camera with active spacing must schedule a wake");
+                assert!(
+                    wait < SCAN_HELD,
+                    "wake wait {wait:?} must stay strictly below SCAN_HELD ({SCAN_HELD:?}) to refresh run.unclassified"
+                );
+                now += wait;
+                let due = classifier.due(&current, now);
+                if !due.is_empty() {
+                    assert_eq!(due, [key("a", gen)]);
+                    scan_intervals.push(now.saturating_duration_since(last_scan));
+                    last_scan = now;
+                    let scans = classifier.scanned(&[topology("a")], now);
+                    assert_eq!(
+                        scans, expected_scans,
+                        "run must never be evicted and reset back to scan 1 across long gaps"
+                    );
+                    classifier.tried(&due, now);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            scan_intervals,
+            SCAN_GAP.to_vec(),
+            "elapsed scan intervals must match every SCAN_GAP step up to 600 s"
+        );
+
+        // 2. Stepping `now += next_wake(...)` across all RETRY_AFTER tiers
+        // (5s -> 30s -> 120s -> 600s) on a single stuck generation must keep
+        // the run intact across every retry and park (None) once exhausted.
+        let mut retry_classifier = RoleClassifier::default();
+        let mut now = Instant::now();
+        let stuck = view(CameraInventoryState::Current, &[("b", 1)]);
+        let due = retry_classifier.due(&stuck, now);
+        assert_eq!(due, [key("b", 1)]);
+        assert_eq!(retry_classifier.scanned(&[topology("b")], now), 1);
+        assert!(retry_classifier.tried(&due, now).is_empty());
+
+        let mut retry_intervals = Vec::new();
+        let mut last_try = now;
+        for expected_try in 2..=MAX_TRIES {
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                assert!(
+                    steps <= 100,
+                    "stuck waiting for retry {expected_try} at {:?}",
+                    now.saturating_duration_since(last_try)
+                );
+                let wait = retry_classifier
+                    .next_wake(&stuck, now, false)
+                    .expect("unexhausted retry must schedule a wake");
+                assert!(
+                    wait < SCAN_HELD,
+                    "retry wake wait {wait:?} must stay strictly below SCAN_HELD ({SCAN_HELD:?})"
+                );
+                now += wait;
+                let due = retry_classifier.due(&stuck, now);
+                if !due.is_empty() {
+                    assert_eq!(due, [key("b", 1)]);
+                    retry_intervals.push(now.saturating_duration_since(last_try));
+                    last_try = now;
+                    let scans = retry_classifier.scanned(&[topology("b")], now);
+                    assert_eq!(
+                        scans, expected_try,
+                        "run must survive 30s/120s/600s RETRY_AFTER waits without eviction"
+                    );
+                    let exhausted = retry_classifier.tried(&due, now);
+                    if expected_try == MAX_TRIES {
+                        assert_eq!(exhausted, [key("b", 1)]);
+                    } else {
+                        assert!(exhausted.is_empty());
+                    }
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            retry_intervals,
+            RETRY_AFTER.to_vec(),
+            "elapsed retry intervals must match every RETRY_AFTER tier"
+        );
+        assert_eq!(
+            retry_classifier.next_wake(&stuck, now, false),
+            None,
+            "exhausted generation must park indefinitely with zero idle wakeups"
+        );
+    }
+
+    #[test]
+    fn worker_loop_parks_on_condvar_wakes_on_event_and_shuts_down_cleanly() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct FakeNotifier {
+            state: Mutex<(u64, bool, usize)>,
+            cvar: Condvar,
+        }
+        impl FakeNotifier {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new((0, false, 0)),
+                    cvar: Condvar::new(),
+                }
+            }
+            fn wait(&self, seen_seq: u64, timeout: Option<Duration>) -> Option<u64> {
+                let mut guard = self.state.lock().unwrap();
+                guard.2 += 1;
+                let deadline = timeout.map(|d| Instant::now() + d);
+                while !guard.1 && guard.0 == seen_seq {
+                    match deadline {
+                        None => guard = self.cvar.wait(guard).unwrap(),
+                        Some(at) => {
+                            let Some(rem) = at.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, res) = self.cvar.wait_timeout(guard, rem).unwrap();
+                            guard = next;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                (!guard.1).then_some(guard.0)
+            }
+            fn notify_change(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 += 1;
+                self.cvar.notify_all();
+            }
+            fn shutdown(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.1 = true;
+                self.cvar.notify_all();
+            }
+        }
+
+        let notifier = Arc::new(FakeNotifier::new());
+        let worker_notifier = Arc::clone(&notifier);
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_ticks = Arc::clone(&ticks);
+        let handle = std::thread::spawn(move || {
+            let mut classifier = RoleClassifier::default();
+            let mut last_fake_seq = 0u64;
+            run_worker_loop(
+                &mut classifier,
+                0,
+                None,
+                &|| true,
+                &|_| true,
+                |_seq, timeout| {
+                    assert_eq!(timeout, None, "idle classifier must park with timeout=None");
+                    match worker_notifier.wait(last_fake_seq, timeout) {
+                        Some(next_seq) => {
+                            last_fake_seq = next_seq;
+                            worker_ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            true
+                        }
+                        None => false,
+                    }
+                },
+            );
+        });
+
+        // Wait until worker enters its first park, then verify zero wakeups across 120 ms idle.
+        let enter_deadline = Instant::now() + Duration::from_secs(1);
+        while notifier.state.lock().unwrap().2 == 0 && Instant::now() < enter_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(notifier.state.lock().unwrap().2, 1);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "idle worker must not wake while no inventory event occurs"
+        );
+
+        // Trigger an inventory change: worker wakes promptly and runs one pass.
+        notifier.notify_change();
+        let wake_deadline = Instant::now() + Duration::from_secs(1);
+        while ticks.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < wake_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Shutdown wakes the parked worker and joins promptly.
+        let stop_start = Instant::now();
+        notifier.shutdown();
+        handle.join().expect("role classifier thread joins cleanly");
+        assert!(stop_start.elapsed() < Duration::from_secs(1));
     }
 }

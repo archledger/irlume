@@ -2956,7 +2956,8 @@ fn passive_last_observed_line(snapshot: &SupportSnapshot) -> Option<String> {
         .then_some(event.operation_id)
     })?;
     let mut selected = None;
-    let mut fallback = None;
+    let mut any_fallback = None;
+    let mut active_fallback = None;
     let mut finished = None;
     for event in snapshot
         .events()
@@ -2966,10 +2967,17 @@ fn passive_last_observed_line(snapshot: &SupportSnapshot) -> Option<String> {
         match event.kind {
             ShareSafeEventKind::CaptureScheduleSelected { schedule, .. } => {
                 selected = Some(schedule);
+                // A subsequent schedule marker closes any prior fallback window
+                // (for example, standalone RGB self-heal recapture re-emitting
+                // Concurrent before later attempts).
+                active_fallback = None;
             }
             ShareSafeEventKind::CaptureFallback { reason } => {
-                if fallback.is_none() {
-                    fallback = Some(reason);
+                if any_fallback.is_none() {
+                    any_fallback = Some(reason);
+                }
+                if active_fallback.is_none() {
+                    active_fallback = Some(reason);
                 }
             }
             ShareSafeEventKind::OperationFinished { outcome } => {
@@ -2982,12 +2990,12 @@ fn passive_last_observed_line(snapshot: &SupportSnapshot) -> Option<String> {
     let selected = selected?;
     let selected_label = schedule_name(selected);
     let mut parts = vec![format!("{selected_label} selected")];
-    if let Some(reason) = fallback {
+    if let Some(reason) = active_fallback.or(any_fallback) {
         parts.push(format!("fallback {}", runtime_violation_name(reason)));
     }
     match finished {
         Some(CategoricalOutcome::Granted | CategoricalOutcome::Completed) => {
-            if fallback.is_some() {
+            if active_fallback.is_some() {
                 parts.push("sequential fallback completed".into());
             } else {
                 parts.push("operation completed".into());
@@ -4902,6 +4910,113 @@ mod tests {
         assert!(
             failed_text.contains("  completed route: unknown\n"),
             "{failed_text}"
+        );
+    }
+
+    #[test]
+    fn passive_last_observed_delimits_fallback_window_on_schedule_restoration() {
+        let op = irlume_common::diagnostics::OperationId::from_bytes([0x42; 16]);
+        let mk_snapshot = |kinds: Vec<ShareSafeEventKind>| {
+            let events = kinds
+                .into_iter()
+                .enumerate()
+                .map(|(idx, kind)| irlume_common::diagnostics::ShareSafeEvent {
+                    sequence: u64::try_from(idx + 1).unwrap(),
+                    age_ms: 1_000,
+                    operation_id: op,
+                    operation: OperationClass::Authentication,
+                    kind,
+                })
+                .collect();
+            SupportSnapshot::bounded(60_000, MAX_HISTORY_MS, None, Vec::new(), events, Vec::new())
+        };
+
+        // Concurrent -> Fallback -> Concurrent -> Granted (standalone RGB
+        // self-heal recapture closed the fallback window and returned to
+        // concurrent mode before completing): must NOT claim sequential
+        // fallback completed.
+        let restored = mk_snapshot(vec![
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::CaptureFallback {
+                reason: RuntimeViolationLabel::StreamRecovery,
+            },
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::OperationFinished {
+                outcome: CategoricalOutcome::Granted,
+            },
+        ]);
+        let restored_line = passive_last_observed_line(&restored).expect("observed line");
+        assert_eq!(
+            restored_line,
+            "concurrent selected; fallback stream_recovery; operation completed. Current connection unverified."
+        );
+        assert!(!restored_line.contains("sequential fallback completed"));
+
+        // Genuine sequential fallback completion: Concurrent -> Fallback -> Granted.
+        let fallback_done = mk_snapshot(vec![
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::CaptureFallback {
+                reason: RuntimeViolationLabel::PairArmFailure,
+            },
+            ShareSafeEventKind::OperationFinished {
+                outcome: CategoricalOutcome::Granted,
+            },
+        ]);
+        assert_eq!(
+            passive_last_observed_line(&fallback_done).expect("observed line"),
+            "concurrent selected; fallback pair_arm_failure; sequential fallback completed. Current connection unverified."
+        );
+
+        // Restored concurrent followed by a later active fallback before completion.
+        let second_fallback = mk_snapshot(vec![
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::CaptureFallback {
+                reason: RuntimeViolationLabel::StreamRecovery,
+            },
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::CaptureFallback {
+                reason: RuntimeViolationLabel::PairArmFailure,
+            },
+            ShareSafeEventKind::OperationFinished {
+                outcome: CategoricalOutcome::Granted,
+            },
+        ]);
+        assert_eq!(
+            passive_last_observed_line(&second_fallback).expect("observed line"),
+            "concurrent selected; fallback pair_arm_failure; sequential fallback completed. Current connection unverified."
+        );
+
+        // Failure after fallback keeps completed route unknown.
+        let failed = mk_snapshot(vec![
+            ShareSafeEventKind::CaptureScheduleSelected {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+            },
+            ShareSafeEventKind::CaptureFallback {
+                reason: RuntimeViolationLabel::PairArmFailure,
+            },
+            ShareSafeEventKind::OperationFinished {
+                outcome: CategoricalOutcome::Failed,
+            },
+        ]);
+        assert_eq!(
+            passive_last_observed_line(&failed).expect("observed line"),
+            "concurrent selected; fallback pair_arm_failure; operation failed (completed route unknown). Current connection unverified."
         );
     }
 

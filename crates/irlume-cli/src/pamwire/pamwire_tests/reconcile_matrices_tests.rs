@@ -2006,3 +2006,71 @@ fn the_wiring_recipe_wires_every_real_distro_dialect() {
         }
     }
 }
+
+/// R2-BACK-BUG-001: both reconcile marker-adoption paths (missing marker and
+/// incomplete marker) must use checked publication, report failure honestly
+/// instead of printing adoption success when publishing fails, and preserve
+/// existing marker bytes on failure.
+#[test]
+fn reconcile_marker_adoption_propagates_checked_write_failure_on_both_paths() {
+    use super::{adopt_wired_marker_with, WiredMarker};
+    let marker = WiredMarker {
+        login: true,
+        sudo: false,
+        polkit: false,
+        lock: true,
+        face_lock_intent: true,
+    };
+    let path = Path::new("/var/lib/irlume/pam-wired");
+
+    // 1. Missing-marker adoption path: failed write must return false, emit
+    //    a warning naming the path, and never claim adoption succeeded.
+    let (ok, msg) = adopt_wired_marker_with(
+        &marker,
+        path,
+        "[login] reconcile: adopted existing wiring into self-heal marker",
+        |_| Err("read-only filesystem".into()),
+    );
+    assert!(!ok, "failed marker write must return false");
+    assert!(
+        !msg.contains("adopted existing wiring"),
+        "must not print adoption confirmation on write failure: {msg}"
+    );
+    assert!(
+        msg.contains("warning: could not write the self-heal marker")
+            && msg.contains("read-only filesystem"),
+        "{msg}"
+    );
+
+    // 2. Incomplete-marker adoption path: failed write must return false and
+    //    never claim upgrade confirmation.
+    let (ok, msg) = adopt_wired_marker_with(
+        &marker,
+        path,
+        "[login] reconcile: upgraded incomplete self-heal marker",
+        |_| Err("permission denied".into()),
+    );
+    assert!(!ok, "failed incomplete-marker write must return false");
+    assert!(
+        !msg.contains("upgraded incomplete"),
+        "must not print upgrade confirmation on write failure: {msg}"
+    );
+    assert!(
+        msg.contains("warning: could not write the self-heal marker")
+            && msg.contains("permission denied"),
+        "{msg}"
+    );
+
+    // 3. Confirmed write on either path returns true and prints confirmation.
+    let (ok, msg) = adopt_wired_marker_with(
+        &marker,
+        path,
+        "[login] reconcile: adopted existing wiring into self-heal marker",
+        |_| Ok(()),
+    );
+    assert!(ok);
+    assert_eq!(
+        msg,
+        "[login] reconcile: adopted existing wiring into self-heal marker"
+    );
+}

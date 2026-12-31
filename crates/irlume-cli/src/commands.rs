@@ -284,7 +284,7 @@ fn nightly_update(origin: &InstallOrigin, check_only: bool) -> ExitCode {
 }
 
 /// How this irlume install got onto the system; decides the update channel.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOrigin {
     /// Fedora Copr repo, the recommended Fedora channel.
     Copr,
@@ -554,6 +554,256 @@ where
 /// [`detect_install_origin`] directly and refuse on query failure.
 pub fn install_origin() -> InstallOrigin {
     detect_install_origin().unwrap_or(InstallOrigin::Source)
+}
+
+/// Per-helper subprocess cap for bounded install-origin queries (R2-DIAG-BUG-009).
+pub(crate) const INSTALL_ORIGIN_HELPER_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+/// Confidence-preserving install-origin observation for diagnostic and support
+/// reporting paths (R2-DIAG-BUG-009). Keeps package-manager query failure or
+/// timeout distinct from a confirmed [`InstallOrigin::Source`] build without
+/// changing `uninstall`'s stricter [`detect_install_origin`] path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallOriginObservation {
+    /// Package ownership and any repo-origin query succeeded.
+    Confirmed(InstallOrigin),
+    /// Package ownership was confirmed, but the secondary repo-origin lookup
+    /// failed or timed out, leaving the local-package classification partial.
+    InstalledRepoUnverified(InstallOrigin),
+    /// Package ownership query failed, timed out, or could not run.
+    Unverified(String),
+}
+
+fn cmd_query_output_until(
+    prog: SystemCommand,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> Result<(Option<i32>, String, String), String> {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err(format!("timed out before running {}", prog.basename()));
+    }
+    let mut cmd =
+        system_command(prog).map_err(|e| format!("could not resolve {}: {e}", prog.basename()))?;
+    cmd.args(args).env("LC_ALL", "C").env_remove("LANGUAGE");
+    let step_deadline = deadline.min(now + INSTALL_ORIGIN_HELPER_TIMEOUT);
+    let out = irlume_common::process::output_until(&mut cmd, step_deadline)
+        .map_err(|e| format!("{} query failed ({}): {e}", prog.basename(), e.kind()))?;
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn cmd_stdout_until(
+    prog: SystemCommand,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> Result<String, String> {
+    let (code, stdout, stderr) = cmd_query_output_until(prog, args, deadline)?;
+    if code == Some(0) {
+        Ok(stdout)
+    } else {
+        let detail = stderr.trim();
+        Err(if detail.is_empty() {
+            format!("{} exited {:?}", prog.basename(), code)
+        } else {
+            format!("{} exited {:?}: {detail}", prog.basename(), code)
+        })
+    }
+}
+
+/// Bounded install-origin observation sharing a caller-supplied monotonic
+/// deadline (at most [`INSTALL_ORIGIN_HELPER_TIMEOUT`] per helper).
+pub(crate) fn observe_install_origin_until(
+    deadline: std::time::Instant,
+) -> InstallOriginObservation {
+    use irlume_common::platform::distro_family;
+    observe_install_origin_with(
+        distro_family(),
+        |prog, args| cmd_query_output_until(prog, args, deadline),
+        |prog, args| cmd_stdout_until(prog, args, deadline),
+    )
+}
+
+pub(crate) fn observe_install_origin_with<Q, S>(
+    family: irlume_common::platform::DistroFamily,
+    mut query: Q,
+    mut probe_stdout: S,
+) -> InstallOriginObservation
+where
+    Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
+    S: FnMut(SystemCommand, &[&str]) -> Result<String, String>,
+{
+    use irlume_common::platform::DistroFamily;
+    match family {
+        DistroFamily::Fedora => {
+            match classify_pkg_query(family, query(SystemCommand::Rpm, &["-q", "irlume"])) {
+                PkgQueryOutcome::Absent => {
+                    return InstallOriginObservation::Confirmed(InstallOrigin::Source);
+                }
+                PkgQueryOutcome::Failed(reason) => {
+                    return InstallOriginObservation::Unverified(reason);
+                }
+                PkgQueryOutcome::Installed(_) => {}
+            }
+            match probe_stdout(
+                SystemCommand::Dnf,
+                &[
+                    "repoquery",
+                    "--installed",
+                    "--qf",
+                    "%{from_repo}\n",
+                    "irlume",
+                ],
+            ) {
+                Ok(raw) => {
+                    let repo = raw.trim().to_string();
+                    let origin = if is_copr_repo(&repo) {
+                        InstallOrigin::Copr
+                    } else if is_nightly_copr_repo(&repo) {
+                        InstallOrigin::CoprNightly
+                    } else {
+                        InstallOrigin::LocalRpm(repo)
+                    };
+                    InstallOriginObservation::Confirmed(origin)
+                }
+                Err(_) => InstallOriginObservation::InstalledRepoUnverified(
+                    InstallOrigin::LocalRpm(String::new()),
+                ),
+            }
+        }
+        DistroFamily::Debian => {
+            match classify_pkg_query(
+                family,
+                query(
+                    SystemCommand::DpkgQuery,
+                    &["-W", "-f", "${Status}", "irlume"],
+                ),
+            ) {
+                PkgQueryOutcome::Absent => {
+                    return InstallOriginObservation::Confirmed(InstallOrigin::Source);
+                }
+                PkgQueryOutcome::Failed(reason) => {
+                    return InstallOriginObservation::Unverified(reason);
+                }
+                PkgQueryOutcome::Installed(_) => {}
+            }
+            match probe_stdout(SystemCommand::AptCache, &["policy", "irlume"]) {
+                Ok(policy) => {
+                    let origin = match ppa_lane(&policy) {
+                        Some(PpaLane::Release) => InstallOrigin::Ppa,
+                        Some(PpaLane::Nightly) => InstallOrigin::PpaNightly,
+                        None => InstallOrigin::LocalDeb,
+                    };
+                    InstallOriginObservation::Confirmed(origin)
+                }
+                Err(_) => {
+                    InstallOriginObservation::InstalledRepoUnverified(InstallOrigin::LocalDeb)
+                }
+            }
+        }
+        DistroFamily::Arch => {
+            match classify_pkg_query(family, query(SystemCommand::Pacman, &["-Qq", "irlume"])) {
+                PkgQueryOutcome::Installed(name) => {
+                    InstallOriginObservation::Confirmed(arch_origin(&name))
+                }
+                PkgQueryOutcome::Absent => {
+                    InstallOriginObservation::Confirmed(InstallOrigin::Source)
+                }
+                PkgQueryOutcome::Failed(reason) => InstallOriginObservation::Unverified(reason),
+            }
+        }
+        DistroFamily::Other => InstallOriginObservation::Confirmed(InstallOrigin::Source),
+    }
+}
+
+/// Bounded install-origin detail helper so nightly package-version queries
+/// share the caller's deadline instead of running unbounded subprocesses.
+pub(crate) fn origin_detail_until(origin: &InstallOrigin, deadline: std::time::Instant) -> String {
+    if !origin.is_nightly() {
+        return origin.describe();
+    }
+    let version = match origin {
+        InstallOrigin::CoprNightly => cmd_stdout_until(
+            SystemCommand::Rpm,
+            &["-q", "--qf", "%{VERSION}-%{RELEASE}", "irlume"],
+            deadline,
+        )
+        .ok(),
+        InstallOrigin::PpaNightly => cmd_stdout_until(
+            SystemCommand::DpkgQuery,
+            &["-W", "-f", "${Version}", "irlume"],
+            deadline,
+        )
+        .ok(),
+        InstallOrigin::ArchGit => {
+            cmd_stdout_until(SystemCommand::Pacman, &["-Q", "irlume"], deadline)
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1).map(str::to_string))
+        }
+        _ => None,
+    }
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    format!("{}, {version}", origin.describe())
+}
+
+/// Tri-state fingerprint reader observation (R2-PARITY-032). Friendly reader
+/// names are optional metadata; a failed D-Bus query or timeout stays
+/// [`FingerprintObservation::Unknown`] instead of collapsing to absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FingerprintObservation {
+    Present { names: Vec<String> },
+    Absent,
+    Unknown,
+}
+
+pub(crate) const FINGERPRINT_OBSERVE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+pub(crate) fn observe_fingerprint_until(deadline: std::time::Instant) -> FingerprintObservation {
+    observe_fingerprint_with(
+        irlume_fingerprint::available_until(deadline),
+        irlume_fingerprint::device_names,
+    )
+}
+
+pub(crate) fn observe_fingerprint_with<F>(
+    available: Option<bool>,
+    names_fn: F,
+) -> FingerprintObservation
+where
+    F: FnOnce() -> Vec<String>,
+{
+    match available {
+        Some(true) => {
+            let names = names_fn()
+                .into_iter()
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect();
+            FingerprintObservation::Present { names }
+        }
+        Some(false) => FingerprintObservation::Absent,
+        None => FingerprintObservation::Unknown,
+    }
+}
+
+pub(crate) fn format_status_fingerprint_line(obs: &FingerprintObservation) -> String {
+    match obs {
+        FingerprintObservation::Present { names } if !names.is_empty() => {
+            format!("{} {OK}", names.join(" + "))
+        }
+        FingerprintObservation::Present { .. } => format!("present {OK}"),
+        FingerprintObservation::Absent => "none".into(),
+        FingerprintObservation::Unknown => {
+            format!("unknown {WARN} (could not query fprintd over D-Bus)")
+        }
+    }
 }
 
 /// dnf5 `from_repo` for a Copr install looks like
@@ -1173,6 +1423,7 @@ fn arch_origin(name: &str) -> InstallOrigin {
 
 /// doctor's `install-origin` detail: how irlume was installed and, on a
 /// nightly lane, the package version, which names the build (ADR-0037 §4).
+#[cfg(test)]
 pub fn origin_detail(origin: &InstallOrigin) -> String {
     if origin.is_nightly() {
         format!("{}, {}", origin.describe(), installed_version(origin))
@@ -1763,15 +2014,9 @@ pub fn status(args: &[String]) -> ExitCode {
             ),
             None => println!("  cameras       : unknown (socket access denied)"),
         }
-        let fp = irlume_fingerprint::device_name()
-            .map(|n| format!("{n} {OK}"))
-            .unwrap_or_else(|| {
-                if irlume_fingerprint::available() {
-                    format!("present {OK}")
-                } else {
-                    "none".into()
-                }
-            });
+        let fp = format_status_fingerprint_line(&observe_fingerprint_until(
+            std::time::Instant::now() + FINGERPRINT_OBSERVE_TIMEOUT,
+        ));
         println!("  fingerprint   : {fp}");
         return ExitCode::SUCCESS;
     }
@@ -1784,7 +2029,7 @@ pub fn status(args: &[String]) -> ExitCode {
         handles: false,
         report_backend_generation: false,
     };
-    match irlume_common::client::request_with_timeout(
+    let enrolled_profiles = match irlume_common::client::request_with_timeout(
         &list_profiles_req,
         std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(
             &list_profiles_req,
@@ -1795,6 +2040,7 @@ pub fn status(args: &[String]) -> ExitCode {
             require_eyes_open,
             ..
         }) => {
+            let count = profiles.len();
             if profiles.is_empty() {
                 println!("  enrollment    : none {WARN} (run `irlume enroll`)");
             } else {
@@ -1833,45 +2079,54 @@ pub fn status(args: &[String]) -> ExitCode {
                     crate::shell_single_quote(&user)
                 );
             }
+            Some(count)
         }
-        Ok(Response::Error(e)) => println!("  enrollment    : error: {e}"),
+        Ok(Response::Error(e)) => {
+            println!("  enrollment    : error: {e}");
+            None
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             println!("  enrollment    : unknown (socket access denied)");
+            None
         }
-        _ => println!("  enrollment    : unknown (daemon unreachable)"),
-    }
+        _ => {
+            println!("  enrollment    : unknown (daemon unreachable)");
+            None
+        }
+    };
 
-    // Keyring (TPM-sealed login password) + template encryption / recovery.
-    // KeyringInfo adds the seal tier and drift; an older daemon answers it
-    // with an error, so fall back to the plain armed bit.
+    // Keyring (TPM-sealed wallet unlock) + template encryption / recovery.
+    // KeyringInfo adds the seal tier, kind, and drift; an older daemon answers
+    // it with an unsupported-request error, so fall back to the plain armed bit
+    // with an explicit neutral "PCRs unchecked" note (R2-DIAG-BUG-002).
     match daemon_request(&Request::KeyringInfo { user: user.clone() }) {
         Ok(Response::KeyringInfo {
-            armed: true,
+            armed,
             policy,
             drifted,
+            kind,
             ..
         }) => {
-            let tier = policy.map(|p| format!(", {p}")).unwrap_or_default();
-            let drift = match drifted {
-                Some(true) => format!(" PCR DRIFT {WARN} (re-run `irlume keyring arm`)"),
-                _ => String::new(),
-            };
-            println!("  keyring unlock: armed {OK}{tier}{drift}");
-        }
-        Ok(Response::KeyringInfo { armed: false, .. }) => {
-            println!("  keyring unlock: not armed (run `irlume keyring arm`)");
-        }
-        _ => match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
-            Ok(Response::HasPassword(armed)) => println!(
+            println!(
                 "  keyring unlock: {}",
-                if armed {
-                    format!("armed {OK}")
-                } else {
-                    "not armed (run `irlume keyring arm`)".into()
-                }
-            ),
-            _ => println!("  keyring unlock: unknown"),
-        },
+                crate::keyring_cmd::format_status_keyring_line(
+                    armed,
+                    policy.as_deref(),
+                    drifted,
+                    kind,
+                )
+            );
+        }
+        Ok(Response::Error(ref e)) if e == "bad request" || e == "no such request" => {
+            match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
+                Ok(Response::HasPassword(armed)) => println!(
+                    "  keyring unlock: {}",
+                    crate::keyring_cmd::format_status_keyring_legacy_line(armed)
+                ),
+                _ => println!("  keyring unlock: unknown"),
+            }
+        }
+        _ => println!("  keyring unlock: unknown"),
     }
     if let Ok(Response::RecoveryStatus {
         encrypted,
@@ -1880,36 +2135,16 @@ pub fn status(args: &[String]) -> ExitCode {
         tpm_present,
     }) = daemon_request(&Request::RecoveryStatus { user: user.clone() })
     {
-        println!(
-            "  templates     : {}",
-            match (encrypted, key_present) {
-                (true, true) => format!("encrypted at rest {OK}"),
-                // Reporting this as plaintext both understates the posture and
-                // hides that the enrollment is gone.
-                (true, false) => format!(
-                    "encrypted, but the TEMPLATE KEY IS MISSING {WARN} ({})",
-                    crate::recovery::missing_key_advice(recovery_set)
-                ),
-                (false, _) if tpm_present => {
-                    format!("plaintext {WARN} (run `irlume recovery setup`)")
-                }
-                // `tpm_present` is irlumed's rule for a TPM to seal with (a
-                // device node, or an explicit `IRLUME_TCTI` transport, #1458);
-                // without one it seals no template key, so recovery setup has
-                // nothing to wrap (#1455).
-                (false, _) => {
-                    format!("plaintext {WARN} (irlume finds no TPM on this host to seal them)")
-                }
-            }
+        let assessment = crate::recovery::assess_template_recovery(
+            &user,
+            encrypted,
+            recovery_set,
+            key_present,
+            tpm_present,
+            enrolled_profiles,
         );
-        println!(
-            "  recovery pass : {}",
-            if recovery_set {
-                format!("set {OK}")
-            } else {
-                format!("not set {WARN}")
-            }
-        );
+        println!("  templates     : {}", assessment.status_templates_line);
+        println!("  recovery pass : {}", assessment.status_recovery_line);
     }
 
     // The daemon can observe root-only preferences for ordinary CLI users.
@@ -1957,19 +2192,16 @@ pub fn status(args: &[String]) -> ExitCode {
     let ((rgb, ir), blocked) = crate::camera_pair_status();
     println!("  cameras       : rgb={rgb} ir={ir}");
     if blocked == Some(true) {
-        println!("  capture       : {WARN} {}", crate::CAPTURE_BLOCKED);
+        println!(
+            "  capture       : {WARN} {}",
+            crate::CAPTURE_BLOCKED_PRECAUTION
+        );
     }
 
     // Fingerprint.
-    let fp = irlume_fingerprint::device_name()
-        .map(|n| format!("{n} {OK}"))
-        .unwrap_or_else(|| {
-            if irlume_fingerprint::available() {
-                format!("present {OK}")
-            } else {
-                "none".into()
-            }
-        });
+    let fp = format_status_fingerprint_line(&observe_fingerprint_until(
+        std::time::Instant::now() + FINGERPRINT_OBSERVE_TIMEOUT,
+    ));
     println!("  fingerprint   : {fp}");
 
     ExitCode::SUCCESS
@@ -2278,7 +2510,7 @@ pub fn diag(args: &[String]) -> ExitCode {
         "keyring seal",
         &keyring_path,
         "the keyring credential can unseal",
-        "log in once by typing your password, or run `irlume keyring arm`, to recover and re-bind it",
+        "check `irlume keyring status` for the sealed secret kind (for a GNOME keyring token, sign in once with your typed password on a wired login stack without deleting the envelope; for a login password or KDE wallet key, run `irlume reseal` or `irlume keyring arm`)",
         "preserve the file and do not force-forget it",
     ) {
         match daemon_request(&Request::HasSealedPassword { user: user.clone() }) {
@@ -2886,10 +3118,9 @@ fn deps_report(rows: &[(&str, DepsRow)]) -> (String, u8) {
     (text, u8::from(missing))
 }
 
-pub fn deps(_args: &[String]) -> ExitCode {
+fn deps_rows(daemon_healthy: bool) -> Vec<(&'static str, DepsRow)> {
     let backend_obs = crate::backend_control::read_backend_observation();
     let active_backend = backend_obs.active.map(|selection| selection.backend);
-    let daemon_healthy = daemon_models_loaded() == Some(true);
     let ort_env = std::env::var("ORT_DYLIB_PATH")
         .ok()
         .filter(|p| std::path::Path::new(p).exists());
@@ -2917,6 +3148,11 @@ pub fn deps(_args: &[String]) -> ExitCode {
     ));
     let video_presence = list_video_nodes_in(std::path::Path::new("/dev"));
     rows.push(("camera (v4l)", deps_video_row(&video_presence)));
+    rows
+}
+
+pub fn deps(_args: &[String]) -> ExitCode {
+    let rows = deps_rows(daemon_models_loaded() == Some(true));
     let (text, code) = deps_report(&rows);
     print!("{text}");
     ExitCode::from(code)
@@ -3170,15 +3406,6 @@ enum SetupStepOutcome {
     Manual,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SetupLoginSurface<'a> {
-    id: &'a str,
-    role: &'a str,
-    present: bool,
-    wired: bool,
-    mode: Option<&'a str>,
-}
-
 fn setup_daemon_reach_error(reach: DaemonReach) -> Option<&'static str> {
     match reach {
         DaemonReach::Running => None,
@@ -3194,77 +3421,548 @@ fn setup_daemon_reach_error(reach: DaemonReach) -> Option<&'static str> {
     }
 }
 
-fn setup_login_guidance_lines(
-    nixos: bool,
-    manager_name: Option<&str>,
-    manager_services: &[&str],
-    surfaces: &[SetupLoginSurface<'_>],
-) -> Vec<String> {
+/// Summarize dependency observations by applicability for `irlume setup`
+/// (R2-DIAG-BUG-024, R2-OVL-012): missing optional TPM does not block face
+/// setup, while missing required runtime/model assets fail preflight.
+fn setup_deps_step(rows: &[(&str, DepsRow)]) -> (SetupStepOutcome, String) {
+    let mut missing_required: Vec<&str> = Vec::new();
+    let mut missing_optional_tpm = false;
+    let mut missing_video = false;
+    let mut unverified: Vec<&str> = Vec::new();
+    for (label, row) in rows {
+        match row {
+            DepsRow::Present | DepsRow::NotRequired(_) => {}
+            DepsRow::Missing(_) if *label == "TPM" => missing_optional_tpm = true,
+            DepsRow::Missing(_) if *label == "camera (v4l)" => missing_video = true,
+            DepsRow::Missing(_) => missing_required.push(*label),
+            DepsRow::Unverified(_) => unverified.push(*label),
+        }
+    }
+    if !missing_required.is_empty() {
+        return (
+            SetupStepOutcome::Failed,
+            format!(
+                "missing required dependencies: {}; check `irlume deps`",
+                missing_required.join(", ")
+            ),
+        );
+    }
+    let mut notes = Vec::new();
+    if missing_optional_tpm {
+        notes.push(
+            "optional TPM absent (template encryption and keyring sealing unavailable)".to_owned(),
+        );
+    }
+    if missing_video {
+        notes.push("no /dev/video* nodes visible locally".to_owned());
+    }
+    if !unverified.is_empty() {
+        notes.push(format!(
+            "unverified in this shell: {}",
+            unverified.join(", ")
+        ));
+    }
+    if notes.is_empty() {
+        (
+            SetupStepOutcome::Succeeded,
+            "all required dependencies present".into(),
+        )
+    } else {
+        (SetupStepOutcome::Manual, notes.join("; "))
+    }
+}
+
+struct SetupHealthObservation {
+    answered: bool,
+    tier: Option<String>,
+    rgb: String,
+    ir: String,
+    capture_blocked: bool,
+}
+
+fn observe_setup_health() -> SetupHealthObservation {
+    match daemon_request(&Request::Health) {
+        Ok(Response::Health {
+            tier,
+            rgb_dev,
+            ir_dev,
+            capture_blocked,
+            ..
+        }) => SetupHealthObservation {
+            answered: true,
+            tier: Some(tier),
+            rgb: rgb_dev.unwrap_or_else(|| "none".into()),
+            ir: ir_dev.unwrap_or_else(|| "none".into()),
+            capture_blocked: capture_blocked == Some(true),
+        },
+        _ => SetupHealthObservation {
+            answered: false,
+            tier: None,
+            rgb: "unknown".into(),
+            ir: "unknown".into(),
+            capture_blocked: false,
+        },
+    }
+}
+
+fn setup_camera_step(
+    health: &SetupHealthObservation,
+    face_disabled: bool,
+) -> (SetupStepOutcome, String) {
+    if face_disabled {
+        return (
+            SetupStepOutcome::Skipped,
+            "not applicable (face authentication is disabled by auth method policy)".into(),
+        );
+    }
+    if health.capture_blocked {
+        return (
+            SetupStepOutcome::Failed,
+            "capture blocked after a camera stop fault; clear the fault before enrolling".into(),
+        );
+    }
+    if health.tier.as_deref() == Some("none") {
+        return (
+            SetupStepOutcome::Failed,
+            "no usable face camera reported by daemon; check `irlume doctor`".into(),
+        );
+    }
+    if health.tier.as_deref() == Some("convenience") {
+        return (
+            SetupStepOutcome::Succeeded,
+            format!(
+                "RGB-only lock tier (rgb={} ir={}; eligible live-session lock screens only)",
+                health.rgb, health.ir
+            ),
+        );
+    }
+    if health.answered {
+        if health.rgb != "none" || health.ir != "none" {
+            (
+                SetupStepOutcome::Succeeded,
+                format!("rgb={} ir={}", health.rgb, health.ir),
+            )
+        } else {
+            (
+                SetupStepOutcome::Manual,
+                "daemon reported no active camera pair paths right now; verify with `irlume doctor`"
+                    .into(),
+            )
+        }
+    } else {
+        (
+            SetupStepOutcome::Manual,
+            "camera readiness unknown (daemon Health unavailable)".into(),
+        )
+    }
+}
+
+/// Evaluate recovery prerequisites for `irlume setup` step 4 (R2-PARITY-011).
+fn setup_recovery_step(
+    recovery_status: Option<(bool, bool, bool, bool)>,
+    enrolled_profiles: Option<usize>,
+    user: &str,
+) -> (String, SetupStepOutcome, String) {
+    let recovery_setup_cmd = setup_scoped_cmd("irlume recovery setup", user);
+    let recovery_restore_cmd = setup_scoped_cmd("irlume recovery restore", user);
+    let recovery_status_cmd = setup_scoped_cmd("irlume recovery status", user);
+    let profiles_list_cmd = setup_scoped_cmd("irlume profiles list", user);
+    let enroll_reset_cmd = setup_scoped_cmd("irlume enroll --reset", user);
+    match recovery_status {
+        Some((encrypted, true, key_present, _tpm_present)) => {
+            if encrypted && !key_present {
+                (
+                    format!(
+                        "template key is missing, but a recovery backup is set; run `{recovery_restore_cmd}` to recover it."
+                    ),
+                    SetupStepOutcome::Manual,
+                    format!("run `{recovery_restore_cmd}`"),
+                )
+            } else {
+                (
+                    "recovery passphrase is already set.".into(),
+                    SetupStepOutcome::Skipped,
+                    "already set".into(),
+                )
+            }
+        }
+        Some((true, false, false, _tpm_present)) => (
+            format!(
+                "templates are encrypted, but the template key is missing and no recovery backup is set; re-enroll with `{enroll_reset_cmd}`."
+            ),
+            SetupStepOutcome::Manual,
+            format!("template key missing; re-enroll with `{enroll_reset_cmd}`"),
+        ),
+        Some((_encrypted, false, _key_present, false)) => (
+            "irlume finds no TPM on this host to seal a template key; recovery passphrase setup is unavailable."
+                .into(),
+            SetupStepOutcome::Skipped,
+            "no TPM detected; recovery setup unavailable".into(),
+        ),
+        Some((false, false, _key_present, true)) if enrolled_profiles == Some(0) => (
+            format!(
+                "no enrollment stored yet; enroll your face first, then run `{recovery_setup_cmd}`."
+            ),
+            SetupStepOutcome::Manual,
+            format!("enroll first, then run `{recovery_setup_cmd}`"),
+        ),
+        Some((false, false, _key_present, true)) if enrolled_profiles.is_none() => (
+            format!(
+                "enrollment status is unknown; check `{profiles_list_cmd}` and `{recovery_status_cmd}` before running `{recovery_setup_cmd}`."
+            ),
+            SetupStepOutcome::Manual,
+            format!("verify enrollment, then check `{recovery_status_cmd}`"),
+        ),
+        Some(_) => (
+            format!(
+                "this command does not set the passphrase directly; run `{recovery_setup_cmd}` after enrollment (prompts for a separate recovery passphrase; requires a TPM)."
+            ),
+            SetupStepOutcome::Manual,
+            format!("run `{recovery_setup_cmd}`"),
+        ),
+        None if enrolled_profiles == Some(0) => (
+            format!(
+                "no enrollment stored yet; enroll your face first, then run `{recovery_setup_cmd}` (requires a TPM)."
+            ),
+            SetupStepOutcome::Manual,
+            format!("enroll first, then run `{recovery_setup_cmd}`"),
+        ),
+        None => (
+            format!(
+                "this command does not set the passphrase directly; run `{recovery_setup_cmd}` after enrollment (prompts for a separate recovery passphrase; requires a TPM)."
+            ),
+            SetupStepOutcome::Manual,
+            format!("run `{recovery_setup_cmd}`"),
+        ),
+    }
+}
+
+/// Format step 5 (fingerprint) from a tri-state observation (R2-PARITY-032).
+fn setup_fingerprint_step(
+    obs: &FingerprintObservation,
+    user: &str,
+) -> (String, SetupStepOutcome, String) {
+    let fp_add_cmd = setup_scoped_cmd("irlume fingerprint add", user);
+    let fp_enable_cmd = setup_scoped_cmd("sudo irlume fingerprint enable", user);
+    let fp_status_cmd = setup_scoped_cmd("irlume fingerprint status", user);
+    match obs {
+        FingerprintObservation::Present { names } if !names.is_empty() => (
+            format!(
+                "reader '{}' present; manage manually with `{fp_add_cmd}` / `{fp_enable_cmd}`",
+                names.join(" + ")
+            ),
+            SetupStepOutcome::Manual,
+            format!("run `{fp_add_cmd}` / `{fp_enable_cmd}`"),
+        ),
+        FingerprintObservation::Present { .. } => (
+            format!(
+                "reader present (unnamed); manage manually with `{fp_add_cmd}` / `{fp_enable_cmd}`"
+            ),
+            SetupStepOutcome::Manual,
+            format!("run `{fp_add_cmd}` / `{fp_enable_cmd}`"),
+        ),
+        FingerprintObservation::Absent => (
+            "no fingerprint reader detected; skipping".into(),
+            SetupStepOutcome::Skipped,
+            "no fingerprint reader detected".into(),
+        ),
+        FingerprintObservation::Unknown => (
+            format!(
+                "could not check fingerprint reader (fprintd/D-Bus unavailable or timed out); run `{fp_status_cmd}` to verify"
+            ),
+            SetupStepOutcome::Manual,
+            format!("check with `{fp_status_cmd}`"),
+        ),
+    }
+}
+
+/// Shared step-6 and final-summary PAM login guidance driven by one
+/// [`crate::pamwire::ActiveSurfaceDecision`] (R2-DIAG-BUG-005, R2-PARITY-014,
+/// R2-DIAG-IMP-003).
+fn setup_login_guidance(decision: &crate::pamwire::ActiveSurfaceDecision) -> (Vec<String>, String) {
+    use crate::pamwire::{trigger_hint_for_surface, ActiveLoginWiring, SurfaceReadState};
+
     let mut lines = Vec::new();
-    if nixos {
+    let summary: String;
+
+    if decision.face_disabled_method {
+        lines.push(
+            "face unlock is currently disabled by policy (`irlume method` is fingerprint/password only); \
+             run `irlume login status` to inspect PAM surfaces."
+                .into(),
+        );
+        summary = "face disabled by policy; inspect `irlume login status`".into();
+        return (lines, summary);
+    }
+
+    if decision.nixos {
         lines.push(
             "on NixOS the system configuration owns PAM: list the services under \
              `services.irlume.pam.services` and rebuild (docs/user/NIXOS.md)."
                 .into(),
         );
+        summary = "configure `services.irlume.pam.services` and rebuild".into();
+    } else if let Some((dm, why)) = &decision.remote_seat_blocked {
+        lines.push(format!(
+            "active display manager '{dm}' is excluded from face login ({why}); face login cannot be wired for it \
+             (password sign-in stays active)."
+        ));
+        summary = format!("active greeter '{dm}' excluded; inspect `irlume login status`");
+    } else if decision.rgb_only_tier {
+        let lock_unreadable = decision
+            .lock_surface
+            .as_ref()
+            .is_some_and(|l| l.read_state != SurfaceReadState::Readable);
+        let lock_wired = decision.lock_surface.as_ref().is_some_and(|l| {
+            l.present
+                && l.read_state == SurfaceReadState::Readable
+                && matches!(l.mode, Some("face-first" | "on-demand" | "verify"))
+        });
+        if lock_unreadable {
+            lines.push(
+                "RGB-only cameras apply to eligible live-session lock screens only, and the lock PAM file \
+                 is unreadable; inspect with `sudo irlume login status` before changing PAM."
+                    .into(),
+            );
+            summary = "inspect unreadable lock PAM stack with `sudo irlume login status`".into();
+        } else if lock_wired {
+            lines.push(
+                "RGB-only cameras apply to eligible live-session lock screens only (cold login uses password, \
+                 or fingerprint if configured); your lock surface is already wired."
+                    .into(),
+            );
+            summary = "RGB-only lock already wired; verify with `irlume login status`".into();
+        } else if decision.apply_permitted {
+            lines.push(
+                "RGB-only cameras apply to eligible live-session lock screens only (cold login uses password, \
+                 or fingerprint if configured). Preview lock wiring with `irlume login enable` (dry-run), \
+                 then apply with `sudo irlume login enable --apply`."
+                    .into(),
+            );
+            summary = "run `irlume login enable` then `sudo irlume login enable --apply` for eligible lock screen".into();
+        } else {
+            lines.push(
+                "RGB-only cameras apply to eligible live-session lock screens only (cold login uses password, \
+                 or fingerprint if configured); inspect `irlume login status` before changing PAM."
+                    .into(),
+            );
+            summary = "inspect `irlume login status`".into();
+        }
     } else {
-        lines.push(
-            "preview the changes with `irlume login enable` (dry-run), then apply with \
-             `sudo irlume login enable --apply` to wire greeters and lock screen."
-                .into(),
-        );
+        match &decision.active_greeter {
+            ActiveLoginWiring::UnrecognizedManager { dm } => {
+                lines.push(format!(
+                    "active display manager '{dm}' has no PAM wiring recipe; face login cannot be wired for it."
+                ));
+                summary = format!(
+                    "active display manager '{dm}' unsupported; inspect `irlume login status`"
+                );
+            }
+            ActiveLoginWiring::Unreadable {
+                service,
+                read_state,
+            } => {
+                let kind = match read_state {
+                    SurfaceReadState::NonUtf8 => "non-UTF-8",
+                    _ => "unreadable",
+                };
+                lines.push(format!(
+                    "active greeter PAM file '{service}' is {kind}; inspect permissions and encoding with \
+                     `sudo irlume login status` before changing PAM."
+                ));
+                summary = "inspect unreadable PAM stack with `sudo irlume login status`".into();
+            }
+            ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: None,
+                ..
+            } => {
+                lines.push(
+                    "at least one greeter PAM file is unreadable; inspect with `sudo irlume login status` \
+                     before changing PAM."
+                        .into(),
+                );
+                summary = "inspect unreadable PAM stack with `sudo irlume login status`".into();
+            }
+            ActiveLoginWiring::Wired { service, mode } => {
+                lines.push(format!(
+                    "active greeter '{service}' is already wired ({mode})."
+                ));
+                summary = "already wired; verify with `irlume login status`".into();
+            }
+            ActiveLoginWiring::NotWired { .. } | ActiveLoginWiring::NoActiveManager { .. } => {
+                lines.push(
+                    "preview the changes with `irlume login enable` (dry-run), then apply with \
+                     `sudo irlume login enable --apply` to wire greeters and lock screen."
+                        .into(),
+                );
+                summary =
+                    "run `irlume login enable` then `sudo irlume login enable --apply`".into();
+            }
+        }
     }
 
-    let is_login_or_lock = |role: &str| matches!(role, "login-screen" | "lock-screen");
-    let has_cosmic = manager_services.contains(&"cosmic-greeter")
-        || manager_name.is_some_and(|n| n.eq_ignore_ascii_case("cosmic-greeter"))
-        || surfaces
-            .iter()
-            .any(|s| s.id == "cosmic-greeter" && (s.present || s.wired));
-    let has_face_first = surfaces
-        .iter()
-        .any(|s| is_login_or_lock(s.role) && s.wired && s.mode == Some("face-first"));
-    let has_standard_on_demand = surfaces.iter().any(|s| {
-        is_login_or_lock(s.role)
-            && s.id != "cosmic-greeter"
-            && s.wired
-            && s.mode == Some("on-demand")
-    });
-    let has_non_cosmic_manager =
-        manager_name.is_some() && manager_services.iter().any(|s| *s != "cosmic-greeter");
+    if decision.rgb_only_tier {
+        if let Some(lock) = &decision.lock_surface {
+            if lock.present && lock.read_state == SurfaceReadState::Readable {
+                lines.push(format!(
+                    "lock surface '{}': {}.",
+                    lock.id,
+                    trigger_hint_for_surface(&lock.id, "lock-screen", lock.mode)
+                ));
+            }
+        }
+        lines.push(
+            "cold login uses your password (or a configured fingerprint reader); RGB-only face unlock \
+             does not unlock cold login or login keyrings."
+                .into(),
+        );
+    } else if decision.remote_seat_blocked.is_none()
+        && !matches!(
+            decision.active_greeter,
+            ActiveLoginWiring::UnrecognizedManager { .. } | ActiveLoginWiring::Unreadable { .. }
+        )
+    {
+        if decision.active_is_cosmic {
+            match &decision.active_greeter {
+                ActiveLoginWiring::Wired {
+                    mode: "face-first", ..
+                } => lines.push(
+                    "COSMIC (`cosmic-greeter`) is in face-first mode (scans automatically at the \
+                     prompt without extra input; typing your password falls back to password sign-in)."
+                        .into(),
+                ),
+                _ => lines.push(
+                    "on COSMIC (`cosmic-greeter`), type `yes` at the password prompt to start face \
+                     authentication (empty Enter does not trigger face there; typing your password \
+                     uses password sign-in)."
+                        .into(),
+                ),
+            }
+        } else {
+            match &decision.active_greeter {
+                ActiveLoginWiring::Wired {
+                    mode: "face-first", ..
+                } => lines.push(
+                    "your active login surface is in face-first mode (scans automatically at the \
+                     prompt without extra input; typing your password falls back to password sign-in)."
+                        .into(),
+                ),
+                ActiveLoginWiring::Wired { .. } | ActiveLoginWiring::NotWired { .. } => {
+                    lines.push(
+                        "on standard on-demand greeters/lock screens, leave the password empty and press \
+                         Enter to use your face (typing a password never starts the camera)."
+                            .into(),
+                    );
+                }
+                ActiveLoginWiring::NoActiveManager { .. } => {
+                    lines.push(
+                        "login triggers depend on your desktop and PAM mode (standard on-demand greeters \
+                         use empty Enter; COSMIC expects `yes`; face-first scans immediately; typing a \
+                         password uses password sign-in)."
+                            .into(),
+                    );
+                }
+                ActiveLoginWiring::UnrecognizedManager { .. }
+                | ActiveLoginWiring::Unreadable { .. } => {}
+            }
+        }
+    }
 
-    if has_cosmic {
-        lines.push(
-            "on COSMIC (`cosmic-greeter`), type `yes` at the password prompt to start face \
-             authentication (empty Enter does not trigger face there; typing your password \
-             uses password sign-in)."
-                .into(),
-        );
-    }
-    if has_face_first {
-        lines.push(
-            "a wired login/lock surface is in face-first mode (scans automatically at the \
-             prompt without extra input; typing your password falls back to password sign-in)."
-                .into(),
-        );
-    }
-    if has_standard_on_demand || (!has_face_first && has_non_cosmic_manager) {
-        lines.push(
-            "on standard on-demand greeters/lock screens, leave the password empty and press \
-             Enter to use your face (typing a password never starts the camera)."
-                .into(),
-        );
-    }
-    if !has_cosmic && !has_face_first && !has_standard_on_demand && !has_non_cosmic_manager {
-        lines.push(
-            "login triggers depend on your desktop and PAM mode (standard on-demand greeters \
-             use empty Enter; COSMIC expects `yes`; face-first scans immediately; typing a \
-             password uses password sign-in)."
-                .into(),
-        );
-    }
     lines.push("run `irlume login status` to confirm the active trigger mode per surface.".into());
-    lines
+    (lines, summary)
+}
+
+enum SetupKeyringPreflight {
+    Ready {
+        kind: Option<irlume_common::KeyringSecretKind>,
+        wallet_salt: Option<irlume_common::WalletSalt>,
+    },
+    DeferNonGnomeSession(String),
+    DeferForWiring(String),
+    Failed(String),
+}
+
+fn classify_setup_token_refusal(why: String) -> SetupKeyringPreflight {
+    if why.contains(crate::gkr_session::NOT_A_GNOME_SESSION) {
+        SetupKeyringPreflight::DeferNonGnomeSession(why)
+    } else {
+        SetupKeyringPreflight::DeferForWiring(why)
+    }
+}
+
+/// Evaluate keyring arming prerequisites BEFORE asking yes/no or collecting a
+/// login password (R2-PARITY-033).
+fn evaluate_setup_keyring_preflight(
+    user: &str,
+    seal: crate::nixos::SealKind,
+) -> SetupKeyringPreflight {
+    let (kind, wallet_salt) = match seal.request_fields(user) {
+        Ok(fields) => fields,
+        Err(e) => return SetupKeyringPreflight::Failed(e.to_string()),
+    };
+    let kind = match kind {
+        Some(kind) => Some(kind),
+        None => match crate::secrets::arm_kind_hint(user, wallet_salt.as_ref()) {
+            Ok(hint) => hint,
+            Err(e) => return SetupKeyringPreflight::Failed(e),
+        },
+    };
+    if kind.is_none() {
+        if let Some(why) = crate::gkr_session::token_arm_refusal(user, wallet_salt.as_ref()) {
+            return classify_setup_token_refusal(why);
+        }
+    }
+    SetupKeyringPreflight::Ready { kind, wallet_salt }
+}
+
+fn finish_setup_summary(
+    steps: &[(&'static str, SetupStepOutcome, String)],
+    user: &str,
+) -> ExitCode {
+    println!("\nSetup summary:");
+    let mut failed_count = 0usize;
+    for (name, outcome, note) in steps {
+        let tag = match outcome {
+            SetupStepOutcome::Succeeded => "ok",
+            SetupStepOutcome::Failed => {
+                failed_count += 1;
+                "failed"
+            }
+            SetupStepOutcome::Skipped => "skipped",
+            SetupStepOutcome::Manual => "manual",
+        };
+        println!("  [{tag}] {name}: {note}");
+    }
+
+    let status_cmd = setup_scoped_cmd("irlume status", user);
+    if failed_count > 0 {
+        eprintln!(
+            "\n=== setup incomplete: {failed_count} step(s) failed. Follow the recovery notes above and check `{status_cmd}`. ==="
+        );
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "\n=== setup complete (manual follow-up steps listed above). Check `{status_cmd}` and `irlume login status` any time. Troubleshoot with `irlume logs`. ==="
+    );
+    ExitCode::SUCCESS
+}
+
+/// Normalize duplicated daemon camera error prefixes such as
+/// `hardware: hardware: : no camera found` (R2-VM-BACK-002).
+fn format_enroll_error(err: &str) -> String {
+    let mut s = err.trim();
+    if let Some(rest) = s.strip_prefix("hardware: hardware:") {
+        s = rest.trim_start();
+        if let Some(after_colon) = s.strip_prefix(':') {
+            return format!("hardware: {}", after_colon.trim());
+        }
+        return format!("hardware: {s}");
+    }
+    if let Some(rest) = s.strip_prefix("hardware: :") {
+        return format!("hardware: {}", rest.trim());
+    }
+    s.to_owned()
 }
 
 /// Format a per-user CLI follow-up command inside `irlume setup` with a
@@ -3291,22 +3989,58 @@ pub fn setup(args: &[String]) -> ExitCode {
     let reach = daemon_reach();
     if let Some(err) = setup_daemon_reach_error(reach) {
         eprintln!("  {err}");
-        return ExitCode::FAILURE;
+        steps.push((
+            "Daemon connection",
+            SetupStepOutcome::Failed,
+            err.to_owned(),
+        ));
+        steps.push((
+            "Remaining setup steps",
+            SetupStepOutcome::Skipped,
+            "not run because the daemon is not ready".into(),
+        ));
+        return finish_setup_summary(&steps, &user);
     }
     println!("  daemon running {OK}");
-    let _ = deps(args);
-    let (rgb, ir) = crate::camera_pair();
-    println!("  cameras: rgb={rgb} ir={ir}");
     steps.push((
-        "Preflight",
+        "Daemon connection",
         SetupStepOutcome::Succeeded,
-        "daemon ready".into(),
+        "daemon running".into(),
     ));
+
+    let health = observe_setup_health();
+    let rows = deps_rows(health.answered);
+    let (deps_text, _deps_code) = deps_report(&rows);
+    print!("{deps_text}");
+    let (deps_outcome, deps_note) = setup_deps_step(&rows);
+    steps.push(("Dependencies", deps_outcome, deps_note));
+
+    let method = irlume_core::policy::method();
+    println!("  cameras: rgb={} ir={}", health.rgb, health.ir);
+    if method.face_disabled() {
+        println!(
+            "  face camera readiness skipped (face authentication is disabled by auth method policy)"
+        );
+    } else if health.capture_blocked {
+        println!("  {WARN} {}", crate::CAPTURE_BLOCKED_PRECAUTION);
+    } else if health.tier.as_deref() == Some("none") {
+        println!("  {WARN} daemon reports no usable face camera right now (tier=none)");
+    } else if health.tier.as_deref() == Some("convenience") {
+        println!(
+            "  sensor tier: RGB-only (eligible live-session lock screens only; cold login uses password or fingerprint)"
+        );
+    }
+    let (cam_outcome, cam_note) = setup_camera_step(&health, method.face_disabled());
+    steps.push(("Camera readiness", cam_outcome, cam_note));
+
+    let rgb_only_tier = health.tier.as_deref() == Some("convenience");
+    let no_usable_camera = health.tier.as_deref() == Some("none");
+    let fp_obs = observe_fingerprint_until(std::time::Instant::now() + FINGERPRINT_OBSERVE_TIMEOUT);
 
     // 2. Enroll (reset if already enrolled and the user wants a clean start).
     println!("\n[2/6] Face enrollment");
     enum EnrollmentCheck {
-        Enrolled,
+        Enrolled(usize),
         NotEnrolled,
         Unknown(String),
     }
@@ -3317,153 +4051,235 @@ pub fn setup(args: &[String]) -> ExitCode {
         report_backend_generation: false,
     }) {
         Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty() => {
-            EnrollmentCheck::Enrolled
+            EnrollmentCheck::Enrolled(profiles.len())
         }
         Ok(Response::Enrollment { .. }) => EnrollmentCheck::NotEnrolled,
         Ok(Response::Error(e)) => EnrollmentCheck::Unknown(e),
         Ok(other) => EnrollmentCheck::Unknown(format!("unexpected response: {other:?}")),
         Err(e) => EnrollmentCheck::Unknown(e),
     };
-    match enrollment_check {
-        EnrollmentCheck::Enrolled => {
-            println!("  already enrolled.");
-            if yes_no(
-                "  Re-enroll from scratch (wipes existing profiles)?",
-                /* default_yes: */ false,
-            ) {
-                if run_enroll(&user, true) {
-                    steps.push((
-                        "Face enrollment",
-                        SetupStepOutcome::Succeeded,
-                        "re-enrolled".into(),
-                    ));
-                } else {
-                    steps.push((
-                        "Face enrollment",
-                        SetupStepOutcome::Failed,
-                        format!(
-                            "re-enrollment failed; retry with `{}`",
-                            setup_scoped_cmd("irlume enroll --reset", &user)
-                        ),
-                    ));
-                }
-            } else {
+    let mut enrolled_profiles_after_step2 = match &enrollment_check {
+        EnrollmentCheck::Enrolled(n) => Some(*n),
+        EnrollmentCheck::NotEnrolled => Some(0),
+        EnrollmentCheck::Unknown(_) => None,
+    };
+    let enroll_cmd = setup_scoped_cmd("irlume enroll", &user);
+    let enroll_reset_cmd = setup_scoped_cmd("irlume enroll --reset", &user);
+    let profiles_cmd = setup_scoped_cmd("irlume profiles list", &user);
+
+    if health.capture_blocked {
+        println!("  camera capture is blocked after a stop fault; skipping enrollment proposals.");
+        steps.push((
+            "Face enrollment",
+            SetupStepOutcome::Skipped,
+            "capture blocked after a camera stop fault; resolve before enrolling".into(),
+        ));
+    } else if method.face_disabled() {
+        println!(
+            "  face authentication is disabled by auth method policy; skipping face enrollment."
+        );
+        steps.push((
+            "Face enrollment",
+            SetupStepOutcome::Skipped,
+            "face disabled by auth method policy".into(),
+        ));
+    } else if no_usable_camera {
+        match enrollment_check {
+            EnrollmentCheck::Enrolled(_) => {
+                println!("  already enrolled, and no usable camera is ready right now; keeping existing profiles.");
                 steps.push((
                     "Face enrollment",
                     SetupStepOutcome::Skipped,
-                    "already enrolled (kept existing profiles)".into(),
+                    "already enrolled (no usable camera ready for re-enrollment)".into(),
                 ));
             }
-        }
-        EnrollmentCheck::NotEnrolled => {
-            if yes_no("  Enroll your face now?", /* default_yes: */ true) {
-                if run_enroll(&user, false) {
-                    steps.push((
-                        "Face enrollment",
-                        SetupStepOutcome::Succeeded,
-                        "enrolled".into(),
-                    ));
-                } else {
-                    steps.push((
-                        "Face enrollment",
-                        SetupStepOutcome::Failed,
-                        format!(
-                            "enrollment failed; retry with `{}`",
-                            setup_scoped_cmd("irlume enroll", &user)
-                        ),
-                    ));
-                }
-            } else {
+            EnrollmentCheck::NotEnrolled => {
+                println!(
+                    "  no usable camera is ready right now; skipping face capture. Connect a camera and run `{enroll_cmd}`."
+                );
                 steps.push((
                     "Face enrollment",
                     SetupStepOutcome::Skipped,
-                    "declined".into(),
+                    format!(
+                        "no usable camera ready; run `{enroll_cmd}` once a camera is available"
+                    ),
+                ));
+            }
+            EnrollmentCheck::Unknown(reason) => {
+                eprintln!("  could not check enrollment status: {reason}");
+                println!(
+                    "  enrollment status is unknown; skipping automatic enrollment. \
+                     Check `{profiles_cmd}` and run `{enroll_cmd}` if needed."
+                );
+                steps.push((
+                    "Face enrollment",
+                    SetupStepOutcome::Failed,
+                    format!("could not check enrollment status (unknown); run `{profiles_cmd}`"),
                 ));
             }
         }
-        EnrollmentCheck::Unknown(reason) => {
-            eprintln!("  could not check enrollment status: {reason}");
-            let profiles_cmd = setup_scoped_cmd("irlume profiles list", &user);
-            let enroll_cmd = setup_scoped_cmd("irlume enroll", &user);
-            println!(
-                "  enrollment status is unknown; skipping automatic enrollment. \
-                 Check `{profiles_cmd}` and run `{enroll_cmd}` if needed."
-            );
-            steps.push((
-                "Face enrollment",
-                SetupStepOutcome::Failed,
-                format!("could not check enrollment status (unknown); run `{profiles_cmd}`"),
-            ));
+    } else {
+        match enrollment_check {
+            EnrollmentCheck::Enrolled(_) => {
+                println!("  already enrolled.");
+                if yes_no(
+                    "  Re-enroll from scratch (wipes existing profiles)?",
+                    /* default_yes: */ false,
+                ) {
+                    if run_enroll(&user, true) {
+                        enrolled_profiles_after_step2 = Some(1);
+                        steps.push((
+                            "Face enrollment",
+                            SetupStepOutcome::Succeeded,
+                            "re-enrolled".into(),
+                        ));
+                    } else {
+                        steps.push((
+                            "Face enrollment",
+                            SetupStepOutcome::Failed,
+                            format!("re-enrollment failed; retry with `{enroll_reset_cmd}`"),
+                        ));
+                    }
+                } else {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Skipped,
+                        "already enrolled (kept existing profiles)".into(),
+                    ));
+                }
+            }
+            EnrollmentCheck::NotEnrolled => {
+                if yes_no("  Enroll your face now?", /* default_yes: */ true) {
+                    if run_enroll(&user, false) {
+                        enrolled_profiles_after_step2 = Some(1);
+                        steps.push((
+                            "Face enrollment",
+                            SetupStepOutcome::Succeeded,
+                            "enrolled".into(),
+                        ));
+                    } else {
+                        steps.push((
+                            "Face enrollment",
+                            SetupStepOutcome::Failed,
+                            format!("enrollment failed; retry with `{enroll_cmd}`"),
+                        ));
+                    }
+                } else {
+                    steps.push((
+                        "Face enrollment",
+                        SetupStepOutcome::Skipped,
+                        "declined".into(),
+                    ));
+                }
+            }
+            EnrollmentCheck::Unknown(reason) => {
+                eprintln!("  could not check enrollment status: {reason}");
+                println!(
+                    "  enrollment status is unknown; skipping automatic enrollment. \
+                     Check `{profiles_cmd}` and run `{enroll_cmd}` if needed."
+                );
+                steps.push((
+                    "Face enrollment",
+                    SetupStepOutcome::Failed,
+                    format!("could not check enrollment status (unknown); run `{profiles_cmd}`"),
+                ));
+            }
         }
     }
 
     // 3. Keyring unlock.
     // Anti-spoof coverage is shipped and default-on since ADR-0013 (ViT RGB
     // PAD + FLIR IR PAD in models-v1), so no opt-in model step exists.
-    println!("\n[3/6] Keyring unlock (face login opens your wallet)");
     let keyring_arm_cmd = setup_scoped_cmd("irlume keyring arm", &user);
     let keyring_status_cmd = setup_scoped_cmd("irlume keyring status", &user);
-    // On NixOS an account that has or would get a kind other than the login
-    // password skips this step before anything is asked.
-    match crate::nixos::seal_kind(&user) {
-        Ok(seal) => {
-            let wants_arm = yes_no(
-                "  Arm keyring unlock now (you'll enter your login password; a GNOME keyring \
-                 token arm cannot be undone in this release)?",
-                /* default_yes: */ true,
+    if rgb_only_tier && !method.face_disabled() {
+        println!("\n[3/6] Keyring unlock (not used for RGB-only live-session lock)");
+        println!(
+            "  RGB-only cameras are limited to eligible live-session lock screens, where your wallet \
+             is already open. Cold login still uses your password (or a fingerprint reader if configured)."
+        );
+        if matches!(fp_obs, FingerprintObservation::Present { .. }) {
+            println!(
+                "  a fingerprint reader is present: if you configure fingerprint login later, run `{keyring_arm_cmd}`."
             );
-            if !wants_arm {
-                steps.push((
-                    "Keyring unlock",
-                    SetupStepOutcome::Skipped,
-                    "declined".into(),
-                ));
-            } else if let Some(pw) = prompt_login_password() {
-                match seal.request_fields(&user) {
-                    Err(e) => {
-                        eprintln!("  arm failed: {e}");
+        }
+        steps.push((
+            "Keyring unlock",
+            SetupStepOutcome::Skipped,
+            "not needed for RGB-only live-session lock (cold login uses password or fingerprint)"
+                .into(),
+        ));
+    } else {
+        println!(
+            "\n[3/6] Keyring unlock ({})",
+            if method.face_disabled() {
+                "fingerprint login opens your wallet"
+            } else {
+                "face login opens your wallet"
+            }
+        );
+        // On NixOS an account that has or would get a kind other than the login
+        // password skips this step before anything is asked. For GNOME keyring
+        // tokens, check the wired-login delivery prerequisite BEFORE prompting
+        // for any password (R2-PARITY-033).
+        match crate::nixos::seal_kind(&user) {
+            Ok(seal) => match evaluate_setup_keyring_preflight(&user, seal) {
+                SetupKeyringPreflight::DeferNonGnomeSession(why) => {
+                    println!(
+                        "  GNOME keyring token arming must run inside an active GNOME session."
+                    );
+                    println!("  {why}. Nothing was changed.");
+                    steps.push((
+                        "Keyring unlock",
+                        SetupStepOutcome::Manual,
+                        format!("run `{keyring_arm_cmd}` from a GNOME session"),
+                    ));
+                }
+                SetupKeyringPreflight::DeferForWiring(why) => {
+                    println!(
+                        "  GNOME keyring token arming requires a wired login stack first so PAM can deliver the token."
+                    );
+                    println!("  {why}. Nothing was changed.");
+                    println!(
+                        "  complete login wiring in step [6/6] (verify with `irlume login status`), then run `{keyring_arm_cmd}`."
+                    );
+                    steps.push((
+                        "Keyring unlock",
+                        SetupStepOutcome::Manual,
+                        format!("wire login screen first, then run `{keyring_arm_cmd}`"),
+                    ));
+                }
+                SetupKeyringPreflight::Failed(e) => {
+                    eprintln!("  arm failed: {e}");
+                    steps.push((
+                        "Keyring unlock",
+                        SetupStepOutcome::Failed,
+                        format!("arm failed; retry with `{keyring_arm_cmd}`"),
+                    ));
+                }
+                SetupKeyringPreflight::Ready { kind, wallet_salt } => {
+                    let wants_arm = yes_no(
+                        "  Arm keyring unlock now (you'll enter your login password; a GNOME keyring \
+                         token arm cannot be undone in this release)?",
+                        /* default_yes: */ true,
+                    );
+                    if !wants_arm {
                         steps.push((
                             "Keyring unlock",
-                            SetupStepOutcome::Failed,
-                            format!("arm failed; retry with `{keyring_arm_cmd}`"),
+                            SetupStepOutcome::Skipped,
+                            "declined".into(),
                         ));
-                    }
-                    Ok((kind, wallet_salt)) => {
-                        // On NixOS the module's rules decide (a login password).
-                        // Elsewhere the daemon judges from what the user has, unless oo7
-                        // runs this session's Secret Service (it takes the login
-                        // password); an armed GNOME keyring token stops the arm there
-                        // before anything is sent.
-                        let kind = match kind {
-                            Some(kind) => Ok(Some(kind)),
-                            None => crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()),
-                        };
-                        // Where the daemon judges, it may mint a GNOME keyring token, so
-                        // this is asked before sealing, as `keyring arm` does: a token
-                        // this session could never deliver is not minted. A requested
-                        // login password mints no token and skips the check.
-                        let kind = match kind {
-                            Ok(None) => match crate::gkr_session::token_arm_refusal(
-                                &user,
-                                wallet_salt.as_ref(),
-                            ) {
-                                Some(why) => Err(format!("{why}. Nothing was changed.")),
-                                None => Ok(None),
-                            },
-                            kind => kind,
-                        };
-                        let reply = kind.and_then(|kind| {
-                            daemon_request(&Request::SealPassword {
-                                kind,
-                                user: user.clone(),
-                                // `pw` has to outlive this request for the token branch
-                                // below, so the bytes are copied rather than moved. The
-                                // old `.clone()` here left a whole second password on
-                                // the heap unwiped.
-                                password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
-                                wallet_salt,
-                                wallet_salt_checked: true,
-                            })
+                    } else if let Some(pw) = prompt_login_password() {
+                        let reply = daemon_request(&Request::SealPassword {
+                            kind,
+                            user: user.clone(),
+                            // `pw` has to outlive this request for the token branch
+                            // below, so the bytes are copied rather than moved. The
+                            // old `.clone()` here left a whole second password on
+                            // the heap unwiped.
+                            password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+                            wallet_salt,
+                            wallet_salt_checked: true,
                         });
                         match reply {
                             Ok(Response::PasswordSealed) => {
@@ -3525,140 +4341,85 @@ pub fn setup(args: &[String]) -> ExitCode {
                                 ));
                             }
                         }
+                    } else {
+                        steps.push((
+                            "Keyring unlock",
+                            SetupStepOutcome::Failed,
+                            format!(
+                                "aborted (password entry failed or empty); retry with `{keyring_arm_cmd}`"
+                            ),
+                        ));
                     }
                 }
-            } else {
-                steps.push((
-                    "Keyring unlock",
-                    SetupStepOutcome::Failed,
-                    format!(
-                        "aborted (password entry failed or empty); retry with `{keyring_arm_cmd}`"
-                    ),
-                ));
-            }
-        }
-        Err(refusal) => {
-            eprintln!("  {refusal}");
-            if refusal.contains("on NixOS irlume seals only the login password") {
-                steps.push((
-                    "Keyring unlock",
-                    SetupStepOutcome::Skipped,
-                    "not applicable on NixOS for this wallet kind (see docs/user/NIXOS.md)".into(),
-                ));
-            } else {
-                steps.push((
-                    "Keyring unlock",
-                    SetupStepOutcome::Failed,
-                    format!(
-                        "could not prepare keyring unlock; inspect the error above and retry with \
-                         `{keyring_arm_cmd}`"
-                    ),
-                ));
+            },
+            Err(refusal) => {
+                eprintln!("  {refusal}");
+                if refusal.contains("on NixOS irlume seals only the login password") {
+                    steps.push((
+                        "Keyring unlock",
+                        SetupStepOutcome::Skipped,
+                        "not applicable on NixOS for this wallet kind (see docs/user/NIXOS.md)"
+                            .into(),
+                    ));
+                } else {
+                    steps.push((
+                        "Keyring unlock",
+                        SetupStepOutcome::Failed,
+                        format!(
+                            "could not prepare keyring unlock; inspect the error above and retry with \
+                             `{keyring_arm_cmd}`"
+                        ),
+                    ));
+                }
             }
         }
     }
 
-    // 4. Recovery passphrase (manual follow-up).
-    let recovery_setup_cmd = setup_scoped_cmd("irlume recovery setup", &user);
+    // 4. Recovery passphrase (manual follow-up, gated by observed prerequisites).
     println!(
         "\n[4/6] Recovery passphrase (manual step; encrypts templates as a TPM/firmware backstop)"
     );
-    println!(
-        "  this command does not set the passphrase directly; run `{recovery_setup_cmd}` \
-         after enrollment (prompts for a separate recovery passphrase; requires a TPM)."
-    );
-    steps.push((
-        "Recovery passphrase",
-        SetupStepOutcome::Manual,
-        format!("run `{recovery_setup_cmd}`"),
-    ));
+    let recovery_status = match daemon_request(&Request::RecoveryStatus { user: user.clone() }) {
+        Ok(Response::RecoveryStatus {
+            encrypted,
+            recovery_set,
+            key_present,
+            tpm_present,
+        }) => Some((encrypted, recovery_set, key_present, tpm_present)),
+        _ => None,
+    };
+    let (rec_msg, rec_outcome, rec_note) =
+        setup_recovery_step(recovery_status, enrolled_profiles_after_step2, &user);
+    println!("  {rec_msg}");
+    steps.push(("Recovery passphrase", rec_outcome, rec_note));
 
-    // 5. Fingerprint (optional manual companion factor).
+    // 5. Fingerprint (optional manual companion factor, tri-state).
     println!("\n[5/6] Fingerprint (optional companion factor; manual step)");
-    match irlume_fingerprint::device_name() {
-        Some(n) => {
-            let fp_add_cmd = setup_scoped_cmd("irlume fingerprint add", &user);
-            let fp_enable_cmd = setup_scoped_cmd("sudo irlume fingerprint enable", &user);
-            println!(
-                "  reader '{n}' present; manage manually with `{fp_add_cmd}` / `{fp_enable_cmd}`"
-            );
-            steps.push((
-                "Fingerprint",
-                SetupStepOutcome::Manual,
-                format!("run `{fp_add_cmd}` / `{fp_enable_cmd}`"),
-            ));
-        }
-        None => {
-            println!("  no fingerprint reader detected; skipping");
-            steps.push((
-                "Fingerprint",
-                SetupStepOutcome::Skipped,
-                "no fingerprint reader detected".into(),
-            ));
-        }
-    }
+    let (fp_msg, fp_outcome, fp_note) = setup_fingerprint_step(&fp_obs, &user);
+    println!("  {fp_msg}");
+    steps.push(("Fingerprint", fp_outcome, fp_note));
 
-    // 6. Login wiring (manual follow-up).
+    // 6. Login wiring (manual follow-up, shared active-surface decision).
     println!("\n[6/6] PAM login wiring (manual step)");
     let nixos = crate::nixos::host_is_nixos();
     let manager = crate::pamwire::login_manager_fact();
     let raw_surfaces = crate::pamwire::surface_facts();
-    let surface_views: Vec<SetupLoginSurface<'_>> = raw_surfaces
-        .iter()
-        .map(|s| SetupLoginSurface {
-            id: s.id,
-            role: s.role,
-            present: s.present,
-            wired: s.wired,
-            mode: s.mode,
-        })
-        .collect();
-    for line in setup_login_guidance_lines(
+    let remote_blocked = crate::pamwire::active_dm_face_blocked();
+    let decision = crate::pamwire::active_surface_decision(
         nixos,
-        manager.name.as_deref(),
-        &manager.services,
-        &surface_views,
-    ) {
+        &manager,
+        &raw_surfaces,
+        remote_blocked,
+        rgb_only_tier,
+        method.face_disabled(),
+    );
+    let (login_lines, login_summary) = setup_login_guidance(&decision);
+    for line in login_lines {
         println!("  {line}");
     }
-    steps.push((
-        "PAM login wiring",
-        SetupStepOutcome::Manual,
-        if nixos {
-            "configure `services.irlume.pam.services` and rebuild".into()
-        } else {
-            "run `irlume login enable` then `sudo irlume login enable --apply`".into()
-        },
-    ));
+    steps.push(("PAM login wiring", SetupStepOutcome::Manual, login_summary));
 
-    // Summary of succeeded, failed, skipped, and manual steps.
-    println!("\nSetup summary:");
-    let mut failed_count = 0usize;
-    for (name, outcome, note) in &steps {
-        let tag = match outcome {
-            SetupStepOutcome::Succeeded => "ok",
-            SetupStepOutcome::Failed => {
-                failed_count += 1;
-                "failed"
-            }
-            SetupStepOutcome::Skipped => "skipped",
-            SetupStepOutcome::Manual => "manual",
-        };
-        println!("  [{tag}] {name}: {note}");
-    }
-
-    let status_cmd = setup_scoped_cmd("irlume status", &user);
-    if failed_count > 0 {
-        eprintln!(
-            "\n=== setup incomplete: {failed_count} step(s) failed. Follow the recovery notes above and check `{status_cmd}`. ==="
-        );
-        return ExitCode::FAILURE;
-    }
-
-    println!(
-        "\n=== setup complete (manual follow-up steps listed above). Check `{status_cmd}` and `irlume login status` any time. Troubleshoot with `irlume logs`. ==="
-    );
-    ExitCode::SUCCESS
+    finish_setup_summary(&steps, &user)
 }
 
 /// Enroll via the daemon (capture happens daemon-side; no camera contention).
@@ -3701,7 +4462,7 @@ fn run_enroll(user: &str, reset: bool) -> bool {
             true
         }
         Ok(Response::Error(e)) | Err(e) => {
-            eprintln!("  enroll failed: {e}");
+            eprintln!("  enroll failed: {}", format_enroll_error(&e));
             false
         }
         Ok(other) => {
@@ -6092,22 +6853,63 @@ irlume:
     }
 
     #[test]
-    fn setup_login_guidance_adapts_to_desktop_mode_and_nixos() {
-        use super::{setup_login_guidance_lines, SetupLoginSurface};
+    fn setup_login_guidance_adapts_to_desktop_mode_exclusions_and_nixos() {
+        use super::setup_login_guidance;
+        use crate::pamwire::{
+            ActiveLoginWiring, ActiveSurfaceDecision, LockSurfaceState, SurfaceReadState,
+        };
+
+        let make_decision = |active_dm: Option<&str>,
+                             active_greeter: ActiveLoginWiring,
+                             lock_surface: Option<LockSurfaceState>,
+                             remote_seat_blocked: Option<(&str, &str)>,
+                             nixos: bool,
+                             rgb_only_tier: bool,
+                             active_is_cosmic: bool| {
+            let lock_unreadable = lock_surface
+                .as_ref()
+                .is_some_and(|l| l.read_state != SurfaceReadState::Readable);
+            let greeter_uncertain = matches!(
+                active_greeter,
+                ActiveLoginWiring::UnrecognizedManager { .. }
+                    | ActiveLoginWiring::Unreadable { .. }
+                    | ActiveLoginWiring::NoActiveManager {
+                        any_greeter_face_wired: None,
+                        ..
+                    }
+            );
+            let apply_permitted = !(nixos
+                || remote_seat_blocked.is_some()
+                || greeter_uncertain
+                || (rgb_only_tier && lock_unreadable));
+            ActiveSurfaceDecision {
+                active_dm: active_dm.map(str::to_owned),
+                active_greeter,
+                lock_surface,
+                remote_seat_blocked: remote_seat_blocked
+                    .map(|(dm, why)| (dm.to_owned(), why.to_owned())),
+                nixos,
+                rgb_only_tier,
+                face_disabled_method: false,
+                apply_permitted,
+                active_is_cosmic,
+            }
+        };
+
         // 1. COSMIC: must instruct `yes`, never empty Enter.
-        let cosmic = setup_login_guidance_lines(
-            false,
+        let (lines, summary) = setup_login_guidance(&make_decision(
             Some("cosmic-greeter"),
-            &["cosmic-greeter"],
-            &[SetupLoginSurface {
-                id: "cosmic-greeter",
-                role: "login-screen",
-                present: true,
-                wired: true,
-                mode: Some("on-demand"),
-            }],
-        )
-        .join("\n");
+            ActiveLoginWiring::Wired {
+                service: "cosmic-greeter".into(),
+                mode: "on-demand",
+            },
+            None,
+            None,
+            false,
+            false,
+            true,
+        ));
+        let cosmic = lines.join("\n");
         assert!(
             cosmic.contains("type `yes`") && cosmic.contains("irlume login status"),
             "{cosmic}"
@@ -6116,84 +6918,201 @@ irlume:
             !cosmic.contains("leave the password empty and press Enter"),
             "COSMIC guidance must not advise empty Enter: {cosmic}"
         );
+        assert!(!summary.contains("login enable --apply"), "{summary}");
 
-        // 2. Standard on-demand (plasmalogin).
-        let plasma = setup_login_guidance_lines(
-            false,
+        // 2. Standard on-demand (plasmalogin unwired).
+        let (lines, summary) = setup_login_guidance(&make_decision(
             Some("plasmalogin"),
-            &["plasmalogin"],
-            &[SetupLoginSurface {
-                id: "plasmalogin",
-                role: "login-screen",
+            ActiveLoginWiring::NotWired {
+                service: "plasmalogin".into(),
                 present: true,
-                wired: true,
-                mode: Some("on-demand"),
-            }],
-        )
-        .join("\n");
+                mode: None,
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let plasma = lines.join("\n");
         assert!(
             plasma.contains("leave the password empty and press Enter")
-                && plasma.contains("irlume login status"),
-            "{plasma}"
+                && plasma.contains("sudo irlume login enable --apply")
+                && summary.contains("sudo irlume login enable --apply"),
+            "{plasma} / {summary}"
         );
 
-        // 3. Face-first wired stack: must not prescribe empty Enter.
-        let face_first = setup_login_guidance_lines(
-            false,
+        // 3. Face-first wired stack: must not prescribe empty Enter or redundant --apply.
+        let (lines, summary) = setup_login_guidance(&make_decision(
             Some("sddm"),
-            &["sddm"],
-            &[SetupLoginSurface {
-                id: "sddm",
-                role: "login-screen",
-                present: true,
-                wired: true,
-                mode: Some("face-first"),
-            }],
-        )
-        .join("\n");
+            ActiveLoginWiring::Wired {
+                service: "sddm".into(),
+                mode: "face-first",
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let face_first = lines.join("\n");
         assert!(
-            face_first.contains("face-first mode") && face_first.contains("irlume login status"),
-            "{face_first}"
-        );
-        assert!(
-            !face_first.contains("leave the password empty and press Enter"),
-            "face-first guidance must not advise empty Enter: {face_first}"
+            face_first.contains("face-first mode")
+                && face_first.contains("irlume login status")
+                && !face_first.contains("leave the password empty and press Enter")
+                && !face_first.contains("login enable --apply")
+                && !summary.contains("login enable --apply"),
+            "{face_first} / {summary}"
         );
 
-        // 4. NixOS: directs to declarative module config, not `login enable --apply`.
-        let nixos =
-            setup_login_guidance_lines(true, Some("gdm"), &["gdm-password"], &[]).join("\n");
+        // 4. NixOS: directs to declarative module config, never `login enable --apply`.
+        let (lines, summary) = setup_login_guidance(&make_decision(
+            Some("gdm"),
+            ActiveLoginWiring::NotWired {
+                service: "gdm-password".into(),
+                present: true,
+                mode: None,
+            },
+            None,
+            None,
+            true,
+            false,
+            false,
+        ));
+        let nixos = lines.join("\n");
         assert!(
             nixos.contains("services.irlume.pam.services")
-                && !nixos.contains("sudo irlume login enable --apply")
-                && nixos.contains("irlume login status"),
-            "{nixos}"
+                && !nixos.contains("login enable --apply")
+                && !summary.contains("login enable --apply"),
+            "{nixos} / {summary}"
         );
 
-        // 5. Dual-DE host: active GDM with `cosmic-greeter` installed on disk
-        // still gets standard on-demand guidance alongside the COSMIC note.
-        let dual_de = setup_login_guidance_lines(
-            false,
-            Some("gdm"),
-            &["gdm-password"],
-            &[SetupLoginSurface {
-                id: "cosmic-greeter",
-                role: "login-screen",
+        // 5. Active SDDM with dormant cosmic-greeter installed on disk: must NOT
+        // print COSMIC `yes` trigger hint (R2-DIAG-BUG-005).
+        let (lines, _) = setup_login_guidance(&make_decision(
+            Some("sddm"),
+            ActiveLoginWiring::NotWired {
+                service: "sddm".into(),
                 present: true,
-                wired: false,
                 mode: None,
-            }],
-        )
-        .join("\n");
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let sddm_with_dormant_cosmic = lines.join("\n");
         assert!(
-            dual_de.contains("type `yes`")
-                && dual_de.contains("leave the password empty and press Enter")
-                && dual_de.contains("irlume login status"),
-            "dual-DE active GDM host with cosmic-greeter installed must keep standard guidance: {dual_de}"
+            !sddm_with_dormant_cosmic.contains("type `yes`")
+                && sddm_with_dormant_cosmic.contains("leave the password empty and press Enter"),
+            "{sddm_with_dormant_cosmic}"
         );
 
-        // 6. No active manager and no wired surfaces: neutral trigger overview.
-        let headless = setup_login_guidance_lines(false, None, &[], &[]).join("\n");
+        // 6. Remote-seat LightDM exclusion: NO apply advice in step 6 or summary.
+        let (lines, summary) = setup_login_guidance(&make_decision(
+            Some("lightdm"),
+            ActiveLoginWiring::NotWired {
+                service: "lightdm".into(),
+                present: true,
+                mode: None,
+            },
+            None,
+            Some(("lightdm", "XDMCP enabled")),
+            false,
+            false,
+            false,
+        ));
+        let remote = lines.join("\n");
+        assert!(
+            remote.contains("excluded")
+                && !remote.contains("login enable --apply")
+                && !summary.contains("login enable --apply"),
+            "{remote} / {summary}"
+        );
+
+        // 7. Unrecognized display manager: NO apply advice in step 6 or summary.
+        let (lines, summary) = setup_login_guidance(&make_decision(
+            Some("unmapped"),
+            ActiveLoginWiring::UnrecognizedManager {
+                dm: "unmapped".into(),
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let unmapped = lines.join("\n");
+        assert!(
+            unmapped.contains("no PAM wiring recipe")
+                && !unmapped.contains("login enable --apply")
+                && !summary.contains("login enable --apply"),
+            "{unmapped} / {summary}"
+        );
+
+        // 8. Unreadable active greeter: NO apply advice in step 6 or summary.
+        let (lines, summary) = setup_login_guidance(&make_decision(
+            Some("gdm"),
+            ActiveLoginWiring::Unreadable {
+                service: "gdm-password".into(),
+                read_state: SurfaceReadState::Unreadable,
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let unreadable = lines.join("\n");
+        assert!(
+            unreadable.contains("unreadable")
+                && !unreadable.contains("login enable --apply")
+                && !summary.contains("login enable --apply"),
+            "{unreadable} / {summary}"
+        );
+
+        // 9. RGB-only tier: scopes guidance to live-session lock screens only.
+        let (lines, summary) = setup_login_guidance(&make_decision(
+            Some("sddm"),
+            ActiveLoginWiring::NotWired {
+                service: "sddm".into(),
+                present: true,
+                mode: None,
+            },
+            Some(LockSurfaceState {
+                id: "kde".into(),
+                present: true,
+                read_state: SurfaceReadState::Readable,
+                mode: None,
+            }),
+            None,
+            false,
+            true,
+            false,
+        ));
+        let rgb = lines.join("\n");
+        assert!(
+            rgb.contains("live-session lock screens only")
+                && rgb.contains("does not unlock cold login")
+                && summary.contains("lock screen"),
+            "{rgb} / {summary}"
+        );
+
+        // 10. No active manager and no wired surfaces: neutral trigger overview.
+        let (lines, _) = setup_login_guidance(&make_decision(
+            None,
+            ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: Some(false),
+                any_lock_face_wired: Some(false),
+            },
+            None,
+            None,
+            false,
+            false,
+            false,
+        ));
+        let headless = lines.join("\n");
         assert!(
             headless.contains("depend on your desktop and PAM mode")
                 && headless.contains("COSMIC")
@@ -6213,5 +7132,159 @@ irlume:
             setup_scoped_cmd("irlume recovery setup", "o'brien;id"),
             "irlume recovery setup --user 'o'\"'\"'brien;id'"
         );
+    }
+
+    #[test]
+    fn observe_install_origin_preserves_unverified_and_partial_confidence() {
+        use super::{
+            observe_install_origin_with, InstallOrigin, InstallOriginObservation, SystemCommand,
+        };
+        use irlume_common::platform::DistroFamily;
+
+        // Primary query timeout/failure stays Unverified instead of Source.
+        let obs = observe_install_origin_with(
+            DistroFamily::Fedora,
+            |_, _| Err("rpm query failed (TimedOut)".into()),
+            |_, _| Ok(String::new()),
+        );
+        assert!(
+            matches!(obs, InstallOriginObservation::Unverified(_)),
+            "{obs:?}"
+        );
+
+        // Confirmed absent is Confirmed(Source).
+        let obs = observe_install_origin_with(
+            DistroFamily::Fedora,
+            |_, _| {
+                Ok((
+                    Some(1),
+                    "package irlume is not installed\n".into(),
+                    String::new(),
+                ))
+            },
+            |_, _| Ok(String::new()),
+        );
+        assert_eq!(
+            obs,
+            InstallOriginObservation::Confirmed(InstallOrigin::Source)
+        );
+
+        // Installed package with failed secondary repo query -> InstalledRepoUnverified.
+        let obs = observe_install_origin_with(
+            DistroFamily::Debian,
+            |cmd, _| {
+                assert_eq!(cmd, SystemCommand::DpkgQuery);
+                Ok((Some(0), "install ok installed".into(), String::new()))
+            },
+            |_, _| Err("apt-cache timed out".into()),
+        );
+        assert_eq!(
+            obs,
+            InstallOriginObservation::InstalledRepoUnverified(InstallOrigin::LocalDeb)
+        );
+    }
+
+    #[test]
+    fn fingerprint_observation_and_setup_helpers_preserve_tristate_and_prerequisites() {
+        use super::{
+            format_enroll_error, format_status_fingerprint_line, observe_fingerprint_with,
+            setup_camera_step, setup_deps_step, setup_fingerprint_step, setup_recovery_step,
+            DepsRow, FingerprintObservation, SetupHealthObservation, SetupStepOutcome,
+        };
+
+        // Unnamed present reader must NOT be reported absent or skipped (R2-PARITY-032).
+        let unnamed = observe_fingerprint_with(Some(true), Vec::new);
+        assert_eq!(
+            unnamed,
+            FingerprintObservation::Present { names: Vec::new() }
+        );
+        assert!(format_status_fingerprint_line(&unnamed).contains("present"));
+        let (_, outcome, _) = setup_fingerprint_step(&unnamed, "tester");
+        assert_eq!(outcome, SetupStepOutcome::Manual);
+
+        // Failed D-Bus / timeout stays Unknown, never "none".
+        let unknown = observe_fingerprint_with(None, Vec::new);
+        assert_eq!(unknown, FingerprintObservation::Unknown);
+        let status_unknown = format_status_fingerprint_line(&unknown);
+        assert!(status_unknown.contains("unknown") && !status_unknown.contains("none"));
+        let (msg, outcome, _) = setup_fingerprint_step(&unknown, "tester");
+        assert_eq!(outcome, SetupStepOutcome::Manual);
+        assert!(!msg.contains("no fingerprint reader detected"), "{msg}");
+
+        // Optional TPM absent does not fail setup_deps_step (R2-DIAG-BUG-024).
+        let (outcome, note) = setup_deps_step(&[
+            ("litert backend", DepsRow::Present),
+            ("TPM", DepsRow::Missing("no tpm".into())),
+            ("camera (v4l)", DepsRow::Present),
+        ]);
+        assert_eq!(outcome, SetupStepOutcome::Manual);
+        assert!(note.contains("optional TPM absent"), "{note}");
+
+        // Capture stop block fails Camera readiness when face is enabled.
+        let (outcome, note) = setup_camera_step(
+            &SetupHealthObservation {
+                answered: true,
+                tier: Some("secure".into()),
+                rgb: "none".into(),
+                ir: "none".into(),
+                capture_blocked: true,
+            },
+            false,
+        );
+        assert_eq!(outcome, SetupStepOutcome::Failed);
+        assert!(note.contains("capture blocked"), "{note}");
+
+        // Fingerprint-only policy (face disabled) skips camera readiness even
+        // when the daemon reports tier="none".
+        let no_cam_health = SetupHealthObservation {
+            answered: true,
+            tier: Some("none".into()),
+            rgb: "none".into(),
+            ir: "none".into(),
+            capture_blocked: false,
+        };
+        assert_eq!(
+            setup_camera_step(&no_cam_health, false).0,
+            SetupStepOutcome::Failed
+        );
+        let (fp_only_outcome, fp_only_note) = setup_camera_step(&no_cam_health, true);
+        assert_eq!(fp_only_outcome, SetupStepOutcome::Skipped);
+        assert!(fp_only_note.contains("not applicable"), "{fp_only_note}");
+
+        // Recovery prerequisites (R2-PARITY-011).
+        let (msg, outcome, _) =
+            setup_recovery_step(Some((false, false, false, false)), Some(1), "tester");
+        assert_eq!(outcome, SetupStepOutcome::Skipped);
+        assert!(msg.contains("no TPM"), "{msg}");
+        let (msg, outcome, _) =
+            setup_recovery_step(Some((false, false, false, true)), Some(0), "tester");
+        assert_eq!(outcome, SetupStepOutcome::Manual);
+        assert!(msg.contains("no enrollment stored yet"), "{msg}");
+        let (msg, outcome, _) =
+            setup_recovery_step(Some((true, true, false, true)), Some(1), "tester");
+        assert_eq!(outcome, SetupStepOutcome::Manual);
+        assert!(
+            msg.contains("irlume recovery restore --user 'tester'"),
+            "{msg}"
+        );
+
+        // Duplicate hardware prefix formatting (R2-VM-BACK-002).
+        assert_eq!(
+            format_enroll_error("hardware: hardware: : no camera found"),
+            "hardware: no camera found"
+        );
+
+        // Setup keyring preflight distinguishes non-GNOME session from unwired login stack.
+        assert!(matches!(
+            super::classify_setup_token_refusal(format!(
+                "{}. Run `irlume keyring arm` from a GNOME session",
+                crate::gkr_session::NOT_A_GNOME_SESSION
+            )),
+            super::SetupKeyringPreflight::DeferNonGnomeSession(_)
+        ));
+        assert!(matches!(
+            super::classify_setup_token_refusal("gdm-password is not wired".into()),
+            super::SetupKeyringPreflight::DeferForWiring(_)
+        ));
     }
 }

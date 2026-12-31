@@ -592,6 +592,10 @@
             "scans": {
               "type": "integer",
               "minimum": 0
+            },
+            "has_compatible_scans": {
+              "description": "Whether enrolled profiles include at least one scan compatible with the currently loaded recognizer. Omitted when enrollment is unknown, no profiles are stored, or an older daemon does not supply per-recognizer scan counts.",
+              "type": "boolean"
             }
           },
           "if": {
@@ -615,6 +619,11 @@
                 {
                   "required": [
                     "scans"
+                  ]
+                },
+                {
+                  "required": [
+                    "has_compatible_scans"
                   ]
                 }
               ]
@@ -1047,6 +1056,10 @@
             "not-loaded",
             "unknown"
           ]
+        },
+        "declarative_pam": {
+          "description": "Optional flag set to true on hosts where the OS owns PAM stacks declaratively (for example NixOS), so imperative PAM write actions do not apply. Omitted otherwise.",
+          "type": "boolean"
         }
       }
     },
@@ -1098,6 +1111,13 @@
           "enum": [
             "non-utf8",
             "unreadable"
+          ]
+        },
+        "blocked_reason": {
+          "description": "Optional closed reason explaining why irlume deliberately excludes face authentication on this surface (for example `remote_seat_lightdm` when LightDM serves remote XDMCP/VNC seats). Omitted when not excluded.",
+          "type": "string",
+          "enum": [
+            "remote_seat_lightdm"
           ]
         }
       },
@@ -2048,6 +2068,14 @@
             "source"
           ]
         },
+        "install_channel_observation": {
+          "description": "Optional confidence state for `install_channel`: `confirmed` when package ownership and repository checks completed, `partial` when package ownership succeeded but repository origin lookup failed/timed out, or `unverified` when the package manager query itself failed/timed out (in which case `install_channel` falls back to `source` for v1 compatibility and check `install_channel` is `unknown`).",
+          "enum": [
+            "confirmed",
+            "partial",
+            "unverified"
+          ]
+        },
         "checks": {
           "type": "array",
           "items": {
@@ -2159,11 +2187,13 @@
       "properties": {
         "numerator": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 4294967295
         },
         "denominator": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 4294967295
         }
       }
     },
@@ -2178,11 +2208,13 @@
       "properties": {
         "width": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 4294967295
         },
         "height": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 4294967295
         },
         "fourcc": {
           "type": "string",
@@ -2356,7 +2388,8 @@
         },
         "failure_count": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "delivered_num": {
           "type": "integer",
@@ -2368,19 +2401,23 @@
         },
         "floor_num": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "floor_den": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "tolerance_percent": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "window_count": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         },
         "window_span_us": {
           "type": "integer",

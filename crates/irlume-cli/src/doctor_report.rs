@@ -87,6 +87,8 @@ pub struct Report {
     checks: Vec<Check>,
     record_notes: bool,
     notes: Vec<Note>,
+    buffer_human: bool,
+    human_lines: Vec<String>,
 }
 
 impl Report {
@@ -96,6 +98,22 @@ impl Report {
             checks: Vec::new(),
             record_notes: false,
             notes: Vec::new(),
+            buffer_human: false,
+            human_lines: Vec::new(),
+        }
+    }
+
+    /// Run a human `doctor` report while buffering printed lines so the caller
+    /// can emit a concise primary-finding summary at the top before printing
+    /// the full section lines (R2-DIAG-IMP-001).
+    pub fn new_human_buffered() -> Self {
+        Report {
+            mode: Mode::Human,
+            checks: Vec::new(),
+            record_notes: false,
+            notes: Vec::new(),
+            buffer_human: true,
+            human_lines: Vec::new(),
         }
     }
 
@@ -107,11 +125,31 @@ impl Report {
             checks: Vec::new(),
             record_notes: true,
             notes: Vec::new(),
+            buffer_human: false,
+            human_lines: Vec::new(),
         }
     }
 
     pub fn human(&self) -> bool {
         self.mode == Mode::Human
+    }
+
+    pub fn buffers_human(&self) -> bool {
+        self.buffer_human
+    }
+
+    pub fn push_human_line(&mut self, line: String) {
+        if self.buffer_human {
+            self.human_lines.push(line);
+        }
+    }
+
+    pub fn checks(&self) -> &[Check] {
+        &self.checks
+    }
+
+    pub fn into_human_lines(self) -> Vec<String> {
+        self.human_lines
     }
 
     pub fn collects_notes(&self) -> bool {
@@ -298,12 +336,17 @@ fn without_camera_nodes(text: &str) -> String {
 }
 
 /// Print a `doctor` line, unless this run is collecting for the machine report
-/// (or recording non-check notes for the in-TUI `DoctorSheet`).
+/// (or recording non-check notes for the in-TUI `DoctorSheet`, or buffering
+/// human lines so `irlume doctor` can print its top primary finding first).
 #[macro_export]
 macro_rules! dout {
     ($report:expr, $($arg:tt)*) => {
         if $report.human() {
-            println!($($arg)*);
+            if $report.buffers_human() {
+                $report.push_human_line(format!($($arg)*));
+            } else {
+                println!($($arg)*);
+            }
         } else if $report.collects_notes() {
             $report.push_note(format!($($arg)*));
         }

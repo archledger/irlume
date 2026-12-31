@@ -291,6 +291,73 @@ pub(crate) fn seal_storage_advice(user: &str) -> Option<seal_storage::SealAdvice
     seal_storage::state_dir_guidance(&sealed)
 }
 
+/// Human-readable label for a sealed keyring secret kind.
+pub(crate) fn keyring_kind_label(kind: Option<irlume_common::KeyringSecretKind>) -> &'static str {
+    use irlume_common::KeyringSecretKind as K;
+    match kind {
+        Some(K::LoginPassword) => "login password",
+        Some(K::KdeWalletKey) => "KDE wallet key",
+        Some(K::GnomeKeyringToken) => "GNOME keyring token",
+        None => "kind unknown (older irlumed or unreadable envelope)",
+    }
+}
+
+/// Kind-aware PCR-drift guidance shared by `irlume keyring status` and human
+/// `irlume status`.
+pub(crate) fn keyring_drift_remedy_short(
+    kind: Option<irlume_common::KeyringSecretKind>,
+) -> &'static str {
+    use irlume_common::KeyringSecretKind as K;
+    match kind {
+        Some(K::LoginPassword | K::KdeWalletKey) => {
+            "run `sudo irlume reseal` or `irlume keyring arm` after checking docs/user/KEYRING.md"
+        }
+        Some(K::GnomeKeyringToken) => {
+            "sign in once with your typed password at the wired login screen to re-bind; keep the existing token envelope"
+        }
+        None => {
+            "inspect with `irlume diag` and docs/user/KEYRING.md before repairing; do not erase an unidentified envelope"
+        }
+    }
+}
+
+/// Format the human `irlume status` line for `Response::KeyringInfo`.
+/// Never prints an unqualified green checkmark on drift, unverified PCRs, or an
+/// unreadable/unidentified envelope.
+pub(crate) fn format_status_keyring_line(
+    armed: bool,
+    policy: Option<&str>,
+    drifted: Option<bool>,
+    kind: Option<irlume_common::KeyringSecretKind>,
+) -> String {
+    if !armed {
+        return "not armed (run `irlume keyring arm`)".into();
+    }
+    let kind_label = keyring_kind_label(kind);
+    let tier = policy.map(|p| format!(", {p}")).unwrap_or_default();
+    match drifted {
+        Some(true) => format!(
+            "armed ({kind_label}{tier}) - PCR DRIFT \u{26a0} ({})",
+            keyring_drift_remedy_short(kind)
+        ),
+        Some(false) => match kind {
+            Some(_) => format!("armed \u{2705} ({kind_label}{tier}; PCRs match seal)"),
+            None => format!("armed ({kind_label}{tier}; PCRs match seal)"),
+        },
+        None => format!("armed ({kind_label}{tier}; PCR drift unverified)"),
+    }
+}
+
+/// Format the human `irlume status` line for a legacy `Response::HasPassword`
+/// fallback where neither secret kind nor PCR state was checked.
+pub(crate) fn format_status_keyring_legacy_line(armed: bool) -> &'static str {
+    if armed {
+        "armed; PCRs unchecked"
+    } else {
+        "not armed (run `irlume keyring arm`)"
+    }
+}
+
 /// Format `irlume keyring status` output for an armed envelope, surfacing PCR
 /// drift state and secret-kind provenance without falsely promising delivery or
 /// attributing an unknown kind solely to daemon age.
@@ -301,12 +368,7 @@ fn format_armed_keyring_status(
     kind: Option<irlume_common::KeyringSecretKind>,
 ) -> Vec<String> {
     use irlume_common::KeyringSecretKind as K;
-    let kind_label = match kind {
-        Some(K::LoginPassword) => "login password",
-        Some(K::KdeWalletKey) => "KDE wallet key",
-        Some(K::GnomeKeyringToken) => "GNOME keyring token",
-        None => "kind unknown (older irlumed or unreadable envelope)",
-    };
+    let kind_label = keyring_kind_label(kind);
     let tier = policy.map(|p| format!(", {p}")).unwrap_or_default();
     let mut lines = Vec::new();
     match drifted {
@@ -543,59 +605,21 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
                 }
             }
         }
-        Some("status") => {
-            // Ask for the detail first. WHAT is armed now changes what the
-            // user can expect from their own password: a GNOME token means
-            // their password no longer opens that keyring, which is not
-            // something to leave them to discover.
-            match daemon_request(&irlume_common::Request::KeyringInfo { user: user.clone() }) {
-                Ok(irlume_common::Response::KeyringInfo {
-                    armed: true,
-                    policy,
-                    drifted,
-                    kind,
-                    ..
-                }) => {
-                    for line in format_armed_keyring_status(&user, policy.as_deref(), drifted, kind)
-                    {
-                        println!("{line}");
-                    }
-                    if kind == Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) {
-                        print_token_upgrade_notice(&user);
-                    }
-                    std::process::ExitCode::SUCCESS
+        Some("status") => match query_keyring_status_with(&user, daemon_request) {
+            Ok((lines, is_token)) => {
+                for line in lines {
+                    println!("{line}");
                 }
-                Ok(irlume_common::Response::KeyringInfo { armed: false, .. }) => {
-                    println!("[keyring] '{user}': keyring unlock is not armed");
-                    std::process::ExitCode::SUCCESS
+                if is_token {
+                    print_token_upgrade_notice(&user);
                 }
-                // A daemon predating KeyringInfo answers with an error; the
-                // armed bit is still worth reporting.
-                Ok(irlume_common::Response::HasPassword(armed)) => {
-                    println!(
-                        "[keyring] '{user}': keyring unlock is {}",
-                        if armed {
-                            "ARMED (kind and PCR drift unverified)"
-                        } else {
-                            "not armed"
-                        }
-                    );
-                    std::process::ExitCode::SUCCESS
-                }
-                Ok(irlume_common::Response::Error(e)) => {
-                    eprintln!("[keyring] status failed: {e}");
-                    std::process::ExitCode::FAILURE
-                }
-                Ok(other) => {
-                    eprintln!("[keyring] unexpected response: {other:?}");
-                    std::process::ExitCode::FAILURE
-                }
-                Err(e) => {
-                    eprintln!("[keyring] status failed: {e}");
-                    std::process::ExitCode::FAILURE
-                }
+                std::process::ExitCode::SUCCESS
             }
-        }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some("forget") => {
             // irlumed decides a disarm on the envelope it holds at that
             // moment (`DisarmKeyring`) and keeps a GNOME keyring token. A
@@ -683,10 +707,64 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
     }
 }
 
+/// Query `irlume keyring status`, falling back once to `HasSealedPassword` ONLY
+/// on an exact legacy `Response::Error("bad request")` while keeping secret
+/// kind and PCR drift explicitly unverified. Never masks refusals, timeouts, or
+/// store errors from current daemons.
+fn query_keyring_status_with(
+    user: &str,
+    mut send: impl FnMut(&irlume_common::Request) -> Result<irlume_common::Response, String>,
+) -> Result<(Vec<String>, bool), String> {
+    use irlume_common::{KeyringSecretKind, Request, Response};
+    let reply = match send(&Request::KeyringInfo {
+        user: user.to_string(),
+    }) {
+        Ok(Response::Error(ref message)) if message == "bad request" => {
+            send(&Request::HasSealedPassword {
+                user: user.to_string(),
+            })
+        }
+        other => other,
+    };
+    match reply {
+        Ok(Response::KeyringInfo {
+            armed: true,
+            policy,
+            drifted,
+            kind,
+            ..
+        }) => Ok((
+            format_armed_keyring_status(user, policy.as_deref(), drifted, kind),
+            kind == Some(KeyringSecretKind::GnomeKeyringToken),
+        )),
+        Ok(Response::KeyringInfo { armed: false, .. }) => Ok((
+            vec![format!("[keyring] '{user}': keyring unlock is not armed")],
+            false,
+        )),
+        Ok(Response::HasPassword(armed)) => Ok((
+            vec![format!(
+                "[keyring] '{user}': keyring unlock is {}",
+                if armed {
+                    "ARMED (kind and PCR drift unverified)"
+                } else {
+                    "not armed"
+                }
+            )],
+            false,
+        )),
+        Ok(Response::Error(e)) => Err(format!("[keyring] status failed: {e}")),
+        Ok(other) => Err(format!("[keyring] unexpected response: {other:?}")),
+        Err(e) => Err(format!("[keyring] status failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod keyring_status_tests {
-    use super::format_armed_keyring_status;
-    use irlume_common::KeyringSecretKind as K;
+    use super::{
+        format_armed_keyring_status, format_status_keyring_legacy_line, format_status_keyring_line,
+        query_keyring_status_with,
+    };
+    use irlume_common::{KeyringSecretKind as K, Request, Response};
 
     #[test]
     fn keyring_status_surfaces_pcr_drift_and_distinguishes_kind_and_verification() {
@@ -754,6 +832,133 @@ mod keyring_status_tests {
                     && !unverified.contains('\u{2705}'),
                 "kind={kind:?}: {unverified}"
             );
+        }
+    }
+
+    #[test]
+    fn status_keyring_line_matches_kind_and_never_applauds_drift_or_unverified() {
+        assert_eq!(
+            format_status_keyring_line(false, None, None, None),
+            "not armed (run `irlume keyring arm`)"
+        );
+        assert_eq!(
+            format_status_keyring_legacy_line(true),
+            "armed; PCRs unchecked"
+        );
+        assert!(!format_status_keyring_legacy_line(true).contains('\u{2705}'));
+        assert_eq!(
+            format_status_keyring_legacy_line(false),
+            "not armed (run `irlume keyring arm`)"
+        );
+
+        let kinds = [
+            Some(K::LoginPassword),
+            Some(K::KdeWalletKey),
+            Some(K::GnomeKeyringToken),
+            None,
+        ];
+        for kind in kinds {
+            let drifted = format_status_keyring_line(true, Some("Tier 2"), Some(true), kind);
+            assert!(drifted.contains("PCR DRIFT"), "kind={kind:?}: {drifted}");
+            assert!(
+                !drifted.contains('\u{2705}'),
+                "drifted must not show green checkmark: {drifted}"
+            );
+            match kind {
+                Some(K::LoginPassword | K::KdeWalletKey) => {
+                    assert!(
+                        drifted.contains("sudo irlume reseal")
+                            && drifted.contains("irlume keyring arm"),
+                        "{drifted}"
+                    );
+                }
+                Some(K::GnomeKeyringToken) => {
+                    assert!(
+                        drifted.contains("typed password")
+                            && drifted.contains("wired login screen")
+                            && drifted.contains("keep the existing token envelope")
+                            && !drifted.contains("irlume keyring arm")
+                            && !drifted.contains("irlume reseal"),
+                        "token drift must recommend wired typed-password login: {drifted}"
+                    );
+                }
+                None => {
+                    assert!(
+                        drifted.contains("irlume diag")
+                            && drifted.contains("do not erase an unidentified envelope")
+                            && !drifted.contains("irlume keyring arm"),
+                        "unknown kind drift must stop at inspection: {drifted}"
+                    );
+                }
+            }
+
+            let unverified = format_status_keyring_line(true, None, None, kind);
+            assert!(
+                unverified.contains("PCR drift unverified") && !unverified.contains('\u{2705}'),
+                "unverified/unreadable envelope must not show green checkmark: {unverified}"
+            );
+
+            let clean = format_status_keyring_line(true, Some("Tier 2"), Some(false), kind);
+            assert!(clean.contains("PCRs match seal"), "kind={kind:?}: {clean}");
+            if kind.is_some() {
+                assert!(clean.contains('\u{2705}'), "kind={kind:?}: {clean}");
+            } else {
+                assert!(
+                    !clean.contains('\u{2705}'),
+                    "unknown kind must not print an unqualified green checkmark: {clean}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyring_status_falls_back_once_only_on_exact_legacy_bad_request() {
+        for armed in [true, false] {
+            let mut calls = Vec::new();
+            let (lines, is_token) = query_keyring_status_with("alice", |req| {
+                calls.push(match req {
+                    Request::KeyringInfo { .. } => "KeyringInfo",
+                    Request::HasSealedPassword { .. } => "HasSealedPassword",
+                    _ => "other",
+                });
+                match req {
+                    Request::KeyringInfo { .. } => Ok(Response::Error("bad request".into())),
+                    Request::HasSealedPassword { user } => {
+                        assert_eq!(user, "alice");
+                        Ok(Response::HasPassword(armed))
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .expect("legacy fallback succeeds");
+            assert_eq!(calls, vec!["KeyringInfo", "HasSealedPassword"]);
+            assert!(!is_token);
+            let joined = lines.join("\n");
+            if armed {
+                assert!(
+                    joined.contains("ARMED (kind and PCR drift unverified)")
+                        && !joined.contains('\u{2705}'),
+                    "{joined}"
+                );
+            } else {
+                assert!(joined.contains("not armed"), "{joined}");
+            }
+        }
+
+        // Current refusal, timeout, and store errors must NOT issue HasSealedPassword.
+        for reply in [
+            Ok(Response::Error("not authorized to inspect alice".into())),
+            Ok(Response::Error("store read I/O error".into())),
+            Err("timed out waiting for irlumed".into()),
+            Ok(Response::Pong),
+        ] {
+            let mut calls = 0usize;
+            let result = query_keyring_status_with("alice", |_| {
+                calls += 1;
+                reply.clone()
+            });
+            assert!(result.is_err(), "expected failure for {reply:?}");
+            assert_eq!(calls, 1, "must not fall back on {reply:?}");
         }
     }
 }

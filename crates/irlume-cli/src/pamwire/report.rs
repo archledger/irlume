@@ -186,48 +186,262 @@ fn any_face_login_wired(facts: &[SurfaceFact]) -> Option<bool> {
     }
 }
 
-/// Whether the active display manager's greeter authenticates with face or
-/// fingerprint, derived from the same effective-source observation used by
-/// [`surface_facts`] (including vendor-only PAM services when `/etc/pam.d` has
-/// no override), so doctor and `login status` always agree. Falls back to
-/// [`login_wired_by_mode`] when the active display manager is unknown or absent.
-pub(crate) fn active_login_wired_by_mode() -> bool {
-    let Some(dm) = active_display_manager() else {
-        return login_wired_by_mode();
-    };
-    let (primary, _fp) = dm_pam_services(&dm);
-    if primary == "(unknown)" {
-        return login_wired_by_mode();
+/// Whether a surface fact proves face authentication is wired on a cleanly
+/// readable UTF-8 stack. Keyring-only lines (fingerprint wallet handoff),
+/// reseal-only lines, and lossy non-UTF-8 reads never count as confirmed face
+/// wiring (R2-DIAG-BUG-004).
+fn is_readable_face_wired(fact: &SurfaceFact) -> bool {
+    fact.read_state == SurfaceReadState::Readable
+        && fact.present
+        && fact.wired
+        && matches!(fact.mode, Some("face-first" | "on-demand" | "verify"))
+}
+
+/// Active login greeter wiring resolved from one [`LoginManagerFact`] and one
+/// [`SurfaceFact`] slice, keeping unreadable/non-UTF-8 stacks, unrecognized
+/// display managers, and absent managers distinct from confirmed unwired stacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveLoginWiring {
+    /// Active greeter stack is cleanly readable UTF-8 with an active face rule.
+    Wired { service: String, mode: &'static str },
+    /// Active greeter stack is cleanly readable UTF-8 (or confirmed absent)
+    /// without a face rule (unwired, reseal-only, or fingerprint keyring-only).
+    NotWired {
+        service: String,
+        present: bool,
+        mode: Option<&'static str>,
+    },
+    /// Active greeter exists on disk (or dangling override) but could not be
+    /// read cleanly as UTF-8. Never suggest `--apply` or reconcile on uncertainty.
+    Unreadable {
+        service: String,
+        read_state: SurfaceReadState,
+    },
+    /// Active display manager was identified, but irlume has no wiring recipe.
+    UnrecognizedManager { dm: String },
+    /// No active display manager could be identified. Reports greeter and lock
+    /// surfaces separately so an unrelated lock or keyring-only line never
+    /// passes active-greeter wiring.
+    NoActiveManager {
+        any_greeter_face_wired: Option<bool>,
+        any_lock_face_wired: Option<bool>,
+    },
+}
+
+/// Resolved lock-screen surface summary from one [`SurfaceFact`] slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockSurfaceState {
+    pub(crate) id: String,
+    pub(crate) present: bool,
+    pub(crate) read_state: SurfaceReadState,
+    pub(crate) mode: Option<&'static str>,
+}
+
+/// Shared active-surface decision consumed by `irlume setup` (step 6 + final
+/// summary), `irlume doctor`, and `irlume login status` (R2-DIAG-BUG-004,
+/// R2-DIAG-BUG-005, R2-DIAG-IMP-003).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveSurfaceDecision {
+    pub(crate) active_dm: Option<String>,
+    pub(crate) active_greeter: ActiveLoginWiring,
+    pub(crate) lock_surface: Option<LockSurfaceState>,
+    pub(crate) remote_seat_blocked: Option<(String, String)>,
+    pub(crate) nixos: bool,
+    pub(crate) rgb_only_tier: bool,
+    pub(crate) face_disabled_method: bool,
+    /// Whether `sudo irlume login enable --apply` is applicable for this host
+    /// and active surface state. False on NixOS, remote-seat exclusion,
+    /// unrecognized display manager, or unreadable/non-UTF-8 active stacks.
+    pub(crate) apply_permitted: bool,
+    /// True only when COSMIC is the active login manager (or active wired
+    /// surface when no manager is identified); never inferred from a dormant
+    /// `cosmic-greeter` file beside another active display manager.
+    pub(crate) active_is_cosmic: bool,
+}
+
+/// Plain trigger explanation for a surface role and wiring mode (R2-DIAG-IMP-003).
+pub(crate) fn trigger_hint_for_surface(
+    service_id: &str,
+    role: &str,
+    mode: Option<&str>,
+) -> &'static str {
+    match mode {
+        Some("on-demand") if service_id == "cosmic-greeter" => {
+            "COSMIC on-demand -> type hidden `yes` (typing your password uses password sign-in)"
+        }
+        Some("on-demand") => {
+            "on-demand -> leave the password empty and press Enter (typing a password never starts the camera)"
+        }
+        Some("face-first") => {
+            "face-first -> scans automatically at the prompt (typing your password uses password sign-in)"
+        }
+        Some("keyring") => "keyring-only (fingerprint wallet unlock; no face rule)",
+        Some("verify") if role == ROLE_LOCK => "lock verify -> face verification at unlock prompt",
+        Some("verify") => "verify -> type hidden `yes` (unless hands-free is enabled)",
+        _ => "no face rule (password sign-in)",
     }
-    let facts = surface_facts();
-    if let Some(fact) = facts
+}
+
+/// Resolve the active login surface wiring from one [`LoginManagerFact`] and
+/// one [`SurfaceFact`] slice (R2-DIAG-BUG-004).
+pub(crate) fn active_login_wiring(
+    manager: &LoginManagerFact,
+    facts: &[SurfaceFact],
+) -> ActiveLoginWiring {
+    match manager.name.as_deref() {
+        Some(dm) if !manager.recognized => {
+            ActiveLoginWiring::UnrecognizedManager { dm: dm.to_owned() }
+        }
+        Some(_) => {
+            let Some(&primary) = manager.services.first() else {
+                return ActiveLoginWiring::UnrecognizedManager {
+                    dm: manager.name.clone().unwrap_or_default(),
+                };
+            };
+            if let Some(fact) = facts
+                .iter()
+                .find(|f| f.role == ROLE_LOGIN && f.id == primary)
+            {
+                return match fact.read_state {
+                    SurfaceReadState::Unreadable | SurfaceReadState::NonUtf8 => {
+                        ActiveLoginWiring::Unreadable {
+                            service: primary.to_owned(),
+                            read_state: fact.read_state,
+                        }
+                    }
+                    SurfaceReadState::Readable if is_readable_face_wired(fact) => {
+                        ActiveLoginWiring::Wired {
+                            service: primary.to_owned(),
+                            mode: fact.mode.unwrap_or("verify"),
+                        }
+                    }
+                    SurfaceReadState::Readable => ActiveLoginWiring::NotWired {
+                        service: primary.to_owned(),
+                        present: fact.present,
+                        mode: fact.mode,
+                    },
+                };
+            }
+            ActiveLoginWiring::NotWired {
+                service: primary.to_owned(),
+                present: false,
+                mode: None,
+            }
+        }
+        None => {
+            let eval_role = |role: &str| {
+                if facts
+                    .iter()
+                    .any(|f| f.role == role && is_readable_face_wired(f))
+                {
+                    Some(true)
+                } else if facts
+                    .iter()
+                    .any(|f| f.role == role && f.read_state != SurfaceReadState::Readable)
+                {
+                    None
+                } else {
+                    Some(false)
+                }
+            };
+            ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: eval_role(ROLE_LOGIN),
+                any_lock_face_wired: eval_role(ROLE_LOCK),
+            }
+        }
+    }
+}
+
+/// Compute the shared active-surface decision from one observation pass.
+pub(crate) fn active_surface_decision(
+    nixos: bool,
+    manager: &LoginManagerFact,
+    facts: &[SurfaceFact],
+    remote_seat_blocked: Option<(String, String)>,
+    rgb_only_tier: bool,
+    face_disabled_method: bool,
+) -> ActiveSurfaceDecision {
+    let active_greeter = active_login_wiring(manager, facts);
+    let lock_surface = facts
         .iter()
-        .find(|f| f.role == ROLE_LOGIN && f.id == primary)
-    {
-        return fact.wired;
+        .find(|f| f.role == ROLE_LOCK)
+        .map(|f| LockSurfaceState {
+            id: f.id.to_owned(),
+            present: f.present,
+            read_state: f.read_state,
+            mode: f.mode,
+        });
+    let lock_unreadable = lock_surface
+        .as_ref()
+        .is_some_and(|l| l.read_state != SurfaceReadState::Readable);
+    let greeter_uncertain = matches!(
+        active_greeter,
+        ActiveLoginWiring::UnrecognizedManager { .. }
+            | ActiveLoginWiring::Unreadable { .. }
+            | ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: None,
+                ..
+            }
+    );
+    let apply_permitted = !(nixos
+        || remote_seat_blocked.is_some()
+        || greeter_uncertain
+        || (rgb_only_tier && lock_unreadable));
+    let active_is_cosmic = match manager.name.as_deref() {
+        Some(dm) => {
+            dm.eq_ignore_ascii_case("cosmic-greeter")
+                || manager.services.contains(&"cosmic-greeter")
+        }
+        None => facts
+            .iter()
+            .any(|f| f.id == "cosmic-greeter" && is_readable_face_wired(f)),
+    };
+    ActiveSurfaceDecision {
+        active_dm: manager.name.clone(),
+        active_greeter,
+        lock_surface,
+        remote_seat_blocked,
+        nixos,
+        rgb_only_tier,
+        face_disabled_method,
+        apply_permitted,
+        active_is_cosmic,
     }
-    let etc = format!("/etc/pam.d/{primary}");
-    let vendor = format!("/usr/lib/pam.d/{primary}");
-    surface_fact_from_sources(
-        "/etc/pam.d/(other)",
-        ROLE_LOGIN,
-        &etc,
-        Some(vendor.as_str()),
-    )
-    .wired
 }
 
 /// Testable core for doctor's `login-wiring` check: resolves `primary` from
-/// `facts` (falling back to any login surface when `primary` is `None`).
+/// `facts` (falling back to any readable face-wired greeter when `primary` is
+/// `None`).
 #[cfg(test)]
 fn active_login_wired_from_facts(primary: Option<&str>, facts: &[SurfaceFact]) -> bool {
-    match primary {
-        Some(name) if name != "(unknown)" => facts
-            .iter()
-            .find(|f| f.role == ROLE_LOGIN && f.id == name)
-            .is_some_and(|f| f.wired),
-        _ => any_login_wired(facts),
-    }
+    let manager = match primary {
+        Some(name) if name != "(unknown)" => LoginManagerFact {
+            name: Some(name.to_owned()),
+            recognized: true,
+            services: vec![match name {
+                "sddm" => "sddm",
+                "gdm-password" => "gdm-password",
+                "lightdm" => "lightdm",
+                "plasmalogin" => "plasmalogin",
+                "cosmic-greeter" => "cosmic-greeter",
+                "greetd" => "greetd",
+                _ => "sddm",
+            }],
+        },
+        _ => LoginManagerFact {
+            name: None,
+            recognized: false,
+            services: Vec::new(),
+        },
+    };
+    matches!(
+        active_login_wiring(&manager, facts),
+        ActiveLoginWiring::Wired { .. }
+            | ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: Some(true),
+                ..
+            }
+    )
 }
 
 /// Name HOW face fires on a wired service, from its content. Pure: the same
@@ -419,26 +633,37 @@ pub(crate) fn login_manager_fact() -> LoginManagerFact {
 
 /// Structured wiring status returned to the TUI from a single `surface_facts`
 /// pass: `(label, present, wired)` rows plus each row's observed PAM wiring
-/// mode (`face-first`, `on-demand`, `keyring`, `verify`, or `None`).
+/// mode (`face-first`, `on-demand`, `keyring`, `verify`, or `None`) and read
+/// state so callers never collapse unreadable stacks into "not wired".
 pub(crate) struct TuiStatusReport {
     pub(crate) rows: Vec<(String, bool, bool)>,
     pub(crate) modes: Vec<Option<&'static str>>,
+    pub(crate) read_states: Vec<SurfaceReadState>,
+}
+
+fn status_report_from_facts(facts: &[SurfaceFact]) -> TuiStatusReport {
+    let rows = status_rows(facts);
+    let modes = facts.iter().map(|f| f.mode).collect();
+    let read_states = facts.iter().map(|f| f.read_state).collect();
+    TuiStatusReport {
+        rows,
+        modes,
+        read_states,
+    }
 }
 
 /// Structured wiring status for the TUI: `(label, present, wired)` per
 /// service alongside each surface's observed PAM wiring mode (`face-first`,
-/// `on-demand`, `keyring`, `verify`, or `None`). Derived from one pass over
-/// the same surface facts `status()` prints, lock surface included (the same
-/// dynamic chooser the wiring uses, #587's lesson), so a greeter holding only
-/// irlume's reseal lines reads not wired in both.
+/// `on-demand`, `keyring`, `verify`, or `None`) and read state. Derived from
+/// one pass over the same surface facts `status()` prints, lock surface
+/// included (the same dynamic chooser the wiring uses, #587's lesson), so a
+/// greeter holding only irlume's reseal lines reads not wired in both.
 pub(crate) fn status_report_with_modes() -> TuiStatusReport {
     let facts = surface_facts_with(
         irlume_common::platform::omarchy_present(),
         std::path::Path::new("/etc/pam.d/cinnamon-screensaver").exists(),
     );
-    let rows = status_rows(&facts);
-    let modes = facts.iter().map(|f| f.mode).collect();
-    TuiStatusReport { rows, modes }
+    status_report_from_facts(&facts)
 }
 
 /// Testable core of [`status_report_with_modes`], so the TUI row test can pin
@@ -478,16 +703,103 @@ pub(super) fn yield_notice_for(omarchy: bool, face_lane_present: bool) -> Option
     })
 }
 
+/// Active greeter and lock trigger summary lines for `irlume login status` and
+/// human `irlume doctor` (R2-DIAG-IMP-003).
+pub(crate) fn active_surface_trigger_lines(decision: &ActiveSurfaceDecision) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &decision.active_greeter {
+        ActiveLoginWiring::Wired { service, mode } => {
+            lines.push(format!(
+                "  active login surface: {service} ({})",
+                trigger_hint_for_surface(service, ROLE_LOGIN, Some(mode))
+            ));
+        }
+        ActiveLoginWiring::NotWired {
+            service,
+            present,
+            mode,
+        } => {
+            if let Some((dm, why)) = &decision.remote_seat_blocked {
+                lines.push(format!(
+                    "  active login surface: {service} (excluded on {dm}: {why}; password sign-in only)"
+                ));
+            } else if *mode == Some("keyring") {
+                lines.push(format!(
+                    "  active login surface: {service} ({})",
+                    trigger_hint_for_surface(service, ROLE_LOGIN, *mode)
+                ));
+            } else if !present {
+                lines.push(format!(
+                    "  active login surface: {service} (PAM file absent; password sign-in)"
+                ));
+            } else {
+                lines.push(format!(
+                    "  active login surface: {service} (not wired; password sign-in)"
+                ));
+            }
+        }
+        ActiveLoginWiring::Unreadable {
+            service,
+            read_state,
+        } => {
+            let reason = match read_state {
+                SurfaceReadState::Unreadable => "unreadable",
+                SurfaceReadState::NonUtf8 => "non-UTF-8",
+                SurfaceReadState::Readable => "readable",
+            };
+            lines.push(format!(
+                "  active login surface: {service} ({reason}; cannot verify wiring or trigger)"
+            ));
+        }
+        ActiveLoginWiring::UnrecognizedManager { dm } => {
+            lines.push(format!(
+                "  active login surface: {dm} (no PAM wiring recipe; password sign-in only)"
+            ));
+        }
+        ActiveLoginWiring::NoActiveManager {
+            any_greeter_face_wired,
+            ..
+        } => {
+            let summary = match any_greeter_face_wired {
+                Some(true) => "not identified (a greeter stack is wired)",
+                Some(false) => "not identified (no wired greeter found)",
+                None => "not identified (at least one greeter stack is unreadable)",
+            };
+            lines.push(format!("  active login surface: {summary}"));
+        }
+    }
+    if let Some(lock) = &decision.lock_surface {
+        if lock.present {
+            let lock_state = match lock.read_state {
+                SurfaceReadState::Unreadable => "unreadable (cannot verify wiring)".to_owned(),
+                SurfaceReadState::NonUtf8 => "non-UTF-8 (cannot verify cleanly)".to_owned(),
+                SurfaceReadState::Readable => {
+                    trigger_hint_for_surface(&lock.id, ROLE_LOCK, lock.mode).to_owned()
+                }
+            };
+            lines.push(format!("  lock surface: {} ({lock_state})", lock.id));
+        }
+    }
+    if decision.face_disabled_method {
+        lines.push("  auth method note: face unlock is currently disabled by policy (fingerprint/password only)".into());
+    } else if decision.rgb_only_tier {
+        lines.push("  sensor tier note: RGB-only tier applies to eligible live-session lock screens only; cold login uses password (or fingerprint if configured)".into());
+    }
+    lines
+}
+
 pub(super) fn status() -> ExitCode {
     println!("[login] wiring status (face auth in PAM):");
-    if let Some(dm) = active_display_manager() {
-        let (greeter, fp) = dm_pam_services(&dm);
+    let manager = login_manager_fact();
+    if let Some(dm) = manager.name.as_deref() {
+        let (greeter, fp) = dm_pam_services(dm);
         match fp {
             Some(fp) => println!("  active login manager: {dm}  (uses {greeter} + {fp})"),
             None => println!("  active login manager: {dm}  (uses {greeter})"),
         }
     }
     let facts = surface_facts();
+    let tui_view = status_report_from_facts(&facts);
     let mut ondemand_hints = std::collections::BTreeSet::new();
     for f in &facts {
         if !f.present {
@@ -516,13 +828,24 @@ pub(super) fn status() -> ExitCode {
                 }
                 (_, Some("face-first")) => "● wired (face-first)",
                 // keyring-only line
-                (_, Some(_)) => "● wired",
+                (_, Some(_)) => "● wired (keyring-only; no face rule)",
             },
         };
         println!("  {:<34} {}", f.path, label);
     }
     for hint in ondemand_hints {
         println!("  on-demand: {hint}");
+    }
+    let decision = active_surface_decision(
+        crate::nixos::host_is_nixos(),
+        &manager,
+        &facts,
+        active_dm_face_blocked(),
+        false,
+        irlume_core::policy::method().face_disabled(),
+    );
+    for line in active_surface_trigger_lines(&decision) {
+        println!("{line}");
     }
     // #607: say WHY the stock Omarchy lock row shows not wired when the
     // dedicated lane owns face-on-lock.
@@ -553,10 +876,19 @@ pub(super) fn status() -> ExitCode {
             SelinuxModuleState::Unknown => "unknown (semodule query failed)",
         }
     );
+    let any_unreadable = tui_view
+        .read_states
+        .iter()
+        .any(|state| *state != SurfaceReadState::Readable);
     // face-sudo alone does not make the login screen work, so it does not
-    // silence the "enable with" hint. The TUI reads the same answer.
+    // silence the "enable with" hint. Never suggest `login enable --apply` when
+    // the active surface is excluded, unrecognized, or unreadable.
     if !any_login_wired(&facts) {
-        println!("{}", enable_hint(crate::nixos::host_is_nixos()));
+        if decision.nixos {
+            println!("{}", enable_hint(true));
+        } else if decision.apply_permitted && !any_unreadable {
+            println!("{}", enable_hint(false));
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1277,5 +1609,211 @@ mod tests {
         assert_eq!(super::polkit_wired_from_fact(&polkit_fact), Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_login_wiring_and_surface_decision_distinguish_unreadable_unmapped_and_exclusions() {
+        let mgr =
+            |name: Option<&str>, recognized: bool, services: Vec<&'static str>| LoginManagerFact {
+                name: name.map(str::to_owned),
+                recognized,
+                services,
+            };
+        let mk_fact = |etc: &'static str,
+                       role: &'static str,
+                       present: bool,
+                       read_state: SurfaceReadState,
+                       wired: bool,
+                       mode: Option<&'static str>| SurfaceFact {
+            id: service_name(etc),
+            role,
+            path: etc,
+            present,
+            readable: read_state == SurfaceReadState::Readable,
+            read_state,
+            wired,
+            mode,
+        };
+
+        // 1. Unreadable active greeter -> Unreadable, apply_permitted = false.
+        let unreadable_gdm = mk_fact(
+            "/etc/pam.d/gdm-password",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Unreadable,
+            false,
+            None,
+        );
+        let m_gdm = mgr(Some("gdm"), true, vec!["gdm-password"]);
+        let dec = active_surface_decision(false, &m_gdm, &[unreadable_gdm], None, false, false);
+        assert!(matches!(
+            dec.active_greeter,
+            ActiveLoginWiring::Unreadable {
+                read_state: SurfaceReadState::Unreadable,
+                ..
+            }
+        ));
+        assert!(!dec.apply_permitted);
+
+        // 2. Non-UTF-8 active greeter with visible pam_irlume marker -> still Unreadable
+        //    (never falsely passes active-greeter face wiring or suggests --apply).
+        let non_utf8_gdm = mk_fact(
+            "/etc/pam.d/gdm-password",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::NonUtf8,
+            true,
+            Some("on-demand"),
+        );
+        let dec = active_surface_decision(false, &m_gdm, &[non_utf8_gdm], None, false, false);
+        assert!(matches!(
+            dec.active_greeter,
+            ActiveLoginWiring::Unreadable {
+                read_state: SurfaceReadState::NonUtf8,
+                ..
+            }
+        ));
+        assert!(!dec.apply_permitted);
+
+        // 3. Missing active greeter PAM file -> confirmed NotWired(present=false).
+        let absent_sddm = mk_fact(
+            "/etc/pam.d/sddm",
+            ROLE_LOGIN,
+            false,
+            SurfaceReadState::Readable,
+            false,
+            None,
+        );
+        let m_sddm = mgr(Some("sddm"), true, vec!["sddm"]);
+        let dec = active_surface_decision(false, &m_sddm, &[absent_sddm], None, false, false);
+        assert_eq!(
+            dec.active_greeter,
+            ActiveLoginWiring::NotWired {
+                service: "sddm".into(),
+                present: false,
+                mode: None,
+            }
+        );
+        assert!(dec.apply_permitted);
+
+        // 4. Unrelated lock-only or fingerprint keyring-only line must NEVER pass
+        //    active-greeter wiring when no manager is active or when greeter is keyring-only.
+        let lock_only = mk_fact(
+            "/etc/pam.d/kde",
+            ROLE_LOCK,
+            true,
+            SurfaceReadState::Readable,
+            true,
+            Some("on-demand"),
+        );
+        let keyring_only = mk_fact(
+            "/etc/pam.d/gdm-fingerprint",
+            ROLE_LOGIN_FP,
+            true,
+            SurfaceReadState::Readable,
+            true,
+            Some("keyring"),
+        );
+        let no_mgr = mgr(None, false, Vec::new());
+        assert_eq!(
+            active_login_wiring(&no_mgr, &[lock_only, keyring_only]),
+            ActiveLoginWiring::NoActiveManager {
+                any_greeter_face_wired: Some(false),
+                any_lock_face_wired: Some(true),
+            }
+        );
+
+        // 5. Stale alternate greeter wired while active SDDM is unwired -> NotWired.
+        let stale_gdm = mk_fact(
+            "/etc/pam.d/gdm-password",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Readable,
+            true,
+            Some("on-demand"),
+        );
+        let unwired_sddm = mk_fact(
+            "/etc/pam.d/sddm",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Readable,
+            false,
+            None,
+        );
+        let dormant_cosmic = mk_fact(
+            "/etc/pam.d/cosmic-greeter",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Readable,
+            false,
+            None,
+        );
+        let dec = active_surface_decision(
+            false,
+            &m_sddm,
+            &[stale_gdm, unwired_sddm, dormant_cosmic],
+            None,
+            false,
+            false,
+        );
+        assert!(matches!(
+            dec.active_greeter,
+            ActiveLoginWiring::NotWired { .. }
+        ));
+        assert!(
+            !dec.active_is_cosmic,
+            "dormant cosmic-greeter beside active SDDM must not set active_is_cosmic"
+        );
+
+        // 6. Active COSMIC sets active_is_cosmic and trigger line mentions hidden `yes`.
+        let wired_cosmic = mk_fact(
+            "/etc/pam.d/cosmic-greeter",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Readable,
+            true,
+            Some("on-demand"),
+        );
+        let m_cosmic = mgr(Some("cosmic-greeter"), true, vec!["cosmic-greeter"]);
+        let dec = active_surface_decision(false, &m_cosmic, &[wired_cosmic], None, false, false);
+        assert!(dec.active_is_cosmic);
+        let trigger = active_surface_trigger_lines(&dec).join("\n");
+        assert!(trigger.contains("hidden `yes`"), "{trigger}");
+
+        // 7. Remote-seat LightDM exclusion and unmapped DM suppress apply_permitted.
+        let unwired_lightdm = mk_fact(
+            "/etc/pam.d/lightdm",
+            ROLE_LOGIN,
+            true,
+            SurfaceReadState::Readable,
+            false,
+            None,
+        );
+        let m_lightdm = mgr(Some("lightdm"), true, vec!["lightdm"]);
+        let dec_remote = active_surface_decision(
+            false,
+            &m_lightdm,
+            &[unwired_lightdm],
+            Some(("lightdm".into(), "XDMCP enabled".into())),
+            false,
+            false,
+        );
+        assert!(!dec_remote.apply_permitted);
+        let trigger = active_surface_trigger_lines(&dec_remote).join("\n");
+        assert!(trigger.contains("excluded on lightdm"), "{trigger}");
+
+        let m_unmapped = mgr(Some("unmapped"), false, Vec::new());
+        let dec_unmapped = active_surface_decision(false, &m_unmapped, &[], None, false, false);
+        assert_eq!(
+            dec_unmapped.active_greeter,
+            ActiveLoginWiring::UnrecognizedManager {
+                dm: "unmapped".into(),
+            }
+        );
+        assert!(!dec_unmapped.apply_permitted);
+
+        // 8. NixOS suppresses apply_permitted even on unwired recognized DM.
+        let dec_nix = active_surface_decision(true, &m_sddm, &[], None, false, false);
+        assert!(!dec_nix.apply_permitted);
     }
 }

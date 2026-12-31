@@ -8,10 +8,43 @@ use crate::*;
 pub(crate) const CAPTURE_BLOCKED: &str =
     "Camera stop unconfirmed. Disconnect the camera and restart irlumed.";
 
-/// Round-trip one request to `irlumed` over the Unix socket and return its reply.
-pub(crate) fn daemon_request(
+pub(crate) const CAPTURE_BLOCKED_PRECAUTION: &str =
+    "Camera stop unconfirmed. Disconnect the camera if possible. Keep this session open and use \
+     your password. Check that no sign-in is underway. For an integrated camera, see \
+     docs/user/DEBUGGING.md. Have an administrator restart irlumed when safe, then refresh status.";
+
+/// Typed failure from a single daemon socket round-trip, preserving the raw
+/// `std::io::Error` so machine-API callers can distinguish permission denial,
+/// timeouts, malformed replies, and absent sockets without parsing strings.
+#[derive(Debug)]
+pub(crate) enum DaemonRequestFailure {
+    Io(std::io::Error),
+    Client(String),
+}
+
+impl DaemonRequestFailure {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Io(e) => {
+                // The connect-failure message already names irlumed and the exact
+                // fix (client.rs); only append the hint where it adds information.
+                let m = e.to_string();
+                if m.contains("irlumed") {
+                    m
+                } else {
+                    format!("{m} (is irlumed running?)")
+                }
+            }
+            Self::Client(msg) => msg,
+        }
+    }
+}
+
+/// Round-trip one request to `irlumed` over the Unix socket and return its
+/// reply while preserving the typed transport error kind.
+pub(crate) fn daemon_request_io(
     req: &irlume_common::Request,
-) -> Result<irlume_common::Response, String> {
+) -> Result<irlume_common::Response, DaemonRequestFailure> {
     use irlume_common::{Request, Response};
     let guarded;
     let req = if let Some(user) = req
@@ -24,8 +57,8 @@ pub(crate) fn daemon_request(
             let selected = irlume_common::backend::read_selection(std::path::Path::new(
                 irlume_common::backend::SELECTION_PATH,
             ))
-            .map_err(|error| error.to_string())?;
-            let listing = daemon_request(&Request::ListProfiles {
+            .map_err(|error| DaemonRequestFailure::Client(error.to_string()))?;
+            let listing = daemon_request_io(&Request::ListProfiles {
                 user: user.into(),
                 structured_errors: false,
                 handles: false,
@@ -36,10 +69,16 @@ pub(crate) fn daemon_request(
                 ..
             } = listing
             else {
-                return Err("cannot establish the active face store; refresh profiles after restarting irlumed".into());
+                return Err(DaemonRequestFailure::Client(
+                    "cannot establish the active face store; refresh profiles after restarting irlumed"
+                        .into(),
+                ));
             };
             if generation == [0; 16] || generation != selected.generation {
-                return Err("the configured backend is not the one that listed these profiles; restart irlumed and refresh profiles".into());
+                return Err(DaemonRequestFailure::Client(
+                    "the configured backend is not the one that listed these profiles; restart irlumed and refresh profiles"
+                        .into(),
+                ));
             }
             guarded = req.clone().bind_profile_generation(generation);
             &guarded
@@ -49,7 +88,14 @@ pub(crate) fn daemon_request(
     } else {
         req
     };
-    daemon_request_observed(req)
+    daemon_request_observed_io(req)
+}
+
+/// Round-trip one request to `irlumed` over the Unix socket and return its reply.
+pub(crate) fn daemon_request(
+    req: &irlume_common::Request,
+) -> Result<irlume_common::Response, String> {
+    daemon_request_io(req).map_err(DaemonRequestFailure::into_message)
 }
 
 /// A recovery restore or forget chooses no profile, so a configured host need
@@ -110,6 +156,13 @@ pub(crate) fn profile_backend_record_absent_at(
 pub(crate) fn daemon_request_observed(
     req: &irlume_common::Request,
 ) -> Result<irlume_common::Response, String> {
+    daemon_request_observed_io(req).map_err(DaemonRequestFailure::into_message)
+}
+
+/// Typed-error core of [`daemon_request_observed`].
+pub(crate) fn daemon_request_observed_io(
+    req: &irlume_common::Request,
+) -> Result<irlume_common::Response, DaemonRequestFailure> {
     use irlume_common::{Request, Response};
     let bound;
     let req = if (req.is_legacy_profile_mutation()
@@ -127,13 +180,14 @@ pub(crate) fn daemon_request_observed(
                 irlume_common::backend_status::query(
                     std::time::Instant::now() + std::time::Duration::from_millis(500),
                 ),
-            )?;
+            )
+            .map_err(DaemonRequestFailure::Client)?;
             bound = req.clone().bind_profile_generation(generation);
             &bound
         } else {
-            return Err(
+            return Err(DaemonRequestFailure::Client(
                 "this face store needs a current profile listing; refresh and confirm again".into(),
-            );
+            ));
         }
     } else {
         req
@@ -165,16 +219,7 @@ pub(crate) fn daemon_request_observed(
             }
             reply => reply,
         })
-        .map_err(|e| {
-            // The connect-failure message already names irlumed and the exact
-            // fix (client.rs); only append the hint where it adds information.
-            let m = e.to_string();
-            if m.contains("irlumed") {
-                m
-            } else {
-                format!("{m} (is irlumed running?)")
-            }
-        })
+        .map_err(DaemonRequestFailure::Io)
 }
 
 pub(crate) fn request_timeout_secs(req: &irlume_common::Request) -> u64 {
@@ -419,10 +464,6 @@ pub(crate) fn daemon_proven_absent(e: &std::io::Error) -> bool {
 ///
 /// The local probe survives only as the daemon-silent fallback, where nothing
 /// else holds the cameras and it is the only source of an answer.
-pub(crate) fn camera_pair() -> (String, String) {
-    camera_pair_status().0
-}
-
 pub(crate) fn camera_pair_status() -> ((String, String), Option<bool>) {
     static PAIR: std::sync::OnceLock<((String, String), Option<bool>)> = std::sync::OnceLock::new();
     PAIR.get_or_init(|| {

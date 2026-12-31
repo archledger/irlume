@@ -5021,3 +5021,220 @@ fn integration_doc_lists_every_advertised_capability() {
         "INTEGRATION.md must spell the event flag as --events=jsonl"
     );
 }
+
+#[test]
+fn status_json_emits_has_compatible_scans_and_login_status_emits_declarative_pam() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    // 1. status --json enrollment.has_compatible_scans: true, false, omitted (empty), omitted (legacy).
+    for (tag, profiles_json, expected) in [
+        (
+            "compat-true",
+            serde_json::json!([{
+                "name": "Face Profile 1",
+                "scans": ["Scan 1"],
+                "scans_by_recognizer": { "glintr100": 1 },
+                "live_recognizer": "glintr100",
+                "scan_captured_at": []
+            }]),
+            Some(true),
+        ),
+        (
+            "compat-false",
+            serde_json::json!([{
+                "name": "Face Profile 1",
+                "scans": ["Scan 1"],
+                "scans_by_recognizer": { "glintr100": 1 },
+                "live_recognizer": "litert",
+                "scan_captured_at": []
+            }]),
+            Some(false),
+        ),
+        ("compat-empty", serde_json::json!([]), None),
+        (
+            "compat-legacy",
+            serde_json::json!([{
+                "name": "Face Profile 1",
+                "scans": ["Scan 1"],
+                "scans_by_recognizer": {},
+                "live_recognizer": null,
+                "scan_captured_at": []
+            }]),
+            None,
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-status-{tag}-{}-{}.sock",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let profiles_clone = profiles_json.clone();
+        let server = std::thread::spawn(move || {
+            while !server_done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let reply = if req == serde_json::json!("Ping") {
+                            serde_json::json!("Pong")
+                        } else if req.get("ListProfiles").is_some() {
+                            serde_json::json!({
+                                "Enrollment": {
+                                    "profiles": profiles_clone,
+                                    "require_eyes_open": false,
+                                    "closure_calibrated": false,
+                                    "ir_ratio_calibrated": false,
+                                    "camera_groups": []
+                                }
+                            })
+                        } else {
+                            serde_json::json!({ "Error": "unsupported" })
+                        };
+                        let mut out = serde_json::to_vec(&reply).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["status", "--json"])
+            .env("IRLUME_SOCKET", &path)
+            .output()
+            .unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(output.status.success(), "{tag}: {output:?}");
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            doc["data"]["enrollment"]
+                .get("has_compatible_scans")
+                .and_then(Value::as_bool),
+            expected,
+            "{tag}: {doc}"
+        );
+    }
+
+    // 2. login status --json: declarative_pam present on NixOS, omitted off NixOS.
+    let nixos_os = std::env::temp_dir().join(format!(
+        "irlume-nixos-os-release-{}-{}.txt",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let fedora_os = std::env::temp_dir().join(format!(
+        "irlume-fedora-os-release-{}-{}.txt",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::write(&nixos_os, "ID=nixos\nVERSION_ID=\"25.05\"\n").unwrap();
+    std::fs::write(&fedora_os, "ID=fedora\nVERSION_ID=42\n").unwrap();
+
+    let nix_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["login", "status", "--json"])
+        .env("IRLUME_OS_RELEASE", &nixos_os)
+        .output()
+        .unwrap();
+    assert!(nix_out.status.success());
+    let nix_doc: Value = serde_json::from_slice(&nix_out.stdout).unwrap();
+    assert_eq!(nix_doc["data"]["declarative_pam"], serde_json::json!(true));
+
+    let fed_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["login", "status", "--json"])
+        .env("IRLUME_OS_RELEASE", &fedora_os)
+        .output()
+        .unwrap();
+    assert!(fed_out.status.success());
+    let fed_doc: Value = serde_json::from_slice(&fed_out.stdout).unwrap();
+    assert!(
+        fed_doc["data"].get("declarative_pam").is_none(),
+        "non-NixOS login status must omit declarative_pam: {fed_doc}"
+    );
+    let _ = std::fs::remove_file(&nixos_os);
+    let _ = std::fs::remove_file(&fedora_os);
+}
+
+#[test]
+fn camera_diagnostics_json_preserves_eacces_malformed_and_deadline_errors() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    // 1. Malformed daemon reply -> non-retryable protocol-error (never daemon-unavailable).
+    let bad_sock = std::env::temp_dir().join(format!(
+        "irlume-camdiag-bad-{}-{}.sock",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_file(&bad_sock);
+    let listener = UnixListener::bind(&bad_sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut line);
+        let _ = stream.write_all(b"not-valid-json\n");
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &bad_sock)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&bad_sock);
+    assert!(!out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "protocol-error", "{doc}");
+    assert_eq!(doc["error"]["retryable"], false, "{doc}");
+    assert!(
+        !doc["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("systemctl enable --now"),
+        "{doc}"
+    );
+
+    // 2. Socket EACCES (when running non-root) -> non-retryable not-authorized.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let denied_sock = std::env::temp_dir().join(format!(
+            "irlume-camdiag-eacces-{}-{}.sock",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_file(&denied_sock);
+        let _listener = UnixListener::bind(&denied_sock).unwrap();
+        std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["camera", "diagnostics", "--json"])
+            .env("IRLUME_SOCKET", &denied_sock)
+            .output()
+            .unwrap();
+        let _ = std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_file(&denied_sock);
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "not-authorized", "{doc}");
+        assert_eq!(doc["error"]["retryable"], false, "{doc}");
+    }
+}

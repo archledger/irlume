@@ -10117,9 +10117,12 @@ pub fn verify_pinned(device: &str) -> irlume_common::Result<()> {
     // Distinguish "no camera at all" from "a node that isn't physical"; the
     // anti-injection message only makes sense when something answered to the path.
     if !std::path::Path::new(device).exists() {
-        return Err(Error::CameraUnavailable(format!(
-            "{device}: no camera found"
-        )));
+        let message = if device.trim().is_empty() {
+            "no camera found".to_owned()
+        } else {
+            format!("{device}: no camera found")
+        };
+        return Err(Error::CameraUnavailable(message));
     }
     // TEST ESCAPE: a comma-separated allowlist of exact device paths that may
     // bypass the physical-device pin. Exists only for the virtual-camera test
@@ -22675,13 +22678,14 @@ impl PairContinuityState {
         let ir_current = ContinuityCursor::from_provenance(ir);
         let rgb_within = WithinRound::from_provenance(rgb);
         let ir_within = WithinRound::from_provenance(ir);
-        let fact = continuity_fact(
+        let fact = continuity_fact_for_mode(
             &rgb_within,
             &ir_within,
             self.rgb,
             rgb_current,
             self.ir,
             ir_current,
+            self.is_held(),
         );
         self.rgb = Some(rgb_current);
         self.ir = Some(ir_current);
@@ -22692,6 +22696,7 @@ impl PairContinuityState {
 /// The pure core of the round-continuity verdict: which of the four nameable
 /// conditions failed, in check order (within-round first, then the
 /// cross-round cursors, RGB before IR). Testable without provenance mocks.
+#[cfg(test)]
 fn continuity_fact(
     rgb_within: &WithinRound,
     ir_within: &WithinRound,
@@ -22700,12 +22705,32 @@ fn continuity_fact(
     ir_previous: Option<ContinuityCursor>,
     ir_current: ContinuityCursor,
 ) -> Option<ContinuityFact> {
+    continuity_fact_for_mode(
+        rgb_within,
+        ir_within,
+        rgb_previous,
+        rgb_current,
+        ir_previous,
+        ir_current,
+        true,
+    )
+}
+
+fn continuity_fact_for_mode(
+    rgb_within: &WithinRound,
+    ir_within: &WithinRound,
+    rgb_previous: Option<ContinuityCursor>,
+    rgb_current: ContinuityCursor,
+    ir_previous: Option<ContinuityCursor>,
+    ir_current: ContinuityCursor,
+    held_stream: bool,
+) -> Option<ContinuityFact> {
     // Within-round sub-conditions first (matching is_continuous's gate
     // order), then the cross-round cursor facts, RGB before IR.
     within_round_fact(Stream::Rgb, rgb_within)
         .or_else(|| within_round_fact(Stream::Ir, ir_within))
-        .or_else(|| cursor_fact(rgb_previous, rgb_current, Stream::Rgb))
-        .or_else(|| cursor_fact(ir_previous, ir_current, Stream::Ir))
+        .or_else(|| cursor_fact_for_mode(rgb_previous, rgb_current, Stream::Rgb, held_stream))
+        .or_else(|| cursor_fact_for_mode(ir_previous, ir_current, Stream::Ir, held_stream))
 }
 
 #[derive(Clone, Copy)]
@@ -22834,23 +22859,39 @@ fn within_round_fact(stream: Stream, summary: &WithinRound) -> Option<Continuity
     None
 }
 
+#[cfg(test)]
 fn cursor_fact(
     previous: Option<ContinuityCursor>,
     current: ContinuityCursor,
     stream: Stream,
 ) -> Option<ContinuityFact> {
+    cursor_fact_for_mode(previous, current, stream, true)
+}
+
+fn cursor_fact_for_mode(
+    previous: Option<ContinuityCursor>,
+    current: ContinuityCursor,
+    stream: Stream,
+    held_stream: bool,
+) -> Option<ContinuityFact> {
     let previous = previous?;
-    if current.stream_epoch != previous.stream_epoch {
-        return Some(match stream {
-            Stream::Rgb => ContinuityFact::RgbStreamEpochChanged,
-            Stream::Ir => ContinuityFact::IrStreamEpochChanged,
-        });
-    }
-    if current.cumulative_drops != previous.cumulative_drops {
-        return Some(match stream {
-            Stream::Rgb => ContinuityFact::RgbDropsAdvanced,
-            Stream::Ir => ContinuityFact::IrDropsAdvanced,
-        });
+    // Stream epoch and cumulative drops are stream-local counters; only a held
+    // stream shares them across rounds. Reopened per-round streams start fresh
+    // counters on every open, while still preserving within-round continuity
+    // checks and cross-round monotonic timestamp progression.
+    if held_stream {
+        if current.stream_epoch != previous.stream_epoch {
+            return Some(match stream {
+                Stream::Rgb => ContinuityFact::RgbStreamEpochChanged,
+                Stream::Ir => ContinuityFact::IrStreamEpochChanged,
+            });
+        }
+        if current.cumulative_drops != previous.cumulative_drops {
+            return Some(match stream {
+                Stream::Rgb => ContinuityFact::RgbDropsAdvanced,
+                Stream::Ir => ContinuityFact::IrDropsAdvanced,
+            });
+        }
     }
     if current.latest_timestamp_us <= previous.latest_timestamp_us {
         return Some(match stream {
@@ -22911,6 +22952,10 @@ impl PairContinuityState {
             ir: None,
             drops: MeasurementDropAccounting::ReopenedPerRound,
         }
+    }
+
+    const fn is_held(&self) -> bool {
+        matches!(self.drops, MeasurementDropAccounting::Held { .. })
     }
 
     fn peek_round_drops(&self, stream: Stream, cumulative_drops: u64) -> u64 {
@@ -33627,6 +33672,323 @@ mod tests {
     }
 
     #[test]
+    fn reopened_streams_with_qualification_context_isolate_stream_local_continuity() {
+        use capture_qualification::{
+            AcceptedStream, ExactInterval, ExactRate, QualificationContext, QualifiedStreamRole,
+            RequestedStream, StreamContract,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_stream_contract = |role, fourcc: &str, stride: u32, size: u32| {
+            let interval = ExactInterval::new(1, 30).unwrap();
+            StreamContract::new(
+                role,
+                RequestedStream::new(2, 2, fourcc.into(), interval).unwrap(),
+                AcceptedStream::new(2, 2, fourcc.into(), stride, size, 0, 0, 0, 0, 0, interval)
+                    .unwrap(),
+                ExactRate::new(10, 1).unwrap(),
+            )
+            .unwrap()
+        };
+        let context = QualificationContext::new(
+            runtime_gate_endpoint(QualifiedStreamRole::Rgb, 0),
+            runtime_gate_endpoint(QualifiedStreamRole::Ir, 1),
+            make_stream_contract(QualifiedStreamRole::Rgb, "YUYV", 4, 8),
+            make_stream_contract(QualifiedStreamRole::Ir, "GREY", 2, 4),
+        )
+        .unwrap();
+
+        let reopened_frame = |role: contracts::StreamRole,
+                              round_idx: usize,
+                              drop_in_round: bool,
+                              warmup_only_drop: bool| {
+            let mut seq = frame_provenance::SequenceTracker::new();
+            let mut ts = frame_provenance::TimestampTracker::new();
+            let base = 2_000_000 + (round_idx as i64) * 500_000;
+            let _ = seq.observe(1).unwrap();
+            let _ = ts
+                .observe(
+                    base,
+                    frame_provenance::TimestampClock::Monotonic,
+                    frame_provenance::TimestampSource::EndOfFrame,
+                )
+                .unwrap();
+            if warmup_only_drop {
+                let _ = seq.observe(3).unwrap();
+                let _ = ts
+                    .observe(
+                        base + 33_000,
+                        frame_provenance::TimestampClock::Monotonic,
+                        frame_provenance::TimestampSource::EndOfFrame,
+                    )
+                    .unwrap();
+                tracked_frame_for_role(role, &mut seq, &mut ts, 4, base + 66_000)
+            } else if drop_in_round {
+                tracked_frame_for_role(role, &mut seq, &mut ts, 3, base + 66_000)
+            } else {
+                tracked_frame_for_role(role, &mut seq, &mut ts, 2, base + 66_000)
+            }
+        };
+
+        // Test [1,0], [0,1], and [1,1] for BOTH RGB and IR roles under a real
+        // synthetic QualificationContext so observe_fact actually runs.
+        for role in [contracts::StreamRole::Rgb, contracts::StreamRole::Ir] {
+            for (pattern, expected_failures, expected_continuous) in [
+                ([true, false], 1usize, 1usize),
+                ([false, true], 1usize, 1usize),
+                ([true, true], 2usize, 0usize),
+            ] {
+                let rgb_round = AtomicUsize::new(0);
+                let ir_round = AtomicUsize::new(0);
+                let rgb_cap = || {
+                    let idx = rgb_round.fetch_add(1, Ordering::SeqCst);
+                    let drop = role == contracts::StreamRole::Rgb && pattern[idx];
+                    Ok(reopened_frame(contracts::StreamRole::Rgb, idx, drop, false))
+                };
+                let ir_cap = || {
+                    let idx = ir_round.fetch_add(1, Ordering::SeqCst);
+                    let drop = role == contracts::StreamRole::Ir && pattern[idx];
+                    Ok((
+                        reopened_frame(contracts::StreamRole::Ir, idx, drop, false),
+                        stats(60.0),
+                    ))
+                };
+
+                let report = measure_contention_impl(
+                    rgb_cap,
+                    ir_cap,
+                    |rounds, progress, into| {
+                        // Held-stream control: clean frames on round 1, a drop
+                        // between rounds on round 2 (selected frame is clean
+                        // within-round, so cumulative_drops advances 0 -> 1).
+                        let mut rgb_seq = frame_provenance::SequenceTracker::new();
+                        let mut rgb_ts = frame_provenance::TimestampTracker::new();
+                        let mut ir_seq = frame_provenance::SequenceTracker::new();
+                        let mut ir_ts = frame_provenance::TimestampTracker::new();
+                        let mut continuity = PairContinuityState::held();
+                        for idx in 0..rounds {
+                            progress();
+                            let micros = 5_000_000 + (idx as i64) * 100_000;
+                            if idx == 1 {
+                                // Drop one frame between rounds on the tested role so
+                                // the selected frame has gap 0 but cumulative_drops 1.
+                                match role {
+                                    contracts::StreamRole::Rgb => {
+                                        let _ = rgb_seq.observe(3).unwrap();
+                                        let _ = rgb_ts
+                                            .observe(
+                                                micros - 33_000,
+                                                frame_provenance::TimestampClock::Monotonic,
+                                                frame_provenance::TimestampSource::EndOfFrame,
+                                            )
+                                            .unwrap();
+                                    }
+                                    contracts::StreamRole::Ir => {
+                                        let _ = ir_seq.observe(3).unwrap();
+                                        let _ = ir_ts
+                                            .observe(
+                                                micros - 33_000,
+                                                frame_provenance::TimestampClock::Monotonic,
+                                                frame_provenance::TimestampSource::EndOfFrame,
+                                            )
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            let rgb_num = if idx == 0 {
+                                1
+                            } else if role == contracts::StreamRole::Rgb {
+                                4
+                            } else {
+                                2
+                            };
+                            let ir_num = if idx == 0 {
+                                1
+                            } else if role == contracts::StreamRole::Ir {
+                                4
+                            } else {
+                                2
+                            };
+                            let r = Ok(tracked_frame_for_role(
+                                contracts::StreamRole::Rgb,
+                                &mut rgb_seq,
+                                &mut rgb_ts,
+                                rgb_num,
+                                micros,
+                            ));
+                            let i = Ok((
+                                tracked_frame_for_role(
+                                    contracts::StreamRole::Ir,
+                                    &mut ir_seq,
+                                    &mut ir_ts,
+                                    ir_num,
+                                    micros,
+                                ),
+                                stats(60.0),
+                            ));
+                            accumulate(
+                                into,
+                                &mut continuity,
+                                &r,
+                                &i,
+                                std::time::Duration::from_millis(20),
+                                Some(&context),
+                            );
+                        }
+                        Ok(())
+                    },
+                    2,
+                    &probe_control(),
+                    Some(&context),
+                )
+                .expect("contention probe with synthetic qualification context");
+
+                assert_eq!(report.sequential.contract_rounds, 2);
+                assert_eq!(report.sequential.rate_floor_rounds, 2);
+                assert_eq!(report.sequential.active_ir_rounds, 2);
+                assert_eq!(
+                    report.sequential.continuity_failures, expected_failures,
+                    "role={role:?} pattern={pattern:?} facts={:?}",
+                    report.sequential.continuity_facts
+                );
+                assert_eq!(
+                    report.sequential.continuous_rounds, expected_continuous,
+                    "role={role:?} pattern={pattern:?}"
+                );
+                assert!(
+                    !report
+                        .sequential
+                        .continuity_facts
+                        .contains_key(ContinuityFact::RgbDropsAdvanced.as_str()),
+                    "reopened sequential arm must not report cross-round RGB drops: {:?}",
+                    report.sequential.continuity_facts
+                );
+                assert!(
+                    !report
+                        .sequential
+                        .continuity_facts
+                        .contains_key(ContinuityFact::IrDropsAdvanced.as_str()),
+                    "reopened sequential arm must not report cross-round IR drops: {:?}",
+                    report.sequential.continuity_facts
+                );
+
+                // Per-opening drop accounting in the measurement record still matches [1,0]/[0,1]/[1,1].
+                let seq_record = report
+                    .sequential_measurement
+                    .as_ref()
+                    .expect("sequential measurement record");
+                let measured_role = match role {
+                    contracts::StreamRole::Rgb => measurement::MeasuredRole::Rgb,
+                    contracts::StreamRole::Ir => measurement::MeasuredRole::Ir,
+                };
+                let (_, role_ev) = seq_record
+                    .rates
+                    .iter()
+                    .find(|(r, _)| *r == measured_role)
+                    .expect("tested role evidence");
+                let per_round: Vec<u32> =
+                    role_ev.rounds.iter().map(|r| r.continuity_errors).collect();
+                let expected_counts: Vec<u32> = pattern.iter().map(|&d| u32::from(d)).collect();
+                assert_eq!(
+                    per_round, expected_counts,
+                    "role={role:?} pattern={pattern:?}"
+                );
+
+                // Held-stream control still detects cross-round drops when cumulative_drops advances.
+                let expected_held_fact = match role {
+                    contracts::StreamRole::Rgb => ContinuityFact::RgbDropsAdvanced.as_str(),
+                    contracts::StreamRole::Ir => ContinuityFact::IrDropsAdvanced.as_str(),
+                };
+                assert_eq!(report.concurrent.continuity_failures, 1);
+                assert_eq!(report.concurrent.continuous_rounds, 1);
+                assert_eq!(
+                    report.concurrent.continuity_facts.get(expected_held_fact),
+                    Some(&1),
+                    "held-stream control must still flag between-round drop for {role:?}: {:?}",
+                    report.concurrent.continuity_facts
+                );
+            }
+        }
+
+        // Reopened warm-up drop [1,0] (within-round clean on both rounds) plus
+        // epoch difference must not fail round 2, while a stalled timestamp still fails.
+        let mut reopened = PairContinuityState::reopened_per_round();
+        let mut sample = PairSample::default();
+        let r0 = Ok(reopened_frame(contracts::StreamRole::Rgb, 0, false, true));
+        let i0 = Ok((
+            reopened_frame(contracts::StreamRole::Ir, 0, false, false),
+            stats(60.0),
+        ));
+        accumulate(
+            &mut sample,
+            &mut reopened,
+            &r0,
+            &i0,
+            std::time::Duration::from_millis(20),
+            Some(&context),
+        );
+        let r1 = Ok(reopened_frame(contracts::StreamRole::Rgb, 1, false, false));
+        let i1 = Ok((
+            reopened_frame(contracts::StreamRole::Ir, 1, false, false),
+            stats(60.0),
+        ));
+        accumulate(
+            &mut sample,
+            &mut reopened,
+            &r1,
+            &i1,
+            std::time::Duration::from_millis(20),
+            Some(&context),
+        );
+        assert_eq!(
+            sample.continuity_failures, 0,
+            "{:?}",
+            sample.continuity_facts
+        );
+        assert_eq!(sample.continuous_rounds, 2);
+        let rgb_counts: Vec<u32> = sample
+            .rgb_rate_rounds
+            .iter()
+            .map(|r| r.continuity_errors)
+            .collect();
+        assert_eq!(rgb_counts, vec![1, 0]);
+
+        // Cross-round cursor checks in reopened mode ignore stream-local epoch
+        // and drop deltas, but still enforce monotonic timestamps.
+        let prev = ContinuityCursor {
+            stream_epoch: 3,
+            cumulative_drops: 5,
+            latest_timestamp_us: 2_000,
+        };
+        assert_eq!(
+            cursor_fact_for_mode(
+                Some(prev),
+                ContinuityCursor {
+                    stream_epoch: 0,
+                    cumulative_drops: 0,
+                    latest_timestamp_us: 3_000,
+                },
+                Stream::Rgb,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            cursor_fact_for_mode(
+                Some(prev),
+                ContinuityCursor {
+                    stream_epoch: 0,
+                    cumulative_drops: 0,
+                    latest_timestamp_us: 2_000,
+                },
+                Stream::Ir,
+                false,
+            ),
+            Some(ContinuityFact::IrTimestampStalled)
+        );
+    }
+
+    #[test]
     fn identify_respects_fingerprint_mode_and_needs_a_camera() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let rgb_calls = AtomicUsize::new(0);
@@ -37803,7 +38165,26 @@ mod tests {
         let _c = EnvGuard::unset("IRLUME_CAMERA_REQUIRE_FIXED");
         // No node at all: the plain no-camera error, not the injection one.
         let e = verify_pinned("/dev/irlume-test-missing").unwrap_err();
-        assert!(e.to_string().contains("no camera found"), "{e}");
+        assert_eq!(
+            e.to_string(),
+            "hardware: /dev/irlume-test-missing: no camera found"
+        );
+        // Blank device paths must not emit a leading colon prefix or duplicate
+        // `hardware:` when re-wrapped through the lease layer.
+        for blank in ["", "   "] {
+            let e = verify_pinned(blank).unwrap_err();
+            assert_eq!(e.to_string(), "hardware: no camera found");
+            let Err(lease_err) = lease::acquire_camera_operation(
+                &[blank],
+                lease::CameraOperationKind::Diagnostics,
+                std::time::Duration::from_millis(10),
+            ) else {
+                panic!("blank camera path must fail lease acquisition");
+            };
+            assert_eq!(lease_err.to_string(), "no camera found");
+            let wrapped = Error::CameraUnavailable(lease_err.to_string());
+            assert_eq!(wrapped.to_string(), "hardware: no camera found");
+        }
         // An existing node with no video4linux sysfs entry (a non-camera): the
         // anti-injection refusal.
         let e = verify_pinned("/dev/null").unwrap_err();

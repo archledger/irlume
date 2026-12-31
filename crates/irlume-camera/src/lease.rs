@@ -206,8 +206,14 @@ pub fn acquire_camera_operation(
     // would replace the cause the user needs with a per-node verdict.
     if matches!(result, Err(CameraLeaseError::UnknownEndpoint)) {
         for endpoint in endpoint_paths {
-            crate::verify_pinned(endpoint)
-                .map_err(|error| CameraLeaseError::InvalidEndpoint(error.to_string()))?;
+            crate::verify_pinned(endpoint).map_err(|error| {
+                let message = match error {
+                    irlume_common::Error::CameraUnavailable(message)
+                    | irlume_common::Error::Hardware(message) => message,
+                    other => other.to_string(),
+                };
+                CameraLeaseError::InvalidEndpoint(message)
+            })?;
         }
     }
     result

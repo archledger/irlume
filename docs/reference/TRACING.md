@@ -44,7 +44,9 @@ journalctl -b -t irlume-gkr-unlock
 | `waiting up to 120 s for gnome-keyring to initialize (uid U)` | info | `gnome-keyring` was not ready yet (normal on Fedora 43/44 `--login` sessions); waiter is monitoring. |
 | `credential delivered N ms after the session line (gnome-keyring pid P)` | info | Login keyring unlocked (~2000 ms typical on Fedora 44 GNOME; sub-second with socket activation). |
 | `the login keyring is not keyed to the supplied credential ...` | warning | Sealed copy and keyring are out of step; password still opens a password-keyed keyring. Re-run `irlume keyring arm` (token disarm via `forget` is unavailable). |
-| `gnome-keyring was not initialized within 120 s (not a GNOME session?)` | notice | Nothing claimed `org.gnome.keyring` in time (for example Plasma or an unstarted socket unit; waiter never starts `gnome-keyring`). |
+| `gnome-keyring had no reachable owner within 120 s (not a GNOME session?); delivery not confirmed before timeout` | notice | Nothing claimed `org.gnome.keyring` in time (for example Plasma or an unstarted socket unit; waiter never starts `gnome-keyring`). |
+| `gnome-keyring answered N delivery attempt(s) without unlocking within 120 s; delivery not confirmed before timeout` | notice | A verified `gnome-keyring` answered attempts without unlocking before the timeout. |
+| `control-socket reply was not received on N attempt(s) within 120 s; delivery not confirmed before timeout` | notice | Control-socket writes did not receive a confirmed reply before the timeout. |
 | `no gnome-keyring in this session ...` | notice | Neither `gnome-keyring` nor its control socket appeared within 15 s (for example Fedora 45 `oo7`; postpone upgrading while token disarm is unavailable). |
 | `the org.gnome.keyring owner (pid A) does not match this user's control socket (listener pid B); not sent` | warning | Bus owner PID did not match socket listener PID; credential withheld and waiter keeps watching. |
 | `the org.gnome.keyring owner (pid A) does not serve this user's control directory; not sent` | warning | Socket-activated listener mismatch against owner control directory; credential withheld. |

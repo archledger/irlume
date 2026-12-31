@@ -431,7 +431,7 @@ fn secret_verification_throttles_after_five_failures_and_isolates_scopes() {
         )
         .unwrap();
         gate.reserve_attempt().unwrap();
-        gate.record_failure();
+        gate.record_failure().unwrap();
     }
     // 6th attempt in the Recovery scope must be blocked by the 30s cooldown.
     let gate = SecretVerification::begin(
@@ -455,7 +455,7 @@ fn secret_verification_throttles_after_five_failures_and_isolates_scopes() {
     )
     .unwrap();
     seal.reserve_attempt().unwrap();
-    seal.record_success();
+    seal.record_success().unwrap();
     drop(seal);
 
     let gate = SecretVerification::begin(
@@ -483,7 +483,7 @@ fn admin_reset_unblocks_exhausted_secret_verification_while_non_admin_does_not()
         )
         .unwrap();
         gate.reserve_attempt().unwrap();
-        gate.record_failure();
+        gate.record_failure().unwrap();
         if n >= 5 {
             TICK.set(TICK.get() + 30);
         }
@@ -500,7 +500,7 @@ fn admin_reset_unblocks_exhausted_secret_verification_while_non_admin_does_not()
             )
             .unwrap();
             gate.reserve_attempt().unwrap();
-            gate.record_failure();
+            gate.record_failure().unwrap();
         }
     }
     // Even well past any cooldown window, the LIMIT=50 ceiling stays blocked.
@@ -547,6 +547,158 @@ fn admin_reset_unblocks_exhausted_secret_verification_while_non_admin_does_not()
             gate.reserve_attempt().is_ok(),
             "admin reset must unblock {scope:?}"
         );
-        gate.record_success();
+        gate.record_success().unwrap();
     }
+}
+
+fn fail_secret_clear_pre_rename(path: &Path, bytes: &[u8], mode: u32) -> io::Result<AtomicWrite> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    if path.file_name().unwrap() == "1234.secret-recovery.json" && value["failures"] == 0 {
+        return Err(io::Error::other("simulated pre-rename failure"));
+    }
+    write_atomic_reporting(path, bytes, mode)
+}
+
+fn uncertain_secret_clear_dir_sync(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<AtomicWrite> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let res = write_atomic_reporting(path, bytes, mode)?;
+    if path.file_name().unwrap() == "1234.secret-recovery.json" && value["failures"] == 0 {
+        return Ok(AtomicWrite::VisibleNotDurable(io::Error::other(
+            "simulated directory sync uncertainty",
+        )));
+    }
+    Ok(res)
+}
+
+fn failing_clock() -> io::Result<Tick> {
+    Err(io::Error::other("simulated clock read failure"))
+}
+
+#[test]
+fn secret_verification_settlement_reports_pre_rename_and_sync_uncertain_failures() {
+    // 1. Pre-rename failure on clear after successful verification: returns
+    // SettlementStage::Commit, emits one bounded warning, and preserves the
+    // conservative pending charge on disk.
+    let f = Fixture::new();
+    let gate = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Recovery,
+        now,
+        fail_secret_clear_pre_rename,
+    )
+    .unwrap();
+    gate.reserve_attempt().unwrap();
+    let err = gate.record_success().unwrap_err();
+    assert_eq!(err, SettlementStage::Commit);
+    let line = format_settlement_failure("RecoveryRestore", "clear", SecretScope::Recovery, err);
+    assert!(line.contains("RecoveryRestore"));
+    assert!(line.contains("secret-recovery"));
+    assert!(line.contains("stage=commit"));
+    warn_settlement_failure("RecoveryRestore", "clear", SecretScope::Recovery, err);
+    drop(gate);
+
+    // Reopen fixture: conservative pending failure from reservation stays on disk.
+    let reopened = SecretVerification::begin(
+        f.store(),
+        f.identity(),
+        SecretScope::Recovery,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    let dir = reopened.store.lock().unwrap();
+    let stored = reopened.read(&dir).unwrap();
+    assert_eq!(stored.failures, 1);
+    assert!(stored.pending);
+    drop(dir);
+    drop(reopened);
+
+    // 2. Uncertain directory sync (VisibleNotDurable) on clear after successful
+    // verification: returns SettlementStage::SyncUncertain, emits one warning,
+    // and reopening observes the visible cleared state on disk.
+    let f2 = Fixture::new();
+    let gate2 = SecretVerification::begin(
+        f2.store(),
+        f2.identity(),
+        SecretScope::Recovery,
+        now,
+        uncertain_secret_clear_dir_sync,
+    )
+    .unwrap();
+    gate2.reserve_attempt().unwrap();
+    let err2 = gate2.record_success().unwrap_err();
+    assert_eq!(err2, SettlementStage::SyncUncertain);
+    let line2 = format_settlement_failure("RecoveryRestore", "clear", SecretScope::Recovery, err2);
+    assert!(line2.contains("RecoveryRestore"));
+    assert!(line2.contains("secret-recovery"));
+    assert!(line2.contains("stage=sync-uncertain"));
+    warn_settlement_failure("RecoveryRestore", "clear", SecretScope::Recovery, err2);
+    drop(gate2);
+
+    let reopened2 = SecretVerification::begin(
+        f2.store(),
+        f2.identity(),
+        SecretScope::Recovery,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    let dir2 = reopened2.store.lock().unwrap();
+    let stored2 = reopened2.read(&dir2).unwrap();
+    assert_eq!(stored2.failures, 0);
+    assert!(!stored2.pending);
+    drop(dir2);
+    drop(reopened2);
+
+    // 3. Failure-settlement clock error and admin-clear error report exact stages.
+    let f3 = Fixture::new();
+    let gate3 = SecretVerification::begin(
+        f3.store(),
+        f3.identity(),
+        SecretScope::Recovery,
+        now,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    gate3.reserve_attempt().unwrap();
+    drop(gate3);
+
+    let broken_clock = SecretVerification::begin(
+        f3.store(),
+        f3.identity(),
+        SecretScope::Recovery,
+        failing_clock,
+        write_atomic_reporting,
+    )
+    .unwrap();
+    assert_eq!(broken_clock.record_failure(), Err(SettlementStage::Clock));
+    drop(broken_clock);
+
+    let admin_fail = SecretVerification::begin(
+        f3.store(),
+        f3.identity(),
+        SecretScope::Recovery,
+        now,
+        fail_secret_clear_pre_rename,
+    )
+    .unwrap();
+    assert_eq!(admin_fail.clear_existing(), Err(SettlementStage::Commit));
+    drop(admin_fail);
+
+    // Admin clear on a missing file succeeds quietly.
+    let f4 = Fixture::new();
+    let admin_empty = SecretVerification::begin(
+        f4.store(),
+        f4.identity(),
+        SecretScope::Recovery,
+        now,
+        fail_secret_clear_pre_rename,
+    )
+    .unwrap();
+    assert_eq!(admin_empty.clear_existing(), Ok(()));
 }

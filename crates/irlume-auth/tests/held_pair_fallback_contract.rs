@@ -219,7 +219,7 @@ fn public_and_enrollment_pair_wrappers_still_finish_with_eager_identity() {
         (
             "    fn assess_full_with(",
             "    fn assess_full_with_finish<T>(",
-            "self.assess_full_with_finish(",
+            "self.assess_full_with_finish_tracking(",
         ),
     ] {
         let wrapper = function(&source, start, end);
@@ -229,9 +229,15 @@ fn public_and_enrollment_pair_wrappers_still_finish_with_eager_identity() {
         assert!(!wrapper.contains("prepare_pair_authentication_with"));
         assert!(!wrapper.contains("qualify_rgb_pad_evidence"));
     }
-    let capture = function(
+    let finish_wrapper = function(
         &source,
         "    fn assess_full_with_finish<T>(",
+        "    fn assess_full_with_finish_tracking<T>(",
+    );
+    assert!(finish_wrapper.contains("self.assess_full_with_finish_tracking("));
+    let capture = function(
+        &source,
+        "    fn assess_full_with_finish_tracking<T>(",
         "    fn detect_rgb_assessment(",
     );
     assert!(
@@ -333,11 +339,20 @@ fn support_probe_publishes_and_traces_the_rgb_only_camera() {
     assert!(probe.contains("rgb.diagnostic_camera_context()"));
     assert!(probe.contains("publish_rgb_only_support_context("));
     assert!(probe.contains("TraceEventKind::StreamContract"));
-    assert!(probe.contains("self.assess_rgb_only_with_diagnostics(&probe_sink)"));
+    assert!(probe.contains("self.assess_rgb_only_tracking(&probe_sink, &(), Some(&mut roles))"));
     assert!(
         !probe.contains("irlume_camera::capture_rgb_denoised_with_progress("),
         "the bare RGB capture omits detector, liveness, and stage trace evidence"
     );
+    let rgb_only = function(
+        &source,
+        "    fn assess_rgb_only_with_diagnostics(",
+        "\n    fn assess_rgb_only_frame_deferred(",
+    );
+    assert!(rgb_only.contains("self.assess_rgb_only_observed(diagnostics, &())"));
+    assert!(rgb_only.contains("self.assess_rgb_only_tracking(diagnostics, observer, None)"));
+    assert!(rgb_only.contains("self.assess_rgb_only_frame_deferred(rgb, diagnostics)?"));
+    assert!(rgb_only.contains("TraceStage::RgbCapture"));
 }
 
 #[test]

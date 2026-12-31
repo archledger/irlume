@@ -134,6 +134,30 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden daemon capture accounting, reply barriers, bounded fingerprint helper
+  supervision, vision normalization, logging, and Arch packaging hooks: keep
+  stale startup camera qualifications (`ContextChanged`) on the conservative
+  sequential capture fallback without running automatic background emitter
+  requalification until the user runs `irlume camera-tune` (matching ADR-0007);
+  write `/var/lib/irlume/.reconcile-timer-armed` in
+  `packaging/arch/irlume.install` and `packaging/arch-git/irlume.install` only
+  when `systemctl enable --now` succeeds while preserving unit masks and warning
+  once on migration failure; prevent `TraceStage::SpeculativeIdentityInference`
+  from splitting concurrent `CaptureSpan` windows, sample diagnostic ring
+  timestamps monotonically under the ring lock, and serialize per-account
+  `LastAttempts` reads behind pending reply publication (`PublicationTracker`);
+  enforce one shared deadline across `irlume-fingerprint` child completion,
+  bounded pipe draining, non-blocking live output forwarding, and background
+  reaping; isolate reopened-stream continuity counters from fresh camera
+  openings and omit empty device prefixes in hardware errors; validate
+  ONNX/LiteRT TTA fused embedding norms with an overflow-safe half-sum; track
+  per-role support-probe capture independently of assessment; and surface
+  accurate, sanitized diagnostics across PAM wallet handoff, LightDM cleanup,
+  retry-throttle recovery settlement, keyring unseal stages,
+  `irlume-gkr-unlock` timeouts, auth schedule retries, wait-loop admission,
+  startup camera checks/ONNX prefetch failures, and rate-limited SW-TPM
+  endorsement notices.
+
 - Harden KDE Plasma 6 KCM status, diagnostics, login-wiring parity, and
   packaging plugin-version validation (`#1757`): gate admin-only diagnostics
   classification strictly on `reason: "requires_admin"` (and legacy

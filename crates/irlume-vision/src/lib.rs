@@ -1559,12 +1559,12 @@ mod onnx {
                     let (b, norm_b) = self.embed_with_norm(&flipped)?;
                     let fused: Embedding = std::array::from_fn(|i| a[i] + b[i]);
                     let (embedding, _) = litert_embedding(&fused)?;
-                    return Ok((embedding, 0.5 * (norm_a + norm_b)));
+                    return Ok((embedding, mean_norm(norm_a, norm_b)));
                 }
             };
             let [(a, norm_a), (b, norm_b)] =
                 embed_batch_onnx_with_norms(session, [chip_rgb, &flipped])?;
-            Ok((tta_mean(&a, &b), 0.5 * (norm_a + norm_b)))
+            Ok((tta_mean(&a, &b)?, mean_norm(norm_a, norm_b)))
         }
 
         /// Embed an RGB chip (with flip test-time augmentation) and an IR chip
@@ -1618,8 +1618,8 @@ mod onnx {
             let [(rgb_a, norm_a), (rgb_b, norm_b), (ir, norm_ir)] =
                 embed_batch_onnx_with_norms(session, [rgb_chip, &flipped, ir_chip])?;
             Ok((
-                tta_mean(&rgb_a, &rgb_b),
-                0.5 * (norm_a + norm_b),
+                tta_mean(&rgb_a, &rgb_b)?,
+                mean_norm(norm_a, norm_b),
                 ir,
                 norm_ir,
             ))
@@ -1694,14 +1694,20 @@ mod onnx {
     }
 
     /// The flip test-time augmentation: the renormalized sum of an embedding
-    /// and its mirror's.
-    pub(crate) fn tta_mean(a: &Embedding, b: &Embedding) -> Embedding {
-        let mut out = [0.0f32; EMBED_DIM];
-        for k in 0..EMBED_DIM {
-            out[k] = a[k] + b[k];
-        }
-        l2_normalize(&mut out);
-        out
+    /// and its mirror's, checked with the same norm rule as single-row output.
+    pub(crate) fn tta_mean(a: &Embedding, b: &Embedding) -> irlume_common::Result<Embedding> {
+        let fused: Embedding = std::array::from_fn(|k| a[k] + b[k]);
+        let (embedding, _) = embedding_and_norm(&fused)?;
+        Ok(embedding)
+    }
+
+    /// Overflow-safe mean of two pre-normalization L2 norms.
+    ///
+    /// Halving each operand before adding avoids `f32` overflow when both
+    /// norms exceed `f32::MAX / 2` (for example `2e38`) while preserving exact
+    /// rounding for normal norms whose sum fits in `f32`.
+    pub(crate) fn mean_norm(norm_a: f32, norm_b: f32) -> f32 {
+        norm_a * 0.5 + norm_b * 0.5
     }
 
     /// The recognizer's raw output as an L2-normalized embedding and the
@@ -2342,15 +2348,6 @@ mod onnx {
             let output = adapter_output(&input).unwrap();
             let norm = output.iter().map(|v| v * v).sum::<f32>();
             assert!((norm - 1.0).abs() < 1e-6);
-        }
-    }
-
-    fn l2_normalize(v: &mut [f32]) {
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 1e-12 {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
         }
     }
 
@@ -6618,7 +6615,7 @@ mod model_tests {
         let serial_a = e.embed(&rgb).expect("serial rgb");
         let serial_b = e.embed(&align::flip_h(&rgb)).expect("serial rgb flip");
         let serial_ir = e.embed(&ir).expect("serial ir");
-        let expected_tta = onnx::tta_mean(&serial_a, &serial_b);
+        let expected_tta = onnx::tta_mean(&serial_a, &serial_b).expect("tta_mean");
 
         let batched_tta = e.embed_tta(&rgb).expect("batched tta");
         assert_eq!(batched_tta, expected_tta);
@@ -6690,6 +6687,77 @@ mod model_tests {
         assert!(
             (pair_ir_norm - norm_ir).abs() <= 1e-5,
             "pair_ir_norm={pair_ir_norm} vs norm_ir={norm_ir}"
+        );
+    }
+
+    #[test]
+    fn tta_mean_and_mean_norm_validate_boundaries_and_preserve_normal_parity() {
+        // Opposite unit basis vectors cancel to zero and must fail rather than
+        // returning an unnormalized zero vector.
+        let mut a = [0.0f32; EMBED_DIM];
+        a[0] = 1.0;
+        let mut b = [0.0f32; EMBED_DIM];
+        b[0] = -1.0;
+        assert!(
+            onnx::tta_mean(&a, &b).is_err(),
+            "opposite unit vectors must be rejected by tta_mean"
+        );
+
+        // Near-cancellation below the 1e-12 norm threshold must also fail.
+        let mut near_cancel = b;
+        near_cancel[1] = 5e-13;
+        assert!(
+            onnx::tta_mean(&a, &near_cancel).is_err(),
+            "near-cancelling vectors (norm <= 1e-12) must be rejected"
+        );
+
+        // Non-finite inputs must be rejected.
+        let mut bad = a;
+        bad[3] = f32::NAN;
+        assert!(onnx::tta_mean(&bad, &a).is_err());
+
+        // Large finite pre-norms (2e38 each) overflow `0.5 * (a + b)` to +inf,
+        // while `mean_norm` stays finite and exact.
+        let large = onnx::mean_norm(2e38, 2e38);
+        assert!(
+            large.is_finite(),
+            "mean_norm(2e38, 2e38) must be finite, got {large}"
+        );
+        assert_eq!(large, 2e38);
+        let max_pair = onnx::mean_norm(f32::MAX, f32::MAX);
+        assert!(max_pair.is_finite());
+        assert_eq!(max_pair, f32::MAX);
+
+        // Normal-output bit-for-bit parity for both tta_mean and mean_norm.
+        for (na, nb) in [(12.5f32, 14.25), (1.0, 2.0), (19.375, 21.625), (1e-6, 3e-6)] {
+            assert_eq!(
+                onnx::mean_norm(na, nb).to_bits(),
+                (0.5 * (na + nb)).to_bits(),
+                "normal mean_norm must match 0.5 * (a + b) bit-for-bit for ({na}, {nb})"
+            );
+        }
+
+        let mut u = [0.0f32; EMBED_DIM];
+        let mut v = [0.0f32; EMBED_DIM];
+        for i in 0..EMBED_DIM {
+            u[i] = ((i as f32 * 0.13).sin()) * 0.25 + 0.05;
+            v[i] = ((i as f32 * 0.17).cos()) * 0.25 + 0.03;
+        }
+        let (u_norm, _) = onnx::embedding_and_norm(&u).expect("normalize u");
+        let (v_norm, _) = onnx::embedding_and_norm(&v).expect("normalize v");
+        let fused = onnx::tta_mean(&u_norm, &v_norm).expect("normal tta_mean");
+        let mut legacy = [0.0f32; EMBED_DIM];
+        for k in 0..EMBED_DIM {
+            legacy[k] = u_norm[k] + v_norm[k];
+        }
+        let norm = legacy.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut legacy {
+            *x /= norm;
+        }
+        assert_eq!(
+            fused.map(f32::to_bits),
+            legacy.map(f32::to_bits),
+            "normal tta_mean must preserve exact legacy rounding bit-for-bit"
         );
     }
 

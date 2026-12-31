@@ -272,7 +272,6 @@ impl DiagnosticState {
         peer_uid: u32,
         current_operation: Option<OperationId>,
     ) -> SupportSnapshot {
-        let now_ms = self.shared.clock.now_ms();
         let since_ms = u64::try_from(since.as_millis())
             .unwrap_or(u64::MAX)
             .min(MAX_HISTORY_MS);
@@ -281,6 +280,7 @@ impl DiagnosticState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_ms = self.shared.clock.now_ms();
         let inner = &mut *guard;
         prune_expired(inner, now_ms);
         let mut events: Vec<ShareSafeEvent> = inner
@@ -393,12 +393,12 @@ impl DiagnosticState {
         capture: CaptureStatus,
         cameras: Vec<SanitizedCameraContext>,
     ) {
-        let now_ms = self.shared.clock.now_ms();
         let mut inner = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_ms = self.shared.clock.now_ms();
         inner.capture = Some(capture);
         inner.cameras = cameras;
         inner.context_published_ms = Some(now_ms);
@@ -539,12 +539,12 @@ impl DiagnosticState {
         owner: Owner,
         kind: ShareSafeEventKind,
     ) {
-        let now_ms = self.shared.clock.now_ms();
         let mut inner = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_ms = self.shared.clock.now_ms();
         record_locked(&mut inner, now_ms, operation_id, operation, owner, kind);
     }
 
@@ -556,7 +556,6 @@ impl DiagnosticState {
         kind: ShareSafeEventKind,
         finished: &AtomicBool,
     ) -> bool {
-        let now_ms = self.shared.clock.now_ms();
         let mut inner = self
             .shared
             .inner
@@ -568,6 +567,7 @@ impl DiagnosticState {
         if finished.load(Ordering::Acquire) {
             return false;
         }
+        let now_ms = self.shared.clock.now_ms();
         record_locked(&mut inner, now_ms, operation_id, operation, owner, kind);
         true
     }
@@ -880,7 +880,7 @@ fn make_room_for_an_account(inner: &mut Inner) {
         let latest_event_ms = inner
             .rings
             .remove(&owner)
-            .and_then(|ring| ring.back().map(|event| event.recorded_ms));
+            .and_then(|ring| ring.iter().map(|event| event.recorded_ms).max());
         let prior_evicted_ms = inner.ring_evicted_ms.remove(&owner);
         inner.ring_uncertain_before_ms.remove(&owner);
         let evicted_ms = match (latest_event_ms, prior_evicted_ms) {
@@ -1026,9 +1026,9 @@ impl VerificationHint {
 
 /// Capture time per round: a round runs from the start of its first
 /// capture stage (its event's arrival minus its own duration) to the
-/// arrival of its last, and closes when any other stage reports — so the
-/// detection, liveness and matching between retry rounds are not counted.
-/// Concurrent roles overlap within a round; sequential roles add up.
+/// arrival of its last, and closes when any non-overlapping stage reports,
+/// so the detection, liveness and matching between retry rounds are not
+/// counted. Concurrent roles overlap within a round; sequential roles add up.
 #[derive(Default)]
 struct CaptureSpan {
     /// A capture route started (setup, stream arming or a capture stage
@@ -1069,6 +1069,67 @@ impl CaptureSpan {
             );
         }
     }
+
+    fn record_stage_at(
+        &mut self,
+        stage: irlume_common::diagnostics::TraceStage,
+        elapsed_us: u64,
+        now: Instant,
+    ) {
+        use irlume_common::diagnostics::TraceStage;
+        match stage {
+            // A capture route started; the camera is reached before any
+            // capture stage can report.
+            TraceStage::CaptureSetup
+            | TraceStage::StreamArm
+            | TraceStage::RateEstablishment
+            | TraceStage::SequentialRgbStart
+            | TraceStage::SequentialIrStart => {
+                self.reached = true;
+                self.close_round();
+            }
+            TraceStage::RgbCapture | TraceStage::IrCapture => {
+                self.reached = true;
+                let started = now
+                    .checked_sub(Duration::from_micros(elapsed_us))
+                    .unwrap_or(now);
+                let start = self.round_start.map_or(started, |s| s.min(started));
+                let end = self.round_end.map_or(now, |e| e.max(now));
+                self.round_start = Some(start);
+                self.round_end = Some(end);
+                self.longest_stage_us = self.longest_stage_us.max(elapsed_us);
+            }
+            TraceStage::SequentialRgbSample | TraceStage::SequentialIrSample => {
+                // Sequential grouped sample phases never overlap each other:
+                // close any open concurrent round and sum each reported
+                // sample duration directly without counting evaluation or
+                // release teardown stages.
+                self.reached = true;
+                self.close_round();
+                self.closed_us = self.closed_us.saturating_add(elapsed_us);
+                self.longest_stage_us = self.longest_stage_us.max(elapsed_us);
+            }
+            TraceStage::SpeculativeIdentityInference => {
+                // Speculative identity runs concurrently with the next
+                // concurrent capture round and may report before, between, or
+                // after the RGB and IR callbacks without closing the active
+                // round or adding inference time to capture_ms.
+            }
+            // Any other stage reporting means the round's capture is over.
+            _ => self.close_round(),
+        }
+    }
+
+    fn evidence(&mut self) -> CaptureEvidence {
+        let capture_ms = (self.longest_stage_us > 0).then(|| {
+            self.close_round();
+            (self.closed_us / 1000).max(self.longest_stage_us.div_ceil(1000))
+        });
+        CaptureEvidence {
+            reached: self.reached,
+            capture_ms,
+        }
+    }
 }
 
 impl OperationScope {
@@ -1086,13 +1147,17 @@ impl OperationScope {
     /// round closes here.
     pub(crate) fn capture_evidence(&self) -> CaptureEvidence {
         let mut span = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-        let capture_ms = (span.longest_stage_us > 0).then(|| {
-            span.close_round();
-            (span.closed_us / 1000).max(span.longest_stage_us.div_ceil(1000))
-        });
-        CaptureEvidence {
-            reached: span.reached,
-            capture_ms,
+        span.evidence()
+    }
+
+    fn emit_trace_with_instant(&self, kind: TraceEventKind, now: Instant) {
+        if let TraceEventKind::StageTiming { stage, elapsed_us } = &kind {
+            let mut span = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+            span.record_stage_at(*stage, *elapsed_us, now);
+        }
+        if !self.finished.load(Ordering::Acquire) {
+            self.state
+                .emit_trace(self.operation_id, self.operation, kind);
         }
     }
 
@@ -1173,55 +1238,7 @@ impl DiagnosticSink for OperationScope {
     }
 
     fn emit_trace(&self, kind: TraceEventKind) {
-        if let TraceEventKind::StageTiming { stage, elapsed_us } = &kind {
-            use irlume_common::diagnostics::TraceStage;
-            let mut span = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-            match stage {
-                // A capture route started; the camera is reached before any
-                // capture stage can report.
-                TraceStage::CaptureSetup
-                | TraceStage::StreamArm
-                | TraceStage::RateEstablishment
-                | TraceStage::SequentialRgbStart
-                | TraceStage::SequentialIrStart => {
-                    span.reached = true;
-                    span.close_round();
-                }
-                TraceStage::RgbCapture | TraceStage::IrCapture => {
-                    span.reached = true;
-                    let now = std::time::Instant::now();
-                    let started = now
-                        .checked_sub(std::time::Duration::from_micros(*elapsed_us))
-                        .unwrap_or(now);
-                    let start = span.round_start.map_or(started, |s| s.min(started));
-                    span.round_start = Some(start);
-                    span.round_end = Some(now);
-                    span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
-                }
-                TraceStage::SequentialRgbSample | TraceStage::SequentialIrSample => {
-                    // Sequential grouped sample phases never overlap each other:
-                    // close any open concurrent round and sum each reported
-                    // sample duration directly without counting evaluation or
-                    // release teardown stages.
-                    span.reached = true;
-                    span.close_round();
-                    span.closed_us = span.closed_us.saturating_add(*elapsed_us);
-                    span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
-                }
-                // Vote-4 speculative identity inference runs on a background
-                // worker concurrently with Vote-5 RGB/IR capture; its
-                // completion can land between RgbCapture and IrCapture and
-                // must neither mark capture reached nor split an open
-                // concurrent capture round.
-                TraceStage::SpeculativeIdentityInference => {}
-                // Any other stage reporting means the round's capture is over.
-                _ => span.close_round(),
-            }
-        }
-        if !self.finished.load(Ordering::Acquire) {
-            self.state
-                .emit_trace(self.operation_id, self.operation, kind);
-        }
+        self.emit_trace_with_instant(kind, std::time::Instant::now());
     }
 
     fn publish_support_context(
@@ -1240,12 +1257,7 @@ impl DiagnosticSink for OperationScope {
 fn prune_expired(inner: &mut Inner, now_ms: u64) {
     let cutoff = now_ms.saturating_sub(MAX_HISTORY_MS);
     inner.rings.retain(|_, events| {
-        while events
-            .front()
-            .is_some_and(|event| event.recorded_ms < cutoff)
-        {
-            events.pop_front();
-        }
+        events.retain(|event| event.recorded_ms >= cutoff);
         !events.is_empty()
     });
     inner
@@ -3082,5 +3094,374 @@ mod tests {
         assert_eq!(records8.len(), 2);
         assert_eq!(records8[0].sequence, 0);
         assert_eq!(records8[1].sequence, 1);
+    }
+
+    #[test]
+    fn speculative_identity_inference_does_not_split_active_capture_round() {
+        use irlume_common::diagnostics::{SpeculativeIdentityOutcome, TraceStage};
+
+        #[derive(Clone, Copy)]
+        enum WorkerSlot {
+            Absent,
+            Before,
+            Between,
+            After,
+        }
+
+        let role_orders = [
+            (
+                TraceStage::RgbCapture,
+                40_000_u64,
+                TraceStage::IrCapture,
+                30_000_u64,
+            ),
+            (
+                TraceStage::IrCapture,
+                30_000_u64,
+                TraceStage::RgbCapture,
+                40_000_u64,
+            ),
+        ];
+        let worker_slots = [
+            WorkerSlot::Absent,
+            WorkerSlot::Before,
+            WorkerSlot::Between,
+            WorkerSlot::After,
+        ];
+        let outcomes = [
+            SpeculativeIdentityOutcome::Consumed,
+            SpeculativeIdentityOutcome::Discarded,
+        ];
+        let subscribers: [Option<u32>; 3] = [
+            None,
+            Some(V8_TRACE_SCHEMA_VERSION),
+            Some(CURRENT_TRACE_SCHEMA_VERSION),
+        ];
+
+        // Speculative inference alone must neither mark camera reached nor invent capture_ms.
+        let idle_state = DiagnosticState::default();
+        let idle_scope = idle_state.begin(OperationClass::Authentication);
+        idle_scope.emit_trace(TraceEventKind::StageTiming {
+            stage: TraceStage::SpeculativeIdentityInference,
+            elapsed_us: 18_000,
+        });
+        assert_eq!(idle_scope.capture_evidence(), CaptureEvidence::NONE);
+
+        let base = Instant::now();
+        let t_round1_a = base + Duration::from_millis(50);
+        let t_round1_worker = base + Duration::from_millis(52);
+        let t_round1_b = base + Duration::from_millis(55);
+        let t_detect = base + Duration::from_millis(120);
+        let t_round2_a = base + Duration::from_millis(160);
+        let t_round2_worker = base + Duration::from_millis(161);
+        let t_round2_b = base + Duration::from_millis(162);
+
+        for &schema in &subscribers {
+            for &(first_role, first_us, second_role, second_us) in &role_orders {
+                let mut baseline_ms = None;
+                for &slot in &worker_slots {
+                    for &outcome in &outcomes {
+                        let state = DiagnosticState::default();
+                        let subscription =
+                            schema.map(|ver| state.subscribe_trace(0, 60_000, Some(ver)).unwrap());
+                        let scope = state.begin(OperationClass::Authentication);
+
+                        let emit_stage = |stage: TraceStage, elapsed_us: u64, at: Instant| {
+                            scope.emit_trace_with_instant(
+                                TraceEventKind::StageTiming { stage, elapsed_us },
+                                at,
+                            );
+                        };
+                        let emit_spec = |at: Instant| {
+                            emit_stage(TraceStage::SpeculativeIdentityInference, 18_000, at);
+                            scope.emit_trace_with_instant(
+                                TraceEventKind::SpeculativeIdentity { outcome },
+                                at,
+                            );
+                        };
+
+                        // Round 1: overlapping concurrent capture with optional speculative worker.
+                        if matches!(slot, WorkerSlot::Before) {
+                            emit_spec(t_round1_a);
+                        }
+                        emit_stage(first_role, first_us, t_round1_a);
+                        if matches!(slot, WorkerSlot::Between) {
+                            emit_spec(t_round1_worker);
+                        }
+                        emit_stage(second_role, second_us, t_round1_b);
+                        if matches!(slot, WorkerSlot::After) {
+                            emit_spec(t_round1_b);
+                        }
+
+                        // Genuine inter-round boundary: Detection closes Round 1.
+                        emit_stage(TraceStage::Detection, 45_000, t_detect);
+
+                        // Round 2: another overlapping concurrent capture (25 ms and 20 ms).
+                        if matches!(slot, WorkerSlot::Before) {
+                            emit_spec(t_round2_a);
+                        }
+                        emit_stage(first_role, 25_000, t_round2_a);
+                        if matches!(slot, WorkerSlot::Between) {
+                            emit_spec(t_round2_worker);
+                        }
+                        emit_stage(second_role, 20_000, t_round2_b);
+                        if matches!(slot, WorkerSlot::After) {
+                            emit_spec(t_round2_b);
+                        }
+
+                        let evidence = scope.capture_evidence();
+                        assert!(evidence.reached);
+                        let capture_ms = evidence.capture_ms.expect("capture stages reported");
+                        if let Some(expected) = baseline_ms {
+                            assert_eq!(
+                                capture_ms, expected,
+                                "speculative inference changed capture_ms for schema {schema:?}"
+                            );
+                        } else {
+                            baseline_ms = Some(capture_ms);
+                        }
+                        // Round 1 spans 45 ms (Rgb 40ms + 5ms skew) or 40 ms depending on order;
+                        // Round 2 spans 27 ms; neither round is ever double-counted (~115 ms).
+                        assert!(
+                            (65..=75).contains(&capture_ms),
+                            "unexpected capture_ms = {capture_ms}"
+                        );
+
+                        if let Some(sub) = subscription {
+                            let mut records: Vec<_> = sub.receiver.try_iter().collect();
+                            records.extend(sub.finish(CategoricalOutcome::Completed));
+                            let has_spec_stage = records.iter().any(|r| {
+                                matches!(
+                                    r.event,
+                                    TraceEventKind::StageTiming {
+                                        stage: TraceStage::SpeculativeIdentityInference,
+                                        ..
+                                    }
+                                )
+                            });
+                            let expected_spec = !matches!(slot, WorkerSlot::Absent)
+                                && schema == Some(CURRENT_TRACE_SCHEMA_VERSION);
+                            assert_eq!(has_spec_stage, expected_spec);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exercise the live DiagnosticSink::emit_trace path directly across all
+        // three subscriber configurations with speculative timing between roles.
+        for &schema in &subscribers {
+            let state = DiagnosticState::default();
+            let _subscription =
+                schema.map(|ver| state.subscribe_trace(0, 60_000, Some(ver)).unwrap());
+            let scope = state.begin(OperationClass::Authentication);
+            scope.emit_trace(TraceEventKind::StageTiming {
+                stage: TraceStage::RgbCapture,
+                elapsed_us: 40_000,
+            });
+            scope.emit_trace(TraceEventKind::StageTiming {
+                stage: TraceStage::SpeculativeIdentityInference,
+                elapsed_us: 18_000,
+            });
+            scope.emit_trace(TraceEventKind::StageTiming {
+                stage: TraceStage::IrCapture,
+                elapsed_us: 30_000,
+            });
+            let capture_ms = scope
+                .capture_evidence()
+                .capture_ms
+                .expect("capture stages reported");
+            assert!(
+                (40..65).contains(&capture_ms),
+                "live emit_trace double-counted concurrent round: {capture_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_sample_clock_under_ring_lock_preserving_eviction_watermark() {
+        use std::sync::{Barrier, Condvar};
+
+        struct RaceClock {
+            state: Mutex<RaceClockState>,
+            cv: Condvar,
+        }
+
+        struct RaceClockState {
+            armed: bool,
+            call_count: usize,
+            active_readers: usize,
+            saw_concurrent_clock_read: bool,
+            current_ms: u64,
+        }
+
+        impl RaceClock {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new(RaceClockState {
+                        armed: true,
+                        call_count: 0,
+                        active_readers: 0,
+                        saw_concurrent_clock_read: false,
+                        current_ms: 1_000,
+                    }),
+                    cv: Condvar::new(),
+                }
+            }
+
+            fn set_steady(&self, now_ms: u64) {
+                let mut st = self.state.lock().unwrap();
+                st.armed = false;
+                st.current_ms = now_ms;
+                self.cv.notify_all();
+            }
+
+            fn saw_concurrent_clock_read(&self) -> bool {
+                self.state.lock().unwrap().saw_concurrent_clock_read
+            }
+        }
+
+        impl Clock for RaceClock {
+            fn now_ms(&self) -> u64 {
+                let mut st = self.state.lock().unwrap();
+                if !st.armed {
+                    return st.current_ms;
+                }
+                if st.active_readers > 0 {
+                    st.saw_concurrent_clock_read = true;
+                }
+                st.active_readers += 1;
+                let call = st.call_count;
+                st.call_count += 1;
+                if call == 0 {
+                    // Hold briefly while the second thread tries to enter. If
+                    // the clock were sampled outside the ring lock, the second
+                    // writer would enter now_ms(), receive 1010, and commit
+                    // before this writer commits 1000.
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout_while(st, Duration::from_millis(40), |s| s.call_count < 2)
+                        .unwrap();
+                    st = guard;
+                    st.active_readers -= 1;
+                    1_000
+                } else {
+                    self.cv.notify_all();
+                    st.active_readers -= 1;
+                    1_010
+                }
+            }
+        }
+
+        let clock = Arc::new(RaceClock::new());
+        let state = DiagnosticState::with_clock(Arc::clone(&clock));
+        let op_emit = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        let op_finish = state.begin_for(OperationClass::Authentication, Owner::Account(1_000));
+        let start = Arc::new(Barrier::new(2));
+
+        let s1 = Arc::clone(&start);
+        let t1 = std::thread::spawn(move || {
+            s1.wait();
+            op_emit.emit(selected());
+        });
+        let s2 = Arc::clone(&start);
+        let t2 = std::thread::spawn(move || {
+            s2.wait();
+            op_finish.finish(CategoricalOutcome::Granted);
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert!(
+            !clock.saw_concurrent_clock_read(),
+            "clock reads for ring insertions must be serialized under the ring lock"
+        );
+
+        // Query at t = 2005 ms: event ages are 1005 ms and 995 ms.
+        clock.set_steady(2_005);
+        let before = state.snapshot_for(Duration::from_millis(1_000), 1_000);
+        assert_eq!(before.events().len(), 1);
+        assert_eq!(before.events()[0].age_ms, 995);
+        assert_eq!(before.events_truncated_by_cap(), Some(false));
+
+        // Evict account 1000 by activating MAX_ACCOUNT_RINGS other accounts at t = 2005 ms.
+        for uid in 2_000_u32..(2_000 + u32::try_from(MAX_ACCOUNT_RINGS).unwrap()) {
+            let op = state.begin_for(OperationClass::Authentication, Owner::Account(uid));
+            op.emit(selected());
+        }
+
+        // Inside the 1000 ms window (lost event age = 995 ms <= 1000 ms), both
+        // account 1000 and root must report truncation.
+        let account_inside = state.snapshot_for(Duration::from_millis(1_000), 1_000);
+        assert!(account_inside.events().is_empty());
+        assert_eq!(account_inside.events_truncated_by_cap(), Some(true));
+        let root_inside = state.snapshot_for(Duration::from_millis(1_000), 0);
+        assert_eq!(root_inside.events_truncated_by_cap(), Some(true));
+
+        // Control outside the window (990 ms < 995 ms) reports Some(false).
+        let account_outside = state.snapshot_for(Duration::from_millis(990), 1_000);
+        assert_eq!(account_outside.events_truncated_by_cap(), Some(false));
+        let root_outside = state.snapshot_for(Duration::from_millis(990), 0);
+        assert_eq!(root_outside.events_truncated_by_cap(), Some(false));
+    }
+
+    #[test]
+    fn eviction_and_pruning_handle_non_monotonic_timestamps_defensively() {
+        let _passwd = crate::test_support::env_read();
+        let mut inner = Inner {
+            next_sequence: 1,
+            ..Inner::default()
+        };
+        let op_id = OperationId::from_bytes([7; 16]);
+        let mut ring = VecDeque::new();
+        ring.push_back(TimedShareSafeEvent {
+            recorded_ms: 1_010,
+            sequence: 1,
+            operation_id: op_id,
+            operation: OperationClass::Authentication,
+            kind: selected(),
+        });
+        ring.push_back(TimedShareSafeEvent {
+            recorded_ms: 1_000,
+            sequence: 2,
+            operation_id: op_id,
+            operation: OperationClass::Authentication,
+            kind: selected(),
+        });
+        inner.rings.insert(Owner::Account(1_000), ring);
+
+        // Pruning at cutoff 1_005 must drop 1_000 even though 1_010 is ahead of it.
+        prune_expired(&mut inner, 1_005 + MAX_HISTORY_MS);
+        let retained = inner.rings.get(&Owner::Account(1_000)).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].recorded_ms, 1_010);
+
+        // Re-insert an older trailing event and verify eviction uses the max timestamp.
+        inner
+            .rings
+            .get_mut(&Owner::Account(1_000))
+            .unwrap()
+            .push_back(TimedShareSafeEvent {
+                recorded_ms: 1_000,
+                sequence: 3,
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                kind: selected(),
+            });
+        for offset in 0..MAX_ACCOUNT_RINGS {
+            let uid = 2_000_u32 + u32::try_from(offset).unwrap();
+            let mut other = VecDeque::new();
+            other.push_back(TimedShareSafeEvent {
+                recorded_ms: 2_000,
+                sequence: 10 + u64::try_from(offset).unwrap(),
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                kind: selected(),
+            });
+            inner.rings.insert(Owner::Account(uid), other);
+        }
+        make_room_for_an_account(&mut inner);
+        assert_eq!(inner.evicted_account_watermarks.get(&1_000), Some(&1_010));
+        assert_eq!(inner.account_ring_evicted_ms, Some(1_010));
     }
 }

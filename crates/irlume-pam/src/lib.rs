@@ -1251,7 +1251,12 @@ fn deliver_keyring_secret(
             let _ = hand_token_to_keyring_daemon(pamh, user, &secret, true);
         }
         K::KdeWalletKey => {
-            let _ = hand_key_to_wallet_daemon(pamh, user, secret.expose(), false);
+            if let Some(failure) = wallet_handoff_warning(
+                hand_key_to_wallet_daemon(pamh, user, secret.expose(), false),
+                false,
+            ) {
+                log_wallet_handoff_failure(pamh, failure);
+            }
         }
     }
 }
@@ -1491,19 +1496,35 @@ const HELPER_STDOUT_MAX: usize = 4096;
 /// broke; the child is killed in every such case so nothing is left holding
 /// the login open. `Some` carries the exit status and whatever stdout the
 /// child produced.
+/// Failure reason for [`read_stdout_bounded_detailed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdoutReadFailure {
+    TimedOut,
+    OutputLimit,
+    Io,
+}
+
+#[cfg(test)]
 fn read_stdout_bounded(
     child: &mut std::process::Child,
     budget: Duration,
 ) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    read_stdout_bounded_detailed(child, budget).ok()
+}
+
+fn read_stdout_bounded_detailed(
+    child: &mut std::process::Child,
+    budget: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), StdoutReadFailure> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
 
-    let kill_and_fail = |child: &mut std::process::Child| {
+    let kill_and_fail = |child: &mut std::process::Child, reason: StdoutReadFailure| {
         kill_bounded(child);
-        None
+        Err(reason)
     };
     let Some(mut stdout) = child.stdout.take() else {
-        return kill_and_fail(child);
+        return kill_and_fail(child, StdoutReadFailure::Io);
     };
     let fd = stdout.as_raw_fd();
     // SAFETY: stdout owns this fd, and F_GETFL takes no pointer argument.
@@ -1513,7 +1534,7 @@ fn read_stdout_bounded(
         // SAFETY: stdout still owns the fd; F_SETFL takes an integer flag set.
         || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
-        return kill_and_fail(child);
+        return kill_and_fail(child, StdoutReadFailure::Io);
     }
 
     let deadline = Instant::now() + budget;
@@ -1527,7 +1548,7 @@ fn read_stdout_bounded(
             Ok(n) => {
                 out.extend_from_slice(&chunk[..n]);
                 if out.len() > HELPER_STDOUT_MAX {
-                    return kill_and_fail(child);
+                    return kill_and_fail(child, StdoutReadFailure::OutputLimit);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1546,21 +1567,25 @@ fn read_stdout_bounded(
                     Ok(Some(status)) => exited = Some(status),
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            return kill_and_fail(child);
+                            return kill_and_fail(child, StdoutReadFailure::TimedOut);
                         }
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    Err(_) => return kill_and_fail(child),
+                    Err(_) => return kill_and_fail(child, StdoutReadFailure::Io),
                 }
             }
-            Err(_) => return kill_and_fail(child),
+            Err(_) => return kill_and_fail(child, StdoutReadFailure::Io),
         }
     }
     match exited {
-        Some(status) => Some((status, out)),
+        Some(status) => Ok((status, out)),
         // EOF arrived before the exit was observed: the helper is on its way
         // out, so reap it under what remains of the budget.
-        None => reap_by(child, deadline).map(|status| (status, out)),
+        None => match reap_by(child, deadline) {
+            Some(status) => Ok((status, out)),
+            None if Instant::now() >= deadline => Err(StdoutReadFailure::TimedOut),
+            None => Err(StdoutReadFailure::Io),
+        },
     }
 }
 
@@ -1830,14 +1855,21 @@ fn release_secret(
             if secret.len() != irlume_common::kwallet_wire::KEY_LEN {
                 return Released::Failed;
             }
-            match hand_key_to_wallet_daemon(pamh, user, secret.expose(), defer_wallet) {
+            let outcome = hand_key_to_wallet_daemon(pamh, user, secret.expose(), defer_wallet);
+            match outcome {
                 WalletHandoff::Started => Released::WalletStarted,
+                WalletHandoff::AlreadyRunning => Released::Failed,
                 WalletHandoff::NotReady
                     if defer_wallet && session_state::store_released(pamh, user, secret, kind) =>
                 {
                     Released::WalletStashed
                 }
-                WalletHandoff::NotReady | WalletHandoff::Failed => Released::Failed,
+                WalletHandoff::NotReady | WalletHandoff::Failed(_) => {
+                    if let Some(failure) = wallet_handoff_warning(outcome, false) {
+                        log_wallet_handoff_failure(pamh, failure);
+                    }
+                    Released::Failed
+                }
             }
         }
         K::GnomeKeyringToken => {
@@ -1867,20 +1899,88 @@ fn secret_cstring(secret: &[u8]) -> Option<zeroize::Zeroizing<CString>> {
     }
 }
 
+/// Why [`hand_key_to_wallet_daemon`] failed. Holds only the fixed failure
+/// category and at most one exit code or signal number, never helper stderr
+/// prose, key bytes, or socket paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalletHandoffFailure {
+    Missing,
+    Spawn,
+    Input,
+    Exit(i32),
+    Signal(i32),
+    TimedOut,
+    OutputLimit,
+    EmptyOutput,
+    InvalidOutput,
+    Environment,
+    NotReady,
+    Unknown,
+}
+
+impl WalletHandoffFailure {
+    /// Fixed-category journal text carrying at most one number.
+    fn message(self) -> String {
+        const HELPER: &str = "irlume-kwallet-init";
+        let what = match self {
+            Self::Missing => format!("{HELPER} not found"),
+            Self::Spawn => format!("{HELPER} could not be started"),
+            Self::Input => format!("{HELPER} closed its input early"),
+            Self::Exit(code) => format!("{HELPER} exited with code {code}"),
+            Self::Signal(signal) => format!("{HELPER} was ended by signal {signal}"),
+            Self::TimedOut => format!(
+                "{HELPER} was still running after {} s and was killed",
+                HELPER_BUDGET.as_secs()
+            ),
+            Self::OutputLimit => format!("{HELPER} exceeded its output limit"),
+            Self::EmptyOutput => format!("{HELPER} returned no socket path"),
+            Self::InvalidOutput => format!("{HELPER} returned an invalid socket path"),
+            Self::Environment => "could not publish KDE wallet socket in PAM environment".into(),
+            Self::NotReady => format!("{HELPER} reported session runtime directory not ready"),
+            Self::Unknown => format!("{HELPER} could not be waited for"),
+        };
+        format!("KDE wallet key hand-off failed: {what}")
+    }
+}
+
+fn log_wallet_handoff_failure(pamh: &Pam, failure: WalletHandoffFailure) {
+    if let Ok(message) = CString::new(failure.message()) {
+        pamh.ctx.borrow_mut().warning(&message);
+    }
+}
+
 /// The outcome of one `irlume-kwallet-init` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalletHandoff {
     /// The daemon is running; `PAM_KWALLET5_LOGIN` names its socket.
     Started,
+    /// `PAM_KWALLET5_LOGIN` was already set in the PAM environment; this
+    /// attempt stood down without launching a second daemon.
+    AlreadyRunning,
     /// `/run/user/<uid>` did not exist yet ([`SESSION_NOT_READY_EXIT`]). Only
     /// meaningful from the auth phase; retrying later (`open_session`) may
     /// succeed once the session exists.
     ///
     /// [`SESSION_NOT_READY_EXIT`]: irlume_common::kwallet_wire::SESSION_NOT_READY_EXIT
     NotReady,
-    /// Anything else: missing helper, spawn failure, a non-zero exit that is
-    /// not the not-ready status, or a malformed reply. Also a daemon already
-    /// named in `PAM_KWALLET5_LOGIN`, which this attempt leaves alone.
-    Failed,
+    /// An actual hand-off failure occurred.
+    Failed(WalletHandoffFailure),
+}
+
+/// Decide whether a [`WalletHandoff`] outcome should emit a PAM warning.
+///
+/// Expected already-running interlocks and deferred auth-phase stashes stay
+/// quiet; actual failures emit one fixed-category warning.
+const fn wallet_handoff_warning(
+    outcome: WalletHandoff,
+    deferred_stashed: bool,
+) -> Option<WalletHandoffFailure> {
+    match outcome {
+        WalletHandoff::Started | WalletHandoff::AlreadyRunning => None,
+        WalletHandoff::NotReady if deferred_stashed => None,
+        WalletHandoff::NotReady => Some(WalletHandoffFailure::NotReady),
+        WalletHandoff::Failed(failure) => Some(failure),
+    }
 }
 
 /// Whether `PAM_KWALLET5_LOGIN` in the PAM environment already names a wallet
@@ -1913,7 +2013,30 @@ fn hand_key_to_wallet_daemon(
     key: &[u8],
     strict_runtime: bool,
 ) -> WalletHandoff {
+    let already_running = kwallet_login_set(pamh);
+    let helper = secure_helper_path("IRLUME_KWALLET_INIT", irlume_common::KWALLET_INIT_PATH);
+    hand_key_to_wallet_daemon_with(
+        already_running,
+        &helper,
+        user,
+        key,
+        strict_runtime,
+        HELPER_BUDGET,
+        |name, value| pamh.ctx.borrow_mut().set_env(name, value).is_ok(),
+    )
+}
+
+fn hand_key_to_wallet_daemon_with(
+    already_running: bool,
+    helper: &str,
+    user: &str,
+    key: &[u8],
+    strict_runtime: bool,
+    budget: Duration,
+    set_env: impl FnOnce(&CString, &CString) -> bool,
+) -> WalletHandoff {
     use std::io::Write;
+    use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
     // pam_kwallet5's own interlock, honoured here too. A set variable means a
@@ -1925,16 +2048,15 @@ fn hand_key_to_wallet_daemon(
     // defence in depth for an irlumed that releases one anyway (one older
     // than `have_password`, or a concurrent re-arm). A second helper would
     // unlink that daemon's socket and leave it orphaned with the key in
-    // memory. Nothing is delivered, so on the face `unseal` path this is a
-    // failure like any other.
-    if kwallet_login_set(pamh) {
-        return WalletHandoff::Failed;
+    // memory. Nothing is delivered, so on the face `unseal` path this stays a
+    // non-grant while remaining quiet as an expected interlock.
+    if already_running {
+        return WalletHandoff::AlreadyRunning;
     }
-    let helper = secure_helper_path("IRLUME_KWALLET_INIT", irlume_common::KWALLET_INIT_PATH);
-    if !std::path::Path::new(&helper).is_file() {
-        return WalletHandoff::Failed;
+    if !std::path::Path::new(helper).is_file() {
+        return WalletHandoff::Failed(WalletHandoffFailure::Missing);
     }
-    let mut command = Command::new(&helper);
+    let mut command = Command::new(helper);
     command.arg(user);
     if strict_runtime {
         command.arg("--strict-runtime");
@@ -1946,12 +2068,12 @@ fn hand_key_to_wallet_daemon(
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return WalletHandoff::Failed,
+        Err(_) => return WalletHandoff::Failed(WalletHandoffFailure::Spawn),
     };
     if let Some(mut sin) = child.stdin.take() {
         if sin.write_all(key).is_err() {
             kill_bounded(&mut child);
-            return WalletHandoff::Failed;
+            return WalletHandoff::Failed(WalletHandoffFailure::Input);
         }
         // Dropping the handle closes the pipe; the helper reads a fixed length
         // and would otherwise sit waiting for more.
@@ -1961,18 +2083,32 @@ fn hand_key_to_wallet_daemon(
     // run in the PAM auth phase, and the login blocks on it either way.
     // `wait_with_output` would wait and read without a ceiling, and the read
     // is the riskier half here, so both carry the deadline (#257).
-    let Some((status, stdout)) = read_stdout_bounded(&mut child, HELPER_BUDGET) else {
-        return WalletHandoff::Failed;
+    let (status, stdout) = match read_stdout_bounded_detailed(&mut child, budget) {
+        Ok(pair) => pair,
+        Err(StdoutReadFailure::TimedOut) => {
+            return WalletHandoff::Failed(WalletHandoffFailure::TimedOut);
+        }
+        Err(StdoutReadFailure::OutputLimit) => {
+            return WalletHandoff::Failed(WalletHandoffFailure::OutputLimit);
+        }
+        Err(StdoutReadFailure::Io) => {
+            return WalletHandoff::Failed(WalletHandoffFailure::Unknown);
+        }
     };
     if !status.success() {
         if status.code() == Some(irlume_common::kwallet_wire::SESSION_NOT_READY_EXIT) {
             return WalletHandoff::NotReady;
         }
-        return WalletHandoff::Failed;
+        let failure = match (status.code(), status.signal()) {
+            (Some(code), _) => WalletHandoffFailure::Exit(code),
+            (None, Some(signal)) => WalletHandoffFailure::Signal(signal),
+            (None, None) => WalletHandoffFailure::Unknown,
+        };
+        return WalletHandoff::Failed(failure);
     }
     let sock = String::from_utf8_lossy(&stdout).trim().to_string();
     if sock.is_empty() {
-        return WalletHandoff::Failed;
+        return WalletHandoff::Failed(WalletHandoffFailure::EmptyOutput);
     }
     // This variable does two jobs, and both are load-bearing.
     //
@@ -1998,16 +2134,16 @@ fn hand_key_to_wallet_daemon(
     // on plasma-login-manager 6.7.4 / kwallet-pam 6.7.5); with one, it started
     // its own daemon and set this variable, and the check at the top of this
     // function stood down.
-    let (Ok(name), Ok(value)) = (
-        CString::new(irlume_common::kwallet_wire::LOGIN_ENV),
-        CString::new(sock),
-    ) else {
-        return WalletHandoff::Failed;
+    let Ok(name) = CString::new(irlume_common::kwallet_wire::LOGIN_ENV) else {
+        return WalletHandoff::Failed(WalletHandoffFailure::Environment);
     };
-    if pamh.ctx.borrow_mut().set_env(&name, &value).is_ok() {
+    let Ok(value) = CString::new(sock) else {
+        return WalletHandoff::Failed(WalletHandoffFailure::InvalidOutput);
+    };
+    if set_env(&name, &value) {
         WalletHandoff::Started
     } else {
-        WalletHandoff::Failed
+        WalletHandoff::Failed(WalletHandoffFailure::Environment)
     }
 }
 
@@ -3159,6 +3295,220 @@ mod tests {
         assert!(got.is_none(), "output past the cap must read as failure");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn wallet_handoff_logs_fixed_category_warnings_and_stays_quiet_on_expected_skips() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-pam-wallet-handoff-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let write_helper = |name: &str, script: &str, executable: bool| -> String {
+            let path = dir.join(name);
+            std::fs::write(&path, script).expect("write fake helper");
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod fake helper");
+            path.to_str().expect("utf8 path").to_owned()
+        };
+
+        let key_canary = b"SECRET_WALLET_KEY_CANARY_DO_NOT_LOG_00000000000000000000";
+        let stderr_canary = "HELPER_STDERR_CANARY_DO_NOT_FORWARD";
+        let socket_canary = "/run/user/1000/SECRET_SOCKET_CANARY.sock";
+
+        // 1. Expected skip: wallet daemon already running -> quiet.
+        let already = hand_key_to_wallet_daemon_with(
+            true,
+            "/nonexistent/helper",
+            "alice",
+            key_canary,
+            false,
+            Duration::from_secs(2),
+            |_, _| panic!("must not set env when already running"),
+        );
+        assert_eq!(already, WalletHandoff::AlreadyRunning);
+        assert_eq!(wallet_handoff_warning(already, false), None);
+
+        // 2. Expected skip: deferred auth-phase NotReady -> quiet when stashed,
+        //    fixed-category warning when not deferred (e.g. open_session).
+        let not_ready_helper = write_helper(
+            "not-ready.sh",
+            &format!(
+                "#!/bin/sh\necho '{stderr_canary}' >&2\nexit {}\n",
+                irlume_common::kwallet_wire::SESSION_NOT_READY_EXIT
+            ),
+            true,
+        );
+        let deferred = hand_key_to_wallet_daemon_with(
+            false,
+            &not_ready_helper,
+            "alice",
+            key_canary,
+            true,
+            Duration::from_secs(2),
+            |_, _| true,
+        );
+        assert_eq!(deferred, WalletHandoff::NotReady);
+        assert_eq!(wallet_handoff_warning(deferred, true), None);
+        let not_deferred_warn = wallet_handoff_warning(deferred, false)
+            .expect("un-deferred NotReady must warn")
+            .message();
+        assert!(
+            not_deferred_warn.contains("not ready"),
+            "{not_deferred_warn}"
+        );
+        assert!(!not_deferred_warn.contains(stderr_canary));
+
+        // 3. Success -> Started, quiet.
+        let ok_helper = write_helper(
+            "ok.sh",
+            &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{socket_canary}'\n"),
+            true,
+        );
+        let mut published_env = None;
+        let started = hand_key_to_wallet_daemon_with(
+            false,
+            &ok_helper,
+            "alice",
+            key_canary,
+            false,
+            Duration::from_secs(2),
+            |name, value| {
+                published_env = Some((
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                ));
+                true
+            },
+        );
+        assert_eq!(started, WalletHandoff::Started);
+        assert_eq!(wallet_handoff_warning(started, false), None);
+        assert_eq!(
+            published_env,
+            Some((
+                irlume_common::kwallet_wire::LOGIN_ENV.to_owned(),
+                socket_canary.to_owned()
+            ))
+        );
+
+        // 4. Actual failures -> each produces one fixed-category warning with
+        //    zero stderr prose, zero key bytes, and zero socket paths.
+        let nonexec_helper = write_helper("nonexec.sh", "#!/bin/sh\nexit 0\n", false);
+        let fail_exit_helper = write_helper(
+            "fail-exit.sh",
+            &format!("#!/bin/sh\ncat >/dev/null\necho '{stderr_canary}' >&2\nexit 7\n"),
+            true,
+        );
+        let timeout_helper = write_helper("timeout.sh", "#!/bin/sh\nsleep 30\n", true);
+        let empty_helper = write_helper(
+            "empty.sh",
+            &format!("#!/bin/sh\ncat >/dev/null\necho '{stderr_canary}' >&2\nexit 0\n"),
+            true,
+        );
+
+        let missing_path = dir.join("missing.sh");
+        let cases = [
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    missing_path.to_str().unwrap(),
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_secs(2),
+                    |_, _| true,
+                ),
+                WalletHandoffFailure::Missing,
+                "not found",
+            ),
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &nonexec_helper,
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_secs(2),
+                    |_, _| true,
+                ),
+                WalletHandoffFailure::Spawn,
+                "could not be started",
+            ),
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &fail_exit_helper,
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_secs(2),
+                    |_, _| true,
+                ),
+                WalletHandoffFailure::Exit(7),
+                "exited with code 7",
+            ),
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &timeout_helper,
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_millis(200),
+                    |_, _| true,
+                ),
+                WalletHandoffFailure::TimedOut,
+                "was killed",
+            ),
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &empty_helper,
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_secs(2),
+                    |_, _| true,
+                ),
+                WalletHandoffFailure::EmptyOutput,
+                "returned no socket path",
+            ),
+            (
+                hand_key_to_wallet_daemon_with(
+                    false,
+                    &ok_helper,
+                    "alice",
+                    key_canary,
+                    false,
+                    Duration::from_secs(2),
+                    |_, _| false,
+                ),
+                WalletHandoffFailure::Environment,
+                "PAM environment",
+            ),
+        ];
+
+        for (outcome, expected_failure, needle) in cases {
+            assert_eq!(outcome, WalletHandoff::Failed(expected_failure));
+            let warn = wallet_handoff_warning(outcome, false)
+                .expect("failure must produce one warning")
+                .message();
+            assert!(warn.contains("KDE wallet key hand-off failed:"), "{warn}");
+            assert!(warn.contains(needle), "{warn}");
+            assert!(!warn.contains(stderr_canary), "leaked stderr: {warn}");
+            assert!(
+                !warn.contains("SECRET_WALLET_KEY_CANARY"),
+                "leaked key: {warn}"
+            );
+            assert!(!warn.contains(socket_canary), "leaked socket: {warn}");
+            assert!(!warn.contains("alice"), "leaked account: {warn}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #616 step 3: usability situations get one action-oriented line at the

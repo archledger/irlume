@@ -779,7 +779,8 @@ case_no-initializer() {
     helper_fg 3
     helper_done 10
     expect_exit 3 "gave up"
-    expect_log "not initialized within 3 s"
+    expect_log "had no reachable owner within 3 s"
+    expect_log "delivery not confirmed before timeout"
     name_is org.gnome.keyring not-owned && ok "org.gnome.keyring never activated" \
         || bad "org.gnome.keyring has an owner"
     name_is org.freedesktop.secrets not-owned && ok "org.freedesktop.secrets never activated" \

@@ -493,7 +493,7 @@ fn send_checked(control: &Path, uid: u32, op: Op, args: &[&[u8]], expect: Expect
     }
     match gkr_wire::call(&mut stream, op, args) {
         Ok(result) => Sent::Answered { result, peer_pid },
-        Err(_) => Sent::Unreachable,
+        Err(_) => Sent::TransportUncertain,
     }
 }
 
@@ -1632,6 +1632,19 @@ mod tests {
             ),
             Sent::Unreachable
         );
+        // Connected peer that closes without answering returns TransportUncertain
+        // rather than Unreachable so the waiter does not claim nothing was sent.
+        let silent_sock = root.join("silent");
+        let silent_listener = std::os::unix::net::UnixListener::bind(&silent_sock).unwrap();
+        let silent_server = std::thread::spawn(move || {
+            let (conn, _) = silent_listener.accept().unwrap();
+            drop(conn);
+        });
+        assert_eq!(
+            send_checked(&silent_sock, uid, Op::Unlock, &[TOKEN], Expect::AnyPeer),
+            Sent::TransportUncertain
+        );
+        silent_server.join().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -529,6 +529,9 @@ pub(super) struct LightState {
     /// one: "starting" must not be offered a restart (it kills a daemon
     /// seconds from ready) and EACCES must not read as "not reachable".
     pub(super) reach: crate::commands::DaemonReach,
+    /// True only when the Ping error proved the daemon is absent
+    /// (`NotFound` / `ConnectionRefused`), never on timeouts or reset sockets.
+    pub(super) ping_proves_absent: bool,
     pub(super) health: Option<HealthInfo>,
     pub(super) preferences: Option<irlume_common::PreferencesState>,
     pub(super) keyring_armed: Option<bool>,
@@ -544,8 +547,12 @@ impl LightState {
     pub(super) fn gather(user: &str) -> Self {
         // The raw client call, not `daemon_poll`: classification needs the
         // errno kind and daemon_poll flattens errors to String.
-        let reach =
-            crate::commands::classify_reach(irlume_common::client::request_poll(&Request::Ping));
+        let ping_reply = irlume_common::client::request_poll(&Request::Ping);
+        let ping_proves_absent = ping_reply
+            .as_ref()
+            .err()
+            .is_some_and(irlume_common::client::proves_daemon_absent);
+        let reach = crate::commands::classify_reach(ping_reply);
         let daemon_up = reach == crate::commands::DaemonReach::Running;
         // Classifying a node OPENS it. While the daemon is reachable it may
         // be streaming those same nodes, and a second opener is EBUSY on
@@ -560,6 +567,7 @@ impl LightState {
             observed_at: [None; 4],
             daemon_up,
             reach,
+            ping_proves_absent,
             health: None,
             preferences: None,
             keyring_armed: None,
@@ -711,6 +719,7 @@ impl App {
                 }
             }
             Source::Health => {
+                self.daemon_absent_confirmed = false;
                 if self.health.take().is_some() {
                     self.freshness.cycle_mut(Worker::PamPlan).invalidate();
                 }
@@ -852,7 +861,9 @@ impl App {
             return DaemonDebugObservation::Unobserved;
         }
         match self.daemon_reach {
-            DaemonReach::Down if !self.daemon_up => DaemonDebugObservation::NotRunning,
+            DaemonReach::Down if !self.daemon_up && self.daemon_absent_confirmed => {
+                DaemonDebugObservation::NotRunning
+            }
             DaemonReach::AccessDenied => DaemonDebugObservation::AccessDenied,
             DaemonReach::Starting | DaemonReach::Down | DaemonReach::Running => {
                 DaemonDebugObservation::Unobserved
@@ -1152,6 +1163,7 @@ impl App {
                 ))
             ) {
                 self.confirm = None;
+                self.pending_repair_label = None;
                 self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again.");
             }
             if matches!(
@@ -1159,8 +1171,63 @@ impl App {
                 Some((_, _, Pending::SecondaryCameraProfile { .. }))
             ) {
                 self.input = None;
+                self.pending_repair_label = None;
                 self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again.");
             }
+        }
+    }
+
+    pub(super) fn current_configured_pair_devices(&self) -> (Option<String>, Option<String>) {
+        if !self.source_usable(Source::Health) {
+            return (None, None);
+        }
+        let Some(h) = self.health.as_ref() else {
+            return (None, None);
+        };
+        (
+            h.rgb_dev.clone().filter(|s| !s.is_empty()),
+            h.ir_dev.clone().filter(|s| !s.is_empty()),
+        )
+    }
+
+    pub(super) fn snapshot_configured_pair_confirmation(&mut self) {
+        let (rgb_dev, ir_dev) = self.current_configured_pair_devices();
+        let scope_label = self.configured_pair_scope_label();
+        self.configured_pair_confirmation = Some(ConfiguredPairConfirmation {
+            rgb_dev,
+            ir_dev,
+            scope_label,
+        });
+    }
+
+    pub(super) fn is_configured_pair_confirm_act(act: &ConfirmAct) -> bool {
+        matches!(
+            act,
+            ConfirmAct::CameraQualification
+                | ConfirmAct::CameraDiagnostics
+                | ConfirmAct::InspectV4l2
+                | ConfirmAct::Sus(Suspend::CameraTune | Suspend::IrSetup)
+        )
+    }
+
+    pub(super) fn check_configured_pair_confirmation(&mut self) {
+        let Some(snap) = self.configured_pair_confirmation.as_ref() else {
+            return;
+        };
+        let modal_matches = self
+            .confirm
+            .as_ref()
+            .is_some_and(|(_, _, act)| Self::is_configured_pair_confirm_act(act));
+        if !modal_matches {
+            self.configured_pair_confirmation = None;
+            return;
+        }
+        let current = self.current_configured_pair_devices();
+        if current != (snap.rgb_dev.clone(), snap.ir_dev.clone()) {
+            self.configured_pair_confirmation = None;
+            self.confirm = None;
+            self.pending_repair_label = None;
+            self.set_error("The daemon's configured camera pair changed or expired while the confirmation was open. Review the target camera and try again.");
         }
     }
 
@@ -1289,6 +1356,7 @@ impl App {
             .observation_mut(Source::Live)
             .record(true, now);
         self.check_camera_confirmation();
+        self.check_configured_pair_confirmation();
         self.update_camera_availability();
         self.run_checks();
         self.recompute_visible();
@@ -1683,6 +1751,7 @@ impl App {
             }
         }
         self.check_camera_confirmation();
+        self.check_configured_pair_confirmation();
         self.update_camera_availability();
         if changed {
             self.run_checks();
@@ -1804,6 +1873,7 @@ impl App {
         self.daemon_up = l.daemon_up;
         self.daemon_reach = l.reach;
         self.light_reach = l.reach;
+        self.daemon_absent_confirmed = !l.daemon_up && l.ping_proves_absent;
         let live_stage = self
             .live
             .as_ref()
@@ -1843,6 +1913,7 @@ impl App {
         if prev_rgb_dev != new_rgb_dev {
             self.freshness.cycle_mut(Worker::Machine).invalidate();
         }
+        self.check_configured_pair_confirmation();
         self.preferences = l.preferences;
         self.preferences_observed_at = l.observed_at[1].filter(|_| self.preferences.is_some());
         // The daemon is the authority on cameras while it is reachable.

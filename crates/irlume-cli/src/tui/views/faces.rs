@@ -781,7 +781,7 @@ impl App {
                 }
                 if group.stale {
                     state.push_str(
-                        ", stale: remove ([d] or profiles remove-camera --group ID), then re-add",
+                        ", stale: remove (or profiles remove-camera --group ID), then re-add",
                     );
                 }
                 facts.push(state);
@@ -1077,7 +1077,7 @@ impl App {
                 if group.stale {
                     items.push(InspectorItem::Kv {
                         label: "next step".into(),
-                        value: "Remove all retained stale groups ([d] here or `irlume profiles remove-camera --group <ID>`) before adding a secondary camera again.".into(),
+                        value: "Remove all retained stale groups (Delete on the group row, or `irlume profiles remove-camera --group <ID>`) before adding a secondary camera again.".into(),
                         value_style: Style::new().fg(theme.warn),
                     });
                 }

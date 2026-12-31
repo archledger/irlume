@@ -639,7 +639,7 @@ fn faces_added_camera_rows_state_calibration_and_connection() {
     let third = left_col("added camera #3");
     assert!(third.contains(" · no IR calibration · "), "{third}");
     assert!(
-        third.ends_with(" · connected, stale: remove ([d] or profiles remove-camera --group ID), then re-add"),
+        third.ends_with(" · connected, stale: remove (or profiles remove-camera --group ID), then re-add"),
         "{third}"
     );
     let fg = |needle: &str| {

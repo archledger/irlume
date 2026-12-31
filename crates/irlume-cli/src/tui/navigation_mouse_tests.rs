@@ -1634,6 +1634,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 let _ = tx.send(LightState {
                     daemon_up: true,
                     reach: crate::commands::DaemonReach::Running,
+                    ping_proves_absent: false,
                     capture_blocked: Some(false),
                     health: Some(no_cam_health),
                     preferences: None,
@@ -1651,6 +1652,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 let _ = tx.send(LightState {
                     daemon_up: true,
                     reach: crate::commands::DaemonReach::Running,
+                    ping_proves_absent: false,
                     capture_blocked: Some(false),
                     health: Some(no_cam_health),
                     preferences: None,
@@ -1742,6 +1744,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
     let _ = tx.send(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: Some(wallet_no_cam_health),
         preferences: None,

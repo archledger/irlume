@@ -2039,6 +2039,7 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     let light = LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(newer_prefs),
@@ -2450,6 +2451,7 @@ fn fresher_light_preferences_preserve_saved_file_provenance_when_value_matches()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(pref),
@@ -2670,6 +2672,7 @@ fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: None,
@@ -2839,6 +2842,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs),
@@ -2903,6 +2907,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs2),
@@ -2930,6 +2935,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs3),
@@ -2981,6 +2987,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs4),
@@ -3075,6 +3082,7 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs),
@@ -3161,6 +3169,7 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs2),

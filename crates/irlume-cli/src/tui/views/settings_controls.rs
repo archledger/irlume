@@ -997,8 +997,20 @@ impl App {
             )
     }
 
+    /// True when a live camera is observed on this host (distinct from whether
+    /// the saved Camera Controls screen itself is open offline).
+    pub(in crate::tui) fn live_camera_observed(&self) -> bool {
+        self.caps.rgb
+            || self.reported_caps.rgb
+            || self
+                .current_inventory()
+                .is_some_and(|inv| !inv.candidates.is_empty())
+            || !self.pairs.is_empty()
+    }
+
     /// True when `SC_CAMERA_CONTROLS` is available on this host (either already
     /// visible or backed by detected/reported camera hardware).
+    #[cfg(test)]
     pub(in crate::tui) fn camera_controls_available(&self) -> bool {
         self.visible.contains(&SC_CAMERA_CONTROLS)
             || self.caps.rgb
@@ -1748,7 +1760,7 @@ impl App {
                 );
                 lines.push(String::new());
                 lines.push(
-                    "Removes every saved key across both sections in /etc/irlume/settings.conf in one atomic operation (including any security hardening overrides). Comments stay intact."
+                    "Removes all saved registered keys across both sections in /etc/irlume/settings.conf in one atomic operation (including any security hardening overrides). Comments and unrelated keys stay intact."
                         .to_owned(),
                 );
                 lines.push(String::new());
@@ -1911,7 +1923,7 @@ impl App {
                 self.open_custom_grace_ms_prompt();
             }
             PaletteAction::InspectV4l2 => {
-                if !self.camera_controls_available() {
+                if !self.live_camera_observed() {
                     let msg = "Live V4L2 inspection requires a detected camera.";
                     self.log('·', msg);
                     self.show_toast_kind(msg, ToastKind::Warn);
@@ -2016,6 +2028,7 @@ impl App {
         if self.v4l2_inspect_load.is_some() {
             return;
         }
+        self.snapshot_configured_pair_confirmation();
         self.confirm = Some((
             "Inspect live RGB V4L2 controls via camera diagnostics?\n\n\
              This briefly opens the camera session (and runs IR diagnostics when present), \

@@ -254,7 +254,7 @@ impl App {
                 action: PaletteAction::OpenCameraDiagSheet,
             });
         }
-        if self.camera_controls_available() {
+        if self.live_camera_observed() {
             items.push(PaletteItem {
                 category: PaletteCategory::SheetsAndActions,
                 title: "Inspect Live RGB V4L2 Controls".into(),
@@ -308,7 +308,7 @@ impl App {
             category: PaletteCategory::SheetsAndActions,
             title: "Reset All Settings to Defaults (Camera + Preferences)".into(),
             keywords: "reset all defaults settings camera preferences settings.conf".into(),
-            preview: "Reset every key in /etc/irlume/settings.conf in one atomic step via sudo irlume config reset --all --yes."
+            preview: "Reset all registered Camera Controls and Preferences keys in /etc/irlume/settings.conf in one atomic step via sudo irlume config reset --all --yes (unrelated keys stay intact)."
                 .into(),
             shortcut: None,
             badge: Some("sudo"),
@@ -380,7 +380,7 @@ impl App {
         // 3. Camera Controls & Preferences settings (`R2-PARITY-024`: expose
         // saved camera controls even offline without a live camera observation,
         // matching `--page camera-controls`, while keeping live V4L2 probes gated).
-        let camera_available = self.camera_controls_available();
+        let camera_available = self.live_camera_observed();
         for def in irlume_common::settings::ALL_SETTINGS {
             let is_camera = def.section() == irlume_common::settings::SettingSection::Camera;
             let cat = if is_camera {

@@ -1128,6 +1128,16 @@ impl GotoFix {
     }
 }
 
+/// Snapshot of the daemon's configured camera pair captured when opening a
+/// configured-pair confirmation modal so background Health refreshes cannot
+/// silently retarget the confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ConfiguredPairConfirmation {
+    pub(super) rgb_dev: Option<String>,
+    pub(super) ir_dev: Option<String>,
+    pub(super) scope_label: String,
+}
+
 /// The root-op fixes `apply_fix` knows how to run. A dedicated enum (not a
 /// string id) so a check row can only name a fix that has a handler.
 #[derive(Clone, Copy)]
@@ -1907,6 +1917,13 @@ struct App {
     repair_recheck: Option<RepairRecheck>,
     /// Check label awaiting confirmation from Diagnostics `apply_fix`.
     pending_repair_label: Option<String>,
+    /// Check label preserved across a suspended repair command so
+    /// `refresh_after_suspend` unconditionally re-arms `"Checking again"`
+    /// even if a pre-repair worker completed before the command ran.
+    suspended_repair_label: Option<String>,
+    /// Configured camera pair captured when a configured-pair confirmation
+    /// modal opens; invalidated if background Health changes the active pair.
+    configured_pair_confirmation: Option<ConfiguredPairConfirmation>,
     repair_sel: usize,
     repair_tab: DiagnosticsTab,
     /// The selected Diagnostics check is open in place (ADR-0030 §1.7):
@@ -1949,6 +1966,10 @@ struct App {
     /// Recovery reads, so a failed read is the running daemon's answer only
     /// when this poll saw it running.
     light_reach: crate::commands::DaemonReach,
+    /// True only when the last light Ping proved daemon absence
+    /// (`NotFound` / `ConnectionRefused`), distinguishing confirmed absence
+    /// from Ping timeouts or other unreachable errors.
+    daemon_absent_confirmed: bool,
     /// Last ListProfiles store error (corrupt enrollment / missing template key);
     /// distinguishes "file broken" from "no profiles" on the Repair tab.
     enroll_error: Option<String>,
@@ -2401,6 +2422,8 @@ impl App {
             repair: Vec::new(),
             repair_recheck: None,
             pending_repair_label: None,
+            suspended_repair_label: None,
+            configured_pair_confirmation: None,
             repair_sel: 0,
             repair_tab: DiagnosticsTab::All,
             repair_expanded: false,
@@ -2418,6 +2441,7 @@ impl App {
             daemon_up: false,
             daemon_reach: crate::commands::DaemonReach::Down,
             light_reach: crate::commands::DaemonReach::Down,
+            daemon_absent_confirmed: false,
             enroll_error: None,
             enroll_query_failure: None,
             health: None,
@@ -2614,7 +2638,10 @@ impl App {
         }
         let has_recovery_maintenance =
             self.recovery.is_some_and(|r| r.encrypted || r.recovery_set) || has_face_maintenance;
-        if self.advanced && self.keyring_armed == Some(true) && !self.visible.contains(&SC_KEYRING)
+        if self.advanced
+            && (self.keyring_armed == Some(true)
+                || (self.screen == SC_KEYRING && self.keyring_armed.is_none()))
+            && !self.visible.contains(&SC_KEYRING)
         {
             let insert_at = self
                 .visible

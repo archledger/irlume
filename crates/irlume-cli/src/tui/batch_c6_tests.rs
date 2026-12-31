@@ -3448,23 +3448,31 @@ fn pr4_logs_drawer_journal_priority_and_unit_filtering() {
     //    `irlume-lightdm-*`, `irlume-gkr-unlock`) are never dropped before Rust's
     //    token-aware relevance filter runs (`R2-VM-BACK-001` / `R2-DIAG-BUG-023`).
     let argv = super::sheets::logs_drawer::journalctl_drawer_args();
-    assert!(argv.contains(&"--all"), "{argv:?}");
-    assert!(argv.contains(&"-o") && argv.contains(&"json"), "{argv:?}");
+    assert!(argv.iter().any(|a| a == "--all"), "{argv:?}");
     assert!(
-        !argv.contains(&"-g"),
+        argv.iter().any(|a| a == "-o") && argv.iter().any(|a| a == "json"),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|a| a == "-g"),
         "source-aware journalctl_drawer_args must not apply a global -g message prefilter: {argv:?}"
     );
     assert!(
-        argv.contains(&"_SYSTEMD_UNIT=irlumed.service")
-            && argv.contains(&"SYSLOG_IDENTIFIER=irlume-gkr-unlock")
-            && argv.contains(&"_SYSTEMD_UNIT=irlume-reconcile.service"),
+        argv.iter().any(|a| a == "_SYSTEMD_UNIT=irlumed.service")
+            && argv.iter().any(|a| a == "SYSLOG_IDENTIFIER=irlume-gkr-unlock")
+            && argv
+                .iter()
+                .any(|a| a == "_SYSTEMD_UNIT=irlume-reconcile.service"),
         "source-aware journalctl_drawer_args must select known units and helper identifiers: {argv:?}"
     );
     let helper_argv = super::sheets::logs_drawer::journalctl_drawer_args_for(
         super::sheets::logs_drawer::LogSource::Helpers,
     );
     assert!(
-        !helper_argv.contains(&"-g") && helper_argv.contains(&"SYSLOG_IDENTIFIER=irlume-gkr-unlock"),
+        !helper_argv.iter().any(|a| a == "-g")
+            && helper_argv
+                .iter()
+                .any(|a| a == "SYSLOG_IDENTIFIER=irlume-gkr-unlock"),
         "helper source must select local helpers by identifier without -g: {helper_argv:?}"
     );
     let reconcile_msg = r#"{"__REALTIME_TIMESTAMP":"1767096006000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlume","_SYSTEMD_UNIT":"irlume-reconcile.service","MESSAGE":"irlume: another irlume PAM operation is in progress"}"#;

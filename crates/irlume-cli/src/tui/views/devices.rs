@@ -232,17 +232,13 @@ impl App {
         };
         let query = self
             .active_filter_query()
-            .map(|q| q.trim().to_ascii_lowercase())
+            .map(str::trim)
             .filter(|q| !q.is_empty());
         inventory
             .candidates
             .iter()
             .map(|c| c.endpoint_paths.join(" + "))
-            .filter(|label| {
-                query
-                    .as_deref()
-                    .is_none_or(|q| label.to_ascii_lowercase().contains(q))
-            })
+            .filter(|label| query.is_none_or(|q| Self::filter_matches(q, label)))
             .collect()
     }
 
@@ -535,10 +531,24 @@ impl App {
         } else {
             Vec::new()
         };
+        let active_query = self
+            .active_filter_query()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let filtered_candidates: Vec<String> = if pairs.is_empty() {
+            self.filtered_camera_candidate_labels()
+        } else {
+            Vec::new()
+        };
+        let candidate_filter_empty = pairs.is_empty()
+            && inventory.is_some_and(|inv| !inv.candidates.is_empty())
+            && active_query.is_some()
+            && filtered_candidates.is_empty();
         let readonly_row_count = if pairs.is_empty() {
-            let cand_n = inventory.map_or(0, |value| value.candidates.len());
-            if cand_n > 0 {
-                cand_n
+            if !filtered_candidates.is_empty() {
+                filtered_candidates.len()
+            } else if candidate_filter_empty {
+                1
             } else if mipi_lines > 0 {
                 mipi_lines
             } else {
@@ -598,12 +608,8 @@ impl App {
         let mut ro_scroll_offset = 0usize;
         let items: Vec<ListItem> = if pairs.is_empty() {
             let mut ro_lines: Vec<Line<'static>> = Vec::new();
-            let active_query = self
-                .active_filter_query()
-                .map(str::trim)
-                .filter(|q| !q.is_empty());
-            if let Some(inventory) = inventory {
-                for label in self.filtered_camera_candidate_labels() {
+            if inventory.is_some() {
+                for label in &filtered_candidates {
                     ro_lines.push(clip_line(
                         Line::raw(format!(
                             " ◐ {} · {label}",
@@ -616,8 +622,7 @@ impl App {
                         row_width,
                     ));
                 }
-                if ro_lines.is_empty() && !inventory.candidates.is_empty() && active_query.is_some()
-                {
+                if candidate_filter_empty {
                     ro_lines.push(Line::from(Span::styled(
                         "No camera candidates match the active filter (press Esc to clear).",
                         theme.muted_style(),
@@ -811,7 +816,7 @@ impl App {
             let last = ro_scroll_offset
                 .saturating_add(visible_ro_rows)
                 .min(total_ro);
-            let noun = if inventory.is_some_and(|inv| !inv.candidates.is_empty()) {
+            let noun = if !filtered_candidates.is_empty() {
                 "candidates"
             } else if !wrapped_mipi.is_empty() {
                 "advisory lines"
@@ -819,10 +824,8 @@ impl App {
                 "lines"
             };
             format!("Cameras  ({noun} {first}-{last} of {total_ro} · ↑↓ scroll)")
-        } else if pairs.is_empty() {
+        } else if pairs.is_empty() || filtered_indices.is_empty() {
             "Cameras".to_string()
-        } else if filtered_indices.is_empty() {
-            "Cameras  (r refresh · d diagnostics · o controls)".to_string()
         } else {
             "Cameras  (● active · ↑↓ select · Enter details · u use · a add)".to_string()
         };
@@ -1224,11 +1227,11 @@ impl App {
                     .current_inventory()
                     .is_some_and(|inv| !inv.candidates.is_empty())
                 {
-                    "UVC camera nodes were spotted in passive inventory, but no classified RGB+IR pair is ready yet. Press [r] to refresh or inspect Diagnostics."
+                    "UVC camera nodes were spotted in passive inventory, but no classified RGB+IR pair is ready yet. Refresh Cameras or open Diagnostics."
                 } else if self.current_inventory().is_some() {
                     "No UVC RGB+IR camera pair is currently attached. Face unlock needs a standard USB/UVC webcam (RGB+IR for login, or RGB-only for convenience lock screens)."
                 } else {
-                    "Current camera inventory is unavailable; no hardware absence is inferred. Press [r] to refresh or open Diagnostics."
+                    "Current camera inventory is unavailable; no hardware absence is inferred. Refresh Cameras or open Diagnostics."
                 };
                 items.push(InspectorItem::Text {
                     line: Line::from(Span::styled(format!("  {summary}"), theme.muted_style())),

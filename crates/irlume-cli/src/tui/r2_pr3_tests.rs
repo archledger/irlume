@@ -266,29 +266,32 @@ fn r2_tui_bug_002_003_004_006_007_008_009_010_pointer_modal_and_keyboard_physics
         .find(|(_, t)| {
             matches!(
                 t,
-                DragTarget::PageScrollbar {
+                DragTarget::ModalScrollbar {
                     kind: ScrollbarKind::CommandPalette,
                     ..
                 }
             )
         })
         .cloned();
-    if let Some((track, DragTarget::PageScrollbar { kind, max, .. })) = pal_drag {
-        app.active_drag = Some(DragTarget::PageScrollbar { kind, track, max });
-        app.active_drag_anchor = Some(ScrollbarDragAnchor {
-            grab_row: track.y,
-            start_pos: 0,
-            thumb_start_rel: 0,
-            thumb_len: 2,
-            max,
-        });
-        app.on_mouse_drag(track.x.saturating_add(5), track.y, area);
-        assert_eq!(
-            app.palette.as_ref().unwrap().selected,
-            2,
-            "zero-delta horizontal thumb drag must not retarget selection"
-        );
-    }
+    let (track, DragTarget::ModalScrollbar { kind, max, .. }) =
+        pal_drag.expect("CommandPalette must register ModalScrollbar drag region")
+    else {
+        unreachable!("matched ModalScrollbar above");
+    };
+    app.active_drag = Some(DragTarget::ModalScrollbar { kind, track, max });
+    app.active_drag_anchor = Some(ScrollbarDragAnchor {
+        grab_row: track.y,
+        start_pos: 0,
+        thumb_start_rel: 0,
+        thumb_len: 2,
+        max,
+    });
+    app.on_mouse_drag(track.x.saturating_add(5), track.y, area);
+    assert_eq!(
+        app.palette.as_ref().unwrap().selected,
+        2,
+        "zero-delta horizontal thumb drag must not retarget selection"
+    );
     app.active_drag = None;
     app.active_drag_anchor = None;
     app.palette = None;
@@ -573,6 +576,10 @@ fn r2_tui_bug_011_to_018_low_polish_and_braille_free_linux_console() {
         .unwrap();
         let vf = rendered(&term);
         assert!(
+            vf.contains("Framing guide"),
+            "TERM=linux viewfinder must visibly draw the framing guide box:\n{vf}"
+        );
+        assert!(
             !vf.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
             "TERM=linux viewfinder must emit zero Braille glyphs:\n{vf}"
         );
@@ -643,9 +650,12 @@ fn r2_vm_vis_001_002_005_006_and_back_001_live_vm_fixes() {
     // R2-DIAG-BUG-023 / R2-VM-BACK-001: Source-aware logs drawer args & token filtering.
     let auth_args =
         sheets::logs_drawer::journalctl_drawer_args_for(sheets::logs_drawer::LogSource::Auth);
-    assert!(!auth_args.contains(&"-g"), "must not pre-drop lines with -g");
     assert!(
-        auth_args.contains(&"--all"),
+        !auth_args.iter().any(|a| a == "-g"),
+        "must not pre-drop lines with -g"
+    );
+    assert!(
+        auth_args.iter().any(|a| a == "--all"),
         "logs drawer journalctl args must include --all so long messages are not null"
     );
     for ident in [
@@ -662,7 +672,7 @@ fn r2_vm_vis_001_002_005_006_and_back_001_live_vm_fixes() {
         "SYSLOG_IDENTIFIER=su",
     ] {
         assert!(
-            auth_args.contains(&ident),
+            auth_args.iter().any(|a| a == ident),
             "Auth journalctl args must include {ident}"
         );
     }
@@ -1520,6 +1530,7 @@ fn r2_pr1759_diagnostics_recheck_waits_for_machine_worker_before_clearing() {
     let _ = light_tx.send(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: Some(live_test_health()),
         preferences: None,
@@ -1600,4 +1611,699 @@ fn r2_pr1759_diagnostics_recheck_waits_for_machine_worker_before_clearing() {
 
     drain_loads(&mut app);
     wait_live_done(&mut app);
+}
+
+#[test]
+fn r2_pr1759_logs_drawer_covers_all_pam_service_callers_and_filters_unrelated() {
+    use sheets::logs_drawer::{journalctl_drawer_args_for, LogEntry, LogSource};
+
+    let auth_args = journalctl_drawer_args_for(LogSource::Auth);
+
+    // Every recognized PAM caller service in `irlume_common::pam_service::SERVICES`
+    // must be selected upstream so `pam_irlume` logs inheriting that caller's
+    // `SYSLOG_IDENTIFIER` are never dropped before downstream filtering.
+    for &(service, _) in irlume_common::pam_service::SERVICES {
+        let needle = format!("SYSLOG_IDENTIFIER={service}");
+        assert!(
+            auth_args.iter().any(|a| a == &needle),
+            "Auth journalctl args missing pam_service caller {needle}"
+        );
+    }
+    for required in [
+        "gtklock",
+        "waylock",
+        "doas",
+        "i3lock",
+        "xscreensaver",
+        "gnome-screensaver",
+        "runuser",
+        "runuser-l",
+        "sudo-i",
+        "su-l",
+        "sddm-greeter",
+        "gdm",
+        "gdm3",
+        "omarchy-lock-face",
+        "sshd",
+        "cockpit",
+    ] {
+        let needle = format!("SYSLOG_IDENTIFIER={required}");
+        assert!(
+            auth_args.iter().any(|a| a == &needle),
+            "Auth journalctl args must include {needle}"
+        );
+    }
+
+    // Downstream filtering must retain `pam_irlume` records emitted under these callers.
+    for caller in [
+        "gtklock",
+        "waylock",
+        "doas",
+        "sddm-greeter",
+        "gdm3",
+        "sshd",
+        "cockpit",
+        "omarchy-lock-face",
+    ] {
+        let line = format!(
+            r#"{{"__REALTIME_TIMESTAMP":"1767096007000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"{caller}","MESSAGE":"pam_irlume({caller}:auth): face auth refused (policy)"}}"#
+        );
+        let parsed = LogEntry::parse_stream_line_for(&line, LogSource::Auth);
+        assert!(
+            parsed.is_some(),
+            "pam_irlume record under caller {caller} must be retained"
+        );
+    }
+
+    // Downstream filtering must still reject unrelated lines from those same callers.
+    for (caller, msg) in [
+        ("sshd", "Accepted publickey for alice from 192.0.2.10 port 51234 ssh2"),
+        ("doas", "alice ran command /usr/bin/id as root from /home/alice"),
+        ("sudo", "pam_unix(sudo:session): session opened for user root"),
+        ("gdm3", "GdmDisplay: Session never registered, failing"),
+        ("gtklock", "Idle timeout reached; locking screen"),
+    ] {
+        let line = format!(
+            r#"{{"__REALTIME_TIMESTAMP":"1767096008000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"{caller}","MESSAGE":"{msg}"}}"#
+        );
+        let parsed = LogEntry::parse_stream_line_for(&line, LogSource::Auth);
+        assert!(
+            parsed.is_none(),
+            "unrelated {caller} line without irlume component must be rejected: {parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_pr1759_wallet_refresh_fp_unknown_confirm_cancel_and_ping_timeout() {
+    let _sock = dead_socket();
+
+    // #2: Keep open Password Wallet visible across refresh (`r` clears keyring_armed to None).
+    let mut wallet = live_test_app();
+    wallet.advanced = true;
+    wallet.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    wallet.reported_caps = wallet.caps;
+    wallet.fp_present = false;
+    wallet.keyring_armed = Some(true);
+    wallet.recompute_visible();
+    wallet.screen = SC_KEYRING;
+    wallet.invalidate_source(Source::Wallet);
+    assert_eq!(wallet.keyring_armed, None);
+    wallet.recompute_visible();
+    assert_eq!(
+        wallet.screen, SC_KEYRING,
+        "refresh clearing keyring_armed while on Wallet must not kick user back to Overview"
+    );
+    assert!(wallet.visible.contains(&SC_KEYRING));
+
+    // #3: Unknown fingerprint probe must yield Sev::Unknown rather than Sev::Ok "none present".
+    let mut fp_unk = live_test_app();
+    fp_unk.daemon_up = true;
+    fp_unk.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    fp_unk.reported_caps = fp_unk.caps;
+    fp_unk.fp_present = false;
+    fp_unk.fp.available = false;
+    fp_unk.fp_known = false;
+    fp_unk.probes.fp_present = None;
+    fp_unk.keyring_armed = Some(false);
+    fp_unk.run_checks();
+    let seal_unk = fp_unk
+        .repair
+        .iter()
+        .find(|c| c.label == "Keyring seal")
+        .expect("Keyring seal check present");
+    assert_eq!(
+        seal_unk.sev,
+        Sev::Unknown,
+        "unknown fingerprint probe must report Sev::Unknown, not Ok 'none present': {}",
+        seal_unk.detail
+    );
+    fp_unk.fp_known = true;
+    fp_unk.probes.fp_present = Some(false);
+    fp_unk.run_checks();
+    let seal_ok = fp_unk
+        .repair
+        .iter()
+        .find(|c| c.label == "Keyring seal")
+        .expect("Keyring seal check present");
+    assert_eq!(seal_ok.sev, Sev::Ok);
+    assert!(seal_ok.detail.contains("none present"));
+
+    // #4: Cancelling a repair confirmation or input modal clears pending_repair_label so a
+    // subsequent unrelated confirmation never falsely arms "Checking again".
+    let mut cancel_app = live_test_app();
+    cancel_app.screen = SC_REPAIR;
+    cancel_app.repair = vec![Check {
+        label: "Login connection".into(),
+        sev: Sev::Fail,
+        detail: "needs reconcile".into(),
+        fix: Fix::Root(RootFix::LoginReconcile),
+    }];
+    cancel_app.apply_fix(0);
+    assert_eq!(
+        cancel_app.pending_repair_label.as_deref(),
+        Some("Login connection")
+    );
+    cancel_app.on_key(KeyCode::Esc);
+    assert!(cancel_app.confirm.is_none());
+    assert_eq!(
+        cancel_app.pending_repair_label, None,
+        "cancelling Confirm modal with Esc must clear pending_repair_label"
+    );
+    cancel_app.confirm = Some((
+        "Unrelated action".into(),
+        "Run",
+        ConfirmAct::Sus(Suspend::Logs),
+    ));
+    cancel_app.on_key(KeyCode::Char('y'));
+    assert!(
+        !cancel_app.is_repair_rechecking("Login connection"),
+        "confirming an unrelated modal after cancelling a repair must not mark it Checking again"
+    );
+
+    // #5: Ping timeout / unusable reply (`ping_proves_absent: false`) stays Unobserved
+    // rather than fabricating NotRunning / Debug Logs (OFF).
+    let mut timeout_app = live_test_app();
+    timeout_app.advanced = true;
+    timeout_app.screen = SC_REPAIR;
+    timeout_app.probes_landed = true;
+    timeout_app.probes.debug_tracing = DebugTracingState::Inactive;
+    timeout_app.apply_light(LightState {
+        capture_blocked: None,
+        observed_at: [None; 4],
+        daemon_up: false,
+        reach: crate::commands::DaemonReach::Down,
+        ping_proves_absent: false,
+        health: None,
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    assert_eq!(
+        timeout_app.daemon_debug_observation(),
+        crate::logs::DaemonDebugObservation::Unobserved,
+        "Ping timeout must stay Unobserved rather than NotRunning"
+    );
+    let timeout_ui = draw_text_at(&timeout_app, 140, 40);
+    assert!(
+        !timeout_ui.contains("Debug Logs (OFF)"),
+        "Ping timeout must not claim Debug Logs (OFF):\n{timeout_ui}"
+    );
+    timeout_app.apply_light(LightState {
+        capture_blocked: None,
+        observed_at: [None; 4],
+        daemon_up: false,
+        reach: crate::commands::DaemonReach::Down,
+        ping_proves_absent: true,
+        health: None,
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    assert_eq!(
+        timeout_app.daemon_debug_observation(),
+        crate::logs::DaemonDebugObservation::NotRunning,
+        "confirmed daemon absence must classify as NotRunning"
+    );
+
+    drain_loads(&mut wallet);
+    wait_live_done(&mut wallet);
+    drain_loads(&mut cancel_app);
+    wait_live_done(&mut cancel_app);
+    drain_loads(&mut timeout_app);
+    wait_live_done(&mut timeout_app);
+}
+
+#[test]
+fn r2_pr1759_configured_pair_confirm_invalidation_and_suspended_repair_rearm() {
+    let _sock = dead_socket();
+
+    // #8: Background Health changing configured camera pair invalidates open configured-pair
+    // confirmation modal instead of silently retargeting it.
+    let mut cam = live_test_app();
+    cam.advanced = true;
+    cam.pairs = vec![
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video0".into(),
+            ir: "/dev/video2".into(),
+            id: Some("1111:0001".into()),
+            fixed: true,
+            privacy: false,
+            name: Some("Built-in IR".into()),
+            identity: Some("1111:0001:sn1".into()),
+            serial_present: true,
+            port_chain: None,
+            descriptor_token: None,
+            handle: None,
+        },
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video4".into(),
+            ir: "/dev/video6".into(),
+            id: Some("2222:0002".into()),
+            fixed: false,
+            privacy: false,
+            name: Some("USB Hello".into()),
+            identity: Some("2222:0002:sn2".into()),
+            serial_present: true,
+            port_chain: None,
+            descriptor_token: None,
+            handle: None,
+        },
+    ];
+    cam.pairs_known = true;
+    if let Some(h) = cam.health.as_mut() {
+        h.rgb_dev = Some("/dev/video0".into());
+        h.ir_dev = Some("/dev/video2".into());
+    }
+    let fresh_now = cam.now();
+    cam.mark_fixture_observations_fresh(fresh_now);
+    cam.recompute_visible();
+    cam.screen = SC_CAMERAS;
+    cam.on_key(KeyCode::Char('t'));
+    assert!(matches!(
+        cam.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::CameraTune)))
+    ));
+    let snap = cam
+        .configured_pair_confirmation
+        .as_ref()
+        .expect("CameraTune modal must capture configured pair snapshot");
+    assert_eq!(snap.rgb_dev.as_deref(), Some("/dev/video0"));
+    assert_eq!(snap.ir_dev.as_deref(), Some("/dev/video2"));
+    assert!(snap.scope_label.contains("Built-in IR"));
+
+    let now = cam.now();
+    let mut changed_health = live_test_health();
+    changed_health.rgb_dev = Some("/dev/video4".into());
+    changed_health.ir_dev = Some("/dev/video6".into());
+    cam.apply_light(LightState {
+        capture_blocked: Some(false),
+        observed_at: [Some(now), None, None, None],
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
+        health: Some(changed_health),
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    assert!(
+        cam.confirm.is_none(),
+        "background Health changing configured camera pair must cancel open CameraTune confirmation"
+    );
+    assert!(
+        cam.error
+            .as_deref()
+            .is_some_and(|e| e.contains("configured camera pair changed")),
+        "expected cancellation error, got: {:?}",
+        cam.error
+    );
+
+    // #14: If a pre-repair worker completes before the suspended repair runs and clears
+    // `repair_recheck`, `refresh_after_suspend` must unconditionally re-arm it.
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    app.probes_landed = true;
+    app.probes.reconcile_needed = true;
+    app.run_checks();
+    let idx = app
+        .repair
+        .iter()
+        .position(|c| c.label == "Login connection")
+        .expect("Login connection check present");
+    app.apply_fix(idx);
+    app.on_key(KeyCode::Char('y'));
+    assert!(matches!(app.suspend, Some(Suspend::LoginReconcile)));
+    assert!(app.is_repair_rechecking("Login connection"));
+
+    // Simulate a pre-repair Machine probe landing during poll() before suspend executes.
+    let (pre_tx, pre_rx) = mpsc::channel();
+    app.probes_load = Some(pre_rx);
+    assert!(app.freshness.cycle_mut(Worker::Machine).begin());
+    let _ = pre_tx.send(Probes {
+        reconcile_needed: true,
+        ..Default::default()
+    });
+    app.poll();
+    assert!(
+        !app.is_repair_rechecking("Login connection"),
+        "pre-repair Machine probe cleared initial recheck prior to suspend"
+    );
+
+    // Once the suspended repair returns and `refresh_after_suspend` runs, it must re-arm.
+    let _ = app.suspend.take();
+    app.refresh_after_suspend(false);
+    assert!(
+        app.is_repair_rechecking("Login connection"),
+        "refresh_after_suspend must unconditionally re-arm Checking again for the repaired check"
+    );
+
+    drain_loads(&mut cam);
+    wait_live_done(&mut cam);
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn r2_pr1759_reset_all_copy_candidate_filter_layout_and_v4l2_live_gate() {
+    let _sock = dead_socket();
+
+    // #9: `config reset --all` copy accurately scopes to registered keys leaving unrelated keys intact.
+    let mut app = live_test_app();
+    app.preferences = Some(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::Explicit(
+            irlume_common::config::FaceSensorPolicy::Dual,
+        ),
+        privileged_face_consent: Some(true),
+        enforce_biopolicy: Some(true),
+        consent_overridden: false,
+        biopolicy_overridden: false,
+        forbid_external_cameras: Some(false),
+    });
+    let pref_now = app.now();
+    app.mark_fixture_observations_fresh(pref_now);
+    let pal_items = app.palette_entries("reset all settings");
+    let (_, reset_preview, _) = pal_items
+        .iter()
+        .find(|(_, _, act)| *act == PaletteAction::ResetAllSettings)
+        .expect("ResetAllSettings palette entry");
+    assert!(
+        reset_preview.contains("registered") && reset_preview.contains("unrelated keys"),
+        "palette ResetAllSettings preview must note registered keys and unrelated keys: {reset_preview}"
+    );
+    app.request_setting_reset(ConfigResetTarget::All);
+    let (body, _, _) = app
+        .confirm
+        .as_ref()
+        .expect("ResetAllSettings confirmation modal");
+    assert!(
+        body.contains("registered keys") && body.contains("unrelated keys stay intact"),
+        "ResetAllSettings confirm body must note registered keys and unrelated keys: {body}"
+    );
+
+    // #10 & #11: Multi-word candidate filtering via `filter_matches` + layout/scrollbar counts
+    // computed from filtered candidates.
+    let mut cand = live_test_app();
+    cand.advanced = true;
+    cand.pairs.clear();
+    cand.pairs_known = true;
+    let mut snap = live_test_snapshot();
+    snap.cameras.candidates = (0..10)
+        .map(|i| irlume_common::live_camera::CameraCandidate {
+            instance_id: format!("usb-port-{i}"),
+            generation: 1,
+            endpoint_paths: vec![
+                format!("/dev/video{}", i * 2),
+                format!("/dev/video{}", i * 2 + 1),
+            ],
+        })
+        .collect();
+    cand.apply_live_snapshot(snap, cand.now());
+    cand.screen = SC_CAMERAS;
+    cand.filter_bar = Some(FilterBarState {
+        screen: SC_CAMERAS,
+        editing: false,
+        input: widgets::text_input::TextInput::with_value("/dev/video0 /dev/video1"),
+    });
+    let matched = cand.filtered_camera_candidate_labels();
+    assert_eq!(
+        matched,
+        vec!["/dev/video0 + /dev/video1".to_string()],
+        "multi-word query must match candidate via shared filter_matches"
+    );
+    let cand_text = draw_text_at(&cand, 100, 24);
+    assert_eq!(
+        cand.cam_candidate_view.get().1,
+        0,
+        "single filtered candidate must have zero candidate scroll range"
+    );
+    assert!(
+        !cand_text.contains("of 10"),
+        "filtered candidate header must not report unfiltered count:\n{cand_text}"
+    );
+
+    // #12: No key hints embedded in filtered-empty Cameras header, empty Cameras inspector,
+    // or stale added-camera rows/inspector on Faces.
+    let mut keyfree = live_test_app();
+    keyfree.advanced = true;
+    keyfree.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("1111:0001".into()),
+        fixed: true,
+        privacy: false,
+        name: Some("Built-in IR".into()),
+        identity: Some("1111:0001:sn1".into()),
+        serial_present: true,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    }];
+    keyfree.pairs_known = true;
+    keyfree.screen = SC_CAMERAS;
+    keyfree.filter_bar = Some(FilterBarState {
+        screen: SC_CAMERAS,
+        editing: false,
+        input: widgets::text_input::TextInput::with_value("zzzz-no-match"),
+    });
+    let empty_cam_header = draw_text_at(&keyfree, 140, 32);
+    assert!(
+        !empty_cam_header.contains("r refresh · d diagnostics · o controls"),
+        "filtered-empty Cameras header must not embed key hints:\n{empty_cam_header}"
+    );
+    keyfree.filter_bar = None;
+    keyfree.pairs.clear();
+    let empty_cam_inspector = draw_text_at(&keyfree, 150, 34);
+    assert!(
+        !empty_cam_inspector.contains("Press [r]"),
+        "empty Cameras inspector prose must not embed [r]:\n{empty_cam_inspector}"
+    );
+    let mut stale_faces = live_test_app();
+    stale_faces.screen = SC_PROFILES;
+    stale_faces.profiles_loaded = true;
+    stale_faces.profiles = vec![profile("Alice", &["s1"])];
+    let mut stale_group = camera_group("g1", &[("Alice", 5)], None);
+    stale_group.stale = true;
+    stale_faces.camera_groups = vec![stale_group];
+    stale_faces.sel = 2; // added camera row
+    let faces_text = draw_text_at(&stale_faces, 140, 36);
+    assert!(
+        !faces_text.contains("[d] or profiles") && !faces_text.contains("[d] here"),
+        "stale added-camera rows and inspector must not embed [d] in prose:\n{faces_text}"
+    );
+
+    // #13: Opening Camera Controls offline via JumpSetting must NOT unlock live V4L2 inspect.
+    let mut offline = test_app();
+    offline.advanced = true;
+    offline.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    offline.reported_caps = offline.caps;
+    offline.pairs.clear();
+    offline.live = None;
+    offline.recompute_visible();
+    offline.execute_palette_action(PaletteAction::JumpSetting(
+        irlume_common::settings::SettingKey::RgbBlc,
+    ));
+    assert!(offline.visible.contains(&SC_CAMERA_CONTROLS));
+    assert!(offline.camera_controls_available());
+    assert!(
+        !offline.live_camera_observed(),
+        "offline Camera Controls visibility must not imply a live camera is observed"
+    );
+    assert!(
+        !offline
+            .palette_entries("inspect v4l2")
+            .iter()
+            .any(|(_, _, act)| *act == PaletteAction::InspectV4l2),
+        "palette must omit live InspectV4l2 when no camera is observed"
+    );
+    offline.confirm = None;
+    offline.toasts.clear();
+    offline.execute_palette_action(PaletteAction::InspectV4l2);
+    assert!(
+        offline.confirm.is_none(),
+        "offline InspectV4l2 execution must refuse instead of opening confirm modal"
+    );
+    assert!(offline
+        .toasts
+        .back()
+        .is_some_and(|t| t.message.contains("requires a detected camera")));
+
+    drain_loads(&mut cand);
+    wait_live_done(&mut cand);
+    drain_loads(&mut keyfree);
+    wait_live_done(&mut keyfree);
+    drain_loads(&mut offline);
+    wait_live_done(&mut offline);
+}
+
+#[test]
+fn r2_pr1759_logs_drawer_post_filter_history_helper_handoffs_and_ended_toggle() {
+    use sheets::logs_drawer::{
+        collect_initial_drawer_history, is_relevant_journal_record_for, journalctl_drawer_args_for,
+        journalctl_drawer_follow_args_for, LogEntry, LogSource, LogStreamMsg, LogsDrawer,
+        INITIAL_HISTORY_MATCHES, INITIAL_HISTORY_SCAN_CAP,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    // #17: 250 unrelated sudo lines before 5 older pam_irlume failures must NOT hide the
+    // pam_irlume failures; history cap applies AFTER relevance filtering and preserves cursor.
+    let mut rev_stream = String::new();
+    for i in 0..250 {
+        rev_stream.push_str(&format!(
+            r#"{{"__CURSOR":"s=newest-{i}","__REALTIME_TIMESTAMP":"1767096200000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"sudo","MESSAGE":"pam_unix(sudo:session): session opened for user root ({i})"}}"#
+        ));
+        rev_stream.push('\n');
+    }
+    for i in (0..5).rev() {
+        rev_stream.push_str(&format!(
+            r#"{{"__CURSOR":"s=irlume-{i}","__REALTIME_TIMESTAMP":"1767096100000000","PRIORITY":"3","SYSLOG_IDENTIFIER":"sudo","MESSAGE":"pam_irlume(sudo:auth): face attempt failed #{i}"}}"#
+        ));
+        rev_stream.push('\n');
+    }
+    let stop = AtomicBool::new(false);
+    let mut reader = std::io::Cursor::new(rev_stream.as_bytes());
+    let history = collect_initial_drawer_history(
+        &mut reader,
+        LogSource::Auth,
+        &stop,
+        INITIAL_HISTORY_MATCHES,
+        INITIAL_HISTORY_SCAN_CAP,
+    );
+    assert_eq!(history.newest_cursor.as_deref(), Some("s=newest-0"));
+    assert_eq!(
+        history.entries_chrono.len(),
+        5,
+        "all 5 earlier pam_irlume lines must survive 250 newer unrelated sudo lines"
+    );
+    assert!(history.entries_chrono[0].text.contains("#0"));
+    assert!(history.entries_chrono[4].text.contains("#4"));
+    let follow_args =
+        journalctl_drawer_follow_args_for(LogSource::Auth, history.newest_cursor.as_deref());
+    assert!(follow_args.iter().any(|a| a == "-f"));
+    assert!(follow_args.iter().any(|a| a == "--after-cursor=s=newest-0"));
+
+    // #18: PAM-hosted helper hand-off failures (`gdm-password` / `lightdm`) are included in
+    // `Helpers` across query args, relevance predicate, and drawer display filter.
+    let helper_args = journalctl_drawer_args_for(LogSource::Helpers);
+    assert!(
+        helper_args.iter().any(|a| a == "SYSLOG_IDENTIFIER=gdm-password")
+            && helper_args.iter().any(|a| a == "SYSLOG_IDENTIFIER=lightdm"),
+        "Helpers query must include PAM host callers: {helper_args:?}"
+    );
+    assert!(
+        is_relevant_journal_record_for(
+            LogSource::Helpers,
+            None,
+            None,
+            Some("gdm-password"),
+            "gkr-pam: unable to locate daemon control file",
+        ),
+        "gdm-password gkr-pam handoff must match Helpers predicate"
+    );
+    assert!(
+        is_relevant_journal_record_for(
+            LogSource::Helpers,
+            None,
+            None,
+            Some("lightdm"),
+            "pam_irlume(lightdm:session): irlume-gkr-unlock failed with status 1",
+        ),
+        "lightdm irlume-gkr-unlock handoff must match Helpers predicate"
+    );
+    assert!(
+        !is_relevant_journal_record_for(
+            LogSource::Helpers,
+            None,
+            None,
+            Some("gdm-password"),
+            "pam_unix(gdm-password:session): session opened for user alice",
+        ),
+        "unrelated gdm-password line must not match Helpers predicate"
+    );
+    assert!(
+        !is_relevant_journal_record_for(
+            LogSource::Helpers,
+            None,
+            None,
+            Some("irlumed"),
+            "face match refused",
+        ),
+        "plain irlumed daemon line must not match Helpers predicate"
+    );
+    let mut static_drawer = LogsDrawer::from_entries(
+        &[
+            "12:00:01 gdm-password[42]: gkr-pam: unable to locate daemon control file",
+            "12:00:02 lightdm[99]: pam_irlume(lightdm:session): irlume-gkr-unlock failed",
+            "12:00:03 gdm-password[42]: pam_unix(gdm-password:session): session opened",
+            "12:00:04 irlumed[7]: face match refused",
+        ],
+        None,
+    );
+    static_drawer.toggle_source();
+    assert_eq!(static_drawer.source, LogSource::Helpers);
+    assert_eq!(
+        static_drawer.filtered_indices(),
+        vec![0, 1],
+        "Helpers display filter must retain PAM-hosted helper hand-offs and exclude unrelated lines"
+    );
+
+    // #19: Switching log source (`h`) after an `Ended`/errored stream clears prior records and
+    // errors and restarts the stream for the new source.
+    let (tx1, rx1) = mpsc::channel();
+    let spawned_sources = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spawned_clone = std::sync::Arc::clone(&spawned_sources);
+    let mut live = LogsDrawer::from_receiver_with_spawner(rx1, move |src| {
+        spawned_clone.lock().unwrap().push(src);
+        let (tx2, rx2) = mpsc::channel();
+        let _ = tx2.send(LogStreamMsg::Line(LogEntry::parse(
+            "12:01:00 irlume-gkr-unlock[55]: keyring unlocked",
+        )));
+        rx2
+    });
+    tx1.send(LogStreamMsg::Line(LogEntry::parse(
+        "12:00:00 irlumed[1]: old auth entry",
+    )))
+    .unwrap();
+    tx1.send(LogStreamMsg::Error("journalctl exited with status 1.".into()))
+        .unwrap();
+    tx1.send(LogStreamMsg::Ended).unwrap();
+    live.poll();
+    assert!(!live.streaming);
+    assert_eq!(live.entries.len(), 1);
+    assert!(live.stream_error.is_some());
+
+    live.toggle_source();
+    assert_eq!(live.source, LogSource::Helpers);
+    assert!(
+        live.streaming,
+        "switching source after Ended must restart streaming"
+    );
+    assert!(
+        live.stream_error.is_none() && live.permission_denied.is_none(),
+        "switching source after Ended must clear prior stream errors"
+    );
+    assert_eq!(*spawned_sources.lock().unwrap(), vec![LogSource::Helpers]);
+    live.poll();
+    assert_eq!(live.entries.len(), 1);
+    assert!(
+        live.entries[0].text.contains("irlume-gkr-unlock"),
+        "new source entries must replace stale records: {:?}",
+        live.entries
+    );
 }

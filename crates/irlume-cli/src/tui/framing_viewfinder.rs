@@ -253,7 +253,17 @@ pub(super) fn draw_canvas_guide(
     }
     let t = theme::th();
     if t.linux_console {
-        draw(frame, area, position);
+        let guide_area = if area.width >= WIDTH && area.height >= HEIGHT {
+            Rect::new(
+                area.x + (area.width - WIDTH) / 2,
+                area.y + (area.height - HEIGHT) / 2,
+                WIDTH,
+                HEIGHT,
+            )
+        } else {
+            area
+        };
+        draw(frame, guide_area, position);
         return;
     }
     let mono = t.depth == ColorDepth::Monochrome;

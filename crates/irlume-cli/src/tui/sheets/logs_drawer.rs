@@ -107,101 +107,166 @@ impl LogSource {
     }
 }
 
-/// Source-aware arguments passed to `journalctl` for the in-TUI Authentication
-/// Logs drawer (`R2-VM-BACK-001` & `R2-DIAG-BUG-023`). Uses `--all` so systemd
-/// emits `> 4096`-byte `MESSAGE` payloads instead of `null`, and uses explicit
-/// unit and syslog-identifier matches without `-g` so records from known
-/// `irlume` units and helpers (like `irlume-gkr-unlock` timing lines) are never
-/// discarded before Rust's token-aware relevance and redaction pipeline runs.
-pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<&'static str> {
-    let mut args = vec![
+/// Initial history target applied *after* source-aware relevance filtering so
+/// unrelated host traffic (such as 200 non-irlume `sudo` lines) never hides
+/// earlier `pam_irlume` or helper failures.
+pub(in crate::tui) const INITIAL_HISTORY_MATCHES: usize = 200;
+
+/// Upper bound on raw journal lines scanned in reverse to collect initial
+/// history so busy hosts stay fast and bounded.
+pub(in crate::tui) const INITIAL_HISTORY_SCAN_CAP: usize = 10_000;
+
+const MAX_CURSOR_BYTES: usize = 1024;
+
+/// Append `SYSLOG_IDENTIFIER=` matches for every PAM caller service in
+/// `irlume_common::pam_service::SERVICES` plus host helper binaries whose
+/// syslog identifier differs from the PAM service name.
+fn append_pam_caller_identifiers(args: &mut Vec<String>) {
+    for ident in [
+        "polkit-agent-helper-1",
+        "sddm-helper",
+        "kscreenlocker_greet",
+        "gdm-session-worker",
+        "cockpit-session",
+    ] {
+        let entry = format!("SYSLOG_IDENTIFIER={ident}");
+        if !args.contains(&entry) {
+            args.push(entry);
+        }
+    }
+    for &(service, _) in irlume_common::pam_service::SERVICES {
+        let entry = format!("SYSLOG_IDENTIFIER={service}");
+        if !args.contains(&entry) {
+            args.push(entry);
+        }
+    }
+}
+
+fn append_source_filters(args: &mut Vec<String>, source: LogSource) {
+    match source {
+        LogSource::Auth => {
+            args.extend(
+                [
+                    "_SYSTEMD_UNIT=irlumed.service",
+                    "_SYSTEMD_UNIT=irlume-reconcile.service",
+                    "_SYSTEMD_UNIT=irlume-retry-reset.service",
+                    "_SYSTEMD_UNIT=irlume-lightdm-prepare.service",
+                    "_SYSTEMD_UNIT=irlume-lightdm-refresh.service",
+                    "+",
+                    "UNIT=irlumed.service",
+                    "UNIT=irlumed.socket",
+                    "UNIT=irlume-reconcile.service",
+                    "UNIT=irlume-reconcile.timer",
+                    "UNIT=irlume-reconcile.path",
+                    "UNIT=irlume-retry-reset.service",
+                    "UNIT=irlume-lightdm-prepare.service",
+                    "UNIT=irlume-lightdm-refresh.service",
+                    "UNIT=irlume-lightdm-refresh.path",
+                    "UNIT=irlume-lightdm-refresh.timer",
+                    "+",
+                    "SYSLOG_IDENTIFIER=irlumed",
+                    "SYSLOG_IDENTIFIER=irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume_view",
+                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                    "SYSLOG_IDENTIFIER=irlume-password-verify",
+                    "SYSLOG_IDENTIFIER=irlume-fprintd",
+                    "SYSLOG_IDENTIFIER=gkr-pam",
+                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                    "SYSLOG_IDENTIFIER=pam_kwallet5",
+                    "SYSLOG_IDENTIFIER=pam_kwallet",
+                    "SYSLOG_IDENTIFIER=pam_oo7",
+                    "SYSLOG_IDENTIFIER=oo7-daemon",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            append_pam_caller_identifiers(args);
+        }
+        LogSource::Helpers => {
+            args.extend(
+                [
+                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                    "SYSLOG_IDENTIFIER=irlume-password-verify",
+                    "SYSLOG_IDENTIFIER=irlume-fprintd",
+                    "SYSLOG_IDENTIFIER=pam_irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume_view",
+                    "SYSLOG_IDENTIFIER=gkr-pam",
+                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                    "SYSLOG_IDENTIFIER=pam_kwallet5",
+                    "SYSLOG_IDENTIFIER=pam_kwallet",
+                    "SYSLOG_IDENTIFIER=pam_oo7",
+                    "SYSLOG_IDENTIFIER=oo7-daemon",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            // Include PAM host callers (e.g. `gdm-password`, `lightdm`,
+            // `sddm-helper`) so PAM-hosted helper/keyring hand-off failures are
+            // captured upstream and retained by `message_mentions_local_helper_handoff`.
+            append_pam_caller_identifiers(args);
+        }
+    }
+}
+
+/// Source-aware `journalctl` arguments for Phase 1 bounded reverse history scan
+/// (`R2-VM-BACK-001` & `R2-DIAG-BUG-023`). Uses `--all` so systemd emits
+/// `> 4096`-byte `MESSAGE` payloads instead of `null`, scans backward with a
+/// bounded cap (`INITIAL_HISTORY_SCAN_CAP`) so the 200-entry history target is
+/// applied *after* relevance filtering, and never uses `-g`.
+pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--no-pager",
         "--all",
         "-b",
-        "-f",
+        "-r",
         "-n",
-        "200",
+        "10000",
         "-o",
         "json",
         "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
-    ];
-    match source {
-        LogSource::Auth => {
-            args.extend([
-                "_SYSTEMD_UNIT=irlumed.service",
-                "_SYSTEMD_UNIT=irlume-reconcile.service",
-                "_SYSTEMD_UNIT=irlume-retry-reset.service",
-                "_SYSTEMD_UNIT=irlume-lightdm-prepare.service",
-                "_SYSTEMD_UNIT=irlume-lightdm-refresh.service",
-                "+",
-                "UNIT=irlumed.service",
-                "UNIT=irlumed.socket",
-                "UNIT=irlume-reconcile.service",
-                "UNIT=irlume-reconcile.timer",
-                "UNIT=irlume-reconcile.path",
-                "UNIT=irlume-retry-reset.service",
-                "UNIT=irlume-lightdm-prepare.service",
-                "UNIT=irlume-lightdm-refresh.service",
-                "UNIT=irlume-lightdm-refresh.path",
-                "UNIT=irlume-lightdm-refresh.timer",
-                "+",
-                "SYSLOG_IDENTIFIER=irlumed",
-                "SYSLOG_IDENTIFIER=irlume",
-                "SYSLOG_IDENTIFIER=pam_irlume",
-                "SYSLOG_IDENTIFIER=pam_irlume_view",
-                "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
-                "SYSLOG_IDENTIFIER=irlume-kwallet-init",
-                "SYSLOG_IDENTIFIER=irlume-password-verify",
-                "SYSLOG_IDENTIFIER=irlume-fprintd",
-                "SYSLOG_IDENTIFIER=gkr-pam",
-                "SYSLOG_IDENTIFIER=pam_gnome_keyring",
-                "SYSLOG_IDENTIFIER=pam_kwallet5",
-                "SYSLOG_IDENTIFIER=pam_kwallet",
-                "SYSLOG_IDENTIFIER=pam_oo7",
-                "SYSLOG_IDENTIFIER=oo7-daemon",
-                "SYSLOG_IDENTIFIER=sudo",
-                "SYSLOG_IDENTIFIER=su",
-                "SYSLOG_IDENTIFIER=polkit-agent-helper-1",
-                "SYSLOG_IDENTIFIER=sddm",
-                "SYSLOG_IDENTIFIER=sddm-helper",
-                "SYSLOG_IDENTIFIER=plasmalogin",
-                "SYSLOG_IDENTIFIER=cosmic-greeter",
-                "SYSLOG_IDENTIFIER=gdm-password",
-                "SYSLOG_IDENTIFIER=gdm-fingerprint",
-                "SYSLOG_IDENTIFIER=lightdm",
-                "SYSLOG_IDENTIFIER=greetd",
-                "SYSLOG_IDENTIFIER=ly",
-                "SYSLOG_IDENTIFIER=kscreenlocker_greet",
-                "SYSLOG_IDENTIFIER=cinnamon-screensaver",
-                "SYSLOG_IDENTIFIER=hyprlock",
-                "SYSLOG_IDENTIFIER=swaylock",
-                "SYSLOG_IDENTIFIER=omarchy-lock-password",
-                "SYSLOG_IDENTIFIER=login",
-            ]);
-        }
-        LogSource::Helpers => {
-            args.extend([
-                "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
-                "SYSLOG_IDENTIFIER=irlume-kwallet-init",
-                "SYSLOG_IDENTIFIER=irlume-password-verify",
-                "SYSLOG_IDENTIFIER=irlume-fprintd",
-                "SYSLOG_IDENTIFIER=pam_irlume",
-                "SYSLOG_IDENTIFIER=pam_irlume_view",
-                "SYSLOG_IDENTIFIER=gkr-pam",
-                "SYSLOG_IDENTIFIER=pam_gnome_keyring",
-                "SYSLOG_IDENTIFIER=pam_kwallet5",
-                "SYSLOG_IDENTIFIER=pam_kwallet",
-                "SYSLOG_IDENTIFIER=pam_oo7",
-                "SYSLOG_IDENTIFIER=oo7-daemon",
-            ]);
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    append_source_filters(&mut args, source);
+    args
+}
+
+/// Source-aware `journalctl` arguments for Phase 2 live follow streaming after
+/// the initial bounded reverse history scan, handing off cleanly via
+/// `--after-cursor=` when a cursor was observed.
+pub(in crate::tui) fn journalctl_drawer_follow_args_for(
+    source: LogSource,
+    after_cursor: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--no-pager".into(), "--all".into(), "-f".into()];
+    match after_cursor {
+        Some(cursor) => args.push(format!("--after-cursor={cursor}")),
+        None => {
+            args.push("-b".into());
+            args.push("-n".into());
+            args.push("0".into());
         }
     }
+    args.extend(
+        [
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    append_source_filters(&mut args, source);
     args
 }
 
 /// Default source-aware `journalctl` arguments for [`LogsDrawer`].
 #[cfg(test)]
-pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
+pub(in crate::tui) fn journalctl_drawer_args() -> Vec<String> {
     journalctl_drawer_args_for(LogSource::Auth)
 }
 
@@ -725,6 +790,34 @@ fn message_mentions_irlume_component(message: &str) -> bool {
             .any(|tok| contains_component_token(&lower, tok, true))
 }
 
+/// Tokens inside a journal `MESSAGE` emitted under a PAM caller's
+/// `SYSLOG_IDENTIFIER` (e.g. `gdm-password`, `lightdm`, `sddm-helper`) that
+/// indicate a PAM or keyring helper hand-off event (`LogSource::Helpers`).
+fn message_mentions_local_helper_handoff(message: &str) -> bool {
+    const HELPER_EXACT: [&str; 6] = [
+        "pam_irlume",
+        "pam_irlume_view",
+        "pam_gnome_keyring",
+        "gkr-pam",
+        "pam_oo7",
+        "oo7-daemon",
+    ];
+    const HELPER_PREFIX: [&str; 5] = [
+        "irlume-gkr",
+        "irlume-kwallet",
+        "irlume-password",
+        "irlume-fprintd",
+        "pam_kwallet",
+    ];
+    let lower = message.to_ascii_lowercase();
+    HELPER_EXACT
+        .iter()
+        .any(|tok| contains_component_token(&lower, tok, false))
+        || HELPER_PREFIX
+            .iter()
+            .any(|tok| contains_component_token(&lower, tok, true))
+}
+
 /// True when a structured systemd journal record belongs in the selected log
 /// source rather than an unrelated session line mentioning a username.
 pub(in crate::tui) fn is_relevant_journal_record_for(
@@ -744,7 +837,10 @@ pub(in crate::tui) fn is_relevant_journal_record_for(
             }
             message_mentions_irlume_component(message)
         }
-        LogSource::Helpers => syslog_identifier.is_some_and(is_local_helper_identifier),
+        LogSource::Helpers => {
+            syslog_identifier.is_some_and(is_local_helper_identifier)
+                || message_mentions_local_helper_handoff(message)
+        }
     }
 }
 
@@ -1345,6 +1441,12 @@ pub(in crate::tui) struct LogsDrawer {
     /// selection identity changes across evictions and stream updates (`R2-TUI-BUG-011`).
     entry_seqs: VecDeque<u64>,
     next_seq: u64,
+    /// True when this drawer is backed by a live `journalctl` query (rather
+    /// than a static test fixture), so toggling `LogSource` restarts the query
+    /// even after an `Ended` or disconnected stream.
+    live_backed: bool,
+    #[cfg(test)]
+    test_spawner: Option<Box<dyn FnMut(LogSource) -> mpsc::Receiver<LogStreamMsg>>>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<mpsc::Receiver<LogStreamMsg>>,
@@ -1389,6 +1491,9 @@ impl LogsDrawer {
             feedback: None,
             entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
             next_seq: 1,
+            live_backed: true,
+            #[cfg(test)]
+            test_spawner: None,
             stop,
             child: child_slot,
             rx: Some(rx),
@@ -1414,10 +1519,22 @@ impl LogsDrawer {
             feedback: None,
             entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
             next_seq: 1,
+            live_backed: true,
+            test_spawner: None,
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             rx: Some(rx),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn from_receiver_with_spawner(
+        rx: mpsc::Receiver<LogStreamMsg>,
+        spawner: impl FnMut(LogSource) -> mpsc::Receiver<LogStreamMsg> + 'static,
+    ) -> Self {
+        let mut drawer = Self::from_receiver(rx);
+        drawer.test_spawner = Some(Box::new(spawner));
+        drawer
     }
 
     #[cfg(test)]
@@ -1452,6 +1569,8 @@ impl LogsDrawer {
             feedback: None,
             entry_seqs,
             next_seq,
+            live_backed: false,
+            test_spawner: None,
             stop: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             rx: None,
@@ -1472,15 +1591,16 @@ impl LogsDrawer {
     }
 
     /// Switch between the general auth view and the explicit local helper view
-    /// (`R2-DIAG-BUG-023`), terminating any previous stream cleanly and starting
-    /// a fresh bounded stream when live streaming was active.
+    /// (`R2-DIAG-BUG-023`), terminating any previous stream cleanly, clearing
+    /// prior source records/errors, and restarting the query when backed by a
+    /// live stream (even if the previous stream had already ended or errored).
     pub(in crate::tui) fn toggle_source(&mut self) {
         let next = self.source.toggle();
-        let was_live = self.rx.is_some() || self.streaming;
+        let should_restart = self.live_backed || self.rx.is_some() || self.streaming;
         self.stop_and_reap();
         self.source = next;
         self.feedback = None;
-        if was_live {
+        if should_restart {
             self.entries.clear();
             self.entry_seqs.clear();
             self.selected = 0;
@@ -1488,6 +1608,14 @@ impl LogsDrawer {
             self.following = true;
             self.permission_denied = None;
             self.stream_error = None;
+            #[cfg(test)]
+            if let Some(spawner) = self.test_spawner.as_mut() {
+                self.stop = Arc::new(AtomicBool::new(false));
+                self.child = Arc::new(Mutex::new(None));
+                self.rx = Some(spawner(next));
+                self.streaming = true;
+                return;
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
             let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
@@ -1509,13 +1637,17 @@ impl LogsDrawer {
 
     fn entry_matches_filter(&self, entry: &LogEntry) -> bool {
         if self.source == LogSource::Helpers {
-            let ident = entry
+            let (head, body) = entry
                 .text
                 .split_once(": ")
-                .map(|(head, _)| head)
-                .and_then(|head| head.split_whitespace().last())
+                .map_or((entry.text.as_str(), entry.text.as_str()), |(h, b)| (h, b));
+            let ident = head
+                .split_whitespace()
+                .last()
                 .map(|tok| tok.split('[').next().unwrap_or(tok));
-            if !ident.is_some_and(is_local_helper_identifier) {
+            if !ident.is_some_and(is_local_helper_identifier)
+                && !message_mentions_local_helper_handoff(body)
+            {
                 return false;
             }
         }
@@ -1827,20 +1959,151 @@ pub(in crate::tui) fn classify_journalctl_stderr_line(
     None
 }
 
-fn run_journalctl_worker(
+fn valid_journal_cursor(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CURSOR_BYTES
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_journal_cursor(raw: &str) -> Option<String> {
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw) {
+        return obj
+            .as_object()?
+            .get("__CURSOR")
+            .and_then(|v| v.as_str())
+            .and_then(valid_journal_cursor);
+    }
+    let prefix = raw.strip_suffix("… (truncated)").unwrap_or(raw);
+    let mut cur = TruncJsonCursor::new(prefix);
+    cur.skip_ws();
+    if cur.peek() != Some(b'{') {
+        return None;
+    }
+    cur.pos += 1;
+    loop {
+        cur.skip_ws();
+        if cur.peek() != Some(b'"') {
+            break;
+        }
+        let (key, closed, capped) = cur.read_string(256)?;
+        if !closed || capped {
+            break;
+        }
+        cur.skip_ws();
+        if cur.peek() != Some(b':') {
+            break;
+        }
+        cur.pos += 1;
+        cur.skip_ws();
+        if key == "__CURSOR" {
+            if cur.peek() == Some(b'"') {
+                let (val, v_closed, v_capped) = cur.read_string(MAX_CURSOR_BYTES)?;
+                if v_closed && !v_capped {
+                    return valid_journal_cursor(&val);
+                }
+            }
+            return None;
+        }
+        let ok = match cur.peek() {
+            Some(b'"') => cur
+                .read_string(MAX_LOG_LINE_BYTES + 512)
+                .is_some_and(|(_, c, _)| c),
+            Some(b'[') => cur
+                .read_byte_array(MAX_LOG_LINE_BYTES + 512)
+                .is_some_and(|(_, c, _)| c),
+            Some(_) => cur.read_scalar().1,
+            None => false,
+        };
+        if !ok {
+            break;
+        }
+        cur.skip_ws();
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Collected chronological result of the Phase 1 bounded reverse history scan.
+pub(in crate::tui) struct InitialDrawerHistory {
+    pub entries_chrono: Vec<LogEntry>,
+    pub newest_cursor: Option<String>,
+    pub stopped_early: bool,
+}
+
+/// Scan a reverse-ordered (`journalctl -b -r -o json`) stream up to
+/// `max_matches` relevant entries or `max_scanned` raw entries so the history
+/// cap applies *after* relevance filtering rather than letting unrelated host
+/// lines hide earlier `pam_irlume` / helper failures.
+pub(in crate::tui) fn collect_initial_drawer_history<R: std::io::BufRead>(
+    reader: &mut R,
     source: LogSource,
-    stop: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
-    tx: mpsc::SyncSender<LogStreamMsg>,
-) {
+    stop: &AtomicBool,
+    max_matches: usize,
+    max_scanned: usize,
+) -> InitialDrawerHistory {
+    let mut matches_rev = Vec::with_capacity(max_matches.min(256));
+    let mut newest_cursor = None;
+    let mut scanned = 0usize;
+    let mut stopped_early = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        if matches_rev.len() >= max_matches || scanned >= max_scanned {
+            stopped_early = true;
+            break;
+        }
+        match read_bounded_line(reader, MAX_RAW_JSON_BYTES) {
+            Ok(None) | Err(_) => break,
+            Ok(Some(line)) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                scanned += 1;
+                if newest_cursor.is_none() {
+                    newest_cursor = extract_journal_cursor(trimmed);
+                }
+                if let Some(entry) = LogEntry::parse_stream_line_for(trimmed, source) {
+                    matches_rev.push(entry);
+                }
+            }
+        }
+    }
+    matches_rev.reverse();
+    InitialDrawerHistory {
+        entries_chrono: matches_rev,
+        newest_cursor,
+        stopped_early,
+    }
+}
+
+fn spawn_journalctl_phase(
+    args: &[String],
+    stop: &Arc<AtomicBool>,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    tx: &mpsc::SyncSender<LogStreamMsg>,
+) -> Option<(
+    Option<std::process::ChildStdout>,
+    Option<std::process::ChildStderr>,
+)> {
     if stop.load(Ordering::SeqCst) {
-        let _ = tx.try_send(LogStreamMsg::Ended);
-        return;
+        return None;
     }
     let spawned = irlume_common::platform::SystemCommand::Journalctl
         .command()
         .and_then(|mut cmd| {
-            cmd.args(journalctl_drawer_args_for(source))
+            cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1853,16 +2116,14 @@ fn run_journalctl_worker(
             let _ = tx.try_send(LogStreamMsg::PermissionDenied(
                 "Permission denied running journalctl.".into(),
             ));
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
         Err(e) => {
             let _ = tx.try_send(LogStreamMsg::Error(format!(
                 "Could not start journalctl: {}",
                 strip_bidi_controls(&printable(&e.to_string()))
             )));
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
     };
 
@@ -1871,50 +2132,171 @@ fn run_journalctl_worker(
     if let Ok(mut guard) = child_slot.lock() {
         // Re-check `stop` under the same mutex `stop_and_reap()` acquires so
         // an early close while `Command::spawn()` was in flight can never leak
-        // a live `journalctl -f` child process.
+        // a live `journalctl` child process.
         if stop.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
         *guard = Some(child);
     }
+    Some((stdout, stderr))
+}
 
-    // Monitor stderr on a helper thread with bounded reads so permission hints
-    // and non-permission errors surface promptly without unbounded memory growth.
+fn spawn_stderr_monitor(
+    stderr: Option<std::process::ChildStderr>,
+    stop: &Arc<AtomicBool>,
+    tx: &mpsc::SyncSender<LogStreamMsg>,
+    saw_perm_hint: &Arc<AtomicBool>,
+    saw_hard_perm_denied: &Arc<AtomicBool>,
+    saw_err_msg: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let err_pipe = stderr?;
     let tx_err = tx.clone();
-    let stop_err = Arc::clone(&stop);
-    let saw_perm_hint = Arc::new(AtomicBool::new(false));
-    let saw_perm_hint_w = Arc::clone(&saw_perm_hint);
-    let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
-    let saw_hard_perm_w = Arc::clone(&saw_hard_perm_denied);
-    let saw_err_msg = Arc::new(AtomicBool::new(false));
-    let saw_err_w = Arc::clone(&saw_err_msg);
-    let stderr_handle = stderr.map(|err_pipe| {
-        std::thread::Builder::new()
-            .name("tui-logs-stderr".into())
-            .spawn(move || {
-                let mut reader = BufReader::new(err_pipe);
-                while !stop_err.load(Ordering::Relaxed) {
-                    match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
-                        Ok(None) | Err(_) => break,
-                        Ok(Some(line)) => {
-                            let trimmed = line.trim();
-                            if let Some(msg) = classify_journalctl_stderr_line(
-                                trimmed,
-                                &saw_perm_hint_w,
-                                &saw_hard_perm_w,
-                                &saw_err_w,
-                            ) {
-                                let _ = tx_err.try_send(msg);
-                            }
+    let stop_err = Arc::clone(stop);
+    let saw_perm_hint_w = Arc::clone(saw_perm_hint);
+    let saw_hard_perm_w = Arc::clone(saw_hard_perm_denied);
+    let saw_err_w = Arc::clone(saw_err_msg);
+    std::thread::Builder::new()
+        .name("tui-logs-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(err_pipe);
+            while !stop_err.load(Ordering::Relaxed) {
+                match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if let Some(msg) = classify_journalctl_stderr_line(
+                            trimmed,
+                            &saw_perm_hint_w,
+                            &saw_hard_perm_w,
+                            &saw_err_w,
+                        ) {
+                            let _ = tx_err.try_send(msg);
                         }
                     }
                 }
-            })
-            .ok()
-    });
+            }
+        })
+        .ok()
+}
+
+fn reap_child_slot(
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    kill_first: bool,
+) -> Option<std::process::ExitStatus> {
+    let mut guard = child_slot.lock().ok()?;
+    let mut c = guard.take()?;
+    if kill_first {
+        let _ = c.kill();
+    }
+    c.wait().ok()
+}
+
+fn run_journalctl_worker(
+    source: LogSource,
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    tx: mpsc::SyncSender<LogStreamMsg>,
+) {
+    if stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+
+    let saw_perm_hint = Arc::new(AtomicBool::new(false));
+    let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
+    let saw_err_msg = Arc::new(AtomicBool::new(false));
+
+    // Phase 1: bounded reverse backlog scan so the 200-entry history limit is
+    // applied *after* relevance filtering rather than letting 200 unrelated
+    // host lines hide earlier `pam_irlume` or helper failures.
+    let init_args = journalctl_drawer_args_for(source);
+    let Some((init_stdout, init_stderr)) =
+        spawn_journalctl_phase(&init_args, &stop, &child_slot, &tx)
+    else {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    };
+    let init_stderr_handle = spawn_stderr_monitor(
+        init_stderr,
+        &stop,
+        &tx,
+        &saw_perm_hint,
+        &saw_hard_perm_denied,
+        &saw_err_msg,
+    );
+    let history = if let Some(out_pipe) = init_stdout {
+        let mut reader = BufReader::new(out_pipe);
+        collect_initial_drawer_history(
+            &mut reader,
+            source,
+            &stop,
+            INITIAL_HISTORY_MATCHES,
+            INITIAL_HISTORY_SCAN_CAP,
+        )
+    } else {
+        InitialDrawerHistory {
+            entries_chrono: Vec::new(),
+            newest_cursor: None,
+            stopped_early: false,
+        }
+    };
+    let init_status = reap_child_slot(
+        &child_slot,
+        history.stopped_early || stop.load(Ordering::SeqCst),
+    );
+    if let Some(handle) = init_stderr_handle {
+        let _ = handle.join();
+    }
+    if stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+    if saw_hard_perm_denied.load(Ordering::Relaxed) || saw_err_msg.load(Ordering::Relaxed) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+    if !history.stopped_early {
+        if let Some(status) = init_status {
+            if !status.success() {
+                let _ = tx.try_send(LogStreamMsg::Error(format!(
+                    "journalctl exited with status {status}."
+                )));
+                let _ = tx.try_send(LogStreamMsg::Ended);
+                return;
+            }
+        }
+    }
+    for entry in history.entries_chrono {
+        if stop.load(Ordering::Relaxed) {
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        match tx.try_send(LogStreamMsg::Line(entry)) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let _ = tx.try_send(LogStreamMsg::Ended);
+                return;
+            }
+        }
+    }
+
+    // Phase 2: live follow from the newest cursor seen in Phase 1 (zero gap/overlap).
+    let follow_args = journalctl_drawer_follow_args_for(source, history.newest_cursor.as_deref());
+    let Some((stdout, stderr)) = spawn_journalctl_phase(&follow_args, &stop, &child_slot, &tx)
+    else {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    };
+    let stderr_handle = spawn_stderr_monitor(
+        stderr,
+        &stop,
+        &tx,
+        &saw_perm_hint,
+        &saw_hard_perm_denied,
+        &saw_err_msg,
+    );
 
     if let Some(out_pipe) = stdout {
         let mut reader = BufReader::new(out_pipe);
@@ -1942,16 +2324,8 @@ fn run_journalctl_worker(
     }
 
     // Reap child process cleanly and surface non-zero exit if not stopped.
-    let mut exit_status = None;
-    if let Ok(mut guard) = child_slot.lock() {
-        if let Some(mut c) = guard.take() {
-            if stop.load(Ordering::SeqCst) {
-                let _ = c.kill();
-            }
-            exit_status = c.wait().ok();
-        }
-    }
-    if let Some(Some(handle)) = stderr_handle {
+    let exit_status = reap_child_slot(&child_slot, stop.load(Ordering::SeqCst));
+    if let Some(handle) = stderr_handle {
         let _ = handle.join();
     }
     if !stop.load(Ordering::SeqCst) {

@@ -1666,6 +1666,7 @@ fn a_read_made_while_the_daemon_was_down_is_not_its_answer() {
         observed_at: [None; 4],
         daemon_up: reach == R::Running,
         reach,
+        ping_proves_absent: reach == R::Down,
         health: None,
         preferences: None,
         keyring_armed: None,

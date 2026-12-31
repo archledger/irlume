@@ -1678,6 +1678,7 @@ fn wave2_review_rgb_dev_change_invalidates_machine_probes_and_mipi_when_daemon_d
         observed_at: [Some(now), None, None, None],
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         health: Some(live_test_health()),
         preferences: None,
         keyring_armed: None,

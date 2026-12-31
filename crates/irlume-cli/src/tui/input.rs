@@ -193,6 +193,7 @@ impl App {
                             self.input_reveal = false;
                             self.input_cursor.set(TextCursor::default());
                             self.input = None;
+                            self.pending_repair_label = None;
                         }
                         KeyCode::Tab if !ctrl && !alt && pending.masked() => {
                             self.input_reveal = !self.input_reveal;
@@ -236,6 +237,7 @@ impl App {
                         KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
                             self.confirm = None;
                             self.pending_repair_label = None;
+                            self.configured_pair_confirmation = None;
                         }
                         _ => {}
                     }
@@ -247,6 +249,17 @@ impl App {
                             return;
                         };
                         let confirmed_repair_label = self.pending_repair_label.take();
+                        let confirmed_pair_snap = self.configured_pair_confirmation.take();
+                        if Self::is_configured_pair_confirm_act(&act)
+                            && confirmed_pair_snap.as_ref().is_some_and(|snap| {
+                                self.current_configured_pair_devices()
+                                    != (snap.rgb_dev.clone(), snap.ir_dev.clone())
+                            })
+                        {
+                            self.camera_confirmation = None;
+                            self.set_error("The daemon's configured camera pair changed or expired while the confirmation was open. Review the target camera and try again.");
+                            return;
+                        }
                         if matches!(
                             &act,
                             ConfirmAct::Sus(
@@ -286,11 +299,6 @@ impl App {
                             self.set_error(crate::CAPTURE_BLOCKED);
                             return;
                         }
-                        if let Some(label) = confirmed_repair_label {
-                            if !matches!(&act, ConfirmAct::Quit) {
-                                self.arm_repair_recheck(label);
-                            }
-                        }
                         match act {
                             ConfirmAct::Quit => {}
                             ConfirmAct::Daemon(req) => {
@@ -306,6 +314,9 @@ impl App {
                                 if is_refresh_scan && self.capture_blocked() {
                                     self.set_error(crate::CAPTURE_BLOCKED);
                                     return;
+                                }
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
                                 }
                                 let group = match &req {
                                     Request::RemoveCameraGroup { group, .. }
@@ -347,9 +358,25 @@ impl App {
                             {
                                 self.log('·', "Backend status changed or expired. Check it before confirming again.");
                             }
-                            ConfirmAct::Sus(s) => self.suspend = Some(s),
-                            ConfirmAct::CameraQualification => self.refresh_qualification(),
-                            ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
+                            ConfirmAct::Sus(s) => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.suspended_repair_label = Some(label.clone());
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.suspend = Some(s);
+                            }
+                            ConfirmAct::CameraQualification => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.refresh_qualification();
+                            }
+                            ConfirmAct::InspectV4l2 => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_v4l2_inspect();
+                            }
                             ConfirmAct::ImproveProfile {
                                 profile,
                                 generation,
@@ -359,18 +386,43 @@ impl App {
                                         "The face store changed while the confirmation was open. Refresh Faces and try again.",
                                     );
                                 } else {
+                                    if let Some(label) = confirmed_repair_label {
+                                        self.arm_repair_recheck(label);
+                                    }
                                     self.start_enroll(Some(profile));
                                 }
                             }
-                            ConfirmAct::TestRecognition => self.test_recognition(),
-                            ConfirmAct::CameraDiagnostics => self.start_camera_diag_sheet(),
-                            ConfirmAct::SupportReport => self.start_support_report_sheet(),
-                            ConfirmAct::AuthTest => self.start_auth_test_sheet(),
+                            ConfirmAct::TestRecognition => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.test_recognition();
+                            }
+                            ConfirmAct::CameraDiagnostics => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_camera_diag_sheet();
+                            }
+                            ConfirmAct::SupportReport => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_support_report_sheet();
+                            }
+                            ConfirmAct::AuthTest => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_auth_test_sheet();
+                            }
                         }
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
                         self.confirm = None;
+                        self.pending_repair_label = None;
                         self.camera_confirmation = None;
+                        self.configured_pair_confirmation = None;
                         self.cancel_parked_enrollment(None);
                     }
                     _ => {} // ignore stray keys
@@ -2172,6 +2224,7 @@ impl App {
                     Some(name) => format!("Target: configured pair ({name}). "),
                     None => "Target: the daemon's configured pair. ".into(),
                 };
+                self.snapshot_configured_pair_confirmation();
                 self.confirm = Some((
                     format!(
                         "Inspect configured pair qualification? {target_note}This inspects the daemon's configured pair without changing camera selection (use [u] to switch pairs). It opens camera controls when available and does not capture frames. The result is a dated observation, not a live readiness guarantee."
@@ -2193,6 +2246,7 @@ impl App {
                     return;
                 }
                 self.log('→', "sudo irlume ir-setup: set up the 850nm emitter; this writes to the camera (you'll be asked for your password)");
+                self.snapshot_configured_pair_confirmation();
                 self.confirm = Some((
                     "Set up the IR emitter? This writes camera controls and saves the setup. Administrator approval may be requested.".into(),
                     "Set up", ConfirmAct::Sus(Suspend::IrSetup),
@@ -2215,6 +2269,7 @@ impl App {
                     Some(name) => format!("Target: configured pair ({name}). "),
                     None => "Target: the daemon's configured pair. ".into(),
                 };
+                self.snapshot_configured_pair_confirmation();
                 self.confirm = Some((
                     format!(
                         "Tune configured pair capture mode? {target_note}This tunes the daemon's configured pair without switching camera selection (use [u] first to switch pairs). It holds the camera and fires the IR emitter for up to a minute. Shutdown can take longer. A completed run stores the verdict for this exact camera and connection context. Your password will be requested."
@@ -3329,6 +3384,9 @@ impl App {
                     };
                 invocation.values.push(normalized);
                 self.prepare_action(invocation);
+                if self.confirm.is_none() && self.input.is_none() {
+                    self.pending_repair_label = None;
+                }
             }
             Pending::GraceMs => {
                 let trimmed = buf.trim();

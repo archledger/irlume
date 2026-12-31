@@ -471,6 +471,7 @@ impl App {
             self.set_error(crate::CAPTURE_BLOCKED);
             return;
         }
+        self.snapshot_configured_pair_confirmation();
         self.confirm = Some((
             "Run live camera diagnostics?\n\n\
              Opens the camera and captures gated samples to measure negotiated format, delivered FPS, startup/AE warmup, skew, and pre-tuning RGB controls. \

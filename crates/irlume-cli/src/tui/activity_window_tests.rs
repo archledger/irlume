@@ -842,6 +842,7 @@ fn refresh_light_cannot_retarget_selections_in_shrunken_lists() {
         observed_at: [Some(Instant::now()); 4],
         daemon_up: false,
         reach: crate::commands::DaemonReach::Down,
+        ping_proves_absent: true,
         health: None,
         preferences: None,
         keyring_armed: None,

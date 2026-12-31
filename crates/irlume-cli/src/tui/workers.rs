@@ -1949,7 +1949,9 @@ impl App {
     }
 
     pub(super) fn refresh_after_suspend(&mut self, backend_switch: bool) {
-        if let Some(recheck) = self.repair_recheck.as_mut() {
+        if let Some(label) = self.suspended_repair_label.take() {
+            self.arm_repair_recheck(label);
+        } else if let Some(recheck) = self.repair_recheck.as_mut() {
             recheck.light_completions = self.freshness.cycle(Worker::Light).current_completions();
             recheck.machine_completions =
                 self.freshness.cycle(Worker::Machine).current_completions();

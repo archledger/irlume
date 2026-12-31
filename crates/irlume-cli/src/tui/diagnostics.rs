@@ -1207,6 +1207,7 @@ impl App {
                 || self.reported_caps.ir_pair
                 || self.fp_present
                 || self.fp.available;
+            let fp_confirmed_absent = self.fp_known && self.probes.fp_present == Some(false);
             if has_unlock_hw && tpm != TpmPresence::Absent {
                 v.push(mk(
                     "Keyring seal",
@@ -1215,12 +1216,21 @@ impl App {
                     Fix::Goto(GotoFix::KeyringArm),
                 ));
             } else if !has_unlock_hw {
-                v.push(mk(
-                    "Keyring seal",
-                    Sev::Ok,
-                    "password wallet auto-unlock requires an IR camera pair or fingerprint reader (none present)".into(),
-                    Fix::None,
-                ));
+                if !fp_confirmed_absent {
+                    v.push(mk(
+                        "Keyring seal",
+                        Sev::Unknown,
+                        "password wallet auto-unlock prerequisites could not be confirmed (fingerprint reader presence unknown)".into(),
+                        Fix::None,
+                    ));
+                } else {
+                    v.push(mk(
+                        "Keyring seal",
+                        Sev::Ok,
+                        "password wallet auto-unlock requires an IR camera pair or fingerprint reader (none present)".into(),
+                        Fix::None,
+                    ));
+                }
             } else {
                 v.push(mk(
                     "Keyring seal",
@@ -1679,6 +1689,9 @@ impl App {
                     action,
                     values: Vec::new(),
                 });
+                if self.confirm.is_none() && self.input.is_none() {
+                    self.pending_repair_label = None;
+                }
             }
             Fix::Manual(cmd) => self.log('·', format!("manual fix → {cmd}")),
             // Navigate-and-open: verify destination availability after enabling

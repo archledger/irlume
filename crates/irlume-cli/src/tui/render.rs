@@ -750,7 +750,12 @@ impl App {
             ConfirmAct::Quit => None,
             ConfirmAct::CameraQualification
             | ConfirmAct::CameraDiagnostics
-            | ConfirmAct::InspectV4l2 => Some(self.configured_pair_scope_label()),
+            | ConfirmAct::InspectV4l2 => Some(
+                self.configured_pair_confirmation
+                    .as_ref()
+                    .map(|snap| snap.scope_label.clone())
+                    .unwrap_or_else(|| self.configured_pair_scope_label()),
+            ),
             ConfirmAct::ImproveProfile { .. }
             | ConfirmAct::TestRecognition
             | ConfirmAct::AuthTest => Some(format!("Account: {}", printable(&self.user))),
@@ -766,7 +771,12 @@ impl App {
                 _ => Some("Target: This computer".into()),
             },
             ConfirmAct::Sus(sus) => match sus {
-                Suspend::CameraTune | Suspend::IrSetup => Some(self.configured_pair_scope_label()),
+                Suspend::CameraTune | Suspend::IrSetup => Some(
+                    self.configured_pair_confirmation
+                        .as_ref()
+                        .map(|snap| snap.scope_label.clone())
+                        .unwrap_or_else(|| self.configured_pair_scope_label()),
+                ),
                 Suspend::SetCameras(rgb, ir, _) => Some(format!(
                     "Target: This computer | Proposed pair: {}",
                     pair_name_for(rgb, ir)

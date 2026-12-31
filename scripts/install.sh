@@ -540,6 +540,88 @@ fetch_release() {
 # The release lane is the fallback for every distro lane. Guards make the
 # fallback upgrade-only: no downgrade, no flip-flop when a lane recovers.
 
+force_reinstall() {
+  [ "${IRLUME_FORCE:-}" = "1" ] && [ "${IRLUME_UPDATE:-}" != "1" ]
+}
+
+rpm_installed() {
+  command -v rpm >/dev/null 2>&1 && rpm -q irlume >/dev/null 2>&1
+}
+
+rpm_evr_from_query() {
+  printf '%s\n' "$1" \
+    | awk 'NR == 1 && NF == 1 && $1 != "" { v = $1 } END { if (NR == 1 && v != "") print v; else exit 1 }'
+}
+
+rpm_installed_evr() {
+  command -v rpm >/dev/null 2>&1 || return 1
+  rpm_evr_raw="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' irlume 2>/dev/null)" || return 1
+  rpm_evr_from_query "$rpm_evr_raw"
+}
+
+# Validate an RPM Epoch:Version-Release string strictly before passing its
+# components to rpm --eval so no macro or Lua metacharacters can enter.
+rpm_evr_valid() {
+  case "$1" in
+    ''|*[!0-9A-Za-z.:+~^_-]*) return 1 ;;
+  esac
+  rpm_e="${1%%:*}"
+  rpm_vr="${1#*:}"
+  [ "$rpm_e" != "$1" ] || return 1
+  rpm_v="${rpm_vr%%-*}"
+  rpm_r="${rpm_vr#*-}"
+  [ "$rpm_v" != "$rpm_vr" ] || return 1
+  case "$rpm_e" in ''|*[!0-9]*) return 1 ;; esac
+  case "$rpm_v" in ''|*:*|*-*) return 1 ;; esac
+  case "$rpm_r" in ''|*:*|*-*) return 1 ;; esac
+  return 0
+}
+
+# Compare two RPM Epoch:Version-Release strings using numeric epoch order
+# followed by rpm's built-in rpm.vercmp on version then release.
+# Prints -1 (cand < have), 0 (equal), or 1 (cand > have).
+rpm_compare_evr() {
+  rpm_evr_valid "$1" || die "could not parse RPM version '${1}'."
+  rpm_evr_valid "$2" || die "could not parse RPM version '${2}'."
+  if [ "$1" = "$2" ]; then
+    printf '0\n'
+    return 0
+  fi
+  rpm_ce="${1%%:*}"; rpm_cvr="${1#*:}"; rpm_cv="${rpm_cvr%%-*}"; rpm_cr="${rpm_cvr#*-}"
+  rpm_he="${2%%:*}"; rpm_hvr="${2#*:}"; rpm_hv="${rpm_hvr%%-*}"; rpm_hr="${rpm_hvr#*-}"
+  rpm_ecmp="$(awk -v a="$rpm_ce" -v b="$rpm_he" 'BEGIN { if (a + 0 < b + 0) print -1; else if (a + 0 > b + 0) print 1; else print 0 }')"
+  if [ "$rpm_ecmp" != "0" ]; then
+    printf '%s\n' "$rpm_ecmp"
+    return 0
+  fi
+  rpm --eval "%{lua: local c = rpm.vercmp('${rpm_cv}', '${rpm_hv}'); if c == 0 then c = rpm.vercmp('${rpm_cr}', '${rpm_hr}') end; print(c)}"
+}
+
+apt_install_ppa() {
+  if force_reinstall; then
+    $SUDO apt-get install -y --reinstall "$@"
+  else
+    $SUDO apt-get install -y "$@"
+  fi
+}
+
+# On Fedora/RHEL, `dnf reinstall` requires the exact currently installed NEVR
+# and fails when Copr carries a newer build. Under IRLUME_FORCE=1 on an
+# existing RPM, run `dnf upgrade` first and only run `dnf reinstall` if the
+# installed EVR did not change.
+dnf_install_copr() {
+  if force_reinstall && rpm_installed; then
+    rpm_before="$(rpm_installed_evr || true)"
+    $SUDO dnf -y upgrade "$@" || return $?
+    rpm_after="$(rpm_installed_evr || true)"
+    if [ -n "$rpm_before" ] && [ "$rpm_after" = "$rpm_before" ]; then
+      $SUDO dnf -y reinstall "$@"
+    fi
+  else
+    $SUDO dnf -y install "$@"
+  fi
+}
+
 deb_status_from_query() {
   printf '%s\n' "$1" \
     | awk -F '\t' 'NR == 1 && NF == 2 && $1 != "" { s = $1 } END { if (NR == 1 && s != "") print s }'
@@ -557,12 +639,19 @@ deb_version_installed() {
 
 # $1 = candidate version, $2 = installed version ("" = fresh install).
 # Exits 0 (install) when candidate is strictly newer or nothing is installed.
+# Under IRLUME_FORCE=1 (outside IRLUME_UPDATE=1), equal versions are also
+# allowed while downgrades (candidate < installed) are still refused.
 should_install_deb() {
   cand="$1"; have="$2"
   [ -z "$have" ] && return 0
   need dpkg
+  if force_reinstall; then
+    deb_cmp_op=lt
+  else
+    deb_cmp_op=le
+  fi
   deb_cmp_rc=0
-  dpkg --compare-versions "$cand" le "$have" || deb_cmp_rc=$?
+  dpkg --compare-versions "$cand" "$deb_cmp_op" "$have" || deb_cmp_rc=$?
   case "$deb_cmp_rc" in
     0) return 1 ;;
     1) return 0 ;;
@@ -635,7 +724,11 @@ install_deb_release() {
       ;;
   esac
   if ! should_install_deb "$cand" "$have"; then
-    say "release .deb ${cand} is not newer than the installed ${have}; already current."
+    if force_reinstall; then
+      say "release .deb ${cand} is older than the installed ${have}; refusing to downgrade."
+    else
+      say "release .deb ${cand} is not newer than the installed ${have}; already current."
+    fi
     download_dir=""
     rm -rf "$(dirname "$deb")"
     return 0
@@ -657,7 +750,11 @@ install_deb_release() {
         ;;
     esac
   fi
-  install_verified apt-get install -y "$deb"
+  if force_reinstall; then
+    install_verified apt-get install -y --reinstall "$deb"
+  else
+    install_verified apt-get install -y "$deb"
+  fi
 }
 
 install_rpm_release() {
@@ -674,10 +771,60 @@ install_rpm_release() {
   fetch_release ".fc${ver}.x86_64.rpm" || \
     die "no verified release RPM for fc${ver}; the lines above say why. Install from Copr when it is back."
   rpm_path="$fetch_result"
-  # `dnf install <local.rpm>` handles both fresh install and upgrade, and is
-  # a no-op ("Nothing to do") when the installed version is not older: exactly
-  # the upgrade-only semantics the fallback needs (`dnf upgrade` alone cannot
-  # fresh-install).
+  need rpm
+  rpm_query_rc=0
+  rpm_have_out="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' irlume 2>/dev/null)" || rpm_query_rc=$?
+  have_evr=""
+  case "$rpm_query_rc" in
+    0)
+      have_evr="$(rpm_evr_from_query "$rpm_have_out")" \
+        || die "could not parse installed RPM version from rpm -q irlume."
+      ;;
+    1)
+      have_evr=""
+      ;;
+    *)
+      die "could not query installed RPM version via rpm -q irlume (exit ${rpm_query_rc})."
+      ;;
+  esac
+  if [ -n "$have_evr" ]; then
+    rpm_cand_out="$(rpm -qp --nosignature --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "${rpm_path}" 2>/dev/null)" \
+      || die "could not query candidate release RPM metadata via rpm -qp."
+    cand_evr="$(rpm_evr_from_query "$rpm_cand_out")" \
+      || die "could not parse candidate release RPM version from rpm -qp."
+    rpm_cmp_rc=0
+    rpm_cmp="$(rpm_compare_evr "$cand_evr" "$have_evr")" || rpm_cmp_rc=$?
+    [ "$rpm_cmp_rc" -eq 0 ] || die "rpm version comparison failed comparing ${cand_evr} against installed ${have_evr}."
+    case "$rpm_cmp" in
+      1)
+        install_verified dnf -y install "${rpm_path}"
+        return 0
+        ;;
+      0)
+        if force_reinstall; then
+          install_verified dnf -y reinstall "${rpm_path}"
+          return 0
+        fi
+        say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
+        download_dir=""
+        rm -rf "$(dirname "$rpm_path")"
+        return 0
+        ;;
+      -1)
+        if force_reinstall; then
+          say "release RPM ${cand_evr} is older than the installed ${have_evr}; refusing to downgrade."
+        else
+          say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
+        fi
+        download_dir=""
+        rm -rf "$(dirname "$rpm_path")"
+        return 0
+        ;;
+      *)
+        die "unexpected rpm version comparison output '${rpm_cmp}' comparing ${cand_evr} against installed ${have_evr}."
+        ;;
+    esac
+  fi
   install_verified dnf -y install "${rpm_path}"
 }
 
@@ -708,8 +855,20 @@ install_pkg_release() {
     [ "$arch_cmp_rc" -eq 0 ] || die "vercmp failed comparing ${cand} against installed ${have}."
     case "$arch_cmp" in
       1) ;;
-      0|-1)
-        say "release package ${cand} is not newer than the installed ${have}; already current."
+      0)
+        if ! force_reinstall; then
+          say "release package ${cand} is not newer than the installed ${have}; already current."
+          download_dir=""
+          rm -rf "$(dirname "$pkg")"
+          return 0
+        fi
+        ;;
+      -1)
+        if force_reinstall; then
+          say "release package ${cand} is older than the installed ${have}; refusing to downgrade."
+        else
+          say "release package ${cand} is not newer than the installed ${have}; already current."
+        fi
         download_dir=""
         rm -rf "$(dirname "$pkg")"
         return 0
@@ -807,13 +966,13 @@ main() {
     where="$(command -v irlume)"
     say "already installed: ${have} via $(install_channel "$where")."
     say "Not installing. To update an existing install, run:  irlume update"
-    if [ "${IRLUME_FORCE:-}" = "1" ]; then
-      say "IRLUME_FORCE=1 set; reinstalling anyway."
-    elif [ "${IRLUME_UPDATE:-}" = "1" ]; then
+    if [ "${IRLUME_UPDATE:-}" = "1" ]; then
       # Security-update escape hatch: the distro lane may be down; pull the
       # newest verified release package instead (upgrade-only, see below).
       say "IRLUME_UPDATE=1 set; updating from the verified GitHub release lane."
       update_from_release
+    elif [ "${IRLUME_FORCE:-}" = "1" ]; then
+      say "IRLUME_FORCE=1 set; reinstalling anyway."
     else
       say "Nothing was changed. Set IRLUME_FORCE=1 to reinstall regardless, or"
       say "IRLUME_UPDATE=1 to update from the release lane if the distro channel is down."
@@ -849,7 +1008,7 @@ main() {
     elif command -v add-apt-repository >/dev/null 2>&1 \
        && $SUDO add-apt-repository -y "ppa:${REPO}" 2>/dev/null \
        && $SUDO apt-get update \
-       && $SUDO apt-get install -y irlume; then
+       && apt_install_ppa irlume; then
       say "installed from the signed PPA."
     else
       warn "PPA path unavailable (outage or no add-apt-repository); using the checksum-verified .deb."
@@ -859,7 +1018,7 @@ main() {
     case "$family" in
       *" fedora "*|*" rhel "*|*" centos "*)
         say "Fedora family: installing from the signed Copr repo."
-        if $SUDO dnf -y copr enable "${REPO}" && $SUDO dnf -y install irlume; then
+        if $SUDO dnf -y copr enable "${REPO}" && dnf_install_copr irlume; then
           say "installed from the signed Copr repo."
         else
           warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."

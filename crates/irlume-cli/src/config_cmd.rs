@@ -100,8 +100,8 @@ NOTES:
   - Setting `face_sensor_policy` to `ir-only-experimental` enforces the same
     consent and fail-closed checks as `irlume auth sensor ir-only --yes`.
   - Changes to `model_cache` require `sudo systemctl restart irlumed`; changes
-    to `ignore_lid_state` take effect live on checks and recommend a daemon
-    restart so the persistent systemd-logind D-Bus monitor matches.",
+    to `ignore_lid_state` take effect live on checks while keeping the
+    persistent PrepareForSleep D-Bus monitor active.",
         camera_count = keys_in_section(SettingSection::Camera).len(),
         settings_count = keys_in_section(SettingSection::Settings).len(),
     );
@@ -930,17 +930,13 @@ fn reset_confirmation_prompt(target: &ResetTarget) -> (String, String) {
     }
 }
 
-fn print_apply_guidance(mode: SettingApplyMode, key: SettingKey) {
+fn print_apply_guidance(mode: SettingApplyMode, _key: SettingKey) {
     match mode {
         SettingApplyMode::Live => {
             println!("Takes effect live on the next camera open or authentication attempt (no daemon restart required).");
         }
         SettingApplyMode::RestartRecommended => {
-            if key == SettingKey::IgnoreLidState {
-                println!("Takes effect live on per-request lid checks; run `sudo systemctl restart irlumed` so the persistent systemd-logind D-Bus monitor connection matches.");
-            } else {
-                println!("Takes effect live on subsequent checks; run `sudo systemctl restart irlumed` so startup state matches.");
-            }
+            println!("Takes effect live on subsequent checks; run `sudo systemctl restart irlumed` so startup state matches.");
         }
         SettingApplyMode::RestartRequired => {
             println!("Requires restarting the daemon to take effect: run `sudo systemctl restart irlumed`.");
@@ -957,11 +953,11 @@ fn print_bulk_apply_guidance(keys: &[SettingKey]) {
         .iter()
         .any(|k| k.def().apply_mode == SettingApplyMode::RestartRecommended);
     if has_restart_required && has_restart_recommended {
-        println!("Live settings take effect immediately; run `sudo systemctl restart irlumed` for `model_cache` and the `ignore_lid_state` D-Bus monitor.");
+        println!("Live settings take effect immediately; run `sudo systemctl restart irlumed` for `model_cache` and startup state.");
     } else if has_restart_required {
         println!("Live settings take effect immediately; run `sudo systemctl restart irlumed` for `model_cache`.");
     } else if has_restart_recommended {
-        println!("Live settings take effect immediately; run `sudo systemctl restart irlumed` so the `ignore_lid_state` D-Bus monitor matches.");
+        println!("Live settings take effect immediately; run `sudo systemctl restart irlumed` so startup state matches.");
     } else {
         println!("Takes effect live on the next camera open or authentication attempt (no daemon restart required).");
     }
@@ -1191,7 +1187,7 @@ pub(crate) fn apply_mode_detail(mode: SettingApplyMode) -> &'static str {
     match mode {
         SettingApplyMode::Live => "live (next camera open or auth attempt)",
         SettingApplyMode::RestartRecommended => {
-            "restart recommended (live per check; restart irlumed for startup D-Bus monitor)"
+            "restart recommended (live per check; restart irlumed so startup state matches)"
         }
         SettingApplyMode::RestartRequired => {
             "restart required (run `sudo systemctl restart irlumed`)"

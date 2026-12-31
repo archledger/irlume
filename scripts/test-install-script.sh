@@ -537,27 +537,169 @@ if [ "${1:-}" = install ]; then
   [ "$TEST_APT" != fail ] || exit 100
 fi
 EOF
-# Stand-in package commands that fail: Fedora's dnf (Copr and the release
-# RPM alike) and Arch's AUR helper. An install from a local RPM first logs
-# "dnf read the verified <name>" when the file still held the verified
-# release asset.
-for tool in dnf yay; do
-  cat > "$work/bin/$tool" <<'EOF'
+# Stand-in package commands: Fedora's dnf (Copr and the release RPM alike;
+# TEST_DNF=fail by default, ok lets Copr succeed with realistic upgrade/reinstall
+# NEVR rules, copr_fail fails Copr and accepts a verified local RPM with the
+# same strict NEVR rule for reinstall) and Arch's AUR helper (always fails). An
+# install from a local RPM first logs "dnf read the verified <name>" when the
+# file still held the verified release asset.
+cat > "$work/bin/dnf" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
+local_rpm=0
+subcmd=""
 for arg in "$@"; do
   case "$arg" in
+    -*) ;;
     /*.rpm)
+      local_rpm=1
       release="$TEST_DIR/release/${arg##*/}"
       if [ -f "$arg" ] && [ -f "$release" ] && [ "$(cat "$arg")" = "$(cat "$release")" ]; then
         printf '%s read the verified %s\n' "$(basename "$0")" "${arg##*/}" >> "$TEST_LOG"
       fi
       ;;
+    *)
+      [ -n "$subcmd" ] || subcmd="$arg"
+      ;;
   esac
 done
+evr_file="$TEST_DIR/rpm-installed-evr"
+cand_evr="0:0.99.0-1.fc44"
+have_evr=""
+[ -f "$evr_file" ] && have_evr="$(cat "$evr_file")"
+case "${TEST_DNF:-fail}" in
+  ok)
+    case "$subcmd" in
+      copr) exit 0 ;;
+      install)
+        printf '%s\n' "$cand_evr" > "$evr_file"
+        exit 0
+        ;;
+      upgrade)
+        if [ "$have_evr" = "0:0.98.0-1.fc44" ]; then
+          printf '%s\n' "$cand_evr" > "$evr_file"
+        fi
+        exit 0
+        ;;
+      reinstall)
+        # Real DNF4/DNF5 requires exact NEVR match for reinstall.
+        if [ "$have_evr" = "$cand_evr" ]; then
+          exit 0
+        fi
+        printf 'Installed package irlume (%s) not available for reinstall (repo has %s).\n' \
+          "${have_evr:-none}" "$cand_evr" >&2
+        exit 1
+        ;;
+      *) exit 99 ;;
+    esac
+    ;;
+  copr_fail)
+    [ "$local_rpm" -eq 1 ] || exit 1
+    case "$subcmd" in
+      install)
+        printf '%s\n' "$cand_evr" > "$evr_file"
+        exit 0
+        ;;
+      reinstall)
+        if [ "$have_evr" = "$cand_evr" ]; then
+          exit 0
+        fi
+        printf 'Package irlume-%s not installed; cannot reinstall over %s.\n' \
+          "$cand_evr" "${have_evr:-none}" >&2
+        exit 1
+        ;;
+      *) exit 99 ;;
+    esac
+    ;;
+  fail) exit 1 ;;
+  *) exit 99 ;;
+esac
+EOF
+cat > "$work/bin/yay" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$TEST_LOG"
 exit 1
 EOF
-done
+cat > "$work/bin/rpm" <<'EOF'
+#!/bin/sh
+printf 'rpm %s\n' "$*" >> "$TEST_LOG"
+evr_file="$TEST_DIR/rpm-installed-evr"
+case "${1:-}" in
+  -q)
+    shift
+    qf=""
+    if [ "${1:-}" = "--qf" ]; then
+      qf="$2"
+      shift 2
+    fi
+    [ "${1:-}" = "irlume" ] || exit 98
+    [ "${TEST_RPM_STATE:-missing}" != "query_error" ] || exit 2
+    if [ -f "$evr_file" ]; then
+      evr="$(cat "$evr_file")"
+      if [ -n "$qf" ]; then
+        printf '%s\n' "$evr"
+      else
+        printf 'irlume-%s.x86_64\n' "${evr#*:}"
+      fi
+      exit 0
+    fi
+    printf 'package irlume is not installed\n'
+    exit 1
+    ;;
+  -qp)
+    shift
+    [ "${1:-}" = "--nosignature" ] && shift
+    [ "${1:-}" = "--qf" ] && shift 2
+    pkg_path="${1:-}"
+    [ -f "$pkg_path" ] || exit 2
+    vr="$(basename "$pkg_path" | sed -n 's/^irlume-\(.*\)\.x86_64\.rpm$/\1/p')"
+    [ -n "$vr" ] || exit 2
+    printf '0:%s\n' "$vr"
+    exit 0
+    ;;
+  --eval)
+    expr="${2:-}"
+    awk -v expr="$expr" '
+    function segcmp(a, b,    na, nb, n, i, av, bv, x, y) {
+      na = split(a, av, ".")
+      nb = split(b, bv, ".")
+      n = na > nb ? na : nb
+      for (i = 1; i <= n; i++) {
+        x = (i <= na) ? av[i] : ""
+        y = (i <= nb) ? bv[i] : ""
+        if (x ~ /^[0-9]+$/ && y ~ /^[0-9]+$/) {
+          if (x + 0 < y + 0) return -1
+          if (x + 0 > y + 0) return 1
+        } else {
+          if (x < y) return -1
+          if (x > y) return 1
+        }
+      }
+      return 0
+    }
+    BEGIN {
+      n = 0
+      rest = expr
+      while (match(rest, /rpm\.vercmp\('\''[^'\'']*'\'', '\''[^'\'']*'\''\)/)) {
+        call = substr(rest, RSTART, RLENGTH)
+        sub(/^rpm\.vercmp\('\''/, "", call)
+        sub(/'\''\)$/, "", call)
+        split(call, pair, /'\'', '\''/)
+        n++
+        a[n] = pair[1]
+        b[n] = pair[2]
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      if (n != 2) exit 97
+      c = segcmp(a[1], b[1])
+      if (c == 0) c = segcmp(a[2], b[2])
+      print c
+    }'
+    exit $?
+    ;;
+  *) exit 98 ;;
+esac
+EOF
 # Stand-in systemctl: is-active answers by TEST_DAEMON, as systemctl does:
 # the state on stdout, and a non-zero status for any state but active. On a
 # system not booted with systemd (no_systemd) it prints no state, only an
@@ -697,8 +839,8 @@ EOF
 cat > "$work/bin/dpkg" <<'EOF'
 #!/bin/sh
 printf 'dpkg %s\n' "$*" >> "$TEST_LOG"
-[ "${1:-}" = "--compare-versions" ] && [ "${3:-}" = "le" ] || exit 99
-awk -v a="$2" -v b="$4" '
+[ "${1:-}" = "--compare-versions" ] && { [ "${3:-}" = "le" ] || [ "${3:-}" = "lt" ]; } || exit 99
+awk -v a="$2" -v op="$3" -v b="$4" '
 BEGIN {
   na = split(a, av, ".")
   nb = split(b, bv, ".")
@@ -709,7 +851,7 @@ BEGIN {
     if (x < y) exit 0
     if (x > y) exit 1
   }
-  exit 0
+  exit (op == "le" ? 0 : 1)
 }'
 EOF
 cat > "$work/bin/pacman" <<'EOF'
@@ -795,7 +937,7 @@ cat > "$work/bin/sudo" <<'EOF'
 exec "$@"
 EOF
 chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/add-apt-repository "$work"/bin/apt-get \
-  "$work"/bin/dnf "$work"/bin/yay "$work"/bin/systemctl "$work"/bin/id \
+  "$work"/bin/dnf "$work"/bin/yay "$work"/bin/rpm "$work"/bin/systemctl "$work"/bin/id \
   "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo
 
 # Where install.sh says to report a problem, as stderr shows it without colour.
@@ -826,8 +968,15 @@ fail() {
 install() {
   printf '%s\n' "$1" > "$work/os-release"
   : > "$work/log"
-  rm -rf "$work/tmp"
+  rm -rf "$work/tmp" "$work/rpm-installed-evr"
   mkdir "$work/tmp"
+  case "${TEST_RPM_STATE:-missing}" in
+    installed|installed_same) printf '0:0.99.0-1.fc44\n' > "$work/rpm-installed-evr" ;;
+    installed_older) printf '0:0.98.0-1.fc44\n' > "$work/rpm-installed-evr" ;;
+    installed_newer) printf '0:1.0.0-1.fc44\n' > "$work/rpm-installed-evr" ;;
+    missing|query_error) ;;
+    *) fail "$label: unknown TEST_RPM_STATE=${TEST_RPM_STATE}" ;;
+  esac
   rc=0
   started=$SECONDS
   apt_mode=${5:-ok}
@@ -835,10 +984,13 @@ install() {
   [ "$apt_mode" != report_io_failure ] || report_path=/dev/full
   set -- env --default-signal=HUP,INT,TERM -i PATH="$work/bin" HOME="$work" TMPDIR="${6:-$work/tmp}" TERM=dumb \
     LC_ALL="${TEST_LC_ALL:-}" \
+    IRLUME_FORCE="${TEST_FORCE:-}" \
+    IRLUME_UPDATE="${TEST_UPDATE:-}" \
     IRLUME_RELEASE_PKG="${TEST_RELEASE_PKG:-}" \
     TEST_LOG="$work/log" TEST_DIR="$work" \
     TEST_PPA="$2" TEST_RELEASE="${3:-none}" TEST_DAEMON="${4:-active}" TEST_APT="${5:-ok}" \
     TEST_DEB_STATE="${TEST_DEB_STATE:-missing}" TEST_ARCH_STATE="${TEST_ARCH_STATE:-missing}" \
+    TEST_RPM_STATE="${TEST_RPM_STATE:-missing}" TEST_DNF="${TEST_DNF:-fail}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
   if [ "$apt_mode" = stdin_pkg ]; then
     printf 'keep-local-conffile\n' | "$@" > "$work/stdout" 2> "$work/stderr" || rc=$?
@@ -1726,6 +1878,196 @@ grep -q '^pacman -U --noconfirm /.*/reltmp/.*/irlume-0.99.0-1-x86_64.pkg.tar.zst
   || fail "$label: pacman -U did not receive an absolute package path"
 want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
 [ -z "$(ls -A "$work/reltmp")" ] || fail "$label: relative TMPDIR was not cleaned up"
+
+# --- IRLUME_FORCE=1 reinstall regressions -----------------------------------
+make_fake_irlume() {
+  cat > "$work/bin/irlume" <<'EOF'
+#!/bin/sh
+[ "$*" = --version ] || exit 99
+echo "irlume 0.99.0"
+EOF
+  chmod +x "$work/bin/irlume"
+}
+
+label="IRLUME_FORCE=1 Debian release .deb reinstalls equal installed version with --reinstall"
+make_fake_irlume
+TEST_FORCE=1 TEST_DEB_STATE=installed_same install "$debian" lists good
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_no_err 'already current.'
+grep -q '^apt-get install -y --reinstall .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: apt-get install did not pass --reinstall for the verified .deb"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="IRLUME_FORCE=1 Debian release .deb refuses to downgrade when a newer version is installed"
+make_fake_irlume
+TEST_FORCE=1 TEST_DEB_STATE=installed_newer install "$debian" lists good
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_err 'release .deb 0.99.0 is older than the installed 1.0.0; refusing to downgrade.'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get downgraded a newer Debian package"; fi
+
+label="IRLUME_FORCE=1 Debian release .deb still refuses overwriting a held package"
+make_fake_irlume
+TEST_FORCE=1 TEST_DEB_STATE=hold_same install "$debian" lists good
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'irlume 0.99.0 is held by apt/dpkg; refusing automatic upgrade to 0.99.0. Unhold it first with: sudo apt-mark unhold irlume'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: apt-get ran on a held package"; fi
+want_block
+want_no_download
+
+label="IRLUME_UPDATE=1 Debian release .deb stays upgrade-only even with IRLUME_FORCE=1"
+make_fake_irlume
+TEST_FORCE=1 TEST_UPDATE=1 TEST_DEB_STATE=installed_same install "$debian" lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
+want_err 'release .deb 0.99.0 is not newer than the installed 0.99.0; already current.'
+if grep -q '^apt-get install ' "$work/log"; then fail "$label: IRLUME_UPDATE=1 reinstalled an equal version"; fi
+want_no_block
+want_no_download
+
+label="IRLUME_FORCE=1 Ubuntu PPA passes --reinstall to apt-get install"
+make_fake_irlume
+TEST_FORCE=1 TEST_DEB_STATE=installed_same install "$ubuntu" lists
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_called 'apt-get install -y --reinstall irlume'
+
+label="IRLUME_FORCE=1 Ubuntu PPA fallback to .deb reinstalls equal installed version with --reinstall"
+make_fake_irlume
+mv "$work/bin/add-apt-repository" "$work/add-apt-repository"
+TEST_FORCE=1 TEST_DEB_STATE=installed_same install "$ubuntu" lists good
+mv "$work/add-apt-repository" "$work/bin/add-apt-repository"
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_no_err 'already current.'
+grep -q '^apt-get install -y --reinstall .*/irlume_0.99.0_amd64.deb$' "$work/log" \
+  || fail "$label: Ubuntu PPA fallback did not pass --reinstall for the verified .deb"
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="IRLUME_FORCE=1 Arch release package reinstalls equal installed version"
+make_fake_irlume
+TEST_FORCE=1 TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_same install 'ID=arch' lists good
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_no_err 'already current.'
+grep -q '^pacman -U --noconfirm .*/irlume-0.99.0-1-x86_64.pkg.tar.zst$' "$work/log" \
+  || fail "$label: pacman -U did not reinstall equal version under IRLUME_FORCE=1"
+want_called 'pacman read the verified irlume-0.99.0-1-x86_64.pkg.tar.zst'
+
+label="IRLUME_FORCE=1 Arch release package refuses to downgrade newer installed or irlume-git provider"
+for arch_state in installed_newer installed_git_newer; do
+  make_fake_irlume
+  TEST_FORCE=1 TEST_RELEASE_PKG=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE="$arch_state" install 'ID=arch' lists good
+  rm "$work/bin/irlume"
+  want_ready
+  want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+  want_err 'refusing to downgrade.'
+  if grep -q '^pacman -U ' "$work/log"; then fail "$label ($arch_state): pacman -U downgraded a newer package"; fi
+done
+
+label="IRLUME_UPDATE=1 Arch release package stays upgrade-only even with IRLUME_FORCE=1"
+make_fake_irlume
+TEST_FORCE=1 TEST_UPDATE=1 TEST_LC_ALL=fr_FR.UTF-8 TEST_ARCH_STATE=installed_same install 'ID=arch' lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
+want_err 'release package 0.99.0-1 is not newer than the installed 0.99.0-1; already current.'
+if grep -q '^pacman -U ' "$work/log"; then fail "$label: IRLUME_UPDATE=1 reinstalled equal Arch package"; fi
+want_no_block
+want_no_download
+
+label="IRLUME_FORCE=1 Fedora Copr upgrades first then reinstalls when NEVR is unchanged"
+make_fake_irlume
+TEST_FORCE=1 TEST_RPM_STATE=installed_same TEST_DNF=ok install "$fedora" lists
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y upgrade irlume'
+want_called 'dnf -y reinstall irlume'
+if grep -qxF 'dnf -y install irlume' "$work/log"; then fail "$label: used dnf install instead of upgrade+reinstall"; fi
+
+label="IRLUME_FORCE=1 Fedora Copr upgrades older installed RPM without calling mismatched dnf reinstall"
+make_fake_irlume
+TEST_FORCE=1 TEST_RPM_STATE=installed_older TEST_DNF=ok install "$fedora" lists
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y upgrade irlume'
+if grep -qxF 'dnf -y reinstall irlume' "$work/log"; then fail "$label: called dnf reinstall after upgrade already changed EVR"; fi
+
+label="IRLUME_FORCE=1 Fedora Copr keeps dnf -y install on fresh (non-RPM) installs"
+TEST_FORCE=1 TEST_RPM_STATE=missing TEST_DNF=ok install "$fedora" lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y install irlume'
+if grep -qxF 'dnf -y reinstall irlume' "$work/log"; then fail "$label: used dnf reinstall on a fresh Fedora install"; fi
+if grep -qxF 'dnf -y upgrade irlume' "$work/log"; then fail "$label: used dnf upgrade on a fresh Fedora install"; fi
+
+label="IRLUME_FORCE=1 Fedora release RPM fallback uses dnf -y reinstall when NEVR matches"
+make_fake_irlume
+TEST_FORCE=1 TEST_RPM_STATE=installed_same TEST_DNF=copr_fail install "$fedora" lists good
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+grep -q '^dnf -y reinstall .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: Fedora release RPM fallback did not use dnf -y reinstall on matching NEVR"
+want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+
+label="IRLUME_FORCE=1 Fedora release RPM fallback upgrades older installed RPM via dnf -y install (not reinstall)"
+make_fake_irlume
+TEST_FORCE=1 TEST_RPM_STATE=installed_older TEST_DNF=copr_fail install "$fedora" lists good
+rm "$work/bin/irlume"
+want_ready
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+grep -q '^dnf -y install .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: Fedora release RPM fallback did not upgrade older RPM via dnf -y install"
+if grep -q '^dnf -y reinstall .*/irlume-' "$work/log"; then fail "$label: called dnf reinstall on mismatched release RPM NEVR"; fi
+want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+
+label="IRLUME_FORCE=1 Fedora refuses to downgrade when a newer RPM is installed (Copr and release fallback)"
+for dnf_mode in ok copr_fail; do
+  make_fake_irlume
+  TEST_FORCE=1 TEST_RPM_STATE=installed_newer TEST_DNF="$dnf_mode" install "$fedora" lists good
+  rm "$work/bin/irlume"
+  want_ready
+  want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+  want_err 'release RPM 0:0.99.0-1.fc44 is older than the installed 0:1.0.0-1.fc44; refusing to downgrade.'
+  if grep -q '^dnf -y install .*/irlume-' "$work/log"; then fail "$label ($dnf_mode): dnf install ran on an older release RPM"; fi
+  if grep -q '^dnf -y reinstall .*/irlume-' "$work/log"; then fail "$label ($dnf_mode): dnf reinstall ran on an older release RPM"; fi
+done
+
+label="IRLUME_UPDATE=1 Fedora release RPM stays upgrade-only (skips equal, upgrades older) even with IRLUME_FORCE=1"
+make_fake_irlume
+TEST_FORCE=1 TEST_UPDATE=1 TEST_RPM_STATE=installed_same TEST_DNF=copr_fail install "$fedora" lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
+want_err 'release RPM 0:0.99.0-1.fc44 is not newer than the installed 0:0.99.0-1.fc44; already current.'
+if grep -q '^dnf -y ' "$work/log"; then fail "$label (same): IRLUME_UPDATE=1 ran dnf on an equal RPM"; fi
+want_no_block
+want_no_download
+
+make_fake_irlume
+TEST_FORCE=1 TEST_UPDATE=1 TEST_RPM_STATE=installed_older TEST_DNF=copr_fail install "$fedora" lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_UPDATE=1 set; updating from the verified GitHub release lane.'
+grep -q '^dnf -y install .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label (older): IRLUME_UPDATE=1 did not upgrade older RPM via dnf -y install"
+if grep -q '^dnf -y reinstall ' "$work/log"; then fail "$label (older): IRLUME_UPDATE=1 used dnf reinstall"; fi
+want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_no_block
+want_no_download
 
 [ "$failed" = 0 ] || exit 1
 echo "test-install-script: every channel choice and message held (sh is $(readlink -f "$work/bin/sh"))"

@@ -395,8 +395,8 @@ fn security_and_reset_modals_show_exact_yes_commands_and_delegate_to_config_cli(
     assert!(!app.restart_needed);
     app.run_suspended_action(sus);
     assert!(
-        app.restart_needed,
-        "mutating RestartRecommended key must raise session-local restart_needed"
+        !app.restart_needed,
+        "mutating live ignore_lid_state key must not raise session-local restart_needed"
     );
     {
         let calls = recorded.lock().unwrap();

@@ -466,11 +466,12 @@ ort_pin_of() {
   case "$1" in
     .github/workflows/ci.yml|.github/workflows/asan.yml|.github/workflows/coverage.yml|.github/workflows/install-matrix.yml)
       sed -n 's/^[[:space:]]*ver=\([0-9][0-9.]*\)[[:space:]]*$/\1/p' "$1" ;;
-    flake.nix|nix/module.nix)
-      # Only the `ortVersion` binding. Both files interpolate it into the
-      # derivation label and the fetch URL, so reading the binding reads what is
-      # actually downloaded. Matching a bare `version =` instead would read a
-      # label that a bump could move while the URL kept fetching the old archive.
+    nix/onnxruntime.nix)
+      # Only the `ortVersion` binding. The canonical Nix derivation interpolates
+      # it into the derivation version and the fetch URL, so reading the binding
+      # reads what is actually downloaded. Matching a bare `version =` instead
+      # would read a label that a bump could move while the URL kept fetching
+      # the old archive.
       sed -n 's/.*[oO]rt[Vv]ersion = "\([0-9][0-9.]*\)".*/\1/p' "$1" ;;
     packaging/fedora/irlume.spec)
       sed -n 's/^%global ort_ver \([0-9][0-9.]*\).*/\1/p' "$1" ;;
@@ -496,8 +497,7 @@ ORT_PINNED_BY=(
   .github/workflows/asan.yml
   .github/workflows/coverage.yml
   .github/workflows/install-matrix.yml
-  flake.nix
-  nix/module.nix
+  nix/onnxruntime.nix
   packaging/fedora/irlume.spec
   packaging/debian/build-deb.sh
   scripts/build-ppa-source.sh
@@ -514,8 +514,7 @@ declare -A ORT_PIN_COUNT=(
   [.github/workflows/asan.yml]=1
   [.github/workflows/coverage.yml]=1
   [.github/workflows/install-matrix.yml]=1
-  [flake.nix]=1
-  [nix/module.nix]=1
+  [nix/onnxruntime.nix]=1
   [packaging/fedora/irlume.spec]=1
   [packaging/debian/build-deb.sh]=2
   [scripts/build-ppa-source.sh]=2
@@ -625,9 +624,9 @@ ort_sha_of() {
       for ((i = 0; i < calls; i++)); do
         if [ -f "$ORT_FETCHER" ]; then ort_sha_of "$ORT_FETCHER"; fi
       done ;;
-    flake.nix|nix/module.nix)
+    nix/onnxruntime.nix)
       # The fetchurl `hash` on the line after the tarball URL, SRI to hex.
-      # shellcheck disable=SC2016  # ${ortVersion} is literal text in the Nix files
+      # shellcheck disable=SC2016  # ${ortVersion} is literal text in the Nix file
       awk 'index($0, "onnxruntime-linux-x64-${ortVersion}.tgz") { if ((getline nxt) > 0) print nxt }' "$1" \
         | sed -n 's|^[[:space:]]*hash = "sha256-\([A-Za-z0-9+/]\{43\}=\)";$|\1|p' \
         | while IFS= read -r sri; do
@@ -722,8 +721,7 @@ fi
 ORT_UPSTREAM='microsoft/onnxruntime/releases/download'
 ORT_DOWNLOADERS=(
   "$ORT_FETCHER"
-  flake.nix
-  nix/module.nix
+  nix/onnxruntime.nix
   packaging/fedora/irlume.spec
   packaging/debian/build-deb.sh
   scripts/build-ppa-source.sh
@@ -817,18 +815,29 @@ ORT_GATED_LANES=(
   scripts/build-ppa-source.sh
   packaging/ppa/debian/rules
   packaging/fedora/irlume.spec
-  flake.nix
-  nix/module.nix
+  nix/onnxruntime.nix
 )
 for lane in "${ORT_GATED_LANES[@]}"; do
   # The call itself, `bash <path>/check-ort-runtime.sh <argument>`, and not a
-  # line that names the script: the Nix derivations also copy it beside its
+  # line that names the script: the Nix derivation also copies it beside its
   # lists, and that line alone passed this rule with no call in the file.
   if grep -E -q -- '^[[:space:]]*bash[[:space:]]+"?([^"[:space:]]*/)?check-ort-runtime\.sh"?[[:space:]]+"?[^"[:space:]]+"?' \
     < <(uncommented "$lane"); then
     printf '  ok    %-42s runs scripts/check-ort-runtime.sh on what it unpacks\n' "$lane"
   else
     printf '  MISS  %-42s must call scripts/check-ort-runtime.sh\n' "$lane"
+    fail=1
+  fi
+done
+# Both flake.nix and nix/module.nix must consume the single gated Nix ORT
+# derivation rather than inlining or substituting an ungated runtime.
+for nix_consumer in "flake.nix|pkgs.callPackage ./nix/onnxruntime.nix" "nix/module.nix|pkgs.callPackage ./onnxruntime.nix"; do
+  nix_file="${nix_consumer%%|*}"
+  nix_call="${nix_consumer#*|}"
+  if grep -Fq -- "$nix_call" < <(uncommented "$nix_file"); then
+    printf '  ok    %-42s delegates ONNX Runtime to nix/onnxruntime.nix\n' "$nix_file"
+  else
+    printf '  MISS  %-42s must delegate ONNX Runtime via %s\n' "$nix_file" "$nix_call"
     fail=1
   fi
 done
@@ -1112,6 +1121,22 @@ if uncommented nix/module.nix | grep -F "RestartPreventExitStatus = 75;" >/dev/n
 else
   printf '  MISS  %-34s %s\n' "stale-socket restart guard" "nix/module.nix"
   fail=1
+fi
+if grep -Fq -- 'Sockets = "irlumed.socket";' < <(uncommented nix/module.nix); then
+  printf '  ok    %-34s %s\n' "explicit socket activation" "nix/module.nix"
+else
+  printf '  MISS  %-34s %s\n' "explicit socket activation" "nix/module.nix"
+  fail=1
+fi
+if python3 -c '
+import re, sys
+text = sys.stdin.read()
+sys.exit(0 if re.search(r"\bafter\s*=\s*\[[^\]]*\"multi-user\.target\"[^\]]*\];", text, re.S) else 1)
+' < <(uncommented nix/module.nix); then
+  printf '  MISS  %-34s %s\n' "no multi-user.target boot cycle" "nix/module.nix"
+  fail=1
+else
+  printf '  ok    %-34s %s\n' "no multi-user.target boot cycle" "nix/module.nix"
 fi
 CACHE_CLEANUP_MARKERS=(
   "packaging/debian/postremove.sh|/var/cache/irlume"

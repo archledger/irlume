@@ -1392,12 +1392,15 @@ install -Dm0644 "$REPO/packaging/systemd/irlumed.socket" /etc/systemd/system/irl
 
 # The private PAM view is prepared before LightDM, independently of irlumed.
 # Bind every helper command to this source installation's binary.
-# Locate the existing Linux-PAM module directory rather than a distro label.
-PAM_MODULE_DIR=""
-for dir in /usr/lib64/security /usr/lib/security /usr/lib/x86_64-linux-gnu/security /lib/x86_64-linux-gnu/security; do
-    if [[ -f "$dir/pam_permit.so" ]]; then PAM_MODULE_DIR="$dir"; break; fi
-done
-[[ -n "$PAM_MODULE_DIR" ]] || { echo 'cannot locate the Linux-PAM module directory' >&2; exit 1; }
+# Reuse the preflight-verified PAM module directory; keep the fallback probe so
+# standalone extraction tests (scripts/test-lightdm-packaging.py) stay self-contained.
+PAM_MODULE_DIR="${PREFLIGHT_PAM_MODULE_DIR:-}"
+if [[ -z "$PAM_MODULE_DIR" ]]; then
+    for dir in /usr/lib64/security /usr/lib/security /usr/lib/x86_64-linux-gnu/security /lib/x86_64-linux-gnu/security; do
+        if [[ -f "$dir/pam_permit.so" ]]; then PAM_MODULE_DIR="$dir"; break; fi
+    done
+    [[ -n "$PAM_MODULE_DIR" ]] || { echo 'cannot locate the Linux-PAM module directory' >&2; exit 1; }
+fi
 for pam_pair in "libpam_irlume.so:pam_irlume.so" "libpam_irlume_view.so:pam_irlume_view.so"; do
     pam_src="$CARGO_RELEASE_DIR/${pam_pair%%:*}"
     pam_dst="$PAM_MODULE_DIR/${pam_pair#*:}"
@@ -1412,16 +1415,12 @@ for pam_pair in "libpam_irlume.so:pam_irlume.so" "libpam_irlume_view.so:pam_irlu
         exit 1
     fi
 done
-lightdm_stage_dir="${WORK_DIR:-$(mktemp -d)}"
 for unit in irlume-lightdm-prepare.service irlume-lightdm-refresh.service irlume-lightdm-refresh.path irlume-lightdm-refresh.timer; do
-    sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/systemd/$unit" > "$lightdm_stage_dir/$unit"
-    install -Dm0644 "$lightdm_stage_dir/$unit" "/etc/systemd/system/$unit"
+    sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/systemd/$unit" > "$WORK_DIR/$unit"
+    install -Dm0644 "$WORK_DIR/$unit" "/etc/systemd/system/$unit"
 done
-sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/lightdm/50-irlume-pam.conf" > "$lightdm_stage_dir/50-irlume-pam.conf"
-install -Dm0644 "$lightdm_stage_dir/50-irlume-pam.conf" /etc/systemd/system/lightdm.service.d/50-irlume-pam.conf
-if [[ -z "${WORK_DIR:-}" ]]; then
-    rm -rf -- "$lightdm_stage_dir"
-fi
+sed 's|/usr/bin/irlume |/usr/local/bin/irlume |g' "$REPO/packaging/lightdm/50-irlume-pam.conf" > "$WORK_DIR/50-irlume-pam.conf"
+install -Dm0644 "$WORK_DIR/50-irlume-pam.conf" /etc/systemd/system/lightdm.service.d/50-irlume-pam.conf
 
 systemctl daemon-reload
 if systemctl is-active --quiet irlumed.service; then

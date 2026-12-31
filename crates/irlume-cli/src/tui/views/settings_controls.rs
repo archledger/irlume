@@ -122,9 +122,7 @@ pub(in crate::tui) fn setting_short_desc(key: SettingKey) -> &'static str {
         SettingKey::ForbidExternalCameras => {
             "Block removable USB cameras from authenticating (hardening)"
         }
-        SettingKey::IgnoreLidState => {
-            "Allow built-in camera when ACPI lid reports closed (restart*)"
-        }
+        SettingKey::IgnoreLidState => "Allow built-in camera when ACPI lid reports closed",
         SettingKey::ParallelStreamStart => {
             "Stream startup order: Auto, RGB-first safe, or Parallel"
         }
@@ -167,7 +165,7 @@ pub(in crate::tui) fn setting_safety_note(key: SettingKey) -> &'static str {
             "Security hardening: when ON, removable USB cameras cannot authenticate."
         }
         SettingKey::IgnoreLidState => {
-            "Escape hatch for faulty ACPI lid switches. Takes effect live on checks; restart irlumed so the logind D-Bus monitor matches."
+            "Escape hatch for faulty ACPI lid switches. Takes effect live on checks while keeping the persistent PrepareForSleep D-Bus monitor active."
         }
         SettingKey::FaceSensorPolicy => {
             "Experimental IR-only skips RGB liveness checks and is not qualified; run IR-only preflight before enabling. Enabled policy does not guarantee readiness or a successful login."
@@ -2690,7 +2688,7 @@ impl App {
             let apply_short = match def.apply_mode {
                 SettingApplyMode::Live => "Live (next camera open / auth)",
                 SettingApplyMode::RestartRecommended => {
-                    "Restart recommended (live per check; restart for logind)"
+                    "Restart recommended (live per check; restart irlumed)"
                 }
                 SettingApplyMode::RestartRequired => "Restart required (systemctl restart irlumed)",
                 SettingApplyMode::Unknown => "Unknown",

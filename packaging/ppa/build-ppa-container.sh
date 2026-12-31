@@ -95,7 +95,25 @@ trap cleanup EXIT
 
 echo "==> exporting $TAG (git archive) + real models into a clean tree"
 git -C "$REPO" archive --format=tar "$TAG" | tar -x -C "$WORK"
-cp "$REPO"/models/*.onnx "$WORK/models/"
+# Seed only manifest-listed model files from the local cache (matching
+# packaging/debian/build-deb-container.sh) so .tflite weights are copied when
+# absent from git and stray local .onnx files never leak into the orig tarball.
+if [[ -L "$WORK/models/SHA256SUMS" ]]; then
+  echo "refusing symlink models/SHA256SUMS" >&2
+  exit 1
+fi
+if [[ -f "$WORK/models/SHA256SUMS" ]]; then
+  while read -r _ model || [[ -n "$model" ]]; do
+    [[ -n "$model" ]] || continue
+    if [[ ! "$model" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]]; then
+      echo "invalid model path in models/SHA256SUMS" >&2
+      exit 1
+    fi
+    if [[ ! -e "$WORK/models/$model" && ! -L "$WORK/models/$model" && -f "$REPO/models/$model" && ! -L "$REPO/models/$model" ]]; then
+      install -m 0644 -- "$REPO/models/$model" "$WORK/models/$model"
+    fi
+  done < "$WORK/models/SHA256SUMS"
+fi
 
 echo "==> building PPA source in $BASE (SERIES=$SERIES, PPAREV=$PPAREV, SOURCE_DATE_EPOCH=$SDE)"
 "$ENGINE" run --rm \

@@ -44,40 +44,8 @@
         # in lockstep with Cargo.toml when the floor moves.
         rustToolchain = pkgs.rust-bin.stable."1.88.0".default;
 
-        # irlume needs onnxruntime >= 1.24 (the api-24 ABI). nixpkgs ships an
-        # older build, so we pin irlume's build without telemetry (the same
-        # archive the RPM and .deb bundle).
-        # `ort` uses load-dynamic, so this is only needed to RUN, not to build.
-        ortVersion = "1.32.0";
-        onnxruntime-bin = pkgs.stdenv.mkDerivation {
-          pname = "onnxruntime-linux-x64";
-          version = ortVersion;
-          src = pkgs.fetchurl {
-            url = "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ortVersion}-linux-x64/onnxruntime-linux-x64-${ortVersion}.tgz";
-            hash = "sha256-ROrPC8VjbRVooLFY2eDggH78Vi31yszYf6mRK9n9C3M=";
-          };
-          # A prebuilt binary: unpack it, expose the shared library and its
-          # notices, and gate the installed library after autoPatchelfHook.
-          nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.binutils pkgs.gawk ];
-          buildInputs = [ pkgs.stdenv.cc.cc.lib ];  # libstdc++ the .so needs
-          installPhase = ''
-            runHook preInstall
-            mkdir -p $out/lib $out/share/onnxruntime
-            # The providers bridge is left out on purpose: nothing in irlume loads it.
-            cp -a lib/libonnxruntime.so* $out/lib/
-            cp LICENSE ThirdPartyNotices.txt PROVENANCE $out/share/onnxruntime/
-            runHook postInstall
-          '';
-          doInstallCheck = true;
-          installCheckPhase = ''
-            runHook preInstallCheck
-            mkdir -p gate/ort-runtime-symbols
-            cp ${./scripts/check-ort-runtime.sh} gate/check-ort-runtime.sh
-            cp ${./scripts/ort-runtime-symbols}/* gate/ort-runtime-symbols/
-            bash gate/check-ort-runtime.sh "$out/lib/libonnxruntime.so.${ortVersion}"
-            runHook postInstallCheck
-          '';
-        };
+        # Pinned ONNX Runtime build, shared with nix/module.nix via nix/onnxruntime.nix.
+        onnxruntime-bin = pkgs.callPackage ./nix/onnxruntime.nix { };
       in {
         # `nix build` / `nix run .#irlume`: build irlume from source. The model
         # weights are fetched by hash inside nix/package.nix (from the models-v2
@@ -90,8 +58,7 @@
         # caveat verified on a real host first.
         packages.irlume-kcm = pkgs.callPackage ./nix/package-kcm.nix { src = self; };
         # Exposed so CI can realize this fixed-output fetch and catch a stale
-        # hash; nix/module.nix carries the same URL+hash pair (keep them in
-        # step when bumping ortVersion).
+        # hash; nix/module.nix calls the same nix/onnxruntime.nix derivation.
         packages.onnxruntime-bin = onnxruntime-bin;
 
         # `nix flake check` runs these. The module's per-greeter PAM control
@@ -707,6 +674,11 @@
           # A jump inside an include expansion refuses the whole wiring.
           assert !(placement.computePlacement { profile = "login"; others = includeJumpPair; innerOf = sitePolicyJump; }).ok;
           assert sys.config.systemd.services.irlumed.environment.IRLUME_SOCKET == "/run/irlume.sock";
+          # Start within multi-user.target (no boot-time ordering cycle) and
+          # inherit the listening socket from irlumed.socket on service restarts.
+          assert lib.elem "multi-user.target" sys.config.systemd.services.irlumed.wantedBy;
+          assert !(lib.elem "multi-user.target" sys.config.systemd.services.irlumed.after);
+          assert (sys.config.systemd.services.irlumed.serviceConfig.Sockets or null) == "irlumed.socket";
           # These shipped PAD cues default to /etc/irlume in the daemon.
           # A NixOS service must resolve them from its selected package too.
           assert (sys.config.systemd.services.irlumed.environment.IRLUME_VIT_PAD_MODEL or null)

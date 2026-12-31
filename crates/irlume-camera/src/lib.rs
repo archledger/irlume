@@ -143,6 +143,24 @@ pub fn connected_pairs() -> ConnectedPairs {
     backend::connected_pairs()
 }
 
+/// Current monotonic sequence counter for published camera inventory updates.
+///
+/// Read before inspecting [`connected_pairs`] and pass to
+/// [`wait_for_inventory_change`] so background consumers can park on a
+/// `Condvar` without missing a publication that races their inspection.
+#[must_use]
+pub fn inventory_change_seq() -> u64 {
+    backend::inventory_change_seq()
+}
+
+/// Park until the camera supervisor publishes an inventory or role update newer
+/// than `seen_seq`, or until `timeout` elapses (`None` waits indefinitely).
+/// Returns the latest observed sequence counter.
+#[must_use]
+pub fn wait_for_inventory_change(seen_seq: u64, timeout: Option<std::time::Duration>) -> u64 {
+    backend::wait_for_inventory_change(seen_seq, timeout)
+}
+
 /// Resolve ordered split authorizations supplied by the daemon against one
 /// complete Current frozen inventory publication, under one inventory lock.
 /// Ordinary devices claim their pairs first; the first resolvable overlapping

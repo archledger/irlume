@@ -2016,6 +2016,7 @@ pub fn phase4_shadow_telemetry_enabled() -> bool {
 /// ASCII case-insensitive). Read through [`crate::client::secure_env`] so
 /// setuid/PAM callers cannot spoof policy, and unset, empty, unrecognized, or
 /// non-UTF-8 values fail closed to `false`.
+#[cfg(feature = "ablation-research")]
 #[must_use]
 pub fn tier2_challenge_enabled() -> bool {
     crate::client::secure_env("IRLUME_PHASE5_TIER2")
@@ -4674,6 +4675,7 @@ mod split_conf_tests {
         }
     }
 
+    #[cfg(feature = "ablation-research")]
     #[test]
     fn tier2_challenge_opt_in_valve_defaults_off_and_enables_only_on_truthy() {
         let _g = crate::testenv::lock();

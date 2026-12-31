@@ -7,8 +7,8 @@ use irlume_common::live_camera::{
     CameraInventoryReason, CameraInventorySnapshot, CameraInventoryState,
 };
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::connected::{ConnectedPairs, ResolvedConnectedPairs};
 #[cfg(test)]
@@ -77,6 +77,8 @@ trait CameraBackend: Send + Sync + 'static {
 pub(crate) struct CameraSupervisor {
     backend: Arc<dyn CameraBackend>,
     inventory: Arc<Mutex<CameraInventory>>,
+    change_seq: Mutex<u64>,
+    inventory_changed: Condvar,
     leases: Arc<LeaseAuthority>,
 }
 
@@ -89,7 +91,57 @@ impl CameraSupervisor {
         Self {
             backend,
             inventory: Arc::new(Mutex::new(CameraInventory::new())),
+            change_seq: Mutex::new(0),
+            inventory_changed: Condvar::new(),
             leases: Arc::new(LeaseAuthority::default()),
+        }
+    }
+
+    fn notify_inventory_changed(&self) {
+        let mut seq = self.change_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.inventory_changed.notify_all();
+    }
+
+    fn inventory_change_seq(&self) -> u64 {
+        *self.change_seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_for_inventory_change(&self, seen_seq: u64, timeout: Option<Duration>) -> u64 {
+        let mut seq = self.change_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if *seq != seen_seq {
+            return *seq;
+        }
+        match timeout {
+            None => {
+                while *seq == seen_seq {
+                    seq = self
+                        .inventory_changed
+                        .wait(seq)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                *seq
+            }
+            Some(limit) => {
+                let deadline = Instant::now() + limit;
+                while *seq == seen_seq {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, result) = self
+                        .inventory_changed
+                        .wait_timeout(seq, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    seq = next;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+                *seq
+            }
         }
     }
 
@@ -133,6 +185,7 @@ impl CameraSupervisor {
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
             .mark_unavailable(reason);
+        self.notify_inventory_changed();
         Ok(())
     }
 
@@ -164,6 +217,8 @@ impl CameraSupervisor {
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?;
         inventory.retire_unavailable(reason);
+        drop(inventory);
+        self.notify_inventory_changed();
         Ok(())
     }
 
@@ -172,10 +227,13 @@ impl CameraSupervisor {
         &self,
         observations: Vec<CameraObservation>,
     ) -> Result<Vec<CameraInventoryEvent>, CameraInventoryError> {
-        self.inventory
+        let events = self
+            .inventory
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
-            .reconcile(observations)
+            .reconcile(observations)?;
+        self.notify_inventory_changed();
+        Ok(events)
     }
 
     pub(crate) fn reconcile_inventory_guarded<F>(
@@ -186,10 +244,15 @@ impl CameraSupervisor {
     where
         F: FnMut() -> bool,
     {
-        self.inventory
+        let (events, committed) = self
+            .inventory
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
-            .reconcile_guarded(observations, quiet)
+            .reconcile_guarded(observations, quiet)?;
+        if committed {
+            self.notify_inventory_changed();
+        }
+        Ok((events, committed))
     }
 
     pub(crate) fn invalidate_inventory(&self) -> Result<(), CameraInventoryError> {
@@ -197,6 +260,7 @@ impl CameraSupervisor {
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
             .invalidate_all();
+        self.notify_inventory_changed();
         Ok(())
     }
 
@@ -208,6 +272,7 @@ impl CameraSupervisor {
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
             .invalidate_topologies(topologies);
+        self.notify_inventory_changed();
         Ok(())
     }
 
@@ -215,11 +280,13 @@ impl CameraSupervisor {
         &self,
         topologies: &std::collections::BTreeSet<String>,
     ) -> Result<Vec<CameraInventoryEvent>, CameraInventoryError> {
-        Ok(self
+        let events = self
             .inventory
             .lock()
             .map_err(|_| CameraInventoryError::Poisoned)?
-            .retire_topologies(topologies))
+            .retire_topologies(topologies);
+        self.notify_inventory_changed();
+        Ok(events)
     }
 
     #[cfg(test)]
@@ -420,6 +487,8 @@ impl CameraSupervisor {
         }
         if let Ok(mut inventory) = self.inventory.lock() {
             inventory.record_roles(before, classified);
+            drop(inventory);
+            self.notify_inventory_changed();
         }
     }
 
@@ -675,6 +744,28 @@ pub(crate) fn connected_pairs() -> ConnectedPairs {
         return supervisor.connected_pairs();
     }
     connected_pairs_from_slot(&DEFAULT_CAMERA_SUPERVISOR)
+}
+
+pub(crate) fn inventory_change_seq() -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(supervisor) = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()) {
+        return supervisor.inventory_change_seq();
+    }
+    DEFAULT_CAMERA_SUPERVISOR
+        .get()
+        .map_or(0, |supervisor| supervisor.inventory_change_seq())
+}
+
+pub(crate) fn wait_for_inventory_change(seen_seq: u64, timeout: Option<Duration>) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(supervisor) = TEST_SUPERVISOR.with(|slot| slot.borrow().clone()) {
+        return supervisor.wait_for_inventory_change(seen_seq, timeout);
+    }
+    if let Some(supervisor) = DEFAULT_CAMERA_SUPERVISOR.get() {
+        return supervisor.wait_for_inventory_change(seen_seq, timeout);
+    }
+    std::thread::sleep(timeout.unwrap_or(Duration::from_secs(2)));
+    seen_seq
 }
 
 fn connected_pairs_with_split_from_slot(
@@ -3617,5 +3708,33 @@ pub(crate) mod tests {
             .join()
             .expect("split-trust inheritance thread completed cleanly");
         }
+    }
+
+    #[test]
+    fn wait_for_inventory_change_parks_until_reconcile_and_handles_stale_seq() {
+        let supervisor = Arc::new(CameraSupervisor::new(UvcV4l2Backend::default()));
+        let initial = supervisor.inventory_change_seq();
+
+        // Timeout with no update returns unchanged sequence.
+        let still = supervisor.wait_for_inventory_change(initial, Some(Duration::from_millis(20)));
+        assert_eq!(still, initial);
+
+        // Indefinite wait wakes promptly when an inventory publication arrives.
+        let waiter_sup = Arc::clone(&supervisor);
+        let waiter =
+            std::thread::spawn(move || waiter_sup.wait_for_inventory_change(initial, None));
+        std::thread::sleep(Duration::from_millis(30));
+        supervisor.reconcile_inventory(Vec::new()).unwrap();
+        let next = waiter.join().expect("waiter thread completes");
+        assert_ne!(
+            next, initial,
+            "reconcile_inventory must advance change_seq and wake parked waiters"
+        );
+
+        // A stale sequence returns immediately without waiting for the timeout.
+        let start = Instant::now();
+        let immediate = supervisor.wait_for_inventory_change(initial, Some(Duration::from_secs(5)));
+        assert_eq!(immediate, next);
+        assert!(start.elapsed() < Duration::from_millis(200));
     }
 }

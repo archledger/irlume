@@ -17,6 +17,7 @@ mod account_selection;
 mod camera_diagnostics;
 pub use camera_diagnostics::{camera_diagnostics, camera_diagnostics_with_options};
 mod split_runtime;
+#[cfg(feature = "ablation-research")]
 pub mod tier2_shadow;
 
 /// Current-thread assessment fixtures for downstream tests; absent by default.
@@ -86,7 +87,10 @@ pub use irlume_camera::{capture_blocked, lease};
 /// The camera-free pairing view, whose unclassified cameras the daemon's
 /// background role classification acts on, and the targeted scan it runs on
 /// the camera worker (ADR-0029 §1).
-pub use irlume_camera::{classify_endpoints, connected_pairs, ConnectedPairs};
+pub use irlume_camera::{
+    classify_endpoints, connected_pairs, inventory_change_seq, wait_for_inventory_change,
+    ConnectedPairs,
+};
 /// IR-emitter auto-setup (integrated linux-enable-ir-emitter), re-exported for
 /// the daemon. See [`irlume_camera::setup_ir_emitter`].
 pub use irlume_camera::{
@@ -1709,9 +1713,14 @@ fn format_phase2_telemetry_log(telemetry: &Phase2ShadowTelemetry) -> String {
         ),
         None => "n/a".into(),
     };
-    format!(
+    let mut line = format!(
         "phase2(shadow): rad=[{rad}] phot=[{phot}] xspec=[{xspec}] bulk_px={bulk} relief=[{relief}] fc=[{fc}]"
-    )
+    );
+    if let Some(verdict) = telemetry.tightened_emitter_off_verdict {
+        use std::fmt::Write as _;
+        let _ = write!(line, " eoff={}", verdict.log_tag());
+    }
+    line
 }
 
 fn fmt_phase3_f64(val: f64) -> String {
@@ -12827,19 +12836,20 @@ impl Engine {
             ir_raw_frame_snapshot: ir_stats.raw_frame_snapshot.as_ref(),
             flat_cross: effective_fc,
         })?;
-        let tightened_emitter_off_verdict = if irlume_common::config::phase4_guards_enabled() {
-            Some(
-                irlume_vision::swap_guards::evaluate_tightened_emitter_off_guard(
-                    &rad,
-                    &ir_face.bbox,
-                    None,
-                    None,
+        let tightened_emitter_off_verdict =
+            if self.phase4_shadow_eligible() && irlume_common::config::phase4_guards_enabled() {
+                Some(
+                    irlume_vision::swap_guards::evaluate_tightened_emitter_off_guard(
+                        &rad,
+                        &ir_face.bbox,
+                        None,
+                        None,
+                    )
+                    .verdict,
                 )
-                .verdict,
-            )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         if let Some(reason) = rad.quality.abstain_reason {
             irlume_common::dlog!(
                 "phase2-phot: rad-abstain={reason:?} sat={:.3} eta={:.3} snr={:.2}",
@@ -30149,6 +30159,26 @@ mod engine_tests {
             );
         }
 
+        // Unset tightened_emitter_off_verdict adds zero bytes; longest tag
+        // ("glass_ref") on a fully populated line stays under the 384-byte cap.
+        let mut without_eoff = tel.clone();
+        without_eoff.tightened_emitter_off_verdict = None;
+        let without_eoff_line = format_phase2_telemetry_log(&without_eoff);
+        assert!(
+            !without_eoff_line.contains("eoff="),
+            "unset tightened_emitter_off_verdict must add zero bytes to log: {without_eoff_line}"
+        );
+        let mut with_eoff = tel.clone();
+        with_eoff.tightened_emitter_off_verdict =
+            Some(irlume_vision::swap_guards::EmitterOffVerdict::DetectedGlassReflectionSpoof);
+        let eoff_line = format_phase2_telemetry_log(&with_eoff);
+        assert!(eoff_line.ends_with(" eoff=glass_ref"), "{eoff_line}");
+        assert!(
+            eoff_line.len() < 384,
+            "line with longest eoff tag too long: {}",
+            eoff_line.len()
+        );
+
         // InsufficientMatches debug name must never leak "match" into logs.
         let mut insuf = tel.clone();
         if let Some(ref mut rel) = insuf.stereo_relief {
@@ -30692,6 +30722,17 @@ mod engine_tests {
             height: h,
         };
         let live_stats = make_stats(live_lit, live_dark.clone(), Some(255));
+        struct RestoreShadow(Option<std::ffi::OsString>);
+        impl Drop for RestoreShadow {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", v),
+                    None => std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY"),
+                }
+            }
+        }
+        let _restore_shadow = RestoreShadow(std::env::var_os("IRLUME_PHASE4_SHADOW_TELEMETRY"));
+        std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
         let live_out = s
             .engine
             .evaluate_track22_ir_native_photometry(
@@ -30708,6 +30749,59 @@ mod engine_tests {
             "genuine 3D face must never be flagged as flat spoof: {:?}",
             live_out.photometry
         );
+        assert_eq!(
+            live_out.tightened_emitter_off_verdict, None,
+            "hot-path Track 2.2 must skip tightened emitter-off guard when Phase 4 shadow telemetry is off"
+        );
+        {
+            std::env::set_var("IRLUME_PHASE4_SHADOW_TELEMETRY", "1");
+            let shadow_out = s
+                .engine
+                .evaluate_track22_ir_native_photometry(
+                    &live_view,
+                    &scene.det,
+                    &live_stats,
+                    irlume_camera::sensor_mount::SensorRotation::Deg0,
+                    None,
+                    Some(&scene.mesh_lm),
+                )
+                .expect("shadow-eligible Track 2.2 evaluates tightened emitter-off guard");
+            let verdict = shadow_out
+                .tightened_emitter_off_verdict
+                .expect("shadow-eligible Track 2.2 must compute tightened emitter-off verdict");
+            let mut shadow_tel = Phase2ShadowTelemetry {
+                radiometry: Some(shadow_out.radiometry),
+                photometry: shadow_out
+                    .photometry
+                    .as_ref()
+                    .map(Phase2PhotometrySummary::from),
+                cross_spectral: None,
+                stereo_bulk_disparity_px: None,
+                stereo_relief: None,
+                flat_cross: shadow_out.flat_cross,
+                tightened_emitter_off_verdict: Some(verdict),
+            };
+            let line = format_phase2_telemetry_log(&shadow_tel);
+            assert!(
+                line.contains(&format!(" eoff={}", verdict.log_tag())),
+                "phase2 shadow log must include tightened emitter-off verdict tag: {line}"
+            );
+            assert!(
+                line.len() < 384,
+                "phase2 shadow log with eoff exceeded 384 bytes: {}",
+                line.len()
+            );
+            shadow_tel.tightened_emitter_off_verdict =
+                Some(irlume_vision::swap_guards::EmitterOffVerdict::DetectedGlassReflectionSpoof);
+            let glass_line = format_phase2_telemetry_log(&shadow_tel);
+            assert!(glass_line.contains(" eoff=glass_ref"), "{glass_line}");
+            assert!(
+                glass_line.len() < 384,
+                "phase2 shadow log with glass_ref exceeded 384 bytes: {}",
+                glass_line.len()
+            );
+            std::env::remove_var("IRLUME_PHASE4_SHADOW_TELEMETRY");
+        }
         let live_phot = live_out
             .photometry
             .as_ref()

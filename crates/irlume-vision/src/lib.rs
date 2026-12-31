@@ -30,12 +30,14 @@ pub mod pnp;
 pub mod quality;
 pub mod radiometry;
 pub mod relight;
+#[cfg(feature = "ablation-research")]
 pub mod sensor_forensics;
 pub(crate) mod stats;
 pub mod stereo;
 pub mod swap_guards;
 #[cfg(feature = "tflite")]
 pub mod tflite;
+#[cfg(feature = "ablation-research")]
 pub mod tier2_photometry;
 #[cfg(any(feature = "onnx", feature = "tflite"))]
 pub(crate) mod trusted_lib;

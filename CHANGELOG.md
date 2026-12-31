@@ -134,6 +134,30 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden liveness NaN/Inf fail-closed predicates, root-to-user helper
+  privilege isolation, daemon idle power and resume hooks, and backend feature
+  gating: rewrite `LivenessGate::evaluate_rgb_only` failure checks as positive
+  pass predicates and guard non-finite metrics across calibrated, RGB-only,
+  and IR-only paths; consolidate `harden_process` (`prctl(PR_SET_DUMPABLE, 0)`
+  before `setrlimit(RLIMIT_CORE, 0)`), thread-safe `getpwnam_r` lookup,
+  `enter_user`, capability clearing, and saved-ID/group verification into
+  `irlume_common::helper_priv` and harden `irlume-gkr-unlock` before reading
+  stdin; fix `irlume-common` background `Reaper` `Err(ECHILD)` spinning and
+  permit leaks, expose `irlume_common::process::enqueue_reap`, and remove the
+  duplicate reaper thread in `irlume-fingerprint`; keep `LogindMonitor`
+  `PrepareForSleep(false)` resume hooks active under `ignore_lid_state=1`
+  while applying `ignore_lid_state` in `observe()`; normalize bare relative
+  filenames in `write_atomic_reporting_if` and `remove_durable`; gate
+  `evaluate_tightened_emitter_off_guard` behind Phase 4 shadow eligibility and
+  append `eoff=<tag>` to `format_phase2_telemetry_log` only when present;
+  replace ~13.8 Hz idle timer polling in `PenaltyBox`, `LogindMonitor`, and
+  `RoleClassifier` (via `CameraSupervisor` inventory-change `Condvar` waits
+  preserving `SCAN_HELD` run spacing) with event-driven parking; and gate
+  deferred research ablation modules behind default-off `ablation-research`
+  and `pacman_shipped*` behind default-off `pacman-mtree` (enabled only in
+  `irlume-cli`), removing `flate2`/`miniz_oxide`/`crc32fast` from `irlume-pam`
+  and `irlume-daemon`.
+
 - Harden daemon capture accounting, reply barriers, bounded fingerprint helper
   supervision, vision normalization, logging, and Arch packaging hooks: keep
   stale startup camera qualifications (`ContextChanged`) on the conservative

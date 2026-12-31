@@ -14,6 +14,12 @@ repository.workspace = true
 default = []
 litert-backend = ["irlume-vision/litert-backend"]
 ir-only-evaluation = ["dep:libc", "irlume-camera/capture-timing", "irlume-core/ir-only-evaluation"]
+# Deferred Phase 4/5 ablation research modules and examples (ADR-0052/0053).
+ablation-research = [
+    "irlume-common/ablation-research",
+    "irlume-core/ablation-research",
+    "irlume-vision/ablation-research",
+]
 # Downstream tests only. This fixture supplies assessments, never admission.
 test-support = []
 
@@ -24,6 +30,14 @@ required-features = ["ir-only-evaluation"]
 [[example]]
 name = "ir_request_evaluation"
 required-features = ["ir-only-evaluation"]
+
+[[example]]
+name = "phase4_ablation"
+required-features = ["ablation-research"]
+
+[[example]]
+name = "phase5_ablation"
+required-features = ["ablation-research"]
 
 [dependencies]
 libc = { workspace = true, optional = true }

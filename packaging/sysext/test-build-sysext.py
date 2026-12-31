@@ -73,6 +73,10 @@ class BuildSysextTests(unittest.TestCase):
         stub.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
+            "if [ -n \"${SOURCE_DATE_EPOCH+x}\" ]; then\n"
+            "  printf 'ERROR: SOURCE_DATE_EPOCH leaked into mksquashfs env (%s)\\n' \"$SOURCE_DATE_EPOCH\" >&2\n"
+            "  exit 91\n"
+            "fi\n"
             "printf '%s\\n' \"$*\" > \"$TOOL_LOG\"\n"
             "src=\"$1\"; img=\"$2\"\n"
             "[ ! -e \"$src/etc\" ] && [ ! -e \"$src/var\" ]\n"
@@ -237,21 +241,171 @@ class BuildSysextTests(unittest.TestCase):
                         self.assertIn("must not override host OS identity", res.stderr)
                         self.assertFalse(out_dir.exists())
 
-    def test_os_version_id_rejected_when_os_id_is_any(self):
+    def test_os_version_id_and_sysext_level_rules(self):
         with tempfile.TemporaryDirectory(prefix="irlume-sysext-test-") as tmp:
             base = Path(tmp)
             staging = make_staging(base)
-            out_dir = base / "out/irlume"
-            res = self.run_builder([
+
+            # 1. --os-version-id with --os-id _any rejected
+            out1 = base / "out/any-ver"
+            res1 = self.run_builder([
                 "--staging-dir", str(staging),
-                "--output", str(out_dir),
+                "--output", str(out1),
                 "--os-id", "_any",
                 "--os-version-id", "44",
                 "--dir-only",
             ])
-            self.assertEqual(res.returncode, 2)
-            self.assertIn("--os-version-id cannot be combined with --os-id _any", res.stderr)
-            self.assertFalse(out_dir.exists())
+            self.assertEqual(res1.returncode, 2)
+            self.assertIn("--os-version-id cannot be combined with --os-id _any", res1.stderr)
+            self.assertFalse(out1.exists())
+
+            # 2. --sysext-level with --os-id _any rejected
+            out2 = base / "out/any-level"
+            res2 = self.run_builder([
+                "--staging-dir", str(staging),
+                "--output", str(out2),
+                "--os-id", "_any",
+                "--sysext-level", "3",
+                "--dir-only",
+            ])
+            self.assertEqual(res2.returncode, 2)
+            self.assertIn("--sysext-level cannot be combined with --os-id _any", res2.stderr)
+            self.assertFalse(out2.exists())
+
+            # 3. Non-_any --os-id without --os-version-id or --sysext-level rejected
+            out3 = base / "out/fedora-bare"
+            res3 = self.run_builder([
+                "--staging-dir", str(staging),
+                "--output", str(out3),
+                "--os-id", "fedora",
+                "--dir-only",
+            ])
+            self.assertEqual(res3.returncode, 2)
+            self.assertIn("requires --os-version-id or --sysext-level", res3.stderr)
+            self.assertFalse(out3.exists())
+
+            # 4. --os-id fedora --os-version-id 44 succeeds
+            out4 = base / "out/irlume-fedora"
+            res4 = self.run_builder([
+                "--staging-dir", str(staging),
+                "--output", str(out4),
+                "--os-id", "fedora",
+                "--os-version-id", "44",
+                "--dir-only",
+            ])
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            kv4 = parse_kv(
+                (out4 / "usr/lib/extension-release.d/extension-release.irlume-fedora").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(kv4["ID"], "fedora")
+            self.assertEqual(kv4["VERSION_ID"], "44")
+            self.assertNotIn("SYSEXT_LEVEL", kv4)
+
+            # 5. --os-id steamos --sysext-level 3 succeeds and emits SYSEXT_LEVEL=3
+            out5 = base / "out/irlume-level"
+            res5 = self.run_builder([
+                "--staging-dir", str(staging),
+                "--output", str(out5),
+                "--os-id", "steamos",
+                "--sysext-level", "3",
+                "--dir-only",
+            ])
+            self.assertEqual(res5.returncode, 0, res5.stderr)
+            kv5 = parse_kv(
+                (out5 / "usr/lib/extension-release.d/extension-release.irlume-level").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(kv5["ID"], "steamos")
+            self.assertEqual(kv5["SYSEXT_LEVEL"], "3")
+            self.assertNotIn("VERSION_ID", kv5)
+
+    def test_checksum_file_colliding_with_output_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="irlume-sysext-collide-") as tmp:
+            base = Path(tmp)
+            staging = make_staging(base)
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            tool_log = base / "tool.log"
+            self.make_stub_mksquashfs(fake_bin, "extension-release.irlume")
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "SOURCE_DATE_EPOCH": "1700000000",
+                "TOOL_LOG": str(tool_log),
+            }
+
+            # 1. Exact identical path
+            out1 = base / "dist1/irlume.raw"
+            res1 = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out1),
+                    "--checksum-file", str(out1),
+                ],
+                env=env,
+            )
+            self.assertEqual(res1.returncode, 2)
+            self.assertIn("resolves to the same path as --output", res1.stderr)
+            self.assertFalse(out1.exists())
+            self.assertFalse(tool_log.exists())
+
+            # 2. Relative / non-normalized alias (./dist2/../dist2/irlume.raw)
+            dist2 = base / "dist2"
+            dist2.mkdir()
+            out2 = dist2 / "irlume.raw"
+            alias2 = f"{base}/./dist2/../dist2/irlume.raw"
+            res2 = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out2),
+                    "--checksum-file", alias2,
+                ],
+                env=env,
+            )
+            self.assertEqual(res2.returncode, 2)
+            self.assertIn("resolves to the same path as --output", res2.stderr)
+            self.assertFalse(out2.exists())
+            self.assertFalse(tool_log.exists())
+
+            # 3. Direct symlinked parent directory
+            dist3 = base / "dist3"
+            dist3.mkdir()
+            link_dist3 = base / "link-dist3"
+            link_dist3.symlink_to(dist3)
+            out3 = dist3 / "irlume.raw"
+            res3 = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out3),
+                    "--checksum-file", str(link_dist3 / "irlume.raw"),
+                ],
+                env=env,
+            )
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("symlink", res3.stderr)
+            self.assertFalse(out3.exists())
+            self.assertFalse(tool_log.exists())
+
+            # 4. Symlinked ancestor directory resolving physically to same file
+            real_parent = base / "real-parent"
+            (real_parent / "sub").mkdir(parents=True)
+            link_parent = base / "link-parent"
+            link_parent.symlink_to(real_parent)
+            out4 = real_parent / "sub/irlume.raw"
+            res4 = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out4),
+                    "--checksum-file", str(link_parent / "sub/irlume.raw"),
+                ],
+                env=env,
+            )
+            self.assertEqual(res4.returncode, 2)
+            self.assertIn("resolves to the same path as --output", res4.stderr)
+            self.assertFalse(out4.exists())
+            self.assertFalse(tool_log.exists())
 
     def test_invalid_os_id_name_and_version_tokens_rejected(self):
         with tempfile.TemporaryDirectory(prefix="irlume-sysext-test-") as tmp:
@@ -265,6 +419,7 @@ class BuildSysextTests(unittest.TestCase):
                 ["--name", "bad/name"],
                 ["--version", "0.22.0;rm"],
                 ["--os-id", "fedora", "--os-version-id", "44 bad"],
+                ["--os-id", "steamos", "--sysext-level", "3 bad"],
                 ["--format", "ext4"],
             ):
                 with self.subTest(bad_args=bad_args):
@@ -408,6 +563,10 @@ class BuildSysextTests(unittest.TestCase):
                         stub.write_text(
                             "#!/bin/sh\n"
                             "set -eu\n"
+                            "if [ -n \"${SOURCE_DATE_EPOCH+x}\" ]; then\n"
+                            "  printf 'ERROR: SOURCE_DATE_EPOCH leaked into mkfs.erofs env (%s)\\n' \"$SOURCE_DATE_EPOCH\" >&2\n"
+                            "  exit 91\n"
+                            "fi\n"
                             "printf '%s\\n' \"$*\" > \"$TOOL_LOG\"\n"
                             "eval \"img=\\${$(($# - 1))}; src=\\${$#}\"\n"
                             "[ ! -e \"$src/etc\" ] && [ ! -e \"$src/var\" ]\n"

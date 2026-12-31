@@ -2685,6 +2685,7 @@ want_rc 1
 want_err 'via a bootc base image.'
 want_err 'irlume is baked into the bootc base image'
 want_err 'sudo bootc upgrade'
+want_err 'packaging/bootc/README.md'
 [ ! -e "$copr_dest" ] || fail "$label: wrote Copr repo despite baked bootc refusal"
 if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: ran rpm-ostree install on baked bootc image"; fi
 want_block
@@ -2773,7 +2774,7 @@ VERSION_ID=3.6' lists good
   want_err 'SteamOS detected'
   want_err 'updates wipe /usr'
   want_err 'systemd-sysext'
-  want_err 'docs/user/IMMUTABLE.md'
+  want_err 'packaging/README.md'
   if grep -qE '^(pacman|yay|paru) ' "$work/log"; then fail "$label (IRLUME_RELEASE_PKG=$steamos_release_pkg): invoked Arch package tool on SteamOS"; fi
   want_block
   want_no_download
@@ -2806,7 +2807,7 @@ ID_LIKE=\"opensuse suse\"" lists good
   want_err 'openSUSE MicroOS / Aeon / Kalpa detected'
   want_err 'No hosted openSUSE RPM repository exists'
   want_err 'transactional-update'
-  want_err 'docs/user/IMMUTABLE.md'
+  want_err 'docs/user/PLATFORMS.md'
   if grep -qE '^(dnf|zypper|rpm-ostree|curl) ' "$work/log"; then fail "$label: invoked dnf/zypper/curl on $suse_id"; fi
   want_block
   want_no_download
@@ -2826,7 +2827,7 @@ want_rc 1
 want_err 'Vanilla OS detected'
 want_err 'abroot'
 want_err 'systemd-sysext'
-want_err 'docs/user/IMMUTABLE.md'
+want_err 'packaging/README.md'
 if grep -qE '^(apt-get|add-apt-repository|curl) ' "$work/log"; then fail "$label: invoked apt-get on Vanilla OS"; fi
 want_block
 want_no_download
@@ -2846,7 +2847,7 @@ ID_LIKE=debian' lists good
   want_rc 1
   want_err 'Read-only /usr detected'
   want_err 'systemd-sysext'
-  want_err 'docs/user/IMMUTABLE.md'
+  want_err 'packaging/README.md'
   if grep -qE '^(apt-get|dnf|pacman|curl) ' "$work/log"; then fail "$label: invoked mutable package manager on read-only /usr"; fi
   want_block
   want_no_download

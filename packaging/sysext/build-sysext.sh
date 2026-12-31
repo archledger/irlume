@@ -22,8 +22,10 @@ Options:
   --name NAME             Extension name for extension-release.<NAME> (defaults
                           to output basename without .raw; when set, output stem
                           must equal NAME or start with NAME_).
-  --os-id ID              Target os-release ID (default: _any).
+  --os-id ID              Target os-release ID (default: _any). Non-_any IDs
+                          require --os-version-id or --sysext-level.
   --os-version-id VER     Target host os-release VERSION_ID (only when --os-id != _any).
+  --sysext-level LEVEL    Target host SYSEXT_LEVEL (only when --os-id != _any).
   --version VER           Extension IMAGE_VERSION metadata (optional, e.g. 0.22.0).
   --format squashfs|erofs Image filesystem format (default: squashfs).
   --dir-only              Write validated extension tree directory instead of .raw.
@@ -154,6 +156,7 @@ main() {
   ext_name=""
   os_id="_any"
   os_version_id=""
+  sysext_level=""
   ext_version=""
   format="squashfs"
   dir_only=0
@@ -185,6 +188,11 @@ main() {
       --os-version-id)
         [ $# -ge 2 ] || usage_die "--os-version-id requires an argument."
         os_version_id="$2"
+        shift 2
+        ;;
+      --sysext-level)
+        [ $# -ge 2 ] || usage_die "--sysext-level requires an argument."
+        sysext_level="$2"
         shift 2
         ;;
       --version)
@@ -228,6 +236,14 @@ main() {
       || usage_die "--os-version-id cannot be combined with --os-id _any (systemd-sysext ignores VERSION_ID when ID=_any)."
     valid_version_token "$os_version_id" || usage_die "invalid --os-version-id '${os_version_id}'."
   fi
+  if [ -n "$sysext_level" ]; then
+    [ "$os_id" != "_any" ] \
+      || usage_die "--sysext-level cannot be combined with --os-id _any (systemd-sysext ignores SYSEXT_LEVEL when ID=_any)."
+    valid_version_token "$sysext_level" || usage_die "invalid --sysext-level '${sysext_level}'."
+  fi
+  if [ "$os_id" != "_any" ] && [ -z "$os_version_id" ] && [ -z "$sysext_level" ]; then
+    usage_die "--os-id '${os_id}' requires --os-version-id or --sysext-level (systemd-sysext(8) requires VERSION_ID or SYSEXT_LEVEL for non-_any targets; or use --os-id _any)."
+  fi
   if [ -n "$ext_version" ]; then
     valid_version_token "$ext_version" || usage_die "invalid --version '${ext_version}'."
   fi
@@ -244,7 +260,7 @@ main() {
   # Reject staging path traversal or symlink root.
   [ -d "$staging_dir" ] && [ ! -L "$staging_dir" ] \
     || die "--staging-dir '${staging_dir}' must be an existing directory (not a symlink)."
-  staging_dir="$(cd -- "$staging_dir" && pwd)"
+  staging_dir="$(cd -- "$staging_dir" && pwd -P)"
 
   [ -d "${staging_dir}/usr" ] && [ ! -L "${staging_dir}/usr" ] \
     || die "--staging-dir '${staging_dir}' must contain a real usr/ directory."
@@ -289,7 +305,7 @@ main() {
     die "output parent directory '${out_dir}' is a symlink; refusing."
   fi
   mkdir -p -- "$out_dir"
-  out_dir="$(cd -- "$out_dir" && pwd)"
+  out_dir="$(cd -- "$out_dir" && pwd -P)"
   output="${out_dir}/${out_base}"
 
   if [ "$dir_only" -eq 0 ]; then
@@ -308,10 +324,13 @@ main() {
       die "checksum parent directory '${cs_dir}' is a symlink; refusing."
     fi
     mkdir -p -- "$cs_dir"
-    cs_dir="$(cd -- "$cs_dir" && pwd)"
+    cs_dir="$(cd -- "$cs_dir" && pwd -P)"
     checksum_file="${cs_dir}/${cs_base}"
     if [ -L "$checksum_file" ] || [ -d "$checksum_file" ]; then
       die "checksum path '${checksum_file}' is a symlink or directory; refusing."
+    fi
+    if [ "$checksum_file" = "$output" ]; then
+      usage_die "--checksum-file '${checksum_file}' resolves to the same path as --output '${output}'; refusing to overwrite the image."
     fi
   fi
 
@@ -428,6 +447,9 @@ main() {
     if [ -n "$os_version_id" ]; then
       printf 'VERSION_ID=%s\n' "$os_version_id"
     fi
+    if [ -n "$sysext_level" ]; then
+      printf 'SYSEXT_LEVEL=%s\n' "$sysext_level"
+    fi
     printf 'ARCHITECTURE=x86-64\n'
     printf 'EXTENSION_RELOAD_MANAGER=1\n'
     printf 'SYSEXT_SCOPE=system\n'
@@ -451,14 +473,16 @@ main() {
     squashfs)
       command -v mksquashfs >/dev/null 2>&1 \
         || die "mksquashfs is required for --format squashfs (install squashfs-tools, or use --dir-only)."
-      mksquashfs "$build_root" "$tmp_img" \
+      # Unset SOURCE_DATE_EPOCH in the child env because squashfs-tools 4.6.1+
+      # errors when SOURCE_DATE_EPOCH is set alongside explicit -mkfs-time/-all-time.
+      env -u SOURCE_DATE_EPOCH mksquashfs "$build_root" "$tmp_img" \
         -noappend -all-root -no-xattrs -comp zstd \
         -mkfs-time "$epoch" -all-time "$epoch" -processors 1 >/dev/null
       ;;
     erofs)
       command -v mkfs.erofs >/dev/null 2>&1 \
         || die "mkfs.erofs is required for --format erofs (install erofs-utils, or use --dir-only)."
-      mkfs.erofs -T "$epoch" --all-time --force-uid=0 --force-gid=0 \
+      env -u SOURCE_DATE_EPOCH mkfs.erofs -T "$epoch" --all-time --force-uid=0 --force-gid=0 \
         -U 00000000-0000-0000-0000-000000000000 "$tmp_img" "$build_root" >/dev/null
       ;;
   esac

@@ -249,18 +249,13 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
     {
         let booted_entries = deployment_all_irlume_entries(booted);
         let pending_entries = deployment_all_irlume_entries(pending_obj);
-        let irlume_changed = if booted_entries != pending_entries {
-            true
-        } else if !booted_entries.is_empty() {
-            let booted_sum = json_nonempty_str(booted, "checksum");
-            let pending_sum = json_nonempty_str(pending_obj, "checksum");
-            match (booted_sum, pending_sum) {
-                (Some(a), Some(b)) => a != b,
-                _ => true,
-            }
-        } else {
-            false
-        };
+        // Only attribute a pending reboot to irlume when the staged deployment
+        // adds, removes, or changes a recorded irlume entry (such as a local
+        // RPM NEVRA). `rpm-ostree status --json` does not include per-package
+        // NEVRAs for repo-layered packages, so a differing whole-deployment
+        // `checksum` alone cannot distinguish an irlume upgrade from an
+        // unrelated OS or package update.
+        let irlume_changed = booted_entries != pending_entries;
         let base_image_changed = if container_image.is_some() {
             let pending_img = deployment_container_image(pending_obj);
             let img_changed = pending_img.is_some() && pending_img != container_image.as_deref();
@@ -1117,14 +1112,41 @@ mod tests {
         assert!(parsed.pending_reboot_for_irlume);
         assert!(parsed.layered_irlume_packages.is_empty());
 
-        // 2. Staged deployment upgrading layered irlume (same requested-packages, new checksum).
-        let staged_upgrade = r#"{
+        // 2a. Staged deployment upgrading a local layered irlume RPM (NEVRA changed).
+        let staged_local_upgrade = r#"{
             "deployments": [
                 {
                     "booted": false,
                     "staged": true,
                     "checksum": "new222",
-                    "requested-packages": ["irlume"]
+                    "requested-local-packages": ["irlume-0.22.0-1.fc44.x86_64"]
+                },
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "old111",
+                    "requested-local-packages": ["irlume-0.21.0-1.fc44.x86_64"]
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(staged_local_upgrade).unwrap();
+        assert!(parsed.staged_deployment_present);
+        assert!(parsed.pending_reboot_for_irlume);
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume-0.21.0-1.fc44.x86_64".to_owned()]
+        );
+
+        // 2b. Unrelated staged OS or package update while irlume is already
+        // layered (identical irlume entries, different whole-deployment
+        // checksum) must NOT emit a false irlume-specific reboot warning.
+        let unrelated_with_layered_irlume = r#"{
+            "deployments": [
+                {
+                    "booted": false,
+                    "staged": true,
+                    "checksum": "new223",
+                    "requested-packages": ["irlume", "vim"]
                 },
                 {
                     "booted": true,
@@ -1134,9 +1156,9 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed = parse_rpm_ostree_status_json(staged_upgrade).unwrap();
+        let parsed = parse_rpm_ostree_status_json(unrelated_with_layered_irlume).unwrap();
         assert!(parsed.staged_deployment_present);
-        assert!(parsed.pending_reboot_for_irlume);
+        assert!(!parsed.pending_reboot_for_irlume);
         assert_eq!(parsed.layered_irlume_packages, vec!["irlume".to_owned()]);
 
         // 3. Staged deployment removing irlume.

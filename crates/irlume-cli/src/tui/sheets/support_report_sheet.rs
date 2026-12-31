@@ -99,12 +99,14 @@ impl SupportReportSheet {
                 let notice = outcome.notice.clone();
                 let warning = outcome.durability_warning.clone();
                 self.state = SupportReportState::Ready(outcome);
+                self.feedback = None;
                 self.rx = None;
                 self.feedback = None;
                 Some(Ok((notice, warning)))
             }
             Ok(Err(err)) => {
                 self.state = SupportReportState::Failed(err.clone());
+                self.feedback = None;
                 self.rx = None;
                 self.feedback = None;
                 Some(Err(err))
@@ -112,6 +114,7 @@ impl SupportReportSheet {
             Err(mpsc::TryRecvError::Disconnected) => {
                 let msg = "Support report worker ended unexpectedly.".to_string();
                 self.state = SupportReportState::Failed(msg.clone());
+                self.feedback = None;
                 self.rx = None;
                 self.feedback = None;
                 Some(Err(msg))
@@ -201,8 +204,17 @@ fn preview_lines_from_text_impl(text: &str) -> Vec<String> {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let slice = &text[..end];
     let byte_truncated = end < text.len();
+    let mut slice = &text[..end];
+    // Cut at the last complete newline boundary when byte-truncating so the
+    // preview never breaks mid-line or mid-token (for example `operation_finis`).
+    if byte_truncated {
+        if let Some(nl) = slice.rfind('\n') {
+            slice = &slice[..nl];
+        } else if let Some(ws) = slice.rfind(char::is_whitespace) {
+            slice = &slice[..ws];
+        }
+    }
     let mut lines: Vec<String> = slice
         .lines()
         .take(MAX_PREVIEW_LINES)
@@ -286,6 +298,16 @@ impl App {
             KeyCode::PageDown => {
                 if let Some(sheet) = self.support_report_sheet.as_mut() {
                     sheet.scroll_by(8);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.scroll = sheet.max_scroll.get();
                 }
             }
             KeyCode::Char('y') => {
@@ -454,6 +476,16 @@ impl App {
                 if let Some(warn) = &out.durability_warning {
                     hdr_lines.push(Line::from(Span::styled(
                         format!("⚠ Durability warning: {warn}"),
+                        Style::new().fg(theme.warn),
+                    )));
+                }
+                let preview_truncated = out
+                    .preview_lines
+                    .last()
+                    .is_some_and(|line| line.starts_with("… (preview truncated"));
+                if preview_truncated {
+                    hdr_lines.push(Line::from(Span::styled(
+                        "⚠ Preview truncated; inspect the full file before sharing.",
                         Style::new().fg(theme.warn),
                     )));
                 }

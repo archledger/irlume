@@ -55,13 +55,17 @@ pub(in crate::tui) fn guidance_badge(hint: AuthGuidance) -> (&'static str, &'sta
     }
 }
 
-/// Distinguishes a real daemon verification decision from user cancellation or
-/// an incomplete/transport failure so unreachable daemons or timeouts are never
-/// misreported as `"Not recognized"`.
+/// Distinguishes a real daemon verification decision from policy/method/throttle
+/// stops, user cancellation, or an incomplete/transport failure so policy stops
+/// and unreachable daemons are never misreported as `"Not recognized"`
+/// (`R2-PARITY-021`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum AuthTestVerdict {
     Recognized,
+    /// Genuine face mismatch, no-face, or liveness refusal.
     Refused,
+    /// Policy, method-unavailable, or retry throttle/cooldown stop.
+    PolicyRefused,
     Cancelled,
     Incomplete,
 }
@@ -257,6 +261,11 @@ pub(in crate::tui) fn outcome_from_reply(
             let verdict = match cause {
                 Some(OutcomeCause::Cancelled) => AuthTestVerdict::Cancelled,
                 Some(
+                    OutcomeCause::Policy
+                    | OutcomeCause::MethodNotAvailable
+                    | OutcomeCause::RetryThrottled,
+                ) => AuthTestVerdict::PolicyRefused,
+                Some(
                     OutcomeCause::Configuration
                     | OutcomeCause::DaemonStarting
                     | OutcomeCause::CameraUnavailable
@@ -268,18 +277,21 @@ pub(in crate::tui) fn outcome_from_reply(
                     | OutcomeCause::PrivacyShutter
                     | OutcomeCause::LidClosed
                     | OutcomeCause::NotEnrolledOnThisCamera
-                    | OutcomeCause::MethodNotAvailable,
+                    | OutcomeCause::Other,
                 ) => AuthTestVerdict::Incomplete,
                 Some(
                     OutcomeCause::NoFace
                     | OutcomeCause::LivenessRefused
                     | OutcomeCause::BelowThreshold
-                    | OutcomeCause::Policy
-                    | OutcomeCause::RetryThrottled
-                    | OutcomeCause::Other
                     | OutcomeCause::Unknown,
                 )
-                | None => AuthTestVerdict::Refused,
+                | None => {
+                    if refused_by_policy {
+                        AuthTestVerdict::PolicyRefused
+                    } else {
+                        AuthTestVerdict::Refused
+                    }
+                }
             };
             let reason = if cause.is_some() {
                 attempts::cause_phrase(cause)
@@ -554,6 +566,26 @@ impl App {
                 let (pill, col) = match outcome.verdict {
                     AuthTestVerdict::Recognized => ("● Recognized", theme.ok),
                     AuthTestVerdict::Refused => ("⚠ Not recognized", theme.warn),
+                    AuthTestVerdict::PolicyRefused => {
+                        let lower = outcome.reason.to_ascii_lowercase();
+                        let heading = if lower.contains("retry")
+                            || lower.contains("too many")
+                            || lower.contains("wait")
+                            || lower.contains("cooldown")
+                            || lower.contains("limit")
+                        {
+                            "⚠ Face attempt limited"
+                        } else if lower.contains("not configured")
+                            || lower.contains("not enabled")
+                            || lower.contains("method")
+                            || lower.contains("fingerprint")
+                        {
+                            "⚠ Method unavailable"
+                        } else {
+                            "⚠ Blocked by policy"
+                        };
+                        (heading, theme.warn)
+                    }
                     AuthTestVerdict::Cancelled => ("○ Cancelled", theme.muted),
                     AuthTestVerdict::Incomplete => ("✕ Did not complete", theme.warn),
                 };

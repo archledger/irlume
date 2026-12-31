@@ -244,6 +244,7 @@ impl App {
                 match result {
                     Ok(light) => self.apply_light(light),
                     Err(()) => {
+                        self.daemon_absent_confirmed = false;
                         for source in [
                             Source::Health,
                             Source::Preferences,
@@ -534,6 +535,12 @@ impl App {
                 AuthTestVerdict::Refused => {
                     self.log('!', format!("auth test not recognized: {}", outcome.reason));
                 }
+                AuthTestVerdict::PolicyRefused => {
+                    self.log(
+                        '!',
+                        format!("auth test blocked by policy: {}", outcome.reason),
+                    );
+                }
                 AuthTestVerdict::Cancelled => {
                     self.log('·', "auth test cancelled");
                 }
@@ -638,6 +645,7 @@ impl App {
                             self.clamp_selection_to_filter();
                         }
                         self.enroll_error = None;
+                        self.enroll_query_failure = None;
                         self.profiles_loaded = true;
                         if let Some(parked) = self.resume_new_enroll_on_load.take() {
                             // Parked before any store was observed, the intent
@@ -661,6 +669,22 @@ impl App {
                     ProfilesOutcome::DaemonError(error) => {
                         self.clear_source(Source::Profiles);
                         self.enroll_error = Some(error);
+                        self.enroll_query_failure = None;
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
+                    }
+                    ProfilesOutcome::QueryFailure(failure) => {
+                        self.clear_source(Source::Profiles);
+                        self.enroll_error = None;
+                        self.enroll_query_failure = Some(failure);
+                        self.log(
+                            '·',
+                            format!(
+                                "profile list not refreshed: {}",
+                                crate::doctor::enrollment_unknown_detail(failure)
+                            ),
+                        );
                         if self.resume_new_enroll_on_load.take().is_some() {
                             self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
                         }
@@ -668,6 +692,7 @@ impl App {
                     ProfilesOutcome::Transport(error) => {
                         self.clear_source(Source::Profiles);
                         self.enroll_error = None;
+                        self.enroll_query_failure = None;
                         self.log('·', format!("profile list not refreshed: {error}"));
                         if self.resume_new_enroll_on_load.take().is_some() {
                             self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
@@ -1005,6 +1030,7 @@ impl App {
                 if result == Ok(true) {
                     self.daemon_up = true;
                     self.daemon_reach = crate::commands::DaemonReach::Running;
+                    self.daemon_absent_confirmed = false;
                     self.reconnect_deadline = None;
                     self.reconnect_next_probe = None;
                     self.log('✓', "reconnected to irlumed");
@@ -1925,6 +1951,15 @@ impl App {
     }
 
     pub(super) fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if let Some(label) = self.suspended_repair_label.take() {
+            self.arm_repair_recheck(label);
+        } else if let Some(recheck) = self.repair_recheck.as_mut() {
+            recheck.light_completions = self.freshness.cycle(Worker::Light).current_completions();
+            recheck.machine_completions =
+                self.freshness.cycle(Worker::Machine).current_completions();
+            recheck.profiles_completions =
+                self.freshness.cycle(Worker::Profiles).current_completions();
+        }
         if self.screen == SC_SETTINGS {
             // Nothing polled while the terminal was handed over, so the tier
             // drawn, or a read still running, can be minutes old: supersede
@@ -1990,7 +2025,7 @@ impl App {
                 Suspend::CameraTune
                     | Suspend::IrSetup
                     | Suspend::SelfTestLiveness
-                    | Suspend::EnrollAddCamera(_)
+                    | Suspend::EnrollAddCamera { .. }
             ) || matches!(&s, Suspend::MoreAction(action) if action.uses_camera()))
         {
             self.set_error(crate::CAPTURE_BLOCKED);
@@ -2272,6 +2307,16 @@ impl App {
                                 )
                         }),
                     ),
+                    ConfigResetTarget::All => (
+                        "reset all settings to defaults".to_string(),
+                        irlume_common::settings::ALL_SETTINGS.iter().any(|def| {
+                            matches!(
+                                def.apply_mode,
+                                irlume_common::settings::SettingApplyMode::RestartRequired
+                                    | irlume_common::settings::SettingApplyMode::RestartRecommended
+                            )
+                        }),
+                    ),
                 };
                 let mut args: Vec<&str> = vec!["irlume", "config", "reset"];
                 match target {
@@ -2279,6 +2324,9 @@ impl App {
                     ConfigResetTarget::Section(section) => {
                         args.push("--section");
                         args.push(section.as_str());
+                    }
+                    ConfigResetTarget::All => {
+                        args.push("--all");
                     }
                 }
                 if needs_yes {
@@ -2382,19 +2430,14 @@ impl App {
                     self.invalidate_live_observation();
                 }
             }
-            Suspend::EnrollAddCamera(choice) => {
-                let Ok(json) = serde_json::to_string(&choice) else {
-                    self.set_error("could not encode the selected camera pair for enrollment");
-                    return;
+            Suspend::EnrollAddCamera { choice, profile } => {
+                let args = match enroll_add_camera_args(&self.user, &choice, profile.as_deref()) {
+                    Ok(args) => args,
+                    Err(err) => {
+                        self.set_error(err);
+                        return;
+                    }
                 };
-                let args = vec![
-                    "enroll".to_string(),
-                    "--add-camera".to_string(),
-                    "--user".to_string(),
-                    self.user.clone(),
-                    "--camera-choice".to_string(),
-                    json,
-                ];
                 match std::process::Command::new(Self::self_exe())
                     .args(&args)
                     .status()
@@ -2593,7 +2636,7 @@ pub(super) fn request_effect(request: &Request) -> &'static str {
             "Requests removal of the selected added camera with its scans and calibration; the primary camera is unchanged."
         }
         Request::RefreshScan { .. } => {
-            "Captures fresh scans and prunes the oldest scans on the selected profile."
+            "Captures fresh scans on the primary profile (appending while under 30 scans, or replacing the oldest eligible scans while keeping the protected baseline)."
         }
         Request::AddCameraGroup { .. } | Request::AddCameraGroupOn { .. } => {
             "Enrolls the chosen secondary camera pair for this account."
@@ -2728,8 +2771,34 @@ pub(super) fn map_camera_removed(resp: Response, group: &str) -> (bool, String) 
     }
 }
 
-/// Map `Request::RefreshScan` responses (generational scan replacement on a full
-/// 30-scan profile), preserving plain wording and older-daemon diagnostics.
+/// Build the literal argument vector for `irlume enroll --add-camera` with
+/// optional `--name <profile>` and exact `--camera-choice <json>` (`R2-PARITY-034`).
+pub(in crate::tui) fn enroll_add_camera_args(
+    user: &str,
+    choice: &irlume_common::live_camera::EnrollmentCameraChoice,
+    profile: Option<&str>,
+) -> Result<Vec<String>, &'static str> {
+    let json = serde_json::to_string(choice)
+        .map_err(|_| "could not encode the selected camera pair for enrollment")?;
+    let mut args = vec![
+        "enroll".to_string(),
+        "--add-camera".to_string(),
+        "--user".to_string(),
+        user.to_string(),
+    ];
+    if let Some(name) = profile.filter(|s| !s.is_empty()) {
+        // Use `--name=<profile>` so option-shaped stored profile names (e.g. `--reset`)
+        // are parsed unambiguously as the profile name rather than a CLI flag.
+        args.push(format!("--name={name}"));
+    }
+    args.push("--camera-choice".to_string());
+    args.push(json);
+    Ok(args)
+}
+
+/// Map `Request::RefreshScan` responses (generational scan refresh on the
+/// primary profile), reporting added/total without unconditionally claiming
+/// scans were pruned when the profile had spare capacity (`R2-PARITY-018`).
 pub(super) fn map_refresh_scan(resp: Response) -> (bool, String) {
     match resp {
         Response::Enrolled {
@@ -2739,9 +2808,7 @@ pub(super) fn map_refresh_scan(resp: Response) -> (bool, String) {
             ambient_lit,
             ..
         } => {
-            let mut msg = format!(
-                "refreshed {added} scan(s) for '{profile}' ({total} total); oldest scans pruned"
-            );
+            let mut msg = format!("refreshed {added} scan(s) for '{profile}' ({total} total)");
             if ambient_lit.unwrap_or(0) > 0 {
                 msg.push_str(
                     "; room light reached the IR sensor, so dark-room unlock is unverified",

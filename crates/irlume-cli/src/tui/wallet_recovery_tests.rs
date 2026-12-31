@@ -479,6 +479,7 @@ fn the_pam_screen_renders_cached_state_and_the_handoff_warning() {
     app.pam_cache = PamCache {
         rows: vec![("plasmalogin".into(), true, true)],
         row_modes: Vec::new(),
+        row_read_states: Vec::new(),
         selinux_present: false,
         selinux: None,
         apparmor_enabled: false,
@@ -877,6 +878,7 @@ fn cameras_screen_renders_pairs_and_the_no_pair_fallbacks() {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     let text = draw_text(&app);
     assert!(text.contains("no camera reported by daemon"), "{text}");
@@ -1664,6 +1666,7 @@ fn a_read_made_while_the_daemon_was_down_is_not_its_answer() {
         observed_at: [None; 4],
         daemon_up: reach == R::Running,
         reach,
+        ping_proves_absent: reach == R::Down,
         health: None,
         preferences: None,
         keyring_armed: None,

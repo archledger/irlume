@@ -254,7 +254,7 @@ impl App {
                 action: PaletteAction::OpenCameraDiagSheet,
             });
         }
-        if self.camera_controls_available() {
+        if self.live_camera_observed() {
             items.push(PaletteItem {
                 category: PaletteCategory::SheetsAndActions,
                 title: "Inspect Live RGB V4L2 Controls".into(),
@@ -269,19 +269,29 @@ impl App {
                 badge: Some("camera"),
                 action: PaletteAction::InspectV4l2,
             });
-            items.push(PaletteItem {
-                category: PaletteCategory::SheetsAndActions,
-                title: "Reset Camera Controls to Defaults".into(),
-                keywords: "reset defaults camera controls settings.conf".into(),
-                preview: "Reset camera tuning keys to factory defaults via sudo irlume config reset --section camera."
-                    .into(),
-                shortcut: None,
-                badge: Some("sudo"),
-                action: PaletteAction::ResetSection(
-                    irlume_common::settings::SettingSection::Camera,
-                ),
-            });
         }
+        items.push(PaletteItem {
+            category: PaletteCategory::SheetsAndActions,
+            title: "Set Custom Auth Grace Window (0..=60000 ms)".into(),
+            keywords: "grace_ms custom timeout milliseconds single attempt zero".into(),
+            preview: "Enter any grace_ms value from 0 (single attempt) to 60000 ms, or blank for per-service defaults."
+                .into(),
+            shortcut: None,
+            badge: Some("setting"),
+            action: PaletteAction::CustomGraceMs,
+        });
+        items.push(PaletteItem {
+            category: PaletteCategory::SheetsAndActions,
+            title: "Reset Camera Controls to Defaults".into(),
+            keywords: "reset defaults camera controls settings.conf".into(),
+            preview: "Reset camera tuning keys to factory defaults via sudo irlume config reset --section camera."
+                .into(),
+            shortcut: None,
+            badge: Some("sudo"),
+            action: PaletteAction::ResetSection(
+                irlume_common::settings::SettingSection::Camera,
+            ),
+        });
         items.push(PaletteItem {
             category: PaletteCategory::SheetsAndActions,
             title: "Reset Settings to Defaults".into(),
@@ -293,6 +303,16 @@ impl App {
             action: PaletteAction::ResetSection(
                 irlume_common::settings::SettingSection::Settings,
             ),
+        });
+        items.push(PaletteItem {
+            category: PaletteCategory::SheetsAndActions,
+            title: "Reset All Settings to Defaults (Camera + Preferences)".into(),
+            keywords: "reset all defaults settings camera preferences settings.conf".into(),
+            preview: "Reset all registered Camera Controls and Preferences keys in /etc/irlume/settings.conf in one atomic step via sudo irlume config reset --all --yes (unrelated keys stay intact)."
+                .into(),
+            shortcut: None,
+            badge: Some("sudo"),
+            action: PaletteAction::ResetAllSettings,
         });
         items.push(PaletteItem {
             category: PaletteCategory::SheetsAndActions,
@@ -357,13 +377,12 @@ impl App {
             });
         }
 
-        // 3. Camera Controls & Preferences settings.
-        let camera_available = self.camera_controls_available();
+        // 3. Camera Controls & Preferences settings (`R2-PARITY-024`: expose
+        // saved camera controls even offline without a live camera observation,
+        // matching `--page camera-controls`, while keeping live V4L2 probes gated).
+        let camera_available = self.live_camera_observed();
         for def in irlume_common::settings::ALL_SETTINGS {
             let is_camera = def.section() == irlume_common::settings::SettingSection::Camera;
-            if is_camera && !camera_available {
-                continue;
-            }
             let cat = if is_camera {
                 PaletteCategory::CameraControls
             } else {
@@ -372,6 +391,11 @@ impl App {
             let label = views::settings_controls::setting_label(def.key);
             let desc = views::settings_controls::setting_short_desc(def.key);
             let title = format!("{label} ({})", def.key.as_str());
+            let preview = if is_camera && !camera_available {
+                format!("{desc} (saved setting; no live camera observed)")
+            } else {
+                desc.to_string()
+            };
             items.push(PaletteItem {
                 category: cat,
                 title,
@@ -383,7 +407,7 @@ impl App {
                     def.category,
                     desc
                 ),
-                preview: desc.to_string(),
+                preview,
                 shortcut: None,
                 badge: Some("setting"),
                 action: PaletteAction::JumpSetting(def.key),
@@ -713,36 +737,63 @@ impl App {
             return;
         }
         let mut rows: Vec<DisplayRow> = Vec::new();
+        let mut item_to_display: Vec<usize> = Vec::with_capacity(matches.len());
         let mut last_cat: Option<PaletteCategory> = None;
         for (idx, m) in matches.iter().enumerate() {
             if last_cat != Some(m.item.category) {
                 rows.push(DisplayRow::Header(m.item.category));
                 last_cat = Some(m.item.category);
             }
+            item_to_display.push(rows.len());
             rows.push(DisplayRow::Item(idx));
         }
         let list_h = self.palette_page_h.get().max(1);
         let max_off = rows.len().saturating_sub(list_h);
         let off = pos.min(max_off);
         self.palette_scroll.set(off);
-        let visible_item = rows
-            .iter()
-            .skip(off)
-            .take(list_h)
-            .find_map(|r| match r {
-                DisplayRow::Item(idx) => Some(*idx),
-                DisplayRow::Header(_) => None,
-            })
-            .or_else(|| {
-                rows.iter().rev().find_map(|r| match r {
+        let current_sel = self
+            .palette
+            .as_ref()
+            .map(|pal| Self::resolve_palette_selected(pal, &matches));
+        let current_disp = current_sel
+            .and_then(|sel| item_to_display.get(sel).copied())
+            .unwrap_or(0);
+        // Preserve in-view selection when scrolling; clamp to nearest visible
+        // non-header item only when the selection leaves `[off, off + list_h)` (`R2-TUI-BUG-002`).
+        let in_view = current_sel.is_some()
+            && current_disp >= off
+            && current_disp < off.saturating_add(list_h);
+        if in_view {
+            return;
+        }
+        let visible_item = if current_disp >= off.saturating_add(list_h) {
+            rows.iter()
+                .skip(off)
+                .take(list_h)
+                .rev()
+                .find_map(|r| match r {
                     DisplayRow::Item(idx) => Some(*idx),
                     DisplayRow::Header(_) => None,
                 })
-            });
+        } else {
+            rows.iter().skip(off).take(list_h).find_map(|r| match r {
+                DisplayRow::Item(idx) => Some(*idx),
+                DisplayRow::Header(_) => None,
+            })
+        }
+        .or_else(|| {
+            rows.iter().rev().find_map(|r| match r {
+                DisplayRow::Item(idx) => Some(*idx),
+                DisplayRow::Header(_) => None,
+            })
+        });
         if let (Some(pal), Some(sel)) = (self.palette.as_mut(), visible_item) {
+            let changed = current_sel != Some(sel);
             pal.selected = sel;
             pal.selected_action = matches.get(sel).map(|m| m.item.action);
-            pal.vanished_notice = None;
+            if changed {
+                pal.vanished_notice = None;
+            }
         }
     }
 
@@ -831,14 +882,28 @@ impl App {
             line0_spans.push(Span::raw(" ".repeat(gap)));
             line0_spans.push(Span::styled(count_str, theme.muted_style()));
         }
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(line0_spans),
+        // High-priority second search row: render any vanished-command warning
+        // here whenever the bottom preview is hidden (`inner.height < 8`, e.g.
+        // compact 80x24/90x24) or when zero matches remain (`R2-TUI-BUG-007`),
+        // leaving the full preview's dedicated notice row uncollided when shown.
+        let search_subline =
+            if (!show_preview || matches.is_empty()) && pal.vanished_notice.is_some() {
+                let notice = pal.vanished_notice.as_deref().unwrap_or("");
+                clip_line(
+                    Line::styled(
+                        format!("⚠ {notice}"),
+                        Style::new().fg(theme.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    usize::from(search_area.width),
+                )
+            } else {
                 Line::styled(
                     "Fuzzy search screens, sheets, camera controls, or preferences",
                     theme.muted_style(),
-                ),
-            ]),
+                )
+            };
+        f.render_widget(
+            Paragraph::new(vec![Line::from(line0_spans), search_subline]),
             search_area,
         );
         if search_area.width > prefix_w {

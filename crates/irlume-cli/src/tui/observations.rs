@@ -16,9 +16,12 @@ pub(super) enum ProfilesOutcome {
         ir_ratio_calibrated: bool,
         require_eyes_open: bool,
     },
-    /// The daemon answered with an error (corrupt enrollment, missing
-    /// template key): real state, shown on Repair like the sync path did.
+    /// The daemon answered with a confirmed store/enrollment error (corrupt
+    /// enrollment, missing template key): real state, shown on Repair.
     DaemonError(String),
+    /// Typed non-store daemon query failure (authorization refusal, daemon
+    /// starting/busy/unsupported, or socket access denied) (`R2-PARITY-004`).
+    QueryFailure(crate::doctor::DaemonQueryFailure),
     /// The request itself failed (daemon down mid-load, timeout). Not state:
     /// the previous list stays and the next refresh retries.
     Transport(String),
@@ -86,6 +89,10 @@ pub(super) struct PamCache {
     /// Observed PAM wiring mode per entry in `rows` (`face-first`, `on-demand`,
     /// `keyring`, `verify`, or `None` when unwired or absent).
     pub(super) row_modes: Vec<Option<&'static str>>,
+    /// Per-row read outcome (`Readable`, `NonUtf8`, `Unreadable`) from
+    /// `pamwire::surface_facts()` so unreadable or non-UTF-8 stacks are never
+    /// shown as clean "Password / not wired" rows (`R2-PARITY-016`).
+    pub(super) row_read_states: Vec<crate::pamwire::SurfaceReadState>,
     /// `/sys/fs/selinux` existed at refresh time (Fedora-family).
     pub(super) selinux_present: bool,
     /// SELinux module state when present (`None` = needs root to tell).
@@ -135,6 +142,46 @@ pub(super) enum DebugTracingState {
     Inactive,
     /// Drop-in directory could not be read by this user.
     Unreadable,
+}
+
+/// Unified freshness-aware TPM presence across Diagnostics, Wallet, and
+/// Overview (`R2-PARITY-010`). A daemon-configured transport-only TPM (with no
+/// local `/dev/tpm*` node visible to this user) resolves consistently as
+/// `DaemonConfigured` everywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum TpmPresence {
+    /// Daemon `RecoveryStatus` affirmatively reported a configured TPM.
+    DaemonConfigured,
+    /// Local probe observed a `/dev/tpm*` device node.
+    NodeObserved,
+    /// Observed absent (daemon reported false or local probes landed with no node).
+    Absent,
+    /// Neither daemon recovery status nor local probes have observed TPM presence.
+    Unknown,
+}
+
+impl TpmPresence {
+    pub(in crate::tui) const fn is_present(self) -> bool {
+        matches!(self, Self::DaemonConfigured | Self::NodeObserved)
+    }
+}
+
+/// Combined debug-tracing state unifying the systemd drop-in probe and the
+/// running daemon's live `Health.debug_logging_active` observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum EffectiveDebugTracing {
+    /// Managed drop-in is present and daemon is active, stopped, or unobserved.
+    ActiveManaged,
+    /// Managed drop-in is absent/unreadable, yet the running daemon actively logs debug detail.
+    ActiveRuntimeOnly { dropin_unreadable: bool },
+    /// Managed drop-in is present (activates on next daemon start), while running daemon reports inactive.
+    PendingDropin,
+    /// Confirmed off: drop-in absent AND daemon confirmed inactive or not running.
+    Inactive,
+    /// Cannot confirm off: drop-in unreadable without active daemon, or daemon debug state unconfirmed.
+    Unknown,
+    /// Background probe has not settled yet (and daemon is not known active).
+    Unprobed,
 }
 
 #[derive(Default, Clone)]
@@ -206,6 +253,10 @@ pub(super) struct Probes {
     /// Passive sysfs/PCI/ACPI/USB-ID advisories for non-UVC MIPI/ISP/IPU or
     /// vendor bridge camera pipelines (never opens `/dev/video*`).
     pub(super) mipi_advisories: Vec<String>,
+    /// Off-thread GNOME keyring token delivery/session refusal (`R2-PARITY-033`)
+    /// so Wallet `[a]` can explain missing login-stack delivery before
+    /// collecting the user's password.
+    pub(super) token_arm_refusal: Option<String>,
 }
 
 impl Probes {
@@ -348,6 +399,7 @@ impl Probes {
         let pam_cache = PamCache {
             rows: pam_status.rows,
             row_modes: pam_status.modes,
+            row_read_states: pam_status.read_states,
             selinux_present: std::path::Path::new("/sys/fs/selinux").exists(),
             selinux: crate::pamwire::selinux_state(),
             apparmor_enabled: std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
@@ -423,6 +475,26 @@ impl Probes {
             camera_profiles,
             smbios_shutter,
             mipi_advisories,
+            token_arm_refusal: if crate::nixos::host_is_nixos() {
+                None
+            } else {
+                // Strictly local check: never call `arm_kind_hint` or `seal_kind`
+                // from `Probes::collect`, because both can issue live daemon RPCs
+                // (`Request::KeyringInfo` / `Request::KeyringMetadata`) violating
+                // the `Worker::Machine` local-only invariant.
+                let wallet_salt = irlume_common::client::read_wallet_salt(user).ok().flatten();
+                let oo7_owned = wallet_salt.is_none()
+                    && crate::secrets::busctl_output_within(
+                        3,
+                        &["status", "org.freedesktop.secrets"],
+                    )
+                    .is_some_and(|out| out.lines().any(|line| line.trim() == "Comm=oo7-daemon"));
+                if oo7_owned {
+                    None
+                } else {
+                    crate::gkr_session::token_arm_refusal(user, wallet_salt.as_ref())
+                }
+            },
         }
     }
 }
@@ -440,6 +512,9 @@ pub(super) struct LightState {
     /// one: "starting" must not be offered a restart (it kills a daemon
     /// seconds from ready) and EACCES must not read as "not reachable".
     pub(super) reach: crate::commands::DaemonReach,
+    /// True only when the Ping error proved the daemon is absent
+    /// (`NotFound` / `ConnectionRefused`), never on timeouts or reset sockets.
+    pub(super) ping_proves_absent: bool,
     pub(super) health: Option<HealthInfo>,
     pub(super) preferences: Option<irlume_common::PreferencesState>,
     pub(super) keyring_armed: Option<bool>,
@@ -455,8 +530,12 @@ impl LightState {
     pub(super) fn gather(user: &str) -> Self {
         // The raw client call, not `daemon_poll`: classification needs the
         // errno kind and daemon_poll flattens errors to String.
-        let reach =
-            crate::commands::classify_reach(irlume_common::client::request_poll(&Request::Ping));
+        let ping_reply = irlume_common::client::request_poll(&Request::Ping);
+        let ping_proves_absent = ping_reply
+            .as_ref()
+            .err()
+            .is_some_and(irlume_common::client::proves_daemon_absent);
+        let reach = crate::commands::classify_reach(ping_reply);
         let daemon_up = reach == crate::commands::DaemonReach::Running;
         // Classifying a node OPENS it. While the daemon is reachable it may
         // be streaming those same nodes, and a second opener is EBUSY on
@@ -471,6 +550,7 @@ impl LightState {
             observed_at: [None; 4],
             daemon_up,
             reach,
+            ping_proves_absent,
             health: None,
             preferences: None,
             keyring_armed: None,
@@ -499,7 +579,7 @@ impl LightState {
                 split_trust,
                 model_cache,
                 capture_blocked,
-                debug_logging_active: _,
+                debug_logging_active,
             }) => {
                 out.capture_blocked = capture_blocked;
                 Some(HealthInfo {
@@ -514,6 +594,7 @@ impl LightState {
                     apparmor,
                     split_trust,
                     model_cache,
+                    debug_logging_active,
                 })
             }
             _ => None, // older daemon / daemon down → Repair falls back to local probes
@@ -703,16 +784,116 @@ impl App {
 
     pub(super) fn invalidate_source(&mut self, source: Source) {
         self.freshness.observation_mut(source).invalidate();
+        if matches!(source, Source::Health) {
+            self.daemon_absent_confirmed = false;
+        }
         self.clear_source(source);
     }
 
-    /// Observed daemon debug-tracing state, gated on a usable `Source::Machine`
-    /// observation so invalidated probes never present stale ON/OFF state.
+    /// Observed daemon debug-tracing drop-in state, gated on a usable
+    /// `Source::Machine` observation so invalidated probes never present stale
+    /// ON/OFF state.
     pub(in crate::tui) fn debug_tracing_state(&self) -> DebugTracingState {
         if !self.source_usable(Source::Machine) {
             return DebugTracingState::Unprobed;
         }
         self.probes.debug_tracing
+    }
+
+    /// Unified TPM presence state across Diagnostics, Wallet, and Overview
+    /// (`R2-PARITY-010`).
+    pub(in crate::tui) fn tpm_presence(&self) -> TpmPresence {
+        if self.source_usable(Source::Recovery) {
+            if let Some(r) = self.recovery {
+                return if r.tpm_present {
+                    TpmPresence::DaemonConfigured
+                } else {
+                    TpmPresence::Absent
+                };
+            }
+        }
+        if self.source_usable(Source::Machine) {
+            if self.probes.tpm_present {
+                return TpmPresence::NodeObserved;
+            }
+            if self.probes_landed {
+                return TpmPresence::Absent;
+            }
+        }
+        TpmPresence::Unknown
+    }
+
+    /// Running daemon's observed runtime debug-tracing state, gated on a usable
+    /// `Source::Health` observation so stale health snapshots are never reused.
+    pub(in crate::tui) fn daemon_debug_observation(&self) -> crate::logs::DaemonDebugObservation {
+        use crate::commands::DaemonReach;
+        use crate::logs::DaemonDebugObservation;
+        if self.source_usable(Source::Health) {
+            if let Some(h) = &self.health {
+                return match h.debug_logging_active {
+                    Some(true) => DaemonDebugObservation::Active,
+                    Some(false) => DaemonDebugObservation::Inactive,
+                    None => DaemonDebugObservation::OlderDaemon,
+                };
+            }
+        }
+        let health_observed = self.source_usable(Source::Health)
+            || self
+                .freshness
+                .observation(Source::Health)
+                .last_request_failed();
+        if !health_observed {
+            return DaemonDebugObservation::Unobserved;
+        }
+        match self.daemon_reach {
+            DaemonReach::Down if !self.daemon_up && self.daemon_absent_confirmed => {
+                DaemonDebugObservation::NotRunning
+            }
+            DaemonReach::AccessDenied => DaemonDebugObservation::AccessDenied,
+            DaemonReach::Starting | DaemonReach::Down | DaemonReach::Running => {
+                DaemonDebugObservation::Unobserved
+            }
+        }
+    }
+
+    /// Single combined debug-tracing assessment uniting the systemd drop-in
+    /// probe (`Source::Machine`) and live daemon `Health.debug_logging_active`
+    /// (`Source::Health`). Diagnostics, Security action labels, and the `[t]`
+    /// toggle all read this one table so an absent drop-in with an actively
+    /// logging daemon never reports `OFF` or offers to turn logging on.
+    pub(in crate::tui) fn effective_debug_tracing(&self) -> EffectiveDebugTracing {
+        use crate::logs::DaemonDebugObservation;
+        let dropin = self.debug_tracing_state();
+        let daemon = self.daemon_debug_observation();
+        match (dropin, daemon) {
+            (DebugTracingState::Active, DaemonDebugObservation::Inactive) => {
+                EffectiveDebugTracing::PendingDropin
+            }
+            (DebugTracingState::Active, _) => EffectiveDebugTracing::ActiveManaged,
+            (DebugTracingState::Unreadable, DaemonDebugObservation::Active) => {
+                EffectiveDebugTracing::ActiveRuntimeOnly {
+                    dropin_unreadable: true,
+                }
+            }
+            (
+                DebugTracingState::Inactive | DebugTracingState::Unprobed,
+                DaemonDebugObservation::Active,
+            ) => EffectiveDebugTracing::ActiveRuntimeOnly {
+                dropin_unreadable: false,
+            },
+            (
+                DebugTracingState::Inactive,
+                DaemonDebugObservation::Inactive | DaemonDebugObservation::NotRunning,
+            ) => EffectiveDebugTracing::Inactive,
+            (
+                DebugTracingState::Inactive,
+                DaemonDebugObservation::OlderDaemon
+                | DaemonDebugObservation::AccessDenied
+                | DaemonDebugObservation::Unobserved,
+            )
+            | (DebugTracingState::Unreadable, _) => EffectiveDebugTracing::Unknown,
+            (DebugTracingState::Unprobed, _) => EffectiveDebugTracing::Unprobed,
+        }
     }
 
     pub(super) fn invalidate_v4l2_inspect(&mut self) {
@@ -963,12 +1144,95 @@ impl App {
                 Some((
                     _,
                     _,
-                    ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
+                    ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera { .. })
                 ))
             ) {
                 self.confirm = None;
+                self.pending_repair_label = None;
                 self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again.");
             }
+            if matches!(
+                self.input,
+                Some((_, _, Pending::SecondaryCameraProfile { .. }))
+            ) {
+                self.input = None;
+                self.pending_repair_label = None;
+                self.set_error("Camera connection changed or its current inventory is unavailable. Select the camera again.");
+            }
+        }
+    }
+
+    pub(super) fn current_configured_pair_identity(&self) -> ConfiguredPairIdentity {
+        let (rgb_dev, ir_dev) = if self.source_usable(Source::Health) {
+            self.health.as_ref().map_or((None, None), |h| {
+                (
+                    h.rgb_dev.clone().filter(|s| !s.is_empty()),
+                    h.ir_dev.clone().filter(|s| !s.is_empty()),
+                )
+            })
+        } else {
+            (None, None)
+        };
+        let camera_choice = match (rgb_dev.as_deref(), ir_dev.as_deref()) {
+            (Some(rgb), Some(ir)) => self.camera_choice(rgb, ir),
+            _ => None,
+        };
+        let matched_pair = match (
+            self.source_usable(Source::Cameras),
+            rgb_dev.as_deref(),
+            ir_dev.as_deref(),
+        ) {
+            (true, Some(rgb), Some(ir)) => self.pairs.iter().find(|p| p.rgb == rgb && p.ir == ir),
+            _ => None,
+        };
+        ConfiguredPairIdentity {
+            rgb_dev,
+            ir_dev,
+            camera_choice,
+            pair_identity: matched_pair.and_then(|p| p.identity.clone()),
+            pair_handle: matched_pair.and_then(|p| p.handle.clone()),
+            pair_descriptor: matched_pair.and_then(|p| p.descriptor_token.clone()),
+            pair_name: matched_pair.map(Self::camera_pair_safe_scope_name),
+        }
+    }
+
+    pub(super) fn snapshot_configured_pair_confirmation(&mut self) {
+        let target = self.current_configured_pair_identity();
+        let scope_label = self.configured_pair_scope_label();
+        self.configured_pair_confirmation = Some(ConfiguredPairConfirmation {
+            target,
+            scope_label,
+        });
+    }
+
+    pub(super) fn is_configured_pair_confirm_act(act: &ConfirmAct) -> bool {
+        matches!(
+            act,
+            ConfirmAct::CameraQualification
+                | ConfirmAct::CameraDiagnostics
+                | ConfirmAct::InspectV4l2
+                | ConfirmAct::Sus(Suspend::CameraTune | Suspend::IrSetup)
+        )
+    }
+
+    pub(super) fn check_configured_pair_confirmation(&mut self) {
+        let Some(snap) = self.configured_pair_confirmation.as_ref() else {
+            return;
+        };
+        let modal_matches = self
+            .confirm
+            .as_ref()
+            .is_some_and(|(_, _, act)| Self::is_configured_pair_confirm_act(act));
+        if !modal_matches {
+            self.configured_pair_confirmation = None;
+            return;
+        }
+        let current = self.current_configured_pair_identity();
+        if current != snap.target {
+            self.configured_pair_confirmation = None;
+            self.confirm = None;
+            self.pending_repair_label = None;
+            self.set_error("The daemon's configured camera pair changed or expired while the confirmation was open. Review the target camera and try again.");
         }
     }
 
@@ -1023,6 +1287,7 @@ impl App {
         } else {
             crate::commands::DaemonReach::Starting
         };
+        self.daemon_absent_confirmed = false;
         let camera_epoch = if snapshot.cameras.state
             == irlume_common::live_camera::CameraInventoryState::Current
         {
@@ -1097,6 +1362,7 @@ impl App {
             .observation_mut(Source::Live)
             .record(true, now);
         self.check_camera_confirmation();
+        self.check_configured_pair_confirmation();
         self.update_camera_availability();
         self.run_checks();
         self.recompute_visible();
@@ -1365,9 +1631,22 @@ impl App {
     }
 
     pub(super) fn profiles_refresh_due(&self, now: Instant, daemon_idle: bool) -> bool {
+        let pending = self.freshness.cycle(Worker::Profiles).pending();
+        // A post-repair recheck that waits on `Worker::Profiles` (e.g. "Method
+        // wiring") must still launch its queued replacement after an
+        // invalidated in-flight load finishes even when the daemon is
+        // unavailable (`daemon_idle == false`), so the row settles with the
+        // unavailable result instead of staying stuck on "Checking again".
+        let repair_recheck_pending = pending
+            && self.repair_recheck.as_ref().is_some_and(|r| {
+                let (need_light, need_machine, need_profiles) =
+                    Self::repair_recheck_workers(&r.label);
+                need_profiles || (!need_light && !need_machine)
+            });
         self.background_idle()
-            && daemon_idle
-            && (self.freshness.cycle(Worker::Profiles).pending()
+            && self.profiles_load.is_none()
+            && (daemon_idle || repair_recheck_pending)
+            && (pending
                 || (matches!(
                     self.screen,
                     SC_WELCOME | SC_PROFILES | SC_REPAIR | SC_CAMERAS
@@ -1491,6 +1770,7 @@ impl App {
             }
         }
         self.check_camera_confirmation();
+        self.check_configured_pair_confirmation();
         self.update_camera_availability();
         if changed {
             self.run_checks();
@@ -1612,6 +1892,7 @@ impl App {
         self.daemon_up = l.daemon_up;
         self.daemon_reach = l.reach;
         self.light_reach = l.reach;
+        self.daemon_absent_confirmed = !l.daemon_up && l.ping_proves_absent;
         let live_stage = self
             .live
             .as_ref()
@@ -1651,6 +1932,7 @@ impl App {
         if prev_rgb_dev != new_rgb_dev {
             self.freshness.cycle_mut(Worker::Machine).invalidate();
         }
+        self.check_configured_pair_confirmation();
         self.preferences = l.preferences;
         self.preferences_observed_at = l.observed_at[1].filter(|_| self.preferences.is_some());
         // The daemon is the authority on cameras while it is reachable.
@@ -1716,15 +1998,16 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let user = self.user.clone();
         std::thread::spawn(move || {
-            let outcome = match irlume_common::client::request_with_timeout(
+            let reply = irlume_common::client::request_with_timeout(
                 &Request::ListProfiles {
                     user,
-                    structured_errors: false,
+                    structured_errors: true,
                     handles: true,
                     report_backend_generation: true,
                 },
                 std::time::Duration::from_secs(60),
-            ) {
+            );
+            let outcome = match reply {
                 Ok(Response::Enrollment {
                     backend_generation,
                     profiles,
@@ -1743,13 +2026,28 @@ impl App {
                     ir_ratio_calibrated,
                     require_eyes_open,
                 },
-                // A corrupt/unreadable enrollment (or a missing template key
-                // for an encrypted file) surfaces as an Error, not empty;
-                // don't silently show "no face enrolled"; capture it so
-                // Repair can flag+fix it.
-                Ok(Response::Error(e)) => ProfilesOutcome::DaemonError(e),
-                Ok(_) => ProfilesOutcome::Transport("unexpected daemon reply".into()),
-                Err(e) => ProfilesOutcome::Transport(e.to_string()),
+                other => {
+                    use crate::doctor::DaemonQueryFailure as F;
+                    let kind = crate::doctor::classify_daemon_query_failure(&other);
+                    match (kind, other) {
+                        (F::StoreError, Ok(Response::Error(e))) => ProfilesOutcome::DaemonError(e),
+                        (F::StoreError, Ok(Response::OperationError { code, cause, .. })) => {
+                            let detail = cause
+                                .map(|c| attempts::cause_phrase(Some(c)).to_owned())
+                                .unwrap_or_else(|| {
+                                    format!("daemon profile store error ({code:?})")
+                                });
+                            ProfilesOutcome::DaemonError(detail)
+                        }
+                        (F::Unreachable | F::TransportError, Err(e)) => {
+                            ProfilesOutcome::Transport(e.to_string())
+                        }
+                        (F::TransportError, Ok(_)) => {
+                            ProfilesOutcome::Transport("unexpected daemon reply".into())
+                        }
+                        (non_store, _) => ProfilesOutcome::QueryFailure(non_store),
+                    }
+                }
             };
             let _ = tx.send(outcome);
         });

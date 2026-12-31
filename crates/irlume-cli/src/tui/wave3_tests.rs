@@ -1966,6 +1966,7 @@ fn wave3_review_round2_pam_plan_invalidation_redispatch_and_no_loop() {
         apparmor: None,
         split_trust: None,
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     app.mark_fixture_observations_fresh(now);
     // Mark unrelated background workers recently finished so `refresh_due(now)`
@@ -2496,6 +2497,7 @@ fn wave3_pr1693_group_c_pam_unobserved_stale_alt_up_faces_and_overview_unknown()
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     app.live = None;
     assert_eq!(app.face_camera_presence(), None);
@@ -2892,6 +2894,7 @@ fn wave3_pr1693_r2_pam_plan_fp_reader_probe_and_cached_nixos() {
         apparmor: None,
         split_trust: None,
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     app.mark_fixture_observations_fresh(now);
     assert!(app.pam_plan_observations_usable());
@@ -3048,13 +3051,25 @@ fn wave3_pr1693_r2_auth_operational_causes_and_session_lock_exclusion() {
         OutcomeCause::PrivacyShutter,
         OutcomeCause::LidClosed,
         OutcomeCause::NotEnrolledOnThisCamera,
-        OutcomeCause::MethodNotAvailable,
+        OutcomeCause::Other,
     ] {
         let out = outcome_from_reply(Ok(make_deny(Some(op_cause))), 250);
         assert_eq!(
             out.verdict,
             AuthTestVerdict::Incomplete,
             "{op_cause:?} must map to Incomplete, not Refused"
+        );
+    }
+    for policy_cause in [
+        OutcomeCause::Policy,
+        OutcomeCause::MethodNotAvailable,
+        OutcomeCause::RetryThrottled,
+    ] {
+        let out = outcome_from_reply(Ok(make_deny(Some(policy_cause))), 250);
+        assert_eq!(
+            out.verdict,
+            AuthTestVerdict::PolicyRefused,
+            "{policy_cause:?} must map to PolicyRefused, not Refused/Not recognized"
         );
     }
     assert_eq!(
@@ -3065,9 +3080,6 @@ fn wave3_pr1693_r2_auth_operational_causes_and_session_lock_exclusion() {
         Some(OutcomeCause::NoFace),
         Some(OutcomeCause::LivenessRefused),
         Some(OutcomeCause::BelowThreshold),
-        Some(OutcomeCause::Policy),
-        Some(OutcomeCause::RetryThrottled),
-        Some(OutcomeCause::Other),
         Some(OutcomeCause::Unknown),
         None,
     ] {

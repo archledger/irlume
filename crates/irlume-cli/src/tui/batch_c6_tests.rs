@@ -427,18 +427,52 @@ fn c6_diagnostics_health_bar_category_tabs_inline_fix_and_copy_cmd() {
     );
     app.confirm = None;
 
-    // Clicking Inspector `[y] Copy Command` button logs/toasts the remediation command.
+    // Clicking Inspector `[y] Copy Command` button works deterministically
+    // under both TERM=xterm-256color (OSC 52) and TERM=dumb (CLI fallback).
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&["TERM", "TMUX", "STY"]);
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
     app.repair_sel = 2;
     term.draw(|f| app.draw(f)).unwrap();
     let copy_rect = target_rect(&app, |c| matches!(c, Click::Key(KeyCode::Char('y'))))
         .expect("Inspector [y] Copy Command click target");
+
+    std::env::set_var("TERM", "xterm-256color");
+    app.clipboard_output.clear();
     app.toasts.clear();
     app.on_click(copy_rect.x, copy_rect.y, area);
+    let expected_osc = format!(
+        "\x1b]52;c;{}\x07",
+        views::settings_controls::encode_base64("sudo pacman -S irlume".as_bytes())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&app.clipboard_output),
+        expected_osc,
+        "TERM=xterm-256color must emit exact OSC 52 sequence"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message.contains("Clipboard request sent")),
+        "TERM=xterm-256color toast must use truthful clipboard request wording: {:?}",
+        app.toasts
+    );
+
+    std::env::set_var("TERM", "dumb");
+    app.clipboard_output.clear();
+    app.toasts.clear();
+    app.on_click(copy_rect.x, copy_rect.y, area);
+    assert!(
+        app.clipboard_output.is_empty(),
+        "TERM=dumb must suppress OSC 52 output"
+    );
     assert!(
         app.toasts
             .iter()
             .any(|t| t.message.contains("sudo pacman -S irlume")),
-        "Copy Command must copy or report the check's CLI command: {:?}",
+        "TERM=dumb fallback toast must report the check's CLI command: {:?}",
         app.toasts
     );
 }
@@ -811,13 +845,45 @@ fn c6_diagnostic_copy_command_rejects_prose_metacharacters_and_builds_safe_cli()
         app.screen_actions().iter().any(|(k, _)| *k == "y"),
         "screen_actions must expose `y` when selected check has a safe command"
     );
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestoreGuard::capture(&["TERM", "TMUX", "STY"]);
+    std::env::remove_var("TMUX");
+    std::env::remove_var("STY");
+
+    std::env::set_var("TERM", "xterm-256color");
+    app.clipboard_output.clear();
     app.toasts.clear();
     app.on_key(KeyCode::Char('y'));
+    let expected_osc = format!(
+        "\x1b]52;c;{}\x07",
+        views::settings_controls::encode_base64("irlume reseal --user 'alice'".as_bytes())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&app.clipboard_output),
+        expected_osc,
+        "TERM=xterm-256color must emit exact OSC 52 sequence"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|t| t.message.contains("Clipboard request sent")),
+        "TERM=xterm-256color toast must use truthful clipboard request wording: {:?}",
+        app.toasts
+    );
+
+    std::env::set_var("TERM", "dumb");
+    app.clipboard_output.clear();
+    app.toasts.clear();
+    app.on_key(KeyCode::Char('y'));
+    assert!(
+        app.clipboard_output.is_empty(),
+        "TERM=dumb must suppress OSC 52 output"
+    );
     assert!(
         app.toasts
             .iter()
             .any(|t| t.message.contains("irlume reseal --user 'alice'")),
-        "pressing `y` must copy the safe command: {:?}",
+        "TERM=dumb fallback toast must carry the safe command: {:?}",
         app.toasts
     );
 }
@@ -3317,7 +3383,7 @@ fn pr4_sheet_copy_feedback_renders_inline_and_survives_toast_expiry() {
         "LogsDrawer with no selection must show inline no-selection feedback:\n{empty_log_frame}"
     );
 
-    // OSC 52 enabled path shows "Copied ... to clipboard" inline.
+    // OSC 52 enabled path shows "Clipboard request sent (log line)" inline.
     std::env::set_var("TERM", "xterm-256color");
     app.logs_drawer = Some(LogsDrawer::from_entries(&["irlumed[1]: INFO hello"], None));
     app.on_key(KeyCode::Char('y'));
@@ -3377,24 +3443,37 @@ fn pr4_logs_drawer_journal_priority_and_unit_filtering() {
     );
 
     // 7. journalctl_drawer_args() passes `--all` (so >4 KiB MESSAGE fields are
-    //    not replaced with null) and the broad upstream crate::logs::PATTERN so
-    //    helper-unit messages like `irlume: another irlume PAM operation` from
-    //    `irlume-reconcile.service` and all four `irlume-lightdm-*` units reach
-    //    Rust's stricter `is_relevant_journal_record` filter.
+    //    not replaced with null) and uses source-aware unit/identifier selection
+    //    without `-g` so unit/helper messages (e.g. `irlume-reconcile.service`,
+    //    `irlume-lightdm-*`, `irlume-gkr-unlock`) are never dropped before Rust's
+    //    token-aware relevance filter runs (`R2-VM-BACK-001` / `R2-DIAG-BUG-023`).
     let argv = super::sheets::logs_drawer::journalctl_drawer_args();
-    assert!(argv.contains(&"--all"), "{argv:?}");
-    assert!(argv.contains(&"-o") && argv.contains(&"json"), "{argv:?}");
-    let grep_pos = argv
-        .iter()
-        .position(|a| *a == "-g")
-        .expect("-g flag in journalctl_drawer_args");
-    let pattern = argv[grep_pos + 1];
-    assert_eq!(pattern, crate::logs::PATTERN);
+    assert!(argv.iter().any(|a| a == "--all"), "{argv:?}");
     assert!(
-        pattern
-            .split('|')
-            .any(|tok| "irlume: another irlume PAM operation".contains(tok)),
-        "upstream journalctl -g pattern must admit helper-unit 'irlume: ...' lines: {pattern}"
+        argv.iter().any(|a| a == "-o") && argv.iter().any(|a| a == "json"),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|a| a == "-g"),
+        "source-aware journalctl_drawer_args must not apply a global -g message prefilter: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "_SYSTEMD_UNIT=irlumed.service")
+            && argv.iter().any(|a| a == "SYSLOG_IDENTIFIER=irlume-gkr-unlock")
+            && argv
+                .iter()
+                .any(|a| a == "_SYSTEMD_UNIT=irlume-reconcile.service"),
+        "source-aware journalctl_drawer_args must select known units and helper identifiers: {argv:?}"
+    );
+    let helper_argv = super::sheets::logs_drawer::journalctl_drawer_args_for(
+        super::sheets::logs_drawer::LogSource::Helpers,
+    );
+    assert!(
+        !helper_argv.iter().any(|a| a == "-g")
+            && helper_argv
+                .iter()
+                .any(|a| a == "SYSLOG_IDENTIFIER=irlume-gkr-unlock"),
+        "helper source must select local helpers by identifier without -g: {helper_argv:?}"
     );
     let reconcile_msg = r#"{"__REALTIME_TIMESTAMP":"1767096006000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"irlume","_SYSTEMD_UNIT":"irlume-reconcile.service","MESSAGE":"irlume: another irlume PAM operation is in progress"}"#;
     let parsed_reconcile = LogEntry::parse_journal_json(reconcile_msg)

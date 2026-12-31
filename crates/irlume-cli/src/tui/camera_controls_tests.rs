@@ -1749,7 +1749,7 @@ fn v4l2_inspect_generation_drops_stale_results_on_invalidation_hotplug_and_captu
 
 #[test]
 fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
-    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sock = dead_socket();
     use irlume_common::settings::SettingKey;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -1795,7 +1795,9 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
         "terminal resize must clear anchored Context Menu"
     );
 
-    // 4. Camera-less host omits Camera Controls entries from Command Palette.
+    // 4. Camera-less host omits live InspectV4l2 from Command Palette while
+    //    keeping saved Camera Controls settings reachable via settings-only
+    //    navigation (`R2-PARITY-024`, never stranding screen outside self.visible).
     let mut no_cam = test_app();
     no_cam.advanced = true;
     no_cam.fp_present = true;
@@ -1808,10 +1810,18 @@ fn overlay_focus_narrow_details_noop_segment_copy_and_ansi16_checks() {
             .any(|(_, _, a)| matches!(a, PaletteAction::InspectV4l2)),
         "camera-less host must omit InspectV4l2 from Command Palette"
     );
+    assert!(
+        entries
+            .iter()
+            .any(|(_, _, a)| matches!(a, PaletteAction::JumpSetting(SettingKey::RgbBlc))),
+        "camera-less host must keep saved Camera Controls settings searchable"
+    );
     no_cam.execute_palette_action(PaletteAction::JumpSetting(SettingKey::RgbBlc));
-    assert_ne!(
-        no_cam.screen, SC_CAMERA_CONTROLS,
-        "execute_palette_action must not strand screen outside self.visible"
+    drain_loads(&mut no_cam);
+    assert_eq!(no_cam.screen, SC_CAMERA_CONTROLS);
+    assert!(
+        no_cam.visible.contains(&SC_CAMERA_CONTROLS),
+        "execute_palette_action must add SC_CAMERA_CONTROLS to self.visible so screen is never stranded"
     );
 
     // 5. Clicking already-active segment shows info toast without opening a no-op modal (L4).
@@ -2029,6 +2039,7 @@ fn newer_light_load_preferences_are_not_masked_by_older_settings_snapshot() {
     let light = LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(newer_prefs),
@@ -2440,6 +2451,7 @@ fn fresher_light_preferences_preserve_saved_file_provenance_when_value_matches()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(pref),
@@ -2660,6 +2672,7 @@ fn failed_light_preferences_poll_preserves_fresh_daemon_settings_snapshot() {
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: None,
@@ -2829,6 +2842,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs),
@@ -2893,6 +2907,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs2),
@@ -2920,6 +2935,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs3),
@@ -2971,6 +2987,7 @@ fn forbid_external_cameras_preserves_env_override_provenance_after_light_poll() 
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs4),
@@ -3065,6 +3082,7 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs),
@@ -3151,6 +3169,7 @@ fn overridden_biopolicy_and_consent_preserve_file_value_after_newer_light_poll()
     app.apply_light(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: None,
         preferences: Some(prefs2),

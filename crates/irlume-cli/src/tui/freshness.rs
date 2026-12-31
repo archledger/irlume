@@ -161,6 +161,8 @@ pub(super) struct RefreshCycle {
     running: Option<u64>,
     pending: bool,
     pub completed: Option<Instant>,
+    /// Monotonic count of up-to-date (non-stale) completed refresh cycles.
+    current_completions: u64,
 }
 
 impl RefreshCycle {
@@ -198,10 +200,17 @@ impl RefreshCycle {
         // Synthetic receiver fixtures can omit begin; production cannot.
         let observed = self.running.take().unwrap_or(self.generation);
         let current = observed == self.generation;
-        if !current {
+        if current {
+            self.current_completions = self.current_completions.wrapping_add(1);
+        } else {
             self.pending = true;
         }
         current
+    }
+
+    /// Number of non-stale cycles completed on this worker.
+    pub fn current_completions(self) -> u64 {
+        self.current_completions
     }
 
     pub fn due(self, now: Instant, interval: Duration) -> bool {

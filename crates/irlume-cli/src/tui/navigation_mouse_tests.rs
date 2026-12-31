@@ -1634,6 +1634,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 let _ = tx.send(LightState {
                     daemon_up: true,
                     reach: crate::commands::DaemonReach::Running,
+                    ping_proves_absent: false,
                     capture_blocked: Some(false),
                     health: Some(no_cam_health),
                     preferences: None,
@@ -1651,6 +1652,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 let _ = tx.send(LightState {
                     daemon_up: true,
                     reach: crate::commands::DaemonReach::Running,
+                    ping_proves_absent: false,
                     capture_blocked: Some(false),
                     health: Some(no_cam_health),
                     preferences: None,
@@ -1671,6 +1673,25 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
                 let _ = tx.send(Ok(empty_live));
                 app.poll();
             }
+
+            // Camera absence alone must still wait for Worker::Profiles so an
+            // existing enrollment can keep Faces/Recovery reachable (`R2-PARITY-013`).
+            assert_eq!(app.screen, SC_WELCOME);
+            assert_eq!(app.launch_destination, Some((SC_WELCOME, dest)));
+
+            let (tx, rx) = mpsc::channel();
+            app.profiles_load = Some(rx);
+            app.freshness.cycle_mut(Worker::Profiles).begin();
+            let _ = tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
+                profiles: Vec::new(),
+                camera_groups: Vec::new(),
+                camera_store_error: None,
+                primary_camera: None,
+                ir_ratio_calibrated: false,
+                require_eyes_open: false,
+            });
+            app.poll();
 
             // Once settled unavailable: stay on Overview (never silently jump to
             // Cameras or Login & Apps) and explain why in Activity + toast, using
@@ -1723,6 +1744,7 @@ fn p0_deferred_launch_waits_for_observations_and_explains_unavailable_sections()
     let _ = tx.send(LightState {
         daemon_up: true,
         reach: crate::commands::DaemonReach::Running,
+        ping_proves_absent: false,
         capture_blocked: Some(false),
         health: Some(wallet_no_cam_health),
         preferences: None,

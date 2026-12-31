@@ -621,6 +621,7 @@ fn health_supplies_capabilities_while_the_daemon_is_up() {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     };
     let caps = App::caps_from_health(&secure);
     assert!(
@@ -768,6 +769,7 @@ fn wedged_daemon_poll_short_circuits_after_ping() {
         apparmor: None,
         split_trust: Some(false),
         model_cache: None,
+        debug_logging_active: Some(false),
     });
     let start = std::time::Instant::now();
     app.refresh_light();

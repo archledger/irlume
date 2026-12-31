@@ -10,6 +10,7 @@ impl App {
     /// nothing-to-close, so the reflexive "back out" key lands somewhere
     /// predictable instead of exiting the app.
     pub(super) fn go_home(&mut self) {
+        self.enrollment_result = None;
         if self.visible.contains(&SC_WELCOME) && self.screen != SC_WELCOME {
             self.enter_screen(SC_WELCOME);
         }
@@ -144,6 +145,43 @@ impl App {
             }
             TopLayer::Input => {
                 let mut hit_limit = false;
+                if !ctrl && !alt && self.dialog_view.get().1 > 0 {
+                    match code {
+                        KeyCode::Up => {
+                            self.sync_dialog_scroll_layer(TopLayer::Input);
+                            let cur = self.dialog_scroll.get();
+                            self.dialog_scroll.set(cur.saturating_sub(1));
+                            self.dialog_lock_hint = false;
+                            return;
+                        }
+                        KeyCode::Down => {
+                            self.sync_dialog_scroll_layer(TopLayer::Input);
+                            let max = self.dialog_view.get().1;
+                            let cur = self.dialog_scroll.get();
+                            self.dialog_scroll.set(cur.saturating_add(1).min(max));
+                            self.dialog_lock_hint = false;
+                            return;
+                        }
+                        KeyCode::PageUp => {
+                            self.sync_dialog_scroll_layer(TopLayer::Input);
+                            let step = self.dialog_view.get().0.height.saturating_sub(6).max(3);
+                            let cur = self.dialog_scroll.get();
+                            self.dialog_scroll.set(cur.saturating_sub(step));
+                            self.dialog_lock_hint = false;
+                            return;
+                        }
+                        KeyCode::PageDown => {
+                            self.sync_dialog_scroll_layer(TopLayer::Input);
+                            let (rect, max) = self.dialog_view.get();
+                            let step = rect.height.saturating_sub(6).max(3);
+                            let cur = self.dialog_scroll.get();
+                            self.dialog_scroll.set(cur.saturating_add(step).min(max));
+                            self.dialog_lock_hint = false;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some((_, buf, pending)) = self.input.as_mut() {
                     match code {
                         KeyCode::Esc if !ctrl && !alt => {
@@ -155,6 +193,7 @@ impl App {
                             self.input_reveal = false;
                             self.input_cursor.set(TextCursor::default());
                             self.input = None;
+                            self.pending_repair_label = None;
                         }
                         KeyCode::Tab if !ctrl && !alt && pending.masked() => {
                             self.input_reveal = !self.input_reveal;
@@ -197,6 +236,8 @@ impl App {
                         }
                         KeyCode::Char('n' | 'N') | KeyCode::Esc if !ctrl && !alt => {
                             self.confirm = None;
+                            self.pending_repair_label = None;
+                            self.configured_pair_confirmation = None;
                         }
                         _ => {}
                     }
@@ -207,9 +248,22 @@ impl App {
                         let Some((_, _, act)) = self.confirm.take() else {
                             return;
                         };
+                        let confirmed_repair_label = self.pending_repair_label.take();
+                        let confirmed_pair_snap = self.configured_pair_confirmation.take();
+                        if Self::is_configured_pair_confirm_act(&act)
+                            && confirmed_pair_snap.as_ref().is_some_and(|snap| {
+                                self.current_configured_pair_identity() != snap.target
+                            })
+                        {
+                            self.camera_confirmation = None;
+                            self.set_error("The daemon's configured camera pair changed or expired while the confirmation was open. Review the target camera and try again.");
+                            return;
+                        }
                         if matches!(
                             &act,
-                            ConfirmAct::Sus(Suspend::SetCameras(..) | Suspend::EnrollAddCamera(..))
+                            ConfirmAct::Sus(
+                                Suspend::SetCameras(..) | Suspend::EnrollAddCamera { .. }
+                            )
                         ) && !self
                             .camera_confirmation
                             .as_ref()
@@ -219,11 +273,24 @@ impl App {
                             self.set_error("Current camera connection could not be confirmed. Select the camera again.");
                             return;
                         }
+                        if let ConfirmAct::Sus(Suspend::EnrollAddCamera {
+                            profile: Some(name),
+                            ..
+                        }) = &act
+                        {
+                            if self.profiles_loaded
+                                && !self.profiles.iter().any(|p| p.name == *name)
+                            {
+                                self.camera_confirmation = None;
+                                self.set_error("The face profile list changed before confirmation; choose the camera and profile again.");
+                                return;
+                            }
+                        }
                         self.camera_confirmation = None;
                         if self.capture_blocked()
                             && matches!(
                                 &act,
-                                ConfirmAct::Sus(Suspend::EnrollAddCamera(..))
+                                ConfirmAct::Sus(Suspend::EnrollAddCamera { .. })
                                     | ConfirmAct::ImproveProfile { .. }
                                     | ConfirmAct::TestRecognition
                             )
@@ -246,6 +313,9 @@ impl App {
                                 if is_refresh_scan && self.capture_blocked() {
                                     self.set_error(crate::CAPTURE_BLOCKED);
                                     return;
+                                }
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
                                 }
                                 let group = match &req {
                                     Request::RemoveCameraGroup { group, .. }
@@ -287,9 +357,25 @@ impl App {
                             {
                                 self.log('·', "Backend status changed or expired. Check it before confirming again.");
                             }
-                            ConfirmAct::Sus(s) => self.suspend = Some(s),
-                            ConfirmAct::CameraQualification => self.refresh_qualification(),
-                            ConfirmAct::InspectV4l2 => self.start_v4l2_inspect(),
+                            ConfirmAct::Sus(s) => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.suspended_repair_label = Some(label.clone());
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.suspend = Some(s);
+                            }
+                            ConfirmAct::CameraQualification => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.refresh_qualification();
+                            }
+                            ConfirmAct::InspectV4l2 => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_v4l2_inspect();
+                            }
                             ConfirmAct::ImproveProfile {
                                 profile,
                                 generation,
@@ -299,18 +385,43 @@ impl App {
                                         "The face store changed while the confirmation was open. Refresh Faces and try again.",
                                     );
                                 } else {
+                                    if let Some(label) = confirmed_repair_label {
+                                        self.arm_repair_recheck(label);
+                                    }
                                     self.start_enroll(Some(profile));
                                 }
                             }
-                            ConfirmAct::TestRecognition => self.test_recognition(),
-                            ConfirmAct::CameraDiagnostics => self.start_camera_diag_sheet(),
-                            ConfirmAct::SupportReport => self.start_support_report_sheet(),
-                            ConfirmAct::AuthTest => self.start_auth_test_sheet(),
+                            ConfirmAct::TestRecognition => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.test_recognition();
+                            }
+                            ConfirmAct::CameraDiagnostics => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_camera_diag_sheet();
+                            }
+                            ConfirmAct::SupportReport => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_support_report_sheet();
+                            }
+                            ConfirmAct::AuthTest => {
+                                if let Some(label) = confirmed_repair_label {
+                                    self.arm_repair_recheck(label);
+                                }
+                                self.start_auth_test_sheet();
+                            }
                         }
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl && !alt => {
                         self.confirm = None;
+                        self.pending_repair_label = None;
                         self.camera_confirmation = None;
+                        self.configured_pair_confirmation = None;
                         self.cancel_parked_enrollment(None);
                     }
                     _ => {} // ignore stray keys
@@ -562,7 +673,8 @@ impl App {
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if let Some(menu) = self.context_menu.as_mut() {
-                            menu.selected = (menu.selected + 1).min(2);
+                            let max_idx = Self::context_menu_item_count(menu.key).saturating_sub(1);
+                            menu.selected = (menu.selected + 1).min(max_idx);
                         }
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
@@ -1035,7 +1147,36 @@ impl App {
                     _ => SC_FINGERPRINT,
                 };
                 if self.visible.contains(&target) {
-                    self.enter_screen(target);
+                    if matches!(
+                        target,
+                        SC_PROFILES | SC_KEYRING | SC_RECOVERY | SC_FINGERPRINT
+                    ) && !self.launch_prereqs_observed(target)
+                    {
+                        self.launch_destination = Some((self.screen, target));
+                        self.log(
+                            '·',
+                            format!(
+                                "Checking hardware availability for {}…",
+                                self.screen_title(target)
+                            ),
+                        );
+                    } else {
+                        self.enter_screen(target);
+                    }
+                } else if matches!(
+                    target,
+                    SC_PROFILES | SC_KEYRING | SC_RECOVERY | SC_FINGERPRINT
+                ) && !self.launch_prereqs_observed(target)
+                    && (self.advanced || !Self::is_advanced_only_screen(target))
+                {
+                    self.launch_destination = Some((self.screen, target));
+                    self.log(
+                        '·',
+                        format!(
+                            "Checking hardware availability for {}…",
+                            self.screen_title(target)
+                        ),
+                    );
                 } else {
                     let reason = self.hidden_section_reason(target);
                     self.log('·', format!("{} is hidden: {reason}", SCREENS[target]));
@@ -1366,7 +1507,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, check)| {
-                self.repair_tab.matches(check.sev)
+                self.repair_tab.matches(self.effective_check_sev(check))
                     && query.is_none_or(|q| {
                         Self::filter_matches(q, &format!("{} {}", check.label, check.detail))
                     })
@@ -1445,7 +1586,23 @@ impl App {
     pub(super) fn filter_match_counts(&self) -> (usize, usize) {
         match self.screen {
             SC_REPAIR => (self.filtered_repair_indices().len(), self.repair.len()),
-            SC_CAMERAS => (self.filtered_camera_indices().len(), self.pairs.len()),
+            SC_CAMERAS => {
+                if !self.has_usable_camera_pairs() {
+                    if let Some(inv) = self
+                        .current_inventory()
+                        .filter(|i| !i.candidates.is_empty())
+                    {
+                        (
+                            self.filtered_camera_candidate_labels().len(),
+                            inv.candidates.len(),
+                        )
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (self.filtered_camera_indices().len(), self.pairs.len())
+                }
+            }
             SC_PROFILES => (self.filtered_face_row_indices().len(), self.rows().len()),
             SC_CAMERA_CONTROLS => {
                 let shown = self.camera_controls_row_count();
@@ -1652,8 +1809,8 @@ impl App {
         let rgb = self.caps.rgb || self.reported_caps.rgb;
         let ir = self.caps.ir_pair || self.reported_caps.ir_pair;
         match target {
-            SC_PROFILES => "no camera was found on this machine".into(),
-            SC_RECOVERY if !rgb => "no camera was found on this machine".into(),
+            SC_PROFILES => "no camera was found and no saved face profiles are loaded (use F2 -> profiles to list or delete existing enrollments)".into(),
+            SC_RECOVERY if !rgb => "no camera was found and no encrypted recovery state is loaded (use F2 -> recovery to manage existing backups)".into(),
             SC_RECOVERY => "it is in Advanced view (click Advanced or press v)".into(),
             SC_CAMERAS if !rgb => "no camera was found on this machine".into(),
             SC_CAMERAS => "it is a technical tool (click Advanced or press v)".into(),
@@ -1753,10 +1910,14 @@ impl App {
             // Hub: Enter opens the selected section (the summary IS the nav).
             (SC_WELCOME, KeyCode::Enter) => {
                 if let Some((_, _, target)) = self.hub_rows().get(self.hub_sel).copied() {
-                    self.enter_screen(target);
+                    if target == SC_REPAIR {
+                        self.open_diagnostics_for_overview_problem();
+                    } else {
+                        self.enter_screen(target);
+                    }
                 }
             }
-            (SC_WELCOME, KeyCode::Char('d')) => self.enter_screen(SC_REPAIR),
+            (SC_WELCOME, KeyCode::Char('d')) => self.open_diagnostics_for_overview_problem(),
             // Overview: refresh the whole snapshot.
             (SC_WELCOME, KeyCode::Char('r')) => {
                 self.log('·', "refreshing status…");
@@ -1898,6 +2059,11 @@ impl App {
                     || self.filtered_camera_indices().contains(&self.cam_sel);
                 if visible && self.pairs.get(self.cam_sel).is_some() {
                     self.cam_details = !self.cam_details;
+                } else if self.active_filter_query().is_some() && !self.pairs.is_empty() {
+                    self.log(
+                        '·',
+                        "no matching camera pair is selected (press Esc to clear filter)",
+                    );
                 } else {
                     self.log(
                         '·',
@@ -1990,7 +2156,7 @@ impl App {
             }
             (SC_REPAIR, KeyCode::Char('T')) if self.advanced => {
                 self.confirm = Some((
-                    "Record a 60-second trace? Requires administrator access and records sensitive diagnostic measurements. No frames, embeddings or credentials. Review before sharing.".into(),
+                    "Record a 60-second diagnostic trace? Requires administrator access and writes a root-owned 0600 file containing sensitive measurements (no frames, embeddings, or credentials). Keep the raw trace file local and private; only share a reviewed `sudo irlume trace summary`.".into(),
                     "Record",
                     ConfirmAct::Sus(Suspend::TraceRecord),
                 ));
@@ -2053,13 +2219,33 @@ impl App {
                 self.refresh_light();
             }
             (SC_CAMERAS, KeyCode::Char('c')) => {
-                self.confirm = Some(("Inspect capture qualification? This opens camera controls when available; it does not capture frames. The result is a dated observation, not a live readiness guarantee.".into(), "Inspect", ConfirmAct::CameraQualification));
+                let target_note = match self.configured_pair_safe_name() {
+                    Some(name) => format!("Target: configured pair ({name}). "),
+                    None => "Target: the daemon's configured pair. ".into(),
+                };
+                self.snapshot_configured_pair_confirmation();
+                self.confirm = Some((
+                    format!(
+                        "Inspect configured pair qualification? {target_note}This inspects the daemon's configured pair without changing camera selection (use [u] to switch pairs). It opens camera controls when available and does not capture frames. The result is a dated observation, not a live readiness guarantee."
+                    ),
+                    "Inspect",
+                    ConfirmAct::CameraQualification,
+                ));
             }
             (SC_CAMERAS, KeyCode::Char('d')) => {
                 self.prompt_camera_diagnostics();
             }
             (SC_CAMERAS, KeyCode::Char('s')) => {
+                if !self.has_ir_emitter_target() {
+                    self.log(
+                        '·',
+                        "no candidate or configured IR camera pair is present; attach a UVC RGB+IR camera and refresh Cameras first",
+                    );
+                    self.show_toast("No IR camera pair present for emitter setup", false);
+                    return;
+                }
                 self.log('→', "sudo irlume ir-setup: set up the 850nm emitter; this writes to the camera (you'll be asked for your password)");
+                self.snapshot_configured_pair_confirmation();
                 self.confirm = Some((
                     "Set up the IR emitter? This writes camera controls and saves the setup. Administrator approval may be requested.".into(),
                     "Set up", ConfirmAct::Sus(Suspend::IrSetup),
@@ -2078,14 +2264,15 @@ impl App {
                 // review). The confirm modal is drawn before any key can
                 // schedule the suspend, which is the existing shape of every
                 // other consequential route here.
+                let target_note = match self.configured_pair_safe_name() {
+                    Some(name) => format!("Target: configured pair ({name}). "),
+                    None => "Target: the daemon's configured pair. ".into(),
+                };
+                self.snapshot_configured_pair_confirmation();
                 self.confirm = Some((
-                    concat!(
-                        "Tune capture mode? This holds the camera and fires the ",
-                        "IR emitter for up to a minute. Shutdown can take longer. A completed run stores the verdict ",
-                        "for this exact camera and connection context. Your password will be ",
-                        "requested."
-                    )
-                        .into(),
+                    format!(
+                        "Tune configured pair capture mode? {target_note}This tunes the daemon's configured pair without switching camera selection (use [u] first to switch pairs). It holds the camera and fires the IR emitter for up to a minute. Shutdown can take longer. A completed run stores the verdict for this exact camera and connection context. Your password will be requested."
+                    ),
                     "Tune",
                     ConfirmAct::Sus(Suspend::CameraTune),
                 ));
@@ -2121,6 +2308,12 @@ impl App {
                     );
                     self.log('·', msg.clone());
                     self.show_toast_kind(msg, ToastKind::Warn);
+                } else {
+                    self.log(
+                        '·',
+                        "No matching camera control selected (press Esc to clear filter or f to change category)",
+                    );
+                    self.show_toast("No matching camera control selected", false);
                 }
             }
             (SC_CAMERA_CONTROLS, KeyCode::Enter) => {
@@ -2149,8 +2342,28 @@ impl App {
                 self.refresh_keyring_diagnostic();
             }
             (SC_KEYRING, KeyCode::Char('a')) => {
+                // Explain GNOME keyring token delivery prerequisites BEFORE
+                // asking the user to type their password (`R2-PARITY-033`).
+                if !self.is_nixos && self.source_usable(Source::Machine) {
+                    if let Some(why) = self.probes.token_arm_refusal.as_deref() {
+                        let msg = format!("Cannot arm GNOME keyring token yet: {why}");
+                        self.log('⚠', &msg);
+                        self.show_toast_kind(msg, ToastKind::Warn);
+                        return;
+                    }
+                    if self.probes_landed
+                        && !self.probes.login_wired
+                        && self.keyring_kind
+                            == Some(irlume_common::KeyringSecretKind::GnomeKeyringToken)
+                    {
+                        let msg = "GNOME keyring token unlock requires a wired login screen so PAM can deliver the token at sign-in. Open Login & Apps (5) and run Connect Login (`sudo irlume login enable --apply`) before arming Password Wallet.";
+                        self.log('⚠', msg);
+                        self.show_toast_kind(msg, ToastKind::Warn);
+                        return;
+                    }
+                }
                 self.input = Some((
-                    keyring_arm_prompt(crate::nixos::host_is_nixos()),
+                    keyring_arm_prompt(self.is_nixos),
                     String::new(),
                     Pending::KeyringPw(None),
                 ));
@@ -2170,17 +2383,40 @@ impl App {
                     "Refresh policy", ConfirmAct::Sus(Suspend::PcrlockMakePolicy),
                 ));
             }
-            // The CLI owns seal-kind recovery (token seals must not be re-armed here).
+            // The CLI owns seal-kind recovery; GNOME keyring tokens cannot be
+            // rebound by `irlume reseal` (`R2-PARITY-009`). Unreported kinds still
+            // delegate to `irlume reseal`, which inspects the envelope safely.
             (SC_KEYRING, KeyCode::Char('b')) if self.keyring_armed == Some(true) => {
-                self.prepare_action(actions::Invocation { action: &actions::WALLET_RESEAL, values: Vec::new() });
+                match self.keyring_kind {
+                    Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) => {
+                        let msg = "GNOME keyring tokens cannot be rebound with reseal. Sign in once with your typed password on a wired login screen (keeping the existing envelope), then check PCRs.";
+                        self.log('⚠', msg);
+                        self.show_toast_kind(msg, ToastKind::Warn);
+                    }
+                    Some(
+                        irlume_common::KeyringSecretKind::LoginPassword
+                        | irlume_common::KeyringSecretKind::KdeWalletKey,
+                    )
+                    | None => {
+                        self.prepare_action(actions::Invocation {
+                            action: &actions::WALLET_RESEAL,
+                            values: Vec::new(),
+                        });
+                    }
+                }
             }
             (SC_KEYRING, KeyCode::Char('f')) => {
                 // The CLI refuses a GNOME keyring token and an unreported kind;
                 // irlumed decides every other request on the envelope it holds.
                 self.prepare_action(actions::Invocation { action: &actions::WALLET_FORGET, values: Vec::new() });
             }
-            // Recovery: masked in-TUI entry.
+            // Recovery: masked in-TUI entry, guarded by observed prerequisites (`R2-PARITY-011`).
             (SC_RECOVERY, KeyCode::Char('s')) => {
+                if let Some(blocker) = self.recovery_setup_blocker() {
+                    self.log('⚠', blocker);
+                    self.show_toast_kind(blocker, ToastKind::Warn);
+                    return;
+                }
                 self.input = Some((
                     format!(
                         "New recovery passphrase, at least {} characters (OS approval follows):",
@@ -2258,8 +2494,17 @@ impl App {
                 self.trigger_simple_recovery_action();
             }
             // Login wiring (PAM): [w] wires the login stack (root, suspends to
-            // sudo) from Overview or Login & Apps.
+            // sudo) from Overview or Login & Apps. Disabled on NixOS (`R2-PARITY-017`).
             (SC_WELCOME, KeyCode::Char('w')) | (SC_PAM, KeyCode::Char('w')) => {
+                if self.pam_writes_disabled_nixos() {
+                    let msg = format!(
+                        "NixOS manages PAM declaratively; local PAM edits are disabled. {}",
+                        crate::nixos::PAM_POINTER
+                    );
+                    self.log('⚠', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 self.log('→', "sudo irlume login enable --apply: updates wiring for the current method");
                 self.confirm = Some((
                     "Connect the current authentication method where supported?\n\
@@ -2273,6 +2518,15 @@ impl App {
             // Opt-in wiring extras; each logs the exact command then suspends,
             // so nothing needs to be copied out of the TUI to be run.
             (SC_PAM, KeyCode::Char('u')) => {
+                if self.pam_writes_disabled_nixos() {
+                    let msg = format!(
+                        "NixOS manages PAM declaratively; local sudo PAM edits are disabled. {}",
+                        crate::nixos::PAM_POINTER
+                    );
+                    self.log('⚠', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 self.log('→', "sudo irlume login enable --with-sudo --apply: updates sudo wiring for the current method");
                 self.confirm = Some((
                     "Connect authentication for sudo where supported?\n\
@@ -2281,6 +2535,15 @@ impl App {
                 ));
             }
             (SC_PAM, KeyCode::Char('p')) => {
+                if self.pam_writes_disabled_nixos() {
+                    let msg = format!(
+                        "NixOS manages PAM declaratively; local polkit PAM edits are disabled. {}",
+                        crate::nixos::PAM_POINTER
+                    );
+                    self.log('⚠', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 self.log('→', "sudo irlume login enable --with-polkit --apply: updates app approval wiring for the current method");
                 self.confirm = Some((
                     "Connect authentication for app approvals where supported?\n\
@@ -2291,6 +2554,15 @@ impl App {
             // Un-wiring is destructive-ish (face login stops working until
             // re-enabled), so it gets the y/n gate.
             (SC_PAM, KeyCode::Char('x')) => {
+                if self.pam_writes_disabled_nixos() {
+                    let msg = format!(
+                        "NixOS manages PAM declaratively; local PAM disconnect is disabled. {}",
+                        crate::nixos::PAM_POINTER
+                    );
+                    self.log('⚠', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 self.confirm = Some((
                     "Un-wire face auth from login/lock/sudo/apps? (password logins are untouched)"
                         .into(),
@@ -2444,9 +2716,9 @@ impl App {
                     return;
                 };
                 if on {
-                    self.log('→', "sudo irlume biopolicy off: relax back to the default (all services may verify)");
+                    self.log('→', "sudo irlume biopolicy off: relax the service-class gate (separate RGB-only login and polkit limits still apply)");
                     self.confirm = Some((
-                        "Disable the biopolicy gate? This relaxes the operation-class restriction for face authentication and keyring release. Password fallback is unchanged.".into(),
+                        "Disable the biopolicy gate? This relaxes the full service-class gate; separate RGB-only login and polkit service limits still apply. Password fallback is unchanged.".into(),
                         "Disable", ConfirmAct::Sus(Suspend::Biopolicy(false)),
                     ));
                 } else {
@@ -2458,6 +2730,9 @@ impl App {
                         ConfirmAct::Sus(Suspend::Biopolicy(true)),
                     ));
                 }
+            }
+            (SC_SETTINGS, KeyCode::Char('e')) if self.settings_grace_ms_selected() => {
+                self.open_custom_grace_ms_prompt();
             }
             (SC_SETTINGS, KeyCode::Char('f')) => {
                 let prev = self.selected_setting_row_id();
@@ -2485,19 +2760,43 @@ impl App {
                 }
             }
             // Daemon debug logging toggle; deny scores land in the journal
-            // while on, so remind the user to turn it back off. Reads cached
-            // off-thread probe state so the UI thread never blocks on fs I/O
-            // and never guesses when the drop-in directory is unreadable.
-            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => match self.debug_tracing_state() {
-                DebugTracingState::Active => {
+            // while on, so remind the user to turn it back off. Uses the single
+            // combined drop-in + live daemon state table so an absent drop-in
+            // with an actively logging daemon never reports OFF or offers to
+            // turn debug logging on.
+            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => match self.effective_debug_tracing()
+            {
+                EffectiveDebugTracing::ActiveManaged => {
                     self.confirm = Some((
-                        "Turn off daemon debug logging? This changes the system logging configuration."
+                        "Turn off daemon debug logging? This removes the managed drop-in and restarts the daemon."
                             .into(),
                         "Turn off",
                         ConfirmAct::Sus(Suspend::LogsDebug(false)),
                     ));
                 }
-                DebugTracingState::Inactive => {
+                EffectiveDebugTracing::ActiveRuntimeOnly { dropin_unreadable } => {
+                    let prefix = if dropin_unreadable {
+                        "The running daemon has debug logging active right now (the systemd drop-in directory could not be read)."
+                    } else {
+                        "The running daemon still has debug logging active even though the managed drop-in is absent."
+                    };
+                    self.confirm = Some((
+                        format!(
+                            "Turn off daemon debug logging? {prefix} Running `sudo irlume logs debug off` removes any managed drop-in and restarts the daemon; if an external environment override keeps debug logging on, remove that override too."
+                        ),
+                        "Turn off",
+                        ConfirmAct::Sus(Suspend::LogsDebug(false)),
+                    ));
+                }
+                EffectiveDebugTracing::PendingDropin => {
+                    self.confirm = Some((
+                        "Turn off daemon debug logging? A persistent debug drop-in is present (activates on next daemon start), although the running daemon currently reports debug logging inactive. This removes the drop-in and restarts the daemon."
+                            .into(),
+                        "Turn off",
+                        ConfirmAct::Sus(Suspend::LogsDebug(false)),
+                    ));
+                }
+                EffectiveDebugTracing::Inactive => {
                     self.log('·', "debug logging writes per-stage detail (incl. scores) to the journal; press [t] again to turn it off when done");
                     self.confirm = Some((
                         "Turn on daemon debug logging? Sensitive match and liveness measurements may be written to the system journal. Turn it off when finished."
@@ -2506,16 +2805,29 @@ impl App {
                         ConfirmAct::Sus(Suspend::LogsDebug(true)),
                     ));
                 }
-                DebugTracingState::Unreadable => {
+                EffectiveDebugTracing::Unknown => {
+                    let dropin = match self.debug_tracing_state() {
+                        DebugTracingState::Active => Some(true),
+                        DebugTracingState::Inactive => Some(false),
+                        DebugTracingState::Unreadable | DebugTracingState::Unprobed => None,
+                    };
+                    let daemon = self.daemon_debug_observation();
+                    let detail = crate::logs::assess_debug_tracing(dropin, daemon)
+                        .1
+                        .unwrap_or_else(|| crate::logs::DEBUG_UNKNOWN_DETAIL.to_owned());
+                    let prefix = if self.debug_tracing_state() == DebugTracingState::Unreadable {
+                        "Daemon debug logging state could not be read"
+                    } else {
+                        "Daemon debug logging state is unconfirmed"
+                    };
                     self.log(
                         '⚠',
                         format!(
-                            "Daemon debug logging state could not be read: {}; use `sudo irlume logs debug on|off` or More actions.",
-                            crate::logs::DEBUG_UNKNOWN_DETAIL
+                            "{prefix}: {detail}; use `sudo irlume logs debug on|off` or More actions."
                         ),
                     );
                 }
-                DebugTracingState::Unprobed => {
+                EffectiveDebugTracing::Unprobed => {
                     self.log(
                         '·',
                         "Daemon debug logging state has not finished loading yet; refresh Diagnostics and retry.",
@@ -2702,20 +3014,41 @@ impl App {
     }
 
     /// Confirmed generational scan refresh (`Request::RefreshScan`) on Faces.
-    /// Captures fresh scans and prunes the oldest scans when a profile is at
-    /// the 30-scan limit (ADR-0030: always asks first before engaging camera).
+    /// Restricted to the primary profile on the primary camera (`R2-PARITY-018`):
+    /// appends while under the 30-scan cap, or replaces the oldest eligible scans
+    /// while keeping the protected baseline. Warns about secondary-camera group
+    /// invalidation when active groups exist (`R2-PARITY-019`).
     pub(super) fn begin_refresh_scans(&mut self) {
         if self.capture_blocked() {
             self.set_error(crate::CAPTURE_BLOCKED);
             return;
         }
+        if matches!(self.rows().get(self.sel), Some(Row::AddedCamera(..))) {
+            let msg = "Generational scan refresh applies to the primary camera's primary profile only; added cameras cannot be refreshed with [R]. Remove and re-add the secondary camera group instead.";
+            self.log('·', msg);
+            self.show_toast_kind(msg, ToastKind::Warn);
+            return;
+        }
         let Some(profile_name) = self.sel_profile() else {
             self.log(
                 '·',
-                "select a profile first (↑↓), then [R] to refresh its oldest scans",
+                "select the primary profile first (↑↓), then [R] to refresh its scans",
             );
             return;
         };
+        if self.profiles.len() > 1 {
+            if let Some(primary) = self.profiles.first() {
+                if primary.name != profile_name {
+                    let msg = format!(
+                        "Generational scan refresh applies only to the primary profile ('{}'); '{}' is not eligible.",
+                        primary.name, profile_name
+                    );
+                    self.log('·', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
+            }
+        }
         let (active_count, total_count, at_limit) = self
             .profiles
             .iter()
@@ -2730,26 +3063,31 @@ impl App {
         let cap_note = if at_limit {
             if total_count != active_count {
                 format!(
-                    "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit for the loaded recognizer ({active_count} active; {total_count} stored total)."
+                    "Primary profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit for the loaded recognizer ({active_count} active; {total_count} stored total). Refreshing replaces the oldest eligible scans while keeping the protected baseline."
                 )
             } else {
                 format!(
-                    "Profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit ({active_count} scans)."
+                    "Primary profile '{profile_name}' is at the {MAX_SCANS_PER_PROFILE}-scan limit ({active_count} scans). Refreshing replaces the oldest eligible scans while keeping the protected baseline."
                 )
             }
         } else if total_count != active_count {
             format!(
-                "Profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer ({total_count} stored total)."
+                "Primary profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans for the loaded recognizer ({total_count} stored total). New scans append while under the cap; once full, oldest eligible scans are replaced while keeping the protected baseline."
             )
         } else {
             format!(
-                "Profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans."
+                "Primary profile '{profile_name}' currently holds {active_count} / {MAX_SCANS_PER_PROFILE} scans. New scans append while under the cap; once full, oldest eligible scans are replaced while keeping the protected baseline."
             )
+        };
+        let secondary_note = if self.camera_groups.iter().any(|g| !g.stale) {
+            "\n\nSecondary cameras: updating the primary profile may invalidate active added-camera groups; any stale group must be removed on Faces ([d] or `irlume profiles remove-camera --group <ID>`) before re-adding."
+        } else {
+            ""
         };
         self.confirm = Some((
             format!(
-                "Refresh oldest scans for '{profile_name}'?\n\n\
-                 {cap_note} This engages the camera to capture up to {ADD_SCANS} fresh scans and prunes the oldest scans when full. OS approval is required for non-root users.\n\n\
+                "Refresh scans on primary profile '{profile_name}'?\n\n\
+                 {cap_note} This engages the primary camera to capture up to {ADD_SCANS} fresh scans. OS approval is required for non-root users.{secondary_note}\n\n\
                  After replacing scans, keep using an irlumed build that supports --refresh for future profile edits."
             ),
             "Refresh scans",
@@ -2765,6 +3103,8 @@ impl App {
     /// Confirmed secondary camera pair enrollment (`irlume enroll --add-camera`)
     /// from the Cameras screen. Always requires explicit confirmation and a
     /// current live camera choice before suspending to interactive capture.
+    /// Blocks on retained stale groups (`R2-PARITY-019`) and prompts for the
+    /// target profile name when 2+ profiles exist (`R2-PARITY-034`).
     pub(super) fn begin_add_secondary_camera(&mut self) {
         if self.capture_blocked() {
             self.set_error(crate::CAPTURE_BLOCKED);
@@ -2790,6 +3130,15 @@ impl App {
             );
             return;
         }
+        let stale_count = self.camera_groups.iter().filter(|g| g.stale).count();
+        if stale_count > 0 {
+            let msg = format!(
+                "Remove {stale_count} retained stale secondary camera group(s) before adding a camera: open Faces (2) and press [d] on each stale added camera, or run `irlume profiles remove-camera --group <ID>`, then add this pair again."
+            );
+            self.log('⚠', &msg);
+            self.show_toast_kind(msg, ToastKind::Warn);
+            return;
+        }
         let role = self.camera_role(&p);
         if role == CameraRole::Primary {
             self.log(
@@ -2810,24 +3159,55 @@ impl App {
                 candidate: choice.candidate.clone(),
             },
         };
+        let pair_name = camera_row_name(&p);
         let status_note = match role {
             CameraRole::Secondary(n) => format!(
-                "This pair is already added as secondary camera #{n}; running --add-camera refreshes its enrollment."
+                "This pair is already added as active secondary camera #{n}; running --add-camera updates its secondary camera enrollment."
             ),
             _ => "This pair is not yet enrolled as a secondary camera.".into(),
         };
         self.camera_confirmation = Some(choice);
+        if self.profiles.len() >= 2 {
+            let names: Vec<String> = self
+                .profiles
+                .iter()
+                .map(|prof| printable(&prof.name))
+                .collect();
+            self.input_profile_generation = self.profile_generation;
+            self.input = Some((
+                format!(
+                    "Profile name for secondary camera {pair_name} (available: {}):",
+                    names.join(", ")
+                ),
+                self.profiles
+                    .first()
+                    .map(|prof| prof.name.clone())
+                    .unwrap_or_default(),
+                Pending::SecondaryCameraProfile {
+                    pair_name,
+                    choice: enroll_choice,
+                    status_note,
+                },
+            ));
+            return;
+        }
+        let target_profile = self.profiles.first().map(|prof| prof.name.clone());
+        let profile_clause = match &target_profile {
+            Some(name) => format!(" for profile '{}' ({})", printable(name), self.user),
+            None => format!(" for {}", self.user),
+        };
         self.confirm = Some((
             format!(
-                "Enroll {} ({} + {}) as a secondary camera for {}?\n\n\
+                "Enroll {pair_name} ({} + {}) as a secondary camera{profile_clause}?\n\n\
                  {status_note} This engages the camera, measures an unmeasured pair if needed, and requests OS approval. Your primary camera enrollment is unchanged.",
-                camera_row_name(&p),
                 p.rgb,
                 p.ir,
-                self.user
             ),
             "Add camera",
-            ConfirmAct::Sus(Suspend::EnrollAddCamera(enroll_choice)),
+            ConfirmAct::Sus(Suspend::EnrollAddCamera {
+                choice: enroll_choice,
+                profile: target_profile,
+            }),
         ));
     }
 
@@ -2843,7 +3223,7 @@ impl App {
                 let p = self.profiles[pi].name.clone();
                 self.confirm = Some((
                     format!(
-                        "Delete profile '{p}' and all its scans? OS approval is required for non-root users. Removing the last profile also erases the added cameras' scans, the template key and the recovery passphrase."
+                        "Delete profile '{p}' and all its scans? OS approval is required for non-root users. Removing the last profile also retires the template key, recovery passphrase, and added cameras' scans. Account password, password wallet, and retry state stay untouched."
                     ),
                     "Delete",
                     ConfirmAct::Daemon(Request::DeleteProfile {
@@ -2909,7 +3289,9 @@ impl App {
                 self.prompt_auth_test();
                 return;
             }
-            if invocation.action.args == ["camera", "diagnostics"] {
+            if invocation.action.args == ["camera", "diagnostics"]
+                && invocation.action.fields.is_empty()
+            {
                 self.prompt_camera_diagnostics();
                 return;
             }
@@ -2924,7 +3306,14 @@ impl App {
             let scope = if invocation.action.per_user {
                 format!("Account: {}", self.user)
             } else {
-                "Scope: this system or the specified file".into()
+                "Target: This computer (or the specified file)".into()
+            };
+            let extra_note = if invocation.action.args == ["profiles", "delete"]
+                && invocation.values.get(1).is_none_or(|v| v.trim().is_empty())
+            {
+                "\n\nWhole-profile deletion: removing the last profile also retires the template key, recovery passphrase, and added cameras' scans. Account password, password wallet, and retry state stay untouched."
+            } else {
+                ""
             };
             // Debug quoting makes spaces and punctuation unambiguous. This is
             // only a preview: execution passes the vector directly, no shell.
@@ -2936,7 +3325,7 @@ impl App {
                 .join(" ");
             self.confirm = Some((
                 format!(
-                    "{}\n\n{scope}\n\n{}\n\nRun: {}irlume {command}",
+                    "{}\n\n{scope}\n\n{}{extra_note}\n\nRun: {}irlume {command}",
                     invocation.action.label,
                     invocation.action.description,
                     if invocation.action.root { "sudo " } else { "" }
@@ -2966,11 +3355,13 @@ impl App {
             Pending::EnrollName
                 | Pending::RenameProfile(_)
                 | Pending::RenameScan(..)
+                | Pending::SecondaryCameraProfile { .. }
                 | Pending::RecoveryPw(_)
                 | Pending::RecoveryRestorePw
         ) && self.input_profile_generation != self.profile_generation
             && !new_name_learned_default
         {
+            self.camera_confirmation = None;
             self.set_error("the face store changed; select the profile and confirm again");
             return;
         }
@@ -2978,16 +3369,101 @@ impl App {
             Pending::ActionField(mut invocation) => {
                 let field = invocation.action.fields[invocation.values.len()];
                 let value = buf.trim();
-                if let Err(message) = field.validate(value) {
-                    self.input = Some((
-                        format!("{}: {message}", field.label),
-                        value.into(),
-                        Pending::ActionField(invocation),
-                    ));
+                let normalized =
+                    match field.validate_and_normalize_for(Some(invocation.action), value) {
+                        Ok(v) => v,
+                        Err(message) => {
+                            self.input = Some((
+                                format!("{}: {message}", field.label),
+                                value.into(),
+                                Pending::ActionField(invocation),
+                            ));
+                            return;
+                        }
+                    };
+                invocation.values.push(normalized);
+                self.prepare_action(invocation);
+                if self.confirm.is_none() && self.input.is_none() {
+                    self.pending_repair_label = None;
+                }
+            }
+            Pending::GraceMs => {
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    self.request_setting_set(irlume_common::settings::SettingKey::GraceMs, "");
                     return;
                 }
-                invocation.values.push(value.into());
-                self.prepare_action(invocation);
+                match trimmed.parse::<u32>() {
+                    Ok(ms) if ms <= 60_000 => {
+                        self.request_setting_set(
+                            irlume_common::settings::SettingKey::GraceMs,
+                            &ms.to_string(),
+                        );
+                    }
+                    _ => {
+                        self.input = Some((
+                            "Auth grace window in milliseconds (0..=60000; 0 = single attempt, blank = default): Enter a whole number from 0 to 60000.".into(),
+                            trimmed.into(),
+                            Pending::GraceMs,
+                        ));
+                    }
+                }
+            }
+            Pending::SecondaryCameraProfile {
+                pair_name,
+                choice,
+                status_note,
+            } => {
+                let trimmed = buf.trim();
+                let Some(live_choice) = self.camera_choice(&choice.rgb, &choice.ir) else {
+                    self.camera_confirmation = None;
+                    self.set_error("Current camera connection could not be confirmed. Select the camera again.");
+                    return;
+                };
+                if live_choice.supervisor != choice.expected.supervisor_id
+                    || live_choice.candidate != choice.expected.candidate
+                {
+                    self.camera_confirmation = None;
+                    self.set_error("Camera connection changed before profile selection. Select the camera again.");
+                    return;
+                }
+                if self.profiles.iter().any(|p| p.name == trimmed) {
+                    self.camera_confirmation = Some(live_choice);
+                    let rgb = choice.rgb.clone();
+                    let ir = choice.ir.clone();
+                    let selected_profile = trimmed.to_string();
+                    self.confirm = Some((
+                        format!(
+                            "Enroll {pair_name} ({rgb} + {ir}) as a secondary camera for profile '{}' ({})?\n\n\
+                             {status_note} This engages the camera, measures an unmeasured pair if needed, and requests OS approval. Your primary camera enrollment is unchanged.",
+                            printable(&selected_profile),
+                            self.user
+                        ),
+                        "Add camera",
+                        ConfirmAct::Sus(Suspend::EnrollAddCamera {
+                            choice,
+                            profile: Some(selected_profile),
+                        }),
+                    ));
+                } else {
+                    let names: Vec<String> = self
+                        .profiles
+                        .iter()
+                        .map(|prof| printable(&prof.name))
+                        .collect();
+                    self.input = Some((
+                        format!(
+                            "Choose an existing profile name for {pair_name} (available: {}):",
+                            names.join(", ")
+                        ),
+                        trimmed.into(),
+                        Pending::SecondaryCameraProfile {
+                            pair_name,
+                            choice,
+                            status_note,
+                        },
+                    ));
+                }
             }
             // The uninstall challenge: only the exact word proceeds; anything
             // else (including empty / Esc, which submits nothing) cancels.
@@ -3341,7 +3817,23 @@ impl App {
             }
             TopLayer::ContextMenu | TopLayer::PageContextMenu | TopLayer::AuthTestSheet => return,
             TopLayer::MoreActions => {
-                if Self::more_actions_rect(self.modal_bounds(area)).contains((col, row).into()) {
+                if self.more_actions_desc_max.get() > 0
+                    && self
+                        .more_actions_desc_rect
+                        .get()
+                        .contains((col, row).into())
+                {
+                    let cur = self.more_actions_desc_scroll.get();
+                    let max = self.more_actions_desc_max.get();
+                    let next = if direction < 0 {
+                        cur.saturating_sub(1)
+                    } else {
+                        cur.saturating_add(1).min(max)
+                    };
+                    self.more_actions_desc_scroll.set(next);
+                } else if Self::more_actions_rect(self.modal_bounds(area))
+                    .contains((col, row).into())
+                {
                     self.on_key(if direction < 0 {
                         KeyCode::Up
                     } else {
@@ -3562,7 +4054,9 @@ impl App {
                 .position(|&idx| idx == self.sel)
                 .unwrap_or(0),
             ScrollbarKind::Inspector => usize::from(self.inspector_view.get().2),
-            ScrollbarKind::DoctorSheet => self.doctor_sheet.as_ref().map_or(0, |s| s.scroll.get()),
+            ScrollbarKind::DoctorSheet => self.doctor_sheet.as_ref().map_or(0, |s| {
+                s.sync_scroll_for_height(s.filtered_indices().len(), s.list_height.get())
+            }),
             ScrollbarKind::DoctorDetail => self
                 .doctor_sheet
                 .as_ref()
@@ -3575,7 +4069,9 @@ impl App {
                 .support_report_sheet
                 .as_ref()
                 .map_or(0, |s| usize::from(s.scroll)),
-            ScrollbarKind::LogsDrawer => self.logs_drawer.as_ref().map_or(0, |d| d.scroll),
+            ScrollbarKind::LogsDrawer => self.logs_drawer.as_ref().map_or(0, |d| {
+                d.sync_scroll_for_height(d.filtered_indices().len(), d.list_height.get())
+            }),
             ScrollbarKind::CommandPalette => self.palette_scroll.get(),
         }
     }
@@ -3685,8 +4181,24 @@ impl App {
         }
     }
 
+    /// Floating toast hitbox covering `(col, row)` when `TopLayer::Page` is active.
+    pub(super) fn toast_hit_at(&self, col: u16, row: u16) -> Option<u64> {
+        if self.top_layer() != TopLayer::Page {
+            return None;
+        }
+        self.click_targets
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(rect, click)| match *click {
+                Click::DismissToast(id) if rect.contains((col, row).into()) => Some(id),
+                _ => None,
+            })
+    }
+
     /// Begin a left-button drag on a scrollbar track or wide split divider, or
-    /// fall through to an ordinary click.
+    /// fall through to an ordinary click. Floating toasts take hit priority over
+    /// scrollbar tracks underneath them (`R2-TUI-BUG-010`).
     pub(super) fn on_mouse_down(&mut self, col: u16, row: u16, area: Rect) {
         if self.mouse_select {
             self.cancel_active_drag();
@@ -3694,6 +4206,13 @@ impl App {
         }
         let log_seq = self.log_seq;
         let toast_seq = self.toast_seq;
+        if let Some(toast_id) = self.toast_hit_at(col, row) {
+            self.cancel_active_drag();
+            self.dismiss_toast(toast_id);
+            self.surface_hidden_activity_feedback(log_seq, toast_seq);
+            self.flush_pending_toast();
+            return;
+        }
         let drag_hit = self
             .drag_regions
             .borrow()
@@ -3835,6 +4354,13 @@ impl App {
                         .unwrap_or(0)
                         .min(max)
                 };
+                // Zero-delta / horizontal thumb drags must not retarget list
+                // selection (`R2-TUI-BUG-002`).
+                if self.active_drag_anchor.is_some()
+                    && pos == self.scrollbar_current_pos(kind).min(max)
+                {
+                    return;
+                }
                 self.apply_scrollbar_position(kind, pos, max);
             }
             DragTarget::SplitDivider { container, .. } => {
@@ -3882,9 +4408,17 @@ impl App {
                         let max_off = len.saturating_sub(page_h);
                         let off = pos.min(max_off);
                         self.more_actions_scroll.set(off);
-                        let next = off.min(len.saturating_sub(1));
-                        if *selected != next {
-                            *selected = next;
+                        // Preserve in-view selection; clamp only when scrolled out (`R2-TUI-BUG-002`).
+                        let prev = *selected;
+                        if *selected < off {
+                            *selected = off.min(len.saturating_sub(1));
+                        } else if *selected >= off.saturating_add(page_h) {
+                            *selected = off
+                                .saturating_add(page_h)
+                                .saturating_sub(1)
+                                .min(len.saturating_sub(1));
+                        }
+                        if *selected != prev {
                             self.more_actions_desc_scroll.set(0);
                         }
                     }
@@ -3896,10 +4430,19 @@ impl App {
             ScrollbarKind::CameraControls => {
                 let total = self.camera_controls_row_count();
                 if total > 0 {
-                    let next = pos.min(total.saturating_sub(1));
-                    self.cam_ctrl_scroll.set(pos.min(max));
-                    if self.cam_ctrl_sel != next {
-                        self.cam_ctrl_sel = next;
+                    let page_h = self.cam_ctrl_page_h.get().max(1);
+                    let off = pos.min(max).min(total.saturating_sub(1));
+                    self.cam_ctrl_scroll.set(off);
+                    let prev = self.cam_ctrl_sel;
+                    if self.cam_ctrl_sel < off {
+                        self.cam_ctrl_sel = off;
+                    } else if self.cam_ctrl_sel >= off.saturating_add(page_h) {
+                        self.cam_ctrl_sel = off
+                            .saturating_add(page_h)
+                            .saturating_sub(1)
+                            .min(total.saturating_sub(1));
+                    }
+                    if self.cam_ctrl_sel != prev {
                         self.settings_filter_anchor = None;
                         self.inspector_scroll = 0;
                     }
@@ -3936,14 +4479,32 @@ impl App {
             }
             ScrollbarKind::DoctorSheet => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
-                    let prev = sheet.selected;
-                    let next = pos.min(max);
-                    sheet.feedback = None;
-                    sheet.scroll.set(next);
-                    sheet.selected = next;
-                    sheet.clamp_selection();
-                    if sheet.selected != prev {
-                        sheet.detail_scroll = 0;
+                    let len = sheet.filtered_indices().len();
+                    if len > 0 {
+                        let h = sheet.list_height.get().max(1);
+                        let prev = sheet.selected;
+                        let prev_scroll = sheet.scroll.get();
+                        let prev_id = sheet.selected_check_id();
+                        let off = pos.min(max).min(len.saturating_sub(h));
+                        sheet.scroll.set(off);
+                        if sheet.selected < off {
+                            sheet.selected = off;
+                        } else if sheet.selected >= off.saturating_add(h) {
+                            sheet.selected = off
+                                .saturating_add(h)
+                                .saturating_sub(1)
+                                .min(len.saturating_sub(1));
+                        }
+                        sheet.clamp_selection();
+                        if sheet.selected != prev {
+                            sheet.detail_scroll = 0;
+                        }
+                        if off != prev_scroll
+                            || sheet.selected != prev
+                            || sheet.selected_check_id() != prev_id
+                        {
+                            sheet.feedback = None;
+                        }
                     }
                 }
             }
@@ -3972,11 +4533,31 @@ impl App {
             }
             ScrollbarKind::LogsDrawer => {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
-                    drawer.feedback = None;
+                    let len = drawer.filtered_indices().len();
+                    let h = drawer.list_height.get().max(1);
+                    let prev_scroll = drawer.scroll;
+                    let prev_following = drawer.following;
+                    let prev_seq = drawer.selected_entry_seq();
+                    let off = pos.min(max).min(len.saturating_sub(h));
                     drawer.following = pos >= max;
-                    drawer.scroll = pos.min(max);
-                    drawer.selected = drawer.scroll;
+                    drawer.scroll = off;
+                    if drawer.following {
+                        drawer.selected = len.saturating_sub(1);
+                    } else if drawer.selected < off {
+                        drawer.selected = off.min(len.saturating_sub(1));
+                    } else if drawer.selected >= off.saturating_add(h) {
+                        drawer.selected = off
+                            .saturating_add(h)
+                            .saturating_sub(1)
+                            .min(len.saturating_sub(1));
+                    }
                     drawer.clamp_view();
+                    if drawer.scroll != prev_scroll
+                        || drawer.following != prev_following
+                        || drawer.selected_entry_seq() != prev_seq
+                    {
+                        drawer.feedback = None;
+                    }
                 }
             }
             ScrollbarKind::CommandPalette => {
@@ -4151,7 +4732,10 @@ impl App {
                 let Some(&row_kind) = rows.get(idx) else {
                     return;
                 };
-                self.sel = idx;
+                if self.sel != idx {
+                    self.sel = idx;
+                    self.inspector_scroll = 0;
+                }
                 match row_kind {
                     Row::Profile(pi) | Row::PrimaryCamera(pi) => {
                         let name = self.profiles[pi].name.clone();
@@ -4222,8 +4806,12 @@ impl App {
                 let Some(pair) = self.pairs.get(idx).cloned() else {
                     return;
                 };
-                self.cam_sel = idx;
+                if self.cam_sel != idx {
+                    self.cam_sel = idx;
+                    self.inspector_scroll = 0;
+                }
                 let role = self.camera_role(&pair);
+                let configured = self.is_configured_camera_pair(&pair);
                 let mut items = vec![
                     PageContextMenuItem::details("Camera Details"),
                     PageContextMenuItem::key("Use This Camera Pair…", "u", 'u'),
@@ -4235,8 +4823,10 @@ impl App {
                         'a',
                     ));
                 }
-                items.push(PageContextMenuItem::key("Tune Capture Mode…", "t", 't'));
-                items.push(PageContextMenuItem::key("Inspect Qualification…", "c", 'c'));
+                if configured {
+                    items.push(PageContextMenuItem::key("Tune Capture Mode…", "t", 't'));
+                    items.push(PageContextMenuItem::key("Inspect Qualification…", "c", 'c'));
+                }
                 items.push(PageContextMenuItem::copy_cli(format!(
                     "sudo irlume set-cameras {} {}",
                     crate::enroll_cmd::shell_single_quote(&pair.rgb),
@@ -4254,7 +4844,10 @@ impl App {
                 let Some(check) = self.repair.get(idx).cloned() else {
                     return;
                 };
-                self.repair_sel = idx;
+                if self.repair_sel != idx {
+                    self.repair_sel = idx;
+                    self.inspector_scroll = 0;
+                }
                 self.repair_reveal.set(true);
                 let fix_id = diagnostic_fix_id(&check.fix);
                 let mut items = vec![PageContextMenuItem::diagnostic_details(
@@ -4430,8 +5023,11 @@ impl App {
             self.clipboard_output.extend_from_slice(seq.as_bytes());
         }
         if emitted.is_some() {
-            self.log('✓', format!("copied CLI command: {command}"));
-            self.show_toast("Copied CLI command to clipboard", false);
+            self.log(
+                '✓',
+                format!("clipboard request sent (CLI command): {command}"),
+            );
+            self.show_toast("Clipboard request sent (CLI command)", false);
             widgets::context_menu::CopyOutcome::SentToClipboard
         } else {
             self.log('·', format!("CLI command: {command}"));
@@ -4456,8 +5052,8 @@ impl App {
             self.clipboard_output.extend_from_slice(seq.as_bytes());
         }
         if emitted.is_some() {
-            self.log('✓', format!("copied {label}"));
-            self.show_toast(format!("Copied {label} to clipboard"), false);
+            self.log('✓', format!("clipboard request sent ({label})"));
+            self.show_toast(format!("Clipboard request sent ({label})"), false);
             widgets::context_menu::CopyOutcome::SentToClipboard
         } else if echo_on_fallback {
             self.log('·', format!("{label}: {text}"));
@@ -4650,6 +5246,11 @@ impl App {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
                         drawer.feedback = None;
                         drawer.toggle_follow();
+                    }
+                }
+                Some(Click::LogsToggleSource) if top == TopLayer::LogsDrawer => {
+                    if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.toggle_source();
                     }
                 }
                 Some(Click::LogsSudoHandoff) if top == TopLayer::LogsDrawer => {
@@ -4930,6 +5531,7 @@ impl App {
                 | Click::LogsLevel(_)
                 | Click::LogsRow(_)
                 | Click::LogsToggleFollow
+                | Click::LogsToggleSource
                 | Click::LogsSudoHandoff
                 | Click::ScrollLogsDrawer(_)
                 | Click::ScrollCommandPalette(_) => {}
@@ -5084,7 +5686,11 @@ impl App {
                 Click::Hub(i) => {
                     if let Some((_, _, target)) = self.hub_rows().get(i).copied() {
                         self.hub_sel = i;
-                        self.enter_screen(target);
+                        if target == SC_REPAIR {
+                            self.open_diagnostics_for_overview_problem();
+                        } else {
+                            self.enter_screen(target);
+                        }
                     }
                 }
                 Click::Select(i) => match self.screen {
@@ -5198,33 +5804,30 @@ impl App {
             SC_WELCOME => self.welcome_screen_actions(),
             SC_REPAIR => self.repair_screen_actions(),
             SC_CAMERAS => self.cameras_screen_actions(),
-            SC_CAMERA_CONTROLS if self.restart_needed => &[
-                ("space", "Toggle Setting…"),
-                ("f", "Filter Category"),
-                ("p", "Inspect V4L2…"),
-                ("R", "Reset Defaults…"),
-                ("x", "Restart irlumed…"),
-                ("r", "Refresh"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_CAMERA_CONTROLS => &[
-                ("space", "Toggle Setting…"),
-                ("f", "Filter Category"),
-                ("p", "Inspect V4L2…"),
-                ("R", "Reset Defaults…"),
-                ("r", "Refresh"),
-                ("enter", "Toggle Details"),
-            ],
-            SC_PROFILES => &[
-                ("e", "Enroll Face…"),
-                ("a", "Improve Recognition"),
-                ("R", "Refresh Scans…"),
-                ("n", "Rename…"),
-                ("d", "Delete…"),
-                ("t", "Test Auth…"),
-                ("i", "Test Recognition (RGB)"),
-                ("enter", "Show or Hide Scans"),
-            ],
+            SC_CAMERA_CONTROLS => self.camera_controls_screen_actions(),
+            SC_PROFILES => {
+                let camera_observed_absent = !self.caps.rgb
+                    && !self.reported_caps.rgb
+                    && (self.probes_landed || self.health.is_some());
+                if camera_observed_absent {
+                    &[
+                        ("n", "Rename…"),
+                        ("d", "Delete…"),
+                        ("enter", "Show or Hide Scans"),
+                    ]
+                } else {
+                    &[
+                        ("e", "Enroll Face…"),
+                        ("a", "Improve Recognition"),
+                        ("R", "Refresh Scans…"),
+                        ("n", "Rename…"),
+                        ("d", "Delete…"),
+                        ("t", "Test Auth…"),
+                        ("i", "Test Recognition (RGB)"),
+                        ("enter", "Show or Hide Scans"),
+                    ]
+                }
+            }
             // Both [b] and [p] are guarded in the handler: [b] reseals a seal that
             // must already exist, and [p] refreshes the boot-measurement policy a
             // Tier 2 seal is bound to. Advertising either where its guard cannot
@@ -5255,7 +5858,13 @@ impl App {
                 ],
                 (false, false) => &[("a", "Connect Wallet…"), ("f", "Forget…")],
             },
-            SC_RECOVERY => &[("s", "Set Recovery…"), ("t", "Restore…"), ("f", "Forget…")],
+            SC_RECOVERY => {
+                if self.recovery_setup_blocker().is_some() {
+                    &[("t", "Restore…"), ("f", "Forget…")]
+                } else {
+                    &[("s", "Set Recovery…"), ("t", "Restore…"), ("f", "Forget…")]
+                }
+            }
             SC_FINGERPRINT => &[
                 ("a", "Enroll Finger…"),
                 ("t", "Test Finger"),

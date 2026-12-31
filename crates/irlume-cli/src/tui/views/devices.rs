@@ -144,32 +144,163 @@ impl App {
     }
 
     /// Action key table for Cameras (`SC_CAMERAS`): promotes Refresh,
-    /// Diagnostics, and Camera Controls when no camera pair is present rather
-    /// than unavailable pair-only actions (`Enter`, `u`, `a`).
+    /// Diagnostics, and Camera Controls when no matching camera pair is visible
+    /// rather than unavailable pair-only actions (`Enter`, `u`, `a`), and gates
+    /// IR emitter setup (`s`) when no candidate or configured pair exists.
     pub(in crate::tui) fn cameras_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
-        if self.has_usable_camera_pairs() {
-            &[
+        match (self.has_visible_camera_pair(), self.has_ir_emitter_target()) {
+            (true, true) => &[
                 ("enter", "Camera Details"),
                 ("u", "Use This Camera…"),
                 ("a", "Add Secondary Camera…"),
                 ("r", "Refresh Cameras"),
-                ("c", "Inspect Qualification"),
+                ("c", "Inspect Configured Pair"),
                 ("d", "Camera Diagnostics…"),
                 ("s", "Set Up Emitter…"),
                 ("p", "List Units"),
-                ("t", "Tune Capture…"),
+                ("t", "Tune Capture (Configured)…"),
                 ("o", "Camera Controls"),
-            ]
-        } else {
-            &[
+            ],
+            (true, false) => &[
+                ("enter", "Camera Details"),
+                ("u", "Use This Camera…"),
+                ("a", "Add Secondary Camera…"),
+                ("r", "Refresh Cameras"),
+                ("c", "Inspect Configured Pair"),
+                ("d", "Camera Diagnostics…"),
+                ("p", "List Units"),
+                ("t", "Tune Capture (Configured)…"),
+                ("o", "Camera Controls"),
+            ],
+            (false, true) => &[
                 ("r", "Refresh Cameras"),
                 ("d", "Camera Diagnostics…"),
                 ("o", "Camera Controls"),
-                ("c", "Inspect Qualification"),
+                ("c", "Inspect Configured Pair"),
                 ("s", "Set Up Emitter…"),
                 ("p", "List Units"),
-                ("t", "Tune Capture…"),
-            ]
+                ("t", "Tune Capture (Configured)…"),
+            ],
+            (false, false) => &[
+                ("r", "Refresh Cameras"),
+                ("d", "Camera Diagnostics…"),
+                ("o", "Camera Controls"),
+                ("c", "Inspect Configured Pair"),
+                ("p", "List Units"),
+                ("t", "Tune Capture (Configured)…"),
+            ],
+        }
+    }
+
+    /// True when Cameras has a visible matching pair under the current filter.
+    pub(in crate::tui) fn has_visible_camera_pair(&self) -> bool {
+        self.has_usable_camera_pairs()
+            && (self.active_filter_query().is_none() || !self.filtered_camera_indices().is_empty())
+    }
+
+    /// True unless camera absence is positively observed (empty classified list,
+    /// empty passive UVC inventory, or daemon `tier == "none"` with no camera
+    /// nodes) (`VM-VIS-006`).
+    pub(in crate::tui) fn has_ir_emitter_target(&self) -> bool {
+        let has_configured = self
+            .health
+            .as_ref()
+            .is_some_and(|h| h.ir_dev.as_deref().is_some_and(|d| !d.is_empty()));
+        let has_candidate = self
+            .current_inventory()
+            .is_some_and(|inv| !inv.candidates.is_empty());
+        let has_pair = !self.pairs.is_empty();
+        if has_configured || has_candidate || has_pair {
+            return true;
+        }
+        let observed_empty_pairs = self.pairs_known && self.pairs.is_empty();
+        let observed_empty_inv = self
+            .current_inventory()
+            .is_some_and(|inv| inv.candidates.is_empty());
+        let observed_none_tier = self
+            .health
+            .as_ref()
+            .is_some_and(|h| h.tier == "none" && h.rgb_dev.is_none() && h.ir_dev.is_none());
+        !(observed_empty_pairs || observed_empty_inv || observed_none_tier)
+    }
+
+    /// Matching read-only candidate endpoint strings when `SC_CAMERAS` is in
+    /// candidate-only mode (`R2-TUI-BUG-014`).
+    pub(in crate::tui) fn filtered_camera_candidate_labels(&self) -> Vec<String> {
+        let Some(inventory) = self.current_inventory() else {
+            return Vec::new();
+        };
+        let query = self
+            .active_filter_query()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        inventory
+            .candidates
+            .iter()
+            .map(|c| c.endpoint_paths.join(" + "))
+            .filter(|label| query.is_none_or(|q| Self::filter_matches(q, label)))
+            .collect()
+    }
+
+    /// True when `pair` is the daemon's currently known configured pair under a
+    /// usable `Source::Health` observation.
+    pub(in crate::tui) fn is_configured_camera_pair(
+        &self,
+        pair: &irlume_common::CameraPairInfo,
+    ) -> bool {
+        self.source_usable(Source::Health)
+            && self.health.as_ref().is_some_and(|h| {
+                h.rgb_dev
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty() && r == pair.rgb)
+                    && h.ir_dev
+                        .as_deref()
+                        .is_some_and(|i| !i.is_empty() && i == pair.ir)
+            })
+    }
+
+    /// Safe display label for a camera pair without raw `/dev/video*` paths.
+    pub(in crate::tui) fn camera_pair_safe_scope_name(
+        pair: &irlume_common::CameraPairInfo,
+    ) -> String {
+        pair.name
+            .as_deref()
+            .map(printable)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if pair.fixed {
+                    "built-in camera pair".into()
+                } else {
+                    "external USB camera pair".into()
+                }
+            })
+    }
+
+    /// Safe display name for the daemon's currently configured pair, when both
+    /// `Source::Health` and a matching classified pair are usable. Never emits
+    /// raw `/dev/video*` device paths.
+    pub(in crate::tui) fn configured_pair_safe_name(&self) -> Option<String> {
+        if !self.source_usable(Source::Health) {
+            return None;
+        }
+        let h = self.health.as_ref()?;
+        let rgb = h.rgb_dev.as_deref().filter(|s| !s.is_empty())?;
+        let ir = h.ir_dev.as_deref().filter(|s| !s.is_empty())?;
+        if self.source_usable(Source::Cameras) {
+            if let Some(pair) = self.pairs.iter().find(|p| p.rgb == rgb && p.ir == ir) {
+                return Some(Self::camera_pair_safe_scope_name(pair));
+            }
+        }
+        Some("current daemon pair".into())
+    }
+
+    /// Compact scope line naming the daemon's configured camera pair for
+    /// confirmation modals (`R2-TUI-UX-001` / `R2-TUI-BUG-001`).
+    pub(in crate::tui) fn configured_pair_scope_label(&self) -> String {
+        match self.configured_pair_safe_name() {
+            Some(name) => format!("Configured pair: {name}"),
+            None => "Configured pair: unknown (refresh observations)".into(),
         }
     }
 
@@ -400,10 +531,24 @@ impl App {
         } else {
             Vec::new()
         };
+        let active_query = self
+            .active_filter_query()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let filtered_candidates: Vec<String> = if pairs.is_empty() {
+            self.filtered_camera_candidate_labels()
+        } else {
+            Vec::new()
+        };
+        let candidate_filter_empty = pairs.is_empty()
+            && inventory.is_some_and(|inv| !inv.candidates.is_empty())
+            && active_query.is_some()
+            && filtered_candidates.is_empty();
         let readonly_row_count = if pairs.is_empty() {
-            let cand_n = inventory.map_or(0, |value| value.candidates.len());
-            if cand_n > 0 {
-                cand_n
+            if !filtered_candidates.is_empty() {
+                filtered_candidates.len()
+            } else if candidate_filter_empty {
+                1
             } else if mipi_lines > 0 {
                 mipi_lines
             } else {
@@ -463,20 +608,25 @@ impl App {
         let mut ro_scroll_offset = 0usize;
         let items: Vec<ListItem> = if pairs.is_empty() {
             let mut ro_lines: Vec<Line<'static>> = Vec::new();
-            if let Some(inventory) = inventory {
-                for candidate in &inventory.candidates {
+            if inventory.is_some() {
+                for label in &filtered_candidates {
                     ro_lines.push(clip_line(
                         Line::raw(format!(
-                            " ◐ {} · {}",
+                            " ◐ {} · {label}",
                             if self.camera_load.is_some() {
                                 "Inspecting"
                             } else {
                                 "Attached; inspect roles"
                             },
-                            candidate.endpoint_paths.join(" + ")
                         )),
                         row_width,
                     ));
+                }
+                if candidate_filter_empty {
+                    ro_lines.push(Line::from(Span::styled(
+                        "No camera candidates match the active filter (press Esc to clear).",
+                        theme.muted_style(),
+                    )));
                 }
             }
             if ro_lines.is_empty() {
@@ -666,7 +816,7 @@ impl App {
             let last = ro_scroll_offset
                 .saturating_add(visible_ro_rows)
                 .min(total_ro);
-            let noun = if inventory.is_some_and(|inv| !inv.candidates.is_empty()) {
+            let noun = if !filtered_candidates.is_empty() {
                 "candidates"
             } else if !wrapped_mipi.is_empty() {
                 "advisory lines"
@@ -674,7 +824,7 @@ impl App {
                 "lines"
             };
             format!("Cameras  ({noun} {first}-{last} of {total_ro} · ↑↓ scroll)")
-        } else if pairs.is_empty() {
+        } else if pairs.is_empty() || filtered_indices.is_empty() {
             "Cameras".to_string()
         } else {
             "Cameras  (● active · ↑↓ select · Enter details · u use · a add)".to_string()
@@ -941,11 +1091,11 @@ impl App {
         let split_pairs = match self.health.as_ref().map(|h| h.split_trust) {
             None => Span::styled("◐ unobserved (see Diagnostics)", theme.muted_style()),
             Some(Some(true)) => Span::styled(
-                "⚠ experimental (sudo irlume split status)",
+                "⚠ running (split experimental status)",
                 Style::new().fg(theme.warn),
             ),
             Some(Some(false)) => Span::styled(
-                "○ disabled (irlume split experimental)",
+                "○ off (running; split experimental status)",
                 theme.muted_style(),
             ),
             Some(None) => Span::styled("◐ unsupported (older daemon)", theme.muted_style()),
@@ -964,13 +1114,18 @@ impl App {
         lines.push(Line::raw(""));
         let mut targets = Vec::new();
         let mut cam_buttons = Vec::new();
-        if pairs.is_empty() {
+        let has_emitter = self.has_ir_emitter_target();
+        if selected_pair.is_none() {
             cam_buttons.extend([
                 widgets::ActionButton::primary("r", "Refresh"),
                 widgets::ActionButton::secondary("d", "Diagnostics"),
                 widgets::ActionButton::secondary("o", "Camera Controls"),
                 widgets::ActionButton::secondary("c", "Qualification"),
-                widgets::ActionButton::secondary("s", "IR Emitter"),
+            ]);
+            if has_emitter {
+                cam_buttons.push(widgets::ActionButton::secondary("s", "IR Emitter"));
+            }
+            cam_buttons.extend([
                 widgets::ActionButton::secondary("t", "Tune Capture"),
                 widgets::ActionButton::secondary("p", "List Units"),
             ]);
@@ -986,7 +1141,11 @@ impl App {
                 widgets::ActionButton::secondary("r", "Refresh"),
                 widgets::ActionButton::secondary("c", "Qualification"),
                 widgets::ActionButton::secondary("d", "Diagnostics"),
-                widgets::ActionButton::secondary("s", "IR Emitter"),
+            ]);
+            if has_emitter {
+                cam_buttons.push(widgets::ActionButton::secondary("s", "IR Emitter"));
+            }
+            cam_buttons.extend([
                 widgets::ActionButton::secondary("t", "Tune Capture"),
                 widgets::ActionButton::secondary("p", "List Units"),
             ]);
@@ -1061,15 +1220,51 @@ impl App {
         use widgets::InspectorItem;
         let theme = th();
         let Some(p) = selected else {
-            return widgets::InspectorSpec::new(vec![InspectorItem::Text {
-                line: Line::from(Span::styled(
-                    "  select a camera to see its details",
-                    theme.muted_style(),
-                )),
-                indent: 2,
-                action: None,
-                required: false,
-            }]);
+            let mut items = Vec::new();
+            if self.pairs.is_empty() {
+                items.push(InspectorItem::Section("Camera prerequisites".into()));
+                let summary = if self
+                    .current_inventory()
+                    .is_some_and(|inv| !inv.candidates.is_empty())
+                {
+                    "UVC camera nodes were spotted in passive inventory, but no classified RGB+IR pair is ready yet. Refresh Cameras or open Diagnostics."
+                } else if self.current_inventory().is_some() {
+                    "No UVC RGB+IR camera pair is currently attached. Face unlock needs a standard USB/UVC webcam (RGB+IR for login, or RGB-only for convenience lock screens)."
+                } else {
+                    "Current camera inventory is unavailable; no hardware absence is inferred. Refresh Cameras or open Diagnostics."
+                };
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(format!("  {summary}"), theme.muted_style())),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+                if !self.probes.mipi_advisories.is_empty() {
+                    items.push(InspectorItem::Blank);
+                    for adv in &self.probes.mipi_advisories {
+                        items.push(InspectorItem::Text {
+                            line: Line::from(Span::styled(
+                                format!("  ⚠ {}", printable(adv)),
+                                Style::new().fg(theme.warn),
+                            )),
+                            indent: 2,
+                            action: None,
+                            required: false,
+                        });
+                    }
+                }
+            } else {
+                items.push(InspectorItem::Text {
+                    line: Line::from(Span::styled(
+                        "  No camera pair matches the active filter (press Esc to clear), then select a camera to see its details.",
+                        theme.muted_style(),
+                    )),
+                    indent: 2,
+                    action: None,
+                    required: false,
+                });
+            }
+            return widgets::InspectorSpec::new(items);
         };
 
         let configured = argb == p.rgb && air == p.ir;

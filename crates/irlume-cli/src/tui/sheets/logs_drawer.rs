@@ -77,27 +77,199 @@ pub(in crate::tui) const MAX_LOG_LINE_BYTES: usize = 4096;
 /// metadata and multi-kilobyte `MESSAGE` payloads while bounding memory strictly.
 pub(in crate::tui) const MAX_RAW_JSON_BYTES: usize = 65536;
 
-/// Arguments passed to `journalctl` for the in-TUI Authentication Logs drawer.
-/// Uses `--all` so systemd emits `> 4096`-byte `MESSAGE` payloads instead of
-/// `null`, uses the shared `crate::logs::PATTERN` upstream so helper-unit
-/// records (such as `irlume: another irlume PAM operation` from
-/// `irlume-reconcile.service` and `irlume-lightdm-*` units) reach Rust's
-/// stricter `is_relevant_journal_record` filter, and uses `--output-fields` to
-/// trim unrelated metadata before JSON parsing.
-pub(in crate::tui) fn journalctl_drawer_args() -> Vec<&'static str> {
-    vec![
+/// Journal stream source selected inside [`LogsDrawer`] (`R2-DIAG-BUG-023` / `R2-VM-BACK-001`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::tui) enum LogSource {
+    /// General auth view: source-selected irlume systemd units plus known
+    /// irlume/PAM/keyring syslog identifiers (with no `-g` message prefilter).
+    #[default]
+    Auth,
+    /// Local helper view: selected strictly by local helper syslog identifiers
+    /// (`irlume-gkr-unlock`, `irlume-kwallet-init`, `irlume-password-verify`,
+    /// `irlume-fprintd`, `pam_irlume`, `pam_irlume_view`, keyring helpers)
+    /// without any `-g` message prefilter.
+    Helpers,
+}
+
+impl LogSource {
+    pub(in crate::tui) const fn label(self) -> &'static str {
+        match self {
+            Self::Auth => "Auth",
+            Self::Helpers => "Helpers",
+        }
+    }
+
+    pub(in crate::tui) const fn toggle(self) -> Self {
+        match self {
+            Self::Auth => Self::Helpers,
+            Self::Helpers => Self::Auth,
+        }
+    }
+}
+
+/// Initial history target applied *after* source-aware relevance filtering so
+/// unrelated host traffic (such as 200 non-irlume `sudo` lines) never hides
+/// earlier `pam_irlume` or helper failures.
+pub(in crate::tui) const INITIAL_HISTORY_MATCHES: usize = 200;
+
+/// Upper bound on raw journal lines scanned in reverse to collect initial
+/// history so busy hosts stay fast and bounded.
+pub(in crate::tui) const INITIAL_HISTORY_SCAN_CAP: usize = 10_000;
+
+const MAX_CURSOR_BYTES: usize = 1024;
+
+/// Append `SYSLOG_IDENTIFIER=` matches for every PAM caller service in
+/// `irlume_common::pam_service::SERVICES` plus host helper binaries whose
+/// syslog identifier differs from the PAM service name.
+fn append_pam_caller_identifiers(args: &mut Vec<String>) {
+    for ident in [
+        "polkit-agent-helper-1",
+        "sddm-helper",
+        "kscreenlocker_greet",
+        "gdm-session-worker",
+        "cockpit-session",
+    ] {
+        let entry = format!("SYSLOG_IDENTIFIER={ident}");
+        if !args.contains(&entry) {
+            args.push(entry);
+        }
+    }
+    for &(service, _) in irlume_common::pam_service::SERVICES {
+        let entry = format!("SYSLOG_IDENTIFIER={service}");
+        if !args.contains(&entry) {
+            args.push(entry);
+        }
+    }
+}
+
+fn append_source_filters(args: &mut Vec<String>, source: LogSource) {
+    match source {
+        LogSource::Auth => {
+            args.extend(
+                [
+                    "_SYSTEMD_UNIT=irlumed.service",
+                    "_SYSTEMD_UNIT=irlume-reconcile.service",
+                    "_SYSTEMD_UNIT=irlume-retry-reset.service",
+                    "_SYSTEMD_UNIT=irlume-lightdm-prepare.service",
+                    "_SYSTEMD_UNIT=irlume-lightdm-refresh.service",
+                    "+",
+                    "UNIT=irlumed.service",
+                    "UNIT=irlumed.socket",
+                    "UNIT=irlume-reconcile.service",
+                    "UNIT=irlume-reconcile.timer",
+                    "UNIT=irlume-reconcile.path",
+                    "UNIT=irlume-retry-reset.service",
+                    "UNIT=irlume-lightdm-prepare.service",
+                    "UNIT=irlume-lightdm-refresh.service",
+                    "UNIT=irlume-lightdm-refresh.path",
+                    "UNIT=irlume-lightdm-refresh.timer",
+                    "+",
+                    "SYSLOG_IDENTIFIER=irlumed",
+                    "SYSLOG_IDENTIFIER=irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume_view",
+                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                    "SYSLOG_IDENTIFIER=irlume-password-verify",
+                    "SYSLOG_IDENTIFIER=irlume-fprintd",
+                    "SYSLOG_IDENTIFIER=gkr-pam",
+                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                    "SYSLOG_IDENTIFIER=pam_kwallet5",
+                    "SYSLOG_IDENTIFIER=pam_kwallet",
+                    "SYSLOG_IDENTIFIER=pam_oo7",
+                    "SYSLOG_IDENTIFIER=oo7-daemon",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            append_pam_caller_identifiers(args);
+        }
+        LogSource::Helpers => {
+            args.extend(
+                [
+                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
+                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
+                    "SYSLOG_IDENTIFIER=irlume-password-verify",
+                    "SYSLOG_IDENTIFIER=irlume-fprintd",
+                    "SYSLOG_IDENTIFIER=pam_irlume",
+                    "SYSLOG_IDENTIFIER=pam_irlume_view",
+                    "SYSLOG_IDENTIFIER=gkr-pam",
+                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
+                    "SYSLOG_IDENTIFIER=pam_kwallet5",
+                    "SYSLOG_IDENTIFIER=pam_kwallet",
+                    "SYSLOG_IDENTIFIER=pam_oo7",
+                    "SYSLOG_IDENTIFIER=oo7-daemon",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            // Include PAM host callers (e.g. `gdm-password`, `lightdm`,
+            // `sddm-helper`) so PAM-hosted helper/keyring hand-off failures are
+            // captured upstream and retained by `message_mentions_local_helper_handoff`.
+            append_pam_caller_identifiers(args);
+        }
+    }
+}
+
+/// Source-aware `journalctl` arguments for Phase 1 bounded reverse history scan
+/// (`R2-VM-BACK-001` & `R2-DIAG-BUG-023`). Uses `--all` so systemd emits
+/// `> 4096`-byte `MESSAGE` payloads instead of `null`, scans backward with a
+/// bounded cap (`INITIAL_HISTORY_SCAN_CAP`) so the 200-entry history target is
+/// applied *after* relevance filtering, and never uses `-g`.
+pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--no-pager",
         "--all",
         "-b",
-        "-f",
+        "-r",
         "-n",
-        "200",
+        "10000",
         "-o",
         "json",
         "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
-        "-g",
-        crate::logs::PATTERN,
     ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    append_source_filters(&mut args, source);
+    args
+}
+
+/// Source-aware `journalctl` arguments for Phase 2 live follow streaming after
+/// the initial bounded reverse history scan, handing off cleanly via
+/// `--after-cursor=` when Phase 1 observed any journal entry (even a
+/// non-matching entry) or following from `-b --no-tail` when Phase 1 saw an
+/// empty matching boot journal so >10 inter-phase entries are never truncated
+/// by `journalctl -f`'s default 10-line tail.
+pub(in crate::tui) fn journalctl_drawer_follow_args_for(
+    source: LogSource,
+    after_cursor: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--no-pager".into(), "--all".into(), "-f".into()];
+    match after_cursor {
+        Some(cursor) => args.push(format!("--after-cursor={cursor}")),
+        None => {
+            args.push("-b".into());
+            args.push("--no-tail".into());
+        }
+    }
+    args.extend(
+        [
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    append_source_filters(&mut args, source);
+    args
+}
+
+/// Default source-aware `journalctl` arguments for [`LogsDrawer`].
+#[cfg(test)]
+pub(in crate::tui) fn journalctl_drawer_args() -> Vec<String> {
+    journalctl_drawer_args_for(LogSource::Auth)
 }
 
 /// Bounded queue capacity between the `journalctl` worker and the UI thread.
@@ -524,52 +696,154 @@ fn is_irlume_syslog_identifier(ident: &str) -> bool {
             | "irlume"
             | "pam_irlume"
             | "pam_irlume_view"
+            | "irlume-gkr-unlock"
+            | "irlume-kwallet-init"
+            | "irlume-password-verify"
+            | "irlume-fprintd"
+            | "irlume-reconcile"
+            | "irlume-retry-reset"
+            | "irlume-pam-view"
             | "gkr-pam"
             | "oo7-daemon"
             | "pam_gnome_keyring"
             | "pam_oo7"
-    ) || lower.starts_with("irlume-")
+    ) || lower.starts_with("irlume-lightdm-")
         || lower.starts_with("pam_kwallet")
 }
 
+/// True when `ident` is a local PAM or keyring helper identifier (`R2-DIAG-BUG-023`).
+pub(in crate::tui) fn is_local_helper_identifier(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "irlume-gkr-unlock"
+            | "irlume-kwallet-init"
+            | "irlume-password-verify"
+            | "irlume-fprintd"
+            | "pam_irlume"
+            | "pam_irlume_view"
+            | "gkr-pam"
+            | "pam_gnome_keyring"
+            | "pam_oo7"
+            | "oo7-daemon"
+    ) || lower.starts_with("pam_kwallet")
+}
+
+fn is_ident_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Token-aware substring search: requires non-identifier boundaries before
+/// `token` (and after `token` for exact tokens, or allowing `-`/digits for
+/// helper/module prefixes) so `irlumed` never matches `irlumedemo` and
+/// `irlume-qa` never matches (`R2-VM-BACK-001`).
+fn contains_component_token(haystack: &str, token: &str, allow_suffix_segment: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !is_ident_word_char(bytes[idx - 1]);
+        if !before_ok {
+            continue;
+        }
+        let end = idx + token.len();
+        let after_ok = if end >= bytes.len() {
+            true
+        } else if allow_suffix_segment {
+            let next = bytes[end];
+            !next.is_ascii_alphabetic() && next != b'_'
+        } else {
+            !is_ident_word_char(bytes[end])
+        };
+        if after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Tokens inside a journal `MESSAGE` that indicate an irlume / PAM / keyring
-/// authentication event without matching an account name such as `irlume-qa`.
+/// authentication event without matching unrelated identifiers or usernames
+/// such as `irlumedemo` or `irlume-qa` (`R2-VM-BACK-001`).
 fn message_mentions_irlume_component(message: &str) -> bool {
-    const TOKENS: [&str; 14] = [
+    const EXACT_TOKENS: [&str; 9] = [
         "irlumed",
         "pam_irlume",
+        "pam_irlume_view",
         "irlume-reconcile",
         "irlume-retry-reset",
+        "pam_gnome_keyring",
+        "gkr-pam",
+        "pam_oo7",
+        "oo7-daemon",
+    ];
+    const PREFIX_TOKENS: [&str; 6] = [
         "irlume-lightdm",
         "irlume-gkr",
         "irlume-kwallet",
         "irlume-password",
         "irlume-fprintd",
         "pam_kwallet",
+    ];
+    let lower = message.to_ascii_lowercase();
+    EXACT_TOKENS
+        .iter()
+        .any(|tok| contains_component_token(&lower, tok, false))
+        || PREFIX_TOKENS
+            .iter()
+            .any(|tok| contains_component_token(&lower, tok, true))
+}
+
+/// Tokens inside a journal `MESSAGE` emitted under a PAM caller's
+/// `SYSLOG_IDENTIFIER` (e.g. `gdm-password`, `lightdm`, `sddm-helper`) that
+/// indicate a PAM or keyring helper hand-off event (`LogSource::Helpers`).
+fn message_mentions_local_helper_handoff(message: &str) -> bool {
+    const HELPER_EXACT: [&str; 6] = [
+        "pam_irlume",
+        "pam_irlume_view",
         "pam_gnome_keyring",
         "gkr-pam",
         "pam_oo7",
         "oo7-daemon",
     ];
+    const HELPER_PREFIX: [&str; 5] = [
+        "irlume-gkr",
+        "irlume-kwallet",
+        "irlume-password",
+        "irlume-fprintd",
+        "pam_kwallet",
+    ];
     let lower = message.to_ascii_lowercase();
-    TOKENS.iter().any(|tok| lower.contains(tok))
+    HELPER_EXACT
+        .iter()
+        .any(|tok| contains_component_token(&lower, tok, false))
+        || HELPER_PREFIX
+            .iter()
+            .any(|tok| contains_component_token(&lower, tok, true))
 }
 
-/// True when a structured systemd journal record belongs in the authentication
-/// logs drawer rather than an unrelated session line mentioning a username.
-pub(in crate::tui) fn is_relevant_journal_record(
+/// True when a structured systemd journal record belongs in the selected log
+/// source rather than an unrelated session line mentioning a username.
+pub(in crate::tui) fn is_relevant_journal_record_for(
+    source: LogSource,
     systemd_unit: Option<&str>,
     target_unit: Option<&str>,
     syslog_identifier: Option<&str>,
     message: &str,
 ) -> bool {
-    if systemd_unit.is_some_and(is_irlume_systemd_unit)
-        || target_unit.is_some_and(is_irlume_systemd_unit)
-        || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
-    {
-        return true;
+    match source {
+        LogSource::Auth => {
+            if systemd_unit.is_some_and(is_irlume_systemd_unit)
+                || target_unit.is_some_and(is_irlume_systemd_unit)
+                || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
+            {
+                return true;
+            }
+            message_mentions_irlume_component(message)
+        }
+        LogSource::Helpers => {
+            syslog_identifier.is_some_and(is_local_helper_identifier)
+                || message_mentions_local_helper_handoff(message)
+        }
     }
-    message_mentions_irlume_component(message)
 }
 
 fn parse_priority_str(s: &str) -> Option<LogLevel> {
@@ -896,12 +1170,18 @@ impl LogEntry {
     /// when the record carries no message.
     #[cfg(test)]
     pub(in crate::tui) fn parse_journal_json(raw: &str) -> Option<Self> {
+        Self::parse_journal_json_for(raw, LogSource::Auth)
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn parse_journal_json_for(raw: &str, source: LogSource) -> Option<Self> {
         let obj: serde_json::Value = serde_json::from_str(raw).ok()?;
-        Self::parse_journal_value(&obj)
+        Self::parse_journal_value_for(&obj, source)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_journal_entry(
+    fn build_journal_entry_for(
+        source: LogSource,
         unit: Option<&str>,
         target_unit: Option<&str>,
         ident: Option<&str>,
@@ -912,7 +1192,7 @@ impl LogEntry {
         force_truncated: bool,
     ) -> Option<Self> {
         let ident = ident.or(unit);
-        if !is_relevant_journal_record(unit, target_unit, ident, message) {
+        if !is_relevant_journal_record_for(source, unit, target_unit, ident, message) {
             return None;
         }
         let ts = realtime_ts.and_then(format_journal_utc_hms);
@@ -941,7 +1221,7 @@ impl LogEntry {
         Some(Self { text: clean, level })
     }
 
-    fn parse_journal_value(obj: &serde_json::Value) -> Option<Self> {
+    fn parse_journal_value_for(obj: &serde_json::Value, source: LogSource) -> Option<Self> {
         let map = obj.as_object()?;
         let message = map.get("MESSAGE").and_then(json_field_text)?;
         let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
@@ -950,7 +1230,8 @@ impl LogEntry {
         let pid = map.get("_PID").and_then(|v| v.as_str());
         let realtime_ts = map.get("__REALTIME_TIMESTAMP").and_then(|v| v.as_str());
         let priority = map.get("PRIORITY").and_then(level_from_journal_priority);
-        Self::build_journal_entry(
+        Self::build_journal_entry_for(
+            source,
             unit,
             target_unit,
             ident,
@@ -965,7 +1246,7 @@ impl LogEntry {
     /// Recover a bounded, filtered entry from an oversized `journalctl -o json`
     /// record truncated at `MAX_RAW_JSON_BYTES`, preserving real `PRIORITY` and
     /// relevance filtering while never dumping raw JSON metadata.
-    fn parse_truncated_journal_json(raw: &str) -> Option<Self> {
+    fn parse_truncated_journal_json_for(raw: &str, source: LogSource) -> Option<Self> {
         const META_CAP: usize = 256;
         const MSG_CAP: usize = MAX_LOG_LINE_BYTES + 512;
 
@@ -1100,7 +1381,8 @@ impl LogEntry {
         }
 
         let message = message?;
-        Self::build_journal_entry(
+        Self::build_journal_entry_for(
+            source,
             unit.as_deref(),
             target_unit.as_deref(),
             ident.as_deref(),
@@ -1116,13 +1398,18 @@ impl LogEntry {
     /// real `PRIORITY` and unit/identifier filtering; oversized truncated JSON
     /// records recover their bounded `MESSAGE` prefix when relevant and drop
     /// unrelated or malformed JSON objects rather than dumping raw metadata.
+    #[cfg(test)]
     pub(in crate::tui) fn parse_stream_line(raw: &str) -> Option<Self> {
+        Self::parse_stream_line_for(raw, LogSource::Auth)
+    }
+
+    pub(in crate::tui) fn parse_stream_line_for(raw: &str, source: LogSource) -> Option<Self> {
         let trimmed = raw.trim_start();
         if trimmed.starts_with('{') {
             if let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                return Self::parse_journal_value(&obj);
+                return Self::parse_journal_value_for(&obj, source);
             }
-            return Self::parse_truncated_journal_json(trimmed);
+            return Self::parse_truncated_journal_json_for(trimmed, source);
         }
         Some(Self::parse(raw))
     }
@@ -1137,6 +1424,7 @@ pub(in crate::tui) enum LogStreamMsg {
 
 pub(in crate::tui) struct LogsDrawer {
     pub entries: VecDeque<LogEntry>,
+    pub source: LogSource,
     pub level_filter: LogLevelFilter,
     pub filter_query: String,
     pub filter_active: bool,
@@ -1151,6 +1439,16 @@ pub(in crate::tui) struct LogsDrawer {
     /// Inline feedback for drawer-local actions such as `[y]` copy so status
     /// never expires invisibly behind the drawer.
     pub feedback: Option<(String, bool)>,
+    /// Monotonic entry sequence IDs parallel to `entries`, used to detect
+    /// selection identity changes across evictions and stream updates (`R2-TUI-BUG-011`).
+    entry_seqs: VecDeque<u64>,
+    next_seq: u64,
+    /// True when this drawer is backed by a live `journalctl` query (rather
+    /// than a static test fixture), so toggling `LogSource` restarts the query
+    /// even after an `Ended` or disconnected stream.
+    live_backed: bool,
+    #[cfg(test)]
+    test_spawner: Option<Box<dyn FnMut(LogSource) -> mpsc::Receiver<LogStreamMsg>>>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<mpsc::Receiver<LogStreamMsg>>,
@@ -1164,6 +1462,10 @@ impl Drop for LogsDrawer {
 
 impl LogsDrawer {
     pub(in crate::tui) fn spawn() -> Self {
+        Self::spawn_for(LogSource::Auth)
+    }
+
+    pub(in crate::tui) fn spawn_for(source: LogSource) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
@@ -1172,10 +1474,11 @@ impl LogsDrawer {
         let _ = std::thread::Builder::new()
             .name("tui-logs-drawer".into())
             .spawn(move || {
-                run_journalctl_worker(stop_w, child_w, tx);
+                run_journalctl_worker(source, stop_w, child_w, tx);
             });
         Self {
             entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            source,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1188,6 +1491,11 @@ impl LogsDrawer {
             stream_error: None,
             streaming: true,
             feedback: None,
+            entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
+            next_seq: 1,
+            live_backed: true,
+            #[cfg(test)]
+            test_spawner: None,
             stop,
             child: child_slot,
             rx: Some(rx),
@@ -1198,6 +1506,7 @@ impl LogsDrawer {
     pub(in crate::tui) fn from_receiver(rx: mpsc::Receiver<LogStreamMsg>) -> Self {
         Self {
             entries: VecDeque::with_capacity(MAX_LOG_LINES),
+            source: LogSource::Auth,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1210,6 +1519,10 @@ impl LogsDrawer {
             stream_error: None,
             streaming: true,
             feedback: None,
+            entry_seqs: VecDeque::with_capacity(MAX_LOG_LINES),
+            next_seq: 1,
+            live_backed: true,
+            test_spawner: None,
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             rx: Some(rx),
@@ -1217,17 +1530,33 @@ impl LogsDrawer {
     }
 
     #[cfg(test)]
+    pub(in crate::tui) fn from_receiver_with_spawner(
+        rx: mpsc::Receiver<LogStreamMsg>,
+        spawner: impl FnMut(LogSource) -> mpsc::Receiver<LogStreamMsg> + 'static,
+    ) -> Self {
+        let mut drawer = Self::from_receiver(rx);
+        drawer.test_spawner = Some(Box::new(spawner));
+        drawer
+    }
+
+    #[cfg(test)]
     pub(in crate::tui) fn from_entries(lines: &[&str], permission_denied: Option<&str>) -> Self {
         let mut entries = VecDeque::with_capacity(MAX_LOG_LINES);
+        let mut entry_seqs = VecDeque::with_capacity(MAX_LOG_LINES);
+        let mut next_seq = 1u64;
         for line in lines {
             if entries.len() >= MAX_LOG_LINES {
                 entries.pop_front();
+                entry_seqs.pop_front();
             }
             entries.push_back(LogEntry::parse(line));
+            entry_seqs.push_back(next_seq);
+            next_seq = next_seq.wrapping_add(1);
         }
         let selected = entries.len().saturating_sub(1);
         Self {
             entries,
+            source: LogSource::Auth,
             level_filter: LogLevelFilter::All,
             filter_query: String::new(),
             filter_active: false,
@@ -1240,6 +1569,10 @@ impl LogsDrawer {
             stream_error: None,
             streaming: false,
             feedback: None,
+            entry_seqs,
+            next_seq,
+            live_backed: false,
+            test_spawner: None,
             stop: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             rx: None,
@@ -1259,21 +1592,95 @@ impl LogsDrawer {
         self.rx = None;
     }
 
+    /// Switch between the general auth view and the explicit local helper view
+    /// (`R2-DIAG-BUG-023`), terminating any previous stream cleanly, clearing
+    /// prior source records/errors, and restarting the query when backed by a
+    /// live stream (even if the previous stream had already ended or errored).
+    pub(in crate::tui) fn toggle_source(&mut self) {
+        let next = self.source.toggle();
+        let should_restart = self.live_backed || self.rx.is_some() || self.streaming;
+        self.stop_and_reap();
+        self.source = next;
+        self.feedback = None;
+        if should_restart {
+            self.entries.clear();
+            self.entry_seqs.clear();
+            self.selected = 0;
+            self.scroll = 0;
+            self.following = true;
+            self.permission_denied = None;
+            self.stream_error = None;
+            #[cfg(test)]
+            if let Some(spawner) = self.test_spawner.as_mut() {
+                self.stop = Arc::new(AtomicBool::new(false));
+                self.child = Arc::new(Mutex::new(None));
+                self.rx = Some(spawner(next));
+                self.streaming = true;
+                return;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let (tx, rx) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
+            let stop_w = Arc::clone(&stop);
+            let child_w = Arc::clone(&child_slot);
+            let _ = std::thread::Builder::new()
+                .name("tui-logs-drawer".into())
+                .spawn(move || {
+                    run_journalctl_worker(next, stop_w, child_w, tx);
+                });
+            self.stop = stop;
+            self.child = child_slot;
+            self.rx = Some(rx);
+            self.streaming = true;
+        } else {
+            self.clamp_view();
+        }
+    }
+
     fn entry_matches_filter(&self, entry: &LogEntry) -> bool {
+        if self.source == LogSource::Helpers {
+            let (head, body) = entry
+                .text
+                .split_once(": ")
+                .map_or((entry.text.as_str(), entry.text.as_str()), |(h, b)| (h, b));
+            let ident = head
+                .split_whitespace()
+                .last()
+                .map(|tok| tok.split('[').next().unwrap_or(tok));
+            if !ident.is_some_and(is_local_helper_identifier)
+                && !message_mentions_local_helper_handoff(body)
+            {
+                return false;
+            }
+        }
         let q = self.filter_query.trim().to_ascii_lowercase();
         self.level_filter.matches(entry.level)
             && (q.is_empty() || entry.text.to_ascii_lowercase().contains(&q))
     }
 
+    /// Unique monotonic sequence ID of the currently selected filtered entry,
+    /// or `None` when no entry is selected. Used to invalidate copy feedback
+    /// whenever the selected record changes (`R2-TUI-BUG-011`).
+    pub(in crate::tui) fn selected_entry_seq(&self) -> Option<u64> {
+        let indices = self.filtered_indices();
+        let &idx = indices.get(self.selected)?;
+        self.entry_seqs.get(idx).copied()
+    }
+
     pub(in crate::tui) fn push_entry(&mut self, entry: LogEntry) {
+        let prev_seq = self.selected_entry_seq();
         let evicted_matched = if self.entries.len() >= MAX_LOG_LINES {
+            self.entry_seqs.pop_front();
             self.entries
                 .pop_front()
                 .is_some_and(|old| self.entry_matches_filter(&old))
         } else {
             false
         };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.entries.push_back(entry);
+        self.entry_seqs.push_back(seq);
         if self.following {
             let count = self.filtered_indices().len();
             let h = self.list_height.get().max(1);
@@ -1285,6 +1692,9 @@ impl LogsDrawer {
             self.selected = self.selected.saturating_sub(1);
             self.scroll = self.scroll.saturating_sub(1);
             self.clamp_view();
+        }
+        if self.selected_entry_seq() != prev_seq {
+            self.feedback = None;
         }
     }
 
@@ -1309,8 +1719,10 @@ impl LogsDrawer {
                     changed = true;
                 }
                 Ok(LogStreamMsg::Error(msg)) => {
+                    // Keep `streaming = true` until `Ended` / `Disconnected` so
+                    // benign stderr warnings emitted during a live stream never
+                    // mark the drawer stopped prematurely.
                     self.stream_error = Some(msg);
-                    self.streaming = false;
                     changed = true;
                 }
                 Ok(LogStreamMsg::Ended) => {
@@ -1453,6 +1865,7 @@ impl LogsDrawer {
         let prev_scroll = self.scroll;
         let prev_selected = self.selected;
         let prev_following = self.following;
+        let prev_seq = self.selected_entry_seq();
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
@@ -1464,6 +1877,7 @@ impl LogsDrawer {
             self.scroll = self.scroll.saturating_add(delta as usize).min(max_off);
             if self.scroll >= max_off {
                 self.following = true;
+                self.selected = len.saturating_sub(1);
             }
         }
         if self.selected < self.scroll {
@@ -1476,18 +1890,23 @@ impl LogsDrawer {
         if self.scroll != prev_scroll
             || self.selected != prev_selected
             || self.following != prev_following
+            || self.selected_entry_seq() != prev_seq
         {
             self.feedback = None;
         }
     }
 
     pub(in crate::tui) fn toggle_follow(&mut self) {
+        let prev_seq = self.selected_entry_seq();
         self.following = !self.following;
         if self.following {
             let len = self.filtered_indices().len();
             let h = self.list_height.get().max(1);
             self.selected = len.saturating_sub(1);
             self.scroll = len.saturating_sub(h);
+        }
+        if self.selected_entry_seq() != prev_seq {
+            self.feedback = None;
         }
     }
 }
@@ -1544,19 +1963,151 @@ pub(in crate::tui) fn classify_journalctl_stderr_line(
     None
 }
 
-fn run_journalctl_worker(
-    stop: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
-    tx: mpsc::SyncSender<LogStreamMsg>,
-) {
+fn valid_journal_cursor(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CURSOR_BYTES
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_journal_cursor(raw: &str) -> Option<String> {
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw) {
+        return obj
+            .as_object()?
+            .get("__CURSOR")
+            .and_then(|v| v.as_str())
+            .and_then(valid_journal_cursor);
+    }
+    let prefix = raw.strip_suffix("… (truncated)").unwrap_or(raw);
+    let mut cur = TruncJsonCursor::new(prefix);
+    cur.skip_ws();
+    if cur.peek() != Some(b'{') {
+        return None;
+    }
+    cur.pos += 1;
+    loop {
+        cur.skip_ws();
+        if cur.peek() != Some(b'"') {
+            break;
+        }
+        let (key, closed, capped) = cur.read_string(256)?;
+        if !closed || capped {
+            break;
+        }
+        cur.skip_ws();
+        if cur.peek() != Some(b':') {
+            break;
+        }
+        cur.pos += 1;
+        cur.skip_ws();
+        if key == "__CURSOR" {
+            if cur.peek() == Some(b'"') {
+                let (val, v_closed, v_capped) = cur.read_string(MAX_CURSOR_BYTES)?;
+                if v_closed && !v_capped {
+                    return valid_journal_cursor(&val);
+                }
+            }
+            return None;
+        }
+        let ok = match cur.peek() {
+            Some(b'"') => cur
+                .read_string(MAX_LOG_LINE_BYTES + 512)
+                .is_some_and(|(_, c, _)| c),
+            Some(b'[') => cur
+                .read_byte_array(MAX_LOG_LINE_BYTES + 512)
+                .is_some_and(|(_, c, _)| c),
+            Some(_) => cur.read_scalar().1,
+            None => false,
+        };
+        if !ok {
+            break;
+        }
+        cur.skip_ws();
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Collected chronological result of the Phase 1 bounded reverse history scan.
+pub(in crate::tui) struct InitialDrawerHistory {
+    pub entries_chrono: Vec<LogEntry>,
+    pub newest_cursor: Option<String>,
+    pub stopped_early: bool,
+}
+
+/// Scan a reverse-ordered (`journalctl -b -r -o json`) stream up to
+/// `max_matches` relevant entries or `max_scanned` raw entries so the history
+/// cap applies *after* relevance filtering rather than letting unrelated host
+/// lines hide earlier `pam_irlume` / helper failures.
+pub(in crate::tui) fn collect_initial_drawer_history<R: std::io::BufRead>(
+    reader: &mut R,
+    source: LogSource,
+    stop: &AtomicBool,
+    max_matches: usize,
+    max_scanned: usize,
+) -> InitialDrawerHistory {
+    let mut matches_rev = Vec::with_capacity(max_matches.min(256));
+    let mut newest_cursor = None;
+    let mut scanned = 0usize;
+    let mut stopped_early = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        if matches_rev.len() >= max_matches || scanned >= max_scanned {
+            stopped_early = true;
+            break;
+        }
+        match read_bounded_line(reader, MAX_RAW_JSON_BYTES) {
+            Ok(None) | Err(_) => break,
+            Ok(Some(line)) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                scanned += 1;
+                if newest_cursor.is_none() {
+                    newest_cursor = extract_journal_cursor(trimmed);
+                }
+                if let Some(entry) = LogEntry::parse_stream_line_for(trimmed, source) {
+                    matches_rev.push(entry);
+                }
+            }
+        }
+    }
+    matches_rev.reverse();
+    InitialDrawerHistory {
+        entries_chrono: matches_rev,
+        newest_cursor,
+        stopped_early,
+    }
+}
+
+fn spawn_journalctl_phase(
+    args: &[String],
+    stop: &Arc<AtomicBool>,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    tx: &mpsc::SyncSender<LogStreamMsg>,
+) -> Option<(
+    Option<std::process::ChildStdout>,
+    Option<std::process::ChildStderr>,
+)> {
     if stop.load(Ordering::SeqCst) {
-        let _ = tx.try_send(LogStreamMsg::Ended);
-        return;
+        return None;
     }
     let spawned = irlume_common::platform::SystemCommand::Journalctl
         .command()
         .and_then(|mut cmd| {
-            cmd.args(journalctl_drawer_args())
+            cmd.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1569,16 +2120,14 @@ fn run_journalctl_worker(
             let _ = tx.try_send(LogStreamMsg::PermissionDenied(
                 "Permission denied running journalctl.".into(),
             ));
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
         Err(e) => {
             let _ = tx.try_send(LogStreamMsg::Error(format!(
                 "Could not start journalctl: {}",
                 strip_bidi_controls(&printable(&e.to_string()))
             )));
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
     };
 
@@ -1587,50 +2136,213 @@ fn run_journalctl_worker(
     if let Ok(mut guard) = child_slot.lock() {
         // Re-check `stop` under the same mutex `stop_and_reap()` acquires so
         // an early close while `Command::spawn()` was in flight can never leak
-        // a live `journalctl -f` child process.
+        // a live `journalctl` child process.
         if stop.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = tx.try_send(LogStreamMsg::Ended);
-            return;
+            return None;
         }
         *guard = Some(child);
     }
+    Some((stdout, stderr))
+}
 
-    // Monitor stderr on a helper thread with bounded reads so permission hints
-    // and non-permission errors surface promptly without unbounded memory growth.
+fn spawn_stderr_monitor(
+    stderr: Option<std::process::ChildStderr>,
+    stop: &Arc<AtomicBool>,
+    tx: &mpsc::SyncSender<LogStreamMsg>,
+    saw_perm_hint: &Arc<AtomicBool>,
+    saw_hard_perm_denied: &Arc<AtomicBool>,
+    saw_err_msg: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let err_pipe = stderr?;
     let tx_err = tx.clone();
-    let stop_err = Arc::clone(&stop);
-    let saw_perm_hint = Arc::new(AtomicBool::new(false));
-    let saw_perm_hint_w = Arc::clone(&saw_perm_hint);
-    let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
-    let saw_hard_perm_w = Arc::clone(&saw_hard_perm_denied);
-    let saw_err_msg = Arc::new(AtomicBool::new(false));
-    let saw_err_w = Arc::clone(&saw_err_msg);
-    let stderr_handle = stderr.map(|err_pipe| {
-        std::thread::Builder::new()
-            .name("tui-logs-stderr".into())
-            .spawn(move || {
-                let mut reader = BufReader::new(err_pipe);
-                while !stop_err.load(Ordering::Relaxed) {
-                    match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
-                        Ok(None) | Err(_) => break,
-                        Ok(Some(line)) => {
-                            let trimmed = line.trim();
-                            if let Some(msg) = classify_journalctl_stderr_line(
-                                trimmed,
-                                &saw_perm_hint_w,
-                                &saw_hard_perm_w,
-                                &saw_err_w,
-                            ) {
-                                let _ = tx_err.try_send(msg);
-                            }
+    let stop_err = Arc::clone(stop);
+    let saw_perm_hint_w = Arc::clone(saw_perm_hint);
+    let saw_hard_perm_w = Arc::clone(saw_hard_perm_denied);
+    let saw_err_w = Arc::clone(saw_err_msg);
+    std::thread::Builder::new()
+        .name("tui-logs-stderr".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(err_pipe);
+            while !stop_err.load(Ordering::Relaxed) {
+                match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if let Some(msg) = classify_journalctl_stderr_line(
+                            trimmed,
+                            &saw_perm_hint_w,
+                            &saw_hard_perm_w,
+                            &saw_err_w,
+                        ) {
+                            let _ = tx_err.try_send(msg);
                         }
                     }
                 }
-            })
-            .ok()
-    });
+            }
+        })
+        .ok()
+}
+
+fn reap_child_slot(
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    kill_first: bool,
+) -> Option<std::process::ExitStatus> {
+    let mut guard = child_slot.lock().ok()?;
+    let mut c = guard.take()?;
+    if kill_first {
+        let _ = c.kill();
+    }
+    c.wait().ok()
+}
+
+/// Decision after Phase 1 (`journalctl -b -r`) finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Phase1Outcome {
+    /// Deliver collected history and proceed to Phase 2 live follow.
+    Continue,
+    /// Abort without emitting a duplicate status error (already reported via
+    /// hard permission denial or stderr).
+    AbortAlreadyReported,
+    /// Abort and emit a generic non-zero exit status error.
+    AbortWithExitStatus,
+}
+
+/// Classify whether Phase 1 should continue into Phase 2 or abort: only hard
+/// permission denial or a non-zero exit (when not intentionally terminated
+/// early after hitting the history cap) aborts. A benign stderr warning paired
+/// with exit status `0` still delivers collected history and starts Phase 2.
+pub(in crate::tui) fn classify_phase1_outcome(
+    hard_perm_denied: bool,
+    stopped_early: bool,
+    exit_success: Option<bool>,
+    saw_init_err_msg: bool,
+) -> Phase1Outcome {
+    if hard_perm_denied {
+        return Phase1Outcome::AbortAlreadyReported;
+    }
+    if !stopped_early && exit_success == Some(false) {
+        return if saw_init_err_msg {
+            Phase1Outcome::AbortAlreadyReported
+        } else {
+            Phase1Outcome::AbortWithExitStatus
+        };
+    }
+    Phase1Outcome::Continue
+}
+
+fn run_journalctl_worker(
+    source: LogSource,
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    tx: mpsc::SyncSender<LogStreamMsg>,
+) {
+    if stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+
+    let saw_perm_hint = Arc::new(AtomicBool::new(false));
+    let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
+    let saw_init_err_msg = Arc::new(AtomicBool::new(false));
+
+    // Phase 1: bounded reverse backlog scan so the 200-entry history limit is
+    // applied *after* relevance filtering rather than letting 200 unrelated
+    // host lines hide earlier `pam_irlume` or helper failures.
+    let init_args = journalctl_drawer_args_for(source);
+    let Some((init_stdout, init_stderr)) =
+        spawn_journalctl_phase(&init_args, &stop, &child_slot, &tx)
+    else {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    };
+    let init_stderr_handle = spawn_stderr_monitor(
+        init_stderr,
+        &stop,
+        &tx,
+        &saw_perm_hint,
+        &saw_hard_perm_denied,
+        &saw_init_err_msg,
+    );
+    let history = if let Some(out_pipe) = init_stdout {
+        let mut reader = BufReader::new(out_pipe);
+        collect_initial_drawer_history(
+            &mut reader,
+            source,
+            &stop,
+            INITIAL_HISTORY_MATCHES,
+            INITIAL_HISTORY_SCAN_CAP,
+        )
+    } else {
+        InitialDrawerHistory {
+            entries_chrono: Vec::new(),
+            newest_cursor: None,
+            stopped_early: false,
+        }
+    };
+    let init_status = reap_child_slot(
+        &child_slot,
+        history.stopped_early || stop.load(Ordering::SeqCst),
+    );
+    if let Some(handle) = init_stderr_handle {
+        let _ = handle.join();
+    }
+    if stop.load(Ordering::SeqCst) {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    }
+    match classify_phase1_outcome(
+        saw_hard_perm_denied.load(Ordering::Relaxed),
+        history.stopped_early,
+        init_status.map(|s| s.success()),
+        saw_init_err_msg.load(Ordering::Relaxed),
+    ) {
+        Phase1Outcome::Continue => {}
+        Phase1Outcome::AbortAlreadyReported => {
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        Phase1Outcome::AbortWithExitStatus => {
+            if let Some(status) = init_status {
+                let _ = tx.try_send(LogStreamMsg::Error(format!(
+                    "journalctl exited with status {status}."
+                )));
+            }
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+    }
+    for entry in history.entries_chrono {
+        if stop.load(Ordering::Relaxed) {
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        match tx.try_send(LogStreamMsg::Line(entry)) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let _ = tx.try_send(LogStreamMsg::Ended);
+                return;
+            }
+        }
+    }
+
+    // Phase 2: live follow from the newest cursor seen in Phase 1 (zero gap/overlap).
+    let saw_follow_err_msg = Arc::new(AtomicBool::new(false));
+    let follow_args = journalctl_drawer_follow_args_for(source, history.newest_cursor.as_deref());
+    let Some((stdout, stderr)) = spawn_journalctl_phase(&follow_args, &stop, &child_slot, &tx)
+    else {
+        let _ = tx.try_send(LogStreamMsg::Ended);
+        return;
+    };
+    let stderr_handle = spawn_stderr_monitor(
+        stderr,
+        &stop,
+        &tx,
+        &saw_perm_hint,
+        &saw_hard_perm_denied,
+        &saw_follow_err_msg,
+    );
 
     if let Some(out_pipe) = stdout {
         let mut reader = BufReader::new(out_pipe);
@@ -1640,7 +2352,7 @@ fn run_journalctl_worker(
                 Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
-                        let Some(entry) = LogEntry::parse_stream_line(trimmed) else {
+                        let Some(entry) = LogEntry::parse_stream_line_for(trimmed, source) else {
                             continue;
                         };
                         match tx.try_send(LogStreamMsg::Line(entry)) {
@@ -1658,23 +2370,15 @@ fn run_journalctl_worker(
     }
 
     // Reap child process cleanly and surface non-zero exit if not stopped.
-    let mut exit_status = None;
-    if let Ok(mut guard) = child_slot.lock() {
-        if let Some(mut c) = guard.take() {
-            if stop.load(Ordering::SeqCst) {
-                let _ = c.kill();
-            }
-            exit_status = c.wait().ok();
-        }
-    }
-    if let Some(Some(handle)) = stderr_handle {
+    let exit_status = reap_child_slot(&child_slot, stop.load(Ordering::SeqCst));
+    if let Some(handle) = stderr_handle {
         let _ = handle.join();
     }
     if !stop.load(Ordering::SeqCst) {
         if let Some(status) = exit_status {
             if !status.success()
                 && !saw_hard_perm_denied.load(Ordering::Relaxed)
-                && !saw_err_msg.load(Ordering::Relaxed)
+                && !saw_follow_err_msg.load(Ordering::Relaxed)
             {
                 let _ = tx.try_send(LogStreamMsg::Error(format!(
                     "journalctl exited with status {status}."
@@ -1780,6 +2484,11 @@ impl App {
             KeyCode::Char(' ') => {
                 if let Some(d) = self.logs_drawer.as_mut() {
                     d.toggle_follow();
+                }
+            }
+            KeyCode::Char('h') => {
+                if let Some(d) = self.logs_drawer.as_mut() {
+                    d.toggle_source();
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1952,31 +2661,55 @@ impl App {
             pill_spans.push(Span::raw(" "));
             px = px.saturating_add(w).saturating_add(1);
         }
-        let follow_btn = if drawer.following {
-            "[Space] Pause"
-        } else {
-            "[Space] Follow"
-        };
-        let fw = u16::try_from(follow_btn.len()).unwrap_or(14);
-        let f_rect = Rect::new(
+        let src_btn = format!("[h] {}", drawer.source.label());
+        let sw = u16::try_from(src_btn.len()).unwrap_or(12);
+        let s_rect = Rect::new(
             px,
             pill_row.y,
-            fw.min(pill_row.right().saturating_sub(px)),
+            sw.min(pill_row.right().saturating_sub(px)),
             1,
         );
-        let f_style = if self.is_hovered(f_rect) {
+        let s_style = if self.is_hovered(s_rect) {
             button_hover_style()
-        } else if !drawer.streaming {
-            theme.muted_style()
-        } else if drawer.following {
-            Style::new().fg(theme.ok)
+        } else if drawer.source == LogSource::Helpers {
+            theme.pill_active_style()
         } else {
-            Style::new().fg(theme.warn)
+            theme.pill_inactive_style()
         };
-        if f_rect.width > 0 {
-            self.hit(f_rect, Click::LogsToggleFollow);
+        if s_rect.width > 0 {
+            self.hit(s_rect, Click::LogsToggleSource);
         }
-        pill_spans.push(Span::styled(follow_btn, f_style));
+        pill_spans.push(Span::styled(src_btn, s_style));
+        pill_spans.push(Span::raw(" "));
+        px = px.saturating_add(sw).saturating_add(1);
+
+        if drawer.streaming {
+            let follow_btn = if drawer.following {
+                "[Space] Pause"
+            } else {
+                "[Space] Follow"
+            };
+            let fw = u16::try_from(follow_btn.len()).unwrap_or(14);
+            let f_rect = Rect::new(
+                px,
+                pill_row.y,
+                fw.min(pill_row.right().saturating_sub(px)),
+                1,
+            );
+            let f_style = if self.is_hovered(f_rect) {
+                button_hover_style()
+            } else if drawer.following {
+                Style::new().fg(theme.ok)
+            } else {
+                Style::new().fg(theme.warn)
+            };
+            if f_rect.width > 0 {
+                self.hit(f_rect, Click::LogsToggleFollow);
+            }
+            pill_spans.push(Span::styled(follow_btn, f_style));
+        } else {
+            pill_spans.push(Span::styled("Stream ended", theme.muted_style()));
+        }
         f.render_widget(Paragraph::new(Line::from(pill_spans)), pill_row);
 
         // `/` inline TextInput filter bar: clickable in idle, committed, and editing states.
@@ -2191,11 +2924,36 @@ impl App {
             f.render_widget(Paragraph::new(fb_line), feedback_row);
         }
 
-        let footer_text = format!(
-            "{}/{} lines · / filter · 1-4 level · Space pause · y copy · Esc close",
-            filtered.len(),
-            drawer.entries.len()
-        );
+        let footer_text = if drawer.filter_active {
+            let esc_hint = if drawer.filter_query.is_empty() {
+                "Esc leave filter"
+            } else {
+                "Esc clear"
+            };
+            format!(
+                "{}/{} lines · Enter apply · {esc_hint}",
+                filtered.len(),
+                drawer.entries.len()
+            )
+        } else {
+            let space_hint = if !drawer.streaming {
+                ""
+            } else if drawer.following {
+                " · Space pause"
+            } else {
+                " · Space follow"
+            };
+            let esc_hint = if drawer.filter_query.is_empty() {
+                "Esc close"
+            } else {
+                "Esc clear filter"
+            };
+            format!(
+                "{}/{} lines · / filter · 1-4 level · h source{space_hint} · y copy · {esc_hint}",
+                filtered.len(),
+                drawer.entries.len()
+            )
+        };
         f.render_widget(
             Paragraph::new(clip_line(
                 Line::from(Span::styled(footer_text, theme.muted_style())),

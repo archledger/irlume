@@ -110,14 +110,14 @@ impl App {
         self.recompute_visible();
     }
 
-    /// Confirmed active inference backend from either Preferences' live
-    /// observation or the off-thread Probes sweep.
+    /// Confirmed active inference backend from Preferences' live observation
+    /// (preferred even when unconfirmed so a stale probe cannot override a newer
+    /// contradictory/unconfirmed snapshot) or the off-thread Probes sweep (`R2-PARITY-005`).
     pub(super) fn active_backend(&self) -> Option<Backend> {
-        self.backend
-            .current(self.now())
-            .ok()
-            .and_then(|snapshot| snapshot.observation.active.map(|selected| selected.backend))
-            .or(self.probes.active_backend)
+        match self.backend.current(self.now()) {
+            Ok(snapshot) => snapshot.observation.active.map(|selected| selected.backend),
+            Err(_) => self.probes.active_backend,
+        }
     }
 
     /// Build the Repair-tab diagnostics from current state + quick local probes.
@@ -152,7 +152,7 @@ impl App {
                 R::AccessDenied => (
                     Sev::Fail,
                     format!(
-                        "running, but this user may not connect (EACCES on {})",
+                        "socket access denied for this user (EACCES on {}); cannot confirm daemon state",
                         irlume_common::client::socket_path().display()
                     ),
                     Fix::Action(&actions::SELINUX_STATUS),
@@ -220,69 +220,95 @@ impl App {
             return;
         }
 
-        // Inference runtime + Models: the daemon is the ground truth: if it
-        // answers Health it loaded its configured backend at startup (it exits
-        // otherwise). Never claim ONNX Runtime is loaded when LiteRT is the
-        // confirmed active backend.
+        // Inference runtime + Models: match Some(LiteRt), Some(Hybrid), and
+        // None explicitly so an unconfirmed backend never fabricates ONNX
+        // Runtime / YuNet + AuraFace (`R2-PARITY-005`).
         if let Some(h) = self.health.clone() {
-            let active_backend = self.active_backend();
-            if active_backend == Some(Backend::LiteRt) {
-                v.push(mk(
-                    "Inference runtime",
-                    Sev::Ok,
-                    "LiteRT active (reported by the daemon; ONNX Runtime is not used)".into(),
-                    Fix::None,
-                ));
-                v.push(mk(
-                    "Models",
-                    Sev::Ok,
-                    format!(
-                        "LiteRT face models loaded{}{}",
-                        if h.adapter { " + IR adapter" } else { "" },
-                        if h.mesh { " + FaceMesh" } else { "" }
-                    ),
-                    Fix::None,
-                ));
-            } else {
-                v.push(mk(
-                    "ONNX Runtime",
-                    Sev::Ok,
-                    "loaded (reported by the daemon)".into(),
-                    Fix::None,
-                ));
-                v.push(mk(
-                    "Models",
-                    Sev::Ok,
-                    format!(
-                        "YuNet + AuraFace loaded{}{}",
-                        if h.adapter { " + IR adapter" } else { "" },
-                        if h.mesh { " + FaceMesh" } else { "" }
-                    ),
-                    Fix::None,
-                ));
-            }
-            if let Some(cache) = &h.model_cache {
-                let (state, detail) = crate::doctor::format_model_cache_status(cache);
-                let sev = match state {
-                    crate::doctor_report::State::Pass | crate::doctor_report::State::Info => {
-                        Sev::Ok
+            let fp_only_no_camera = h.tier == "none"
+                && h.rgb_dev.is_none()
+                && h.ir_dev.is_none()
+                && (self.fp_present || self.fp.available);
+            if !fp_only_no_camera {
+                match self.active_backend() {
+                    Some(Backend::LiteRt) => {
+                        v.push(mk(
+                            "Inference runtime",
+                            Sev::Ok,
+                            "LiteRT active (reported by the daemon; ONNX Runtime is not used)"
+                                .into(),
+                            Fix::None,
+                        ));
+                        v.push(mk(
+                            "Models",
+                            Sev::Ok,
+                            format!(
+                                "LiteRT face models loaded{}{}",
+                                if h.adapter { " + IR adapter" } else { "" },
+                                if h.mesh { " + FaceMesh" } else { "" }
+                            ),
+                            Fix::None,
+                        ));
                     }
-                    crate::doctor_report::State::Warn => Sev::Warn,
-                    crate::doctor_report::State::Fail => Sev::Fail,
-                    crate::doctor_report::State::Unknown => Sev::Unknown,
+                    Some(Backend::Hybrid) => {
+                        v.push(mk(
+                            "ONNX Runtime",
+                            Sev::Ok,
+                            "loaded (reported by the daemon)".into(),
+                            Fix::None,
+                        ));
+                        v.push(mk(
+                            "Models",
+                            Sev::Ok,
+                            format!(
+                                "YuNet + AuraFace loaded{}{}",
+                                if h.adapter { " + IR adapter" } else { "" },
+                                if h.mesh { " + FaceMesh" } else { "" }
+                            ),
+                            Fix::None,
+                        ));
+                    }
+                    None => {
+                        v.push(mk(
+                        "Inference runtime",
+                        Sev::Unknown,
+                        "unknown (active backend unconfirmed; run `irlume auth backend status`)"
+                            .into(),
+                        Fix::None,
+                    ));
+                        v.push(mk(
+                            "Models",
+                            Sev::Ok,
+                            format!(
+                                "face models loaded (active backend unconfirmed){}{}",
+                                if h.adapter { " + IR adapter" } else { "" },
+                                if h.mesh { " + FaceMesh" } else { "" }
+                            ),
+                            Fix::None,
+                        ));
+                    }
+                }
+                if let Some(cache) = &h.model_cache {
+                    let (state, detail) = crate::doctor::format_model_cache_status(cache);
+                    let sev = match state {
+                        crate::doctor_report::State::Pass | crate::doctor_report::State::Info => {
+                            Sev::Ok
+                        }
+                        crate::doctor_report::State::Warn => Sev::Warn,
+                        crate::doctor_report::State::Fail => Sev::Fail,
+                        crate::doctor_report::State::Unknown => Sev::Unknown,
+                    };
+                    v.push(mk("Model cache", sev, detail, Fix::None));
+                }
+                let status_name = |status: Option<irlume_common::PadModelStatus>| match status {
+                    Some(irlume_common::PadModelStatus::Loaded) => "loaded",
+                    Some(irlume_common::PadModelStatus::Disabled) => "disabled",
+                    Some(irlume_common::PadModelStatus::Missing) => "missing",
+                    Some(irlume_common::PadModelStatus::LoadFailed) => "load failed",
+                    None => "unknown",
                 };
-                v.push(mk("Model cache", sev, detail, Fix::None));
-            }
-            let status_name = |status: Option<irlume_common::PadModelStatus>| match status {
-                Some(irlume_common::PadModelStatus::Loaded) => "loaded",
-                Some(irlume_common::PadModelStatus::Disabled) => "disabled",
-                Some(irlume_common::PadModelStatus::Missing) => "missing",
-                Some(irlume_common::PadModelStatus::LoadFailed) => "load failed",
-                None => "unknown",
-            };
-            let rgb_ready = matches!(h.rgb_pad, Some(irlume_common::PadModelStatus::Loaded));
-            let ir_ready = matches!(h.ir_pad, Some(irlume_common::PadModelStatus::Loaded));
-            let (pad_ready, pad_note, pad_fix) = match h.tier.as_str() {
+                let rgb_ready = matches!(h.rgb_pad, Some(irlume_common::PadModelStatus::Loaded));
+                let ir_ready = matches!(h.ir_pad, Some(irlume_common::PadModelStatus::Loaded));
+                let (pad_ready, pad_note, pad_fix) = match h.tier.as_str() {
                 "secure" if h.rgb_pad.is_none() || h.ir_pad.is_none() => (
                     false,
                     "; PAD availability is unknown",
@@ -335,23 +361,24 @@ impl App {
                 ),
                 _ => (true, "", Fix::None),
             };
-            let pad_detail = format!(
-                "RGB {} + IR {}{pad_note}",
-                status_name(h.rgb_pad),
-                status_name(h.ir_pad),
-            );
-            v.push(mk(
-                "PAD",
-                if pad_ready { Sev::Ok } else { Sev::Warn },
-                pad_detail,
-                pad_fix,
-            ));
-            // The mesh ships as a .tflite (#295) and on Hybrid the packaged
-            // unit points IRLUME_MESH_MODEL at it, so a running daemon
-            // reporting the mesh is the ground truth that the TFLite runtime
-            // loaded. Under LiteRT (ADR-0043 §5), IRLUME_MESH_MODEL overrides
-            // are forbidden so never direct users to configure it there.
-            v.push(mk(
+                let pad_detail = format!(
+                    "RGB {} + IR {}{pad_note}",
+                    status_name(h.rgb_pad),
+                    status_name(h.ir_pad),
+                );
+                v.push(mk(
+                    "PAD",
+                    if pad_ready { Sev::Ok } else { Sev::Warn },
+                    pad_detail,
+                    pad_fix,
+                ));
+                // The mesh ships as a .tflite (#295) and on Hybrid the packaged
+                // unit points IRLUME_MESH_MODEL at it, so a running daemon
+                // reporting the mesh is the ground truth that the TFLite runtime
+                // loaded. Under LiteRT (ADR-0043 §5), IRLUME_MESH_MODEL overrides
+                // are forbidden so never direct users to configure it there.
+                let active_backend = self.active_backend();
+                v.push(mk(
                 "TFLite runtime",
                 if h.mesh { Sev::Ok } else { Sev::Warn },
                 if h.mesh {
@@ -377,15 +404,12 @@ impl App {
                     )
                 },
             ));
+            }
             // Camera row from the daemon's validated tier (never the raw fallback).
             let priv_on = self.current_inventory().is_some()
                 && self.source_usable(Source::CameraPrivacy)
                 && self.pairs.iter().any(|p| p.privacy);
             let shutter_advice = self.privacy_shutter_advice();
-            let fp_only_no_camera = h.tier == "none"
-                && h.rgb_dev.is_none()
-                && h.ir_dev.is_none()
-                && (self.fp_present || self.fp.available);
             let (csev, cdetail, cfix) = match h.tier.as_str() {
                 _ if fp_only_no_camera => (
                     Sev::Ok,
@@ -569,10 +593,19 @@ impl App {
         let enrolled = !self.profiles.is_empty();
         let show_unknown_enrollment = !fp_only_host || enrolled;
         if let Some(err) = &self.enroll_error {
-            // File present but unreadable; never silently read as "not enrolled".
+            // Confirmed store/enrollment error; never silently read as "not enrolled".
             v.push(mk("Enrollment", Sev::Fail,
                 format!("enrollment unreadable: {err}"),
                 Fix::Manual("restore the backup, or re-enroll on the Faces page; if encrypted, the template key may be missing".into())));
+        } else if let Some(failure) = self.enroll_query_failure {
+            // Authorization, startup, busy, unsupported, or transport refusal:
+            // never suggest backup restore or re-enrollment (`R2-PARITY-004`).
+            v.push(mk(
+                "Enrollment",
+                Sev::Unknown,
+                crate::doctor::enrollment_unknown_detail(failure).into(),
+                Fix::None,
+            ));
         } else if show_unknown_enrollment
             && self.profiles_load.is_some()
             && self.profiles.is_empty()
@@ -598,12 +631,34 @@ impl App {
                 Fix::None,
             ));
         } else if enrolled {
-            v.push(mk(
-                "Enrollment",
-                Sev::Ok,
-                format!("{} profile(s) enrolled", self.profiles.len()),
-                Fix::None,
-            ));
+            // Distinguish stored profiles from scans compatible with the active
+            // recognizer (`R2-PARITY-020`); never convert None (unknown) into 0.
+            match self.live_scans() {
+                Some(0) => v.push(mk(
+                    "Enrollment",
+                    Sev::Warn,
+                    format!(
+                        "{} stored profile(s), but 0 scans are compatible with the active recognizer; add scans or re-enroll",
+                        self.profiles.len()
+                    ),
+                    Fix::Goto(GotoFix::Enroll),
+                )),
+                Some(live) => v.push(mk(
+                    "Enrollment",
+                    Sev::Ok,
+                    format!(
+                        "{} profile(s) enrolled ({live} compatible scan(s))",
+                        self.profiles.len()
+                    ),
+                    Fix::None,
+                )),
+                None => v.push(mk(
+                    "Enrollment",
+                    Sev::Ok,
+                    format!("{} profile(s) enrolled", self.profiles.len()),
+                    Fix::None,
+                )),
+            }
         } else if face_enroll_applicable {
             v.push(mk(
                 "Enrollment",
@@ -637,24 +692,40 @@ impl App {
                 Fix::Action(&actions::CLEAR_EYES_OPEN),
             ));
         }
-        match self.debug_tracing_state() {
-            DebugTracingState::Active => {
+        match self.effective_debug_tracing() {
+            EffectiveDebugTracing::ActiveManaged
+            | EffectiveDebugTracing::ActiveRuntimeOnly { .. }
+            | EffectiveDebugTracing::PendingDropin => {
+                let dropin = match self.debug_tracing_state() {
+                    DebugTracingState::Active => Some(true),
+                    DebugTracingState::Inactive => Some(false),
+                    DebugTracingState::Unreadable | DebugTracingState::Unprobed => None,
+                };
+                let daemon = self.daemon_debug_observation();
+                let (_, detail) = crate::logs::assess_debug_tracing(dropin, daemon);
                 v.push(mk(
                     "Debug tracing",
                     Sev::Warn,
-                    crate::logs::DEBUG_ACTIVE_DETAIL.into(),
+                    detail.unwrap_or_else(|| crate::logs::DEBUG_ACTIVE_DETAIL.into()),
                     Fix::Root(RootFix::DisableDebugLogs),
                 ));
             }
-            DebugTracingState::Unreadable => {
+            EffectiveDebugTracing::Unknown => {
+                let dropin = match self.debug_tracing_state() {
+                    DebugTracingState::Active => Some(true),
+                    DebugTracingState::Inactive => Some(false),
+                    DebugTracingState::Unreadable | DebugTracingState::Unprobed => None,
+                };
+                let daemon = self.daemon_debug_observation();
+                let (_, detail) = crate::logs::assess_debug_tracing(dropin, daemon);
                 v.push(mk(
                     "Debug tracing",
                     Sev::Unknown,
-                    crate::logs::DEBUG_UNKNOWN_DETAIL.into(),
+                    detail.unwrap_or_else(|| crate::logs::DEBUG_UNKNOWN_DETAIL.into()),
                     Fix::None,
                 ));
             }
-            DebugTracingState::Inactive | DebugTracingState::Unprobed => {}
+            EffectiveDebugTracing::Inactive | EffectiveDebugTracing::Unprobed => {}
         }
 
         // ---- Checks distilled from live cross-distro debugging (2026-07-01):
@@ -754,13 +825,12 @@ impl App {
                 // (TPM-seal the password) AND the greeter carries the `keyring`
                 // line. Surface it so the user isn't left typing the keyring
                 // password after every fingerprint login.
-                if fprintd_wired && !self.fp.enrolled.is_empty() && self.probes.tpm_present {
-                    // DM-aware: the keyring line must be in EVERY login service
-                    // the active DM uses (GDM: gdm-password AND gdm-fingerprint).
+                if fprintd_wired && !self.fp.enrolled.is_empty() && self.tpm_presence().is_present()
+                {
+                    // DM-aware: verify wiring, PCR drift, wallet secret kind, and
+                    // PAM handoff delivery before claiming fingerprint login unlocks
+                    // the wallet (`R2-DIAG-BUG-011`).
                     let wired = self.probes.fp_keyring_wired;
-                    // None = the daemon never answered; neither "arm it" nor
-                    // "all good" is supportable, so no row at all (the Daemon
-                    // row above already carries the failure).
                     if self.keyring_armed == Some(false) {
                         v.push(mk(
                             "FP keyring unlock",
@@ -775,13 +845,56 @@ impl App {
                             "keyring armed but the login stack lacks the unlock line".into(),
                             Fix::Root(RootFix::LoginEnable),
                         ));
-                    } else if self.keyring_armed == Some(true) {
+                    } else if self.keyring_armed == Some(true) && self.keyring_drift == Some(true) {
                         v.push(mk(
                             "FP keyring unlock",
-                            Sev::Ok,
-                            "a fingerprint login unseals the wallet (no keyring prompt)".into(),
-                            Fix::None,
+                            Sev::Warn,
+                            "keyring seal has drifted PCRs; fingerprint login will not unseal the wallet until repaired".into(),
+                            if self.keyring_kind == Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) {
+                                Fix::Manual("sign in once with your typed password on a wired login screen, then run `irlume keyring status`".into())
+                            } else if self.keyring_kind.is_none() {
+                                Fix::Manual("irlume keyring status".into())
+                            } else {
+                                Fix::Goto(GotoFix::KeyringReseal)
+                            },
                         ));
+                    } else if self.keyring_armed == Some(true)
+                        && !self.pam_cache.handoffs.is_empty()
+                    {
+                        v.push(mk(
+                            "FP keyring unlock",
+                            Sev::Warn,
+                            "login stack has a keyring handoff warning (missing session unlock line); fingerprint login may still prompt for the wallet".into(),
+                            Fix::Manual("irlume login status".into()),
+                        ));
+                    } else if self.keyring_armed == Some(true) {
+                        use irlume_common::KeyringSecretKind as K;
+                        match self.keyring_kind {
+                            Some(K::GnomeKeyringToken) => v.push(mk(
+                                "FP keyring unlock",
+                                Sev::Ok,
+                                "configured with a GNOME keyring token; delivery applies to GNOME Keyring sessions only (check `irlume login status` if using KWallet)".into(),
+                                Fix::None,
+                            )),
+                            Some(K::KdeWalletKey) => v.push(mk(
+                                "FP keyring unlock",
+                                Sev::Ok,
+                                "configured with a KDE Wallet key; delivery applies to KWallet sessions (pam_kwallet5)".into(),
+                                Fix::None,
+                            )),
+                            Some(K::LoginPassword) => v.push(mk(
+                                "FP keyring unlock",
+                                Sev::Ok,
+                                "configured with a login-password seal; delivery depends on a compatible PAM wallet consumer (check `irlume login status`)".into(),
+                                Fix::None,
+                            )),
+                            None => v.push(mk(
+                                "FP keyring unlock",
+                                Sev::Unknown,
+                                "configured; wallet secret kind and delivery unverified (run `irlume keyring status`)".into(),
+                                Fix::Manual("irlume keyring status".into()),
+                            )),
+                        }
                     }
                 }
             }
@@ -1051,12 +1164,32 @@ impl App {
                 .keyring_checked_at
                 .map(|at| format!(" ({}s ago)", now.saturating_duration_since(at).as_secs()))
                 .unwrap_or_default();
-            v.push(mk(
-                "Keyring seal",
-                Sev::Warn,
-                format!("PCRs drifted since sealing at last explicit check{age}; re-check before repairing"),
-                Fix::Goto(GotoFix::KeyringReseal),
-            ));
+            // GNOME keyring tokens cannot be rebound by `irlume reseal`;
+            // route them to one wired typed-password sign-in (`R2-PARITY-009`).
+            // Unreported kinds still delegate to the CLI, which inspects the
+            // envelope itself before choosing the safe path.
+            let (detail, fix) = match self.keyring_kind {
+                Some(irlume_common::KeyringSecretKind::GnomeKeyringToken) => (
+                    format!(
+                        "PCRs drifted since sealing at last explicit check{age}; reseal does not rebind a GNOME keyring token. Sign in once with your typed password on a wired login screen (keeping the existing envelope) and re-check PCRs."
+                    ),
+                    Fix::Manual(
+                        "sign in once with your typed password on a wired login screen, then run `irlume keyring status`"
+                            .into(),
+                    ),
+                ),
+                Some(
+                    irlume_common::KeyringSecretKind::LoginPassword
+                    | irlume_common::KeyringSecretKind::KdeWalletKey,
+                )
+                | None => (
+                    format!(
+                        "PCRs drifted since sealing at last explicit check{age}; re-check before repairing"
+                    ),
+                    Fix::Goto(GotoFix::KeyringReseal),
+                ),
+            };
+            v.push(mk("Keyring seal", Sev::Warn, detail, fix));
         }
 
         // (Historical: a third-party model enabled but with a CHECKSUM
@@ -1065,16 +1198,47 @@ impl App {
         // review). The third-party lane was removed by ADR-0015; no such
         // row is emitted today.)
 
-        // Keyring seal: the wallet-unlock feature is core, and "not armed" was
-        // only visible on the Password Wallet screen — Diagnostics is where a
-        // user goes to find out what is missing. Fixable in-TUI (arm flow).
+        // Keyring seal: check hardware + TPM prerequisites before advertising
+        // an actionable in-TUI arm fix so pressing [f] on a no-TPM or camera-
+        // free host never jumps onto an unrelated screen (`R2-VM-VIS-001`).
         if self.daemon_up && self.keyring_armed == Some(false) {
-            v.push(mk(
-                "Keyring seal",
-                Sev::Warn,
-                "face login will not unlock your password wallet (not armed)".into(),
-                Fix::Goto(GotoFix::KeyringArm),
-            ));
+            let tpm = self.tpm_presence();
+            let has_unlock_hw = self.caps.ir_pair
+                || self.reported_caps.ir_pair
+                || self.fp_present
+                || self.fp.available;
+            let fp_confirmed_absent = self.fp_known && self.probes.fp_present == Some(false);
+            if has_unlock_hw && tpm != TpmPresence::Absent {
+                v.push(mk(
+                    "Keyring seal",
+                    Sev::Warn,
+                    "face login will not unlock your password wallet (not armed)".into(),
+                    Fix::Goto(GotoFix::KeyringArm),
+                ));
+            } else if !has_unlock_hw {
+                if !fp_confirmed_absent {
+                    v.push(mk(
+                        "Keyring seal",
+                        Sev::Unknown,
+                        "password wallet auto-unlock prerequisites could not be confirmed (fingerprint reader presence unknown)".into(),
+                        Fix::None,
+                    ));
+                } else {
+                    v.push(mk(
+                        "Keyring seal",
+                        Sev::Ok,
+                        "password wallet auto-unlock requires an IR camera pair or fingerprint reader (none present)".into(),
+                        Fix::None,
+                    ));
+                }
+            } else {
+                v.push(mk(
+                    "Keyring seal",
+                    Sev::Warn,
+                    "password wallet auto-unlock unavailable (no TPM detected)".into(),
+                    Fix::None,
+                ));
+            }
         }
         if let Some(r) = self.recovery {
             if r.encrypted && !r.key_present {
@@ -1117,38 +1281,182 @@ impl App {
             }
         }
 
-        // TPM presence: without one, templates are root-only plaintext (not
-        // encrypted at rest) and keyring auto-unlock can't be armed at all.
-        // Face login + sudo still work; this only bounds at-rest hardening and
-        // the wallet-on-login convenience. Info, not a failure.
-        let tpm = self
-            .recovery
-            .map(|r| r.tpm_present)
-            .unwrap_or(self.probes.tpm_present);
-        if self.recovery.is_none() && !self.probes_landed {
-            v.push(mk("TPM", Sev::Unknown, "not checked yet".into(), Fix::None));
-        } else if !tpm {
-            v.push(mk("TPM", Sev::Warn,
-                "no TPM: templates stored root-only plaintext; keyring auto-unlock unavailable (face login/sudo still work)".into(),
-                Fix::Manual("optional: enable the firmware TPM (fTPM/PTT) in BIOS, then re-enroll to encrypt at rest".into())));
-        } else {
-            // Secure Boot binds the TPM seal to the boot state (PCR-7). Off ⇒ the
-            // seal still works but isn't tamper-bound to a trusted boot chain.
-            let (sb_present, sb_enabled, _) = self.probes.secureboot;
-            if sb_present && !sb_enabled {
-                v.push(mk("Secure Boot", Sev::Warn,
-                    "Secure Boot is OFF; TPM seals still work but aren't bound to a trusted boot chain (weaker tamper resistance)".into(),
-                    Fix::Manual("optional: enable Secure Boot in firmware for boot-state-bound sealing".into())));
+        // TPM presence: unified across Diagnostics, Wallet, and Overview (`R2-PARITY-010`).
+        match self.tpm_presence() {
+            TpmPresence::Unknown => {
+                v.push(mk("TPM", Sev::Unknown, "not checked yet".into(), Fix::None));
+            }
+            TpmPresence::Absent => {
+                v.push(mk("TPM", Sev::Warn,
+                    "no TPM: templates stored root-only plaintext; keyring auto-unlock unavailable (face login/sudo still work)".into(),
+                    Fix::Manual("optional: enable the firmware TPM (fTPM/PTT) in BIOS, then re-enroll to encrypt at rest".into())));
+            }
+            TpmPresence::DaemonConfigured | TpmPresence::NodeObserved => {
+                // Secure Boot binds the TPM seal to the boot state (PCR-7). Off -> the
+                // seal still works but isn't tamper-bound to a trusted boot chain.
+                let (sb_present, sb_enabled, _) = self.probes.secureboot;
+                if sb_present && !sb_enabled {
+                    v.push(mk("Secure Boot", Sev::Warn,
+                        "Secure Boot is OFF; TPM seals still work but aren't bound to a trusted boot chain (weaker tamper resistance)".into(),
+                        Fix::Manual("optional: enable Secure Boot in firmware for boot-state-bound sealing".into())));
+                }
             }
         }
 
         self.repair = v;
+        self.maybe_clear_repair_recheck();
+        if let Some(recheck) = &self.repair_recheck {
+            if let Some(idx) = self.repair.iter().position(|c| c.label == recheck.label) {
+                self.repair_sel = idx;
+            }
+        }
         if self.diagnostics_filtered() {
             self.clamp_selection_to_filter();
         } else if self.repair_sel >= self.repair.len().max(1) {
             self.repair_sel = self.repair.len().saturating_sub(1);
         }
         self.reconcile_diagnostic_context_menu();
+    }
+
+    /// True while a recently repaired Diagnostics check is waiting for fresh
+    /// post-repair observations to settle (`R2-TUI-UX-002`).
+    pub(in crate::tui) fn is_repair_rechecking(&self, label: &str) -> bool {
+        self.repair_recheck
+            .as_ref()
+            .is_some_and(|r| r.label == label)
+    }
+
+    /// Effective severity of a Diagnostics check: a check currently showing
+    /// `"Checking again"` is treated as `Sev::Unknown` across category filters,
+    /// summary counts, and rendered rows so they never disagree.
+    pub(in crate::tui) fn effective_check_sev(&self, check: &Check) -> Sev {
+        if self.is_repair_rechecking(&check.label) {
+            Sev::Unknown
+        } else {
+            check.sev
+        }
+    }
+
+    /// Which refresh workers `(light, machine, profiles)` supply fresh data
+    /// for a repaired Diagnostics check label so `"Checking again"` never
+    /// clears early while a required post-repair worker is still pending.
+    pub(super) fn repair_recheck_workers(label: &str) -> (bool, bool, bool) {
+        match label {
+            "Login connection" | "Vendor PAM update" | "SELinux policy" | "Fingerprint reader"
+            | "Login keyring" | "Other face auth" | "Secure Boot" | "TPM" => (false, true, false),
+            "Debug tracing" | "FP keyring unlock" | "AppArmor" | "Keyring seal"
+            | "Inference runtime" | "ONNX Runtime" | "LiteRT runtime" => (true, true, false),
+            "Method wiring" => (false, true, true),
+            "Enrollment" | "IR calibration" | "Legacy eyes-open" => (false, false, true),
+            "Daemon (irlumed)" | "Daemon" | "Daemon version" | "Cameras" | "Camera"
+            | "Recovery backstop" => (true, false, false),
+            _ => (false, false, false),
+        }
+    }
+
+    /// Arm the `"Checking again"` pending re-check state for `label`, bound to
+    /// the current-generation worker completion counters at the time the repair
+    /// was confirmed so stale pre-repair observations never clear it early.
+    pub(in crate::tui) fn arm_repair_recheck(&mut self, label: String) {
+        self.repair_recheck = Some(RepairRecheck {
+            label,
+            light_completions: self.freshness.cycle(Worker::Light).current_completions(),
+            machine_completions: self.freshness.cycle(Worker::Machine).current_completions(),
+            profiles_completions: self.freshness.cycle(Worker::Profiles).current_completions(),
+        });
+    }
+
+    /// Clear `repair_recheck` only once every post-repair worker required for
+    /// the repaired check has completed a fresh (current-generation) cycle.
+    fn maybe_clear_repair_recheck(&mut self) {
+        let Some(recheck) = &self.repair_recheck else {
+            return;
+        };
+        let light_settled =
+            self.light_load.is_none() && !self.freshness.cycle(Worker::Light).pending();
+        let machine_settled =
+            self.probes_load.is_none() && !self.freshness.cycle(Worker::Machine).pending();
+        let profiles_settled =
+            self.profiles_load.is_none() && !self.freshness.cycle(Worker::Profiles).pending();
+
+        let light_ready = light_settled
+            && self.freshness.cycle(Worker::Light).current_completions()
+                != recheck.light_completions;
+        let machine_ready = machine_settled
+            && self.freshness.cycle(Worker::Machine).current_completions()
+                != recheck.machine_completions;
+        let profiles_ready = profiles_settled
+            && self.freshness.cycle(Worker::Profiles).current_completions()
+                != recheck.profiles_completions;
+
+        let (need_light, need_machine, need_profiles) =
+            Self::repair_recheck_workers(&recheck.label);
+        let done = if need_light || need_machine || need_profiles {
+            (!need_light || light_ready)
+                && (!need_machine || machine_ready)
+                && (!need_profiles || profiles_ready)
+        } else {
+            (light_ready || machine_ready || profiles_ready)
+                && light_settled
+                && machine_settled
+                && profiles_settled
+        };
+        if done {
+            let label = recheck.label.clone();
+            self.repair_recheck = None;
+            if let Some(idx) = self.repair.iter().position(|c| c.label == label) {
+                self.repair_sel = idx;
+                self.repair_reveal.set(true);
+            }
+        }
+    }
+
+    /// Deep-link from an Overview problem directly into the matching focused
+    /// Diagnostics check (`R2-TUI-UX-002`), clearing any stale Diagnostics
+    /// filter that would hide it and keeping Overview's `hub_sel` for Back.
+    pub(in crate::tui) fn open_diagnostics_for_overview_problem(&mut self) {
+        let preferred: Option<&str> = match self.overview_readiness() {
+            views::overview::OverviewReadiness::DaemonAccessDenied
+            | views::overview::OverviewReadiness::DaemonStarting
+            | views::overview::OverviewReadiness::DaemonDown
+            | views::overview::OverviewReadiness::Reconnecting
+            | views::overview::OverviewReadiness::LiveTransition
+            | views::overview::OverviewReadiness::LiveUnavailable => Some("Daemon"),
+            views::overview::OverviewReadiness::CaptureBlocked
+            | views::overview::OverviewReadiness::CameraUnconfirmed => Some("Camera"),
+            views::overview::OverviewReadiness::NeedsLoginWiring
+            | views::overview::OverviewReadiness::CheckingLogin => Some("Login"),
+            views::overview::OverviewReadiness::NeedsEnroll => Some("Enrollment"),
+            _ => None,
+        };
+        self.enter_screen(SC_REPAIR);
+        self.repair_tab = DiagnosticsTab::All;
+        if self
+            .filter_bar
+            .as_ref()
+            .is_some_and(|fb| fb.screen == SC_REPAIR)
+        {
+            self.filter_bar = None;
+        }
+        let target_idx = preferred
+            .and_then(|needle| {
+                self.repair.iter().position(|c| {
+                    c.sev != Sev::Ok
+                        && c.label
+                            .to_ascii_lowercase()
+                            .contains(&needle.to_ascii_lowercase())
+                })
+            })
+            .or_else(|| self.repair.iter().position(|c| c.sev == Sev::Fail))
+            .or_else(|| self.repair.iter().position(|c| c.sev == Sev::Warn))
+            .or_else(|| self.repair.iter().position(|c| c.sev == Sev::Unknown))
+            .unwrap_or(0);
+        if !self.repair.is_empty() {
+            self.repair_sel = target_idx;
+            self.repair_expanded = self.repair[target_idx].sev != Sev::Ok;
+            self.repair_reveal.set(true);
+            self.inspector_scroll = 0;
+        }
     }
 
     /// True when the Diagnostics list is filtered by either an inline `/`
@@ -1363,6 +1671,7 @@ impl App {
                 return;
             }
         };
+        let check_label = self.repair[idx].label.clone();
         match fix {
             Fix::None => self.log(
                 '·',
@@ -1374,28 +1683,49 @@ impl App {
                     "no automatic repair; review the selected check's details and Full Diagnostics"
                 },
             ),
-            Fix::Action(action) => self.prepare_action(actions::Invocation {
-                action,
-                values: Vec::new(),
-            }),
+            Fix::Action(action) => {
+                self.pending_repair_label = Some(check_label);
+                self.prepare_action(actions::Invocation {
+                    action,
+                    values: Vec::new(),
+                });
+                if self.confirm.is_none() && self.input.is_none() {
+                    self.pending_repair_label = None;
+                }
+            }
             Fix::Manual(cmd) => self.log('·', format!("manual fix → {cmd}")),
-            // Navigate-and-open: the destination screen's own key handler runs
-            // (with all of its gating), so the fix is the same flow the user
-            // would have driven by hand — one key earlier.
+            // Navigate-and-open: verify destination availability after enabling
+            // session Advanced Mode so a fix never lands on an unrelated screen
+            // or dispatches its shortcut over the wrong page (`R2-VM-VIS-001`).
             Fix::Goto(g) => {
                 let (screen, key, what) = g.route();
                 if Self::is_advanced_only_screen(screen) && !self.advanced {
                     self.enable_session_advanced();
                 }
+                if matches!(g, GotoFix::KeyringArm | GotoFix::KeyringReseal)
+                    && !self.visible.contains(&screen)
+                {
+                    let reason = self.hidden_section_reason(screen);
+                    let msg = format!(
+                        "Cannot open {what}: {} is unavailable ({reason})",
+                        self.screen_title(screen)
+                    );
+                    self.log('·', &msg);
+                    self.show_toast_kind(msg, ToastKind::Warn);
+                    return;
+                }
                 self.log('→', format!("opening {what}…"));
                 self.enter_screen(screen);
-                self.on_key(key);
+                if self.screen == screen {
+                    self.on_key(key);
+                }
             }
             // Emitter setup writes the persisted UVC control, a root op now.
             // A root fix runs as root: it is confirmed like every other
             // root operation (ADR-0030 §1.1), whether reached by [f] or by
             // Enter on the F6-focused chip, and the dialog names the command.
             Fix::Root(root) => {
+                self.pending_repair_label = Some(check_label);
                 let (command, suspend) = match root {
                     RootFix::RestartDaemon => (
                         "sudo systemctl enable irlumed; systemctl restart irlumed (enables the service and restarts it, so a running but outdated daemon is replaced)",

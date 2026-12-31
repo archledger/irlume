@@ -633,10 +633,7 @@ pub(crate) fn classify_daemon_query_failure(
                 DaemonQueryFailure::DaemonStarting
             } else if lower.contains("daemon busy") {
                 DaemonQueryFailure::DaemonBusy
-            } else if lower.contains("not authorized")
-                || lower.contains("requires root")
-                || lower.contains("permission denied")
-            {
+            } else if lower.contains("not authorized") || lower.contains("requires root") {
                 DaemonQueryFailure::PermissionRefused
             } else {
                 DaemonQueryFailure::StoreError
@@ -2805,9 +2802,11 @@ fn doctor_run_inner(
     // pushed the user to the password, a mistype or two can escalate into
     // what looks like a broken password (live incident, 2026-09-17).
     report_faillock_state(report, &user);
-    let recovery_io = irlume_common::client::request(&irlume_common::Request::RecoveryStatus {
-        user: user.clone(),
-    });
+    let recovery_req = irlume_common::Request::RecoveryStatus { user: user.clone() };
+    let recovery_io = irlume_common::client::request_with_timeout(
+        &recovery_req,
+        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(&recovery_req)),
+    );
     match &recovery_io {
         Ok(irlume_common::Response::RecoveryStatus {
             encrypted,
@@ -2980,12 +2979,16 @@ fn doctor_run_inner(
     // stopped working. Surface it with the one-command fix.
     // Carry enrollment as known vs unknown (DIAG-BUG-012) instead of collapsing
     // ListProfiles errors to an empty account.
-    let profiles_reply = irlume_common::client::request(&irlume_common::Request::ListProfiles {
+    let profiles_req = irlume_common::Request::ListProfiles {
         user: user.clone(),
         structured_errors: false,
         handles: false,
         report_backend_generation: false,
-    });
+    };
+    let profiles_reply = irlume_common::client::request_with_timeout(
+        &profiles_req,
+        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(&profiles_req)),
+    );
     let enrollment = match &profiles_reply {
         Ok(irlume_common::Response::Enrollment {
             profiles,

@@ -4614,6 +4614,18 @@ fn doctor_enrollment_and_store_errors_stay_unknown_and_sanitized() {
     );
     assert_eq!(
         classify_daemon_query_failure(&Ok(Response::Error(
+            "failed to open store: Permission denied (os error 13)".into()
+        ))),
+        DaemonQueryFailure::StoreError
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
+            "recovery_status requires root (peer uid 1000)".into()
+        ))),
+        DaemonQueryFailure::PermissionRefused
+    );
+    assert_eq!(
+        classify_daemon_query_failure(&Ok(Response::Error(
             "irlumed is still starting (loading models); retry, or use your password".into()
         ))),
         DaemonQueryFailure::DaemonStarting

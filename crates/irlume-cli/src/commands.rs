@@ -1777,13 +1777,19 @@ pub fn status(args: &[String]) -> ExitCode {
     }
 
     // Enrollment.
-    match irlume_common::client::request(&Request::ListProfiles {
+    let list_profiles_req = Request::ListProfiles {
         user: user.clone(),
         // Human output: keep the daemon's prose, it is written to be read.
         structured_errors: false,
         handles: false,
         report_backend_generation: false,
-    }) {
+    };
+    match irlume_common::client::request_with_timeout(
+        &list_profiles_req,
+        std::time::Duration::from_secs(crate::daemon_client::request_timeout_secs(
+            &list_profiles_req,
+        )),
+    ) {
         Ok(Response::Enrollment {
             profiles,
             require_eyes_open,

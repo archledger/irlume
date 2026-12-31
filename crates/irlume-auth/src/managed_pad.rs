@@ -897,10 +897,6 @@ impl<'a> SpeculativeResultGuard<'a> {
         }
     }
 
-    pub(super) fn set(&mut self, result: Option<SpeculativeIdentityResult>) {
-        self.result = result;
-    }
-
     pub(super) fn take(&mut self) -> Option<SpeculativeIdentityResult> {
         self.result.take()
     }
@@ -951,6 +947,24 @@ fn join_speculative_worker_with_drain<T>(
         speculative_result = join_speculative_worker(handle);
     }
     (speculative_result, join_drain_error)
+}
+
+/// Spawn a Vote-4 speculative identity worker whose return value is already
+/// wrapped in [`SpeculativeResultGuard`].
+///
+/// Wrapping the result inside the worker thread guarantees that even if capture
+/// or pair drain panics before `join_speculative_worker_with_drain` joins the
+/// handle, `std::thread::scope` dropping the handle still pairs the emitted
+/// `SpeculativeIdentityInference` timing with a single `Discarded` event.
+fn spawn_guarded_speculative_worker<'scope, 'env, 'd>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
+    run_worker: impl FnOnce() -> SpeculativeIdentityResult + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, SpeculativeResultGuard<'d>>
+where
+    'd: 'scope,
+{
+    scope.spawn(move || SpeculativeResultGuard::new(Some(run_worker()), diagnostics))
 }
 
 pub(crate) fn recorded_pad_execution_failure(evidence: PadEvidence) -> bool {
@@ -2097,7 +2111,7 @@ impl Engine {
             *speculative_candidate = None;
             None
         };
-        let mut speculative_result = SpeculativeResultGuard::new(None, diagnostics);
+        let mut speculative_result: Option<SpeculativeResultGuard<'_>> = None;
         let mut join_drain_error: Option<irlume_common::Error> = None;
         let (rgb_result, ir_result) = std::thread::scope(|scope| {
             let worker = pending_speculative.map(|candidate| {
@@ -2107,7 +2121,7 @@ impl Engine {
                 };
                 let emb = &mut self.emb;
                 let ir_adapter = &mut self.ir_adapter;
-                scope.spawn(move || {
+                spawn_guarded_speculative_worker(scope, diagnostics, move || {
                     run_speculative_pair_identity(emb, ir_adapter, candidate, &active, diagnostics)
                 })
             });
@@ -2158,7 +2172,7 @@ impl Engine {
                 rgb_result.is_ok() && ir_result.is_ok(),
                 |join_once| irlume_camera::process_pair_while_draining(rgb, ir, join_once),
             );
-            speculative_result.set(joined_result);
+            speculative_result = joined_result;
             join_drain_error = joined_drain_error;
             (rgb_result, ir_result)
         });
@@ -2304,7 +2318,9 @@ impl Engine {
                 ir_cer_floor,
                 speculative_enabled,
                 speculative_candidate,
-                speculative_result.take(),
+                speculative_result
+                    .as_mut()
+                    .and_then(SpeculativeResultGuard::take),
                 diagnostics,
                 |engine, evidence| engine.materialize_pair_identity(evidence, diagnostics),
             )?;
@@ -2515,5 +2531,168 @@ mod speculative_join_tests {
             drain_err,
             Some(irlume_common::Error::PrivacyShutter(_))
         ));
+    }
+
+    #[test]
+    fn capture_or_drain_panic_after_worker_timing_emits_single_discarded_event() {
+        use irlume_common::diagnostics::{
+            DiagnosticSink, SpeculativeIdentityOutcome, TraceEventKind, TraceStage,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingSink {
+            events: Mutex<Vec<TraceEventKind>>,
+        }
+        impl DiagnosticSink for RecordingSink {
+            fn emit_trace(&self, kind: TraceEventKind) {
+                self.events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(kind);
+            }
+        }
+
+        let dummy_result = || SpeculativeIdentityResult {
+            rgb_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+            ir_norm_bbox: [0.0, 0.0, 1.0, 1.0],
+            outcome: Ok(([0.0; 512], vec![0.0; 512])),
+            rgb_pre_norm: None,
+            ir_pre_norm: None,
+            elapsed_us: 12_345,
+        };
+
+        // Case 1: worker completes and emits SpeculativeIdentityInference,
+        // then capture panics before join_speculative_worker_with_drain runs.
+        let sink = RecordingSink::default();
+        let (done_tx, done_rx) = mpsc::channel();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut speculative_result: Option<SpeculativeResultGuard<'_>> = None;
+            std::thread::scope(|scope| {
+                let sink_ref = &sink;
+                let worker = Some(spawn_guarded_speculative_worker(
+                    scope,
+                    sink_ref,
+                    move || {
+                        sink_ref.emit_trace(TraceEventKind::StageTiming {
+                            stage: TraceStage::SpeculativeIdentityInference,
+                            elapsed_us: 12_345,
+                        });
+                        let res = dummy_result();
+                        let _ = done_tx.send(());
+                        res
+                    },
+                ));
+                done_rx
+                    .recv_timeout(WAIT_TIMEOUT)
+                    .expect("worker must emit timing before capture panics");
+                if std::hint::black_box(true) {
+                    panic!("simulated capture panic");
+                }
+                let (joined, _) = join_speculative_worker_with_drain(worker, true, |join_once| {
+                    join_once();
+                    Ok(())
+                });
+                speculative_result = joined;
+            });
+            drop(speculative_result);
+        }));
+        assert!(panic_res.is_err());
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 12_345,
+                },
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Discarded,
+                },
+            ],
+            "capture panic must pair SpeculativeIdentityInference with exactly one Discarded: {events:?}"
+        );
+
+        // Case 2: drain callback panics after joining the in-flight worker;
+        // must still emit exactly one Discarded (neither zero nor duplicate).
+        let sink = RecordingSink::default();
+        let (release_tx, release_rx) = mpsc::channel();
+        let drain_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut speculative_result: Option<SpeculativeResultGuard<'_>> = None;
+            std::thread::scope(|scope| {
+                let sink_ref = &sink;
+                let worker = Some(spawn_guarded_speculative_worker(
+                    scope,
+                    sink_ref,
+                    move || {
+                        release_rx
+                            .recv_timeout(WAIT_TIMEOUT)
+                            .expect("release from drain");
+                        sink_ref.emit_trace(TraceEventKind::StageTiming {
+                            stage: TraceStage::SpeculativeIdentityInference,
+                            elapsed_us: 23_456,
+                        });
+                        dummy_result()
+                    },
+                ));
+                let (joined, _) = join_speculative_worker_with_drain(worker, true, |join_once| {
+                    release_tx.send(()).expect("signal worker");
+                    join_once();
+                    panic!("simulated drain panic after join");
+                });
+                speculative_result = joined;
+            });
+            drop(speculative_result);
+        }));
+        assert!(drain_panic.is_err());
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::SpeculativeIdentityInference,
+                    elapsed_us: 23_456,
+                },
+                TraceEventKind::SpeculativeIdentity {
+                    outcome: SpeculativeIdentityOutcome::Discarded,
+                },
+            ],
+            "drain panic after join must emit exactly one Discarded: {events:?}"
+        );
+
+        // Case 3: normal return + handoff via take() emits zero extra Discarded
+        // on guard drop; normal return without take() emits exactly one.
+        let sink = RecordingSink::default();
+        let (mut guard, drain_err) = std::thread::scope(|scope| {
+            let sink_ref = &sink;
+            let worker = Some(spawn_guarded_speculative_worker(
+                scope,
+                sink_ref,
+                move || {
+                    sink_ref.emit_trace(TraceEventKind::StageTiming {
+                        stage: TraceStage::SpeculativeIdentityInference,
+                        elapsed_us: 5_000,
+                    });
+                    dummy_result()
+                },
+            ));
+            join_speculative_worker_with_drain(worker, true, |join_once| {
+                join_once();
+                Ok(())
+            })
+        });
+        assert!(drain_err.is_none());
+        assert!(guard
+            .as_mut()
+            .and_then(SpeculativeResultGuard::take)
+            .is_some());
+        drop(guard);
+        assert_eq!(
+            sink.events.lock().unwrap().as_slice(),
+            &[TraceEventKind::StageTiming {
+                stage: TraceStage::SpeculativeIdentityInference,
+                elapsed_us: 5_000,
+            }]
+        );
     }
 }

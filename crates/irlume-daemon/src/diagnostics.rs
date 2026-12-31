@@ -1208,6 +1208,12 @@ impl DiagnosticSink for OperationScope {
                     span.closed_us = span.closed_us.saturating_add(*elapsed_us);
                     span.longest_stage_us = span.longest_stage_us.max(*elapsed_us);
                 }
+                // Vote-4 speculative identity inference runs on a background
+                // worker concurrently with Vote-5 RGB/IR capture; its
+                // completion can land between RgbCapture and IrCapture and
+                // must neither mark capture reached nor split an open
+                // concurrent capture round.
+                TraceStage::SpeculativeIdentityInference => {}
                 // Any other stage reporting means the round's capture is over.
                 _ => span.close_round(),
             }
@@ -2506,6 +2512,41 @@ mod tests {
         );
         // Second read stays idempotent.
         assert_eq!(scope.capture_evidence().capture_ms, Some(120));
+    }
+
+    #[test]
+    fn capture_evidence_keeps_concurrent_round_merged_across_speculative_inference() {
+        use irlume_common::diagnostics::TraceStage;
+        let state = DiagnosticState::default();
+        let scope = state.begin(OperationClass::Authentication);
+        let stage = |stage: TraceStage, elapsed_us: u64| {
+            scope.emit_trace(TraceEventKind::StageTiming { stage, elapsed_us })
+        };
+
+        // Background speculative inference before capture starts must not mark
+        // the camera reached or invent capture time.
+        stage(TraceStage::SpeculativeIdentityInference, 50_000);
+        assert_eq!(scope.capture_evidence(), CaptureEvidence::NONE);
+
+        // Speculative inference completing between concurrent RgbCapture and
+        // IrCapture must keep the round merged (wall-clock union ~200 ms, not
+        // the 400 ms split sum).
+        let before = std::time::Instant::now();
+        stage(TraceStage::RgbCapture, 200_000);
+        stage(TraceStage::SpeculativeIdentityInference, 150_000);
+        stage(TraceStage::IrCapture, 200_000);
+        let after = std::time::Instant::now();
+        let slack_ms =
+            u64::try_from(after.saturating_duration_since(before).as_millis()).unwrap_or(u64::MAX);
+
+        let evidence = scope.capture_evidence();
+        assert!(evidence.reached);
+        let capture_ms = evidence.capture_ms.expect("capture stages reported");
+        assert!(
+            (200..=200_u64.saturating_add(slack_ms).saturating_add(1)).contains(&capture_ms)
+                && capture_ms < 400,
+            "SpeculativeIdentityInference must not split an overlapping capture round: capture_ms={capture_ms}, slack_ms={slack_ms}"
+        );
     }
 
     #[test]

@@ -77,6 +77,12 @@ pub(crate) fn classify_daemon_debug(
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             DaemonDebugObservation::AccessDenied
         }
+        // A throttled live daemon dropping an unread connection produces
+        // ECONNRESET; never treat that as daemon absence (which would mask
+        // active debug logging as Pass).
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+            DaemonDebugObservation::Unobserved
+        }
         Err(error) if irlume_common::client::proves_daemon_absent(error) => {
             DaemonDebugObservation::NotRunning
         }
@@ -1270,6 +1276,14 @@ mod tests {
         assert_eq!(
             classify_daemon_debug(&Err(std::io::ErrorKind::NotFound.into())),
             DaemonDebugObservation::NotRunning
+        );
+        assert_eq!(
+            classify_daemon_debug(&Err(std::io::ErrorKind::ConnectionRefused.into())),
+            DaemonDebugObservation::NotRunning
+        );
+        assert_eq!(
+            classify_daemon_debug(&Err(std::io::ErrorKind::ConnectionReset.into())),
+            DaemonDebugObservation::Unobserved
         );
         assert_eq!(
             classify_daemon_debug(&Err(std::io::ErrorKind::TimedOut.into())),

@@ -167,8 +167,10 @@ KCMUtils.SimpleKCM {
             position: Kirigami.InlineMessage.Position.Header
             visible: root.unmapped.length > 0
             type: Kirigami.MessageType.Warning
-            text: "irlume has no wiring recipe for " + root.unmapped.join(", ")
-                + ", which the login manager uses."
+            text: root.unmapped.length > 0
+                  ? L.escapeStyled("irlume has no wiring recipe for " + root.unmapped.join(", ")
+                      + ", which the login manager uses.")
+                  : ""
         }
         Kirigami.InlineMessage {
             objectName: "declarativeMessage"

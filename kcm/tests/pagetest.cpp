@@ -28,6 +28,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFont>
 #include <QGuiApplication>
 #include <QMap>
 #include <QMutex>
@@ -36,9 +37,13 @@
 #include <QQmlEngine>
 #include <QQmlListReference>
 #include <QQuickItem>
+#include <QQuickTextDocument>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextFormat>
 #include <QTimer>
 
 #include <cstdio>
@@ -387,6 +392,109 @@ void checkPlainText(const Ctx &ctx)
     }
 }
 
+// Inspect the real QTextDocument rendered by a Kirigami.InlineMessage's
+// internal SelectableLabel/TextEdit (which uses TextEdit.AutoText). Verifies
+// that external markup renders literally with zero links or bold formatting,
+// that ampersands decode to '&' without printing literal HTML entities or
+// wrapper tags, and (for plain/ampersand-only banners) that SelectableLabel's
+// Accessible.name stays clean plain text without wrapper tags or entities.
+void checkInlineBannerRendered(const Ctx &c, const QString &name, const QStringList &expectedLiterals,
+                               bool stripZwsp = false, bool expectPlainAccessible = false)
+{
+    c.visible(name);
+    QQuickItem *banner = c.item(name);
+    QQuickItem *selectableLabel = nullptr;
+    QTextDocument *doc = nullptr;
+    if (banner != nullptr) {
+        const auto items = allItems(banner);
+        for (QQuickItem *inner : items) {
+            const QVariant docProp = inner->property("textDocument");
+            if (auto *qtd = docProp.value<QQuickTextDocument *>()) {
+                if (qtd->textDocument() != nullptr) {
+                    if (selectableLabel == nullptr) {
+                        selectableLabel = inner;
+                    }
+                    if (doc == nullptr) {
+                        doc = qtd->textDocument();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    check(doc != nullptr, QStringLiteral("%1 exposes a rendered QTextDocument").arg(name));
+    if (doc == nullptr) {
+        return;
+    }
+    const QString rendered = doc->toPlainText();
+    const QString normalized = stripZwsp ? QString(rendered).remove(QChar(0x200B)) : rendered;
+    for (const QString &literal : expectedLiterals) {
+        check(normalized.contains(literal),
+              QStringLiteral("%1 renders literal \"%2\" (got \"%3\")").arg(name, literal, normalized));
+    }
+    for (const QString &forbidden : {
+             QStringLiteral("&amp;"),
+             QStringLiteral("&lt;"),
+             QStringLiteral("&gt;"),
+         }) {
+        bool expectedInLiteral = false;
+        for (const QString &literal : expectedLiterals) {
+            if (literal.contains(forbidden)) {
+                expectedInLiteral = true;
+                break;
+            }
+        }
+        if (!expectedInLiteral) {
+            check(!rendered.contains(forbidden),
+                  QStringLiteral("%1 does not render literal \"%2\" (got \"%3\")").arg(name, forbidden, rendered));
+        }
+    }
+    check(!rendered.startsWith(QLatin1String("<span>")) && !rendered.endsWith(QLatin1String("</span>")),
+          QStringLiteral("%1 does not expose wrapper span tags (got \"%2\")").arg(name, rendered));
+    if (expectPlainAccessible) {
+        QAccessibleInterface *acc = selectableLabel != nullptr
+            ? QAccessible::queryAccessibleInterface(selectableLabel)
+            : nullptr;
+        check(acc != nullptr, QStringLiteral("%1 SelectableLabel exposes an accessible interface").arg(name));
+        if (acc != nullptr) {
+            const QString accName = acc->text(QAccessible::Name);
+            const QString accNormalized = stripZwsp ? QString(accName).remove(QChar(0x200B)) : accName;
+            for (const QString &literal : expectedLiterals) {
+                check(accNormalized.contains(literal),
+                      QStringLiteral("%1 Accessible.name contains \"%2\" (got \"%3\")")
+                          .arg(name, literal, accNormalized));
+            }
+            for (const QString &forbidden : {
+                     QStringLiteral("<span>"),
+                     QStringLiteral("</span>"),
+                     QStringLiteral("&amp;"),
+                 }) {
+                check(!accName.contains(forbidden),
+                      QStringLiteral("%1 Accessible.name omits \"%2\" (got \"%3\")").arg(name, forbidden, accName));
+            }
+        }
+    }
+    bool hasAnchor = false;
+    bool hasBold = false;
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment frag = it.fragment();
+            if (!frag.isValid()) {
+                continue;
+            }
+            const QTextCharFormat fmt = frag.charFormat();
+            if (fmt.isAnchor() || !fmt.anchorHref().isEmpty()) {
+                hasAnchor = true;
+            }
+            if (fmt.fontWeight() > QFont::Normal) {
+                hasBold = true;
+            }
+        }
+    }
+    check(!hasAnchor, QStringLiteral("%1 renders zero HTML anchor links (got \"%2\")").arg(name, rendered));
+    check(!hasBold, QStringLiteral("%1 renders zero HTML bold markup (got \"%2\")").arg(name, rendered));
+}
+
 QList<QVariantMap> modelRows(QAbstractItemModel *model)
 {
     QList<QVariantMap> rows;
@@ -678,6 +786,9 @@ void checkDiagnostics(const Ctx &c)
               QStringLiteral("the first section header is shown (%1)").arg(textOf(header)));
         c.visible(QStringLiteral("summaryMessage"));
         c.textContains(QStringLiteral("summaryMessage"), QStringLiteral("1 warning, 2 not determined, 21 passing"));
+        checkInlineBannerRendered(c, QStringLiteral("summaryMessage"),
+                                  {QStringLiteral("1 warning, 2 not determined, 21 passing")},
+                                  false, true);
         c.outsideContent(QStringLiteral("summaryMessage"));
         c.outsideContent(QStringLiteral("footerSecondaryAction"));
         c.visible(QStringLiteral("footerAction"), false);
@@ -1258,6 +1369,23 @@ int main(int argc, char **argv)
             "    readonly property string modeVerifyPolkit: L.loginMode(\"verify\", \"polkit-1\", \"polkit\")\n"
             "    readonly property string modeVerifyLock: L.loginMode(\"verify\", \"omarchy-lock-password\", \"lock-screen\")\n"
             "    readonly property string modeVerifyGeneric: L.loginMode(\"verify\")\n"
+            "    readonly property string escEmpty: L.escapeStyled(\"\")\n"
+            "    readonly property string escNull: L.escapeStyled(null)\n"
+            "    readonly property string escUndefined: L.escapeStyled(undefined)\n"
+            "    readonly property string escWhitespace: L.escapeStyled(\"   \")\n"
+            "    readonly property string escPlain: L.escapeStyled(\"plain text\")\n"
+            "    readonly property string escAmp: L.escapeStyled(\"AT&T & friends\")\n"
+            "    readonly property string escGtOnly: L.escapeStyled(\"a > b\")\n"
+            "    readonly property string escQuotesPlain: L.escapeStyled(\"say \\\"hi\\\" & 'bye'\")\n"
+            "    readonly property string escQuotesMarkup: L.escapeStyled(\"say \\\"hi\\\" & 'bye' <tag>\")\n"
+            "    readonly property string escNewlinePlain: L.escapeStyled(\"line1\\nline2\\r\\nline3\")\n"
+            "    readonly property string escNewlineMarkup: L.escapeStyled(\"line1 <tag>\\nline2 & more\\r\\nline3\\rline4\")\n"
+            "    readonly property string escTag: L.escapeStyled(\"<b>bold</b>\")\n"
+            "    readonly property string escLink: L.escapeStyled(\"<a href=\\\"https://evil.example\\\">click</a>\")\n"
+            "    readonly property string escBreakout: L.escapeStyled(\"</span><a href=\\\"https://evil.example\\\">x</a><span>\")\n"
+            "    readonly property string escBreakableMarkup: L.escapeStyled(L.breakable(\"/dev/a_b: <tag> & c\", 160))\n"
+            "    readonly property string escBreakablePlain: L.escapeStyled(L.breakable(\"/dev/a_b: AT&T & c\", 160))\n"
+            "    readonly property string escEntityLt: L.escapeStyled(\"camera &lt;b&gt; &amp; offline\")\n"
             "}\n"),
             QUrl(QStringLiteral("qrc:/kcm/kcm_irlume/labels_test.qml")));
         std::unique_ptr<QObject> probe(comp.create());
@@ -1407,6 +1535,47 @@ int main(int argc, char **argv)
             check(probe->property("modeVerifyGeneric").toString()
                       == QLatin1String("face at the prompt, password as fallback"),
                   QStringLiteral("loginMode keeps generic verify wording when role and id are omitted"));
+            check(probe->property("escEmpty").toString().isEmpty(),
+                  QStringLiteral("escapeStyled returns empty string for empty input"));
+            check(probe->property("escNull").toString().isEmpty(),
+                  QStringLiteral("escapeStyled returns empty string for null input"));
+            check(probe->property("escUndefined").toString().isEmpty(),
+                  QStringLiteral("escapeStyled returns empty string for undefined input"));
+            check(probe->property("escWhitespace").toString() == QLatin1String("   "),
+                  QStringLiteral("escapeStyled keeps whitespace-only input unchanged"));
+            check(probe->property("escPlain").toString() == QLatin1String("plain text"),
+                  QStringLiteral("escapeStyled returns plain text unchanged for clean Accessible.name"));
+            check(probe->property("escAmp").toString() == QLatin1String("AT&T & friends"),
+                  QStringLiteral("escapeStyled returns ampersand-only text unchanged"));
+            check(probe->property("escGtOnly").toString() == QLatin1String("a > b"),
+                  QStringLiteral("escapeStyled returns '>' without '<' unchanged"));
+            check(probe->property("escQuotesPlain").toString() == QLatin1String("say \"hi\" & 'bye'"),
+                  QStringLiteral("escapeStyled returns quoted plain text unchanged"));
+            check(probe->property("escQuotesMarkup").toString()
+                      == QLatin1String("<span>say \"hi\" &amp; 'bye' &lt;tag&gt;</span>"),
+                  QStringLiteral("escapeStyled preserves quotes while escaping markup"));
+            check(probe->property("escNewlinePlain").toString() == QLatin1String("line1\nline2\r\nline3"),
+                  QStringLiteral("escapeStyled preserves newlines in plain text without '<'"));
+            check(probe->property("escNewlineMarkup").toString()
+                      == QLatin1String("<span>line1 &lt;tag&gt;<br/>line2 &amp; more<br/>line3<br/>line4</span>"),
+                  QStringLiteral("escapeStyled converts CR/LF newlines to <br/> in rich-text path"));
+            check(probe->property("escTag").toString() == QLatin1String("<span>&lt;b&gt;bold&lt;/b&gt;</span>"),
+                  QStringLiteral("escapeStyled escapes HTML tags inside a root span"));
+            check(probe->property("escLink").toString()
+                      == QLatin1String("<span>&lt;a href=\"https://evil.example\"&gt;click&lt;/a&gt;</span>"),
+                  QStringLiteral("escapeStyled escapes anchor tags inside a root span"));
+            check(probe->property("escBreakout").toString()
+                      == QLatin1String("<span>&lt;/span&gt;&lt;a href=\"https://evil.example\"&gt;x&lt;/a&gt;&lt;span&gt;</span>"),
+                  QStringLiteral("escapeStyled neutralizes closing span breakout attempts"));
+            check(probe->property("escBreakableMarkup").toString()
+                      == QStringLiteral("<span>/\u200Bdev/\u200Ba_\u200Bb:\u200B &lt;tag&gt; &amp; c</span>"),
+                  QStringLiteral("escapeStyled composes cleanly with breakable() on markup inputs"));
+            check(probe->property("escBreakablePlain").toString()
+                      == QStringLiteral("/\u200Bdev/\u200Ba_\u200Bb:\u200B AT&T & c"),
+                  QStringLiteral("escapeStyled composes cleanly with breakable() on plain inputs"));
+            check(probe->property("escEntityLt").toString()
+                      == QLatin1String("<span>camera &amp;lt;b&amp;gt; &amp;amp; offline</span>"),
+                  QStringLiteral("escapeStyled escapes literal &lt; entities so Qt::mightBeRichText cannot decode them"));
         }
     }
     // Synthetic page-level regressions for Track 6 PR 6C (DIAG-BUG-013,
@@ -2289,6 +2458,214 @@ int main(int argc, char **argv)
                 c.visible(QStringLiteral("requestMessage"));
                 c.textContains(QStringLiteral("requestMessage"), QStringLiteral("did not answer in time"));
                 c.visible(QStringLiteral("supportReportCard"), false);
+            });
+
+        // InlineMessage escaping regressions: verify HTML tags/links are rendered
+        // literally (no links or bold formatting) and ampersands decode cleanly
+        // (zero literal "&amp;") across PageMessage, CamerasPage, and LoginPage.
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-pagemessage-markup"), overviewPage,
+            {{QStringLiteral("status.fail.txt"),
+              QByteArrayLiteral(
+                  "AT&T & friends: <b>bold</b> <a href=\"https://evil.example\">click</a> "
+                  "</span><a href=\"https://evil.example\">break</a>\n")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(
+                    c, QStringLiteral("statusMessage"),
+                    {QStringLiteral("AT&T & friends"),
+                     QStringLiteral("<b>bold</b>"),
+                     QStringLiteral("<a href=\"https://evil.example\">click</a>"),
+                     QStringLiteral("</span><a href=\"https://evil.example\">break</a>")});
+                QMetaObject::invokeMethod(
+                    c.module, "failLaunch",
+                    Q_ARG(QString, QStringLiteral("overview")),
+                    Q_ARG(QString, QStringLiteral("KIO AT&T & <b>bold</b> <a href=\"https://evil.example\">click</a>")));
+                waitSettled(c.module);
+                waitLayoutStable(c.page);
+                checkInlineBannerRendered(
+                    c, QStringLiteral("launchMessage"),
+                    {QStringLiteral("KIO AT&T &"),
+                     QStringLiteral("<b>bold</b>"),
+                     QStringLiteral("<a href=\"https://evil.example\">click</a>")});
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-pagemessage-refusal"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":false,"
+                  "\"error\":{\"code\":\"custom-unknown\",\"retryable\":false,"
+                  "\"message\":\"AT&T & friends: <b>bold</b> <a href=\\\"https://evil.example\\\">click</a>\"}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(
+                    c, QStringLiteral("statusMessage"),
+                    {QStringLiteral("AT&T & friends"),
+                     QStringLiteral("<b>bold</b>"),
+                     QStringLiteral("<a href=\"https://evil.example\">click</a>")});
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-pagemessage-ampersand"), overviewPage,
+            {{QStringLiteral("status.fail.txt"),
+              QByteArrayLiteral("AT&T & friends error > 0\n")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(c, QStringLiteral("statusMessage"),
+                                          {QStringLiteral("AT&T & friends error > 0")},
+                                          false, true);
+                QMetaObject::invokeMethod(
+                    c.module, "failLaunch",
+                    Q_ARG(QString, QStringLiteral("overview")),
+                    Q_ARG(QString, QStringLiteral("AT&T & friends launcher")));
+                waitSettled(c.module);
+                waitLayoutStable(c.page);
+                checkInlineBannerRendered(c, QStringLiteral("launchMessage"),
+                                          {QStringLiteral("AT&T & friends launcher")},
+                                          false, true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-entity-lt"), overviewPage,
+            {{QStringLiteral("status.fail.txt"),
+              QByteArrayLiteral("camera &lt;b&gt; &amp; offline\n")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(c, QStringLiteral("statusMessage"),
+                                          {QStringLiteral("camera &lt;b&gt; &amp; offline")});
+                QQuickItem *banner = c.item(QStringLiteral("statusMessage"));
+                QString rendered;
+                if (banner != nullptr) {
+                    for (QQuickItem *inner : allItems(banner)) {
+                        if (auto *qtd = inner->property("textDocument").value<QQuickTextDocument *>()) {
+                            if (qtd->textDocument() != nullptr) {
+                                rendered = qtd->textDocument()->toPlainText();
+                                break;
+                            }
+                        }
+                    }
+                }
+                check(!rendered.contains(QLatin1String("camera <b> & offline"))
+                          && !rendered.contains(QLatin1String("<b>")),
+                      QStringLiteral("statusMessage does not decode literal &lt;b&gt; entity into HTML (got \"%1\")")
+                          .arg(rendered));
+                QMetaObject::invokeMethod(
+                    c.module, "failLaunch",
+                    Q_ARG(QString, QStringLiteral("overview")),
+                    Q_ARG(QString, QStringLiteral("AT&T")));
+                waitSettled(c.module);
+                waitLayoutStable(c.page);
+                checkInlineBannerRendered(c, QStringLiteral("launchMessage"),
+                                          {QStringLiteral("AT&T")},
+                                          false, true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-multiline"), overviewPage,
+            {{QStringLiteral("status.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"status\",\"ok\":false,"
+                  "\"error\":{\"code\":\"custom-multiline\",\"retryable\":false,"
+                  "\"message\":\"first <b>line</b>\\nsecond & line\\r\\nthird <a href=\\\"https://evil.example\\\">link</a>\"}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(
+                    c, QStringLiteral("statusMessage"),
+                    {QStringLiteral("first <b>line</b>\nsecond & line\nthird <a href=\"https://evil.example\">link</a>")});
+                QMetaObject::invokeMethod(
+                    c.module, "failLaunch",
+                    Q_ARG(QString, QStringLiteral("overview")),
+                    Q_ARG(QString, QStringLiteral("AT&T & friends\nline two > one")));
+                waitSettled(c.module);
+                waitLayoutStable(c.page);
+                checkInlineBannerRendered(
+                    c, QStringLiteral("launchMessage"),
+                    {QStringLiteral("AT&T & friends\nline two > one")},
+                    false, true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-cameras-markup"), camerasPage,
+            {{QStringLiteral("census.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"camera.census\",\"ok\":true,"
+                  "\"data\":{\"entries\":["
+                  "{\"node\":\"/dev/video0 <a href=\\\"https://evil.example\\\">click</a> <b>bold</b> & cam\","
+                  "\"class\":\"uvc_rgb\",\"verdict\":\"supported\",\"paired\":false,"
+                  "\"privacy_engaged\":true,\"evidence\":[\"internal\"]},"
+                  "{\"node\":null,\"class\":\"mipi_isp\",\"platform\":\"AT&T & <b>ISP</b>\","
+                  "\"verdict\":\"unsupported\",\"paired\":false,\"privacy_engaged\":true,\"evidence\":[]}"
+                  "],\"listing_error\":\"AT&T & friends: <b>bold</b> <a href=\\\"https://evil.example\\\">click</a>\"}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(
+                    c, QStringLiteral("shutterMessage"),
+                    {QStringLiteral("/dev/video0 <a href=\"https://evil.example\">click</a> <b>bold</b> & cam"),
+                     QStringLiteral("AT&T & <b>ISP</b> MIPI camera pipeline")});
+                checkInlineBannerRendered(
+                    c, QStringLiteral("listingMessage"),
+                    {QStringLiteral("AT&T & friends: <b>bold</b> <a href=\"https://evil.example\">click</a>")},
+                    true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-cameras-ampersand"), camerasPage,
+            {{QStringLiteral("census.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"camera.census\",\"ok\":true,"
+                  "\"data\":{\"entries\":["
+                  "{\"node\":\"/dev/video0 & /dev/video1\",\"class\":\"uvc_rgb\",\"verdict\":\"supported\","
+                  "\"paired\":false,\"privacy_engaged\":true,\"evidence\":[\"internal\"]}"
+                  "],\"listing_error\":\"AT&T & friends device scan\"}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(c, QStringLiteral("shutterMessage"),
+                                          {QStringLiteral("/dev/video0 & /dev/video1")},
+                                          false, true);
+                checkInlineBannerRendered(c, QStringLiteral("listingMessage"),
+                                          {QStringLiteral("AT&T & friends device scan")},
+                                          true, true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-login-markup"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"declarative_pam\":true,"
+                  "\"login_manager\":{\"known\":true,"
+                  "\"name\":\"AT&T & <b>lightdm</b> <a href=\\\"https://evil.example\\\">click</a>\","
+                  "\"recognized\":true,"
+                  "\"services\":[\"lightdm\",\"pam-AT&T & <b>bold</b> <a href=\\\"https://evil.example\\\">click</a>\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"lightdm\",\"role\":\"login-screen\",\"present\":true,\"wired\":false,"
+                  "\"blocked_reason\":\"remote_seat_lightdm\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(
+                    c, QStringLiteral("unmappedMessage"),
+                    {QStringLiteral("pam-AT&T & <b>bold</b> <a href=\"https://evil.example\">click</a>")});
+                checkInlineBannerRendered(
+                    c, QStringLiteral("governedExclusionMessage"),
+                    {QStringLiteral("AT&T & <b>lightdm</b> <a href=\"https://evil.example\">click</a>")});
+                checkInlineBannerRendered(
+                    c, QStringLiteral("declarativeMessage"),
+                    {QStringLiteral("services.irlume.pam.services")},
+                    false, true);
+            });
+
+        runSyntheticPage(
+            engine, modulePath, hostPath, QStringLiteral("r3-inlinemessage-login-ampersand"), loginPage,
+            {{QStringLiteral("login.json"),
+              QByteArrayLiteral(
+                  "{\"contract_version\":1,\"engine_version\":\"0.22.0\",\"command\":\"login.status\",\"ok\":true,"
+                  "\"data\":{\"login_manager\":{\"known\":true,\"name\":\"AT&T & friends DM\","
+                  "\"recognized\":true,\"services\":[\"lightdm\",\"pam-AT&T & friends\"]},"
+                  "\"selinux_module\":\"unknown\",\"surfaces\":["
+                  "{\"id\":\"lightdm\",\"role\":\"login-screen\",\"present\":true,\"wired\":false,"
+                  "\"blocked_reason\":\"remote_seat_lightdm\"}"
+                  "]}}")}},
+            [](const Ctx &c) {
+                checkInlineBannerRendered(c, QStringLiteral("unmappedMessage"),
+                                          {QStringLiteral("pam-AT&T & friends")},
+                                          false, true);
+                checkInlineBannerRendered(c, QStringLiteral("governedExclusionMessage"),
+                                          {QStringLiteral("AT&T & friends DM")},
+                                          false, true);
             });
     }
     // Exercise the production IrlumeKcm::copyToClipboard() directly on the real

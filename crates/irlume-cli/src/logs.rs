@@ -367,17 +367,36 @@ fn since_hint(since_value: &str) -> String {
 const JOURNAL_OUTPUT_FIELDS: &str =
     "__REALTIME_TIMESTAMP,_HOSTNAME,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT,_PID,PRIORITY,MESSAGE";
 
-fn build_view_argv(opts: &[String]) -> Result<Vec<String>, String> {
-    // Request structured JSON fields instead of message-only `journalctl -g`
-    // prefiltering so source-only records from known irlume units/identifiers
-    // are kept while unrelated substring hits (such as `irlumedemo` or user
-    // names) are excluded (R2-VM-BACK-001).
-    let mut argv = vec![
+/// Initial matching entries displayed before live `--follow` streaming when no
+/// `--since` window was given (matches `journalctl -f`'s 10-line default tail,
+/// applied AFTER source-aware relevance filtering rather than raw system lines).
+const FOLLOW_INITIAL_MATCHES: usize = 10;
+
+/// Upper bound on raw journal entries scanned backward to collect initial
+/// `--follow` context so idle hosts with large unrelated journals start fast.
+const FOLLOW_INITIAL_SCAN_CAP: usize = 50_000;
+
+/// Maximum accepted length of a systemd `__CURSOR` string forwarded via
+/// `--after-cursor=`.
+const MAX_CURSOR_BYTES: usize = 1024;
+
+fn base_journalctl_argv() -> Vec<String> {
+    // Request structured JSON fields with `--all` (so systemd emits >4 KiB
+    // MESSAGE payloads instead of `null`, matching `logs_drawer.rs`) instead
+    // of message-only `journalctl -g` prefiltering so source-only records from
+    // known irlume units/identifiers are kept while unrelated substring hits
+    // (such as `irlumedemo` or user names) are excluded (R2-VM-BACK-001).
+    vec![
         "journalctl".to_string(),
         "--no-pager".to_string(),
+        "--all".to_string(),
         "--output=json".to_string(),
         format!("--output-fields={JOURNAL_OUTPUT_FIELDS}"),
-    ];
+    ]
+}
+
+fn build_view_argv(opts: &[String]) -> Result<Vec<String>, String> {
+    let mut argv = base_journalctl_argv();
     let mut follow = false;
     let mut since = false;
     let mut it = opts.iter().map(String::as_str);
@@ -411,6 +430,23 @@ fn build_view_argv(opts: &[String]) -> Result<Vec<String>, String> {
         argv.push("-b".to_string());
     } // default: this boot
     Ok(argv)
+}
+
+fn build_follow_initial_argv() -> Vec<String> {
+    let mut argv = base_journalctl_argv();
+    argv.push("-b".to_string());
+    argv.push("-r".to_string());
+    argv
+}
+
+fn build_follow_live_argv(after_cursor: Option<&str>) -> Vec<String> {
+    let mut argv = base_journalctl_argv();
+    match after_cursor {
+        Some(cursor) => argv.push(format!("--after-cursor={cursor}")),
+        None => argv.push("--lines=0".to_string()),
+    }
+    argv.push("-f".to_string());
+    argv
 }
 
 fn is_relevant_unit(unit: &str) -> bool {
@@ -611,11 +647,9 @@ fn sanitize_terminal_text(s: &str) -> String {
     out
 }
 
-/// Parse one `journalctl --output=json` line, apply [`is_relevant_journal_record`],
-/// and format matching entries for terminal display.
-pub(crate) fn format_relevant_journal_json_line(line: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let obj = value.as_object()?;
+fn format_relevant_journal_json_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
     let unit = json_string_field(obj, "UNIT");
     let systemd_unit = json_string_field(obj, "_SYSTEMD_UNIT");
     let identifier = json_string_field(obj, "SYSLOG_IDENTIFIER");
@@ -641,6 +675,14 @@ pub(crate) fn format_relevant_journal_json_line(line: &str) -> Option<String> {
         header.push(']');
     }
     Some(format!("{header}: {single_line}"))
+}
+
+/// Parse one `journalctl --output=json` line, apply [`is_relevant_journal_record`],
+/// and format matching entries for terminal display.
+pub(crate) fn format_relevant_journal_json_line(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = value.as_object()?;
+    format_relevant_journal_json_object(obj)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -746,33 +788,109 @@ fn stream_relevant_journal_lines<R: std::io::BufRead, W: std::io::Write>(
     }
 }
 
-fn view(opts: &[String]) -> ExitCode {
-    let argv = match build_view_argv(opts) {
-        Ok(a) => a,
-        Err(msg) => {
-            eprintln!("{msg}");
-            // A bad option is a usage error (2), not a runtime failure (1);
-            // every other command in the CLI answers 2 here and a wrapper that
-            // branches on the code was told the journal read had failed.
-            return ExitCode::from(2);
+fn valid_journal_cursor(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CURSOR_BYTES
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InitialFollowResult {
+    /// Relevant formatted lines in chronological order (oldest -> newest).
+    matches_chrono: Vec<String>,
+    /// Cursor of the newest journal entry observed at the start of the reverse
+    /// scan, used to hand off to `--after-cursor=` with zero gap or overlap.
+    newest_cursor: Option<String>,
+    /// Whether the scan stopped before EOF (reached match limit or scan cap).
+    stopped_early: bool,
+    /// Whether reading the reverse-scan stream hit an I/O error.
+    read_error: bool,
+}
+
+/// Scan a reverse-ordered (`journalctl -b -r --output=json`) stream up to
+/// `max_matches` relevant entries or `max_scanned` raw entries, returning the
+/// collected relevant lines in chronological order and the newest `__CURSOR`.
+fn collect_initial_follow_matches<R: std::io::BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+    max_matches: usize,
+    max_scanned: usize,
+) -> InitialFollowResult {
+    let mut buf = Vec::new();
+    let mut matches_rev = Vec::with_capacity(max_matches.min(32));
+    let mut newest_cursor = None;
+    let mut scanned = 0usize;
+    let mut stopped_early = false;
+    let mut read_error = false;
+
+    loop {
+        if scanned >= max_scanned || matches_rev.len() >= max_matches {
+            stopped_early = true;
+            break;
         }
-    };
-    let mut cmd = if is_root() {
-        match SystemCommand::Journalctl.command() {
-            Ok(cmd) => cmd,
-            Err(e) => {
-                eprintln!("[logs] could not run journalctl: {e}");
-                return ExitCode::FAILURE;
+        match read_bounded_line(reader, &mut buf, max_line_bytes) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::Oversized) => {
+                scanned += 1;
+                continue;
+            }
+            Ok(BoundedLine::Line) => {
+                scanned += 1;
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
+                if newest_cursor.is_none() {
+                    newest_cursor =
+                        json_string_field(obj, "__CURSOR").and_then(valid_journal_cursor);
+                }
+                if let Some(formatted) = format_relevant_journal_json_object(obj) {
+                    matches_rev.push(formatted);
+                }
+            }
+            Err(_) => {
+                read_error = true;
+                break;
             }
         }
+    }
+
+    matches_rev.reverse();
+    InitialFollowResult {
+        matches_chrono: matches_rev,
+        newest_cursor,
+        stopped_early,
+        read_error,
+    }
+}
+
+fn spawn_journalctl(argv: &[String]) -> Result<std::process::Child, String> {
+    let mut cmd = if is_root() {
+        SystemCommand::Journalctl
+            .command()
+            .map_err(|e| e.to_string())?
     } else {
         Command::new(&argv[0])
     };
     cmd.args(&argv[1..]).stdout(std::process::Stdio::piped());
-    if !is_root() {
-        eprintln!("[logs] note: without root (or the systemd-journal group) the system journal may be hidden; re-run with sudo if this looks empty");
-    }
-    let mut child = match cmd.spawn() {
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+fn stream_journalctl_child(argv: &[String], hint_argv: &[String]) -> ExitCode {
+    let mut child = match spawn_journalctl(argv) {
         Ok(child) => child,
         Err(e) => {
             eprintln!("[logs] could not run journalctl: {e}");
@@ -799,7 +917,7 @@ fn view(opts: &[String]) -> ExitCode {
             // names neither the accepted forms nor the retry; add both. Only
             // meaningful when a --since value was in play.
             if stop == StreamStop::Eof {
-                if let Some(hint) = failure_hint(&argv) {
+                if let Some(hint) = failure_hint(hint_argv) {
                     eprintln!("{hint}");
                 }
             }
@@ -810,6 +928,93 @@ fn view(opts: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn view(opts: &[String]) -> ExitCode {
+    use std::io::Write as _;
+
+    let argv = match build_view_argv(opts) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            // A bad option is a usage error (2), not a runtime failure (1);
+            // every other command in the CLI answers 2 here and a wrapper that
+            // branches on the code was told the journal read had failed.
+            return ExitCode::from(2);
+        }
+    };
+    if !is_root() {
+        eprintln!("[logs] note: without root (or the systemd-journal group) the system journal may be hidden; re-run with sudo if this looks empty");
+    }
+
+    // When following without `--since`, `journalctl -f` alone only emits the
+    // last 10 raw system entries before blocking, which drops recent auth logs
+    // whenever 10+ unrelated system entries follow them. Collect bounded
+    // filtered history in reverse first, then hand off seamlessly via
+    // `--after-cursor=` (or `--lines=0` when no cursor was observed).
+    let follow_without_since =
+        argv.last().map(String::as_str) == Some("-f") && !argv.iter().any(|a| a == "--since");
+    if follow_without_since {
+        let initial_argv = build_follow_initial_argv();
+        let mut initial_child = match spawn_journalctl(&initial_argv) {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!("[logs] could not run journalctl: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let initial = match initial_child.stdout.take() {
+            Some(stdout) => {
+                let mut reader = std::io::BufReader::new(stdout);
+                collect_initial_follow_matches(
+                    &mut reader,
+                    MAX_JOURNAL_LINE_BYTES,
+                    FOLLOW_INITIAL_MATCHES,
+                    FOLLOW_INITIAL_SCAN_CAP,
+                )
+            }
+            None => InitialFollowResult {
+                matches_chrono: Vec::new(),
+                newest_cursor: None,
+                stopped_early: false,
+                read_error: true,
+            },
+        };
+        if initial.stopped_early || initial.read_error {
+            let _ = initial_child.kill();
+        }
+        match initial_child.wait() {
+            Ok(s) if initial.stopped_early || (!initial.read_error && s.success()) => {}
+            Ok(_) => return ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("[logs] could not run journalctl: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        {
+            let mut out = std::io::stdout().lock();
+            for line in &initial.matches_chrono {
+                if let Err(err) = writeln!(out, "{line}") {
+                    return if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    };
+                }
+            }
+            if let Err(err) = out.flush() {
+                return if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+        }
+        let live_argv = build_follow_live_argv(initial.newest_cursor.as_deref());
+        return stream_journalctl_child(&live_argv, &argv);
+    }
+
+    stream_journalctl_child(&argv, &argv)
 }
 
 /// The hint `view` prints when journalctl rejected the `--since` value, or
@@ -1197,19 +1402,26 @@ mod tests {
 
     #[test]
     fn default_view_uses_structured_json_this_boot_without_message_only_grep() {
-        // No options -> structured JSON stream for this boot, never message-only -g.
+        // No options -> structured JSON stream with `--all` for this boot, never message-only -g.
         let argv = build_view_argv(&[]).unwrap();
         assert_eq!(
             argv,
             vec![
                 "journalctl",
                 "--no-pager",
+                "--all",
                 "--output=json",
                 &format!("--output-fields={JOURNAL_OUTPUT_FIELDS}"),
                 "-b"
             ]
         );
         assert!(!argv.iter().any(|arg| arg == "-g"));
+        assert!(build_follow_initial_argv().contains(&"--all".to_string()));
+        assert!(build_follow_live_argv(Some("s=1;i=2")).contains(&"--all".to_string()));
+        assert!(
+            build_follow_live_argv(Some("s=1;i=2")).contains(&"--after-cursor=s=1;i=2".to_string())
+        );
+        assert!(build_follow_live_argv(None).contains(&"--lines=0".to_string()));
     }
 
     /// R2-VM-BACK-001: source-aware relevance accepts probes A-D (including
@@ -1842,5 +2054,67 @@ mod tests {
         assert!(rendered.contains("first ok"), "{rendered}");
         assert!(rendered.contains("last ok"), "{rendered}");
         assert!(!rendered.contains("AAAA"), "{rendered}");
+
+        // Messages > 4 KiB (emitted because `--all` is passed) are preserved
+        // within the 256 KiB line cap without dropping to null.
+        let over_4k = "M".repeat(6 * 1024);
+        let long_record = serde_json::json!({
+            "UNIT": "irlumed.service",
+            "SYSLOG_IDENTIFIER": "irlumed",
+            "MESSAGE": over_4k
+        })
+        .to_string();
+        let formatted_long = format_relevant_journal_json_line(&long_record).expect("long record");
+        assert!(formatted_long.contains(&over_4k));
+    }
+
+    #[test]
+    fn follow_initial_scan_retains_relevant_history_past_unrelated_tail_lines() {
+        // Reverse-ordered stream (`journalctl -b -r`): 15 unrelated lines
+        // arrived after 2 relevant auth lines. Initial follow context must
+        // skip the 15 unrelated lines, return the 2 auth lines in chronological
+        // order, and hand off the newest entry's cursor for `--after-cursor=`.
+        let mut raw = Vec::new();
+        for i in (1..=15).rev() {
+            let line = serde_json::json!({
+                "__CURSOR": format!("s=boot;i={}", 100 + i),
+                "__REALTIME_TIMESTAMP": format!("{}", 1735560000000000u64 + i * 1_000_000),
+                "_HOSTNAME": "host",
+                "SYSLOG_IDENTIFIER": "unrelated-daemon",
+                "MESSAGE": format!("unrelated event {i}")
+            })
+            .to_string();
+            raw.extend_from_slice(line.as_bytes());
+            raw.push(b'\n');
+        }
+        for (seq, msg) in [(2, "second auth failure"), (1, "first auth failure")] {
+            let line = serde_json::json!({
+                "__CURSOR": format!("s=boot;i={seq}"),
+                "__REALTIME_TIMESTAMP": format!("{}", 1735559000000000u64 + seq * 1_000_000),
+                "_HOSTNAME": "host",
+                "UNIT": "irlumed.service",
+                "SYSLOG_IDENTIFIER": "irlumed",
+                "MESSAGE": msg
+            })
+            .to_string();
+            raw.extend_from_slice(line.as_bytes());
+            raw.push(b'\n');
+        }
+
+        let mut reader = std::io::BufReader::new(raw.as_slice());
+        let res = collect_initial_follow_matches(&mut reader, MAX_JOURNAL_LINE_BYTES, 10, 50_000);
+        assert!(!res.read_error);
+        assert_eq!(res.newest_cursor.as_deref(), Some("s=boot;i=115"));
+        assert_eq!(res.matches_chrono.len(), 2, "{:?}", res.matches_chrono);
+        assert!(res.matches_chrono[0].contains("first auth failure"));
+        assert!(res.matches_chrono[1].contains("second auth failure"));
+
+        // Match cap stops early and preserves chronological order.
+        let mut reader_cap = std::io::BufReader::new(raw.as_slice());
+        let capped =
+            collect_initial_follow_matches(&mut reader_cap, MAX_JOURNAL_LINE_BYTES, 1, 50_000);
+        assert!(capped.stopped_early);
+        assert_eq!(capped.matches_chrono.len(), 1);
+        assert!(capped.matches_chrono[0].contains("second auth failure"));
     }
 }

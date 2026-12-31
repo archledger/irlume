@@ -2131,13 +2131,30 @@ fn logs_assembles_the_journalctl_argv() {
     let sb = Sandbox::new("logsargv");
     let log_file = sb.path("argv.log");
     // The fake journalctl records its argv and emits structured JSON records
-    // covering source-only irlume warnings (A) and unrelated substring noise (E/F).
+    // covering source-only irlume warnings (A), unrelated substring noise (E/F),
+    // and >10 unrelated tail entries after a matching auth record during `-f`.
     sb.fake_tool(
         "journalctl",
         &format!(
             r#"printf '%s\n' "$@" > '{}'
-printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
-printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"4","MESSAGE":"T5F irlumedemo"}}'"#,
+mode="normal"
+for a in "$@"; do
+  if [ "$a" = "-r" ]; then mode="reverse"; fi
+  if [ "$a" = "-f" ]; then mode="follow"; fi
+done
+if [ "$mode" = "reverse" ]; then
+  i=15
+  while [ $i -ge 1 ]; do
+    printf '{{"__CURSOR":"s=1;i=%d","__REALTIME_TIMESTAMP":"170000001%02d000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"6","MESSAGE":"unrelated noise %d"}}\n' "$i" "$i" "$i"
+    i=$((i - 1))
+  done
+  printf '%s\n' '{{"__CURSOR":"s=1;i=0","__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+elif [ "$mode" = "follow" ]; then
+  printf '%s\n' '{{"__CURSOR":"s=1;i=16","__REALTIME_TIMESTAMP":"1700000020000000","_HOSTNAME":"box","UNIT":"irlumed.service","SYSLOG_IDENTIFIER":"irlumed","_PID":"12","PRIORITY":"6","MESSAGE":"live follow event"}}'
+else
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"4","MESSAGE":"T5F irlumedemo"}}'
+fi"#,
             log_file.display()
         ),
     );
@@ -2149,8 +2166,8 @@ printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SY
     let args: Vec<&str> = recorded.lines().collect();
     assert_eq!(
         args,
-        ["--no-pager", "--output=json", FIELDS, "-b"],
-        "default view = structured JSON for this boot (never -g)"
+        ["--no-pager", "--all", "--output=json", FIELDS, "-b"],
+        "default view = structured JSON with --all for this boot (never -g)"
     );
     assert!(
         out.contains("T5A maintenance reminder") && !out.contains("T5F irlumedemo"),
@@ -2158,14 +2175,27 @@ printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SY
     );
 
     for follow in ["-f", "--follow"] {
-        let (code, _, _) = run(&mut sb.cmd_with_fakes(&["logs", follow]));
+        let (code, out, _) = run(&mut sb.cmd_with_fakes(&["logs", follow]));
         assert_eq!(code, 0);
         let recorded = std::fs::read_to_string(&log_file).unwrap();
         let args: Vec<&str> = recorded.lines().collect();
         assert_eq!(
             args,
-            ["--no-pager", "--output=json", FIELDS, "-f"],
-            "{follow} view"
+            [
+                "--no-pager",
+                "--all",
+                "--output=json",
+                FIELDS,
+                "--after-cursor=s=1;i=15",
+                "-f"
+            ],
+            "{follow} live handoff must preserve --all and --after-cursor"
+        );
+        assert!(
+            out.contains("T5A maintenance reminder")
+                && out.contains("live follow event")
+                && !out.contains("unrelated noise"),
+            "{follow} must display matching initial history past >10 unrelated lines plus live events: {out}"
         );
     }
 
@@ -2177,12 +2207,13 @@ printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SY
         args,
         [
             "--no-pager",
+            "--all",
             "--output=json",
             FIELDS,
             "--since",
             "10 min ago"
         ],
-        "--since must forward its value and drop the -b default"
+        "--since must forward its value with --all and drop the -b default"
     );
 }
 
@@ -8687,6 +8718,178 @@ fn setup_capture_blocked_suppresses_enroll_and_rgb_only_limits_scope() {
     assert!(
         out.contains("[skipped] Keyring unlock"),
         "RGB-only setup must skip keyring arming: {out}"
+    );
+}
+
+#[test]
+fn setup_fingerprint_only_without_camera_succeeds() {
+    let sb = Sandbox::new("setupfponly");
+    sb.fake_tester_home_without_keyring();
+    std::fs::create_dir_all(sb.path("cfg")).unwrap();
+    std::fs::write(sb.path("cfg/method"), "fingerprint\n").unwrap();
+    serve(&sock(&sb), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::Health => Response::Health {
+            tier: "none".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: true,
+            adapter: false,
+            rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+            ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+            model_cache: None,
+            capture_blocked: Some(false),
+            debug_logging_active: None,
+        },
+        Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
+            profiles: Vec::new(),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::SealPassword { .. } => Response::PasswordSealed,
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(
+        &mut sb.cmd_with_fakes(&["setup", "--user", "tester"]),
+        "pw\n",
+    );
+    assert_eq!(
+        code, 0,
+        "fingerprint-only setup without a camera must succeed: out={out}\nerr={err}"
+    );
+    assert!(
+        out.contains("[skipped] Camera readiness")
+            && out.contains("[skipped] Face enrollment")
+            && out.contains("setup complete"),
+        "{out}"
+    );
+}
+
+#[test]
+fn support_report_slow_tpm_readiness_does_not_starve_snapshot() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    const PACKAGE_TOOLS: [&str; 5] = ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"];
+    let sb = Sandbox::new("sr-slow-tpm");
+    for tool in PACKAGE_TOOLS {
+        sb.fake_tool(tool, "exit 1");
+    }
+    let snapshot: irlume_common::diagnostics::SupportSnapshot =
+        serde_json::from_value(served_support_snapshot()).unwrap();
+
+    let sock_path = sock(&sb);
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let snap = snapshot.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_err() {
+                            return;
+                        }
+                        let Ok(req) = serde_json::from_str::<Request>(&line) else {
+                            return;
+                        };
+                        let reply = match req {
+                            Request::TpmReadiness => {
+                                // Exceed the 1.5 s TPM sub-budget so the client
+                                // must time out TPM without starving SupportSnapshot.
+                                std::thread::sleep(std::time::Duration::from_millis(2_500));
+                                Response::Error("late".into())
+                            }
+                            Request::SupportSnapshot { .. } => {
+                                Response::SupportSnapshot(Box::new(snap))
+                            }
+                            Request::Health => Response::Health {
+                                tier: "secure".into(),
+                                rgb_dev: None,
+                                ir_dev: None,
+                                mesh: true,
+                                adapter: true,
+                                rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+                                ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                                apparmor: None,
+                                split_trust: Some(false),
+                                model_cache: None,
+                                capture_blocked: Some(false),
+                                debug_logging_active: None,
+                            },
+                            _ => Response::Error("bad request".into()),
+                        };
+                        if let Ok(mut out) = serde_json::to_vec(&reply) {
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run(sb
+        .isolated_root_cmd(
+            &["support-report", "--json", "--contract", "1"],
+            &PACKAGE_TOOLS,
+        )
+        .env_remove("IRLUME_TCTI"));
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "support-report must complete within passive budget even when TpmReadiness stalls (took {elapsed:?})"
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["ok"], true, "{stdout}");
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "daemon_reachable" && c["state"] == "pass"),
+        "live daemon must stay reachable when TpmReadiness times out: {stdout}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "tpm_present" && c["state"] == "unknown"),
+        "timed-out TpmReadiness must report tpm_present=unknown: {stdout}"
+    );
+    assert!(
+        doc["data"]["daemon"].is_object(),
+        "SupportSnapshot must still be collected within remaining passive budget: {stdout}"
     );
 }
 

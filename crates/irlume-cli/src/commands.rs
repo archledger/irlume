@@ -3505,7 +3505,16 @@ fn observe_setup_health() -> SetupHealthObservation {
     }
 }
 
-fn setup_camera_step(health: &SetupHealthObservation) -> (SetupStepOutcome, String) {
+fn setup_camera_step(
+    health: &SetupHealthObservation,
+    face_disabled: bool,
+) -> (SetupStepOutcome, String) {
+    if face_disabled {
+        return (
+            SetupStepOutcome::Skipped,
+            "not applicable (face authentication is disabled by auth method policy)".into(),
+        );
+    }
     if health.capture_blocked {
         return (
             SetupStepOutcome::Failed,
@@ -4006,8 +4015,13 @@ pub fn setup(args: &[String]) -> ExitCode {
     let (deps_outcome, deps_note) = setup_deps_step(&rows);
     steps.push(("Dependencies", deps_outcome, deps_note));
 
+    let method = irlume_core::policy::method();
     println!("  cameras: rgb={} ir={}", health.rgb, health.ir);
-    if health.capture_blocked {
+    if method.face_disabled() {
+        println!(
+            "  face camera readiness skipped (face authentication is disabled by auth method policy)"
+        );
+    } else if health.capture_blocked {
         println!("  {WARN} {}", crate::CAPTURE_BLOCKED_PRECAUTION);
     } else if health.tier.as_deref() == Some("none") {
         println!("  {WARN} daemon reports no usable face camera right now (tier=none)");
@@ -4016,10 +4030,9 @@ pub fn setup(args: &[String]) -> ExitCode {
             "  sensor tier: RGB-only (eligible live-session lock screens only; cold login uses password or fingerprint)"
         );
     }
-    let (cam_outcome, cam_note) = setup_camera_step(&health);
+    let (cam_outcome, cam_note) = setup_camera_step(&health, method.face_disabled());
     steps.push(("Camera readiness", cam_outcome, cam_note));
 
-    let method = irlume_core::policy::method();
     let rgb_only_tier = health.tier.as_deref() == Some("convenience");
     let no_usable_camera = health.tier.as_deref() == Some("none");
     let fp_obs = observe_fingerprint_until(std::time::Instant::now() + FINGERPRINT_OBSERVE_TIMEOUT);
@@ -7207,16 +7220,36 @@ irlume:
         assert_eq!(outcome, SetupStepOutcome::Manual);
         assert!(note.contains("optional TPM absent"), "{note}");
 
-        // Capture stop block fails Camera readiness.
-        let (outcome, note) = setup_camera_step(&SetupHealthObservation {
-            answered: true,
-            tier: Some("secure".into()),
-            rgb: "none".into(),
-            ir: "none".into(),
-            capture_blocked: true,
-        });
+        // Capture stop block fails Camera readiness when face is enabled.
+        let (outcome, note) = setup_camera_step(
+            &SetupHealthObservation {
+                answered: true,
+                tier: Some("secure".into()),
+                rgb: "none".into(),
+                ir: "none".into(),
+                capture_blocked: true,
+            },
+            false,
+        );
         assert_eq!(outcome, SetupStepOutcome::Failed);
         assert!(note.contains("capture blocked"), "{note}");
+
+        // Fingerprint-only policy (face disabled) skips camera readiness even
+        // when the daemon reports tier="none".
+        let no_cam_health = SetupHealthObservation {
+            answered: true,
+            tier: Some("none".into()),
+            rgb: "none".into(),
+            ir: "none".into(),
+            capture_blocked: false,
+        };
+        assert_eq!(
+            setup_camera_step(&no_cam_health, false).0,
+            SetupStepOutcome::Failed
+        );
+        let (fp_only_outcome, fp_only_note) = setup_camera_step(&no_cam_health, true);
+        assert_eq!(fp_only_outcome, SetupStepOutcome::Skipped);
+        assert!(fp_only_note.contains("not applicable"), "{fp_only_note}");
 
         // Recovery prerequisites (R2-PARITY-011).
         let (msg, outcome, _) =

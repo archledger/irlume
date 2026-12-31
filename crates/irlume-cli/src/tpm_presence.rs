@@ -98,9 +98,40 @@ pub(crate) fn ask(
     classify(None, user, &readiness, ask)
 }
 
+/// Bounded variant of [`ask`] for deadline-constrained passive collectors such
+/// as `support-report`: short-circuits on a transport error from `TpmReadiness`
+/// instead of issuing a second `RecoveryStatus` RPC against an unreachable,
+/// denied, or timed-out daemon.
+pub(crate) fn ask_bounded(
+    device: Option<&'static str>,
+    user: &str,
+    mut ask: impl FnMut(&Request) -> std::io::Result<Response>,
+) -> TpmPresence {
+    if let Some(device) = device {
+        return TpmPresence::DeviceNode(device);
+    }
+    let readiness = ask(&Request::TpmReadiness);
+    if let Err(error) = &readiness {
+        return if irlume_common::client::proves_daemon_absent(error) {
+            TpmPresence::Unanswered("irlumed is not running".to_owned())
+        } else {
+            TpmPresence::Unanswered(format!("irlumed's reply could not be read: {error}"))
+        };
+    }
+    classify(None, user, &readiness, ask)
+}
+
 /// [`ask`] for this host: its device node, and irlumed over its socket.
 pub(crate) fn of_this_host(user: &str) -> TpmPresence {
     ask(crate::tpm_device(), user, irlume_common::client::request)
+}
+
+/// [`ask_bounded`] for this host, sharing `deadline` across every daemon
+/// request via `irlume_common::client::request_until`.
+pub(crate) fn of_this_host_until(user: &str, deadline: std::time::Instant) -> TpmPresence {
+    ask_bounded(crate::tpm_device(), user, |request| {
+        irlume_common::client::request_until(request, deadline)
+    })
 }
 
 #[cfg(test)]
@@ -231,5 +262,40 @@ mod tests {
             matches!(&presence, TpmPresence::Unanswered(reason) if reason.starts_with("irlumed's reply could not be read")),
             "{presence:?}"
         );
+    }
+
+    #[test]
+    fn ask_bounded_short_circuits_transport_errors_and_still_falls_back_on_refusal() {
+        // Transport timeout or absence must NOT issue a second RecoveryStatus RPC.
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let mut calls = 0usize;
+            let presence = ask_bounded(None, "alice", |request| {
+                calls += 1;
+                assert!(matches!(request, Request::TpmReadiness));
+                Err(std::io::Error::from(kind))
+            });
+            assert_eq!(calls, 1, "transport error {kind:?} must short-circuit");
+            assert!(
+                matches!(presence, TpmPresence::Unanswered(_)),
+                "{presence:?}"
+            );
+        }
+
+        // Daemon authorization/unsupported reply still falls back to RecoveryStatus.
+        let mut calls = Vec::new();
+        let presence = ask_bounded(None, "alice", |request| {
+            calls.push(request.clone());
+            match request {
+                Request::TpmReadiness => Ok(Response::Error("bad request".into())),
+                Request::RecoveryStatus { user } if user == "alice" => status(true),
+                other => panic!("unexpected {other:?}"),
+            }
+        });
+        assert_eq!(presence, TpmPresence::ConfiguredUnverified);
+        assert_eq!(calls.len(), 2);
     }
 }

@@ -730,9 +730,14 @@ pub(crate) fn collect_window(window: SinceWindow, probe: bool) -> SupportReport 
         },
         SupportCheck {
             id: CheckId::TpmPresent,
-            // The running account's status is asked for; only the state
-            // enters the report, never the name or irlumed's text.
-            state: tpm_present_state(&crate::tpm_presence::of_this_host(&crate::user_arg(&[]))),
+            // The running account's status is asked for within a bounded
+            // sub-deadline so a slow `TpmReadiness` probe cannot exhaust the
+            // shared passive budget before `SupportSnapshot` runs; only the
+            // state enters the report, never the name or irlumed's text.
+            state: tpm_present_state(&crate::tpm_presence::of_this_host_until(
+                &crate::user_arg(&[]),
+                passive_deadline.min(Instant::now() + ENV_SUBPROCESS_TIMEOUT),
+            )),
         },
         SupportCheck {
             id: CheckId::SecureBoot,

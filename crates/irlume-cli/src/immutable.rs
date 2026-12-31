@@ -6,8 +6,9 @@
 //!
 //! All live subprocess probes share a caller-supplied monotonic deadline and
 //! cap each helper at [`crate::commands::INSTALL_ORIGIN_HELPER_TIMEOUT`] via
-//! [`irlume_common::process::output_until`]. All parsers and filesystem
-//! detectors are pure or root-parameterized for deterministic unit tests.
+//! [`irlume_common::process::output_until_with_limit`]. All parsers and
+//! filesystem detectors are pure or root-parameterized for deterministic unit
+//! tests.
 
 use irlume_common::platform::{
     detect_immutable_host_in, path_is_read_only, ImmutableKind, SystemCommand,
@@ -289,10 +290,23 @@ pub(crate) fn parse_rpm_ostree_status_json(json: &str) -> Result<OstreeStatus, S
     })
 }
 
-/// Parse `bootc status --json` output into `(booted_image, staged_present)`.
+/// Parsed summary of `bootc status --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootcStatus {
+    /// Booted OCI container image reference, if `bootc` reports one.
+    pub booted_image: Option<String>,
+    /// Whether `status.staged` is non-null.
+    pub staged_present: bool,
+    /// Whether `status.booted.incompatible` is `true` (e.g. `rpm-ostree`
+    /// package layering is active, so `bootc` does not manage the booted
+    /// deployment and cannot distinguish layered vs baked packages).
+    pub booted_incompatible: bool,
+}
+
+/// Parse `bootc status --json` output into [`BootcStatus`].
 ///
 /// Fails closed with `Err` on malformed JSON or missing `status` object.
-pub(crate) fn parse_bootc_status_json(json: &str) -> Result<(Option<String>, bool), String> {
+pub(crate) fn parse_bootc_status_json(json: &str) -> Result<BootcStatus, String> {
     let root: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("invalid bootc status JSON: {e}"))?;
     let status = root
@@ -300,9 +314,12 @@ pub(crate) fn parse_bootc_status_json(json: &str) -> Result<(Option<String>, boo
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| "bootc status JSON missing status object".to_owned())?;
 
-    let booted_image = status
-        .get("booted")
-        .and_then(serde_json::Value::as_object)
+    let booted = status.get("booted").and_then(serde_json::Value::as_object);
+    let booted_incompatible = booted
+        .and_then(|b| b.get("incompatible"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let booted_image = booted
         .and_then(|b| b.get("image"))
         .and_then(serde_json::Value::as_object)
         .and_then(|img| img.get("image"))
@@ -317,7 +334,11 @@ pub(crate) fn parse_bootc_status_json(json: &str) -> Result<(Option<String>, boo
 
     let staged_present = status.get("staged").is_some_and(|value| !value.is_null());
 
-    Ok((booted_image, staged_present))
+    Ok(BootcStatus {
+        booted_image,
+        staged_present,
+        booted_incompatible,
+    })
 }
 
 #[derive(Debug)]
@@ -904,6 +925,13 @@ pub(crate) fn detect_sysext_in(root: &Path) -> Option<String> {
     None
 }
 
+/// Bounded stdout + stderr cap for `rpm-ostree status --json` and
+/// `bootc status --json`. OCI-based Fedora Atomic deployments embed ~50 KiB
+/// of `base-commit-meta["ostree.manifest"]` per deployment (>100 KiB for two
+/// deployments), so the default 64 KiB helper limit truncates valid status.
+/// 4 MiB accommodates dozens of pinned OCI deployments while bounding memory.
+const OSTREE_STATUS_JSON_MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
 fn run_json_helper_until(
     prog: SystemCommand,
     args: &[&str],
@@ -921,8 +949,12 @@ fn run_json_helper_until(
     };
     cmd.args(args).env("LC_ALL", "C").env_remove("LANGUAGE");
     let step_deadline = deadline.min(now + crate::commands::INSTALL_ORIGIN_HELPER_TIMEOUT);
-    let out = irlume_common::process::output_until(&mut cmd, step_deadline)
-        .map_err(|e| format!("{} query failed ({}): {e}", prog.basename(), e.kind()))?;
+    let out = irlume_common::process::output_until_with_limit(
+        &mut cmd,
+        step_deadline,
+        OSTREE_STATUS_JSON_MAX_OUTPUT,
+    )
+    .map_err(|e| format!("{} query failed ({}): {e}", prog.basename(), e.kind()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr.trim();
@@ -939,6 +971,30 @@ fn run_json_helper_until(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Convert `bootc status --json` fallback output into an [`OstreeStatus`] when
+/// `rpm-ostree status --json` was unavailable or failed.
+///
+/// Fails closed with `rpm_err` when `bootc` marks the booted deployment
+/// `incompatible: true` (e.g. `rpm-ostree` layering is active) or reports no
+/// booted OCI image, preventing layered hosts from being misclassified as
+/// baked `bootc` base images.
+fn fallback_ostree_status_from_bootc(
+    bootc_json: &str,
+    rpm_err: String,
+) -> Result<OstreeStatus, String> {
+    let bootc = parse_bootc_status_json(bootc_json).map_err(|_| rpm_err.clone())?;
+    if bootc.booted_incompatible || bootc.booted_image.is_none() {
+        return Err(rpm_err);
+    }
+    Ok(OstreeStatus {
+        layered_irlume_packages: Vec::new(),
+        container_image: bootc.booted_image,
+        pending_reboot_for_irlume: false,
+        pending_base_image_update: bootc.staged_present,
+        staged_deployment_present: bootc.staged_present,
+    })
+}
+
 /// Query live `rpm-ostree status --json` (and optional `bootc status --json`
 /// fallback) within `deadline`, capping each subprocess at
 /// [`crate::commands::INSTALL_ORIGIN_HELPER_TIMEOUT`].
@@ -950,10 +1006,10 @@ pub(crate) fn query_ostree_status_until(deadline: Instant) -> Result<OstreeStatu
                 if let Ok(bootc_json) =
                     run_json_helper_until(SystemCommand::Bootc, &["status", "--json"], deadline)
                 {
-                    if let Ok((booted_image, staged)) = parse_bootc_status_json(&bootc_json) {
-                        if booted_image.is_some() {
-                            status.container_image = booted_image;
-                            if staged {
+                    if let Ok(bootc) = parse_bootc_status_json(&bootc_json) {
+                        if !bootc.booted_incompatible && bootc.booted_image.is_some() {
+                            status.container_image = bootc.booted_image;
+                            if bootc.staged_present {
                                 status.staged_deployment_present = true;
                                 status.pending_base_image_update = true;
                             }
@@ -968,17 +1024,7 @@ pub(crate) fn query_ostree_status_until(deadline: Instant) -> Result<OstreeStatu
                 return Err(rpm_err);
             }
             match run_json_helper_until(SystemCommand::Bootc, &["status", "--json"], deadline) {
-                Ok(bootc_json) => {
-                    let (booted_image, staged) = parse_bootc_status_json(&bootc_json)?;
-                    let pending_base_image_update = booted_image.is_some() && staged;
-                    Ok(OstreeStatus {
-                        layered_irlume_packages: Vec::new(),
-                        container_image: booted_image,
-                        pending_reboot_for_irlume: false,
-                        pending_base_image_update,
-                        staged_deployment_present: staged,
-                    })
-                }
+                Ok(bootc_json) => fallback_ostree_status_from_bootc(&bootc_json, rpm_err),
                 Err(_) => Err(rpm_err),
             }
         }
@@ -1206,7 +1252,11 @@ mod tests {
         }"#;
         assert_eq!(
             parse_bootc_status_json(no_staged).unwrap(),
-            (Some("ghcr.io/ublue-os/bazzite:stable".to_owned()), false)
+            BootcStatus {
+                booted_image: Some("ghcr.io/ublue-os/bazzite:stable".to_owned()),
+                staged_present: false,
+                booted_incompatible: false,
+            }
         );
 
         let with_staged = r#"{
@@ -1229,11 +1279,124 @@ mod tests {
         }"#;
         assert_eq!(
             parse_bootc_status_json(with_staged).unwrap(),
-            (Some("ghcr.io/ublue-os/bazzite:stable".to_owned()), true)
+            BootcStatus {
+                booted_image: Some("ghcr.io/ublue-os/bazzite:stable".to_owned()),
+                staged_present: true,
+                booted_incompatible: false,
+            }
         );
+
+        // Layered rpm-ostree deployment on OCI Fedora Atomic (Kinoite/Silverblue):
+        // bootc marks booted.incompatible=true and booted.image=null. Fallback
+        // must fail closed instead of misclassifying as a baked bootc image.
+        let layered_incompatible = r#"{
+            "apiVersion": "org.containers.bootc/v1",
+            "kind": "BootcHost",
+            "status": {
+                "staged": null,
+                "booted": {
+                    "image": null,
+                    "incompatible": true
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_bootc_status_json(layered_incompatible).unwrap(),
+            BootcStatus {
+                booted_image: None,
+                staged_present: false,
+                booted_incompatible: true,
+            }
+        );
+        assert_eq!(
+            fallback_ostree_status_from_bootc(layered_incompatible, "rpm-ostree failed".to_owned())
+                .unwrap_err(),
+            "rpm-ostree failed"
+        );
+        // Even if an incompatible bootc report still carried an image string,
+        // fallback must fail closed so rpm-ostree layering is never hidden.
+        let incompatible_with_image = r#"{
+            "status": {
+                "staged": null,
+                "booted": {
+                    "incompatible": true,
+                    "image": { "image": { "image": "quay.io/fedora/fedora-kinoite:44" } }
+                }
+            }
+        }"#;
+        assert_eq!(
+            fallback_ostree_status_from_bootc(
+                incompatible_with_image,
+                "rpm-ostree failed".to_owned()
+            )
+            .unwrap_err(),
+            "rpm-ostree failed"
+        );
+        // Valid pure-bootc host still succeeds via fallback.
+        let valid_bootc =
+            fallback_ostree_status_from_bootc(with_staged, "rpm-ostree absent".to_owned()).unwrap();
+        assert_eq!(
+            valid_bootc.container_image.as_deref(),
+            Some("ghcr.io/ublue-os/bazzite:stable")
+        );
+        assert!(valid_bootc.staged_deployment_present);
+        assert!(valid_bootc.pending_base_image_update);
 
         assert!(parse_bootc_status_json("garbage").is_err());
         assert!(parse_bootc_status_json("{}").is_err());
+    }
+
+    #[test]
+    fn parse_oci_layered_kinoite_over_100kib_manifest_json() {
+        // Real OCI Fedora Atomic `rpm-ostree status --json` embeds ~50 KiB of
+        // `base-commit-meta["ostree.manifest"]` per deployment (>100 KiB total).
+        let big_manifest = "x".repeat(52_000);
+        let payload = format!(
+            r#"{{
+                "deployments": [
+                    {{
+                        "booted": true,
+                        "staged": false,
+                        "checksum": "3023afd35e202ff4",
+                        "base-checksum": "f25c41d8bec4184c",
+                        "container-image-reference": "ostree-unverified-registry:quay.io/fedora/fedora-kinoite:44",
+                        "requested-packages": [],
+                        "requested-local-packages": [
+                            "irlume-0.21.0-1.fc44.x86_64",
+                            "irlume-bitwarden-polkit-0.21.0-1.fc44.noarch",
+                            "irlume-kcm-0.21.0-1.fc44.x86_64",
+                            "irlume-selinux-0.21.0-1.fc44.noarch"
+                        ],
+                        "base-commit-meta": {{ "ostree.manifest": "{big_manifest}" }}
+                    }},
+                    {{
+                        "booted": false,
+                        "staged": false,
+                        "checksum": "f25c41d8bec4184c",
+                        "container-image-reference": "ostree-unverified-registry:quay.io/fedora/fedora-kinoite:44",
+                        "requested-packages": [],
+                        "requested-local-packages": [],
+                        "base-commit-meta": {{ "ostree.manifest": "{big_manifest}" }}
+                    }}
+                ]
+            }}"#
+        );
+        assert!(
+            payload.len() > 100 * 1024,
+            "fixture must exceed the old 64 KiB helper limit"
+        );
+        let parsed = parse_rpm_ostree_status_json(&payload).unwrap();
+        assert!(parsed.has_layered_base_irlume());
+        assert_eq!(
+            parsed.layered_local_base_irlume(),
+            Some("irlume-0.21.0-1.fc44.x86_64")
+        );
+        assert_eq!(parsed.layered_irlume_packages.len(), 4);
+        assert_eq!(
+            parsed.container_image.as_deref(),
+            Some("ostree-unverified-registry:quay.io/fedora/fedora-kinoite:44")
+        );
+        assert!(!parsed.pending_reboot_for_irlume);
     }
 
     #[test]

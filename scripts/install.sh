@@ -12,6 +12,17 @@
 #                           only when the release carries RPMs; the last
 #                           release RPMs were v0.11.1's fc43/fc44 x86_64
 #                           builds.
+#   Fedora Atomic / UBlue : validate and install the signed Copr .repo into
+#                           /etc/yum.repos.d/, then rpm-ostree install
+#                           --idempotent irlume (or verified release RPM on
+#                           Copr outage, no-downgrade). Refuses layering over
+#                           a bootc/ostree base image that already bakes irlume.
+#   NixOS                 : prints declarative nixosModules.irlume flake
+#                           instructions without mutating the system.
+#   SteamOS / openSUSE    : detected upfront before mutable package managers;
+#     Atomic / Vanilla OS   refuses destructive /usr writes and prints
+#     / read-only /usr      systemd-sysext / transactional-update / abroot
+#                           guidance instead.
 #   Ubuntu                : where the PPA serves this release (the current LTS),
 #                           add it, then apt install irlume. Elsewhere, or when
 #                           it is down, the verified universal .deb.
@@ -52,6 +63,16 @@ set -eu
 
 REPO="archledger/irlume"
 RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+OSTREE_BOOTED="/run/ostree-booted"
+YUM_REPOS_DIR="/etc/yum.repos.d"
+MOUNTINFO_PATH="/proc/self/mountinfo"
+STEAMOS_READONLY_BIN="/usr/bin/steamos-readonly"
+TRANSACTIONAL_UPDATE_SBIN="/usr/sbin/transactional-update"
+TRANSACTIONAL_UPDATE_BIN="/usr/bin/transactional-update"
+ABROOT_BIN="/usr/bin/abroot"
+ABROOT_SBIN="/usr/sbin/abroot"
+COPR_REPO_ID="copr:copr.fedorainfracloud.org:archledger:irlume"
+COPR_REPO_FILE="_copr:copr.fedorainfracloud.org:archledger:irlume.repo"
 # The irlume release signing key (also signs the git tags). Pinned here, full
 # key included, so a compromised release cannot swap the checksums without also
 # forging a signature from this exact key. Embedding the key (instead of a
@@ -196,6 +217,15 @@ on_exit() {
   fi
   if [ -n "${job_report:-}" ]; then rm -f "$job_report" || true; fi
   if [ -n "${ppa_index:-}" ]; then rm -f "$ppa_index" || true; ppa_index=""; fi
+  if [ -n "${copr_stage:-}" ]; then
+    if [ -n "${SUDO:-}" ]; then
+      "$SUDO" -n rm -f "$copr_stage" >/dev/null 2>&1 || rm -f "$copr_stage" >/dev/null 2>&1 || true
+    else
+      rm -f "$copr_stage" >/dev/null 2>&1 || true
+    fi
+    copr_stage=""
+  fi
+  if [ -n "${copr_tmp:-}" ]; then rm -rf "$copr_tmp" || true; copr_tmp=""; fi
   if [ "$rc" -ne 0 ]; then report_block || true; fi
   exit "$rc"
 }
@@ -205,7 +235,13 @@ need() { command -v "$1" >/dev/null 2>&1 || die "this installer needs '$1' but i
 # Name the channel an existing irlume was installed through, for the guard
 # message. $1 is the resolved binary path.
 install_channel() {
-  if command -v rpm >/dev/null 2>&1 && rpm -q irlume >/dev/null 2>&1; then
+  if [ -e "$OSTREE_BOOTED" ] && rpm_installed; then
+    case "$(ostree_irlume_state)" in
+      baked_bootc) echo "a bootc base image" ;;
+      baked_ostree) echo "an ostree base image" ;;
+      *) echo "an RPM (rpm-ostree)" ;;
+    esac
+  elif command -v rpm >/dev/null 2>&1 && rpm -q irlume >/dev/null 2>&1; then
     echo "an RPM (dnf / Fedora Copr)"
   elif command -v dpkg-query >/dev/null 2>&1 && [ -n "$(deb_version_installed)" ]; then
     echo "a .deb (apt / PPA)"
@@ -214,6 +250,482 @@ install_channel() {
   else
     echo "a manual install ($1)"
   fi
+}
+
+# Check whether /usr is mounted read-only by inspecting /proc/self/mountinfo
+# (matching the most specific mount covering /usr, namely /usr over /).
+usr_is_read_only() {
+  [ -r "$MOUNTINFO_PATH" ] || return 1
+  awk '
+    BEGIN {
+      best_len = 0
+      best_ro = 0
+    }
+    function has_ro(opts,    n, a, idx) {
+      n = split(opts, a, ",")
+      for (idx = 1; idx <= n; idx++) {
+        if (a[idx] == "ro") return 1
+      }
+      return 0
+    }
+    {
+      mp = $5
+      if (mp == "/" || mp == "/usr") {
+        sep = 0
+        for (i = 7; i <= NF; i++) {
+          if ($i == "-") { sep = i; break }
+        }
+        if (sep == 0 || sep + 3 > NF) next
+        len = length(mp)
+        if (len >= best_len) {
+          best_len = len
+          best_ro = (has_ro($6) || has_ro($(sep + 3))) ? 1 : 0
+        }
+      }
+    }
+    END { exit (best_len > 0 && best_ro == 1) ? 0 : 1 }
+  ' "$MOUNTINFO_PATH"
+}
+
+# Classify immutable host families in deterministic priority order (zero false
+# positives on mutable hosts even when bootc/flatpak/nix tools are installed).
+# Expects ID from /etc/os-release to be loaded. Prints the kind or empty string.
+detect_immutable_kind() {
+  if [ "${ID:-}" = "nixos" ]; then
+    printf 'nixos\n'
+    return 0
+  fi
+  if [ -e "$OSTREE_BOOTED" ]; then
+    printf 'ostree\n'
+    return 0
+  fi
+  if [ "${ID:-}" = "steamos" ] || [ -e "$STEAMOS_READONLY_BIN" ] || command -v steamos-readonly >/dev/null 2>&1; then
+    printf 'steamos\n'
+    return 0
+  fi
+  case "${ID:-}" in
+    opensuse-microos|opensuse-aeon|opensuse-kalpa|aeon|kalpa)
+      printf 'transactional\n'
+      return 0
+      ;;
+  esac
+  usr_ro=0
+  if usr_is_read_only; then
+    usr_ro=1
+  fi
+  if [ "$usr_ro" -eq 1 ]; then
+    if [ -e "$TRANSACTIONAL_UPDATE_SBIN" ] || [ -e "$TRANSACTIONAL_UPDATE_BIN" ] \
+       || command -v transactional-update >/dev/null 2>&1; then
+      printf 'transactional\n'
+      return 0
+    fi
+  fi
+  if [ "${ID:-}" = "vanilla" ]; then
+    printf 'abroot\n'
+    return 0
+  fi
+  if [ "$usr_ro" -eq 1 ]; then
+    if [ -e "$ABROOT_BIN" ] || [ -e "$ABROOT_SBIN" ] || command -v abroot >/dev/null 2>&1; then
+      printf 'abroot\n'
+      return 0
+    fi
+    printf 'readonly-usr\n'
+    return 0
+  fi
+  printf '\n'
+}
+
+# Normalize a Fedora Atomic/CoreOS VERSION_ID (digits or dot-separated numeric
+# components such as 44 or 42.20250401.3.0) to its leading major release number.
+fedora_ostree_major_version() {
+  case "$1" in
+    ''|.*|*.|*..*|*[!0-9.]*) return 1 ;;
+  esac
+  printf '%s\n' "${1%%.*}"
+}
+
+# Inspect the booted deployment in `rpm-ostree status --json` for irlume specs.
+# Mode $1:
+#   state       -> prints layered, baked_bootc, baked_ostree, or unknown
+#   specs       -> prints booted irlume spec(s) from requested-packages and
+#                  requested-local-packages (one per line, ignoring subpackages)
+#   local_specs -> prints booted irlume spec(s) from requested-local-packages only
+ostree_booted_irlume_info() {
+  query_mode="$1"
+  if ! command -v rpm-ostree >/dev/null 2>&1; then
+    if [ "$query_mode" = "state" ]; then
+      if command -v bootc >/dev/null 2>&1; then
+        printf 'baked_bootc\n'
+      else
+        printf 'baked_ostree\n'
+      fi
+    fi
+    return 0
+  fi
+  ostree_json="$(rpm-ostree status --json 2>/dev/null)" || {
+    [ "$query_mode" != "state" ] || printf 'unknown\n'
+    return 0
+  }
+  printf '%s\n' "$ostree_json" | OSTREE_QUERY_MODE="$query_mode" awk '
+    BEGIN {
+      buf = ""
+      mode = ENVIRON["OSTREE_QUERY_MODE"]
+    }
+    function is_irlume_spec(v) {
+      return (v == "irlume" || v == "irlume.x86_64" || v ~ /^irlume-[0-9][A-Za-z0-9._:+~^-]*$/)
+    }
+    { buf = buf $0 "\n" }
+    END {
+      n = length(buf)
+      i = 1
+      depth = 0
+      in_deployments = 0
+      in_dep = 0
+      dep_booted = 0
+      dep_layered = 0
+      dep_container = 0
+      dep_n_specs = 0
+      dep_n_local = 0
+      found_booted = 0
+      booted_layered = 0
+      booted_container = 0
+      booted_n_specs = 0
+      booted_n_local = 0
+      parse_err = 0
+
+      while (i <= n) {
+        c = substr(buf, i, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") {
+          i++
+          continue
+        }
+        if (c == "\"") {
+          i++
+          val = ""
+          closed = 0
+          while (i <= n) {
+            ch = substr(buf, i, 1)
+            if (ch == "\\") {
+              i++
+              if (i > n) { parse_err = 1; break }
+              esc = substr(buf, i, 1)
+              val = val esc
+              i++
+            } else if (ch == "\"") {
+              closed = 1
+              i++
+              break
+            } else {
+              val = val ch
+              i++
+            }
+          }
+          if (!closed || parse_err) { parse_err = 1; break }
+          j = i
+          while (j <= n) {
+            ws = substr(buf, j, 1)
+            if (ws == " " || ws == "\t" || ws == "\r" || ws == "\n") j++
+            else break
+          }
+          if (depth > 0 && stack[depth] == "{" && substr(buf, j, 1) == ":") {
+            cur_key[depth] = val
+            i = j + 1
+          } else {
+            if (depth == 3 && in_dep && stack[3] == "{" && cur_key[3] == "container-image-reference" && val != "") {
+              dep_container = 1
+            }
+            if (depth == 4 && in_dep && stack[4] == "[") {
+              if (cur_key[3] == "requested-packages" && is_irlume_spec(val)) {
+                dep_layered = 1
+                if (!(val in dep_seen_all)) {
+                  dep_seen_all[val] = 1
+                  dep_specs[++dep_n_specs] = val
+                }
+              }
+              if (cur_key[3] == "requested-local-packages" && is_irlume_spec(val)) {
+                dep_layered = 1
+                if (!(val in dep_seen_all)) {
+                  dep_seen_all[val] = 1
+                  dep_specs[++dep_n_specs] = val
+                }
+                if (!(val in dep_seen_local)) {
+                  dep_seen_local[val] = 1
+                  dep_local[++dep_n_local] = val
+                }
+              }
+            }
+            if (depth > 0 && stack[depth] == "{") cur_key[depth] = ""
+          }
+        } else if (c == "{") {
+          depth++
+          stack[depth] = "{"
+          cur_key[depth] = ""
+          if (depth == 3 && in_deployments && stack[2] == "[") {
+            in_dep = 1
+            dep_booted = 0
+            dep_layered = 0
+            dep_container = 0
+            dep_n_specs = 0
+            dep_n_local = 0
+            delete dep_seen_all
+            delete dep_seen_local
+          }
+          i++
+        } else if (c == "[") {
+          depth++
+          stack[depth] = "["
+          cur_key[depth] = ""
+          if (depth == 2 && stack[1] == "{" && cur_key[1] == "deployments") {
+            in_deployments = 1
+          }
+          i++
+        } else if (c == "}" || c == "]") {
+          if (depth <= 0) { parse_err = 1; break }
+          if ((c == "}" && stack[depth] != "{") || (c == "]" && stack[depth] != "[")) {
+            parse_err = 1
+            break
+          }
+          if (depth == 3 && in_dep) {
+            if (dep_booted) {
+              found_booted = 1
+              booted_layered = dep_layered
+              booted_container = dep_container
+              booted_n_specs = dep_n_specs
+              for (k = 1; k <= dep_n_specs; k++) booted_specs[k] = dep_specs[k]
+              booted_n_local = dep_n_local
+              for (k = 1; k <= dep_n_local; k++) booted_local[k] = dep_local[k]
+            }
+            in_dep = 0
+          }
+          if (depth == 2 && in_deployments) {
+            in_deployments = 0
+          }
+          cur_key[depth] = ""
+          depth--
+          if (depth > 0 && stack[depth] == "{") cur_key[depth] = ""
+          i++
+        } else if (c == ",") {
+          if (depth > 0 && stack[depth] == "{") cur_key[depth] = ""
+          i++
+        } else {
+          tok = ""
+          while (i <= n) {
+            ch = substr(buf, i, 1)
+            if (ch ~ /[A-Za-z0-9.+_-]/) {
+              tok = tok ch
+              i++
+            } else {
+              break
+            }
+          }
+          if (tok == "") { parse_err = 1; break }
+          if (depth == 3 && in_dep && stack[3] == "{" && cur_key[3] == "booted" && tok == "true") {
+            dep_booted = 1
+          }
+          if (depth > 0 && stack[depth] == "{") cur_key[depth] = ""
+        }
+      }
+      if (mode == "state") {
+        if (parse_err || depth != 0 || !found_booted) {
+          print "unknown"
+        } else if (booted_layered) {
+          print "layered"
+        } else if (booted_container) {
+          print "baked_bootc"
+        } else {
+          print "baked_ostree"
+        }
+      } else if (!parse_err && depth == 0 && found_booted) {
+        if (mode == "specs") {
+          for (k = 1; k <= booted_n_specs; k++) print booted_specs[k]
+        } else if (mode == "local_specs") {
+          for (k = 1; k <= booted_n_local; k++) print booted_local[k]
+        }
+      }
+    }
+  '
+}
+
+ostree_irlume_state() {
+  ostree_booted_irlume_info state
+}
+
+ostree_irlume_requested_specs() {
+  ostree_booted_irlume_info specs
+}
+
+ostree_irlume_local_specs() {
+  ostree_booted_irlume_info local_specs
+}
+
+# Validate a downloaded Copr .repo file before installing it into
+# /etc/yum.repos.d/. Requires exactly one canonical section header, gpgcheck=1,
+# HTTPS download.copr.fedorainfracloud.org baseurl and gpgkey for
+# archledger/irlume, no foreign sections, no path traversal, and no unknown or
+# unsafe directives.
+validate_copr_repo_file() {
+  repo_file="$1"
+  [ -f "$repo_file" ] && [ ! -L "$repo_file" ] && [ -s "$repo_file" ] || return 1
+  repo_bytes="$(wc -c < "$repo_file" 2>/dev/null)" || return 1
+  [ "$repo_bytes" -gt 0 ] && [ "$repo_bytes" -le 8192 ] || return 1
+  bad_bytes="$(LC_ALL=C tr -cd '\000-\010\013-\037\177-\377' < "$repo_file" | wc -c)" || return 1
+  [ "$bad_bytes" -eq 0 ] || return 1
+  LC_ALL=C awk -v want_sec="[$COPR_REPO_ID]" '
+    BEGIN {
+      sections = 0
+      has_baseurl = 0
+      has_gpgkey = 0
+      has_gpgcheck = 0
+      invalid = 0
+    }
+    NR > 64 { invalid = 1; exit }
+    /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[.*\][[:space:]]*$/ {
+      sec = $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", sec)
+      if (sec != want_sec || sections > 0) {
+        invalid = 1
+        exit
+      }
+      sections++
+      next
+    }
+    {
+      if (sections != 1) { invalid = 1; exit }
+      eq = index($0, "=")
+      if (eq <= 1) { invalid = 1; exit }
+      k = substr($0, 1, eq - 1)
+      v = substr($0, eq + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (k == "" || v == "" || seen[k]++) { invalid = 1; exit }
+      if (k == "name") {
+        next
+      } else if (k == "type") {
+        if (v != "rpm-md") { invalid = 1; exit }
+      } else if (k == "baseurl") {
+        if (v !~ /^https:\/\/download\.copr\.fedorainfracloud\.org\/results\/archledger\/irlume\/[A-Za-z0-9._\/$+-]+$/ || index(v, "..") > 0) {
+          invalid = 1
+          exit
+        }
+        has_baseurl = 1
+      } else if (k == "gpgkey") {
+        if (v !~ /^https:\/\/download\.copr\.fedorainfracloud\.org\/results\/archledger\/irlume\/[A-Za-z0-9._\/$+-]+\.gpg$/ || index(v, "..") > 0) {
+          invalid = 1
+          exit
+        }
+        has_gpgkey = 1
+      } else if (k == "gpgcheck") {
+        if (v != "1") { invalid = 1; exit }
+        has_gpgcheck = 1
+      } else if (k == "enabled") {
+        if (v != "1" && v != "True" && v != "true") { invalid = 1; exit }
+      } else if (k == "enabled_metadata" || k == "repo_gpgcheck") {
+        if (v != "0" && v != "1") { invalid = 1; exit }
+      } else if (k == "skip_if_unavailable") {
+        if (v != "0" && v != "1" && v != "True" && v != "False" && v != "true" && v != "false") {
+          invalid = 1
+          exit
+        }
+      } else if (k == "cost" || k == "priority") {
+        if (v !~ /^[0-9]+$/) { invalid = 1; exit }
+      } else {
+        invalid = 1
+        exit
+      }
+    }
+    END {
+      exit (sections == 1 && has_baseurl == 1 && has_gpgkey == 1 && has_gpgcheck == 1 && invalid == 0) ? 0 : 1
+    }
+  ' "$repo_file"
+}
+
+# Fetch, strictly validate, and atomically install the signed Copr .repo file
+# on Fedora Atomic / Universal Blue hosts. Returns 0 on install, 2 on network
+# or version unavailability (allowing verified release-RPM fallback), and exits
+# via die on tampered/invalid repo content or unsafe destination paths.
+install_copr_repo_ostree() {
+  ver="$(fedora_ostree_major_version "${VERSION_ID:-}")" || return 2
+  need tr
+  need wc
+  need install
+  copr_tmp="$(mktemp -d)" || die "could not create a temporary directory for the Copr repo file."
+  copr_tmp_file="${copr_tmp}/irlume.repo"
+  copr_url="https://copr.fedorainfracloud.org/coprs/${REPO}/repo/fedora-${ver}/archledger-irlume-fedora-${ver}.repo"
+  if ! curl -fsSL --max-time 30 "$copr_url" -o "$copr_tmp_file" 2>/dev/null; then
+    rm -rf "$copr_tmp"
+    copr_tmp=""
+    return 2
+  fi
+  if ! validate_copr_repo_file "$copr_tmp_file"; then
+    die "downloaded Copr repository file failed validation (expected canonical section [${COPR_REPO_ID}], gpgcheck=1, and HTTPS download.copr.fedorainfracloud.org URLs); refusing to install into ${YUM_REPOS_DIR}."
+  fi
+  [ -d "$YUM_REPOS_DIR" ] && [ ! -L "$YUM_REPOS_DIR" ] \
+    || die "repository directory ${YUM_REPOS_DIR} is missing or is a symlink; refusing to install Copr repo."
+  copr_repo_dest="${YUM_REPOS_DIR}/${COPR_REPO_FILE}"
+  [ ! -L "$copr_repo_dest" ] && [ ! -d "$copr_repo_dest" ] \
+    || die "refusing to overwrite symlink or directory at ${copr_repo_dest}."
+  copr_stage="$($SUDO mktemp "${YUM_REPOS_DIR}/.irlume-copr.XXXXXX")" \
+    || die "could not create a temporary file in ${YUM_REPOS_DIR}."
+  if ! $SUDO install -m 0644 -o root -g root "$copr_tmp_file" "$copr_stage" \
+     || ! $SUDO mv -f "$copr_stage" "$copr_repo_dest"; then
+    $SUDO rm -f "$copr_stage" >/dev/null 2>&1 || true
+    copr_stage=""
+    die "could not install Copr repository file ${copr_repo_dest}."
+  fi
+  copr_stage=""
+  rm -rf "$copr_tmp"
+  copr_tmp=""
+  return 0
+}
+
+# Handle immutable hosts that do not use rpm-ostree (NixOS, SteamOS, openSUSE
+# transactional-update, Vanilla OS abroot, and generic read-only /usr).
+# Always terminates (exits 0 on NixOS, non-zero via die on unsupported mutable
+# installs) without running any mutable package manager.
+handle_non_ostree_immutable() {
+  case "$1" in
+    nixos)
+      say "NixOS detected: irlume is configured declaratively via its flake module."
+      say "Add irlume to your flake inputs and enable services.irlume:"
+      say ""
+      say "  inputs.irlume.url = \"github:${REPO}\";"
+      say "  modules = [ irlume.nixosModules.irlume ];"
+      say "  services.irlume.enable = true;"
+      say ""
+      say "Then rebuild with:  sudo nixos-rebuild switch --flake .#<host>"
+      say "Full guide: https://github.com/${REPO}/blob/main/docs/user/NIXOS.md"
+      say "Nothing was changed."
+      exit 0
+      ;;
+    steamos)
+      say "SteamOS detected (A/B immutable root filesystem): SteamOS updates wipe /usr,"
+      say "so pacman/yay/paru installs do not survive OS updates."
+      say "Use the systemd-sysext workflow (packaging/sysext/build-sysext.sh) instead:"
+      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      die "refusing mutable Arch/pacman install on SteamOS."
+      ;;
+    transactional)
+      say "openSUSE MicroOS / Aeon / Kalpa detected (transactional read-only root)."
+      say "No hosted openSUSE RPM repository exists for irlume yet."
+      say "See supported distro channels and source/sysext options:"
+      say "  https://github.com/${REPO}/blob/main/docs/user/PLATFORMS.md"
+      die "refusing mutable dnf/zypper install on transactional-update host."
+      ;;
+    abroot)
+      say "Vanilla OS detected (A/B immutable root managed by abroot)."
+      say "Mutable apt-get installs cannot modify the read-only root directly."
+      say "See abroot and systemd-sysext packaging options (packaging/sysext/build-sysext.sh):"
+      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      die "refusing mutable apt-get install on Vanilla OS (abroot)."
+      ;;
+    readonly-usr)
+      say "Read-only /usr detected: mutable package managers cannot install into /usr."
+      say "Use the systemd-sysext workflow (packaging/sysext/build-sysext.sh):"
+      say "  https://github.com/${REPO}/blob/main/packaging/README.md"
+      die "refusing mutable install on read-only /usr host."
+      ;;
+  esac
 }
 
 # Fetch SHA256SUMS into $1 (a temp dir) and verify its GPG signature against the
@@ -828,6 +1340,159 @@ install_rpm_release() {
   install_verified dnf -y install "${rpm_path}"
 }
 
+ostree_refuse_if_baked() {
+  rpm_installed || return 0
+  ostree_state="$(ostree_irlume_state)"
+  case "$ostree_state" in
+    layered) return 0 ;;
+    baked_bootc)
+      die "irlume is baked into the bootc base image (not layered via rpm-ostree). Refusing to layer over it; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+      ;;
+    baked_ostree)
+      die "irlume is baked into the ostree base image (not layered via rpm-ostree). Refusing to layer over it; update your base image instead. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+      ;;
+    *)
+      die "could not determine whether irlume is layered or baked from 'rpm-ostree status --json'; refusing to layer over an unknown deployment state."
+      ;;
+  esac
+}
+
+# Replace any existing booted irlume spec(s) atomically when installing a local
+# verified release RPM via rpm-ostree (rpm-ostree refuses a second local/repo
+# irlume request unless the existing spec is passed to --uninstall in the same
+# transaction).
+ostree_install_verified_rpm() {
+  rpm_target="$1"
+  existing_specs="$2"
+  ostree_nl='
+'
+  set -- rpm-ostree install --idempotent
+  rest="$existing_specs"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *"$ostree_nl"*)
+        spec="${rest%%"$ostree_nl"*}"
+        rest="${rest#*"$ostree_nl"}"
+        ;;
+      *)
+        spec="$rest"
+        rest=""
+        ;;
+    esac
+    [ -n "$spec" ] || continue
+    set -- "$@" --uninstall "$spec"
+  done
+  set -- "$@" "$rpm_target"
+  install_verified "$@"
+}
+
+# Layer irlume from Copr via rpm-ostree. If irlume was previously layered from a
+# local release RPM, atomically uninstall that local spec in the same
+# transaction to migrate back to Copr. Uses --unchanged-exit-77 so an already-
+# requested Copr package does not falsely claim a new staged deployment.
+# Returns 0 when staged, 77 when already requested, or another non-zero code on
+# Copr/rpm-ostree failure (triggering verified release-RPM fallback).
+ostree_install_copr_irlume() {
+  local_specs=""
+  if rpm_installed; then
+    local_specs="$(ostree_irlume_local_specs)"
+  fi
+  ostree_nl='
+'
+  set -- rpm-ostree install --idempotent --unchanged-exit-77
+  rest="$local_specs"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *"$ostree_nl"*)
+        spec="${rest%%"$ostree_nl"*}"
+        rest="${rest#*"$ostree_nl"}"
+        ;;
+      *)
+        spec="$rest"
+        rest=""
+        ;;
+    esac
+    [ -n "$spec" ] || continue
+    set -- "$@" --uninstall "$spec"
+  done
+  set -- "$@" irlume
+  ostree_copr_rc=0
+  $SUDO "$@" || ostree_copr_rc=$?
+  return "$ostree_copr_rc"
+}
+
+install_rpm_ostree_release() {
+  ver_raw="${VERSION_ID:-}"
+  [ -n "$ver_raw" ] || die "Fedora Atomic family without VERSION_ID; cannot pick a release RPM. Install from Copr when it is back."
+  ver="$(fedora_ostree_major_version "$ver_raw")" \
+    || die "Fedora family with a VERSION_ID that is not a Fedora release number; cannot pick a release RPM. Install from Copr when it is back."
+  need rpm
+  need rpm-ostree
+  ostree_refuse_if_baked
+  fetch_release ".fc${ver}.x86_64.rpm" || \
+    die "no verified release RPM for fc${ver}; the lines above say why. Install from Copr when it is back."
+  rpm_path="$fetch_result"
+  rpm_query_rc=0
+  rpm_have_out="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' irlume 2>/dev/null)" || rpm_query_rc=$?
+  have_evr=""
+  case "$rpm_query_rc" in
+    0)
+      have_evr="$(rpm_evr_from_query "$rpm_have_out")" \
+        || die "could not parse installed RPM version from rpm -q irlume."
+      ;;
+    1)
+      have_evr=""
+      ;;
+    *)
+      die "could not query installed RPM version via rpm -q irlume (exit ${rpm_query_rc})."
+      ;;
+  esac
+  if [ -n "$have_evr" ]; then
+    rpm_cand_out="$(rpm -qp --nosignature --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "${rpm_path}" 2>/dev/null)" \
+      || die "could not query candidate release RPM metadata via rpm -qp."
+    cand_evr="$(rpm_evr_from_query "$rpm_cand_out")" \
+      || die "could not parse candidate release RPM version from rpm -qp."
+    rpm_cmp_rc=0
+    rpm_cmp="$(rpm_compare_evr "$cand_evr" "$have_evr")" || rpm_cmp_rc=$?
+    [ "$rpm_cmp_rc" -eq 0 ] || die "rpm version comparison failed comparing ${cand_evr} against installed ${have_evr}."
+    case "$rpm_cmp" in
+      1)
+        ostree_existing="$(ostree_irlume_requested_specs)"
+        ostree_install_verified_rpm "${rpm_path}" "$ostree_existing"
+        ostree_staged=1
+        return 0
+        ;;
+      0)
+        if force_reinstall; then
+          ostree_existing="$(ostree_irlume_requested_specs)"
+          ostree_install_verified_rpm "${rpm_path}" "$ostree_existing"
+          ostree_staged=1
+          return 0
+        fi
+        say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
+        download_dir=""
+        rm -rf "$(dirname "$rpm_path")"
+        return 0
+        ;;
+      -1)
+        if force_reinstall; then
+          say "release RPM ${cand_evr} is older than the installed ${have_evr}; refusing to downgrade."
+        else
+          say "release RPM ${cand_evr} is not newer than the installed ${have_evr}; already current."
+        fi
+        download_dir=""
+        rm -rf "$(dirname "$rpm_path")"
+        return 0
+        ;;
+      *)
+        die "unexpected rpm version comparison output '${rpm_cmp}' comparing ${cand_evr} against installed ${have_evr}."
+        ;;
+    esac
+  fi
+  install_verified rpm-ostree install --idempotent "${rpm_path}"
+  ostree_staged=1
+}
+
 install_pkg_release() {
   need pacman
   need vercmp
@@ -889,6 +1554,34 @@ update_from_release() {
   # shellcheck disable=SC1091
   . /etc/os-release
   family=" ${ID:-} ${ID_LIKE:-} "
+  immutable_kind="$(detect_immutable_kind)"
+  case "$immutable_kind" in
+    nixos|steamos|transactional|abroot|readonly-usr)
+      handle_non_ostree_immutable "$immutable_kind"
+      ;;
+    ostree)
+      need curl
+      need sha256sum
+      need env
+      need mv
+      if ! command -v rpm-ostree >/dev/null 2>&1; then
+        die "bootc/ostree host without rpm-ostree; update via 'sudo bootc upgrade' or rebuild your Containerfile. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+      fi
+      case "$family" in
+        *" fedora "*) ;;
+        *) die "rpm-ostree host (ID=${ID:-?}) has no Fedora release RPM lane; update via your image build. See https://github.com/${REPO}/blob/main/packaging/bootc/README.md" ;;
+      esac
+      ostree_staged=0
+      install_rpm_ostree_release
+      if [ "$ostree_staged" -eq 1 ]; then
+        say "release-lane update staged in a new rpm-ostree deployment. Reboot to activate it:"
+        say "  systemctl reboot"
+      else
+        say "release-lane update complete."
+      fi
+      exit 0
+      ;;
+  esac
   need curl
   need sha256sum
   need env
@@ -945,6 +1638,9 @@ main() {
   fetch_done=""
   fetch_job_report=""
   ppa_index=""
+  copr_tmp=""
+  copr_stage=""
+  ostree_staged=0
   # Next, so every later ordinary exit runs it. A $(...) subshell does not.
   trap on_exit EXIT
   # Route signals through it too. install_verified resets dispositions only
@@ -952,6 +1648,15 @@ main() {
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+
+  # NixOS is declarative and never mutates the host from install.sh (needs no sudo).
+  if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    early_id="$(unset ID; . /etc/os-release 2>/dev/null; printf '%s' "${ID:-}")"
+    if [ "$early_id" = "nixos" ]; then
+      handle_non_ostree_immutable nixos
+    fi
+  fi
 
   # Privilege: run package commands as root, via sudo when not already root.
   SUDO=""
@@ -972,6 +1677,9 @@ main() {
       say "IRLUME_UPDATE=1 set; updating from the verified GitHub release lane."
       update_from_release
     elif [ "${IRLUME_FORCE:-}" = "1" ]; then
+      if [ -e "$OSTREE_BOOTED" ]; then
+        ostree_refuse_if_baked
+      fi
       say "IRLUME_FORCE=1 set; reinstalling anyway."
     else
       say "Nothing was changed. Set IRLUME_FORCE=1 to reinstall regardless, or"
@@ -980,11 +1688,6 @@ main() {
     fi
   fi
 
-  need curl
-  need sha256sum
-  need env
-  need mv
-
   arch="$(uname -m)"
   [ "$arch" = "x86_64" ] || die "irlume ships x86-64 packages only; '$arch' is not supported yet."
   [ -r /etc/os-release ] || die "cannot read /etc/os-release; unsupported system."
@@ -992,11 +1695,59 @@ main() {
   . /etc/os-release
   family=" ${ID:-} ${ID_LIKE:-} "
 
+  # Detect immutable/image-based hosts BEFORE running any mutable package manager.
+  immutable_kind="$(detect_immutable_kind)"
+  case "$immutable_kind" in
+    nixos|steamos|transactional|abroot|readonly-usr)
+      handle_non_ostree_immutable "$immutable_kind"
+      ;;
+  esac
+
+  need curl
+  need sha256sum
+  need env
+  need mv
+
   # Route by distro. ID is the exact distro; ID_LIKE (folded into $family) names
   # the family for derivatives. Only real Ubuntu uses the PPA (it builds per
   # Ubuntu series); derivatives (Pop!_OS, Mint, Zorin, elementary) and Debian
   # take the checksum-verified universal .deb.
-  if [ "${ID:-}" = ubuntu ]; then
+  if [ "$immutable_kind" = "ostree" ]; then
+    if ! command -v rpm-ostree >/dev/null 2>&1; then
+      if command -v bootc >/dev/null 2>&1; then
+        die "bootc host without rpm-ostree detected; bake irlume into your bootc Containerfile (see packaging/bootc/Containerfile.example and https://github.com/${REPO}/blob/main/packaging/bootc/README.md)."
+      fi
+      handle_non_ostree_immutable readonly-usr
+    fi
+    ostree_refuse_if_baked
+    case "$family" in
+      *" fedora "*)
+        say "Fedora Atomic / Universal Blue (rpm-ostree): installing from the signed Copr repo."
+        copr_rc=0
+        install_copr_repo_ostree || copr_rc=$?
+        if [ "$copr_rc" -eq 0 ]; then
+          ostree_rc=0
+          ostree_install_copr_irlume || ostree_rc=$?
+          if [ "$ostree_rc" -eq 0 ]; then
+            say "staged irlume from the signed Copr repo."
+            ostree_staged=1
+          elif [ "$ostree_rc" -eq 77 ]; then
+            say "irlume is already requested in the current deployment (run 'sudo rpm-ostree upgrade' to pull newer Copr builds)."
+            ostree_staged=0
+          else
+            warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."
+            install_rpm_ostree_release
+          fi
+        else
+          warn "Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM."
+          install_rpm_ostree_release
+        fi
+        ;;
+      *)
+        die "rpm-ostree host (ID=${ID:-?}) is not Fedora-based; Copr builds Fedora chroots only. Build from source or a custom bootc Containerfile: https://github.com/${REPO}/blob/main/packaging/bootc/README.md"
+        ;;
+    esac
+  elif [ "${ID:-}" = ubuntu ]; then
     # A series the PPA does not serve must not get it added: where the PPA has no
     # Release file for it, which is 22.04's case, the source would fail every
     # later `apt update` on this machine, long after this script has finished.
@@ -1058,6 +1809,29 @@ main() {
         die "unrecognised distro (ID=${ID:-?}). See the manual instructions at https://github.com/${REPO}#install"
         ;;
     esac
+  fi
+
+  if [ "$immutable_kind" = "ostree" ]; then
+    if [ "$ostree_staged" -eq 1 ]; then
+      say ""
+      say "staged in a new rpm-ostree deployment. Reboot to activate it:"
+      say "  systemctl reboot"
+      say ""
+      say "Optional packages (layer before or after reboot):"
+      say "  sudo rpm-ostree install irlume-kcm               # KDE Plasma System Settings module"
+      say "  sudo rpm-ostree install irlume-bitwarden-polkit  # Bitwarden biometric-unlock polkit action"
+      say ""
+      say "After rebooting, the daemon starts automatically via 90-irlume.preset."
+      say "What is left is personal and interactive (it cannot be scripted): enroll"
+      say "your face or fingerprint, arm your login password, set a recovery passphrase."
+      say "One guided command walks through all of it:"
+      say ""
+      say "  irlume tui"
+      say ""
+      say "the package wired nothing into your login; auth changes only at 'login enable'."
+      say "check readiness any time with:  irlume doctor"
+    fi
+    exit 0
   fi
 
   # Machine-side prep: make sure the daemon is enabled and running. The package

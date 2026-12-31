@@ -68,10 +68,21 @@ bindings. Fedora and Nix also validate their installed entry during the build.
 These checks do not launch the TUI or prove desktop-session compatibility.
 
 - **Fedora** (`fedora/irlume.spec` + `../.packit.yaml`): Packit builds in Copr
-  from signed GitHub tags. Bundles onnxruntime 1.32.0 (Source1 →
+  from signed GitHub tags. Bundles onnxruntime 1.32.0 (Source1 ->
   `/usr/share/irlume/onnxruntime` + `ORT_DYLIB_PATH` drop-in); PAM to
-  `/usr/lib64/security`; SELinux subpackage. Update path: `dnf upgrade` / Copr,
-  driven by `irlume update`.
+  `/usr/lib64/security`; SELinux subpackage; optional `irlume-bitwarden-polkit`
+  (`noarch`) subpackage shipping `com.bitwarden.Bitwarden.policy` for immutable
+  `rpm-ostree` / `bootc` hosts where `/usr/share/polkit-1/actions/` is
+  read-only. Update path: `dnf upgrade` / Copr (`rpm-ostree upgrade` on Fedora
+  Atomic), driven by `irlume update`.
+- **Immutable / `bootc` & `systemd-sysext`**: `bootc/Containerfile.example`
+  (see `bootc/README.md`) shows how to bake `irlume` (and optional
+  `irlume-kcm` / `irlume-bitwarden-polkit`) into a custom Fedora Atomic or
+  Universal Blue OCI image with `bootc container lint` cleanup.
+  `sysext/build-sysext.sh` (unit-tested only; experimental) builds a
+  reproducible `systemd-sysext` extension image or staging directory with
+  `extension-release.<NAME>` metadata while rejecting `/etc` and `/var`
+  leakage.
 - **Arch**: primary channel is the **AUR**
   ([aur.archlinux.org/packages/irlume](https://aur.archlinux.org/packages/irlume),
   builds the signed release tag); `arch/PKGBUILD` here is its source of truth

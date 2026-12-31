@@ -54,6 +54,18 @@ All notable changes to irlume are documented here. This project adheres to
   `norm_quality_audit`, and `pitch_anchor_ablation` in
   `crates/irlume-auth/examples/` (ADR-0049, ADR-0004 amendment 2026-12-27).
 
+- Add immutable-host routing and guards in `scripts/install.sh` (NixOS
+  declarative `nixosModules.irlume` guidance, Fedora Atomic and Universal Blue
+  signed Copr `.repo` validation and atomic `rpm-ostree` layering with
+  `--uninstall` replacement, `--unchanged-exit-77`, verified release-RPM
+  fallback, and `bootc` baked-image refusal, plus upfront guards for SteamOS,
+  openSUSE MicroOS/Aeon/Kalpa, Vanilla OS, and generic read-only `/usr`), add
+  the optional `irlume-bitwarden-polkit` noarch Fedora RPM subpackage with
+  packaging parity checks, add the `packaging/bootc/Containerfile.example` and
+  `packaging/bootc/README.md` recipe, and add the experimental unit-tested
+  reproducible `packaging/sysext/build-sysext.sh` `systemd-sysext` image
+  builder (#1764).
+
 ### Changed
 
 - Remediate Phase 4A defects and shadow-wiring seams across `irlume-common`,

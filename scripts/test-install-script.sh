@@ -93,9 +93,23 @@ script="$root/scripts/install.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-sed "s#/etc/os-release#$work/os-release#g" "$script" > "$work/install.sh"
+sed -e "s#/etc/os-release#$work/os-release#g" \
+    -e "s#^OSTREE_BOOTED=\"/run/ostree-booted\"\$#OSTREE_BOOTED=\"$work/root/run/ostree-booted\"#" \
+    -e "s#^YUM_REPOS_DIR=\"/etc/yum.repos.d\"\$#YUM_REPOS_DIR=\"$work/root/etc/yum.repos.d\"#" \
+    -e "s#^MOUNTINFO_PATH=\"/proc/self/mountinfo\"\$#MOUNTINFO_PATH=\"$work/mountinfo\"#" \
+    -e "s#^STEAMOS_READONLY_BIN=\"/usr/bin/steamos-readonly\"\$#STEAMOS_READONLY_BIN=\"$work/root/usr/bin/steamos-readonly\"#" \
+    -e "s#^TRANSACTIONAL_UPDATE_SBIN=\"/usr/sbin/transactional-update\"\$#TRANSACTIONAL_UPDATE_SBIN=\"$work/root/usr/sbin/transactional-update\"#" \
+    -e "s#^TRANSACTIONAL_UPDATE_BIN=\"/usr/bin/transactional-update\"\$#TRANSACTIONAL_UPDATE_BIN=\"$work/root/usr/bin/transactional-update\"#" \
+    -e "s#^ABROOT_BIN=\"/usr/bin/abroot\"\$#ABROOT_BIN=\"$work/root/usr/bin/abroot\"#" \
+    -e "s#^ABROOT_SBIN=\"/usr/sbin/abroot\"\$#ABROOT_SBIN=\"$work/root/usr/sbin/abroot\"#" \
+    "$script" > "$work/install.sh"
 [ "$(grep -c "$work/os-release" "$work/install.sh")" -ge 2 ] \
   || { echo "test-install-script: install.sh no longer reads /etc/os-release" >&2; exit 1; }
+for fixture_var in OSTREE_BOOTED YUM_REPOS_DIR MOUNTINFO_PATH STEAMOS_READONLY_BIN \
+  TRANSACTIONAL_UPDATE_SBIN TRANSACTIONAL_UPDATE_BIN ABROOT_BIN ABROOT_SBIN; do
+  [ "$(grep -c "^${fixture_var}=\"$work/" "$work/install.sh")" = 1 ] \
+    || { echo "test-install-script: ${fixture_var} fixture substitution failed" >&2; exit 1; }
+done
 # Harness-only boundary signals. pre_launch has no child; post_wait follows
 # reaping and precedes ownership restoration. post_launch is present once the
 # implementation has a direct asynchronous child and covers the launch/wait
@@ -321,9 +335,10 @@ env --default-signal=HUP,INT,TERM true \
   || { echo "test-install-script: env --default-signal is missing (GNU coreutils 8.31 or newer)" >&2; exit 1; }
 
 mkdir "$work/bin"
-for tool in sh mktemp rm mv uname grep gzip sed awk basename dirname cat mkdir chmod sha256sum env sleep ln; do
+for tool in sh mktemp rm mv uname grep gzip sed awk basename dirname cat mkdir chmod sha256sum env sleep ln tr wc stat; do
   ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
+REAL_INSTALL="$(command -v install)"
 
 printf 'Package: irlume\n' | gzip > "$work/lists.gz"
 printf 'Package: other\n' | gzip > "$work/empty.gz"
@@ -430,6 +445,125 @@ case "$url" in
         exit 99
         ;;
       *) cat "$asset" > "$out" ;;
+    esac
+    ;;
+  */coprs/archledger/irlume/repo/fedora-*/archledger-irlume-fedora-*.repo)
+    case "${TEST_COPR_REPO:-valid}" in
+      valid)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+name=Copr repo for irlume owned by archledger
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+type=rpm-md
+skip_if_unavailable=True
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+repo_gpgcheck=0
+enabled=1
+enabled_metadata=1
+REPO
+        ;;
+      outage) exit 22 ;;
+      no_gpgcheck)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+name=Copr repo for irlume owned by archledger
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+type=rpm-md
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+enabled=1
+REPO
+        ;;
+      gpgcheck_zero)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=0
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      http_baseurl)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=http://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      http_gpgkey)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgkey=http://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      foreign_host)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://evil.example/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      foreign_section)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+[evil]
+baseurl=https://evil.example/rpm/
+gpgcheck=0
+REPO
+        ;;
+      wrong_section)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:attacker:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      mirrorlist)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+mirrorlist=https://evil.example/mirrors
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      sslverify_off)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+sslverify=0
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      dup_gpgcheck)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+gpgcheck=1
+gpgcheck=0
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      path_traversal)
+        cat > "$out" <<'REPO'
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/../../evil/
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg
+REPO
+        ;;
+      nul_byte)
+        printf '[copr:copr.fedorainfracloud.org:archledger:irlume]\nbaseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/\ngpgcheck=1\ngpgkey=https://download.copr.fedorainfracloud.org/results/archledger/irlume/pubkey.gpg\n\000' > "$out"
+        ;;
+      *) exit 99 ;;
     esac
     ;;
   *) exit 22 ;;
@@ -934,11 +1068,230 @@ esac
 EOF
 cat > "$work/bin/sudo" <<'EOF'
 #!/bin/sh
+[ "${1:-}" = "-n" ] && shift
 exec "$@"
+EOF
+# Stand-in install: logs exact invocation (verifying -m 0644 -o root -g root),
+# strips -o/-g so unprivileged tests succeed, and delegates to real install so
+# real 0644 file permissions and contents are written.
+cat > "$work/bin/install" <<EOF
+#!/bin/sh
+printf 'install %s\n' "\$*" >> "\$TEST_LOG"
+set -- "\$@"
+mode=""
+src=""
+dst=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -m) mode="\$2"; shift ;;
+    -o|-g) shift ;;
+    -*) ;;
+    *)
+      if [ -z "\$src" ]; then src="\$1"; else dst="\$1"; fi
+      ;;
+  esac
+  shift
+done
+if [ -n "\$mode" ]; then
+  exec "$REAL_INSTALL" -m "\$mode" "\$src" "\$dst"
+fi
+exec "$REAL_INSTALL" "\$src" "\$dst"
+EOF
+cat > "$work/bin/rpm-ostree" <<'EOF'
+#!/bin/sh
+printf 'rpm-ostree %s\n' "$*" >> "$TEST_LOG"
+case "${1:-}" in
+  status)
+    [ "${2:-}" = "--json" ] || exit 98
+    case "${TEST_OSTREE_JSON:-fresh}" in
+      fresh)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "osname": "fedora",
+      "requested-packages": [],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      layered)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": false,
+      "staged": true,
+      "requested-packages": []
+    },
+    {
+      "booted": true,
+      "osname": "fedora",
+      "base-commit-meta": {
+        "booted": false,
+        "nested": { "requested-packages": ["other"] }
+      },
+      "requested-packages": ["vim", "irlume"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      layered_local)
+        printf '{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["irlume-0.98.0-1.fc44.x86_64"]}]}\n'
+        ;;
+      layered_arch)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "osname": "fedora",
+      "requested-packages": ["irlume.x86_64", "irlume-kcm", "irlume-selinux"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      baked_bootc)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable",
+      "base-commit-meta": {
+        "requested-packages": ["irlume"]
+      },
+      "requested-packages": ["vim", "irlume-kcm"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      baked_ostree)
+        cat <<'JSON'
+{
+  "deployments": [
+    {
+      "booted": true,
+      "osname": "fedora",
+      "requested-packages": ["vim"],
+      "requested-local-packages": []
+    }
+  ]
+}
+JSON
+        ;;
+      malformed)
+        printf '{not valid json\n'
+        ;;
+      error)
+        exit 1
+        ;;
+      *) exit 99 ;;
+    esac
+    exit 0
+    ;;
+  install)
+    shift
+    local_rpm=0
+    unchanged_77=0
+    uninstall_specs=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --idempotent) ;;
+        --unchanged-exit-77) unchanged_77=1 ;;
+        --uninstall)
+          shift
+          [ $# -gt 0 ] || exit 97
+          uninstall_specs="${uninstall_specs} $1 "
+          ;;
+        /*.rpm)
+          local_rpm=1
+          release="$TEST_DIR/release/${1##*/}"
+          if [ -f "$1" ] && [ -f "$release" ] && [ "$(cat "$1")" = "$(cat "$release")" ]; then
+            printf 'rpm-ostree read the verified %s\n' "${1##*/}" >> "$TEST_LOG"
+          fi
+          ;;
+      esac
+      shift
+    done
+    case "${TEST_RPM_OSTREE:-ok}" in
+      fail) exit 1 ;;
+      copr_fail)
+        [ "$local_rpm" -eq 1 ] || exit 1
+        ;;
+      ok) ;;
+      *) exit 99 ;;
+    esac
+    if [ "$local_rpm" -eq 1 ]; then
+      # Real rpm-ostree refuses installing a local RPM while an earlier irlume
+      # spec is still requested unless --uninstall <existing-spec> is passed in
+      # the same atomic transaction.
+      case "${TEST_OSTREE_JSON:-fresh}" in
+        layered)
+          case "$uninstall_specs" in
+            *" irlume "*) ;;
+            *) printf 'error: Package irlume is already requested\n' >&2; exit 1 ;;
+          esac
+          ;;
+        layered_arch)
+          case "$uninstall_specs" in
+            *" irlume.x86_64 "*) ;;
+            *) printf 'error: Package irlume.x86_64 is already requested\n' >&2; exit 1 ;;
+          esac
+          case "$uninstall_specs" in
+            *" irlume-kcm "*|*" irlume-selinux "*)
+              printf 'error: must not uninstall irlume subpackages\n' >&2
+              exit 96
+              ;;
+          esac
+          ;;
+        layered_local)
+          case "$uninstall_specs" in
+            *" irlume-0.98.0-1.fc44.x86_64 "*) ;;
+            *) printf 'error: Local package irlume-0.98.0-1.fc44.x86_64 conflicts\n' >&2; exit 1 ;;
+          esac
+          ;;
+      esac
+      exit 0
+    fi
+    # Repo install (`irlume`):
+    case "${TEST_OSTREE_JSON:-fresh}" in
+      layered|layered_arch)
+        if [ "$unchanged_77" -eq 1 ]; then
+          exit 77
+        fi
+        exit 0
+        ;;
+      layered_local)
+        case "$uninstall_specs" in
+          *" irlume-0.98.0-1.fc44.x86_64 "*) exit 0 ;;
+          *) printf 'error: Local package irlume-0.98.0-1.fc44.x86_64 conflicts with repo irlume\n' >&2; exit 1 ;;
+        esac
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  *) exit 98 ;;
+esac
+EOF
+cat > "$work/bin/bootc" <<'EOF'
+#!/bin/sh
+printf 'bootc %s\n' "$*" >> "$TEST_LOG"
+exit 0
 EOF
 chmod +x "$work"/bin/curl "$work"/bin/gpg "$work"/bin/add-apt-repository "$work"/bin/apt-get \
   "$work"/bin/dnf "$work"/bin/yay "$work"/bin/rpm "$work"/bin/systemctl "$work"/bin/id \
-  "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo
+  "$work"/bin/dpkg-query "$work"/bin/dpkg "$work"/bin/pacman "$work"/bin/vercmp "$work"/bin/sudo \
+  "$work"/bin/install "$work"/bin/rpm-ostree "$work"/bin/bootc
 
 # Where install.sh says to report a problem, as stderr shows it without colour.
 security_url='https://github.com/archledger/irlume/security/advisories/new'
@@ -968,8 +1321,31 @@ fail() {
 install() {
   printf '%s\n' "$1" > "$work/os-release"
   : > "$work/log"
-  rm -rf "$work/tmp" "$work/rpm-installed-evr"
-  mkdir "$work/tmp"
+  rm -rf "${work:?}/tmp" "${work:?}/rpm-installed-evr" "${work:?}/root"
+  mkdir -p "$work/tmp" "$work/root/run" "$work/root/etc/yum.repos.d" "$work/root/usr/bin" "$work/root/usr/sbin"
+  [ "${TEST_OSTREE:-0}" != "1" ] || : > "$work/root/run/ostree-booted"
+  [ "${TEST_STEAMOS_BIN:-0}" != "1" ] || : > "$work/root/usr/bin/steamos-readonly"
+  [ "${TEST_TRANSACTIONAL_BIN:-0}" != "1" ] || : > "$work/root/usr/sbin/transactional-update"
+  [ "${TEST_ABROOT_BIN:-0}" != "1" ] || : > "$work/root/usr/bin/abroot"
+  [ "${TEST_COPR_DEST_SYMLINK:-0}" != "1" ] \
+    || ln -s "$work/symlink-target" "$work/root/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo"
+  case "${TEST_USR_RO:-0}" in
+    0)
+      printf '25 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n' > "$work/mountinfo"
+      ;;
+    usr_bind_ro)
+      printf '25 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n' > "$work/mountinfo"
+      printf '26 25 259:2 /usr /usr ro,relatime shared:2 - ext4 /dev/nvme0n1p2 rw\n' >> "$work/mountinfo"
+      ;;
+    root_ro)
+      printf '25 1 259:2 / / ro,relatime shared:1 - squashfs /dev/loop0 ro\n' > "$work/mountinfo"
+      ;;
+    usr_rw_over_root_ro)
+      printf '25 1 259:2 / / ro,relatime shared:1 - squashfs /dev/loop0 ro\n' > "$work/mountinfo"
+      printf '26 25 0:42 / /usr rw,relatime shared:2 - overlay overlay rw\n' >> "$work/mountinfo"
+      ;;
+    *) fail "$label: unknown TEST_USR_RO=${TEST_USR_RO}" ;;
+  esac
   case "${TEST_RPM_STATE:-missing}" in
     installed|installed_same) printf '0:0.99.0-1.fc44\n' > "$work/rpm-installed-evr" ;;
     installed_older) printf '0:0.98.0-1.fc44\n' > "$work/rpm-installed-evr" ;;
@@ -991,6 +1367,8 @@ install() {
     TEST_PPA="$2" TEST_RELEASE="${3:-none}" TEST_DAEMON="${4:-active}" TEST_APT="${5:-ok}" \
     TEST_DEB_STATE="${TEST_DEB_STATE:-missing}" TEST_ARCH_STATE="${TEST_ARCH_STATE:-missing}" \
     TEST_RPM_STATE="${TEST_RPM_STATE:-missing}" TEST_DNF="${TEST_DNF:-fail}" \
+    TEST_COPR_REPO="${TEST_COPR_REPO:-valid}" TEST_RPM_OSTREE="${TEST_RPM_OSTREE:-ok}" \
+    TEST_OSTREE_JSON="${TEST_OSTREE_JSON:-fresh}" \
     TEST_SIGNAL="${sig:-}" TEST_REPORT_PATH="$report_path" TEST_KEY_FP="$key_fp" sh "$work/install.sh"
   if [ "$apt_mode" = stdin_pkg ]; then
     printf 'keep-local-conffile\n' | "$@" > "$work/stdout" 2> "$work/stderr" || rc=$?
@@ -2068,6 +2446,412 @@ if grep -q '^dnf -y reinstall ' "$work/log"; then fail "$label (older): IRLUME_U
 want_called 'dnf read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
 want_no_block
 want_no_download
+
+# --- Immutable and image-based Linux host routing & guards ------------------
+
+copr_dest="$work/root/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo"
+
+label="NixOS prints declarative nixosModules.irlume flake instructions and exits 0 without sudo"
+mv "$work/bin/sudo" "$work/sudo"
+install 'ID=nixos
+VERSION_ID="26.05"' lists
+mv "$work/sudo" "$work/bin/sudo"
+want_rc 0
+want_err 'nixosModules.irlume'
+want_err 'services.irlume.enable = true;'
+want_err 'docs/user/NIXOS.md'
+want_err 'Nothing was changed.'
+if [ -s "$work/log" ]; then fail "$label: unexpectedly invoked external tools"; fi
+want_no_block
+want_no_download
+
+label="NixOS with irlume already installed and IRLUME_UPDATE=1 still prints flake instructions without mutating"
+make_fake_irlume
+TEST_UPDATE=1 install 'ID=nixos' lists good
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'nixosModules.irlume'
+want_err 'Nothing was changed.'
+if grep -qE '^(dnf|rpm-ostree|apt-get|pacman) ' "$work/log"; then fail "$label: ran a mutable package manager on NixOS"; fi
+want_no_block
+want_no_download
+
+label="Mutable Debian with ID_LIKE=nixos does not false-positive as NixOS"
+install 'ID=debian
+ID_LIKE=nixos
+VERSION_CODENAME=bookworm' lists good
+want_ready
+want_no_err 'nixosModules.irlume'
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Mutable Fedora Workstation with rpm-ostree and bootc on PATH still uses dnf (no false positive)"
+TEST_DNF=ok install "$fedora" lists
+want_ready
+want_called 'dnf -y copr enable archledger/irlume'
+want_called 'dnf -y install irlume'
+if grep -q '^rpm-ostree ' "$work/log"; then fail "$label: mutable Fedora invoked rpm-ostree"; fi
+
+label="Writable /usr mounted over read-only / is not misclassified as read-only /usr"
+TEST_USR_RO=usr_rw_over_root_ro install "$debian" lists good
+want_ready
+want_no_err 'Read-only /usr detected'
+want_called 'apt-get read the verified irlume_0.99.0_amd64.deb'
+
+label="Mutable openSUSE with transactional-update binary on writable /usr does not false-positive as transactional"
+TEST_TRANSACTIONAL_BIN=1 TEST_USR_RO=0 install 'ID=opensuse-tumbleweed' lists
+want_rc 1
+want_err 'unrecognised distro (ID=opensuse-tumbleweed)'
+want_no_err 'transactional-update'
+
+silverblue='ID=fedora
+VARIANT_ID=silverblue
+VERSION_ID=44'
+label="Fedora Silverblue validates Copr repo, installs 0644 root:root atomically, layers via rpm-ostree, skips daemon warning"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists none no_systemd
+want_rc 0
+want_called 'curl https://copr.fedorainfracloud.org/coprs/archledger/irlume/repo/fedora-44/archledger-irlume-fedora-44.repo'
+grep -q '^install -m 0644 -o root -g root ' "$work/log" \
+  || fail "$label: did not install Copr repo with -m 0644 -o root -g root"
+[ -f "$copr_dest" ] || fail "$label: Copr repo file was not installed to $copr_dest"
+[ "$(stat -c '%a' "$copr_dest")" = "644" ] || fail "$label: Copr repo mode is $(stat -c '%a' "$copr_dest"), want 644"
+grep -Fxq '[copr:copr.fedorainfracloud.org:archledger:irlume]' "$copr_dest" \
+  || fail "$label: installed Copr repo missing canonical section"
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf on Silverblue"; fi
+if grep -q '^systemctl ' "$work/log"; then fail "$label: invoked systemctl on freshly staged rpm-ostree deployment"; fi
+want_no_err 'not active'
+want_err 'systemctl reboot'
+want_err 'irlume-kcm'
+want_err 'irlume-bitwarden-polkit'
+want_err 'irlume tui'
+want_no_block
+want_no_download
+
+label="Fedora CoreOS dotted VERSION_ID (44.20260401.3.0) normalizes cleanly to major release 44"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+  install 'ID=fedora
+VARIANT_ID=coreos
+VERSION_ID=44.20260401.3.0' lists none no_systemd
+want_rc 0
+want_called 'curl https://copr.fedorainfracloud.org/coprs/archledger/irlume/repo/fedora-44/archledger-irlume-fedora-44.repo'
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="Fedora Atomic rejects malformed VERSION_ID tokens (44+, 44., 44..1) cleanly"
+for bad_ostree_ver in '"44+"' '"44."' '"44..1"'; do
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+    install "ID=fedora
+VERSION_ID=${bad_ostree_ver}" lists good no_systemd
+  want_rc 1
+  want_err 'not a Fedora release number'
+  if grep -q '^curl ' "$work/log"; then fail "$label ($bad_ostree_ver): fetched despite invalid VERSION_ID"; fi
+  want_block
+  want_no_download
+done
+
+for ublue_id in bazzite bluefin aurora; do
+  label="Universal Blue ($ublue_id) routes through rpm-ostree Copr lane without dnf"
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok \
+    install "ID=${ublue_id}
+ID_LIKE=fedora
+VERSION_ID=44" lists none no_systemd
+  want_rc 0
+  want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+  if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf on $ublue_id"; fi
+  want_err 'systemctl reboot'
+  want_no_block
+  want_no_download
+done
+
+for bad_repo in no_gpgcheck gpgcheck_zero http_baseurl http_gpgkey foreign_host \
+  foreign_section wrong_section mirrorlist sslverify_off dup_gpgcheck path_traversal nul_byte; do
+  label="Tampered/invalid Copr .repo ($bad_repo) aborts cleanly without writing /etc/yum.repos.d/"
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO="$bad_repo" TEST_RPM_OSTREE=ok \
+    install "$silverblue" lists good no_systemd
+  want_rc 1
+  want_err 'downloaded Copr repository file failed validation'
+  [ ! -e "$copr_dest" ] || fail "$label: wrote invalid Copr repo to $copr_dest"
+  [ -z "$(ls -A "$work/root/etc/yum.repos.d")" ] || fail "$label: left files in /etc/yum.repos.d"
+  if grep -q '^rpm-ostree ' "$work/log"; then fail "$label: invoked rpm-ostree after invalid .repo"; fi
+  want_block
+  want_no_download
+done
+
+label="Pre-existing symlink at Copr repo destination is refused without writing through symlink"
+printf 'protected\n' > "$work/symlink-target"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_COPR_DEST_SYMLINK=1 \
+  install "$silverblue" lists good no_systemd
+want_rc 1
+want_err 'refusing to overwrite symlink or directory'
+[ "$(cat "$work/symlink-target")" = "protected" ] || fail "$label: wrote through destination symlink"
+if grep -q '^rpm-ostree ' "$work/log"; then fail "$label: invoked rpm-ostree despite symlink refusal"; fi
+want_block
+want_no_download
+
+label="Fedora Atomic Copr .repo outage falls back to GPG+SHA256-verified release RPM via rpm-ostree"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok \
+  install "$silverblue" lists good no_systemd
+want_rc 0
+want_err 'Copr lane unavailable (outage?); falling back to the checksum+signature-verified release RPM.'
+grep -q '^rpm-ostree install --idempotent .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: did not install verified release RPM via rpm-ostree"
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+if grep -q '^dnf ' "$work/log"; then fail "$label: invoked dnf on rpm-ostree fallback"; fi
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="Fedora Atomic rpm-ostree Copr install outage falls back to verified release RPM"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_COPR_REPO=valid TEST_RPM_OSTREE=copr_fail \
+  install "$silverblue" lists good no_systemd
+want_rc 0
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="IRLUME_UPDATE=1 on layered rpm-ostree replaces existing irlume spec atomically via --uninstall"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=layered TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'via an RPM (rpm-ostree).'
+grep -q '^rpm-ostree install --idempotent --uninstall irlume .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: did not pass --uninstall irlume atomically when upgrading layered RPM"
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="IRLUME_UPDATE=1 on arch-qualified layered spec (irlume.x86_64) preserves subpackages"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=layered_arch TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+grep -q '^rpm-ostree install --idempotent --uninstall irlume\.x86_64 .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: did not pass --uninstall irlume.x86_64 atomically"
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_no_block
+want_no_download
+
+label="IRLUME_UPDATE=1 on minified requested-local-packages layered rpm-ostree replaces local spec atomically"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=layered_local TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+grep -q '^rpm-ostree install --idempotent --uninstall irlume-0\.98\.0-1\.fc44\.x86_64 .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: did not pass --uninstall for existing local RPM spec"
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_no_block
+want_no_download
+
+label="IRLUME_UPDATE=1 on layered rpm-ostree refuses downgrade and skips equal even with IRLUME_FORCE=1"
+for rpm_state in installed_same installed_newer; do
+  make_fake_irlume
+  TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_FORCE=1 TEST_RPM_STATE="$rpm_state" \
+    TEST_OSTREE_JSON=layered TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+  rm "$work/bin/irlume"
+  want_rc 0
+  want_err 'already current.'
+  if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label ($rpm_state): invoked rpm-ostree install on $rpm_state"; fi
+  want_no_block
+  want_no_download
+done
+
+label="IRLUME_FORCE=1 on layered rpm-ostree Copr outage refuses to downgrade newer installed RPM"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_newer \
+  TEST_OSTREE_JSON=layered TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'release RPM 0:0.99.0-1.fc44 is older than the installed 0:1.0.0-1.fc44; refusing to downgrade.'
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: downgraded newer layered RPM"; fi
+want_no_block
+want_no_download
+
+label="IRLUME_FORCE=1 refuses cleanly when irlume is baked into a bootc base image"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=baked_bootc TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'via a bootc base image.'
+want_err 'irlume is baked into the bootc base image'
+want_err 'sudo bootc upgrade'
+want_err 'packaging/bootc/README.md'
+[ ! -e "$copr_dest" ] || fail "$label: wrote Copr repo despite baked bootc refusal"
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: ran rpm-ostree install on baked bootc image"; fi
+want_block
+want_no_download
+
+label="IRLUME_UPDATE=1 refuses cleanly when irlume is baked into a bootc base image"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_UPDATE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=baked_bootc TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'irlume is baked into the bootc base image'
+if grep -q '^curl ' "$work/log"; then fail "$label: downloaded release RPM before refusing baked image"; fi
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: ran rpm-ostree install on baked bootc image"; fi
+want_block
+want_no_download
+
+label="IRLUME_FORCE=1 fails closed when rpm-ostree status --json is malformed on installed ostree host"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=malformed TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'could not determine whether irlume is layered or baked'
+if grep -q '^rpm-ostree install ' "$work/log"; then fail "$label: ran rpm-ostree install despite malformed status JSON"; fi
+want_block
+want_no_download
+
+label="IRLUME_FORCE=1 on Copr-layered rpm-ostree handles exit 77 no-op without false reboot guidance"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=layered TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+want_err 'IRLUME_FORCE=1 set; reinstalling anyway.'
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 irlume'
+want_err 'already requested in the current deployment'
+want_err 'sudo rpm-ostree upgrade'
+want_no_err 'systemctl reboot'
+want_no_err 'staged in a new rpm-ostree deployment'
+if grep -q 'SHA256SUMS' "$work/log"; then fail "$label: exit 77 triggered release-RPM fallback"; fi
+want_no_block
+want_no_download
+
+label="IRLUME_FORCE=1 on local-RPM layered rpm-ostree migrates back to Copr atomically with --uninstall"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_older \
+  TEST_OSTREE_JSON=layered_local TEST_COPR_REPO=valid TEST_RPM_OSTREE=ok install "$silverblue" lists none no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+want_called 'rpm-ostree install --idempotent --unchanged-exit-77 --uninstall irlume-0.98.0-1.fc44.x86_64 irlume'
+want_err 'staged irlume from the signed Copr repo.'
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="IRLUME_FORCE=1 on Copr-layered rpm-ostree during Copr outage force-replaces equal EVR atomically"
+make_fake_irlume
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro TEST_FORCE=1 TEST_RPM_STATE=installed_same \
+  TEST_OSTREE_JSON=layered TEST_COPR_REPO=outage TEST_RPM_OSTREE=ok install "$silverblue" lists good no_systemd
+rm "$work/bin/irlume"
+want_rc 0
+grep -q '^rpm-ostree install --idempotent --uninstall irlume .*/irlume-0.99.0-1.fc44.x86_64.rpm$' "$work/log" \
+  || fail "$label: did not replace existing Copr spec atomically on equal-EVR force fallback"
+want_called 'rpm-ostree read the verified irlume-0.99.0-1.fc44.x86_64.rpm'
+want_err 'systemctl reboot'
+want_no_block
+want_no_download
+
+label="CentOS/RHEL bootc ostree host is refused cleanly without trying Fedora Copr or dnf"
+TEST_OSTREE=1 TEST_USR_RO=usr_bind_ro install 'ID=centos
+ID_LIKE=rhel
+VERSION_ID=10' lists good no_systemd
+want_rc 1
+want_err 'not Fedora-based; Copr builds Fedora chroots only'
+if grep -qE '^(dnf|curl|rpm-ostree install) ' "$work/log"; then fail "$label: ran dnf/curl/rpm-ostree install on CentOS bootc"; fi
+want_block
+want_no_download
+
+label="SteamOS (ID=steamos, ID_LIKE=arch) hits guard BEFORE Arch branch and never calls pacman/yay"
+for steamos_release_pkg in 0 1; do
+  TEST_RELEASE_PKG="$steamos_release_pkg" TEST_USR_RO=root_ro install 'ID=steamos
+ID_LIKE=arch
+VERSION_ID=3.6' lists good
+  want_rc 1
+  want_err 'SteamOS detected'
+  want_err 'updates wipe /usr'
+  want_err 'systemd-sysext'
+  want_err 'packaging/README.md'
+  if grep -qE '^(pacman|yay|paru) ' "$work/log"; then fail "$label (IRLUME_RELEASE_PKG=$steamos_release_pkg): invoked Arch package tool on SteamOS"; fi
+  want_block
+  want_no_download
+done
+
+label="SteamOS detected by /usr/bin/steamos-readonly even if ID=arch"
+TEST_STEAMOS_BIN=1 TEST_RELEASE_PKG=1 install 'ID=arch' lists good
+want_rc 1
+want_err 'SteamOS detected'
+if grep -qE '^(pacman|yay|paru) ' "$work/log"; then fail "$label: invoked Arch package tool when steamos-readonly present"; fi
+want_block
+want_no_download
+
+label="SteamOS with IRLUME_UPDATE=1 still refuses pacman -U cleanly"
+make_fake_irlume
+TEST_UPDATE=1 install 'ID=steamos
+ID_LIKE=arch' lists good
+rm "$work/bin/irlume"
+want_rc 1
+want_err 'SteamOS detected'
+if grep -qE '^(pacman -[^Q]|yay|paru|curl) ' "$work/log"; then fail "$label: invoked mutating pacman/yay/paru/curl on SteamOS IRLUME_UPDATE=1"; fi
+want_block
+want_no_download
+
+for suse_id in opensuse-microos opensuse-aeon opensuse-kalpa aeon kalpa; do
+  label="openSUSE transactional host ($suse_id) refuses mutable install upfront without dnf/zypper"
+  TEST_USR_RO=root_ro install "ID=${suse_id}
+ID_LIKE=\"opensuse suse\"" lists good
+  want_rc 1
+  want_err 'openSUSE MicroOS / Aeon / Kalpa detected'
+  want_err 'No hosted openSUSE RPM repository exists'
+  want_err 'transactional-update'
+  want_err 'docs/user/PLATFORMS.md'
+  if grep -qE '^(dnf|zypper|rpm-ostree|curl) ' "$work/log"; then fail "$label: invoked dnf/zypper/curl on $suse_id"; fi
+  want_block
+  want_no_download
+done
+
+label="openSUSE transactional-update binary on read-only /usr hits transactional guard"
+TEST_TRANSACTIONAL_BIN=1 TEST_USR_RO=usr_bind_ro install 'ID=opensuse-tumbleweed' lists good
+want_rc 1
+want_err 'openSUSE MicroOS / Aeon / Kalpa detected'
+want_block
+want_no_download
+
+label="Vanilla OS (ID=vanilla, ID_LIKE=debian) refuses mutable apt-get install upfront"
+TEST_USR_RO=root_ro install 'ID=vanilla
+ID_LIKE=debian' lists good
+want_rc 1
+want_err 'Vanilla OS detected'
+want_err 'abroot'
+want_err 'systemd-sysext'
+want_err 'packaging/README.md'
+if grep -qE '^(apt-get|add-apt-repository|curl) ' "$work/log"; then fail "$label: invoked apt-get on Vanilla OS"; fi
+want_block
+want_no_download
+
+label="abroot binary on read-only /usr hits Vanilla OS guard without calling apt-get"
+TEST_ABROOT_BIN=1 TEST_USR_RO=usr_bind_ro install "$debian" lists good
+want_rc 1
+want_err 'Vanilla OS detected'
+if grep -q '^apt-get ' "$work/log"; then fail "$label: invoked apt-get when abroot present on read-only /usr"; fi
+want_block
+want_no_download
+
+for ro_mode in usr_bind_ro root_ro; do
+  label="Generic read-only /usr ($ro_mode) refuses mutable install upfront with systemd-sysext guidance"
+  TEST_USR_RO="$ro_mode" install 'ID=gnomeos
+ID_LIKE=debian' lists good
+  want_rc 1
+  want_err 'Read-only /usr detected'
+  want_err 'systemd-sysext'
+  want_err 'packaging/README.md'
+  if grep -qE '^(apt-get|dnf|pacman|curl) ' "$work/log"; then fail "$label: invoked mutable package manager on read-only /usr"; fi
+  want_block
+  want_no_download
+done
 
 [ "$failed" = 0 ] || exit 1
 echo "test-install-script: every channel choice and message held (sh is $(readlink -f "$work/bin/sh"))"

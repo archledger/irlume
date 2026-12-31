@@ -90,9 +90,16 @@ fn unknown_arg(args: &[String]) -> Option<&String> {
 const NIXOS_UNINSTALL_REFUSAL: &str = "\
 [uninstall] refusing: on NixOS the system configuration owns the irlume package, \
 systemd units, and PAM stacks, so imperative uninstall cannot remove them cleanly. \
-Set `services.irlume.enable = false` in your NixOS configuration and run \
-`nixos-rebuild switch`, then remove any leftover local state under `/var/lib/irlume` \
-and `/etc/irlume` manually if desired (docs/user/NIXOS.md). Nothing was changed.";
+Before disabling the service or removing local state, if any account holds a \
+retained GNOME keyring token envelope from an earlier install, preserve the \
+token envelopes and working delivery path until a supported keyring migration \
+is complete (GNOME token disarm is unavailable; do not delete token files \
+manually or that login keyring will be permanently locked). \
+Once no retained GNOME keyring token depends on irlume, set \
+`services.irlume.enable = false` in your NixOS configuration and run \
+`nixos-rebuild switch`, then remove any leftover local state under \
+`/var/lib/irlume` and `/etc/irlume` manually if desired (docs/user/NIXOS.md). \
+Nothing was changed.";
 
 /// Validate arguments and host platform before any root check, confirmation,
 /// or state mutation. Extracted so tests can inject `is_nixos` directly and
@@ -7242,7 +7249,17 @@ mod tests {
                 "NixOS refusal must perform zero mutations for {args:?}"
             );
         }
-        assert!(NIXOS_UNINSTALL_REFUSAL.contains("services.irlume.enable = false"));
+        let token_warning_pos = NIXOS_UNINSTALL_REFUSAL
+            .find("preserve the token envelopes and working delivery path")
+            .expect("NixOS refusal must require preserving retained GNOME keyring token envelopes");
+        let disable_service_pos = NIXOS_UNINSTALL_REFUSAL
+            .find("services.irlume.enable = false")
+            .expect("NixOS refusal must mention services.irlume.enable = false");
+        assert!(
+            token_warning_pos < disable_service_pos,
+            "token-envelope preservation warning must appear before service removal advice"
+        );
+        assert!(NIXOS_UNINSTALL_REFUSAL.contains("supported keyring migration"));
         assert!(NIXOS_UNINSTALL_REFUSAL.contains("nixos-rebuild switch"));
         assert!(NIXOS_UNINSTALL_REFUSAL.contains("/var/lib/irlume"));
         assert!(NIXOS_UNINSTALL_REFUSAL.contains("Nothing was changed."));

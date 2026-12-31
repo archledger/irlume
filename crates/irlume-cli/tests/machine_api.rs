@@ -2770,11 +2770,22 @@ fn camera_diagnostics_json_surfaces_additive_startup_and_warmup_and_survives_old
         4
     );
 
-    // Case 2: older daemon omits startup_ms / ae_warmup_frames / ae_warmup_ms;
-    // CLI deserializes cleanly and omits those optional keys in --json output.
+    // Case 2: older daemon rejects CameraDiagnosticsWithOptions with
+    // Error("bad request") and omits startup_ms / ae_warmup_frames / ae_warmup_ms
+    // on the legacy fallback; CLI falls back once and deserializes cleanly.
     let sock2 = runtime_dir.join("legacy.sock");
     let listener2 = UnixListener::bind(&sock2).unwrap();
     let server2 = std::thread::spawn(move || {
+        let (mut first, _) = listener2.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&first).read_line(&mut line1).unwrap();
+        let req1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(
+            req1["CameraDiagnosticsWithOptions"]["structured_errors"],
+            true
+        );
+        writeln!(first, "{{\"Error\":\"bad request\"}}").unwrap();
+
         let (mut conn, _) = listener2.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&conn).read_line(&mut line).unwrap();
@@ -2841,11 +2852,19 @@ fn camera_diagnostics_json_and_human_surface_additive_rgb_controls_and_survive_o
     let sock = runtime_dir.join("rgb-ctrls.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for idx in 0..2 {
             let (mut conn, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&conn).read_line(&mut line).unwrap();
-            assert_eq!(line.trim(), "\"CameraDiagnostics\"");
+            if idx == 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    req["CameraDiagnosticsWithOptions"]["structured_errors"],
+                    true
+                );
+            } else {
+                assert_eq!(line.trim(), "\"CameraDiagnostics\"");
+            }
             let reply = serde_json::json!({
                 "CameraDiagnostics": {
                     "rgb": {
@@ -2959,6 +2978,18 @@ fn camera_diagnostics_json_and_human_surface_additive_rgb_controls_and_survive_o
     let legacy_sock = runtime_dir.join("legacy-rgb-ctrls.sock");
     let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
     let legacy_server = std::thread::spawn(move || {
+        // First connection: --json sends CameraDiagnosticsWithOptions; older daemon rejects it.
+        let (mut first, _) = legacy_listener.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&first).read_line(&mut line1).unwrap();
+        let req1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(
+            req1["CameraDiagnosticsWithOptions"]["structured_errors"],
+            true
+        );
+        writeln!(first, "{{\"Error\":\"bad request\"}}").unwrap();
+
+        // Next two connections: fallback from --json, then human mode.
         for _ in 0..2 {
             let (mut conn, _) = legacy_listener.accept().unwrap();
             let mut line = String::new();
@@ -5237,4 +5268,202 @@ fn camera_diagnostics_json_preserves_eacces_malformed_and_deadline_errors() {
         assert_eq!(doc["error"]["code"], "not-authorized", "{doc}");
         assert_eq!(doc["error"]["retryable"], false, "{doc}");
     }
+}
+
+#[test]
+fn camera_diagnostics_json_default_requests_structured_errors_and_falls_back_on_legacy_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir = std::env::temp_dir().join(format!(
+        "irlume-camdiag-struct-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    // 1. Default `camera diagnostics --json` sends CameraDiagnosticsWithOptions
+    //    with structured_errors=true so OperationError(camera-busy / not-authorized)
+    //    surfaces with its structured code and retryability.
+    for (wire_code, retryable, expected_code) in [
+        ("camera-busy", true, "camera-busy"),
+        ("not-authorized", false, "not-authorized"),
+    ] {
+        let sock = runtime_dir.join(format!("{wire_code}.sock"));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let opts = &req["CameraDiagnosticsWithOptions"];
+            assert_eq!(opts["structured_errors"], true, "req={req}");
+            assert_eq!(opts["concurrent"], false, "req={req}");
+            assert_eq!(opts["compare_formats"], false, "req={req}");
+            let reply = serde_json::json!({
+                "OperationError": {
+                    "code": wire_code,
+                    "retryable": retryable,
+                }
+            });
+            writeln!(conn, "{reply}").unwrap();
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(["camera", "diagnostics", "--json"])
+            .env("IRLUME_SOCKET", &sock)
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["command"], "camera.diagnostics");
+        assert_eq!(doc["error"]["code"], expected_code, "{doc}");
+        assert_eq!(doc["error"]["retryable"], retryable, "{doc}");
+    }
+
+    // 2. Legacy daemon returning Error("bad request") triggers one fallback to
+    //    Request::CameraDiagnostics and succeeds.
+    let leg_sock = runtime_dir.join("legacy-fallback.sock");
+    let leg_listener = UnixListener::bind(&leg_sock).unwrap();
+    let leg_server = std::thread::spawn(move || {
+        let (mut first, _) = leg_listener.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&first).read_line(&mut line1).unwrap();
+        let req1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(
+            req1["CameraDiagnosticsWithOptions"]["structured_errors"],
+            true
+        );
+        writeln!(first, "{{\"Error\":\"bad request\"}}").unwrap();
+
+        let (mut second, _) = leg_listener.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(&second).read_line(&mut line2).unwrap();
+        assert_eq!(line2.trim(), "\"CameraDiagnostics\"");
+        let reply = serde_json::json!({
+            "CameraDiagnostics": {
+                "rgb": { "known": false, "state": "missing" },
+                "ir": { "known": false, "state": "missing" },
+                "skew_us": null,
+                "capture_strategy": "burst",
+                "illumination": null
+            }
+        });
+        writeln!(second, "{reply}").unwrap();
+    });
+    let leg_out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["camera", "diagnostics", "--json"])
+        .env("IRLUME_SOCKET", &leg_sock)
+        .output()
+        .unwrap();
+    leg_server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    assert!(
+        leg_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&leg_out.stderr)
+    );
+    let leg_doc: Value = serde_json::from_slice(&leg_out.stdout).unwrap();
+    assert_eq!(leg_doc["ok"], true, "{leg_doc}");
+}
+
+#[test]
+fn auth_test_events_classifies_permission_denied_and_invalid_data_across_all_branches() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir = std::env::temp_dir().join(format!(
+        "irlume-authtest-err-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let branches: [&[&str]; 3] = [
+        &["auth", "test", "--events=jsonl"],
+        &["auth", "test", "--events=jsonl", "--guidance"],
+        &["auth", "test", "--events=jsonl", "--guidance=detailed"],
+    ];
+
+    // 1. Malformed daemon reply (InvalidData) -> non-retryable protocol-error across all 3 branches.
+    for (idx, argv) in branches.iter().enumerate() {
+        let sock = runtime_dir.join(format!("bad-{idx}.sock"));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let _ = stream.write_all(b"not-valid-json\n");
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(*argv)
+            .env("IRLUME_SOCKET", &sock)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(out.status.code(), Some(1), "argv={argv:?}");
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let terminal = lines.last().expect("terminal event");
+        assert_eq!(terminal["event"], "error", "argv={argv:?}");
+        assert_eq!(
+            terminal["error"]["code"], "protocol-error",
+            "argv={argv:?} {terminal}"
+        );
+        assert_eq!(
+            terminal["error"]["retryable"], false,
+            "argv={argv:?} {terminal}"
+        );
+    }
+
+    // 2. Socket EACCES (PermissionDenied, when non-root) -> non-retryable not-authorized
+    //    across all 3 branches (never daemon-unavailable).
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let denied_sock = runtime_dir.join("eacces.sock");
+        let _listener = UnixListener::bind(&denied_sock).unwrap();
+        std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for argv in branches {
+            let out = Command::new(env!("CARGO_BIN_EXE_irlume"))
+                .args(argv)
+                .env("IRLUME_SOCKET", &denied_sock)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "argv={argv:?}");
+            let lines: Vec<Value> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let terminal = lines.last().expect("terminal event");
+            assert_eq!(terminal["event"], "error", "argv={argv:?}");
+            assert_eq!(
+                terminal["error"]["code"], "not-authorized",
+                "argv={argv:?} {terminal}"
+            );
+            assert_eq!(
+                terminal["error"]["retryable"], false,
+                "argv={argv:?} {terminal}"
+            );
+            assert!(
+                !terminal["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("irlumed is not running"),
+                "EACCES must not tell user to start irlumed: {terminal}"
+            );
+        }
+        let _ = std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
 }

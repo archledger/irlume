@@ -424,9 +424,6 @@ fn open_owned_dir(
     euid: libc::uid_t,
     forbidden_bits: u32,
 ) -> Result<std::fs::File, String> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
@@ -443,51 +440,21 @@ fn open_owned_dir(
         return Err("runtime directory path is not a clean absolute path".into());
     }
 
-    // SAFETY: `"/"` is a static NUL-terminated path; `O_PATH | O_DIRECTORY |
-    // O_CLOEXEC` pins `/` for `fstat` and `openat` traversal without requiring
-    // directory read permission.
-    let root_fd = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(format!("{}", std::io::Error::last_os_error()));
-    }
-    // SAFETY: `open` succeeded and returned a newly opened, owned fd.
-    let mut cur = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(root_fd) });
-    let root_meta = cur.metadata().map_err(|error| format!("{error}"))?;
-    if !root_meta.is_dir() || root_meta.uid() != 0 {
-        return Err("root directory failed ownership verification".into());
-    }
-
-    let last_idx = segments.len() - 1;
-    for (idx, seg) in segments.into_iter().enumerate() {
-        let cname = CString::new(seg.as_bytes())
-            .map_err(|_| "invalid runtime directory segment".to_string())?;
-        let access_flag = if idx == last_idx {
-            libc::O_RDONLY
-        } else {
-            libc::O_PATH
-        };
-        // SAFETY: `cur` is a live open directory fd and `cname` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                cname.as_ptr(),
-                access_flag | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(format!("{}", std::io::Error::last_os_error()));
-        }
-        // SAFETY: `openat` succeeded and returned a newly opened, owned fd.
-        let next = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        if idx == last_idx {
-            verify_owned_dir(&next, euid, forbidden_bits)?;
-        } else {
-            let meta = next.metadata().map_err(|error| format!("{error}"))?;
+    crate::fs_walk::open_dir_nofollow(
+        &segments,
+        crate::fs_walk::LeafMode::ReadOnly,
+        crate::fs_walk::MissingDir::Fail,
+        |_, error| format!("{error}"),
+        |step, meta| {
+            if step.segment.is_none() {
+                if !meta.is_dir() || meta.uid() != 0 {
+                    return Err("root directory failed ownership verification".into());
+                }
+                return Ok(());
+            }
+            if step.is_leaf {
+                return verify_owned_dir_meta(meta, euid, forbidden_bits);
+            }
             if !meta.is_dir() {
                 return Err("runtime directory ancestor is not a directory".into());
             }
@@ -511,19 +478,17 @@ fn open_owned_dir(
                     );
                 }
             }
-        }
-        cur = next;
-    }
-    Ok(cur)
+            Ok(())
+        },
+    )
 }
 
-fn verify_owned_dir(
-    dir: &std::fs::File,
+fn verify_owned_dir_meta(
+    meta: &std::fs::Metadata,
     euid: libc::uid_t,
     forbidden_bits: u32,
 ) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = dir.metadata().map_err(|error| format!("{error}"))?;
     if !meta.is_dir() {
         return Err("not a directory".into());
     }
@@ -539,6 +504,15 @@ fn verify_owned_dir(
     Ok(())
 }
 
+fn verify_owned_dir(
+    dir: &std::fs::File,
+    euid: libc::uid_t,
+    forbidden_bits: u32,
+) -> Result<(), String> {
+    let meta = dir.metadata().map_err(|error| format!("{error}"))?;
+    verify_owned_dir_meta(&meta, euid, forbidden_bits)
+}
+
 /// Create (if absent) and open `irlume` inside `runtime_dir` via `mkdirat` +
 /// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, verifying ownership and
 /// strict `0700` (`(mode & 0o077) == 0`) permissions via `fstat`.
@@ -546,33 +520,13 @@ fn open_guard_subdir(
     runtime_dir: &std::fs::File,
     euid: libc::uid_t,
 ) -> Result<std::fs::File, String> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let name = CString::new("irlume").map_err(|_| "invalid guard subdirectory name".to_string())?;
-    // SAFETY: `runtime_dir` is an open directory descriptor owned by this scope
-    // and `name` is a valid NUL-terminated C string.
-    let mk_rc = unsafe { libc::mkdirat(runtime_dir.as_raw_fd(), name.as_ptr(), 0o700) };
-    if mk_rc != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("{error}"));
-        }
-    }
-    // SAFETY: `runtime_dir` is an open directory descriptor, `name` is a valid
-    // NUL-terminated C string, and `O_CREAT` is not set.
-    let fd = unsafe {
-        libc::openat(
-            runtime_dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(format!("{}", std::io::Error::last_os_error()));
-    }
-    // SAFETY: `openat` succeeded and returned a newly created, owned fd.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let dir = std::fs::File::from(owned);
+    let (dir, _) = crate::fs_walk::open_child_dir_nofollow(
+        runtime_dir,
+        std::ffi::OsStr::new("irlume"),
+        crate::fs_walk::LeafMode::ReadOnly,
+        crate::fs_walk::MissingDir::Create(0o700),
+    )
+    .map_err(|error| format!("{error}"))?;
     verify_owned_dir(&dir, euid, 0o077)?;
     Ok(dir)
 }

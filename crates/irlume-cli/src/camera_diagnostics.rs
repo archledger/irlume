@@ -135,11 +135,51 @@ pub(crate) fn parse_args(
 }
 
 pub(crate) fn build_request(options: &CameraDiagnosticsOptions) -> Request {
-    if !options.concurrent && options.rgb_format.is_none() && !options.compare_formats {
+    if !options.concurrent
+        && options.rgb_format.is_none()
+        && !options.compare_formats
+        && !options.structured_errors
+    {
         Request::CameraDiagnostics
     } else {
         Request::CameraDiagnosticsWithOptions(options.clone())
     }
+}
+
+/// Send a camera diagnostics request built from `options`.
+///
+/// When `options.structured_errors` is requested without extra capture flags,
+/// falls back once to legacy `Request::CameraDiagnostics` if an older daemon
+/// answers `Response::Error("bad request")`, sharing one monotonic deadline
+/// across both attempts.
+pub(crate) fn send_request_io(
+    options: &CameraDiagnosticsOptions,
+) -> Result<Response, crate::DaemonRequestFailure> {
+    let req = build_request(options);
+    let has_extra_flags =
+        options.concurrent || options.rgb_format.is_some() || options.compare_formats;
+    if has_extra_flags || !options.structured_errors {
+        return crate::daemon_request_io(&req);
+    }
+    let budget = std::time::Duration::from_secs(crate::request_timeout_secs(&req));
+    let deadline = std::time::Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| {
+            crate::DaemonRequestFailure::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid reply budget",
+            ))
+        })?;
+    let reply = irlume_common::client::request_before_deadline(&req, deadline)
+        .map_err(crate::DaemonRequestFailure::Io)?;
+    if matches!(&reply, Response::Error(msg) if msg == "bad request") {
+        return irlume_common::client::request_before_deadline(
+            &Request::CameraDiagnostics,
+            deadline,
+        )
+        .map_err(crate::DaemonRequestFailure::Io);
+    }
+    Ok(reply)
 }
 
 fn format_fps(num: u64, den: u64) -> String {
@@ -643,7 +683,12 @@ mod tests {
                 structured_errors: true,
                 ..Default::default()
             }),
-            Request::CameraDiagnostics
+            Request::CameraDiagnosticsWithOptions(CameraDiagnosticsOptions {
+                concurrent: false,
+                rgb_format: None,
+                compare_formats: false,
+                structured_errors: true,
+            })
         ));
         assert!(matches!(
             build_request(&CameraDiagnosticsOptions {

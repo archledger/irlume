@@ -40,8 +40,11 @@ pub(crate) enum TpmPresence {
 }
 
 /// Classify irlumed's TPM. A device node answers without asking. Otherwise
-/// `readiness` is irlumed's reply to `TpmReadiness`; when it holds no read
-/// identity or "no TPM", `ask` sends `RecoveryStatus` for `user`.
+/// `readiness` is irlumed's reply to `TpmReadiness`; when it fails at the
+/// transport layer, return immediately instead of issuing a second RPC. When
+/// `TpmReadiness` reached irlumed but returned no read identity or "no TPM"
+/// (e.g. non-root refusal or older daemon), `ask` sends `RecoveryStatus` for
+/// `user`.
 pub(crate) fn classify(
     device: Option<&'static str>,
     user: &str,
@@ -51,14 +54,23 @@ pub(crate) fn classify(
     if let Some(device) = device {
         return TpmPresence::DeviceNode(device);
     }
-    if let Ok(Response::TpmReadiness { identity, .. }) = readiness {
-        return match identity {
-            Ok(_) => TpmPresence::ReadByDaemon,
-            Err(reason) if reason == irlume_common::tpm_readiness::NO_TPM_DEVICE => {
-                TpmPresence::Absent
-            }
-            Err(reason) => TpmPresence::Unreadable(reason.clone()),
-        };
+    match readiness {
+        Ok(Response::TpmReadiness { identity, .. }) => {
+            return match identity {
+                Ok(_) => TpmPresence::ReadByDaemon,
+                Err(reason) if reason == irlume_common::tpm_readiness::NO_TPM_DEVICE => {
+                    TpmPresence::Absent
+                }
+                Err(reason) => TpmPresence::Unreadable(reason.clone()),
+            };
+        }
+        Err(error) if irlume_common::client::proves_daemon_absent(error) => {
+            return TpmPresence::Unanswered("irlumed is not running".to_owned());
+        }
+        Err(error) => {
+            return TpmPresence::Unanswered(format!("irlumed's reply could not be read: {error}"));
+        }
+        Ok(_) => {}
     }
     let request = Request::RecoveryStatus {
         user: user.to_owned(),
@@ -98,27 +110,15 @@ pub(crate) fn ask(
     classify(None, user, &readiness, ask)
 }
 
-/// Bounded variant of [`ask`] for deadline-constrained passive collectors such
-/// as `support-report`: short-circuits on a transport error from `TpmReadiness`
-/// instead of issuing a second `RecoveryStatus` RPC against an unreachable,
-/// denied, or timed-out daemon.
+/// Bounded alias of [`ask`] for deadline-constrained passive collectors such
+/// as `support-report`. [`classify`] short-circuits on every transport error
+/// from `TpmReadiness` instead of issuing a second `RecoveryStatus` RPC.
 pub(crate) fn ask_bounded(
     device: Option<&'static str>,
     user: &str,
-    mut ask: impl FnMut(&Request) -> std::io::Result<Response>,
+    ask_fn: impl FnMut(&Request) -> std::io::Result<Response>,
 ) -> TpmPresence {
-    if let Some(device) = device {
-        return TpmPresence::DeviceNode(device);
-    }
-    let readiness = ask(&Request::TpmReadiness);
-    if let Err(error) = &readiness {
-        return if irlume_common::client::proves_daemon_absent(error) {
-            TpmPresence::Unanswered("irlumed is not running".to_owned())
-        } else {
-            TpmPresence::Unanswered(format!("irlumed's reply could not be read: {error}"))
-        };
-    }
-    classify(None, user, &readiness, ask)
+    ask(device, user, ask_fn)
 }
 
 /// [`ask`] for this host: its device node, and irlumed over its socket.
@@ -129,11 +129,20 @@ pub(crate) fn of_this_host(user: &str) -> TpmPresence {
 /// [`ask_bounded`] for this host, sharing `deadline` across every daemon
 /// request via `irlume_common::client::request_until`.
 pub(crate) fn of_this_host_until(user: &str, deadline: std::time::Instant) -> TpmPresence {
-    ask_bounded(crate::tpm_device(), user, |request| {
+    of_this_host_with(crate::tpm_device(), user, deadline)
+}
+
+/// [`of_this_host_until`] with an explicit local device observation so tests
+/// can exercise the deadline-bounded socket path even on TPM-equipped hosts.
+pub(crate) fn of_this_host_with(
+    device: Option<&'static str>,
+    user: &str,
+    deadline: std::time::Instant,
+) -> TpmPresence {
+    ask_bounded(device, user, |request| {
         irlume_common::client::request_until(request, deadline)
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,8 +236,15 @@ mod tests {
             (TpmPresence::ConfiguredUnverified, 2)
         );
         assert_eq!(
-            script(absent, absent),
-            (TpmPresence::Unanswered("irlumed is not running".into()), 2)
+            script(absent, unused),
+            (TpmPresence::Unanswered("irlumed is not running".into()), 1)
+        );
+        let (timeout_presence, timeout_rpcs) =
+            script(|| Err(std::io::ErrorKind::TimedOut.into()), unused);
+        assert_eq!(timeout_rpcs, 1);
+        assert!(
+            matches!(&timeout_presence, TpmPresence::Unanswered(reason) if reason.starts_with("irlumed's reply could not be read")),
+            "{timeout_presence:?}"
         );
         assert_eq!(
             script(denied, || Ok(Response::Error(
@@ -263,7 +279,6 @@ mod tests {
             "{presence:?}"
         );
     }
-
     #[test]
     fn ask_bounded_short_circuits_transport_errors_and_still_falls_back_on_refusal() {
         // Transport timeout or absence must NOT issue a second RecoveryStatus RPC.
@@ -297,5 +312,91 @@ mod tests {
         });
         assert_eq!(presence, TpmPresence::ConfiguredUnverified);
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn of_this_host_with_bounds_slow_peer_and_issues_at_most_one_rpc() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-tpm-presence-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("irlumed.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while stop_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        // Deliberately never reply so the client hits its deadline.
+                        held.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let prev = std::env::var_os("IRLUME_SOCKET");
+        std::env::set_var("IRLUME_SOCKET", &sock);
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        let presence = of_this_host_with(None, "alice", deadline);
+        let elapsed = started.elapsed();
+
+        // Already-expired deadline must open zero connections.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let expired_presence = of_this_host_with(None, "alice", expired);
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+            None => std::env::remove_var("IRLUME_SOCKET"),
+        }
+        let _ = stop_tx.send(());
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            matches!(&presence, TpmPresence::Unanswered(reason) if reason.starts_with("irlumed's reply could not be read")),
+            "slow peer must return Unanswered: {presence:?}"
+        );
+        assert!(
+            matches!(&expired_presence, TpmPresence::Unanswered(reason) if reason.starts_with("irlumed's reply could not be read")),
+            "expired deadline must return Unanswered: {expired_presence:?}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "slow peer must trigger at most one TpmReadiness RPC and zero RecoveryStatus retries"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline-bounded TPM check must not stall near 35s/70s, elapsed={elapsed:?}"
+        );
     }
 }

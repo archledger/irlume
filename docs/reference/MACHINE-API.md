@@ -624,14 +624,18 @@ decodable RGB format when `--compare-formats` is set). No device path, account
 identity, or template data is exposed. Calling `irlume camera diagnostics`
 without `--json` prints a share-safe human summary with the same options.
 
-- Plain `irlume camera diagnostics --json` sends the legacy unit
-  `Request::CameraDiagnostics` variant and runs sequential `"burst"` capture.
+- Plain `irlume camera diagnostics --json` sends
+  `Request::CameraDiagnosticsWithOptions` with `structured_errors: true`
+  (requesting sequential `"burst"` capture with structured `OperationError`
+  codes: `camera-busy`, `startup-timed-out`, `not-authorized`,
+  `deadline-expired`, and `retryable: true` preemption/cancellation). If an
+  older daemon answers `"bad request"`, the CLI falls back once within the same
+  deadline to the legacy unit `Request::CameraDiagnostics` variant.
 - Passing `--concurrent`, `--rgb-format <yuyv|nv12|mjpg>`, or
-  `--compare-formats` sends `Request::CameraDiagnosticsWithOptions` with
-  structured error opt-in (`camera-busy`, `startup-timed-out`, `not-authorized`, `deadline-expired`,
-  and `retryable: true` preemption/cancellation). Older daemons answer
-  `"bad request"`, which the CLI reports as `operation-failed` without silently
-  falling back.
+  `--compare-formats` also sends `Request::CameraDiagnosticsWithOptions` with
+  `structured_errors: true`. When an older daemon answers `"bad request"` for
+  these extra capture flags, the CLI reports `operation-failed` without
+  silently falling back.
 - `--compare-formats` and `--rgb-format` (including `--rgb-format auto`) are
   mutually exclusive (`usage-error`, exit `2`). Neither flag mutates
   `cameras.conf`, ADR-0007 qualifications, or ADR-0021 rate-amortization caches.

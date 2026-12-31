@@ -176,6 +176,19 @@ All notable changes to irlume are documented here. This project adheres to
   / `--verify-record`, `login rollback --json`, `split experimental status`,
   admin `trace summary`, and `-90s` `logs --since` routes).
 
+- Harden CLI reseal metadata parsing, NixOS uninstall guards, machine API error
+  reporting, `journalctl` allowlists, `openat` filesystem traversal, and TUI
+  `LogsDrawer` filtering (`#1765`): fail closed on malformed or missing
+  `irlume reseal` metadata with CLI regression tests; refuse `irlume uninstall`
+  upfront on declarative NixOS hosts with `nixosModules.irlume` removal
+  guidance; bound TPM presence and machine API failure diagnostics in
+  `docs/reference/MACHINE-API.md`; unify `journalctl` unit, core, and helper
+  allowlists and bounded line/JSON parsing across `irlume logs` and TUI
+  `LogsDrawer` with cached filtering, batched `poll()`, and shared scrollbar
+  rendering; consolidate safe `openat` / `O_NOFOLLOW` traversal into
+  `crates/irlume-cli/src/fs_walk.rs`; and document `forget-model` in
+  `docs/reference/COMMANDS.md`.
+
 - Harden liveness NaN/Inf fail-closed predicates, root-to-user helper
   privilege isolation, daemon idle power and resume hooks, and backend feature
   gating: rewrite `LivenessGate::evaluate_rgb_only` failure checks as positive

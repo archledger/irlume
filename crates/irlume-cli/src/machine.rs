@@ -229,58 +229,53 @@ fn camera_diagnostics_error_message(code: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_daemon_io_code(error: &std::io::Error) -> (&'static str, bool) {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        ("not-authorized", false)
+    } else if matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        ("deadline-expired", true)
+    } else if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+    ) {
+        ("protocol-error", false)
+    } else if irlume_common::client::proves_daemon_absent(error) {
+        ("daemon-unavailable", true)
+    } else {
+        ("operation-failed", false)
+    }
+}
+
 fn classify_camera_diagnostics_failure(
     failure: &crate::DaemonRequestFailure,
 ) -> (&'static str, bool, &'static str) {
-    match failure {
-        crate::DaemonRequestFailure::Io(error)
-            if error.kind() == std::io::ErrorKind::PermissionDenied =>
-        {
-            (
-                "not-authorized",
-                false,
-                "Not authorized to connect to the irlume daemon socket. Check socket permissions or run as an authorized user.",
-            )
-        }
-        crate::DaemonRequestFailure::Io(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            (
-                "deadline-expired",
-                true,
-                "Camera diagnostics timed out waiting for irlumed. Check daemon status or retry once the daemon is idle.",
-            )
-        }
-        crate::DaemonRequestFailure::Io(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
-            ) =>
-        {
-            (
-                "protocol-error",
-                false,
-                "The daemon sent an unreadable or unexpected camera diagnostics response; check daemon version and run irlume doctor.",
-            )
-        }
-        crate::DaemonRequestFailure::Io(error)
-            if irlume_common::client::proves_daemon_absent(error) =>
-        {
-            (
-                "daemon-unavailable",
-                true,
-                "irlumed is not reachable on its socket; check daemon status with: systemctl status irlumed.",
-            )
-        }
-        crate::DaemonRequestFailure::Io(_) | crate::DaemonRequestFailure::Client(_) => (
-            "operation-failed",
-            false,
-            "Camera diagnostics failed to complete a daemon exchange. Check daemon status with: systemctl status irlumed.",
-        ),
-    }
+    let (code, retryable) = match failure {
+        crate::DaemonRequestFailure::Io(error) => classify_daemon_io_code(error),
+        crate::DaemonRequestFailure::Client(_) => ("operation-failed", false),
+    };
+    let message = match code {
+        "not-authorized" => "Not authorized to connect to the irlume daemon socket. Check socket permissions or run as an authorized user.",
+        "deadline-expired" => "Camera diagnostics timed out waiting for irlumed. Check daemon status or retry once the daemon is idle.",
+        "protocol-error" => "The daemon sent an unreadable or unexpected camera diagnostics response; check daemon version and run irlume doctor.",
+        "daemon-unavailable" => "irlumed is not reachable on its socket; check daemon status with: systemctl status irlumed.",
+        _ => "Camera diagnostics failed to complete a daemon exchange. Check daemon status with: systemctl status irlumed.",
+    };
+    (code, retryable, message)
+}
+
+fn classify_auth_test_failure(
+    error: &std::io::Error,
+) -> (&'static str, bool, Option<&'static str>) {
+    let (code, retryable) = classify_daemon_io_code(error);
+    let message = if code == "not-authorized" {
+        Some("Not authorized to connect to the irlume daemon socket. Check socket permissions or run as an authorized user.")
+    } else {
+        error_message(code)
+    };
+    (code, retryable, message)
 }
 
 /// Map a daemon outcome to a published error code. The mapping is total: an
@@ -1069,8 +1064,7 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
             )
         }
     };
-    let req = crate::camera_diagnostics::build_request(&options);
-    match crate::daemon_request_io(&req) {
+    match crate::camera_diagnostics::send_request_io(&options) {
         Ok(Response::CameraDiagnostics(report)) => emit(
             &success(COMMAND, json!(report), contract),
             ExitCode::SUCCESS,
@@ -3048,8 +3042,8 @@ fn root_session_dir(uid: u32) -> Option<&'static std::path::Path> {
 }
 
 /// Validate a canonical absolute directory path (no empty segments, no trailing
-/// slash, no `.` or `..`, no interior NULs) and return its C-string components.
-fn strict_abs_components(path: &std::path::Path) -> Option<Vec<std::ffi::CString>> {
+/// slash, no `.` or `..`, no interior NULs) and return its path segments.
+fn strict_abs_segments(path: &std::path::Path) -> Option<Vec<&std::ffi::OsStr>> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() < 2 || bytes[0] != b'/' || bytes.ends_with(b"/") || bytes.contains(&0) {
@@ -3060,45 +3054,9 @@ fn strict_abs_components(path: &std::path::Path) -> Option<Vec<std::ffi::CString
         if segment.is_empty() || segment == b"." || segment == b".." {
             return None;
         }
-        parts.push(std::ffi::CString::new(segment).ok()?);
+        parts.push(std::ffi::OsStr::from_bytes(segment));
     }
     (!parts.is_empty()).then_some(parts)
-}
-
-/// Walk `components` strictly from `/` using `openat(..., O_NOFOLLOW |
-/// O_DIRECTORY | O_CLOEXEC)` so no ancestor or leaf symlink can redirect the
-/// session directory.
-fn open_dir_nofollow_walk(components: &[std::ffi::CString]) -> Option<std::fs::File> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    let root_c = std::ffi::CString::new("/").ok()?;
-    // SAFETY: root_c is NUL-terminated and valid for the syscall duration.
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return None;
-    }
-    // SAFETY: root_fd was freshly opened and checked non-negative.
-    let mut cur = unsafe { std::fs::File::from_raw_fd(root_fd) };
-    for part in components {
-        // SAFETY: cur is an open directory fd and part is NUL-terminated.
-        let next = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next < 0 {
-            return None;
-        }
-        // SAFETY: next was freshly opened and checked non-negative.
-        cur = unsafe { std::fs::File::from_raw_fd(next) };
-    }
-    Some(cur)
 }
 
 /// Opens the directory that holds the session lock, or `None` when there is
@@ -3114,7 +3072,6 @@ fn session_dir(
     uid: u32,
     fallback: Option<&std::path::Path>,
 ) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
     // Root always ignores XDG_RUNTIME_DIR and uses its dedicated fallback.
     if uid != 0 {
@@ -3126,47 +3083,50 @@ fn session_dir(
         }
     }
     let fallback = fallback?;
-    let parts = strict_abs_components(fallback)?;
+    let parts = strict_abs_segments(fallback)?;
     let (leaf, parents) = parts.split_last()?;
-    let parent = open_dir_nofollow_walk(parents)?;
-    // SAFETY: parent is an open directory fd and leaf is a single NUL-terminated
-    // path component validated not to contain '/' or NUL.
-    let mk_rc = unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o700) };
-    if mk_rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::AlreadyExists {
-            return None;
-        }
-    }
-    // SAFETY: parent is an open directory fd and leaf is NUL-terminated.
-    let dir_fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if dir_fd < 0 {
-        return None;
-    }
-    // SAFETY: dir_fd was freshly opened and checked non-negative.
-    let dir = unsafe {
-        use std::os::fd::FromRawFd as _;
-        std::fs::File::from_raw_fd(dir_fd)
-    };
+    let parent = crate::fs_walk::open_dir_nofollow(
+        parents,
+        crate::fs_walk::LeafMode::Path,
+        crate::fs_walk::MissingDir::Fail,
+        |_, _| (),
+        |_, meta| meta.is_dir().then_some(()).ok_or(()),
+    )
+    .ok()?;
+    let (dir, _) = crate::fs_walk::open_child_dir_nofollow(
+        &parent,
+        leaf,
+        crate::fs_walk::LeafMode::ReadOnly,
+        crate::fs_walk::MissingDir::Create(0o700),
+    )
+    .ok()?;
     let meta = dir.metadata().ok()?;
     (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(dir)
 }
 
 /// `path` opened as a directory after walking every ancestor from `/` with
-/// `O_NOFOLLOW`, rejecting trailing slashes, `.`, `..`, and symlink ancestors,
-/// and requiring ownership by `uid` with private permissions (`mode & 0o077 == 0`).
+/// `O_PATH | O_NOFOLLOW` (allowing search-only `0711` parent directories),
+/// rejecting trailing slashes, `.`, `..`, and symlink ancestors, and requiring
+/// ownership by `uid` with private permissions (`mode & 0o077 == 0`).
 fn owned_dir(path: &std::path::Path, uid: u32) -> Option<std::fs::File> {
     use std::os::unix::fs::MetadataExt as _;
-    let parts = strict_abs_components(path)?;
-    let dir = open_dir_nofollow_walk(&parts)?;
-    let meta = dir.metadata().ok()?;
-    (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(dir)
+    let parts = strict_abs_segments(path)?;
+    crate::fs_walk::open_dir_nofollow(
+        &parts,
+        crate::fs_walk::LeafMode::ReadOnly,
+        crate::fs_walk::MissingDir::Fail,
+        |_, _| (),
+        |step, meta| {
+            if !meta.is_dir() {
+                return Err(());
+            }
+            if step.is_leaf && (meta.uid() != uid || (meta.mode() & 0o077) != 0) {
+                return Err(());
+            }
+            Ok(())
+        },
+    )
+    .ok()
 }
 
 /// Opens the session lock inside `dir`, creating it at 0600 if it is missing,
@@ -3278,14 +3238,16 @@ pub(crate) const CAMERA_BUSY_MESSAGE: &str =
 /// Falls back once to legacy `Request::Authenticate` when talking to an older
 /// daemon that answers `Error("bad request")`, sharing one monotonic deadline
 /// across both attempts so the fallback cannot start a fresh reply budget.
-fn auth_test_request(user: String) -> Result<Response, String> {
+fn auth_test_request(user: String) -> std::io::Result<Response> {
     auth_test_request_with_budget(user, Duration::from_secs(120))
 }
 
-fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Response, String> {
+fn auth_test_request_with_budget(user: String, budget: Duration) -> std::io::Result<Response> {
     let deadline = std::time::Instant::now()
         .checked_add(budget)
-        .ok_or_else(|| "invalid reply budget".to_string())?;
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid reply budget")
+        })?;
     let reply = irlume_common::client::request_before_deadline(
         &Request::VerifyTest {
             guidance: false,
@@ -3294,8 +3256,7 @@ fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Respo
             structured_errors: true,
         },
         deadline,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     if matches!(&reply, Response::Error(msg) if msg == "bad request") {
         return irlume_common::client::request_before_deadline(
             &Request::Authenticate {
@@ -3308,8 +3269,7 @@ fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Respo
                 structured_errors: true,
             },
             deadline,
-        )
-        .map_err(|e| e.to_string());
+        );
     }
     Ok(reply)
 }
@@ -3392,7 +3352,7 @@ pub fn auth_test(args: &[String]) -> ExitCode {
     stream.progress("capturing", json!({}));
 
     let response = if args.iter().any(|arg| arg == "--guidance=detailed") {
-        let guided = irlume_common::client::verify_with_detailed_guidance(
+        irlume_common::client::verify_with_detailed_guidance(
             user,
             Duration::from_secs(120),
             |state| {
@@ -3426,29 +3386,16 @@ pub fn auth_test(args: &[String]) -> ExitCode {
                 };
                 stream.progress("guidance", json!({ "hint": hint, "coaching": coaching }));
             },
-        );
-        match guided {
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return stream.fail("protocol-error", false)
-            }
-            other => other.map_err(|e| e.to_string()),
-        }
+        )
     } else if args.iter().any(|arg| arg == "--guidance") {
-        let guided =
-            irlume_common::client::verify_with_guidance(user, Duration::from_secs(120), |state| {
-                let hint = match state {
-                    irlume_common::AuthGuidance::LookTowardCamera => Some("look-toward-camera"),
-                    irlume_common::AuthGuidance::Clear => None,
-                    _ => return,
-                };
-                stream.progress("guidance", json!({ "hint": hint }));
-            });
-        match guided {
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return stream.fail("protocol-error", false)
-            }
-            other => other.map_err(|e| e.to_string()),
-        }
+        irlume_common::client::verify_with_guidance(user, Duration::from_secs(120), |state| {
+            let hint = match state {
+                irlume_common::AuthGuidance::LookTowardCamera => Some("look-toward-camera"),
+                irlume_common::AuthGuidance::Clear => None,
+                _ => return,
+            };
+            stream.progress("guidance", json!({ "hint": hint }));
+        })
     } else {
         auth_test_request(user)
     };
@@ -3494,7 +3441,10 @@ pub fn auth_test(args: &[String]) -> ExitCode {
         // Daemon prose is not inspected; see `profiles_list`.
         Ok(Response::Error(_)) => stream.fail("operation-failed", false),
         Ok(_) => stream.fail("protocol-error", false),
-        Err(_) => stream.fail("daemon-unavailable", true),
+        Err(error) => {
+            let (code, retryable, message) = classify_auth_test_failure(&error);
+            stream.fail_with_message(code, retryable, message)
+        }
     }
 }
 
@@ -6329,6 +6279,54 @@ mod tests {
     }
 
     #[test]
+    fn session_guard_acquire_succeeds_through_search_only_0711_ancestor() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (base, _scratch) = crate::testenv::scratch("session-0711-ancestor");
+        let ancestor = base.join("search-only-parent");
+        let runtime = ancestor.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        struct RestorePerm(std::path::PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        // Mode 0o111 (execute/search only, no read bit) reproduces the exact
+        // kernel permission check of a root-owned 0711 ancestor directory for
+        // an unprivileged caller: `openat(O_RDONLY)` returns EACCES while
+        // `openat(O_PATH)` succeeds.
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _restore = RestorePerm(ancestor.clone());
+
+        let uid = own_uid();
+        if uid != 0 {
+            let prev = std::env::var_os("XDG_RUNTIME_DIR");
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+            let acquired = SessionGuard::acquire();
+            match prev {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            assert!(
+                acquired.is_ok(),
+                "SessionGuard::acquire() must traverse search-only (0711/0111) ancestor via O_PATH"
+            );
+        } else {
+            let acquired = SessionGuard::acquire_in(None, uid, Some(&runtime));
+            assert!(
+                acquired.is_ok(),
+                "fallback SessionGuard::acquire_in() must traverse search-only ancestor via O_PATH"
+            );
+        }
+    }
+
+    #[test]
     fn interrupted_prepared_rollback_cleans_tx_created_sidecar_and_preserves_foreign_backup() {
         let (dir, _guard) = crate::testenv::scratch("prepared-sidecar-a2");
         let live = dir.join("sddm");
@@ -6548,6 +6546,9 @@ mod tests {
 
     #[test]
     fn resuming_legacy_unconfirmed_rollback_reuses_legacy_snapshot_dir() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!(
             "irlume-rollback-legacy-resume-{}",
             std::process::id()
@@ -6724,6 +6725,33 @@ mod tests {
             !deadline_msg.contains("Authentication window expired"),
             "{deadline_msg}"
         );
+
+        // auth.test shares the same IO classifier so PermissionDenied, TimedOut,
+        // and InvalidData are never mislabeled as daemon-unavailable.
+        let (code, retryable, msg) = classify_auth_test_failure(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eacces",
+        ));
+        assert_eq!((code, retryable), ("not-authorized", false));
+        assert!(!msg.unwrap().contains("systemctl enable --now"));
+
+        let (code, retryable, _) = classify_auth_test_failure(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout",
+        ));
+        assert_eq!((code, retryable), ("deadline-expired", true));
+
+        let (code, retryable, _) = classify_auth_test_failure(&std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad json",
+        ));
+        assert_eq!((code, retryable), ("protocol-error", false));
+
+        let (code, retryable, _) = classify_auth_test_failure(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no socket",
+        ));
+        assert_eq!((code, retryable), ("daemon-unavailable", true));
     }
 
     #[test]

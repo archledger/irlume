@@ -2131,7 +2131,8 @@ fn logs_assembles_the_journalctl_argv() {
     let sb = Sandbox::new("logsargv");
     let log_file = sb.path("argv.log");
     // The fake journalctl records its argv and emits structured JSON records
-    // covering source-only irlume warnings (A), unrelated substring noise (E/F),
+    // covering source-only irlume warnings (A), Plasma 6 pam_kwallet6,
+    // oo7-daemon.service, irlume-fprintd, unrelated substring noise (E/F),
     // and >10 unrelated tail entries after a matching auth record during `-f`.
     sb.fake_tool(
         "journalctl",
@@ -2148,11 +2149,15 @@ if [ "$mode" = "reverse" ]; then
     printf '{{"__CURSOR":"s=1;i=%d","__REALTIME_TIMESTAMP":"170000001%02d000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"6","MESSAGE":"unrelated noise %d"}}\n' "$i" "$i" "$i"
     i=$((i - 1))
   done
-  printf '%s\n' '{{"__CURSOR":"s=1;i=0","__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+  printf '%s\n' '{{"__CURSOR":"s=1;i=0","__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-reconcile","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
 elif [ "$mode" = "follow" ]; then
   printf '%s\n' '{{"__CURSOR":"s=1;i=16","__REALTIME_TIMESTAMP":"1700000020000000","_HOSTNAME":"box","UNIT":"irlumed.service","SYSLOG_IDENTIFIER":"irlumed","_PID":"12","PRIORITY":"6","MESSAGE":"live follow event"}}'
 else
-  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-reconcile","_PID":"10","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000100000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"pam_kwallet6","_PID":"12","PRIORITY":"6","MESSAGE":"Plasma 6 kwallet unlocked"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000200000","_HOSTNAME":"box","_SYSTEMD_UNIT":"oo7-daemon.service","SYSLOG_IDENTIFIER":"systemd","_PID":"13","PRIORITY":"6","MESSAGE":"Started Secret Service"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000300000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-fprintd","_PID":"14","PRIORITY":"6","MESSAGE":"fingerprint verified"}}'
+  printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000000400000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa","_PID":"15","PRIORITY":"4","MESSAGE":"synthetic harness noise"}}'
   printf '%s\n' '{{"__REALTIME_TIMESTAMP":"1700000001000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"qa-unrelated","_PID":"11","PRIORITY":"4","MESSAGE":"T5F irlumedemo"}}'
 fi"#,
             log_file.display()
@@ -2170,8 +2175,13 @@ fi"#,
         "default view = structured JSON with --all for this boot (never -g)"
     );
     assert!(
-        out.contains("T5A maintenance reminder") && !out.contains("T5F irlumedemo"),
-        "CLI logs must keep source-only irlume warnings and exclude unrelated substrings: {out}"
+        out.contains("T5A maintenance reminder")
+            && out.contains("Plasma 6 kwallet unlocked")
+            && out.contains("Started Secret Service")
+            && out.contains("fingerprint verified")
+            && !out.contains("synthetic harness noise")
+            && !out.contains("T5F irlumedemo"),
+        "CLI logs must keep source-only/Plasma 6/oo7/fprintd records and exclude irlume-qa/irlumedemo: {out}"
     );
 
     for follow in ["-f", "--follow"] {
@@ -4106,13 +4116,15 @@ fn keyring_arm_asks_for_the_login_password_where_oo7_provides_secrets() {
             let log = serve(&sock(&sb), |req| match req {
                 Request::SealPassword { .. } => Response::PasswordSealed,
                 Request::HasSealedPassword { .. } => Response::HasPassword(true),
-                Request::KeyringInfo { .. } => Response::KeyringInfo {
-                    armed: true,
-                    policy: None,
-                    pcrs: Vec::new(),
-                    drifted: None,
-                    kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
-                },
+                Request::KeyringMetadata { .. } | Request::KeyringInfo { .. } => {
+                    Response::KeyringInfo {
+                        armed: true,
+                        policy: None,
+                        pcrs: Vec::new(),
+                        drifted: None,
+                        kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
+                    }
+                }
                 _ => Response::Error("unexpected request".into()),
             });
             let args = [command, &["--user", "tester"][..]].concat();
@@ -4434,7 +4446,7 @@ fn reseal_on_nixos_keeps_to_the_login_password() {
             asked.as_slice(),
             [
                 Request::HasSealedPassword { .. },
-                Request::KeyringInfo { .. }
+                Request::KeyringMetadata { .. }
             ]
         ),
         "{asked:?}"
@@ -4462,13 +4474,20 @@ fn reseal_rebinds_the_kind_that_is_armed() {
         std::fs::write(sb.path("os-release"), fedora).unwrap();
         let log = serve(&sock(&sb), move |req| match req {
             Request::HasSealedPassword { .. } => Response::HasPassword(true),
-            Request::KeyringInfo { .. } => Response::KeyringInfo {
-                armed: true,
-                policy: None,
-                pcrs: Vec::new(),
-                drifted: None,
-                kind: armed,
-            },
+            // An older daemon predating KeyringMetadata rejects it with
+            // "bad request" and omits `kind` in its KeyringInfo reply.
+            Request::KeyringMetadata { .. } if armed.is_none() => {
+                Response::Error("bad request".into())
+            }
+            Request::KeyringMetadata { .. } | Request::KeyringInfo { .. } => {
+                Response::KeyringInfo {
+                    armed: true,
+                    policy: None,
+                    pcrs: Vec::new(),
+                    drifted: None,
+                    kind: armed,
+                }
+            }
             Request::SealPassword { .. } => Response::PasswordSealed,
             _ => Response::Error("unexpected request".into()),
         });
@@ -8496,6 +8515,13 @@ fn reseal_rebinds_when_armed_and_refuses_when_not() {
     let sb = Sandbox::new("resealok");
     serve(&sock(&sb), |req| match req {
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
+            armed: true,
+            policy: None,
+            pcrs: Vec::new(),
+            drifted: None,
+            kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
+        },
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
     });
@@ -8511,6 +8537,256 @@ fn reseal_rebinds_when_armed_and_refuses_when_not() {
     assert!(
         err.contains("keyring arm"),
         "must name the setup command: {err}"
+    );
+}
+
+#[test]
+fn reseal_aborts_on_transient_metadata_failure_without_sealing_or_prompting() {
+    use irlume_common::KeyringSecretKind as K;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    // 1. Non-legacy error from KeyringMetadata must fail immediately, without
+    //    prompting for a password, falling back to KeyringInfo, or sending
+    //    SealPassword { kind: None }.
+    let sb_err = Sandbox::new("reseal-meta-busy");
+    let log_err = serve(&sock(&sb_err), |req| match req {
+        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => Response::Error("daemon busy".into()),
+        Request::SealPassword { .. } => Response::PasswordSealed,
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(&mut sb_err.cmd(&["reseal", "--user", "tester"]), "pw\n");
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains("daemon busy"), "{err}");
+    assert!(!out.contains("Re-binding"), "must not prompt: {out}");
+    let sent_err = log_err.lock().unwrap().clone();
+    assert!(
+        !sent_err.iter().any(|r| matches!(
+            r,
+            Request::SealPassword { .. } | Request::KeyringInfo { .. }
+        )),
+        "transient KeyringMetadata error must not fall back or seal: {sent_err:?}"
+    );
+
+    // 2. Transport failure on KeyringMetadata (peer closes connection without reply)
+    //    must abort without sending SealPassword.
+    let sb_eof = Sandbox::new("reseal-meta-eof");
+    let sock_eof = sock(&sb_eof);
+    let listener = UnixListener::bind(&sock_eof).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+    let seen_srv = std::sync::Arc::clone(&seen);
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let req: Request = serde_json::from_str(&line).unwrap();
+            seen_srv.lock().unwrap().push(req.clone());
+            if matches!(req, Request::HasSealedPassword { .. }) {
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    serde_json::to_string(&Response::HasPassword(true)).unwrap()
+                );
+            }
+            // Drop KeyringMetadata connection with no reply (transport failure).
+        }
+    });
+    let (code, out, err) = run_stdin(&mut sb_eof.cmd(&["reseal", "--user", "tester"]), "pw\n");
+    server.join().unwrap();
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(!out.contains("Re-binding"), "must not prompt: {out}");
+    assert!(err.contains("failed to inspect armed secret"), "{err}");
+    let sent_eof = seen.lock().unwrap().clone();
+    assert!(
+        !sent_eof
+            .iter()
+            .any(|r| matches!(r, Request::SealPassword { .. })),
+        "transport failure must never send SealPassword: {sent_eof:?}"
+    );
+
+    // 3. Exact legacy "bad request" / "no such request" on KeyringMetadata falls
+    //    back to KeyringInfo, preserving the armed kind when KeyringInfo succeeds
+    //    and refusing cleanly when KeyringInfo fails.
+    for legacy_err in ["bad request", "no such request"] {
+        let sb_leg = Sandbox::new(&format!("reseal-leg-{}", legacy_err.replace(' ', "-")));
+        let log_leg = serve(&sock(&sb_leg), move |req| match req {
+            Request::HasSealedPassword { .. } => Response::HasPassword(true),
+            Request::KeyringMetadata { .. } => Response::Error(legacy_err.into()),
+            Request::KeyringInfo { .. } => Response::KeyringInfo {
+                armed: true,
+                policy: None,
+                pcrs: Vec::new(),
+                drifted: None,
+                kind: Some(K::LoginPassword),
+            },
+            Request::SealPassword { .. } => Response::PasswordSealed,
+            _ => Response::Error("unexpected request".into()),
+        });
+        let (code, out, err) = run_stdin(&mut sb_leg.cmd(&["reseal", "--user", "tester"]), "pw\n");
+        assert_eq!(code, 0, "{legacy_err}: {out}\n{err}");
+        let sent = log_leg.lock().unwrap().clone();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    Request::HasSealedPassword { .. },
+                    Request::KeyringMetadata { .. },
+                    Request::KeyringInfo { .. },
+                    Request::SealPassword {
+                        kind: Some(K::LoginPassword),
+                        ..
+                    },
+                    ..
+                ]
+            ),
+            "{legacy_err}: {sent:?}"
+        );
+    }
+
+    let sb_leg_fail = Sandbox::new("reseal-leg-fail");
+    let log_leg_fail = serve(&sock(&sb_leg_fail), |req| match req {
+        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
+        Request::KeyringInfo { .. } => Response::Error("tpm busy".into()),
+        Request::SealPassword { .. } => Response::PasswordSealed,
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(
+        &mut sb_leg_fail.cmd(&["reseal", "--user", "tester"]),
+        "pw\n",
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains("tpm busy"), "{err}");
+    assert!(!out.contains("Re-binding"), "must not prompt: {out}");
+    assert!(
+        !log_leg_fail
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, Request::SealPassword { .. })),
+        "failed KeyringInfo fallback must never send SealPassword"
+    );
+
+    // 4. KeyringMetadata reporting armed=true, kind=None (an envelope irlumed
+    //    cannot read, which may hold a GNOME keyring token) must fail closed
+    //    BEFORE prompting and send zero KeyringInfo or SealPassword requests.
+    let sb_unreadable = Sandbox::new("reseal-meta-unreadable");
+    let log_unreadable = serve(&sock(&sb_unreadable), |req| match req {
+        Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => Response::KeyringInfo {
+            armed: true,
+            policy: None,
+            pcrs: Vec::new(),
+            drifted: None,
+            kind: None,
+        },
+        Request::SealPassword { .. } => Response::PasswordSealed,
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, err) = run_stdin(
+        &mut sb_unreadable.cmd(&["reseal", "--user", "tester"]),
+        "pw\n",
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("sealed secret irlumed cannot read")
+            && err.contains("Nothing was sealed")
+            && err.contains(
+                &sb_unreadable
+                    .path("keyring/tester.json")
+                    .display()
+                    .to_string()
+            ),
+        "{err}"
+    );
+    assert!(!out.contains("Re-binding"), "must not prompt: {out}");
+    let sent_unreadable = log_unreadable.lock().unwrap().clone();
+    assert!(
+        !sent_unreadable.iter().any(|r| matches!(
+            r,
+            Request::SealPassword { .. } | Request::KeyringInfo { .. }
+        )),
+        "unreadable KeyringMetadata must not fall back or seal: {sent_unreadable:?}"
+    );
+
+    // 5. Failed arm_kind_hint (oo7-daemon session reaching arm_kind_hint via
+    //    legacy KeyringInfo fallback when 1st KeyringInfo omits kind and
+    //    arm_kind_hint's KeyringInfo reports a GNOME token) must fail BEFORE
+    //    prompting.
+    if !is_root() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sb_oo7 = secret_service_sandbox("reseal-oo7-fail-before-prompt", "oo7-daemon");
+        sb_oo7.fake_tester_home_without_keyring();
+        let info_calls = AtomicUsize::new(0);
+        let log_oo7 = serve(&sock(&sb_oo7), move |req| match req {
+            Request::HasSealedPassword { .. } => Response::HasPassword(true),
+            Request::KeyringMetadata { .. } => Response::Error("bad request".into()),
+            Request::KeyringInfo { .. } => {
+                let n = info_calls.fetch_add(1, Ordering::SeqCst);
+                let kind = if n == 0 {
+                    None
+                } else {
+                    Some(K::GnomeKeyringToken)
+                };
+                Response::KeyringInfo {
+                    armed: true,
+                    policy: None,
+                    pcrs: Vec::new(),
+                    drifted: None,
+                    kind,
+                }
+            }
+            Request::SealPassword { .. } => Response::PasswordSealed,
+            _ => Response::Error("unexpected request".into()),
+        });
+        let mut cmd = support::isolated_user_command(
+            &sb_oo7.root,
+            BIN,
+            &["reseal", "--user", "tester"],
+            &["busctl", "getent"],
+            &sb_oo7.hidden,
+            &[],
+        );
+        cmd.env("IRLUME_SOCKET", sock(&sb_oo7))
+            .env("IRLUME_OS_RELEASE", sb_oo7.path("no-os-release"))
+            .env("IRLUME_KWALLET_INIT", sb_oo7.path("wallet-salt-helper"))
+            .env("IRLUME_PCRLOCK_JSON", sb_oo7.path("no-pcrlock.json"));
+        let (code, out, err) = run_stdin(with_session_bus(&mut cmd), "pw\n");
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(
+            !out.contains("Re-binding"),
+            "failed arm_kind_hint must abort before password prompt: {out}"
+        );
+        assert!(err.contains("GNOME keyring token"), "{err}");
+        assert!(
+            !log_oo7
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, Request::SealPassword { .. })),
+            "failed arm_kind_hint must never send SealPassword"
+        );
+    }
+}
+
+#[test]
+fn uninstall_refuses_on_nixos_with_declarative_instructions() {
+    let sb = Sandbox::new("uninstall-nixos");
+    std::fs::write(sb.path("os-release"), NIXOS_OS_RELEASE).unwrap();
+    let mut cmd = sb.cmd(&["uninstall", "--yes"]);
+    cmd.env("IRLUME_OS_RELEASE", sb.path("os-release"));
+    let (code, out, err) = run(&mut cmd);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("services.irlume.enable = false")
+            && err.contains("nixos-rebuild switch")
+            && err.contains("/var/lib/irlume")
+            && err.contains("Nothing was changed."),
+        "NixOS uninstall must print declarative teardown instructions: {err}"
     );
 }
 

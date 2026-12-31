@@ -11,11 +11,11 @@
 //! ONLY if `journalctl` reports permission denied.
 
 use super::super::*;
+use super::camera_diag_sheet::draw_sheet_scrollbar;
 use super::{render_sheet_frame, sheet_bounds};
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -29,8 +29,9 @@ pub(in crate::tui) enum LogLevel {
     Info,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::tui) enum LogLevelFilter {
+    #[default]
     All,
     Err,
     Warn,
@@ -142,70 +143,40 @@ fn append_pam_caller_identifiers(args: &mut Vec<String>) {
     }
 }
 
+fn push_unique(args: &mut Vec<String>, entry: String) {
+    if !args.contains(&entry) {
+        args.push(entry);
+    }
+}
+
 fn append_source_filters(args: &mut Vec<String>, source: LogSource) {
     match source {
         LogSource::Auth => {
-            args.extend(
-                [
-                    "_SYSTEMD_UNIT=irlumed.service",
-                    "_SYSTEMD_UNIT=irlume-reconcile.service",
-                    "_SYSTEMD_UNIT=irlume-retry-reset.service",
-                    "_SYSTEMD_UNIT=irlume-lightdm-prepare.service",
-                    "_SYSTEMD_UNIT=irlume-lightdm-refresh.service",
-                    "+",
-                    "UNIT=irlumed.service",
-                    "UNIT=irlumed.socket",
-                    "UNIT=irlume-reconcile.service",
-                    "UNIT=irlume-reconcile.timer",
-                    "UNIT=irlume-reconcile.path",
-                    "UNIT=irlume-retry-reset.service",
-                    "UNIT=irlume-lightdm-prepare.service",
-                    "UNIT=irlume-lightdm-refresh.service",
-                    "UNIT=irlume-lightdm-refresh.path",
-                    "UNIT=irlume-lightdm-refresh.timer",
-                    "+",
-                    "SYSLOG_IDENTIFIER=irlumed",
-                    "SYSLOG_IDENTIFIER=irlume",
-                    "SYSLOG_IDENTIFIER=pam_irlume",
-                    "SYSLOG_IDENTIFIER=pam_irlume_view",
-                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
-                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
-                    "SYSLOG_IDENTIFIER=irlume-password-verify",
-                    "SYSLOG_IDENTIFIER=irlume-fprintd",
-                    "SYSLOG_IDENTIFIER=gkr-pam",
-                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
-                    "SYSLOG_IDENTIFIER=pam_kwallet5",
-                    "SYSLOG_IDENTIFIER=pam_kwallet",
-                    "SYSLOG_IDENTIFIER=pam_oo7",
-                    "SYSLOG_IDENTIFIER=oo7-daemon",
-                ]
-                .into_iter()
-                .map(String::from),
-            );
+            for unit in crate::logs::RELEVANT_UNITS {
+                if unit.ends_with(".service") {
+                    args.push(format!("_SYSTEMD_UNIT={unit}"));
+                }
+            }
+            args.push("+".into());
+            for unit in crate::logs::RELEVANT_UNITS {
+                args.push(format!("UNIT={unit}"));
+            }
+            args.push("+".into());
+            for ident in crate::logs::CORE_IDENTIFIERS
+                .iter()
+                .chain(crate::logs::LOCAL_HELPER_IDENTIFIERS.iter())
+            {
+                push_unique(args, format!("SYSLOG_IDENTIFIER={ident}"));
+            }
             append_pam_caller_identifiers(args);
         }
         LogSource::Helpers => {
-            args.extend(
-                [
-                    "SYSLOG_IDENTIFIER=irlume-gkr-unlock",
-                    "SYSLOG_IDENTIFIER=irlume-kwallet-init",
-                    "SYSLOG_IDENTIFIER=irlume-password-verify",
-                    "SYSLOG_IDENTIFIER=irlume-fprintd",
-                    "SYSLOG_IDENTIFIER=pam_irlume",
-                    "SYSLOG_IDENTIFIER=pam_irlume_view",
-                    "SYSLOG_IDENTIFIER=gkr-pam",
-                    "SYSLOG_IDENTIFIER=pam_gnome_keyring",
-                    "SYSLOG_IDENTIFIER=pam_kwallet5",
-                    "SYSLOG_IDENTIFIER=pam_kwallet",
-                    "SYSLOG_IDENTIFIER=pam_oo7",
-                    "SYSLOG_IDENTIFIER=oo7-daemon",
-                ]
-                .into_iter()
-                .map(String::from),
-            );
+            for ident in crate::logs::LOCAL_HELPER_IDENTIFIERS {
+                push_unique(args, format!("SYSLOG_IDENTIFIER={ident}"));
+            }
             // Include PAM host callers (e.g. `gdm-password`, `lightdm`,
             // `sddm-helper`) so PAM-hosted helper/keyring hand-off failures are
-            // captured upstream and retained by `message_mentions_local_helper_handoff`.
+            // captured upstream and retained by `crate::logs::message_has_local_helper_token`.
             append_pam_caller_identifiers(args);
         }
     }
@@ -293,54 +264,14 @@ fn strip_bidi_controls(text: &str) -> String {
 
 /// Read one `\n`-terminated line from `reader`, retaining at most `max_bytes`
 /// and discarding any remaining bytes up to the next `\n` without allocating
-/// unbounded memory.
+/// unbounded memory. Delegates to [`crate::logs::read_bounded_text_line`].
+#[cfg(test)]
 pub(in crate::tui) fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
-    use std::io::Read as _;
-
     let mut buf = Vec::with_capacity(max_bytes.min(256));
-    let n = reader
-        .by_ref()
-        .take((max_bytes.saturating_add(1)) as u64)
-        .read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    let truncated = if buf.ends_with(b"\n") {
-        buf.pop();
-        if buf.ends_with(b"\r") {
-            buf.pop();
-        }
-        false
-    } else if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-        // Drain remaining bytes of this oversized line until `\n` or EOF.
-        loop {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                break;
-            }
-            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
-                reader.consume(nl + 1);
-                break;
-            }
-            let len = available.len();
-            reader.consume(len);
-        }
-        true
-    } else {
-        if buf.ends_with(b"\r") {
-            buf.pop();
-        }
-        false
-    };
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if truncated {
-        text.push_str("… (truncated)");
-    }
-    Ok(Some(text))
+    crate::logs::read_bounded_text_line(reader, &mut buf, max_bytes)
 }
 
 /// Biometric key names whose values must never be stored, rendered, or copied
@@ -667,157 +598,15 @@ pub(in crate::tui) fn redact_biometric_measurements(input: &str) -> String {
 pub(in crate::tui) struct LogEntry {
     pub text: String,
     pub level: LogLevel,
-}
-
-/// Known systemd unit names belonging to irlume services, sockets, and timers.
-fn is_irlume_systemd_unit(unit: &str) -> bool {
-    matches!(
-        unit,
-        "irlumed.service"
-            | "irlumed.socket"
-            | "irlume-reconcile.service"
-            | "irlume-reconcile.timer"
-            | "irlume-reconcile.path"
-            | "irlume-retry-reset.service"
-            | "irlume-lightdm-prepare.service"
-            | "irlume-lightdm-refresh.service"
-            | "irlume-lightdm-refresh.path"
-            | "irlume-lightdm-refresh.timer"
-    )
-}
-
-/// Known syslog identifiers belonging to irlume, its helpers, or keyring PAM
-/// modules that participate in face-authentication login flows.
-fn is_irlume_syslog_identifier(ident: &str) -> bool {
-    let lower = ident.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "irlumed"
-            | "irlume"
-            | "pam_irlume"
-            | "pam_irlume_view"
-            | "irlume-gkr-unlock"
-            | "irlume-kwallet-init"
-            | "irlume-password-verify"
-            | "irlume-fprintd"
-            | "irlume-reconcile"
-            | "irlume-retry-reset"
-            | "irlume-pam-view"
-            | "gkr-pam"
-            | "oo7-daemon"
-            | "pam_gnome_keyring"
-            | "pam_oo7"
-    ) || lower.starts_with("irlume-lightdm-")
-        || lower.starts_with("pam_kwallet")
+    /// Pre-lowercased copy of `text` so live filtering avoids per-line heap allocations.
+    text_lower: String,
+    /// Cached check for whether this entry's syslog identifier is a local helper.
+    is_local_helper: bool,
 }
 
 /// True when `ident` is a local PAM or keyring helper identifier (`R2-DIAG-BUG-023`).
 pub(in crate::tui) fn is_local_helper_identifier(ident: &str) -> bool {
-    let lower = ident.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "irlume-gkr-unlock"
-            | "irlume-kwallet-init"
-            | "irlume-password-verify"
-            | "irlume-fprintd"
-            | "pam_irlume"
-            | "pam_irlume_view"
-            | "gkr-pam"
-            | "pam_gnome_keyring"
-            | "pam_oo7"
-            | "oo7-daemon"
-    ) || lower.starts_with("pam_kwallet")
-}
-
-fn is_ident_word_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-/// Token-aware substring search: requires non-identifier boundaries before
-/// `token` (and after `token` for exact tokens, or allowing `-`/digits for
-/// helper/module prefixes) so `irlumed` never matches `irlumedemo` and
-/// `irlume-qa` never matches (`R2-VM-BACK-001`).
-fn contains_component_token(haystack: &str, token: &str, allow_suffix_segment: bool) -> bool {
-    let bytes = haystack.as_bytes();
-    for (idx, _) in haystack.match_indices(token) {
-        let before_ok = idx == 0 || !is_ident_word_char(bytes[idx - 1]);
-        if !before_ok {
-            continue;
-        }
-        let end = idx + token.len();
-        let after_ok = if end >= bytes.len() {
-            true
-        } else if allow_suffix_segment {
-            let next = bytes[end];
-            !next.is_ascii_alphabetic() && next != b'_'
-        } else {
-            !is_ident_word_char(bytes[end])
-        };
-        if after_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Tokens inside a journal `MESSAGE` that indicate an irlume / PAM / keyring
-/// authentication event without matching unrelated identifiers or usernames
-/// such as `irlumedemo` or `irlume-qa` (`R2-VM-BACK-001`).
-fn message_mentions_irlume_component(message: &str) -> bool {
-    const EXACT_TOKENS: [&str; 9] = [
-        "irlumed",
-        "pam_irlume",
-        "pam_irlume_view",
-        "irlume-reconcile",
-        "irlume-retry-reset",
-        "pam_gnome_keyring",
-        "gkr-pam",
-        "pam_oo7",
-        "oo7-daemon",
-    ];
-    const PREFIX_TOKENS: [&str; 6] = [
-        "irlume-lightdm",
-        "irlume-gkr",
-        "irlume-kwallet",
-        "irlume-password",
-        "irlume-fprintd",
-        "pam_kwallet",
-    ];
-    let lower = message.to_ascii_lowercase();
-    EXACT_TOKENS
-        .iter()
-        .any(|tok| contains_component_token(&lower, tok, false))
-        || PREFIX_TOKENS
-            .iter()
-            .any(|tok| contains_component_token(&lower, tok, true))
-}
-
-/// Tokens inside a journal `MESSAGE` emitted under a PAM caller's
-/// `SYSLOG_IDENTIFIER` (e.g. `gdm-password`, `lightdm`, `sddm-helper`) that
-/// indicate a PAM or keyring helper hand-off event (`LogSource::Helpers`).
-fn message_mentions_local_helper_handoff(message: &str) -> bool {
-    const HELPER_EXACT: [&str; 6] = [
-        "pam_irlume",
-        "pam_irlume_view",
-        "pam_gnome_keyring",
-        "gkr-pam",
-        "pam_oo7",
-        "oo7-daemon",
-    ];
-    const HELPER_PREFIX: [&str; 5] = [
-        "irlume-gkr",
-        "irlume-kwallet",
-        "irlume-password",
-        "irlume-fprintd",
-        "pam_kwallet",
-    ];
-    let lower = message.to_ascii_lowercase();
-    HELPER_EXACT
-        .iter()
-        .any(|tok| contains_component_token(&lower, tok, false))
-        || HELPER_PREFIX
-            .iter()
-            .any(|tok| contains_component_token(&lower, tok, true))
+    crate::logs::is_local_helper_identifier(ident)
 }
 
 /// True when a structured systemd journal record belongs in the selected log
@@ -830,18 +619,15 @@ pub(in crate::tui) fn is_relevant_journal_record_for(
     message: &str,
 ) -> bool {
     match source {
-        LogSource::Auth => {
-            if systemd_unit.is_some_and(is_irlume_systemd_unit)
-                || target_unit.is_some_and(is_irlume_systemd_unit)
-                || syslog_identifier.is_some_and(is_irlume_syslog_identifier)
-            {
-                return true;
-            }
-            message_mentions_irlume_component(message)
-        }
+        LogSource::Auth => crate::logs::is_relevant_journal_record(
+            target_unit,
+            systemd_unit,
+            syslog_identifier,
+            message,
+        ),
         LogSource::Helpers => {
             syslog_identifier.is_some_and(is_local_helper_identifier)
-                || message_mentions_local_helper_handoff(message)
+                || crate::logs::message_has_local_helper_token(message)
         }
     }
 }
@@ -874,19 +660,6 @@ pub(in crate::tui) fn level_from_journal_priority(
     }
 }
 
-fn json_field_text(val: &serde_json::Value) -> Option<String> {
-    if let Some(s) = val.as_str() {
-        return Some(s.to_owned());
-    }
-    let arr = val.as_array()?;
-    let mut bytes = Vec::with_capacity(arr.len());
-    for item in arr {
-        let b = u8::try_from(item.as_u64()?).ok()?;
-        bytes.push(b);
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 fn format_journal_utc_hms(us_str: &str) -> Option<String> {
     let us: u64 = us_str.trim().parse().ok()?;
     let secs = us / 1_000_000;
@@ -897,8 +670,7 @@ fn format_journal_utc_hms(us_str: &str) -> Option<String> {
     Some(format!("{h:02}:{m:02}:{s:02}Z"))
 }
 
-fn infer_level_from_text(clean: &str) -> LogLevel {
-    let lower = clean.to_ascii_lowercase();
+fn infer_level_from_lower(lower: &str) -> LogLevel {
     if lower.contains("error")
         || lower.contains(" err ")
         || lower.contains("[err]")
@@ -917,6 +689,16 @@ fn infer_level_from_text(clean: &str) -> LogLevel {
     } else {
         LogLevel::Info
     }
+}
+
+fn text_matches_local_helper(text: &str) -> bool {
+    let (head, body) = text.split_once(": ").map_or((text, text), |(h, b)| (h, b));
+    let ident = head
+        .split_whitespace()
+        .last()
+        .map(|tok| tok.split('[').next().unwrap_or(tok));
+    ident.is_some_and(is_local_helper_identifier)
+        || crate::logs::message_has_local_helper_token(body)
 }
 
 fn truncate_log_text(mut text: String) -> String {
@@ -1154,14 +936,25 @@ impl<'a> TruncJsonCursor<'a> {
 }
 
 impl LogEntry {
+    fn from_clean(text: String, explicit_level: Option<LogLevel>) -> Self {
+        let text_lower = text.to_ascii_lowercase();
+        let is_local_helper = text_matches_local_helper(&text);
+        let level = explicit_level.unwrap_or_else(|| infer_level_from_lower(&text_lower));
+        Self {
+            text,
+            level,
+            text_lower,
+            is_local_helper,
+        }
+    }
+
     /// Parse a plain-text log line, applying printable, BiDi, and biometric
     /// redaction and falling back to keyword-based level classification.
     pub(in crate::tui) fn parse(raw: &str) -> Self {
         let clean = truncate_log_text(redact_biometric_measurements(&strip_bidi_controls(
             &printable(raw),
         )));
-        let level = infer_level_from_text(&clean);
-        Self { text: clean, level }
+        Self::from_clean(clean, None)
     }
 
     /// Parse one `journalctl -o json` record, using systemd's real `PRIORITY`
@@ -1217,13 +1010,12 @@ impl LogEntry {
         if force_truncated && !clean.ends_with("… (truncated)") {
             clean.push_str("… (truncated)");
         }
-        let level = priority.unwrap_or_else(|| infer_level_from_text(&clean));
-        Some(Self { text: clean, level })
+        Some(Self::from_clean(clean, priority))
     }
 
     fn parse_journal_value_for(obj: &serde_json::Value, source: LogSource) -> Option<Self> {
         let map = obj.as_object()?;
-        let message = map.get("MESSAGE").and_then(json_field_text)?;
+        let message = crate::logs::json_message_field(map)?;
         let unit = map.get("_SYSTEMD_UNIT").and_then(|v| v.as_str());
         let target_unit = map.get("UNIT").and_then(|v| v.as_str());
         let ident = map.get("SYSLOG_IDENTIFIER").and_then(|v| v.as_str());
@@ -1422,6 +1214,31 @@ pub(in crate::tui) enum LogStreamMsg {
     Ended,
 }
 
+#[derive(Default)]
+struct FilteredCache {
+    entries_gen: u64,
+    entries_len: usize,
+    source: LogSource,
+    level_filter: LogLevelFilter,
+    query_raw: String,
+    query_lower: String,
+    indices: Vec<usize>,
+    valid: bool,
+}
+
+fn entry_matches_parts(
+    entry: &LogEntry,
+    source: LogSource,
+    level_filter: LogLevelFilter,
+    query_lower: &str,
+) -> bool {
+    if source == LogSource::Helpers && !entry.is_local_helper {
+        return false;
+    }
+    level_filter.matches(entry.level)
+        && (query_lower.is_empty() || entry.text_lower.contains(query_lower))
+}
+
 pub(in crate::tui) struct LogsDrawer {
     pub entries: VecDeque<LogEntry>,
     pub source: LogSource,
@@ -1449,6 +1266,8 @@ pub(in crate::tui) struct LogsDrawer {
     live_backed: bool,
     #[cfg(test)]
     test_spawner: Option<Box<dyn FnMut(LogSource) -> mpsc::Receiver<LogStreamMsg>>>,
+    entries_gen: u64,
+    filter_cache: RefCell<FilteredCache>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<mpsc::Receiver<LogStreamMsg>>,
@@ -1496,6 +1315,8 @@ impl LogsDrawer {
             live_backed: true,
             #[cfg(test)]
             test_spawner: None,
+            entries_gen: 0,
+            filter_cache: RefCell::new(FilteredCache::default()),
             stop,
             child: child_slot,
             rx: Some(rx),
@@ -1523,6 +1344,8 @@ impl LogsDrawer {
             next_seq: 1,
             live_backed: true,
             test_spawner: None,
+            entries_gen: 0,
+            filter_cache: RefCell::new(FilteredCache::default()),
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             rx: Some(rx),
@@ -1573,6 +1396,8 @@ impl LogsDrawer {
             next_seq,
             live_backed: false,
             test_spawner: None,
+            entries_gen: 1,
+            filter_cache: RefCell::new(FilteredCache::default()),
             stop: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             rx: None,
@@ -1602,9 +1427,11 @@ impl LogsDrawer {
         self.stop_and_reap();
         self.source = next;
         self.feedback = None;
+        self.filter_cache.get_mut().valid = false;
         if should_restart {
             self.entries.clear();
             self.entry_seqs.clear();
+            self.entries_gen = self.entries_gen.wrapping_add(1);
             self.selected = 0;
             self.scroll = 0;
             self.following = true;
@@ -1637,63 +1464,135 @@ impl LogsDrawer {
         }
     }
 
-    fn entry_matches_filter(&self, entry: &LogEntry) -> bool {
-        if self.source == LogSource::Helpers {
-            let (head, body) = entry
-                .text
-                .split_once(": ")
-                .map_or((entry.text.as_str(), entry.text.as_str()), |(h, b)| (h, b));
-            let ident = head
-                .split_whitespace()
-                .last()
-                .map(|tok| tok.split('[').next().unwrap_or(tok));
-            if !ident.is_some_and(is_local_helper_identifier)
-                && !message_mentions_local_helper_handoff(body)
-            {
-                return false;
+    fn ensure_filtered_cache(&self) {
+        let mut cache_guard = self.filter_cache.borrow_mut();
+        let cache = &mut *cache_guard;
+        let query_changed = !cache.valid || cache.query_raw != self.filter_query;
+        if cache.valid
+            && cache.entries_gen == self.entries_gen
+            && cache.entries_len == self.entries.len()
+            && cache.source == self.source
+            && cache.level_filter == self.level_filter
+            && !query_changed
+        {
+            return;
+        }
+        if query_changed {
+            cache.query_raw.clone_from(&self.filter_query);
+            cache.query_lower = self.filter_query.trim().to_ascii_lowercase();
+        }
+        let query_lower = cache.query_lower.as_str();
+        let indices = &mut cache.indices;
+        indices.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry_matches_parts(entry, self.source, self.level_filter, query_lower) {
+                indices.push(idx);
             }
         }
-        let q = self.filter_query.trim().to_ascii_lowercase();
-        self.level_filter.matches(entry.level)
-            && (q.is_empty() || entry.text.to_ascii_lowercase().contains(&q))
+        cache.entries_gen = self.entries_gen;
+        cache.entries_len = self.entries.len();
+        cache.source = self.source;
+        cache.level_filter = self.level_filter;
+        cache.valid = true;
+    }
+
+    fn with_filtered_indices<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        self.ensure_filtered_cache();
+        let cache = self.filter_cache.borrow();
+        f(&cache.indices)
+    }
+
+    pub(in crate::tui) fn filtered_len(&self) -> usize {
+        self.with_filtered_indices(|indices| indices.len())
     }
 
     /// Unique monotonic sequence ID of the currently selected filtered entry,
     /// or `None` when no entry is selected. Used to invalidate copy feedback
     /// whenever the selected record changes (`R2-TUI-BUG-011`).
     pub(in crate::tui) fn selected_entry_seq(&self) -> Option<u64> {
-        let indices = self.filtered_indices();
-        let &idx = indices.get(self.selected)?;
+        let idx = self.with_filtered_indices(|indices| indices.get(self.selected).copied())?;
         self.entry_seqs.get(idx).copied()
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn push_entry(&mut self, entry: LogEntry) {
-        let prev_seq = self.selected_entry_seq();
-        let evicted_matched = if self.entries.len() >= MAX_LOG_LINES {
-            self.entry_seqs.pop_front();
-            self.entries
-                .pop_front()
-                .is_some_and(|old| self.entry_matches_filter(&old))
-        } else {
-            false
-        };
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.entries.push_back(entry);
-        self.entry_seqs.push_back(seq);
+        self.push_entries_batch(std::iter::once(entry));
+    }
+
+    fn push_entries_batch(&mut self, batch: impl IntoIterator<Item = LogEntry>) {
+        self.ensure_filtered_cache();
+        let prev_seq = self
+            .filter_cache
+            .get_mut()
+            .indices
+            .get(self.selected)
+            .and_then(|&idx| self.entry_seqs.get(idx).copied());
+
+        let source = self.source;
+        let level_filter = self.level_filter;
+        let mut pushed = 0usize;
+        let mut evicted = 0usize;
+        let mut evicted_matched = 0usize;
+
+        {
+            let cache = self.filter_cache.get_mut();
+            let query_lower = cache.query_lower.as_str();
+            for entry in batch {
+                pushed += 1;
+                if self.entries.len() >= MAX_LOG_LINES {
+                    evicted += 1;
+                    self.entry_seqs.pop_front();
+                    if self.entries.pop_front().is_some_and(|old| {
+                        entry_matches_parts(&old, source, level_filter, query_lower)
+                    }) {
+                        evicted_matched += 1;
+                    }
+                }
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                let new_idx = self.entries.len();
+                if evicted == 0 && entry_matches_parts(&entry, source, level_filter, query_lower) {
+                    cache.indices.push(new_idx);
+                }
+                self.entries.push_back(entry);
+                self.entry_seqs.push_back(seq);
+            }
+            if pushed == 0 {
+                return;
+            }
+            self.entries_gen = self.entries_gen.wrapping_add(1);
+            if evicted > 0 {
+                cache.indices.clear();
+                for (idx, entry) in self.entries.iter().enumerate() {
+                    if entry_matches_parts(entry, source, level_filter, query_lower) {
+                        cache.indices.push(idx);
+                    }
+                }
+            }
+            cache.entries_gen = self.entries_gen;
+            cache.entries_len = self.entries.len();
+            cache.valid = true;
+        }
+
         if self.following {
-            let count = self.filtered_indices().len();
+            let count = self.filter_cache.get_mut().indices.len();
             let h = self.list_height.get().max(1);
             self.selected = count.saturating_sub(1);
             self.scroll = count.saturating_sub(h);
-        } else if evicted_matched {
+        } else if evicted_matched > 0 {
             // Preserve the user's paused selection and scroll position on the
             // same retained entry across ring-buffer evictions.
-            self.selected = self.selected.saturating_sub(1);
-            self.scroll = self.scroll.saturating_sub(1);
+            self.selected = self.selected.saturating_sub(evicted_matched);
+            self.scroll = self.scroll.saturating_sub(evicted_matched);
             self.clamp_view();
         }
-        if self.selected_entry_seq() != prev_seq {
+        let next_seq = self
+            .filter_cache
+            .get_mut()
+            .indices
+            .get(self.selected)
+            .and_then(|&idx| self.entry_seqs.get(idx).copied());
+        if next_seq != prev_seq {
             self.feedback = None;
         }
     }
@@ -1704,11 +1603,12 @@ impl LogsDrawer {
         };
         let mut changed = false;
         let mut keep_rx = true;
+        let mut batch = Vec::new();
         // Drain a bounded batch per tick so a noisy journal cannot stall frames.
         for _ in 0..128 {
             match rx.try_recv() {
                 Ok(LogStreamMsg::Line(entry)) => {
-                    self.push_entry(entry);
+                    batch.push(entry);
                     changed = true;
                 }
                 Ok(LogStreamMsg::PermissionDenied(msg)) => {
@@ -1740,24 +1640,22 @@ impl LogsDrawer {
                 }
             }
         }
+        if !batch.is_empty() {
+            self.push_entries_batch(batch);
+        }
         if keep_rx {
             self.rx = Some(rx);
         }
         changed
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn filtered_indices(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.entry_matches_filter(e))
-            .map(|(idx, _)| idx)
-            .collect()
+        self.with_filtered_indices(<[usize]>::to_vec)
     }
 
     pub(in crate::tui) fn selected_line(&self) -> Option<&str> {
-        let indices = self.filtered_indices();
-        let &idx = indices.get(self.selected)?;
+        let idx = self.with_filtered_indices(|indices| indices.get(self.selected).copied())?;
         self.entries.get(idx).map(|e| e.text.as_str())
     }
 
@@ -1784,7 +1682,7 @@ impl LogsDrawer {
     }
 
     pub(in crate::tui) fn clamp_view(&mut self) {
-        let len = self.filtered_indices().len();
+        let len = self.filtered_len();
         let h = self.list_height.get().max(1);
         if len == 0 {
             self.selected = 0;
@@ -1820,16 +1718,14 @@ impl LogsDrawer {
     /// present in the filtered view.
     pub(in crate::tui) fn apply_filter_change(&mut self, mutate: impl FnOnce(&mut Self)) {
         let prev_entry = (!self.following)
-            .then(|| self.filtered_indices().get(self.selected).copied())
+            .then(|| self.with_filtered_indices(|indices| indices.get(self.selected).copied()))
             .flatten();
         mutate(self);
         if !self.following {
             if let Some(entry_idx) = prev_entry {
-                if let Some(pos) = self
-                    .filtered_indices()
-                    .iter()
-                    .position(|&idx| idx == entry_idx)
-                {
+                if let Some(pos) = self.with_filtered_indices(|indices| {
+                    indices.iter().position(|&idx| idx == entry_idx)
+                }) {
                     self.selected = pos;
                 }
             }
@@ -1842,7 +1738,7 @@ impl LogsDrawer {
     }
 
     pub(in crate::tui) fn move_selection(&mut self, delta: isize) {
-        let len = self.filtered_indices().len();
+        let len = self.filtered_len();
         if len == 0 {
             return;
         }
@@ -1866,7 +1762,7 @@ impl LogsDrawer {
         let prev_selected = self.selected;
         let prev_following = self.following;
         let prev_seq = self.selected_entry_seq();
-        let len = self.filtered_indices().len();
+        let len = self.filtered_len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
         self.scroll = self.sync_scroll_for_height(len, h);
@@ -1900,7 +1796,7 @@ impl LogsDrawer {
         let prev_seq = self.selected_entry_seq();
         self.following = !self.following;
         if self.following {
-            let len = self.filtered_indices().len();
+            let len = self.filtered_len();
             let h = self.list_height.get().max(1);
             self.selected = len.saturating_sub(1);
             self.scroll = len.saturating_sub(h);
@@ -2061,13 +1957,14 @@ pub(in crate::tui) fn collect_initial_drawer_history<R: std::io::BufRead>(
     let mut newest_cursor = None;
     let mut scanned = 0usize;
     let mut stopped_early = false;
+    let mut buf = Vec::with_capacity(512);
 
     while !stop.load(Ordering::Relaxed) {
         if matches_rev.len() >= max_matches || scanned >= max_scanned {
             stopped_early = true;
             break;
         }
-        match read_bounded_line(reader, MAX_RAW_JSON_BYTES) {
+        match crate::logs::read_bounded_text_line(reader, &mut buf, MAX_RAW_JSON_BYTES) {
             Ok(None) | Err(_) => break,
             Ok(Some(line)) => {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -2165,8 +2062,10 @@ fn spawn_stderr_monitor(
         .name("tui-logs-stderr".into())
         .spawn(move || {
             let mut reader = BufReader::new(err_pipe);
+            let mut buf = Vec::with_capacity(256);
             while !stop_err.load(Ordering::Relaxed) {
-                match read_bounded_line(&mut reader, MAX_LOG_LINE_BYTES) {
+                match crate::logs::read_bounded_text_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES)
+                {
                     Ok(None) | Err(_) => break,
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
@@ -2346,8 +2245,9 @@ fn run_journalctl_worker(
 
     if let Some(out_pipe) = stdout {
         let mut reader = BufReader::new(out_pipe);
+        let mut buf = Vec::with_capacity(512);
         while !stop.load(Ordering::Relaxed) {
-            match read_bounded_line(&mut reader, MAX_RAW_JSON_BYTES) {
+            match crate::logs::read_bounded_text_line(&mut reader, &mut buf, MAX_RAW_JSON_BYTES) {
                 Ok(None) | Err(_) => break,
                 Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -2523,7 +2423,7 @@ impl App {
             KeyCode::End => {
                 if let Some(d) = self.logs_drawer.as_mut() {
                     d.following = true;
-                    let len = d.filtered_indices().len();
+                    let len = d.filtered_len();
                     let h = d.list_height.get().max(1);
                     d.selected = len.saturating_sub(1);
                     d.scroll = len.saturating_sub(h);
@@ -2813,7 +2713,9 @@ impl App {
         }
 
         // Log lines viewport.
-        let filtered = drawer.filtered_indices();
+        drawer.ensure_filtered_cache();
+        let filtered_cache = drawer.filter_cache.borrow();
+        let filtered = filtered_cache.indices.as_slice();
         let list_h = usize::from(list_area.height).max(1);
         drawer.list_height.set(list_h);
         if filtered.is_empty() {
@@ -2857,7 +2759,7 @@ impl App {
                 };
                 let line = Line::from(vec![
                     Span::styled(tag, Style::new().fg(col)),
-                    Span::raw(entry.text.clone()),
+                    Span::raw(entry.text.as_str()),
                 ]);
                 let styled = if is_sel {
                     clip_line(line, text_w).style(list_selection_style())
@@ -2870,41 +2772,15 @@ impl App {
                 self.hit(row_rect, Click::LogsRow(row_idx));
             }
             if show_bar {
-                let track = Rect::new(
-                    list_area.right().saturating_sub(1),
-                    list_area.y,
-                    1,
-                    list_area.height,
+                draw_sheet_scrollbar(
+                    self,
+                    f,
+                    list_area,
+                    u16::try_from(offset).unwrap_or(u16::MAX),
+                    u16::try_from(max_off).unwrap_or(u16::MAX),
+                    ScrollbarKind::LogsDrawer,
+                    |target| Click::ScrollLogsDrawer(usize::from(target)),
                 );
-                let mut sb = ScrollbarState::new(max_off.saturating_add(1)).position(offset);
-                let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None)
-                    .track_symbol(Some("│"))
-                    .thumb_symbol("█")
-                    .thumb_style(Style::new().fg(theme.accent))
-                    .track_style(theme.muted_style());
-                f.render_stateful_widget(bar, track, &mut sb);
-                self.register_drag(
-                    track,
-                    DragTarget::ModalScrollbar {
-                        kind: ScrollbarKind::LogsDrawer,
-                        track,
-                        max: max_off,
-                    },
-                );
-                let h = track.height;
-                for r in 0..h {
-                    let target = if h <= 1 {
-                        0
-                    } else {
-                        (usize::from(r) * max_off) / usize::from(h - 1)
-                    };
-                    self.hit(
-                        Rect::new(track.x, track.y.saturating_add(r), 1, 1),
-                        Click::ScrollLogsDrawer(target),
-                    );
-                }
             }
         }
 

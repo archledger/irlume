@@ -719,7 +719,6 @@ impl App {
                 }
             }
             Source::Health => {
-                self.daemon_absent_confirmed = false;
                 if self.health.take().is_some() {
                     self.freshness.cycle_mut(Worker::PamPlan).invalidate();
                 }
@@ -802,6 +801,9 @@ impl App {
 
     pub(super) fn invalidate_source(&mut self, source: Source) {
         self.freshness.observation_mut(source).invalidate();
+        if matches!(source, Source::Health) {
+            self.daemon_absent_confirmed = false;
+        }
         self.clear_source(source);
     }
 
@@ -1282,6 +1284,7 @@ impl App {
         } else {
             crate::commands::DaemonReach::Starting
         };
+        self.daemon_absent_confirmed = false;
         let camera_epoch = if snapshot.cameras.state
             == irlume_common::live_camera::CameraInventoryState::Current
         {

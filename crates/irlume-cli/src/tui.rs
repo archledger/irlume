@@ -2628,7 +2628,9 @@ impl App {
             || !self.camera_groups.is_empty()
             || self.enroll.is_some()
             || self.enrollment_result.is_some();
-        if has_face_maintenance && !self.visible.contains(&SC_PROFILES) {
+        if (has_face_maintenance || (self.screen == SC_PROFILES && !self.profiles_loaded))
+            && !self.visible.contains(&SC_PROFILES)
+        {
             let insert_at = self
                 .visible
                 .iter()
@@ -2660,7 +2662,10 @@ impl App {
                 .unwrap_or(self.visible.len());
             self.visible.insert(insert_at, SC_KEYRING);
         }
-        if self.advanced && has_recovery_maintenance && !self.visible.contains(&SC_RECOVERY) {
+        if self.advanced
+            && (has_recovery_maintenance || (self.screen == SC_RECOVERY && self.recovery.is_none()))
+            && !self.visible.contains(&SC_RECOVERY)
+        {
             let insert_at = self
                 .visible
                 .iter()

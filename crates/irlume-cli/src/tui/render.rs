@@ -768,6 +768,9 @@ impl App {
                 | Request::RecoveryForget { user, .. } => {
                     Some(format!("Account: {}", printable(user)))
                 }
+                Request::BackendProfileMutation { mutation, .. } => {
+                    Some(format!("Account: {}", printable(mutation.user())))
+                }
                 _ => Some("Target: This computer".into()),
             },
             ConfirmAct::Sus(sus) => match sus {

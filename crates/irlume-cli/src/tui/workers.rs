@@ -244,6 +244,7 @@ impl App {
                 match result {
                     Ok(light) => self.apply_light(light),
                     Err(()) => {
+                        self.daemon_absent_confirmed = false;
                         for source in [
                             Source::Health,
                             Source::Preferences,
@@ -1029,6 +1030,7 @@ impl App {
                 if result == Ok(true) {
                     self.daemon_up = true;
                     self.daemon_reach = crate::commands::DaemonReach::Running;
+                    self.daemon_absent_confirmed = false;
                     self.reconnect_deadline = None;
                     self.reconnect_next_probe = None;
                     self.log('✓', "reconnected to irlumed");

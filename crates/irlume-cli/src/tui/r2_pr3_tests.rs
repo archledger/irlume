@@ -558,10 +558,12 @@ fn r2_tui_bug_011_to_018_low_polish_and_braille_free_linux_console() {
     let _ = draw_text_at(&app, 80, 24);
     app.more_actions_desc_max.set(5);
     let desc_rect = app.more_actions_desc_rect.get();
-    if desc_rect.width > 0 && desc_rect.height > 0 {
-        app.on_scroll(desc_rect.x, desc_rect.y, Rect::new(0, 0, 80, 24), 1);
-        assert!(app.more_actions_desc_scroll.get() > 0);
-    }
+    assert!(
+        desc_rect.width > 0 && desc_rect.height > 0,
+        "More Actions description rect must be non-empty at 80x24: {desc_rect:?}"
+    );
+    app.on_scroll(desc_rect.x, desc_rect.y, Rect::new(0, 0, 80, 24), 1);
+    assert!(app.more_actions_desc_scroll.get() > 0);
     app.more_actions = None;
 
     // BUG-018 & VM-VIS-004: TERM=linux emits zero Braille glyphs in viewfinder and
@@ -2306,4 +2308,237 @@ fn r2_pr1759_logs_drawer_post_filter_history_helper_handoffs_and_ended_toggle() 
         "new source entries must replace stale records: {:?}",
         live.entries
     );
+}
+
+#[test]
+fn r2_pr1759_round2_cameraless_refresh_poll_absent_mutation_scope_and_logs_phases() {
+    use sheets::logs_drawer::{
+        classify_phase1_outcome, collect_initial_drawer_history, journalctl_drawer_follow_args_for,
+        LogEntry, LogSource, LogStreamMsg, LogsDrawer, Phase1Outcome, INITIAL_HISTORY_MATCHES,
+        INITIAL_HISTORY_SCAN_CAP,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let _sock = dead_socket();
+
+    // #1: Keep camera-less Faces visible during post-action / `r` reload before Profiles settles.
+    let mut faces = live_test_app();
+    faces.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    faces.reported_caps = faces.caps;
+    faces.profiles = vec![profile("Alice", &["s1"])];
+    faces.profiles_loaded = true;
+    faces.recompute_visible();
+    faces.screen = SC_PROFILES;
+    faces.invalidate_source(Source::Profiles);
+    assert!(!faces.profiles_loaded && faces.profiles.is_empty());
+    faces.recompute_visible();
+    assert_eq!(
+        faces.screen, SC_PROFILES,
+        "camera-less Faces must stay open while profiles reload"
+    );
+    assert!(faces.visible.contains(&SC_PROFILES));
+    // Once reload confirms zero profiles, camera-less Faces leaves cleanly.
+    faces.profiles_loaded = true;
+    faces.recompute_visible();
+    assert_eq!(faces.screen, SC_WELCOME);
+
+    // #2: Keep camera-less Recovery visible during `r` reload before Light restores self.recovery.
+    let mut rec = live_test_app();
+    rec.advanced = true;
+    rec.caps = irlume_camera::Caps {
+        ir_pair: false,
+        rgb: false,
+    };
+    rec.reported_caps = rec.caps;
+    rec.profiles.clear();
+    rec.profiles_loaded = true;
+    rec.recovery = Some(RecoveryInfo {
+        encrypted: true,
+        key_present: true,
+        recovery_set: true,
+        tpm_present: true,
+    });
+    rec.recompute_visible();
+    rec.screen = SC_RECOVERY;
+    rec.invalidate_source(Source::Recovery);
+    assert!(rec.recovery.is_none());
+    rec.recompute_visible();
+    assert_eq!(
+        rec.screen, SC_RECOVERY,
+        "camera-less Recovery must stay open while recovery state reloads"
+    );
+    assert!(rec.visible.contains(&SC_RECOVERY));
+    // Once reload confirms no encrypted/recovery state, camera-less Recovery leaves cleanly.
+    rec.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: false,
+        tpm_present: true,
+    });
+    rec.recompute_visible();
+    assert_eq!(rec.screen, SC_WELCOME);
+
+    // #3: Full `poll()` (which runs `apply_light` AND `expire_observations`) must preserve
+    // confirmed Ping daemon absence so stopped daemon + absent drop-in shows `Debug Logs (OFF)`
+    // and allows `t` to offer Turn on.
+    let mut stopped = live_test_app();
+    stopped.advanced = true;
+    stopped.screen = SC_REPAIR;
+    stopped.probes_landed = true;
+    stopped.probes.debug_tracing = DebugTracingState::Inactive;
+    let (ltx, lrx) = mpsc::channel();
+    stopped.light_load = Some(lrx);
+    assert!(stopped.freshness.cycle_mut(Worker::Light).begin());
+    let _ = ltx.send(LightState {
+        capture_blocked: None,
+        observed_at: [None; 4],
+        daemon_up: false,
+        reach: crate::commands::DaemonReach::Down,
+        ping_proves_absent: true,
+        health: None,
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    stopped.poll();
+    assert!(
+        stopped.daemon_absent_confirmed,
+        "expire_observations during poll() must not wipe fresh ping_proves_absent"
+    );
+    assert_eq!(
+        stopped.daemon_debug_observation(),
+        crate::logs::DaemonDebugObservation::NotRunning
+    );
+    let stopped_ui = draw_text_at(&stopped, 140, 40);
+    assert!(
+        stopped_ui.contains("Debug Logs (OFF)"),
+        "stopped daemon with absent drop-in must render Debug Logs (OFF):\n{stopped_ui}"
+    );
+    stopped.on_key(KeyCode::Char('t'));
+    assert!(
+        matches!(
+            stopped.confirm,
+            Some((_, "Turn on", ConfirmAct::Sus(Suspend::LogsDebug(true))))
+        ),
+        "t shortcut must open Turn on confirmation when daemon is confirmed stopped: {:?}",
+        stopped.confirm.as_ref().map(|(_, v, _)| *v)
+    );
+    // Contrast: Ping timeout (`ping_proves_absent == false`) through full poll() stays Unobserved.
+    stopped.confirm = None;
+    let (ttx, trx) = mpsc::channel();
+    stopped.light_load = Some(trx);
+    assert!(stopped.freshness.cycle_mut(Worker::Light).begin());
+    let _ = ttx.send(LightState {
+        capture_blocked: None,
+        observed_at: [None; 4],
+        daemon_up: false,
+        reach: crate::commands::DaemonReach::Down,
+        ping_proves_absent: false,
+        health: None,
+        preferences: None,
+        keyring_armed: None,
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+    });
+    stopped.poll();
+    assert_eq!(
+        stopped.daemon_debug_observation(),
+        crate::logs::DaemonDebugObservation::Unobserved
+    );
+
+    // #5: `Request::BackendProfileMutation` renders `Account: <user>` instead of `Target: This computer`.
+    let scope_act = ConfirmAct::Daemon(Request::BackendProfileMutation {
+        generation: [0xAB; 16],
+        mutation: irlume_common::BackendProfileMutation::DeleteProfile {
+            user: "alice".into(),
+            profile: "Main".into(),
+        },
+    });
+    assert_eq!(
+        stopped.confirm_target_scope_line(&scope_act).as_deref(),
+        Some("Account: alice"),
+        "generation-bound profile mutation must display its account target"
+    );
+
+    // #6: Phase 1 captures cursor even from non-matching records; completely empty journal omits `-n 0`.
+    let unrelated_only = r#"{"__CURSOR":"s=nonmatch-top","__REALTIME_TIMESTAMP":"1767096200000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"sudo","MESSAGE":"pam_unix(sudo:session): session opened"}"#;
+    let stop_flag = AtomicBool::new(false);
+    let mut nonmatch_reader = std::io::Cursor::new(format!("{unrelated_only}\n").into_bytes());
+    let nonmatch_hist = collect_initial_drawer_history(
+        &mut nonmatch_reader,
+        LogSource::Auth,
+        &stop_flag,
+        INITIAL_HISTORY_MATCHES,
+        INITIAL_HISTORY_SCAN_CAP,
+    );
+    assert!(nonmatch_hist.entries_chrono.is_empty());
+    assert_eq!(
+        nonmatch_hist.newest_cursor.as_deref(),
+        Some("s=nonmatch-top")
+    );
+    let cursor_follow =
+        journalctl_drawer_follow_args_for(LogSource::Auth, nonmatch_hist.newest_cursor.as_deref());
+    assert!(cursor_follow
+        .iter()
+        .any(|a| a == "--after-cursor=s=nonmatch-top"));
+    let empty_follow = journalctl_drawer_follow_args_for(LogSource::Auth, None);
+    assert!(
+        empty_follow.iter().any(|a| a == "-b")
+            && empty_follow.iter().any(|a| a == "-f")
+            && !empty_follow.iter().any(|a| a == "-n"),
+        "empty-journal Phase 2 follow must use -b -f without -n 0 to avoid dropping inter-phase entries: {empty_follow:?}"
+    );
+
+    // #7: Benign stderr warning on exit 0 continues into Phase 2, fatal exit avoids duplicates,
+    // and LogsDrawer::poll keeps streaming=true on Error until Ended arrives.
+    assert_eq!(
+        classify_phase1_outcome(false, false, Some(true), true),
+        Phase1Outcome::Continue
+    );
+    assert_eq!(
+        classify_phase1_outcome(false, false, Some(false), true),
+        Phase1Outcome::AbortAlreadyReported
+    );
+    assert_eq!(
+        classify_phase1_outcome(false, false, Some(false), false),
+        Phase1Outcome::AbortWithExitStatus
+    );
+    assert_eq!(
+        classify_phase1_outcome(true, false, Some(true), false),
+        Phase1Outcome::AbortAlreadyReported
+    );
+    assert_eq!(
+        classify_phase1_outcome(false, true, Some(false), false),
+        Phase1Outcome::Continue
+    );
+    let (etx, erx) = mpsc::channel();
+    let mut warn_drawer = LogsDrawer::from_receiver(erx);
+    etx.send(LogStreamMsg::Error("benign journalctl stderr notice".into()))
+        .unwrap();
+    etx.send(LogStreamMsg::Line(LogEntry::parse(
+        "12:00:01 irlumed[1]: still streaming after stderr notice",
+    )))
+    .unwrap();
+    warn_drawer.poll();
+    assert!(
+        warn_drawer.streaming,
+        "non-fatal stderr notice without Ended must keep streaming=true"
+    );
+    assert_eq!(warn_drawer.entries.len(), 1);
+    etx.send(LogStreamMsg::Ended).unwrap();
+    warn_drawer.poll();
+    assert!(!warn_drawer.streaming);
+
+    drain_loads(&mut faces);
+    wait_live_done(&mut faces);
+    drain_loads(&mut rec);
+    wait_live_done(&mut rec);
+    drain_loads(&mut stopped);
+    wait_live_done(&mut stopped);
 }

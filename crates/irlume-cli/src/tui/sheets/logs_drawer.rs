@@ -237,7 +237,10 @@ pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<Strin
 
 /// Source-aware `journalctl` arguments for Phase 2 live follow streaming after
 /// the initial bounded reverse history scan, handing off cleanly via
-/// `--after-cursor=` when a cursor was observed.
+/// `--after-cursor=` when Phase 1 observed any journal entry (even a
+/// non-matching entry) or following from `-b` without `-n 0` when Phase 1 saw
+/// an empty matching boot journal so entries logged between phases are never
+/// dropped.
 pub(in crate::tui) fn journalctl_drawer_follow_args_for(
     source: LogSource,
     after_cursor: Option<&str>,
@@ -247,8 +250,6 @@ pub(in crate::tui) fn journalctl_drawer_follow_args_for(
         Some(cursor) => args.push(format!("--after-cursor={cursor}")),
         None => {
             args.push("-b".into());
-            args.push("-n".into());
-            args.push("0".into());
         }
     }
     args.extend(
@@ -1717,8 +1718,10 @@ impl LogsDrawer {
                     changed = true;
                 }
                 Ok(LogStreamMsg::Error(msg)) => {
+                    // Keep `streaming = true` until `Ended` / `Disconnected` so
+                    // benign stderr warnings emitted during a live stream never
+                    // mark the drawer stopped prematurely.
                     self.stream_error = Some(msg);
-                    self.streaming = false;
                     changed = true;
                 }
                 Ok(LogStreamMsg::Ended) => {
@@ -2193,6 +2196,41 @@ fn reap_child_slot(
     c.wait().ok()
 }
 
+/// Decision after Phase 1 (`journalctl -b -r`) finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Phase1Outcome {
+    /// Deliver collected history and proceed to Phase 2 live follow.
+    Continue,
+    /// Abort without emitting a duplicate status error (already reported via
+    /// hard permission denial or stderr).
+    AbortAlreadyReported,
+    /// Abort and emit a generic non-zero exit status error.
+    AbortWithExitStatus,
+}
+
+/// Classify whether Phase 1 should continue into Phase 2 or abort: only hard
+/// permission denial or a non-zero exit (when not intentionally terminated
+/// early after hitting the history cap) aborts. A benign stderr warning paired
+/// with exit status `0` still delivers collected history and starts Phase 2.
+pub(in crate::tui) fn classify_phase1_outcome(
+    hard_perm_denied: bool,
+    stopped_early: bool,
+    exit_success: Option<bool>,
+    saw_init_err_msg: bool,
+) -> Phase1Outcome {
+    if hard_perm_denied {
+        return Phase1Outcome::AbortAlreadyReported;
+    }
+    if !stopped_early && exit_success == Some(false) {
+        return if saw_init_err_msg {
+            Phase1Outcome::AbortAlreadyReported
+        } else {
+            Phase1Outcome::AbortWithExitStatus
+        };
+    }
+    Phase1Outcome::Continue
+}
+
 fn run_journalctl_worker(
     source: LogSource,
     stop: Arc<AtomicBool>,
@@ -2206,7 +2244,7 @@ fn run_journalctl_worker(
 
     let saw_perm_hint = Arc::new(AtomicBool::new(false));
     let saw_hard_perm_denied = Arc::new(AtomicBool::new(false));
-    let saw_err_msg = Arc::new(AtomicBool::new(false));
+    let saw_init_err_msg = Arc::new(AtomicBool::new(false));
 
     // Phase 1: bounded reverse backlog scan so the 200-entry history limit is
     // applied *after* relevance filtering rather than letting 200 unrelated
@@ -2224,7 +2262,7 @@ fn run_journalctl_worker(
         &tx,
         &saw_perm_hint,
         &saw_hard_perm_denied,
-        &saw_err_msg,
+        &saw_init_err_msg,
     );
     let history = if let Some(out_pipe) = init_stdout {
         let mut reader = BufReader::new(out_pipe);
@@ -2253,19 +2291,25 @@ fn run_journalctl_worker(
         let _ = tx.try_send(LogStreamMsg::Ended);
         return;
     }
-    if saw_hard_perm_denied.load(Ordering::Relaxed) || saw_err_msg.load(Ordering::Relaxed) {
-        let _ = tx.try_send(LogStreamMsg::Ended);
-        return;
-    }
-    if !history.stopped_early {
-        if let Some(status) = init_status {
-            if !status.success() {
+    match classify_phase1_outcome(
+        saw_hard_perm_denied.load(Ordering::Relaxed),
+        history.stopped_early,
+        init_status.map(|s| s.success()),
+        saw_init_err_msg.load(Ordering::Relaxed),
+    ) {
+        Phase1Outcome::Continue => {}
+        Phase1Outcome::AbortAlreadyReported => {
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
+        }
+        Phase1Outcome::AbortWithExitStatus => {
+            if let Some(status) = init_status {
                 let _ = tx.try_send(LogStreamMsg::Error(format!(
                     "journalctl exited with status {status}."
                 )));
-                let _ = tx.try_send(LogStreamMsg::Ended);
-                return;
             }
+            let _ = tx.try_send(LogStreamMsg::Ended);
+            return;
         }
     }
     for entry in history.entries_chrono {
@@ -2283,6 +2327,7 @@ fn run_journalctl_worker(
     }
 
     // Phase 2: live follow from the newest cursor seen in Phase 1 (zero gap/overlap).
+    let saw_follow_err_msg = Arc::new(AtomicBool::new(false));
     let follow_args = journalctl_drawer_follow_args_for(source, history.newest_cursor.as_deref());
     let Some((stdout, stderr)) = spawn_journalctl_phase(&follow_args, &stop, &child_slot, &tx)
     else {
@@ -2295,7 +2340,7 @@ fn run_journalctl_worker(
         &tx,
         &saw_perm_hint,
         &saw_hard_perm_denied,
-        &saw_err_msg,
+        &saw_follow_err_msg,
     );
 
     if let Some(out_pipe) = stdout {
@@ -2332,7 +2377,7 @@ fn run_journalctl_worker(
         if let Some(status) = exit_status {
             if !status.success()
                 && !saw_hard_perm_denied.load(Ordering::Relaxed)
-                && !saw_err_msg.load(Ordering::Relaxed)
+                && !saw_follow_err_msg.load(Ordering::Relaxed)
             {
                 let _ = tx.try_send(LogStreamMsg::Error(format!(
                     "journalctl exited with status {status}."

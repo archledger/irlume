@@ -728,6 +728,103 @@ fn r2_vm_vis_001_002_005_006_and_back_001_live_vm_fixes() {
         ),
         "Helpers view must show irlume-gkr-unlock records"
     );
+    // Unified CLI/TUI journal filter parity: every allowlisted unit and
+    // identifier in `crate::logs` must be represented in journalctl_drawer_args_for
+    // so CLI `logs` and TUI `LogsDrawer` cannot drift apart again.
+    let helper_args =
+        sheets::logs_drawer::journalctl_drawer_args_for(sheets::logs_drawer::LogSource::Helpers);
+    for unit in crate::logs::RELEVANT_UNITS {
+        let unit_arg = format!("UNIT={unit}");
+        assert!(
+            auth_args.contains(&unit_arg),
+            "Auth journalctl args missing {unit_arg}"
+        );
+        if unit.ends_with(".service") {
+            let sys_arg = format!("_SYSTEMD_UNIT={unit}");
+            assert!(
+                auth_args.contains(&sys_arg),
+                "Auth journalctl args missing {sys_arg}"
+            );
+        }
+    }
+    for ident in crate::logs::LOCAL_HELPER_IDENTIFIERS {
+        let ident_arg = format!("SYSLOG_IDENTIFIER={ident}");
+        assert!(
+            auth_args.contains(&ident_arg),
+            "Auth journalctl args missing {ident_arg}"
+        );
+        assert!(
+            helper_args.contains(&ident_arg),
+            "Helpers journalctl args missing {ident_arg}"
+        );
+    }
+    for ident in crate::logs::CORE_IDENTIFIERS {
+        let ident_arg = format!("SYSLOG_IDENTIFIER={ident}");
+        assert!(
+            auth_args.contains(&ident_arg),
+            "Auth journalctl args missing {ident_arg}"
+        );
+    }
+    for (unit, ident, msg) in [
+        (None, Some("pam_kwallet6"), "unlocked kdewallet"),
+        (
+            Some("oo7-daemon.service"),
+            Some("systemd"),
+            "Started oo7 Secret Service",
+        ),
+        (None, Some("irlume-fprintd"), "fingerprint match"),
+    ] {
+        assert!(
+            sheets::logs_drawer::is_relevant_journal_record_for(
+                sheets::logs_drawer::LogSource::Auth,
+                unit,
+                unit,
+                ident,
+                msg,
+            ),
+            "TUI Auth must retain unit={unit:?} ident={ident:?}"
+        );
+        assert!(
+            crate::logs::is_relevant_journal_record(unit, unit, ident, msg),
+            "CLI logs must retain unit={unit:?} ident={ident:?}"
+        );
+    }
+    assert!(
+        sheets::logs_drawer::is_relevant_journal_record_for(
+            sheets::logs_drawer::LogSource::Helpers,
+            None,
+            None,
+            Some("pam_kwallet6"),
+            "unlocked kdewallet",
+        ) && sheets::logs_drawer::is_relevant_journal_record_for(
+            sheets::logs_drawer::LogSource::Helpers,
+            None,
+            None,
+            Some("irlume-fprintd"),
+            "fingerprint match",
+        )
+    );
+    for fake in ["irlume-qa", "irlume-qa-check"] {
+        assert!(
+            !sheets::logs_drawer::is_relevant_journal_record_for(
+                sheets::logs_drawer::LogSource::Auth,
+                None,
+                None,
+                Some(fake),
+                "unrelated synthetic harness line",
+            ),
+            "TUI must reject synthetic {fake}"
+        );
+        assert!(
+            !crate::logs::is_relevant_journal_record(
+                None,
+                None,
+                Some(fake),
+                "unrelated synthetic harness line",
+            ),
+            "CLI must reject synthetic {fake}"
+        );
+    }
 
     // R2-VM-VIS-005: 80x24 Session History never clips ↑/PgUp hint.
     let mut hist = test_app();
@@ -2725,4 +2822,105 @@ fn r2_pr1759_round3_pam_read_states_hotplug_identity_and_unavailable_profiles_re
     wait_live_done(&mut swap_live);
     drain_loads(&mut swap_list);
     wait_live_done(&mut swap_list);
+}
+
+#[test]
+fn logs_drawer_batched_poll_cached_filter_eviction_and_shared_scrollbar() {
+    use sheets::logs_drawer::{
+        LogEntry, LogLevelFilter, LogSource, LogStreamMsg, LogsDrawer, MAX_LOG_LINES,
+    };
+
+    let _sock = dead_socket();
+    let (tx, rx) = mpsc::channel();
+    let mut drawer = LogsDrawer::from_receiver(rx);
+    drawer.list_height.set(10);
+
+    // Push a batch of mixed entries through poll() and verify case-insensitive
+    // filtering, level filtering, and Follow selection sync.
+    for i in 0..80 {
+        let line = if i % 4 == 0 {
+            format!("12:00:00Z irlume-fprintd[10]: WARN TokenMatch-{i}")
+        } else {
+            format!("12:00:00Z irlumed[20]: INFO routine-{i}")
+        };
+        tx.send(LogStreamMsg::Line(LogEntry::parse(&line))).unwrap();
+    }
+    assert!(drawer.poll());
+    assert_eq!(drawer.entries.len(), 80);
+    assert_eq!(drawer.filtered_len(), 80);
+    assert_eq!(drawer.selected, 79);
+
+    drawer.apply_filter_change(|d| d.filter_query = "TOKENMATCH".into());
+    assert_eq!(drawer.filtered_len(), 20);
+    assert_eq!(drawer.selected, 19);
+    assert!(drawer
+        .selected_line()
+        .is_some_and(|l| l.contains("TokenMatch-76")));
+
+    // Pause on a retained entry, attach copy feedback, and push enough lines
+    // via batched poll() to trigger ring-buffer evictions without evicting it.
+    drawer.following = false;
+    drawer.selected = 15; // TokenMatch-60
+    let pinned_seq = drawer.selected_entry_seq().expect("pinned seq");
+    let pinned_text = drawer.selected_line().unwrap().to_owned();
+    drawer.feedback = Some(("Clipboard request sent (log line)".into(), false));
+
+    // Fill past MAX_LOG_LINES (80 + 440 = 520 -> 20 evicted, 5 of them TokenMatch).
+    for batch_idx in 0..4 {
+        for j in 0..110 {
+            let n = 80 + batch_idx * 110 + j;
+            let line = if n % 4 == 0 {
+                format!("12:01:00Z irlume-fprintd[10]: WARN TokenMatch-{n}")
+            } else {
+                format!("12:01:00Z irlumed[20]: INFO routine-{n}")
+            };
+            tx.send(LogStreamMsg::Line(LogEntry::parse(&line))).unwrap();
+        }
+        assert!(drawer.poll());
+    }
+    assert_eq!(drawer.entries.len(), MAX_LOG_LINES);
+    assert_eq!(
+        drawer.selected_entry_seq(),
+        Some(pinned_seq),
+        "paused selection must stay pinned on the same entry across batched evictions"
+    );
+    assert_eq!(drawer.selected_line(), Some(pinned_text.as_str()));
+    assert!(
+        drawer.feedback.is_some(),
+        "copy feedback must persist while pinned entry stays selected"
+    );
+
+    // Filter + level + source cache invalidation stays accurate.
+    drawer.set_level_filter(LogLevelFilter::Err);
+    assert_eq!(drawer.filtered_len(), 0);
+    drawer.set_level_filter(LogLevelFilter::Warn);
+    assert_eq!(drawer.filtered_len(), 125);
+    drawer.source = LogSource::Helpers;
+    assert_eq!(drawer.filtered_len(), 125);
+    drawer.apply_filter_change(|d| d.filter_query.clear());
+    assert_eq!(drawer.filtered_len(), 125);
+
+    // Shared draw_sheet_scrollbar renders and registers LogsDrawer drag + click hits.
+    let mut app = live_test_app();
+    app.logs_drawer = Some(drawer);
+    let rendered = draw_text_at(&app, 100, 26);
+    assert!(rendered.contains("Authentication Logs"), "{rendered}");
+    assert!(
+        app.drag_regions.borrow().iter().any(|(_, target)| matches!(
+            target,
+            DragTarget::ModalScrollbar {
+                kind: ScrollbarKind::LogsDrawer,
+                ..
+            }
+        )),
+        "LogsDrawer must register shared scrollbar drag region"
+    );
+    assert!(
+        app.click_targets
+            .borrow()
+            .iter()
+            .any(|(_, click)| matches!(click, Click::ScrollLogsDrawer(_))),
+        "LogsDrawer must register shared scrollbar click targets"
+    );
+    app.close_logs_drawer();
 }

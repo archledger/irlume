@@ -3829,33 +3829,11 @@ fn open_trusted_source_ort(
     components: &[&str],
     expected_uid: u32,
 ) -> Result<std::fs::File, String> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
     let (leaf, dirs) = components
         .split_last()
         .ok_or_else(|| "empty ONNX Runtime path".to_string())?;
-    let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| format!("{} contains a NUL byte", root.display()))?;
-    // SAFETY: `root_c` is a valid NUL-terminated path opened read-only as an
-    // `O_PATH | O_DIRECTORY` anchor descriptor.
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(format!(
-            "cannot open {}: {}",
-            root.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `root_fd` is a freshly opened non-negative file descriptor.
-    let mut cur = unsafe { std::fs::File::from_raw_fd(root_fd) };
-    let mut shown = root.to_path_buf();
     let check_trust = |meta: &std::fs::Metadata, path: &std::path::Path| -> Result<(), String> {
         if meta.uid() != expected_uid {
             return Err(format!(
@@ -3873,67 +3851,45 @@ fn open_trusted_source_ort(
         }
         Ok(())
     };
-    let root_meta = cur
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", shown.display()))?;
-    if !root_meta.is_dir() {
-        return Err(format!("{} is not a directory", shown.display()));
-    }
-    check_trust(&root_meta, &shown)?;
+    let shown = std::cell::RefCell::new(root.to_path_buf());
+    let parent_dir = crate::fs_walk::open_dir_nofollow_from(
+        root,
+        dirs,
+        crate::fs_walk::LeafMode::Path,
+        crate::fs_walk::MissingDir::Fail,
+        |seg, err| match seg {
+            None => format!("cannot open {}: {err}", root.display()),
+            Some(seg) => {
+                let mut p = shown.borrow().clone();
+                p.push(seg);
+                format!(
+                    "refusing to dlopen {}: cannot open directory {} without following symlinks: {err}",
+                    SOURCE_ORT_PATH,
+                    p.display()
+                )
+            }
+        },
+        |step, meta| {
+            if let Some(seg) = step.segment {
+                shown.borrow_mut().push(seg);
+            }
+            let cur = shown.borrow();
+            if !meta.is_dir() {
+                return Err(format!("{} is not a directory", cur.display()));
+            }
+            check_trust(meta, &cur)
+        },
+    )?;
 
-    for &comp in dirs {
-        shown.push(comp);
-        let c_comp = std::ffi::CString::new(comp)
-            .map_err(|_| format!("{} contains a NUL byte", shown.display()))?;
-        // SAFETY: `cur` is a live directory fd and `c_comp` is a NUL-terminated
-        // single path component opened with `O_NOFOLLOW | O_DIRECTORY`.
-        let next_fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                c_comp.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!(
-                "refusing to dlopen {}: cannot open directory {} without following symlinks: {err}",
-                SOURCE_ORT_PATH,
-                shown.display()
-            ));
-        }
-        // SAFETY: `next_fd` is a freshly opened non-negative file descriptor.
-        cur = unsafe { std::fs::File::from_raw_fd(next_fd) };
-        let meta = cur
-            .metadata()
-            .map_err(|e| format!("stat {}: {e}", shown.display()))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is not a directory", shown.display()));
-        }
-        check_trust(&meta, &shown)?;
-    }
-
+    let mut shown = shown.into_inner();
     shown.push(leaf);
-    let c_leaf = std::ffi::CString::new(*leaf)
-        .map_err(|_| format!("{} contains a NUL byte", shown.display()))?;
-    // SAFETY: `cur` is the verified parent directory fd and `c_leaf` is a
-    // NUL-terminated filename opened with `O_NOFOLLOW`.
-    let file_fd = unsafe {
-        libc::openat(
-            cur.as_raw_fd(),
-            c_leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if file_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!(
-            "refusing to dlopen {}: cannot open regular file without following symlinks: {err}",
-            shown.display()
-        ));
-    }
-    // SAFETY: `file_fd` is a freshly opened non-negative file descriptor.
-    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+    let file = crate::fs_walk::open_child_file_nofollow(&parent_dir, std::ffi::OsStr::new(leaf))
+        .map_err(|err| {
+            format!(
+                "refusing to dlopen {}: cannot open regular file without following symlinks: {err}",
+                shown.display()
+            )
+        })?;
     let meta = file
         .metadata()
         .map_err(|e| format!("stat {}: {e}", shown.display()))?;

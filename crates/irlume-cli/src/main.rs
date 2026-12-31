@@ -32,6 +32,7 @@ mod doctor_report;
 mod endorsement_check;
 mod enroll_cmd;
 mod fingerprint;
+mod fs_walk;
 mod gkr_session;
 mod keyring_cmd;
 mod logintx;

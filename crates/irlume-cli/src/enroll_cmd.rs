@@ -1102,13 +1102,12 @@ pub(crate) fn subcommand_after_valued<'a>(args: &'a [String], valued: &[&str]) -
     subcommand_index_after_valued(args, valued).map(|(sub, _)| sub)
 }
 
-/// The scanner's index form: forget-model reads a POSITIONAL after the
-/// subcommand, so it needs where the subcommand landed, not just what it is.
-pub(crate) fn subcommand_index_after_valued<'a>(
+fn first_bare_after_valued<'a>(
     args: &'a [String],
+    start: usize,
     valued: &[&str],
 ) -> Option<(&'a str, usize)> {
-    let mut i = 1;
+    let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
         if !a.starts_with('-') {
@@ -1120,6 +1119,15 @@ pub(crate) fn subcommand_index_after_valued<'a>(
         i += 1;
     }
     None
+}
+
+/// The scanner's index form: forget-model reads a POSITIONAL after the
+/// subcommand, so it needs where the subcommand landed, not just what it is.
+pub(crate) fn subcommand_index_after_valued<'a>(
+    args: &'a [String],
+    valued: &[&str],
+) -> Option<(&'a str, usize)> {
+    first_bare_after_valued(args, 1, valued)
 }
 
 /// The `profiles` subcommand, wherever it sits among the flags.
@@ -1147,15 +1155,14 @@ pub(crate) fn fingerprint_sub(args: &[String]) -> Option<&str> {
     subcommand_after_valued(args, &["--user"])
 }
 
-/// The first bare token after the subcommand (forget-model's model name): the
-/// one positional in the profiles family, which used to be read at a fixed
-/// index that a leading flag displaces.
+/// The first bare token after the subcommand (forget-model's model name),
+/// skipping `--flag value` pairs from [`PROFILES_VALUED`] just like
+/// [`subcommand_index_after_valued`] so `forget-model --user alice shipped`
+/// parses `"shipped"` rather than `"alice"` and `forget-model --user alice`
+/// reports a missing model.
 pub(crate) fn positional_after_subcommand(args: &[String]) -> Option<&str> {
     let (_, sub_at) = subcommand_index_after_valued(args, &PROFILES_VALUED)?;
-    args[sub_at + 1..]
-        .iter()
-        .map(String::as_str)
-        .find(|a| !a.starts_with('-'))
+    first_bare_after_valued(args, sub_at + 1, &PROFILES_VALUED).map(|(pos, _)| pos)
 }
 
 /// `irlume profiles [list|add-scan|rename|delete|eyes-open] ...`: manage the up-
@@ -2545,5 +2552,57 @@ mod tests {
                 "must reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn positional_after_subcommand_skips_valued_flags_for_forget_model() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            positional_after_subcommand(&s(&[
+                "profiles",
+                "forget-model",
+                "--user",
+                "alice",
+                "shipped",
+            ])),
+            Some("shipped")
+        );
+        assert_eq!(
+            positional_after_subcommand(&s(&["profiles", "forget-model", "--user", "alice"])),
+            None
+        );
+        assert_eq!(
+            positional_after_subcommand(&s(&[
+                "profiles",
+                "--user",
+                "alice",
+                "forget-model",
+                "shipped",
+            ])),
+            Some("shipped")
+        );
+        assert_eq!(
+            positional_after_subcommand(&s(&[
+                "profiles",
+                "forget-model",
+                "--user=alice",
+                "shipped",
+            ])),
+            Some("shipped")
+        );
+        assert_eq!(
+            positional_after_subcommand(&s(&["profiles", "forget-model", "--user=alice"])),
+            None
+        );
+        assert_eq!(
+            positional_after_subcommand(&s(&[
+                "profiles",
+                "forget-model",
+                "shipped",
+                "--user",
+                "alice",
+            ])),
+            Some("shipped")
+        );
     }
 }

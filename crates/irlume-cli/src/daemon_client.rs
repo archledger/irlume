@@ -210,7 +210,13 @@ pub(crate) fn daemon_request_observed_io(
             }
             Response::Error(message)
                 if message == "bad request"
-                    && matches!(req, Request::CameraDiagnosticsWithOptions(_)) =>
+                    && matches!(
+                        req,
+                        Request::CameraDiagnosticsWithOptions(opts)
+                            if opts.concurrent
+                                || opts.rgb_format.is_some()
+                                || opts.compare_formats
+                    ) =>
             {
                 Response::Error(
                     "running irlumed does not support --concurrent / --rgb-format / --compare-formats yet; restart or upgrade irlumed"

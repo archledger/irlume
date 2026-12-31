@@ -4070,7 +4070,7 @@ impl App {
                 .as_ref()
                 .map_or(0, |s| usize::from(s.scroll)),
             ScrollbarKind::LogsDrawer => self.logs_drawer.as_ref().map_or(0, |d| {
-                d.sync_scroll_for_height(d.filtered_indices().len(), d.list_height.get())
+                d.sync_scroll_for_height(d.filtered_len(), d.list_height.get())
             }),
             ScrollbarKind::CommandPalette => self.palette_scroll.get(),
         }
@@ -4533,7 +4533,7 @@ impl App {
             }
             ScrollbarKind::LogsDrawer => {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
-                    let len = drawer.filtered_indices().len();
+                    let len = drawer.filtered_len();
                     let h = drawer.list_height.get().max(1);
                     let prev_scroll = drawer.scroll;
                     let prev_following = drawer.following;

@@ -25,8 +25,6 @@ use std::process::{Command, ExitCode};
 
 const DROPIN_DIR: &str = "/etc/systemd/system/irlumed.service.d";
 const DROPIN: &str = "/etc/systemd/system/irlumed.service.d/50-irlume-debug.conf";
-#[cfg(test)]
-pub(crate) const PATTERN: &str = "irlume|pam_kwallet|pam_gnome_keyring|gkr-pam|pam_oo7|oo7-daemon";
 
 /// Whether the debug-logging drop-in is in place, `None` when this user
 /// cannot tell (its directory is not readable, as under a restrictive umask
@@ -450,23 +448,84 @@ fn build_follow_live_argv(after_cursor: Option<&str>) -> Vec<String> {
     argv
 }
 
-fn is_relevant_unit(unit: &str) -> bool {
-    let u = unit.trim();
-    u.eq_ignore_ascii_case("irlumed.service")
-        || u.eq_ignore_ascii_case("irlumed.socket")
-        || u.eq_ignore_ascii_case("oo7-daemon.service")
-        || (u.len() > 7 && u.as_bytes()[..7].eq_ignore_ascii_case(b"irlume-"))
+/// Systemd units whose journal records are always relevant to irlume
+/// authentication and keyring flows, regardless of message wording.
+pub(crate) const RELEVANT_UNITS: &[&str] = &[
+    "irlumed.service",
+    "irlumed.socket",
+    "irlume-reconcile.service",
+    "irlume-reconcile.timer",
+    "irlume-reconcile.path",
+    "irlume-retry-reset.service",
+    "irlume-lightdm-prepare.service",
+    "irlume-lightdm-refresh.service",
+    "irlume-lightdm-refresh.path",
+    "irlume-lightdm-refresh.timer",
+    "oo7-daemon.service",
+];
+
+/// Syslog identifiers for local PAM, fingerprint, and keyring helpers
+/// (shared by CLI `logs`, TUI `LogsDrawer` Auth view, and TUI Helpers view).
+pub(crate) const LOCAL_HELPER_IDENTIFIERS: &[&str] = &[
+    "irlume-gkr-unlock",
+    "irlume-kwallet-init",
+    "irlume-password-verify",
+    "irlume-fprintd",
+    "pam_irlume",
+    "pam_irlume_view",
+    "gkr-pam",
+    "pam_gnome_keyring",
+    "pam_kwallet",
+    "pam_kwallet5",
+    "pam_kwallet6",
+    "pam_oo7",
+    "oo7-daemon",
+];
+
+/// Additional core irlume service and CLI syslog identifiers included in the
+/// general auth log view alongside [`LOCAL_HELPER_IDENTIFIERS`].
+pub(crate) const CORE_IDENTIFIERS: &[&str] = &[
+    "irlumed",
+    "irlume",
+    "irlume-reconcile",
+    "irlume-retry-reset",
+    "irlume-pam-view",
+    "irlume-lightdm-prepare",
+    "irlume-lightdm-refresh",
+    "irlume-lightdm-prestart",
+];
+
+fn is_pam_kwallet_token(token: &str) -> bool {
+    const PREFIX: &[u8] = b"pam_kwallet";
+    let bytes = token.as_bytes();
+    bytes.len() >= PREFIX.len()
+        && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && bytes[PREFIX.len()..].iter().all(u8::is_ascii_digit)
 }
 
-fn is_relevant_identifier(identifier: &str) -> bool {
+pub(crate) fn is_relevant_unit(unit: &str) -> bool {
+    let u = unit.trim();
+    RELEVANT_UNITS
+        .iter()
+        .any(|known| u.eq_ignore_ascii_case(known))
+}
+
+/// True when `identifier` belongs to a local PAM, fingerprint, or keyring
+/// helper that participates in face-authentication login flows.
+pub(crate) fn is_local_helper_identifier(identifier: &str) -> bool {
     let id = identifier.trim();
-    id.eq_ignore_ascii_case("irlumed")
-        || id.eq_ignore_ascii_case("irlume")
-        || id.eq_ignore_ascii_case("pam_irlume")
-        || id.eq_ignore_ascii_case("pam_irlume_view")
-        || id.eq_ignore_ascii_case("gkr-pam")
-        || id.eq_ignore_ascii_case("oo7-daemon")
-        || (id.len() > 7 && id.as_bytes()[..7].eq_ignore_ascii_case(b"irlume-"))
+    LOCAL_HELPER_IDENTIFIERS
+        .iter()
+        .any(|known| id.eq_ignore_ascii_case(known))
+        || is_pam_kwallet_token(id)
+}
+
+pub(crate) fn is_relevant_identifier(identifier: &str) -> bool {
+    let id = identifier.trim();
+    is_local_helper_identifier(id)
+        || CORE_IDENTIFIERS
+            .iter()
+            .any(|known| id.eq_ignore_ascii_case(known))
 }
 
 const MESSAGE_RELEVANT_TOKENS: &[&str] = &[
@@ -483,12 +542,16 @@ const MESSAGE_RELEVANT_TOKENS: &[&str] = &[
     "irlume-gkr-unlock",
     "irlume-kwallet-init",
     "irlume-password-verify",
+    "irlume-fprintd",
     "irlume-reconcile",
+    "irlume-retry-reset",
+    "irlume-pam-view",
+    "irlume-lightdm-prepare",
     "irlume-lightdm-refresh",
     "irlume-lightdm-prestart",
 ];
 
-fn message_has_relevant_token(message: &str) -> bool {
+pub(crate) fn message_has_relevant_token(message: &str) -> bool {
     // Token-boundary scan over `[A-Za-z0-9_-]` so exact PAM/keyring/helper
     // names match inside `pam_irlume(sddm:auth)`, `/usr/lib/security/pam_irlume.so`,
     // or `gkr-pam: ...`, while unrelated words such as `irlumedemo` or ordinary
@@ -501,7 +564,43 @@ fn message_has_relevant_token(message: &str) -> bool {
         if MESSAGE_RELEVANT_TOKENS
             .iter()
             .any(|want| token.eq_ignore_ascii_case(want))
+            || is_pam_kwallet_token(token)
         {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `message` carries a PAM or local keyring/fingerprint helper token
+/// (for example `gkr-pam`, `pam_irlume`, `pam_kwallet6`, or `irlume-gkr-unlock`
+/// logged under a PAM caller's `SYSLOG_IDENTIFIER` such as `gdm-password` or
+/// `lightdm`). Shares the same token-boundary discipline as
+/// [`message_has_relevant_token`].
+pub(crate) fn message_has_local_helper_token(message: &str) -> bool {
+    const HELPER_PREFIXES: &[&str] = &[
+        "irlume-gkr",
+        "irlume-kwallet",
+        "irlume-password",
+        "irlume-fprintd",
+    ];
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    for token in message.split(|c: char| !is_token_char(c)) {
+        if token.is_empty() {
+            continue;
+        }
+        if is_local_helper_identifier(token) {
+            return true;
+        }
+        let bytes = token.as_bytes();
+        if HELPER_PREFIXES.iter().any(|prefix| {
+            let pb = prefix.as_bytes();
+            bytes.len() >= pb.len()
+                && bytes[..pb.len()].eq_ignore_ascii_case(pb)
+                && bytes
+                    .get(pb.len())
+                    .is_none_or(|&next| !next.is_ascii_alphabetic() && next != b'_')
+        }) {
             return true;
         }
     }
@@ -534,7 +633,11 @@ fn json_string_field<'a>(
     obj.get(key).and_then(serde_json::Value::as_str)
 }
 
-fn json_message_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+/// Decode a `journalctl --output=json` `MESSAGE` field, handling both UTF-8
+/// strings and byte-integer arrays emitted for non-UTF-8 or control bytes.
+pub(crate) fn json_message_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
     match obj.get("MESSAGE")? {
         serde_json::Value::String(s) => Some(s.clone()),
         // journalctl encodes messages containing non-UTF-8 or control bytes as
@@ -687,7 +790,7 @@ pub(crate) fn format_relevant_journal_json_line(line: &str) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum BoundedLine {
+pub(crate) enum BoundedLine {
     Eof,
     Line,
     Oversized,
@@ -701,13 +804,16 @@ enum StreamStop {
     ReadError,
 }
 
-/// Read one `\n`-terminated record into `buf` without ever exceeding `max_bytes`.
-/// Oversized lines are drained to the next `\n` (or EOF) and reported as
+/// Read one `\n`-terminated record into `buf` without ever retaining more than
+/// `max_bytes`. When `retain_prefix` is true, up to `max_bytes` of an oversized
+/// line are retained in `buf`; otherwise `buf` is cleared on overflow. In both
+/// cases, remaining bytes are drained to the next `\n` (or EOF) and reported as
 /// [`BoundedLine::Oversized`] so subsequent records continue streaming.
-fn read_bounded_line<R: std::io::BufRead>(
+fn read_bounded_line_with_prefix<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
+    retain_prefix: bool,
 ) -> std::io::Result<BoundedLine> {
     buf.clear();
     let mut oversized = false;
@@ -718,6 +824,9 @@ fn read_bounded_line<R: std::io::BufRead>(
             Err(e) => return Err(e),
         };
         if chunk.is_empty() {
+            if !oversized && buf.ends_with(b"\r") {
+                buf.pop();
+            }
             return Ok(if oversized {
                 BoundedLine::Oversized
             } else if buf.is_empty() {
@@ -728,11 +837,19 @@ fn read_bounded_line<R: std::io::BufRead>(
         }
         if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
             if !oversized {
-                if buf.len().saturating_add(pos) <= max_bytes {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if pos <= remaining {
                     buf.extend_from_slice(&chunk[..pos]);
+                    if buf.ends_with(b"\r") {
+                        buf.pop();
+                    }
                 } else {
                     oversized = true;
-                    buf.clear();
+                    if retain_prefix {
+                        buf.extend_from_slice(&chunk[..remaining]);
+                    } else {
+                        buf.clear();
+                    }
                 }
             }
             reader.consume(pos + 1);
@@ -744,14 +861,49 @@ fn read_bounded_line<R: std::io::BufRead>(
         }
         let chunk_len = chunk.len();
         if !oversized {
-            if buf.len().saturating_add(chunk_len) <= max_bytes {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if chunk_len <= remaining {
                 buf.extend_from_slice(chunk);
             } else {
                 oversized = true;
-                buf.clear();
+                if retain_prefix {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                } else {
+                    buf.clear();
+                }
             }
         }
         reader.consume(chunk_len);
+    }
+}
+
+/// Read one `\n`-terminated record into `buf` without ever exceeding `max_bytes`.
+/// Oversized lines are drained to the next `\n` (or EOF) and reported as
+/// [`BoundedLine::Oversized`] so subsequent records continue streaming.
+pub(crate) fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    read_bounded_line_with_prefix(reader, buf, max_bytes, false)
+}
+
+/// Read one `\n`-terminated UTF-8-lossy line using a reusable scratch buffer,
+/// capping retained bytes at `max_bytes` and appending `… (truncated)` when the
+/// source line exceeds `max_bytes`.
+pub(crate) fn read_bounded_text_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    match read_bounded_line_with_prefix(reader, buf, max_bytes, true)? {
+        BoundedLine::Eof => Ok(None),
+        BoundedLine::Line => Ok(Some(String::from_utf8_lossy(buf).into_owned())),
+        BoundedLine::Oversized => {
+            let mut text = String::from_utf8_lossy(buf).into_owned();
+            text.push_str("… (truncated)");
+            Ok(Some(text))
+        }
     }
 }
 
@@ -1381,22 +1533,58 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Every keyring provider's own journal lines match the filter:
-    /// pam_gnome_keyring logs as `gkr-pam`, and oo7 has its PAM module and
-    /// daemon.
+    /// Every keyring provider's own journal lines match the unified filter:
+    /// pam_gnome_keyring logs as `gkr-pam`, Plasma 6 uses `pam_kwallet6`, and
+    /// oo7 has `pam_oo7` plus `oo7-daemon.service`.
     #[test]
     fn the_filter_matches_every_keyring_provider() {
-        let alternatives: Vec<&str> = PATTERN.split('|').collect();
-        for line in [
-            "gdm-password][2823]: gkr-pam: stashed password to try later in open session",
-            "gdm-password][2823]: pam_oo7(gdm-password:session): unlock failed",
-            "oo7-daemon[1234]: failed to unlock the login collection",
-            "plasmalogin[912]: pam_kwallet5(plasmalogin:session): open_session called without kwallet5_key",
-            "irlumed[2637]: irlumed: UnsealKeyring: OK",
+        for (unit, ident, msg) in [
+            (
+                None,
+                Some("gdm-password"),
+                "gkr-pam: stashed password to try later in open session",
+            ),
+            (
+                None,
+                Some("gdm-password"),
+                "pam_oo7(gdm-password:session): unlock failed",
+            ),
+            (
+                Some("oo7-daemon.service"),
+                Some("systemd"),
+                "Started oo7 Secret Service",
+            ),
+            (
+                None,
+                Some("oo7-daemon"),
+                "failed to unlock the login collection",
+            ),
+            (
+                None,
+                Some("plasmalogin"),
+                "pam_kwallet5(plasmalogin:session): open_session called without kwallet5_key",
+            ),
+            (
+                None,
+                Some("sddm-helper"),
+                "pam_kwallet6(sddm:auth): unlocked kdewallet",
+            ),
+            (None, Some("pam_kwallet6"), "kwallet6 unlocked cleanly"),
+            (
+                None,
+                Some("pam_gnome_keyring"),
+                "unlocked default login keyring",
+            ),
+            (
+                None,
+                Some("irlume-fprintd"),
+                "fingerprint verification succeeded",
+            ),
+            (None, Some("irlumed"), "irlumed: UnsealKeyring: OK"),
         ] {
             assert!(
-                alternatives.iter().any(|needle| line.contains(needle)),
-                "{line}"
+                is_relevant_journal_record(unit, unit, ident, msg),
+                "unit={unit:?} ident={ident:?} msg={msg}"
             );
         }
     }
@@ -1425,38 +1613,37 @@ mod tests {
         assert!(build_follow_live_argv(None).contains(&"--lines=0".to_string()));
     }
 
-    /// R2-VM-BACK-001: source-aware relevance accepts probes A-D (including
-    /// source-only warnings and helpers without `irlume` in the message body)
-    /// and rejects probes E-F (unrelated `irlume-qa` user / `irlumedemo`
-    /// substring hits).
+    /// R2-VM-BACK-001: source-aware relevance accepts real irlume units and
+    /// helpers even without `irlume` in the message body, and rejects
+    /// unrelated `irlume-qa` / `irlumedemo` lookalikes.
     #[test]
     fn source_aware_journal_filter_covers_probes_a_through_f_and_helpers() {
         // Probe A: source-only warning (no "irlume" in MESSAGE).
         assert!(is_relevant_journal_record(
             None,
             None,
-            Some("irlume-qa-check"),
+            Some("irlume-reconcile"),
             "T5A maintenance reminder"
         ));
-        // Probe B: warning mentioning irlume.
+        // Probe B: warning mentioning irlume from a known helper.
         assert!(is_relevant_journal_record(
             None,
             None,
-            Some("irlume-qa-check"),
+            Some("irlume-retry-reset"),
             "T5B irlume maintenance reminder"
         ));
-        // Probe C: info mentioning failed/refused/timeout.
+        // Probe C: info from helper mentioning failed/refused/timeout.
         assert!(is_relevant_journal_record(
             None,
             None,
-            Some("irlume-qa-check"),
+            Some("irlume-lightdm-prepare"),
             "T5C failed refused timeout"
         ));
-        // Probe D: error with no keywords in message.
+        // Probe D: error from helper with no keywords in message.
         assert!(is_relevant_journal_record(
             None,
             None,
-            Some("irlume-qa-check"),
+            Some("irlume-fprintd"),
             "T5D routine status"
         ));
         // Helper without "irlume" in message body.
@@ -1473,13 +1660,22 @@ mod tests {
             Some("systemd"),
             "Started service"
         ));
+        assert!(is_relevant_journal_record(
+            None,
+            Some("oo7-daemon.service"),
+            Some("systemd"),
+            "Started Secret Service"
+        ));
         // PAM and keyring lines via token-aware message matching.
         for msg in [
             "gkr-pam: stashed password to try later in open session",
             "pam_oo7(gdm-password:session): unlock failed",
             "oo7-daemon[1234]: failed to unlock the login collection",
             "pam_kwallet5(plasmalogin:session): open_session called without kwallet5_key",
+            "pam_kwallet6(sddm:auth): unlocked kdewallet",
             "pam_irlume(sddm:auth): face verified",
+            "pam_irlume_view(lightdm:session): detached private view",
+            "irlume-fprintd: verified enrolled finger",
         ] {
             assert!(
                 is_relevant_journal_record(None, None, Some("gdm-password"), msg),
@@ -1494,6 +1690,17 @@ mod tests {
             Some("qa-unrelated"),
             "T5E user irlume-qa ran check"
         ));
+        // Synthetic `irlume-qa` / `irlume-qa-check` identifiers must not bypass filtering.
+        for fake in ["irlume-qa", "irlume-qa-check"] {
+            assert!(
+                !is_relevant_journal_record(None, None, Some(fake), "unrelated synthetic line"),
+                "synthetic identifier {fake} must be rejected"
+            );
+            assert!(
+                !is_relevant_unit(&format!("{fake}.service")),
+                "synthetic unit {fake}.service must be rejected"
+            );
+        }
         // Probe F: unrelated source mentioning `irlumedemo`.
         assert!(!is_relevant_journal_record(
             None,
@@ -1511,11 +1718,11 @@ mod tests {
 
         // JSON formatting preserves priority label and handles byte-array MESSAGE.
         let line_a = format_relevant_journal_json_line(
-            r#"{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-qa-check","_PID":"42","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"1700000000000000","_HOSTNAME":"box","SYSLOG_IDENTIFIER":"irlume-reconcile","_PID":"42","PRIORITY":"4","MESSAGE":"T5A maintenance reminder"}"#,
         )
         .expect("probe A must pass");
         assert!(
-            line_a.contains("irlume-qa-check[42] [WARN]: T5A maintenance reminder"),
+            line_a.contains("irlume-reconcile[42] [WARN]: T5A maintenance reminder"),
             "{line_a}"
         );
         let line_bytes = format_relevant_journal_json_line(

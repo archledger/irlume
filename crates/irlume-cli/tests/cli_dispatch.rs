@@ -987,9 +987,17 @@ fn selinux_load_handles_missing_module_and_semodule_outcomes() {
 // nonsense seal response is reported, not trusted (exit 1).
 #[test]
 fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
+    let metadata_ok = || Response::KeyringInfo {
+        armed: true,
+        policy: None,
+        pcrs: Vec::new(),
+        drifted: None,
+        kind: Some(irlume_common::KeyringSecretKind::LoginPassword),
+    };
     let sb = Sandbox::new("resealempty");
-    serve(&sb.sock(), |req| match req {
+    serve(&sb.sock(), move |req| match req {
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => metadata_ok(),
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),
     });
@@ -999,8 +1007,9 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
     assert!(out.contains("Re-binding 'tester'"), "{out}");
 
     let sb2 = Sandbox::new("resealbad");
-    serve(&sb2.sock(), |req| match req {
+    serve(&sb2.sock(), move |req| match req {
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => metadata_ok(),
         _ => Response::Pong, // wrong answer to SealPassword
     });
     let (code, _, err) = run_stdin(
@@ -1013,8 +1022,9 @@ fn reseal_aborts_on_empty_password_and_flags_unexpected_response() {
 
     // A daemon refusal is shown as its text, which says what to do next.
     let sb3 = Sandbox::new("resealrefused");
-    serve(&sb3.sock(), |req| match req {
+    serve(&sb3.sock(), move |req| match req {
         Request::HasSealedPassword { .. } => Response::HasPassword(true),
+        Request::KeyringMetadata { .. } => metadata_ok(),
         Request::SealPassword { .. } => Response::Error("refused; run this".into()),
         _ => Response::Error("unexpected request".into()),
     });

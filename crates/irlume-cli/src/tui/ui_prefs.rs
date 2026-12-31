@@ -294,8 +294,10 @@ pub(super) fn format(prefs: UiPrefs) -> String {
 /// must not be group- or world-writable. For non-root users, every existing
 /// ancestor must be owned by either `euid` or root, and world-writable
 /// directories without the sticky bit are rejected regardless of owner.
-fn verify_ancestor_dir(dir: &std::fs::File, euid: libc::uid_t) -> std::io::Result<libc::uid_t> {
-    let meta = dir.metadata()?;
+fn verify_ancestor_dir_meta(
+    meta: &std::fs::Metadata,
+    euid: libc::uid_t,
+) -> std::io::Result<libc::uid_t> {
     if !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -339,10 +341,6 @@ fn walk_verified_parent(
     euid: libc::uid_t,
     create_missing: bool,
 ) -> std::io::Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-
     let mut normal_segments: Vec<&std::ffi::OsStr> = Vec::new();
     let mut is_absolute = false;
     for comp in parent.components() {
@@ -365,85 +363,38 @@ fn walk_verified_parent(
         ));
     }
 
-    // SAFETY: `c"/"` is a static NUL-terminated path and `O_CREAT` is not set.
-    let root_fd = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
+    let missing = if create_missing {
+        crate::fs_walk::MissingDir::Create(0o700)
+    } else {
+        crate::fs_walk::MissingDir::Fail
     };
-    if root_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `open` returned a newly opened, owned descriptor.
-    let mut cur = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(root_fd) });
-    let mut cur_uid = verify_ancestor_dir(&cur, euid)?;
-
-    for seg in normal_segments {
-        let cseg = CString::new(seg.as_bytes()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "UI preferences path segment contains NUL byte",
-            )
-        })?;
-        // SAFETY: `cur` is a live open directory fd and `cseg` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                cseg.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: `openat` returned a newly opened, owned descriptor.
-            let next = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-            let next_uid = verify_ancestor_dir(&next, euid)?;
-            if cur_uid == euid && next_uid != euid {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "UI preferences child directory has unexpected owner",
-                ));
+    let mut cur_uid: libc::uid_t = 0;
+    let cur = crate::fs_walk::open_dir_nofollow(
+        &normal_segments,
+        crate::fs_walk::LeafMode::Path,
+        missing,
+        |_, err| err,
+        |step, meta| {
+            let next_uid = verify_ancestor_dir_meta(meta, euid)?;
+            if step.segment.is_some() {
+                if step.created {
+                    if next_uid != euid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "created UI preferences directory is not owned by caller",
+                        ));
+                    }
+                } else if cur_uid == euid && next_uid != euid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "UI preferences child directory has unexpected owner",
+                    ));
+                }
             }
-            cur = next;
             cur_uid = next_uid;
-            continue;
-        }
-        let open_err = std::io::Error::last_os_error();
-        if !create_missing || open_err.kind() != std::io::ErrorKind::NotFound {
-            return Err(open_err);
-        }
-        // Create the missing leaf directory relative to the already-verified parent fd.
-        // SAFETY: `cur` is a live verified directory fd and `cseg` is NUL-terminated.
-        let mk_rc = unsafe { libc::mkdirat(cur.as_raw_fd(), cseg.as_ptr(), 0o700) };
-        if mk_rc != 0 {
-            let mk_err = std::io::Error::last_os_error();
-            if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(mk_err);
-            }
-        }
-        // SAFETY: `cur` is a live verified directory fd and `cseg` is NUL-terminated.
-        let created_fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                cseg.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if created_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a newly opened, owned descriptor.
-        let next = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(created_fd) });
-        let next_uid = verify_ancestor_dir(&next, euid)?;
-        if next_uid != euid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "created UI preferences directory is not owned by caller",
-            ));
-        }
-        cur = next;
-        cur_uid = next_uid;
-    }
+            Ok(())
+        },
+    )?;
 
     let final_meta = cur.metadata()?;
     let forbidden_bits = if euid == 0 { 0o022 } else { 0o002 };

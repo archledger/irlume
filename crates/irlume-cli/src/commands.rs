@@ -3278,9 +3278,54 @@ pub fn reseal(args: &[String]) -> ExitCode {
         }
     };
     // What is armed, which this command re-binds as it is.
-    let armed = match daemon_request(&Request::KeyringInfo { user: user.clone() }) {
+    // Query cheap KeyringMetadata first (envelope-only, no TPM probe), falling
+    // back to legacy KeyringInfo only on exact legacy unknown-request replies.
+    // Any transport/daemon failure or unreadable envelope from KeyringMetadata
+    // aborts before prompting or sealing so a transient error or unknown
+    // envelope can never fall back to `kind: None` and mint a stranded GNOME
+    // keyring token over a working seal.
+    let (armed_reply, from_metadata) =
+        match daemon_request(&Request::KeyringMetadata { user: user.clone() }) {
+            Ok(Response::Error(ref msg)) if msg == "bad request" || msg == "no such request" => (
+                daemon_request(&Request::KeyringInfo { user: user.clone() }),
+                false,
+            ),
+            other => (other, true),
+        };
+    let armed = match armed_reply {
+        Ok(Response::KeyringInfo { armed: false, .. }) => {
+            eprintln!(
+                "[reseal] '{user}' has no sealed secret; nothing to re-bind. Run `irlume keyring arm` to set one up."
+            );
+            return ExitCode::from(2);
+        }
+        Ok(Response::KeyringInfo {
+            armed: true,
+            kind: None,
+            ..
+        }) if from_metadata => {
+            eprintln!(
+                "[reseal] refusing: '{user}' has a sealed secret irlumed cannot read, and it may \
+                 hold the only copy of a GNOME keyring token, so irlume does not reseal over it. \
+                 Nothing was sealed. Keep {} as it is: if a newer irlume wrote it, that version \
+                 can still read it.",
+                irlume_core::keyring::envelope_path(&user).display()
+            );
+            return ExitCode::FAILURE;
+        }
         Ok(Response::KeyringInfo { kind, .. }) => kind,
-        _ => None,
+        Ok(Response::Error(e)) => {
+            eprintln!("[reseal] failed to inspect armed secret: {e}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("[reseal] failed to inspect armed secret: unexpected response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("[reseal] failed to inspect armed secret: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     // A token envelope (#250) heals itself: the session-phase reseal re-seals
     // it from its password wrap on the next typed-password login. Re-arming it
@@ -3322,26 +3367,30 @@ pub fn reseal(args: &[String]) -> ExitCode {
             if kind != irlume_common::KeyringSecretKind::KdeWalletKey {
                 wallet_salt = None;
             }
-            Ok(Some(kind))
+            Some(kind)
         }
-        None => crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()),
+        None => match crate::secrets::arm_kind_hint(&user, wallet_salt.as_ref()) {
+            Ok(kind) => kind,
+            Err(e) => {
+                eprintln!("[reseal] failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     println!("[reseal] Re-binding '{user}'s sealed secret to the current TPM/PCR state.");
     let Some(pw) = prompt_login_password() else {
         return ExitCode::from(2);
     };
     let user_for_note = user.clone();
-    let reply = kind.and_then(|kind| {
-        daemon_request(&Request::SealPassword {
-            kind,
-            user,
-            // Copy the bytes out rather than moving the `String`: `Zeroizing`
-            // owns the buffer and wipes it on drop, and `SecretBytes` wipes
-            // the copy.
-            password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
-            wallet_salt,
-            wallet_salt_checked: true,
-        })
+    let reply = daemon_request(&Request::SealPassword {
+        kind,
+        user,
+        // Copy the bytes out rather than moving the `String`: `Zeroizing`
+        // owns the buffer and wipes it on drop, and `SecretBytes` wipes
+        // the copy.
+        password: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+        wallet_salt,
+        wallet_salt_checked: true,
     });
     match reply {
         Ok(Response::PasswordSealed) => {

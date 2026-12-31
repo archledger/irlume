@@ -86,7 +86,22 @@ fn unknown_arg(args: &[String]) -> Option<&String> {
     args.iter().find(|a| !KNOWN.contains(&a.as_str()))
 }
 
-pub fn run(args: &[String]) -> ExitCode {
+/// Why `irlume uninstall` refuses on NixOS before mutating PAM, TPM, or state.
+const NIXOS_UNINSTALL_REFUSAL: &str = "\
+[uninstall] refusing: on NixOS the system configuration owns the irlume package, \
+systemd units, and PAM stacks, so imperative uninstall cannot remove them cleanly. \
+Set `services.irlume.enable = false` in your NixOS configuration and run \
+`nixos-rebuild switch`, then remove any leftover local state under `/var/lib/irlume` \
+and `/etc/irlume` manually if desired (docs/user/NIXOS.md). Nothing was changed.";
+
+/// Validate arguments and host platform before any root check, confirmation,
+/// or state mutation. Extracted so tests can inject `is_nixos` directly and
+/// verify zero teardown mutations.
+fn run_preflight(
+    args: &[String],
+    is_nixos: bool,
+    on_supported: impl FnOnce(bool, bool) -> ExitCode,
+) -> ExitCode {
     // Refuse anything this command does not know, BEFORE it can delete a thing.
     // `--keep-data` mistyped as `--keep-dat` used to be ignored in silence, and
     // with `--yes` beside it the run wiped every enrolled face, sealed secret and
@@ -97,9 +112,20 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("[uninstall] nothing was removed.");
         return ExitCode::from(2);
     }
+    if is_nixos {
+        eprintln!("{NIXOS_UNINSTALL_REFUSAL}");
+        return ExitCode::FAILURE;
+    }
     let assume_yes = args.iter().any(|a| a == "--yes" || a == "-y");
     let keep_data = args.iter().any(|a| a == "--keep-data");
+    on_supported(assume_yes, keep_data)
+}
 
+pub fn run(args: &[String]) -> ExitCode {
+    run_preflight(args, crate::nixos::host_is_nixos(), run_supported)
+}
+
+fn run_supported(assume_yes: bool, keep_data: bool) -> ExitCode {
     if !is_root() {
         eprintln!("[uninstall] needs root: sudo irlume uninstall");
         return ExitCode::FAILURE;
@@ -7190,5 +7216,57 @@ mod tests {
         assert_eq!(std::fs::metadata(&real_env).unwrap().uid(), my_uid);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uninstall_preflight_refuses_nixos_before_any_mutation_and_keeps_unknown_arg_usage_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // On NixOS (even with --yes), preflight refuses before running any
+        // root check, token sweep, PAM unwire, TPM eviction, or state deletion.
+        for args in [
+            &["uninstall"][..],
+            &["uninstall", "--yes"][..],
+            &["uninstall", "-y", "--keep-data"][..],
+        ] {
+            let mutated = AtomicBool::new(false);
+            let code = run_preflight(&argv(args), true, |_, _| {
+                mutated.store(true, Ordering::SeqCst);
+                ExitCode::SUCCESS
+            });
+            assert_eq!(code, ExitCode::FAILURE, "NixOS must refuse {args:?}");
+            assert!(
+                !mutated.load(Ordering::SeqCst),
+                "NixOS refusal must perform zero mutations for {args:?}"
+            );
+        }
+        assert!(NIXOS_UNINSTALL_REFUSAL.contains("services.irlume.enable = false"));
+        assert!(NIXOS_UNINSTALL_REFUSAL.contains("nixos-rebuild switch"));
+        assert!(NIXOS_UNINSTALL_REFUSAL.contains("/var/lib/irlume"));
+        assert!(NIXOS_UNINSTALL_REFUSAL.contains("Nothing was changed."));
+
+        // Unknown flags still fail fast with usage exit code 2 even on NixOS.
+        let mutated = AtomicBool::new(false);
+        let code = run_preflight(&argv(&["uninstall", "--keep-dat"]), true, |_, _| {
+            mutated.store(true, Ordering::SeqCst);
+            ExitCode::SUCCESS
+        });
+        assert_eq!(code, ExitCode::from(2));
+        assert!(!mutated.load(Ordering::SeqCst));
+
+        // Non-NixOS proceeds with parsed flags.
+        let mut observed = None;
+        let code = run_preflight(
+            &argv(&["uninstall", "--yes", "--keep-data"]),
+            false,
+            |assume_yes, keep_data| {
+                observed = Some((assume_yes, keep_data));
+                ExitCode::SUCCESS
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(observed, Some((true, true)));
     }
 }

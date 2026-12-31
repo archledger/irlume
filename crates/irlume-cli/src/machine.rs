@@ -894,25 +894,26 @@ pub fn support_report(args: &[String]) -> ExitCode {
                         ExitCode::from(2),
                     );
                 };
-                let Ok(duration) = crate::support_report::parse_since(Some(raw)) else {
+                let Ok(window) = crate::support_report::parse_since_window(Some(raw)) else {
                     return emit(
                         &failure(COMMAND, "usage-error", false, contract),
                         ExitCode::from(2),
                     );
                 };
-                since = Some(duration);
+                since = Some(window);
                 index += 2;
             }
             value => {
                 if let Some(raw) = value.strip_prefix("--since=") {
                     if since.is_none() {
-                        let Ok(duration) = crate::support_report::parse_since(Some(raw)) else {
+                        let Ok(window) = crate::support_report::parse_since_window(Some(raw))
+                        else {
                             return emit(
                                 &failure(COMMAND, "usage-error", false, contract),
                                 ExitCode::from(2),
                             );
                         };
-                        since = Some(duration);
+                        since = Some(window);
                         index += 1;
                         continue;
                     }
@@ -930,8 +931,8 @@ pub fn support_report(args: &[String]) -> ExitCode {
             ExitCode::from(2),
         );
     }
-    let report = crate::support_report::collect(
-        since.unwrap_or(std::time::Duration::from_secs(10 * 60)),
+    let report = crate::support_report::collect_window(
+        since.unwrap_or_else(crate::support_report::SinceWindow::default_window),
         false,
     );
     match serde_json::to_value(report) {

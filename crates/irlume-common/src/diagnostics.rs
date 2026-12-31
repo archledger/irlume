@@ -580,6 +580,94 @@ diagnostic_enum!(UnavailableReason {
     CollectionFailed,
 });
 
+/// Where the retained capture context in a snapshot came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureContextSource {
+    /// Published by the active `SupportProbe` operation itself.
+    LiveProbe,
+    /// Retained in daemon memory from an earlier operation; current connection
+    /// is unverified by this snapshot or failed probe.
+    Retained,
+    /// Forward-compatible fallback for newer daemons.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Coarse relative age bucket for retained capture context.
+///
+/// Kept coarse so a passive report cannot act as a precise cross-account
+/// activity clock when other accounts' events are withheld.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureContextAge {
+    /// Published by the current probe operation.
+    CurrentOperation,
+    /// Published less than 1 minute ago.
+    #[serde(rename = "under_1m")]
+    Under1m,
+    /// Published between 1 and 5 minutes ago.
+    #[serde(rename = "minutes_1_to_5")]
+    Minutes1To5,
+    /// Published between 5 and 30 minutes ago (within event retention).
+    #[serde(rename = "minutes_5_to_30")]
+    Minutes5To30,
+    /// Published more than 30 minutes ago (older than event retention).
+    #[serde(rename = "over_30m")]
+    Over30m,
+    /// Forward-compatible fallback for newer daemons.
+    #[serde(other)]
+    Unknown,
+}
+
+impl CaptureContextAge {
+    /// Classify an elapsed age in milliseconds into its coarse privacy-safe bucket.
+    #[must_use]
+    pub const fn from_age_ms(age_ms: u64) -> Self {
+        if age_ms < 60_000 {
+            Self::Under1m
+        } else if age_ms < 5 * 60_000 {
+            Self::Minutes1To5
+        } else if age_ms <= MAX_HISTORY_MS {
+            Self::Minutes5To30
+        } else {
+            Self::Over30m
+        }
+    }
+}
+
+/// Closed reason why a support probe could not acquire a camera operation lease.
+///
+/// Never names any lease owner or account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeAcquisitionFailure {
+    LeaseDeadlineExpired,
+    StaleInventory,
+    UnknownEndpoint,
+    SplitPhysicalCamera,
+    SplitActivationDisabled,
+    SplitRequiresSequential,
+    LeaseAuthorityUnavailable,
+    InvalidEndpoint,
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which capture route actually completed during a support probe.
+///
+/// Absent when the probe did not complete a capture (failed or unavailable).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeCompletedRoute {
+    Concurrent,
+    Sequential,
+    RgbOnly,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CaptureStatus {
     pub schedule: CaptureSchedule,
@@ -597,6 +685,10 @@ pub struct CaptureStatus {
     pub authoritative_rate_shortfalls: Option<RateShortfallsByArm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_attempt_rate_shortfalls: Option<RateShortfallsByArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_source: Option<CaptureContextSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_age: Option<CaptureContextAge>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -644,6 +736,12 @@ pub struct SupportSnapshot {
     pub daemon_uptime_ms: u64,
     pub retained_history_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queried_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_truncated_by_cap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureStatus>,
     pub cameras: Vec<SanitizedCameraContext>,
     pub events: Vec<ShareSafeEvent>,
@@ -669,11 +767,51 @@ impl SupportSnapshot {
             support_schema: SUPPORT_SCHEMA_VERSION,
             daemon_uptime_ms,
             retained_history_ms: retained_history_ms.min(MAX_HISTORY_MS),
+            queried_since_ms: None,
+            max_events: None,
+            events_truncated_by_cap: None,
             capture,
             cameras,
             events,
             unavailable,
         }
+    }
+
+    /// Attach the effective query window and visible-ring capacity truncation
+    /// evidence produced by the daemon.
+    #[must_use]
+    pub fn with_query_metadata(self, queried_since_ms: u64, events_truncated_by_cap: bool) -> Self {
+        self.with_query_metadata_opt(queried_since_ms, Some(events_truncated_by_cap))
+    }
+
+    /// Attach the effective query window and optional visible-ring capacity
+    /// truncation evidence (`None` when bounded watermark overflow prevents
+    /// proving a reader's history was untruncated).
+    #[must_use]
+    pub fn with_query_metadata_opt(
+        mut self,
+        queried_since_ms: u64,
+        events_truncated_by_cap: Option<bool>,
+    ) -> Self {
+        self.queried_since_ms = Some(queried_since_ms.min(MAX_HISTORY_MS));
+        self.max_events = u32::try_from(MAX_SHARE_SAFE_EVENTS).ok();
+        self.events_truncated_by_cap = events_truncated_by_cap;
+        self
+    }
+
+    #[must_use]
+    pub const fn queried_since_ms(&self) -> Option<u64> {
+        self.queried_since_ms
+    }
+
+    #[must_use]
+    pub const fn max_events(&self) -> Option<u32> {
+        self.max_events
+    }
+
+    #[must_use]
+    pub const fn events_truncated_by_cap(&self) -> Option<bool> {
+        self.events_truncated_by_cap
     }
 
     #[must_use]
@@ -705,6 +843,12 @@ impl<'de> Deserialize<'de> for SupportSnapshot {
             daemon_uptime_ms: u64,
             retained_history_ms: u64,
             #[serde(default)]
+            queried_since_ms: Option<u64>,
+            #[serde(default)]
+            max_events: Option<u32>,
+            #[serde(default)]
+            events_truncated_by_cap: Option<bool>,
+            #[serde(default)]
             capture: Option<CaptureStatus>,
             #[serde(default)]
             cameras: Vec<SanitizedCameraContext>,
@@ -714,8 +858,15 @@ impl<'de> Deserialize<'de> for SupportSnapshot {
             unavailable: Vec<SupportUnavailable>,
         }
         let wire = Wire::deserialize(deserializer)?;
+        let max_events_bound = u32::try_from(MAX_SHARE_SAFE_EVENTS).unwrap_or(u32::MAX);
         if wire.support_schema != SUPPORT_SCHEMA_VERSION
             || wire.retained_history_ms > MAX_HISTORY_MS
+            || wire
+                .queried_since_ms
+                .is_some_and(|window| window > MAX_HISTORY_MS)
+            || wire
+                .max_events
+                .is_some_and(|cap| cap == 0 || cap > max_events_bound)
             || wire.cameras.len() > MAX_SANITIZED_CAMERAS
             || wire.events.len() > MAX_SHARE_SAFE_EVENTS
             || wire
@@ -732,6 +883,9 @@ impl<'de> Deserialize<'de> for SupportSnapshot {
             support_schema: wire.support_schema,
             daemon_uptime_ms: wire.daemon_uptime_ms,
             retained_history_ms: wire.retained_history_ms,
+            queried_since_ms: wire.queried_since_ms,
+            max_events: wire.max_events,
+            events_truncated_by_cap: wire.events_truncated_by_cap,
             capture: wire.capture,
             cameras: wire.cameras,
             events: wire.events,
@@ -750,6 +904,14 @@ pub struct SupportProbeResult {
     pub fallback_reason: Option<RuntimeViolationLabel>,
     pub rgb: ProbeRoleOutcome,
     pub ir: ProbeRoleOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_route: Option<ProbeCompletedRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_failure: Option<ProbeAcquisitionFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_sampled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_produced: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1592,6 +1754,8 @@ mod tests {
             runtime_degradation: Some(RuntimeViolationLabel::DeliveredRateShortfall),
             authoritative_rate_shortfalls: None,
             latest_attempt_rate_shortfalls: None,
+            context_source: Some(CaptureContextSource::Retained),
+            context_age: Some(CaptureContextAge::Under1m),
         }
     }
 
@@ -1693,6 +1857,9 @@ mod tests {
             support_schema: SUPPORT_SCHEMA_VERSION,
             daemon_uptime_ms: 42_000,
             retained_history_ms: 30 * 60 * 1_000,
+            queried_since_ms: Some(60_000),
+            max_events: Some(MAX_SHARE_SAFE_EVENTS as u32),
+            events_truncated_by_cap: Some(false),
             capture: Some(capture_status()),
             cameras: vec![camera(CameraRoleLabel::Rgb), camera(CameraRoleLabel::Ir)],
             events: vec![event(1)],
@@ -1857,6 +2024,10 @@ mod tests {
             fallback_reason: Some(RuntimeViolationLabel::DeliveredRateShortfall),
             rgb: ProbeRoleOutcome::Captured,
             ir: ProbeRoleOutcome::Captured,
+            completed_route: Some(ProbeCompletedRoute::Sequential),
+            acquisition_failure: None,
+            roles_sampled: Some(true),
+            context_produced: Some(true),
         };
         for response in [
             Response::SupportSnapshot(Box::new(snapshot())),
@@ -2868,5 +3039,127 @@ mod tests {
         assert!(legacy.get("uvc_descriptor").is_none());
         let decoded: SanitizedCameraContext = serde_json::from_value(legacy).unwrap();
         assert_eq!(decoded.uvc_descriptor, None);
+    }
+
+    #[test]
+    fn capture_context_age_buckets_match_privacy_coarse_boundaries() {
+        assert_eq!(
+            CaptureContextAge::from_age_ms(0),
+            CaptureContextAge::Under1m
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(59_999),
+            CaptureContextAge::Under1m
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(60_000),
+            CaptureContextAge::Minutes1To5
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(299_999),
+            CaptureContextAge::Minutes1To5
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(300_000),
+            CaptureContextAge::Minutes5To30
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(MAX_HISTORY_MS),
+            CaptureContextAge::Minutes5To30
+        );
+        assert_eq!(
+            CaptureContextAge::from_age_ms(MAX_HISTORY_MS + 1),
+            CaptureContextAge::Over30m
+        );
+    }
+
+    #[test]
+    fn old_wire_payloads_default_optional_provenance_and_query_fields() {
+        let old_capture = r#"{"schedule":"sequential","source":"stored_qualification","qualification_state":"measured_sequential"}"#;
+        let capture: CaptureStatus = serde_json::from_str(old_capture).unwrap();
+        assert_eq!(capture.context_source, None);
+        assert_eq!(capture.context_age, None);
+
+        let old_snapshot = serde_json::json!({
+            "support_schema": 1,
+            "daemon_uptime_ms": 42_000,
+            "retained_history_ms": 60_000,
+            "cameras": [],
+            "events": [],
+            "unavailable": []
+        });
+        let snap: SupportSnapshot = serde_json::from_value(old_snapshot).unwrap();
+        assert_eq!(snap.queried_since_ms(), None);
+        assert_eq!(snap.max_events(), None);
+        assert_eq!(snap.events_truncated_by_cap(), None);
+
+        let old_probe = serde_json::json!({
+            "snapshot": serde_json::to_value(&snap).unwrap(),
+            "schedule": "concurrent",
+            "source": "stored_qualification",
+            "outcome": "fallback_captured",
+            "fallback_reason": "pair_arm_failure",
+            "rgb": "captured",
+            "ir": "captured"
+        });
+        let probe: SupportProbeResult = serde_json::from_value(old_probe).unwrap();
+        assert_eq!(probe.completed_route, None);
+        assert_eq!(probe.acquisition_failure, None);
+        assert_eq!(probe.roles_sampled, None);
+        assert_eq!(probe.context_produced, None);
+
+        // Unknown future enum variants fall back to Unknown cleanly.
+        assert_eq!(
+            serde_json::from_str::<CaptureContextSource>(r#""future_source""#).unwrap(),
+            CaptureContextSource::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<CaptureContextAge>(r#""future_bucket""#).unwrap(),
+            CaptureContextAge::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ProbeAcquisitionFailure>(r#""future_reason""#).unwrap(),
+            ProbeAcquisitionFailure::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<ProbeCompletedRoute>(r#""future_route""#).unwrap(),
+            ProbeCompletedRoute::Unknown
+        );
+    }
+
+    #[test]
+    fn capture_context_age_serializes_with_exact_schema_names_and_roundtrips() {
+        for (variant, expected) in [
+            (
+                CaptureContextAge::CurrentOperation,
+                r#""current_operation""#,
+            ),
+            (CaptureContextAge::Under1m, r#""under_1m""#),
+            (CaptureContextAge::Minutes1To5, r#""minutes_1_to_5""#),
+            (CaptureContextAge::Minutes5To30, r#""minutes_5_to_30""#),
+            (CaptureContextAge::Over30m, r#""over_30m""#),
+            (CaptureContextAge::Unknown, r#""unknown""#),
+        ] {
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, expected, "JSON spelling mismatch for {variant:?}");
+            let decoded: CaptureContextAge = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+    }
+
+    #[test]
+    fn snapshot_deserialization_rejects_out_of_bounds_query_metadata() {
+        for (field, value) in [
+            ("queried_since_ms", serde_json::json!(MAX_HISTORY_MS + 1)),
+            ("max_events", serde_json::json!(0)),
+            ("max_events", serde_json::json!(MAX_SHARE_SAFE_EVENTS + 1)),
+        ] {
+            let mut raw = serde_json::to_value(snapshot()).unwrap();
+            raw[field] = value;
+            assert!(
+                serde_json::from_value::<SupportSnapshot>(raw).is_err(),
+                "expected rejection for {field}"
+            );
+        }
     }
 }

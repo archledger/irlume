@@ -182,7 +182,21 @@ fn shorten_home_path(path: &std::path::Path, homes: &[std::path::PathBuf]) -> St
 
 /// Build bounded, terminal-safe preview lines directly from the committed
 /// support-report text without reopening any path on disk.
+///
+/// When truncation drops the bottom of the report, preserve any account-scope
+/// or privacy-checklist `[!]` warning lines so the reader still sees what
+/// account history the report carries before sharing.
+#[cfg(test)]
+pub(crate) fn preview_lines_from_text(text: &str) -> Vec<String> {
+    preview_lines_from_text_impl(text)
+}
+
+#[cfg(not(test))]
 pub(in crate::tui) fn preview_lines_from_text(text: &str) -> Vec<String> {
+    preview_lines_from_text_impl(text)
+}
+
+fn preview_lines_from_text_impl(text: &str) -> Vec<String> {
     let mut end = text.len().min(MAX_PREVIEW_BYTES);
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
@@ -195,6 +209,17 @@ pub(in crate::tui) fn preview_lines_from_text(text: &str) -> Vec<String> {
         .map(printable)
         .collect();
     if byte_truncated || slice.lines().count() > MAX_PREVIEW_LINES {
+        for raw in text.lines() {
+            let is_scope_warning = raw.starts_with("  [!] ")
+                || raw.starts_with("  events of other accounts: withheld")
+                || raw.starts_with("  account scope: ");
+            if is_scope_warning {
+                let sanitized = printable(raw);
+                if !lines.iter().any(|existing| existing == &sanitized) {
+                    lines.push(sanitized);
+                }
+            }
+        }
         lines.push("… (preview truncated; inspect the full file before sharing)".into());
     }
     lines
@@ -536,5 +561,59 @@ impl App {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_lines_from_text;
+
+    #[test]
+    fn support_report_sheet_preview_preserves_account_scope_warning_when_truncated() {
+        let mut long_report = String::from("IRLUME SUPPORT REPORT\n");
+        for i in 0..450 {
+            long_report.push_str(&format!("  #event-{i}\n"));
+        }
+        long_report
+            .push_str("  events of other accounts: withheld, a report run as root lists them\n");
+        long_report.push_str("Privacy checklist\n");
+        long_report.push_str(
+            "  [!] recent authentications of every account: when each happened and its outcome\n",
+        );
+
+        let lines = preview_lines_from_text(&long_report);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("preview truncated; inspect the full file before sharing"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("[!] recent authentications of every account:"),
+            "truncated preview must keep privacy checklist account-scope warning:\n{joined}"
+        );
+        assert!(
+            joined.contains("events of other accounts: withheld"),
+            "truncated preview must keep withheld-events warning:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn support_report_sheet_preview_preserves_warning_on_byte_truncation_and_sanitizes_controls() {
+        let filler = "x".repeat(40 * 1024);
+        let report = format!(
+            "IRLUME SUPPORT REPORT\n  {filler}\n  account scope: all accounts (root view or older daemon)\n  [!] this account's recent authentications: when each happened and its outcome\x1b[31m\n"
+        );
+        let lines = preview_lines_from_text(&report);
+        let joined = lines.join("\n");
+        assert!(joined.contains("preview truncated"), "{joined}");
+        assert!(
+            joined.contains("account scope: all accounts"),
+            "byte-truncated preview must keep account scope:\n{joined}"
+        );
+        assert!(
+            joined.contains("[!] this account's recent authentications:"),
+            "byte-truncated preview must keep authentication timeline warning:\n{joined}"
+        );
+        assert!(!joined.contains('\x1b'), "escape sequence leaked: {joined}");
     }
 }

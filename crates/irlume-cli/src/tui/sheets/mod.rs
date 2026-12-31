@@ -16,6 +16,9 @@ pub(in crate::tui) mod camera_diag_sheet;
 pub(in crate::tui) mod command_palette;
 pub(in crate::tui) mod doctor_sheet;
 pub(in crate::tui) mod logs_drawer;
+#[cfg(test)]
+pub(crate) mod support_report_sheet;
+#[cfg(not(test))]
 pub(in crate::tui) mod support_report_sheet;
 
 pub(in crate::tui) use auth_test_sheet::AuthTestSheet;

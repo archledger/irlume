@@ -6939,6 +6939,8 @@ fn diagnostic_capture_status(
         runtime_degradation,
         authoritative_rate_shortfalls: selection.authoritative_rate_shortfalls.clone(),
         latest_attempt_rate_shortfalls: selection.latest_attempt_rate_shortfalls.clone(),
+        context_source: None,
+        context_age: None,
     }
 }
 
@@ -7060,6 +7062,8 @@ fn publish_rgb_only_support_context(
             runtime_degradation: None,
             authoritative_rate_shortfalls: None,
             latest_attempt_rate_shortfalls: None,
+            context_source: None,
+            context_age: None,
         },
         vec![camera],
     );
@@ -7079,6 +7083,7 @@ fn emit_capture_fallback(
 struct SupportProbeSink<'a> {
     upstream: &'a dyn irlume_common::diagnostics::DiagnosticSink,
     fallback: std::sync::Mutex<Option<irlume_common::diagnostics::RuntimeViolationLabel>>,
+    published_context: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> SupportProbeSink<'a> {
@@ -7086,6 +7091,7 @@ impl<'a> SupportProbeSink<'a> {
         Self {
             upstream,
             fallback: std::sync::Mutex::new(None),
+            published_context: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -7094,6 +7100,11 @@ impl<'a> SupportProbeSink<'a> {
             .fallback
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn published_context(&self) -> bool {
+        self.published_context
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -7121,8 +7132,49 @@ impl irlume_common::diagnostics::DiagnosticSink for SupportProbeSink<'_> {
         capture: irlume_common::diagnostics::CaptureStatus,
         cameras: Vec<irlume_common::diagnostics::SanitizedCameraContext>,
     ) {
+        self.published_context
+            .store(true, std::sync::atomic::Ordering::Release);
         self.upstream.publish_support_context(capture, cameras);
     }
+}
+
+fn probe_acquisition_failure(
+    error: &irlume_camera::lease::CameraLeaseError,
+) -> irlume_common::diagnostics::ProbeAcquisitionFailure {
+    use irlume_camera::lease::CameraLeaseError;
+    use irlume_common::diagnostics::ProbeAcquisitionFailure;
+    match error {
+        // Deliberately omit `current_owner` so a support report never names a
+        // lease holder or infers another account's activity.
+        CameraLeaseError::DeadlineExpired { .. } => ProbeAcquisitionFailure::LeaseDeadlineExpired,
+        CameraLeaseError::Stale => ProbeAcquisitionFailure::StaleInventory,
+        CameraLeaseError::UnknownEndpoint => ProbeAcquisitionFailure::UnknownEndpoint,
+        CameraLeaseError::SplitPhysicalCamera { .. } => {
+            ProbeAcquisitionFailure::SplitPhysicalCamera
+        }
+        CameraLeaseError::SplitActivationDisabled => {
+            ProbeAcquisitionFailure::SplitActivationDisabled
+        }
+        CameraLeaseError::SplitRequiresSequential => {
+            ProbeAcquisitionFailure::SplitRequiresSequential
+        }
+        CameraLeaseError::Poisoned | CameraLeaseError::TokenExhausted => {
+            ProbeAcquisitionFailure::LeaseAuthorityUnavailable
+        }
+        CameraLeaseError::EmptyKey
+        | CameraLeaseError::EndpointNotCovered
+        | CameraLeaseError::AmbiguousEndpointBinding
+        | CameraLeaseError::InvalidEndpoint(_) => ProbeAcquisitionFailure::InvalidEndpoint,
+        CameraLeaseError::InvalidTransition { .. } => ProbeAcquisitionFailure::Other,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeProvenance {
+    completed_route: Option<irlume_common::diagnostics::ProbeCompletedRoute>,
+    acquisition_failure: Option<irlume_common::diagnostics::ProbeAcquisitionFailure>,
+    roles_sampled: bool,
+    context_produced: bool,
 }
 
 fn support_probe_result(
@@ -7132,6 +7184,7 @@ fn support_probe_result(
     fallback_reason: Option<irlume_common::diagnostics::RuntimeViolationLabel>,
     rgb: irlume_common::diagnostics::ProbeRoleOutcome,
     ir: irlume_common::diagnostics::ProbeRoleOutcome,
+    provenance: ProbeProvenance,
 ) -> irlume_common::diagnostics::SupportProbeResult {
     irlume_common::diagnostics::SupportProbeResult {
         snapshot: irlume_common::diagnostics::SupportSnapshot::bounded(
@@ -7148,6 +7201,10 @@ fn support_probe_result(
         fallback_reason,
         rgb,
         ir,
+        completed_route: provenance.completed_route,
+        acquisition_failure: provenance.acquisition_failure,
+        roles_sampled: Some(provenance.roles_sampled),
+        context_produced: Some(provenance.context_produced),
     }
 }
 
@@ -8036,7 +8093,7 @@ mod capture_mode_switch_tests {
 
     #[test]
     fn support_probe_result_is_categorical_and_starts_without_history() {
-        use irlume_common::diagnostics::{ProbeOutcome, ProbeRoleOutcome};
+        use irlume_common::diagnostics::{ProbeCompletedRoute, ProbeOutcome, ProbeRoleOutcome};
         let result = support_probe_result(
             CaptureSchedule::Sequential,
             CaptureScheduleSource::RuntimeHealth,
@@ -8044,6 +8101,12 @@ mod capture_mode_switch_tests {
             Some(RuntimeViolationLabel::ContinuityLoss),
             ProbeRoleOutcome::Captured,
             ProbeRoleOutcome::Captured,
+            ProbeProvenance {
+                completed_route: Some(ProbeCompletedRoute::Sequential),
+                acquisition_failure: None,
+                roles_sampled: true,
+                context_produced: true,
+            },
         );
 
         assert_eq!(result.outcome, ProbeOutcome::FallbackCaptured);
@@ -8051,7 +8114,115 @@ mod capture_mode_switch_tests {
             result.fallback_reason,
             Some(RuntimeViolationLabel::ContinuityLoss)
         );
+        assert_eq!(
+            result.completed_route,
+            Some(ProbeCompletedRoute::Sequential)
+        );
+        assert_eq!(result.roles_sampled, Some(true));
+        assert_eq!(result.context_produced, Some(true));
         assert!(result.snapshot.events().is_empty());
+    }
+
+    #[test]
+    fn probe_acquisition_failure_maps_lease_errors_without_naming_owner() {
+        use irlume_camera::lease::{CameraLeaseError, CameraOperationKind, CameraSessionState};
+        use irlume_common::diagnostics::ProbeAcquisitionFailure;
+
+        let cases = [
+            (
+                CameraLeaseError::DeadlineExpired {
+                    current_owner: Some(CameraOperationKind::Authentication),
+                },
+                ProbeAcquisitionFailure::LeaseDeadlineExpired,
+            ),
+            (
+                CameraLeaseError::DeadlineExpired {
+                    current_owner: Some(CameraOperationKind::Enrollment),
+                },
+                ProbeAcquisitionFailure::LeaseDeadlineExpired,
+            ),
+            (
+                CameraLeaseError::Stale,
+                ProbeAcquisitionFailure::StaleInventory,
+            ),
+            (
+                CameraLeaseError::UnknownEndpoint,
+                ProbeAcquisitionFailure::UnknownEndpoint,
+            ),
+            (
+                CameraLeaseError::SplitPhysicalCamera { cameras: 2 },
+                ProbeAcquisitionFailure::SplitPhysicalCamera,
+            ),
+            (
+                CameraLeaseError::SplitActivationDisabled,
+                ProbeAcquisitionFailure::SplitActivationDisabled,
+            ),
+            (
+                CameraLeaseError::SplitRequiresSequential,
+                ProbeAcquisitionFailure::SplitRequiresSequential,
+            ),
+            (
+                CameraLeaseError::Poisoned,
+                ProbeAcquisitionFailure::LeaseAuthorityUnavailable,
+            ),
+            (
+                CameraLeaseError::InvalidEndpoint("/dev/video9".into()),
+                ProbeAcquisitionFailure::InvalidEndpoint,
+            ),
+            (
+                CameraLeaseError::InvalidTransition {
+                    from: CameraSessionState::Acquiring,
+                    to: CameraSessionState::Streaming,
+                },
+                ProbeAcquisitionFailure::Other,
+            ),
+        ];
+        for (err, expected) in cases {
+            let mapped = probe_acquisition_failure(&err);
+            assert_eq!(mapped, expected, "{err:?}");
+            let json = serde_json::to_string(&mapped).unwrap();
+            for forbidden in ["authentication", "enrollment", "/dev/video"] {
+                assert!(!json.contains(forbidden), "{forbidden} leaked in {json}");
+            }
+        }
+    }
+
+    #[test]
+    fn support_probe_sink_tracks_context_publication_separately_from_prior_pair() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, CaptureStatus, DiagnosticSink as _,
+            QualificationState,
+        };
+        let upstream = RecordingSink::default();
+
+        // Pair A publishes context through probe sink A.
+        let probe_a = SupportProbeSink::new(&upstream);
+        assert!(!probe_a.published_context());
+        probe_a.publish_support_context(
+            CaptureStatus {
+                schedule: CaptureSchedule::Concurrent,
+                source: CaptureScheduleSource::StoredQualification,
+                runtime_context: None,
+                qualification_state: QualificationState::QualifiedConcurrent,
+                qualification_reason: None,
+                qualification_context: None,
+                runtime_degradation: None,
+                authoritative_rate_shortfalls: None,
+                latest_attempt_rate_shortfalls: None,
+                context_source: None,
+                context_age: None,
+            },
+            Vec::new(),
+        );
+        assert!(probe_a.published_context());
+
+        // Probe B fails before publishing context (acquisition or context conversion error).
+        let probe_b = SupportProbeSink::new(&upstream);
+        emit_capture_context(&unavailable_capture_mode_selection(), true, &probe_b);
+        assert!(
+            !probe_b.published_context(),
+            "unavailable selection without runtime contract must not mark probe B as publishing context"
+        );
     }
 
     #[test]
@@ -10638,7 +10809,9 @@ impl Engine {
         irlume_common::diagnostics::SupportProbeResult,
         Option<irlume_common::OutcomeCause>,
     )> {
-        use irlume_common::diagnostics::{DiagnosticSink as _, ProbeOutcome, ProbeRoleOutcome};
+        use irlume_common::diagnostics::{
+            DiagnosticSink as _, ProbeCompletedRoute, ProbeOutcome, ProbeRoleOutcome,
+        };
 
         let probe_sink = SupportProbeSink::new(diagnostics);
         let (rgb_dev, ir_dev) = (self.rgb_dev.clone(), self.ir_dev.clone());
@@ -10653,23 +10826,24 @@ impl Engine {
             std::time::Duration::from_secs(2),
         ) {
             Ok(operation) => operation,
-            Err(_) => {
+            Err(error) => {
                 let selection = unavailable_capture_mode_selection();
                 emit_capture_context(&selection, self.ir_available, &probe_sink);
-                probe_sink.emit_share_safe(
-                    irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
-                        reason: irlume_common::diagnostics::RuntimeViolationLabel::PairOpenFailure,
-                    },
-                );
                 let (schedule, source) = diagnostic_capture_schedule(&selection, self.ir_available);
                 return Ok((
                     support_probe_result(
                         schedule,
                         source,
                         ProbeOutcome::Unavailable,
-                        probe_sink.fallback(),
+                        None,
                         ProbeRoleOutcome::Missing,
                         ProbeRoleOutcome::Missing,
+                        ProbeProvenance {
+                            completed_route: None,
+                            acquisition_failure: Some(probe_acquisition_failure(&error)),
+                            roles_sampled: false,
+                            context_produced: probe_sink.published_context(),
+                        },
                     ),
                     None,
                 ));
@@ -10713,6 +10887,12 @@ impl Engine {
                         ProbeRoleOutcome::Failed
                     },
                     ProbeRoleOutcome::Missing,
+                    ProbeProvenance {
+                        completed_route: captured.is_ok().then_some(ProbeCompletedRoute::RgbOnly),
+                        acquisition_failure: None,
+                        roles_sampled: true,
+                        context_produced: probe_sink.published_context(),
+                    },
                 ),
                 failure_cause,
             ));
@@ -10762,6 +10942,12 @@ impl Engine {
                                         probe_sink.fallback(),
                                         ProbeRoleOutcome::Captured,
                                         ProbeRoleOutcome::Captured,
+                                        ProbeProvenance {
+                                            completed_route: Some(ProbeCompletedRoute::Concurrent),
+                                            acquisition_failure: None,
+                                            roles_sampled: true,
+                                            context_produced: probe_sink.published_context(),
+                                        },
                                     ),
                                     None,
                                 ));
@@ -10780,6 +10966,12 @@ impl Engine {
                                         probe_sink.fallback(),
                                         ProbeRoleOutcome::Failed,
                                         ProbeRoleOutcome::Failed,
+                                        ProbeProvenance {
+                                            completed_route: None,
+                                            acquisition_failure: None,
+                                            roles_sampled: true,
+                                            context_produced: probe_sink.published_context(),
+                                        },
                                     ),
                                     Some(error.cause()),
                                 ));
@@ -10829,6 +11021,12 @@ impl Engine {
                     ProbeRoleOutcome::Captured
                 } else {
                     ProbeRoleOutcome::Failed
+                },
+                ProbeProvenance {
+                    completed_route: captured.is_ok().then_some(ProbeCompletedRoute::Sequential),
+                    acquisition_failure: None,
+                    roles_sampled: true,
+                    context_produced: probe_sink.published_context(),
                 },
             ),
             failure_cause,

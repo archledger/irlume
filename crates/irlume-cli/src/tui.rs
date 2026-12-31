@@ -21,6 +21,9 @@ mod launch;
 mod observations;
 mod polling;
 mod render;
+#[cfg(test)]
+pub(crate) mod sheets;
+#[cfg(not(test))]
 mod sheets;
 mod theme;
 mod ui_prefs;

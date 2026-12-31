@@ -2048,9 +2048,21 @@
             "$ref": "#/$defs/supportCheck"
           }
         },
+        "event_query": {
+          "description": "Effective recent-event window, retention ceiling, event cap, daemon uptime, account scope, restart boundary, and evidenced incomplete-coverage reasons.",
+          "$ref": "#/$defs/supportEventQuery"
+        },
+        "readiness": {
+          "description": "Daemon startup/ready state, CLI vs daemon version comparison, confirmed inference backend, sensor tier, route-aware required PAD availability, model cache state, and capture block.",
+          "$ref": "#/$defs/supportReadiness"
+        },
+        "environment": {
+          "description": "Bounded, allowlisted distro series, caller session vs login manager summary, PAM role/mode/drift state, systemd unit states, and AppArmor/SELinux confinement enums.",
+          "$ref": "#/$defs/supportEnvironment"
+        },
         "daemon": {
           "description": "The daemon's share-safe snapshot (uptime, retained history, capture schedule, sanitized camera context including optional passive `uvc_descriptor` facts, recent share-safe events). Absent when the daemon did not answer; `unavailable` then names why. The cameras' `qualification_token` and the capture's `qualification_context` and `runtime_context` are keyed for each document, so values equal in the daemon's snapshot stay equal within one document and two documents carry unrelated values (ADR-0008, amendment 2026-11-12).",
-          "type": "object"
+          "$ref": "#/$defs/supportDaemonSnapshot"
         },
         "unavailable": {
           "description": "Each section the report could not fill, and why. Empty when every section was filled.",
@@ -2058,6 +2070,1057 @@
           "items": {
             "$ref": "#/$defs/supportUnavailable"
           }
+        }
+      }
+    },
+    "supportDigestToken": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "supportOperationId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "supportSafeLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_.:+-]+$"
+    },
+    "supportCaptureSchedule": {
+      "enum": [
+        "sequential",
+        "concurrent"
+      ]
+    },
+    "supportCaptureScheduleSource": {
+      "enum": [
+        "environment_override",
+        "stored_qualification",
+        "sequential_default",
+        "runtime_health",
+        "no_ir_pair"
+      ]
+    },
+    "supportQualificationState": {
+      "enum": [
+        "qualified_concurrent",
+        "measured_sequential",
+        "unqualified_no_authority",
+        "unqualified_context_changed",
+        "inconclusive",
+        "unreadable",
+        "no_ir_pair"
+      ]
+    },
+    "supportQualificationReason": {
+      "enum": [
+        "concurrent_unavailable",
+        "delivered_rate_shortfall",
+        "signal_loss",
+        "invalid_provenance",
+        "no_stored_authority",
+        "context_changed",
+        "incomplete_rounds",
+        "dim_scene",
+        "contract_drift",
+        "missing_provenance",
+        "store_unreadable"
+      ]
+    },
+    "supportRuntimeViolationLabel": {
+      "enum": [
+        "concurrent_capture_failure",
+        "pair_open_failure",
+        "pair_arm_failure",
+        "pair_rate_establishment_failure",
+        "stream_recovery",
+        "missing_runtime_contract",
+        "camera_generation_changed",
+        "stream_contract_mismatch",
+        "delivered_rate_shortfall",
+        "continuity_loss",
+        "active_ir_missing",
+        "confirmed_signal_loss"
+      ]
+    },
+    "supportExactFraction": {
+      "type": "object",
+      "required": [
+        "numerator",
+        "denominator"
+      ],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "supportStreamContract": {
+      "type": "object",
+      "required": [
+        "width",
+        "height",
+        "fourcc",
+        "interval"
+      ],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fourcc": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 4,
+          "pattern": "^[!-~]{4}$"
+        },
+        "interval": {
+          "$ref": "#/$defs/supportExactFraction"
+        }
+      }
+    },
+    "supportMsXu": {
+      "type": "object",
+      "required": [
+        "unit_id",
+        "face_auth",
+        "metadata",
+        "ir_torch"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "face_auth": {
+          "type": "boolean"
+        },
+        "metadata": {
+          "type": "boolean"
+        },
+        "ir_torch": {
+          "type": "boolean"
+        }
+      }
+    },
+    "supportUvcDescriptor": {
+      "type": "object",
+      "required": [
+        "bcd_device"
+      ],
+      "properties": {
+        "bcd_device": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "bcd_uvc": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "ms_xu": {
+          "$ref": "#/$defs/supportMsXu"
+        }
+      }
+    },
+    "supportSanitizedCamera": {
+      "type": "object",
+      "required": [
+        "vid",
+        "pid",
+        "role",
+        "interface_number",
+        "driver",
+        "backend",
+        "speed_millimbps",
+        "controller",
+        "usb_bus",
+        "usb_port_chain",
+        "lifecycle_generation",
+        "serial_present",
+        "descriptor_token",
+        "requested",
+        "accepted"
+      ],
+      "properties": {
+        "vid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "role": {
+          "enum": [
+            "rgb",
+            "ir"
+          ]
+        },
+        "interface_number": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "driver": {
+          "$ref": "#/$defs/supportSafeLabel"
+        },
+        "backend": {
+          "$ref": "#/$defs/supportSafeLabel"
+        },
+        "speed_millimbps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "controller": {
+          "$ref": "#/$defs/supportSafeLabel"
+        },
+        "usb_bus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "usb_port_chain": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 255
+          }
+        },
+        "lifecycle_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "serial_present": {
+          "type": "boolean"
+        },
+        "descriptor_token": {
+          "$ref": "#/$defs/supportDigestToken"
+        },
+        "qualification_token": {
+          "$ref": "#/$defs/supportDigestToken"
+        },
+        "uvc_descriptor": {
+          "$ref": "#/$defs/supportUvcDescriptor"
+        },
+        "requested": {
+          "$ref": "#/$defs/supportStreamContract"
+        },
+        "accepted": {
+          "$ref": "#/$defs/supportStreamContract"
+        }
+      }
+    },
+    "supportRateShortfallEvidence": {
+      "type": "object",
+      "required": [
+        "role",
+        "failure_count",
+        "delivered_num",
+        "delivered_den",
+        "floor_num",
+        "floor_den",
+        "tolerance_percent",
+        "window_count",
+        "window_span_us"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "rgb",
+            "ir"
+          ]
+        },
+        "failure_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivered_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivered_den": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "floor_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "floor_den": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tolerance_percent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_span_us": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "supportRateShortfallsByRole": {
+      "type": "object",
+      "properties": {
+        "rgb": {
+          "$ref": "#/$defs/supportRateShortfallEvidence"
+        },
+        "ir": {
+          "$ref": "#/$defs/supportRateShortfallEvidence"
+        }
+      }
+    },
+    "supportRateShortfallsByArm": {
+      "type": "object",
+      "properties": {
+        "sequential": {
+          "$ref": "#/$defs/supportRateShortfallsByRole"
+        },
+        "concurrent": {
+          "$ref": "#/$defs/supportRateShortfallsByRole"
+        }
+      }
+    },
+    "supportCaptureStatus": {
+      "type": "object",
+      "required": [
+        "schedule",
+        "source",
+        "qualification_state"
+      ],
+      "properties": {
+        "schedule": {
+          "$ref": "#/$defs/supportCaptureSchedule"
+        },
+        "source": {
+          "$ref": "#/$defs/supportCaptureScheduleSource"
+        },
+        "runtime_context": {
+          "$ref": "#/$defs/supportDigestToken"
+        },
+        "qualification_state": {
+          "$ref": "#/$defs/supportQualificationState"
+        },
+        "qualification_reason": {
+          "$ref": "#/$defs/supportQualificationReason"
+        },
+        "qualification_context": {
+          "$ref": "#/$defs/supportDigestToken"
+        },
+        "runtime_degradation": {
+          "$ref": "#/$defs/supportRuntimeViolationLabel"
+        },
+        "authoritative_rate_shortfalls": {
+          "$ref": "#/$defs/supportRateShortfallsByArm"
+        },
+        "latest_attempt_rate_shortfalls": {
+          "$ref": "#/$defs/supportRateShortfallsByArm"
+        },
+        "context_source": {
+          "enum": [
+            "live_probe",
+            "retained",
+            "unknown"
+          ]
+        },
+        "context_age": {
+          "enum": [
+            "current_operation",
+            "under_1m",
+            "minutes_1_to_5",
+            "minutes_5_to_30",
+            "over_30m",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "supportShareSafeEventKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "role",
+            "generation"
+          ],
+          "properties": {
+            "event": {
+              "const": "lifecycle_changed"
+            },
+            "role": {
+              "enum": [
+                "rgb",
+                "ir"
+              ]
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "schedule",
+            "source"
+          ],
+          "properties": {
+            "event": {
+              "const": "capture_schedule_selected"
+            },
+            "schedule": {
+              "$ref": "#/$defs/supportCaptureSchedule"
+            },
+            "source": {
+              "$ref": "#/$defs/supportCaptureScheduleSource"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "state"
+          ],
+          "properties": {
+            "event": {
+              "const": "qualification_changed"
+            },
+            "state": {
+              "$ref": "#/$defs/supportQualificationState"
+            },
+            "reason": {
+              "$ref": "#/$defs/supportQualificationReason"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "reason"
+          ],
+          "properties": {
+            "event": {
+              "const": "capture_fallback"
+            },
+            "reason": {
+              "$ref": "#/$defs/supportRuntimeViolationLabel"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "event",
+            "outcome"
+          ],
+          "properties": {
+            "event": {
+              "const": "operation_finished"
+            },
+            "outcome": {
+              "enum": [
+                "granted",
+                "denied",
+                "completed",
+                "failed",
+                "cancelled",
+                "unavailable"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "supportShareSafeEvent": {
+      "type": "object",
+      "required": [
+        "sequence",
+        "age_ms",
+        "operation_id",
+        "operation",
+        "kind"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "age_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1800000
+        },
+        "operation_id": {
+          "$ref": "#/$defs/supportOperationId"
+        },
+        "operation": {
+          "enum": [
+            "authentication",
+            "enrollment",
+            "identification",
+            "capture_qualification",
+            "camera_diagnostics",
+            "support_probe",
+            "status",
+            "lifecycle"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/supportShareSafeEventKind"
+        }
+      }
+    },
+    "supportDaemonSnapshot": {
+      "type": "object",
+      "required": [
+        "support_schema",
+        "daemon_uptime_ms",
+        "retained_history_ms",
+        "cameras",
+        "events",
+        "unavailable"
+      ],
+      "properties": {
+        "support_schema": {
+          "const": 1
+        },
+        "daemon_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retained_history_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1800000
+        },
+        "queried_since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1800000
+        },
+        "max_events": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "events_truncated_by_cap": {
+          "type": "boolean"
+        },
+        "capture": {
+          "$ref": "#/$defs/supportCaptureStatus"
+        },
+        "cameras": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/supportSanitizedCamera"
+          }
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/supportShareSafeEvent"
+          }
+        },
+        "unavailable": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/supportUnavailable"
+          }
+        }
+      }
+    },
+    "supportEventQuery": {
+      "type": "object",
+      "required": [
+        "requested_since_ms",
+        "effective_since_ms",
+        "clamped_to_retention",
+        "retention_ceiling_ms",
+        "max_events",
+        "clears_on_restart",
+        "account_scope",
+        "incomplete_reasons"
+      ],
+      "properties": {
+        "requested_since_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "effective_since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1800000
+        },
+        "clamped_to_retention": {
+          "type": "boolean"
+        },
+        "retention_ceiling_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1800000
+        },
+        "max_events": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "clears_on_restart": {
+          "type": "boolean"
+        },
+        "daemon_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "account_scope": {
+          "enum": [
+            "own_and_daemon",
+            "all_accounts",
+            "unknown"
+          ]
+        },
+        "incomplete_reasons": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "enum": [
+              "clamped_to_retention_ceiling",
+              "daemon_started_within_window",
+              "event_cap_reached",
+              "eviction_tracking_overflow"
+            ]
+          }
+        },
+        "truncation_coverage_unknown": {
+          "type": "boolean"
+        }
+      }
+    },
+    "supportPadState": {
+      "enum": [
+        "loaded",
+        "disabled",
+        "missing",
+        "load_failed",
+        "unknown"
+      ]
+    },
+    "supportInferenceBackend": {
+      "enum": [
+        "hybrid",
+        "litert",
+        "unknown"
+      ]
+    },
+    "supportReadiness": {
+      "type": "object",
+      "required": [
+        "cli_version",
+        "version_match",
+        "state",
+        "configured_backend",
+        "active_backend",
+        "configured_vs_active",
+        "tier",
+        "rgb_pad",
+        "ir_pad",
+        "required_pad_ready",
+        "model_cache"
+      ],
+      "properties": {
+        "cli_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "daemon_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._+-]+$"
+        },
+        "version_match": {
+          "enum": [
+            "match",
+            "mismatch",
+            "unknown"
+          ]
+        },
+        "state": {
+          "enum": [
+            "ready",
+            "starting",
+            "unknown"
+          ]
+        },
+        "configured_backend": {
+          "$ref": "#/$defs/supportInferenceBackend"
+        },
+        "active_backend": {
+          "$ref": "#/$defs/supportInferenceBackend"
+        },
+        "configured_vs_active": {
+          "enum": [
+            "match",
+            "differs",
+            "selection_changed",
+            "unknown"
+          ]
+        },
+        "tier": {
+          "enum": [
+            "secure",
+            "convenience",
+            "none",
+            "unknown"
+          ]
+        },
+        "mesh_loaded": {
+          "type": "boolean"
+        },
+        "ir_adapter_loaded": {
+          "type": "boolean"
+        },
+        "rgb_pad": {
+          "$ref": "#/$defs/supportPadState"
+        },
+        "ir_pad": {
+          "$ref": "#/$defs/supportPadState"
+        },
+        "required_pad_ready": {
+          "enum": [
+            "ready",
+            "unavailable_password_fallback",
+            "not_applicable",
+            "unknown"
+          ]
+        },
+        "model_cache": {
+          "enum": [
+            "active",
+            "active_fsverity",
+            "disabled",
+            "fallback",
+            "not_applicable",
+            "unknown"
+          ]
+        },
+        "capture_blocked": {
+          "type": "boolean"
+        },
+        "split_trust": {
+          "type": "boolean"
+        }
+      }
+    },
+    "supportCallerSession": {
+      "type": "object",
+      "required": [
+        "desktop_family",
+        "session_type",
+        "elevated_caller"
+      ],
+      "properties": {
+        "desktop_family": {
+          "enum": [
+            "kde",
+            "gnome",
+            "cosmic",
+            "cinnamon",
+            "xfce",
+            "mate",
+            "hyprland",
+            "sway",
+            "wlroots",
+            "other",
+            "unknown"
+          ]
+        },
+        "session_type": {
+          "enum": [
+            "wayland",
+            "x11",
+            "tty",
+            "headless",
+            "unknown"
+          ]
+        },
+        "elevated_caller": {
+          "type": "boolean"
+        }
+      }
+    },
+    "supportLoginManager": {
+      "type": "object",
+      "required": [
+        "class",
+        "recognized"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "sddm",
+            "plasma_login_manager",
+            "gdm",
+            "lightdm",
+            "greetd",
+            "cosmic_greeter",
+            "ly",
+            "other_unrecognized",
+            "unknown"
+          ]
+        },
+        "recognized": {
+          "type": "boolean"
+        }
+      }
+    },
+    "supportPamSurface": {
+      "type": "object",
+      "required": [
+        "role",
+        "wired",
+        "read_state"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "login",
+            "login_fingerprint",
+            "lock",
+            "sudo",
+            "polkit"
+          ]
+        },
+        "wired": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "face_first",
+            "on_demand",
+            "keyring",
+            "verify"
+          ]
+        },
+        "read_state": {
+          "enum": [
+            "readable",
+            "non_utf8",
+            "unreadable"
+          ]
+        }
+      }
+    },
+    "supportPamSummary": {
+      "type": "object",
+      "required": [
+        "surfaces",
+        "override_drift",
+        "regenerator"
+      ],
+      "properties": {
+        "surfaces": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/supportPamSurface"
+          }
+        },
+        "override_drift": {
+          "enum": [
+            "none",
+            "in_sync",
+            "drifted",
+            "unknown"
+          ]
+        },
+        "regenerator": {
+          "enum": [
+            "authselect",
+            "pam_auth_update",
+            "none",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "supportUnitState": {
+      "enum": [
+        "active",
+        "activating",
+        "inactive",
+        "disabled",
+        "masked",
+        "failed",
+        "not_found",
+        "not_applicable",
+        "unsupported_host",
+        "unknown"
+      ]
+    },
+    "supportUnitStates": {
+      "type": "object",
+      "required": [
+        "irlumed_socket",
+        "irlumed_service",
+        "reconcile_path",
+        "reconcile_timer",
+        "lightdm_refresh_path",
+        "lightdm_refresh_timer"
+      ],
+      "properties": {
+        "irlumed_socket": {
+          "$ref": "#/$defs/supportUnitState"
+        },
+        "irlumed_service": {
+          "$ref": "#/$defs/supportUnitState"
+        },
+        "reconcile_path": {
+          "$ref": "#/$defs/supportUnitState"
+        },
+        "reconcile_timer": {
+          "$ref": "#/$defs/supportUnitState"
+        },
+        "lightdm_refresh_path": {
+          "$ref": "#/$defs/supportUnitState"
+        },
+        "lightdm_refresh_timer": {
+          "$ref": "#/$defs/supportUnitState"
+        }
+      }
+    },
+    "supportConfinement": {
+      "type": "object",
+      "required": [
+        "apparmor",
+        "selinux_mode",
+        "selinux_module",
+        "selinux_socket_label"
+      ],
+      "properties": {
+        "apparmor": {
+          "enum": [
+            "enforce",
+            "complain",
+            "unconfined",
+            "other_confined",
+            "disabled",
+            "unknown"
+          ]
+        },
+        "selinux_mode": {
+          "enum": [
+            "enforcing",
+            "permissive",
+            "disabled",
+            "unknown"
+          ]
+        },
+        "selinux_module": {
+          "enum": [
+            "loaded",
+            "not_loaded",
+            "unknown_requires_root",
+            "not_applicable",
+            "unknown"
+          ]
+        },
+        "selinux_socket_label": {
+          "enum": [
+            "expected_type",
+            "other_type",
+            "not_applicable",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "supportEnvironment": {
+      "type": "object",
+      "required": [
+        "distro_family",
+        "caller_session",
+        "login_manager",
+        "pam",
+        "service_manager",
+        "units",
+        "confinement"
+      ],
+      "properties": {
+        "distro_family": {
+          "enum": [
+            "fedora",
+            "ubuntu",
+            "debian",
+            "arch",
+            "nixos",
+            "other_unknown"
+          ]
+        },
+        "release_series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "pattern": "^[A-Za-z0-9.]+$"
+        },
+        "kernel_series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "caller_session": {
+          "$ref": "#/$defs/supportCallerSession"
+        },
+        "login_manager": {
+          "$ref": "#/$defs/supportLoginManager"
+        },
+        "pam": {
+          "$ref": "#/$defs/supportPamSummary"
+        },
+        "service_manager": {
+          "enum": [
+            "systemd",
+            "non_systemd",
+            "unknown"
+          ]
+        },
+        "units": {
+          "$ref": "#/$defs/supportUnitStates"
+        },
+        "confinement": {
+          "$ref": "#/$defs/supportConfinement"
         }
       }
     },

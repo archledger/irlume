@@ -491,6 +491,23 @@ fn support_report_publishes_one_private_inspectable_text_file() {
     for stream in [&second_stdout, &second_stderr] {
         assert!(!stream.contains("https://"), "{stream}");
     }
+
+    // DIAG-BUG-020: repeated inline prefixes must be rejected without creating files.
+    let nested_out = sandbox.path("work/nested-case.txt");
+    for bad_args in [
+        vec!["support-report", "--since=--since=10m"],
+        vec!["support-report", "--output=--output=case.txt"],
+        vec![
+            "support-report",
+            "--since=--since=10m",
+            "--output=--output=case.txt",
+        ],
+    ] {
+        let (code, _, stderr) = run(&mut sandbox.cmd_with_fakes(&bad_args));
+        assert_eq!(code, 2, "{bad_args:?}: stderr={stderr}");
+    }
+    assert!(!sandbox.path("case.txt").exists());
+    assert!(!nested_out.exists());
 }
 
 /// A report made as root (here root of a user namespace, with no daemon)
@@ -2903,11 +2920,11 @@ fn support_report_keys_context_tokens_for_each_report() {
     distinct.dedup();
     assert_eq!(distinct.len(), seen.len(), "{seen:?}");
     // Each of the three reports asks, in order, irlumed's TPM readiness,
-    // the running account's recovery status, then one snapshot; nothing
-    // else.
+    // the running account's recovery status, one snapshot, then passive
+    // memory-only Health; nothing else (zero camera probes).
     let requests = log.lock().unwrap();
-    assert_eq!(requests.len(), 9, "{requests:?}");
-    for asked in requests.chunks(3) {
+    assert_eq!(requests.len(), 12, "{requests:?}");
+    for asked in requests.chunks(4) {
         assert!(
             matches!(
                 asked,
@@ -2915,6 +2932,7 @@ fn support_report_keys_context_tokens_for_each_report() {
                     Request::TpmReadiness,
                     Request::RecoveryStatus { user },
                     Request::SupportSnapshot { .. },
+                    Request::Health,
                 ] if user == ACCOUNT
             ),
             "{requests:?}"
@@ -2998,14 +3016,16 @@ fn support_report_probe_prints_keyed_context_tokens() {
         assert!(!text.contains(served), "{served} in {text}");
     }
     // With no TPM device node in the namespace, the report also asks
-    // irlumed's read-only TPM questions for `tpm_present` (#1460); the
-    // support request itself is the one probe.
+    // irlumed's read-only TPM questions for `tpm_present` (#1460) and passive
+    // Health for readiness; the support request itself is the one probe.
     let requests = log.lock().unwrap();
-    let (tpm, support): (Vec<_>, Vec<_>) = requests
+    let (tpm, rest): (Vec<_>, Vec<_>) = requests
         .iter()
         .partition(|r| matches!(r, Request::TpmReadiness | Request::RecoveryStatus { .. }));
-    assert_eq!(support.len(), 1, "{requests:?}");
-    assert!(matches!(support[0], Request::SupportProbe { .. }));
+    assert!(
+        matches!(rest[..], [Request::SupportProbe { .. }, Request::Health]),
+        "{requests:?}"
+    );
     assert!(
         matches!(
             tpm[..],

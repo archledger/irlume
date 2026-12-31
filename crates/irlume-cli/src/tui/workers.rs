@@ -2783,8 +2783,9 @@ pub(in crate::tui) fn enroll_add_camera_args(
         user.to_string(),
     ];
     if let Some(name) = profile.filter(|s| !s.is_empty()) {
-        args.push("--name".to_string());
-        args.push(name.to_string());
+        // Use `--name=<profile>` so option-shaped stored profile names (e.g. `--reset`)
+        // are parsed unambiguously as the profile name rather than a CLI flag.
+        args.push(format!("--name={name}"));
     }
     args.push("--camera-choice".to_string());
     args.push(json);

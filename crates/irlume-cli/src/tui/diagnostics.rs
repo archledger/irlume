@@ -1316,6 +1316,17 @@ impl App {
             .is_some_and(|r| r.label == label)
     }
 
+    /// Effective severity of a Diagnostics check: a check currently showing
+    /// `"Checking again"` is treated as `Sev::Unknown` across category filters,
+    /// summary counts, and rendered rows so they never disagree.
+    pub(in crate::tui) fn effective_check_sev(&self, check: &Check) -> Sev {
+        if self.is_repair_rechecking(&check.label) {
+            Sev::Unknown
+        } else {
+            check.sev
+        }
+    }
+
     /// Which refresh workers `(light, machine, profiles)` supply fresh data
     /// for a repaired Diagnostics check label so `"Checking again"` never
     /// clears early while a required post-repair worker is still pending.

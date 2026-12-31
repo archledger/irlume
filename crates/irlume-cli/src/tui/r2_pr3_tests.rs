@@ -1304,8 +1304,27 @@ fn r2_parity_018_to_034_refresh_auth_diag_config_palette_f2_fp_gkr_secondary() {
             assert_eq!(profile.as_deref(), Some("bob"));
             let argv = workers::enroll_add_camera_args("testuser", choice, profile.as_deref())
                 .expect("argv");
-            assert!(argv.windows(2).any(|w| w == ["--name", "bob"]));
+            assert!(
+                argv.iter().any(|a| a == "--name=bob"),
+                "expected single --name=bob arg: {argv:?}"
+            );
             assert!(argv.iter().any(|a| a == "--camera-choice"));
+
+            // Option-shaped stored profile names (e.g. `--reset`) must pass as
+            // `--name=--reset` and parse cleanly without tripping `--reset`.
+            let opt_argv = workers::enroll_add_camera_args("testuser", choice, Some("--reset"))
+                .expect("option-shaped profile argv");
+            assert!(
+                opt_argv.iter().any(|a| a == "--name=--reset"),
+                "expected --name=--reset single argv token: {opt_argv:?}"
+            );
+            let parsed = crate::enroll_cmd::parse_ordinary_enroll_args(&opt_argv)
+                .expect("parse_ordinary_enroll_args must accept --name=--reset");
+            assert_eq!(parsed.name.as_deref(), Some("--reset"));
+            assert!(matches!(
+                parsed.mode,
+                crate::enroll_cmd::EnrollMode::AddCamera
+            ));
         }
         _ => panic!("expected EnrollAddCamera confirmation with selected profile"),
     }
@@ -1515,6 +1534,24 @@ fn r2_pr1759_diagnostics_recheck_waits_for_machine_worker_before_clearing() {
         app.is_repair_rechecking("Login connection"),
         "Light completion alone must not clear Checking again for machine-probed Login connection"
     );
+    // Category filtering must treat the rechecking check as Sev::Unknown (matching
+    // summary counts and rendering) rather than raw Sev::Fail.
+    let login_now = app
+        .repair
+        .iter()
+        .position(|c| c.label == "Login connection")
+        .expect("Login connection row present while rechecking");
+    app.repair_tab = DiagnosticsTab::Failed;
+    assert!(
+        !app.filtered_repair_indices().contains(&login_now),
+        "Failed filter must exclude a check that is currently Checking again"
+    );
+    app.repair_tab = DiagnosticsTab::Unknown;
+    assert!(
+        app.filtered_repair_indices().contains(&login_now),
+        "Unknown filter must include a check that is currently Checking again"
+    );
+    app.repair_tab = DiagnosticsTab::All;
     let after_light = draw_text_at(&app, 120, 32);
     assert!(
         after_light.contains("Checking again")

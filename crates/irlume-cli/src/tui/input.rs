@@ -1456,7 +1456,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, check)| {
-                self.repair_tab.matches(check.sev)
+                self.repair_tab.matches(self.effective_check_sev(check))
                     && query.is_none_or(|q| {
                         Self::filter_matches(q, &format!("{} {}", check.label, check.detail))
                     })

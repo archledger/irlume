@@ -146,6 +146,36 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden TUI target safety, pointer/modal physics, Linux console contrast, and
+  CLI/TUI parity (`#1759`): scope Cameras context-menu Tune/Qualification
+  actions strictly to the verified configured pair and display safe
+  affected-target scope lines in confirmation modals; combine systemd drop-in
+  state with live `Health.debug_logging_active` so active daemon tracing never
+  reads `OFF`; replace `SetupUnavailable` `"nothing enrolled"` wording with
+  actionable check guidance; disclose last-profile retirement and dual-backend
+  (`Hybrid` + `LiteRT`) scope before F2 profile deletion/wipe; fix horizontal
+  thumb-drag retargeting across all five lists, wheel tail-follow row sync,
+  top-layer right-click and toast hit priority, compact `Ctrl+K` vanished
+  notices, overflowing Input modal keyboard scrolling, resized `LogsDrawer`
+  thumb anchoring, `Home`/`End` in scrollable sheets, empty-filter actions,
+  inspector scroll resets, `TERM=linux` normal-intensity reversed chips and
+  Braille-free viewfinder, and clean line-boundary Support Report preview
+  truncation; upgrade `LogsDrawer` to source-aware `journalctl --all`
+  selection (`Auth` vs `Helpers` with full greeter/locker and `pam_irlume_view`
+  coverage); add Overview-to-Diagnostics focused deep-linking and worker-gated
+  post-repair `"Checking again"` state unified across rows, summary counts, and
+  category filters; and close CLI/TUI parity gaps (daemon reach, typed profile
+  query failures, unconfirmed backend handling, `CheckReason::RequiresAdmin`,
+  GNOME token drift/delivery prerequisites, unified TPM presence, camera-less
+  Faces/Recovery maintenance, PAM `SurfaceReadState` and NixOS/LightDM guards,
+  primary Refresh and stale secondary camera removal, `AuthTestSheet` policy
+  verdicts, conditional `[e]` custom `grace_ms` entry and `config reset --all`,
+  offline `Ctrl+K` saved camera controls, fingerprint-only first-run flow,
+  `--name=<profile>` secondary camera target selection, and F2
+  `--rgb-format`, `--concurrent --compare-formats`, `camera-tune --emit-record`
+  / `--verify-record`, `login rollback --json`, `split experimental status`,
+  admin `trace summary`, and `-90s` `logs --since` routes).
+
 - Harden liveness NaN/Inf fail-closed predicates, root-to-user helper
   privilege isolation, daemon idle power and resume hooks, and backend feature
   gating: rewrite `LivenessGate::evaluate_rgb_only` failure checks as positive

@@ -10667,8 +10667,8 @@ fn config_set_and_reset_enforce_validation_root_nixos_and_security_gates() {
         run(&mut sb.isolated_root_cmd(&["config", "set", "ignore_lid_state", "1", "--yes"], &[]));
     assert_eq!(code, 0, "{out} {err}");
     assert!(
-        out.contains("D-Bus monitor") && out.contains("sudo systemctl restart irlumed"),
-        "ignore_lid_state must explain live check + D-Bus monitor restart: {out}"
+        out.contains("no daemon restart required"),
+        "ignore_lid_state must explain live apply without daemon restart: {out}"
     );
 
     let (code, out, err) = run(&mut sb.isolated_root_cmd(

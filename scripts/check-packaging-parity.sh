@@ -1128,7 +1128,11 @@ else
   printf '  MISS  %-34s %s\n' "explicit socket activation" "nix/module.nix"
   fail=1
 fi
-if grep -Eq -- 'after[[:space:]]*=[[:space:]]*\[.*"multi-user\.target".*\];' < <(uncommented nix/module.nix); then
+if python3 -c '
+import re, sys
+text = sys.stdin.read()
+sys.exit(0 if re.search(r"\bafter\s*=\s*\[[^\]]*\"multi-user\.target\"[^\]]*\];", text, re.S) else 1)
+' < <(uncommented nix/module.nix); then
   printf '  MISS  %-34s %s\n' "no multi-user.target boot cycle" "nix/module.nix"
   fail=1
 else

@@ -728,9 +728,9 @@ pub const ALL_SETTINGS: [SettingDef; 23] = [
         category: SettingCategory::CameraHardware,
         value_kind: SettingValueKind::Bool,
         default_value: Some("0"),
-        apply_mode: SettingApplyMode::RestartRecommended,
+        apply_mode: SettingApplyMode::Live,
         safety: SettingSafety::SecurityImpact,
-        summary: "Ignore systemd-logind LidClosed state (live per check; restart skips persistent D-Bus monitor)",
+        summary: "Ignore systemd-logind LidClosed state (live per check; PrepareForSleep D-Bus monitor stays active)",
     },
     SettingDef {
         key: SettingKey::ParallelStreamStart,

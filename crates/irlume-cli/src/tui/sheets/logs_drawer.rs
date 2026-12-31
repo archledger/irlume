@@ -238,9 +238,9 @@ pub(in crate::tui) fn journalctl_drawer_args_for(source: LogSource) -> Vec<Strin
 /// Source-aware `journalctl` arguments for Phase 2 live follow streaming after
 /// the initial bounded reverse history scan, handing off cleanly via
 /// `--after-cursor=` when Phase 1 observed any journal entry (even a
-/// non-matching entry) or following from `-b` without `-n 0` when Phase 1 saw
-/// an empty matching boot journal so entries logged between phases are never
-/// dropped.
+/// non-matching entry) or following from `-b --no-tail` when Phase 1 saw an
+/// empty matching boot journal so >10 inter-phase entries are never truncated
+/// by `journalctl -f`'s default 10-line tail.
 pub(in crate::tui) fn journalctl_drawer_follow_args_for(
     source: LogSource,
     after_cursor: Option<&str>,
@@ -250,6 +250,7 @@ pub(in crate::tui) fn journalctl_drawer_follow_args_for(
         Some(cursor) => args.push(format!("--after-cursor={cursor}")),
         None => {
             args.push("-b".into());
+            args.push("--no-tail".into());
         }
     }
     args.extend(

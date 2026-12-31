@@ -2490,9 +2490,10 @@ fn r2_pr1759_round2_cameraless_refresh_poll_absent_mutation_scope_and_logs_phase
     let empty_follow = journalctl_drawer_follow_args_for(LogSource::Auth, None);
     assert!(
         empty_follow.iter().any(|a| a == "-b")
+            && empty_follow.iter().any(|a| a == "--no-tail")
             && empty_follow.iter().any(|a| a == "-f")
             && !empty_follow.iter().any(|a| a == "-n"),
-        "empty-journal Phase 2 follow must use -b -f without -n 0 to avoid dropping inter-phase entries: {empty_follow:?}"
+        "empty-journal Phase 2 follow must use -b --no-tail -f without -n 0 to avoid dropping inter-phase entries: {empty_follow:?}"
     );
 
     // #7: Benign stderr warning on exit 0 continues into Phase 2, fatal exit avoids duplicates,

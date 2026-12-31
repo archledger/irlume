@@ -1316,34 +1316,71 @@ impl App {
             .is_some_and(|r| r.label == label)
     }
 
+    /// Which refresh workers `(light, machine, profiles)` supply fresh data
+    /// for a repaired Diagnostics check label so `"Checking again"` never
+    /// clears early while a required post-repair worker is still pending.
+    fn repair_recheck_workers(label: &str) -> (bool, bool, bool) {
+        match label {
+            "Login connection" | "Vendor PAM update" | "SELinux policy" | "Fingerprint reader"
+            | "Login keyring" | "Other face auth" | "Secure Boot" | "TPM" => (false, true, false),
+            "Debug tracing" | "FP keyring unlock" | "AppArmor" | "Keyring seal"
+            | "Inference runtime" | "ONNX Runtime" | "LiteRT runtime" => (true, true, false),
+            "Method wiring" => (false, true, true),
+            "Enrollment" | "IR calibration" | "Legacy eyes-open" => (false, false, true),
+            "Daemon (irlumed)" | "Daemon" | "Daemon version" | "Cameras" | "Camera"
+            | "Recovery backstop" => (true, false, false),
+            _ => (false, false, false),
+        }
+    }
+
     /// Arm the `"Checking again"` pending re-check state for `label`, bound to
-    /// the worker completion timestamps observed at the time the repair ended
-    /// so stale pre-repair observations can never turn the check green early.
+    /// the current-generation worker completion counters at the time the repair
+    /// was confirmed so stale pre-repair observations never clear it early.
     pub(in crate::tui) fn arm_repair_recheck(&mut self, label: String) {
         self.repair_recheck = Some(RepairRecheck {
             label,
-            light_completed: self.freshness.cycle(Worker::Light).completed,
-            machine_completed: self.freshness.cycle(Worker::Machine).completed,
-            profiles_completed: self.freshness.cycle(Worker::Profiles).completed,
+            light_completions: self.freshness.cycle(Worker::Light).current_completions(),
+            machine_completions: self.freshness.cycle(Worker::Machine).current_completions(),
+            profiles_completions: self.freshness.cycle(Worker::Profiles).current_completions(),
         });
     }
 
-    /// Clear `repair_recheck` once at least one relevant post-repair worker
-    /// cycle has completed (fresh observation landed).
+    /// Clear `repair_recheck` only once every post-repair worker required for
+    /// the repaired check has completed a fresh (current-generation) cycle.
     fn maybe_clear_repair_recheck(&mut self) {
         let Some(recheck) = &self.repair_recheck else {
             return;
         };
-        let light_advanced = self.freshness.cycle(Worker::Light).completed
-            != recheck.light_completed
-            && self.freshness.cycle(Worker::Light).completed.is_some();
-        let machine_advanced = self.freshness.cycle(Worker::Machine).completed
-            != recheck.machine_completed
-            && self.freshness.cycle(Worker::Machine).completed.is_some();
-        let profiles_advanced = self.freshness.cycle(Worker::Profiles).completed
-            != recheck.profiles_completed
-            && self.freshness.cycle(Worker::Profiles).completed.is_some();
-        if light_advanced || machine_advanced || profiles_advanced {
+        let light_settled =
+            self.light_load.is_none() && !self.freshness.cycle(Worker::Light).pending();
+        let machine_settled =
+            self.probes_load.is_none() && !self.freshness.cycle(Worker::Machine).pending();
+        let profiles_settled =
+            self.profiles_load.is_none() && !self.freshness.cycle(Worker::Profiles).pending();
+
+        let light_ready = light_settled
+            && self.freshness.cycle(Worker::Light).current_completions()
+                != recheck.light_completions;
+        let machine_ready = machine_settled
+            && self.freshness.cycle(Worker::Machine).current_completions()
+                != recheck.machine_completions;
+        let profiles_ready = profiles_settled
+            && self.freshness.cycle(Worker::Profiles).current_completions()
+                != recheck.profiles_completions;
+
+        let (need_light, need_machine, need_profiles) =
+            Self::repair_recheck_workers(&recheck.label);
+        let done = if need_light || need_machine || need_profiles {
+            (!need_light || light_ready)
+                && (!need_machine || machine_ready)
+                && (!need_profiles || profiles_ready)
+        } else {
+            (light_ready || machine_ready || profiles_ready)
+                && light_settled
+                && machine_settled
+                && profiles_settled
+        };
+        if done {
             let label = recheck.label.clone();
             self.repair_recheck = None;
             if let Some(idx) = self.repair.iter().position(|c| c.label == label) {

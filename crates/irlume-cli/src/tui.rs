@@ -1176,9 +1176,9 @@ enum ResumeEnroll {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RepairRecheck {
     pub(super) label: String,
-    pub(super) light_completed: Option<Instant>,
-    pub(super) machine_completed: Option<Instant>,
-    pub(super) profiles_completed: Option<Instant>,
+    pub(super) light_completions: u64,
+    pub(super) machine_completions: u64,
+    pub(super) profiles_completions: u64,
 }
 
 /// One Repair-tab diagnostic row.

@@ -1383,3 +1383,184 @@ fn r2_tui_ux_001_and_002_confirmation_scope_and_diagnostics_deep_link_recheck() 
     drain_loads(&mut diag);
     wait_live_done(&mut diag);
 }
+
+#[test]
+fn r2_pr1759_settings_grace_ms_advertises_custom_shortcut_in_actions_and_page() {
+    let _sock = dead_socket();
+    use irlume_common::settings::SettingKey;
+
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.screen = SC_SETTINGS;
+    app.settings_snapshot = Some(irlume_common::SettingsSnapshot::default());
+    app.settings_origin = Some(irlume_common::client::SettingsOrigin::Daemon);
+    app.settings_observed_at = Some(app.now());
+
+    let keys = app.settings_section_keys();
+    let grace_idx = keys
+        .iter()
+        .position(|k| *k == SettingKey::GraceMs)
+        .expect("GraceMs present in Settings");
+    let other_idx = keys
+        .iter()
+        .position(|k| *k != SettingKey::GraceMs)
+        .expect("another setting present in Settings");
+
+    // Non-GraceMs row: [e] must NOT be advertised in settings_screen_actions() or rendered page.
+    app.settings_sel = other_idx;
+    assert!(
+        !app.settings_screen_actions().iter().any(|(k, _)| *k == "e"),
+        "non-GraceMs row must omit [e] from settings_screen_actions()"
+    );
+    let other_frame = draw_text_at(&app, 140, 44);
+    assert!(
+        !other_frame.contains("[e] Custom Grace"),
+        "non-GraceMs row must omit [e] Custom Grace from rendered Settings page:\n{other_frame}"
+    );
+    app.on_key(KeyCode::Char('e'));
+    assert!(app.input.is_none());
+
+    // GraceMs row: [e] MUST be advertised in BOTH settings_screen_actions() AND rendered page.
+    app.settings_sel = grace_idx;
+    assert!(
+        app.settings_screen_actions().iter().any(|(k, _)| *k == "e"),
+        "GraceMs row must advertise [e] in settings_screen_actions()"
+    );
+    assert!(
+        app.screen_actions().iter().any(|(k, _)| *k == "e"),
+        "GraceMs row must advertise [e] in screen_actions()"
+    );
+    let grace_frame = draw_text_at(&app, 140, 44);
+    assert!(
+        grace_frame.contains("[e] Custom Grace"),
+        "GraceMs row must advertise [e] Custom Grace in rendered Settings page:\n{grace_frame}"
+    );
+
+    // Filtered view selecting GraceMs also advertises [e] Custom Grace in both places.
+    app.filter_bar = Some(FilterBarState {
+        screen: SC_SETTINGS,
+        editing: false,
+        input: widgets::text_input::TextInput::with_value("grace"),
+    });
+    app.settings_sel = 0;
+    assert!(
+        app.settings_screen_actions().iter().any(|(k, _)| *k == "e"),
+        "filtered GraceMs row must advertise [e] in settings_screen_actions()"
+    );
+    let filtered_frame = draw_text_at(&app, 140, 44);
+    assert!(
+        filtered_frame.contains("[e] Custom Grace"),
+        "filtered GraceMs row must advertise [e] Custom Grace on the page:\n{filtered_frame}"
+    );
+
+    app.on_key(KeyCode::Char('e'));
+    assert!(
+        matches!(app.input, Some((_, _, Pending::GraceMs))),
+        "pressing [e] on GraceMs must open Pending::GraceMs input"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn r2_pr1759_diagnostics_recheck_waits_for_machine_worker_before_clearing() {
+    let _sock = dead_socket();
+
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    app.probes_landed = true;
+    app.probes.reconcile_needed = true;
+    app.run_checks();
+
+    let login_idx = app
+        .repair
+        .iter()
+        .position(|c| c.label == "Login connection" && c.sev == Sev::Fail)
+        .expect("Login connection failure check");
+    app.repair_sel = login_idx;
+    app.apply_fix(login_idx);
+    assert!(app.confirm.is_some());
+    app.on_key(KeyCode::Char('y'));
+    assert!(app.is_repair_rechecking("Login connection"));
+
+    // Simulate post-repair refresh launching Light, Profiles, and Machine concurrently.
+    let now = app.now();
+    let (light_tx, light_rx) = mpsc::channel();
+    let (prof_tx, prof_rx) = mpsc::channel();
+    let (mach_tx, mach_rx) = mpsc::channel();
+    app.light_load = Some(light_rx);
+    app.profiles_load = Some(prof_rx);
+    app.probes_load = Some(mach_rx);
+    app.freshness.cycle_mut(Worker::Light).begin();
+    app.freshness.cycle_mut(Worker::Profiles).begin();
+    app.freshness.cycle_mut(Worker::Machine).begin();
+
+    // 1. Light finishes first while Machine is still pending: Checking again must stay active
+    //    and must not flash the stale `reconcile_needed` failure.
+    let _ = light_tx.send(LightState {
+        daemon_up: true,
+        reach: crate::commands::DaemonReach::Running,
+        capture_blocked: Some(false),
+        health: Some(live_test_health()),
+        preferences: None,
+        keyring_armed: Some(false),
+        keyring_policy: None,
+        keyring_kind: None,
+        recovery: None,
+        observed_at: [Some(now), None, None, None],
+    });
+    app.poll();
+    assert!(
+        app.is_repair_rechecking("Login connection"),
+        "Light completion alone must not clear Checking again for machine-probed Login connection"
+    );
+    let after_light = draw_text_at(&app, 120, 32);
+    assert!(
+        after_light.contains("Checking again")
+            && !after_light.contains("distro PAM regeneration dropped"),
+        "stale reconcile_needed failure must not flash after Light finishes:\n{after_light}"
+    );
+
+    // 2. Profiles finishes while Machine is still pending: Checking again must still stay active.
+    let _ = prof_tx.send(ProfilesOutcome::Loaded {
+        backend_generation: None,
+        profiles: vec![profile("default", &["s1"])],
+        camera_groups: Vec::new(),
+        camera_store_error: None,
+        primary_camera: None,
+        ir_ratio_calibrated: true,
+        require_eyes_open: false,
+    });
+    app.poll();
+    assert!(
+        app.is_repair_rechecking("Login connection"),
+        "Profiles completion alone must not clear Checking again for machine-probed Login connection"
+    );
+    let after_profiles = draw_text_at(&app, 120, 32);
+    assert!(
+        after_profiles.contains("Checking again")
+            && !after_profiles.contains("distro PAM regeneration dropped"),
+        "stale reconcile_needed failure must not flash after Profiles finishes:\n{after_profiles}"
+    );
+
+    // 3. Machine finishes with reconcile_needed = false: Checking again clears cleanly.
+    let fresh_probes = Probes {
+        reconcile_needed: false,
+        login_wired: true,
+        ..Probes::default()
+    };
+    let _ = mach_tx.send(fresh_probes);
+    app.poll();
+    assert!(
+        !app.is_repair_rechecking("Login connection"),
+        "Machine completion must clear Checking again cleanly"
+    );
+    assert!(
+        !app.repair.iter().any(|c| c.label == "Login connection"),
+        "repaired Login connection check must be resolved once fresh Machine probes land"
+    );
+
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}

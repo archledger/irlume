@@ -1950,9 +1950,11 @@ impl App {
 
     pub(super) fn refresh_after_suspend(&mut self, backend_switch: bool) {
         if let Some(recheck) = self.repair_recheck.as_mut() {
-            recheck.light_completed = self.freshness.cycle(Worker::Light).completed;
-            recheck.machine_completed = self.freshness.cycle(Worker::Machine).completed;
-            recheck.profiles_completed = self.freshness.cycle(Worker::Profiles).completed;
+            recheck.light_completions = self.freshness.cycle(Worker::Light).current_completions();
+            recheck.machine_completions =
+                self.freshness.cycle(Worker::Machine).current_completions();
+            recheck.profiles_completions =
+                self.freshness.cycle(Worker::Profiles).current_completions();
         }
         if self.screen == SC_SETTINGS {
             // Nothing polled while the terminal was handed over, so the tier

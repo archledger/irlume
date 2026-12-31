@@ -446,20 +446,50 @@ impl App {
         }
     }
 
+    /// True when the currently highlighted Preferences row is `SettingKey::GraceMs`.
+    pub(in crate::tui) fn settings_grace_ms_selected(&self) -> bool {
+        let keys = self.settings_section_keys();
+        let idx = Self::clamped_setting_selection(
+            self.settings_sel,
+            keys.len(),
+            self.extra_settings_observations().len(),
+        );
+        keys.get(idx).copied() == Some(SettingKey::GraceMs)
+    }
+
     /// Action key table for Preferences (`SC_SETTINGS`), unifying `[o]` as
     /// `Sensor Policy…` and `[c]` as `Readiness…` across buttons, F6, footer,
-    /// and Help, and omitting row-bound `space`/`enter` when zero rows match.
+    /// and Help, conditionally advertising `[e]` `Custom Grace…` when
+    /// `SettingKey::GraceMs` is selected, and omitting row-bound `space`/`enter`
+    /// when zero rows match.
     pub(in crate::tui) fn settings_screen_actions(
         &self,
     ) -> &'static [(&'static str, &'static str)] {
-        let has_rows = self.settings_section_row_count() > 0;
+        let row_mode: u8 = if self.settings_section_row_count() == 0 {
+            0
+        } else if self.settings_grace_ms_selected() {
+            2
+        } else {
+            1
+        };
         match (
             self.consent_override_active(),
             self.biopolicy_override_active(),
             self.restart_needed,
-            has_rows,
+            row_mode,
         ) {
-            (true, true, true, true) => &[
+            (true, true, true, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, true, true, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -469,7 +499,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, true, true, false) => &[
+            (true, true, true, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -477,7 +507,17 @@ impl App {
                 ("R", "Reset Defaults…"),
                 ("x", "Restart irlumed…"),
             ],
-            (true, true, false, true) => &[
+            (true, true, false, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, true, false, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -486,14 +526,26 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, true, false, false) => &[
+            (true, true, false, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
                 ("f", "Filter Category"),
                 ("R", "Reset Defaults…"),
             ],
-            (true, false, true, true) => &[
+            (true, false, true, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, false, true, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -504,7 +556,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, false, true, false) => &[
+            (true, false, true, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -513,7 +565,18 @@ impl App {
                 ("R", "Reset Defaults…"),
                 ("x", "Restart irlumed…"),
             ],
-            (true, false, false, true) => &[
+            (true, false, false, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, false, false, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -523,7 +586,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (true, false, false, false) => &[
+            (true, false, false, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -531,7 +594,19 @@ impl App {
                 ("f", "Filter Category"),
                 ("R", "Reset Defaults…"),
             ],
-            (false, true, true, true) => &[
+            (false, true, true, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, true, true, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -542,7 +617,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, true, true, false) => &[
+            (false, true, true, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -551,7 +626,18 @@ impl App {
                 ("R", "Reset Defaults…"),
                 ("x", "Restart irlumed…"),
             ],
-            (false, true, false, true) => &[
+            (false, true, false, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, true, false, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -561,7 +647,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, true, false, false) => &[
+            (false, true, false, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -569,7 +655,20 @@ impl App {
                 ("f", "Filter Category"),
                 ("R", "Reset Defaults…"),
             ],
-            (false, false, true, true) => &[
+            (false, false, true, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, false, true, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -581,7 +680,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, false, true, false) => &[
+            (false, false, true, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -591,7 +690,19 @@ impl App {
                 ("R", "Reset Defaults…"),
                 ("x", "Restart irlumed…"),
             ],
-            (false, false, false, true) => &[
+            (false, false, false, 2) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("e", "Custom Grace…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, false, false, 1) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -602,7 +713,7 @@ impl App {
                 ("space", "Toggle Selected…"),
                 ("enter", "Toggle Details"),
             ],
-            (false, false, false, false) => &[
+            (false, false, false, _) => &[
                 ("o", "Sensor Policy…"),
                 ("c", "Readiness…"),
                 ("s", "Inference backend…"),
@@ -3661,6 +3772,9 @@ impl App {
             if !self.biopolicy_override_active() {
                 pref_buttons.push(widgets::ActionButton::secondary("b", "Biopolicy"));
             }
+            if selected_key == Some(SettingKey::GraceMs) {
+                pref_buttons.push(widgets::ActionButton::secondary("e", "Custom Grace"));
+            }
             pref_buttons.push(widgets::ActionButton::secondary("R", "Reset Defaults"));
             if self.restart_needed {
                 pref_buttons.push(widgets::ActionButton::primary("x", "Restart irlumed"));
@@ -3679,6 +3793,16 @@ impl App {
                 "  Calibrated per modality (RGB/IR), auto-scaled by enrolled scan count.",
                 muted,
             )));
+        } else if selected_key == Some(SettingKey::GraceMs) {
+            lines.push(Line::raw(""));
+            self.push_action_bar_lines(
+                &mut lines,
+                &mut inline_targets,
+                &[widgets::ActionButton::secondary("e", "Custom Grace")],
+                row_w,
+                2,
+                false,
+            );
         }
 
         let cur_dims = (main_area.width, main_area.height);

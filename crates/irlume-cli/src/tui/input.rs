@@ -2677,10 +2677,7 @@ impl App {
                     ));
                 }
             }
-            (SC_SETTINGS, KeyCode::Char('e'))
-                if self.settings_section_keys().get(self.settings_sel).copied()
-                    == Some(irlume_common::settings::SettingKey::GraceMs) =>
-            {
+            (SC_SETTINGS, KeyCode::Char('e')) if self.settings_grace_ms_selected() => {
                 self.open_custom_grace_ms_prompt();
             }
             (SC_SETTINGS, KeyCode::Char('f')) => {

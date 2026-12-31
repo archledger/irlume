@@ -1209,10 +1209,33 @@ impl App {
                 .then(|| self.repair_sel.min(self.repair.len().saturating_sub(1)))
         };
         let check = selected.and_then(|idx| self.repair.get(idx));
-        let ok = self.repair.iter().filter(|c| c.sev == Sev::Ok).count();
-        let fail = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
-        let warn = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
-        let unknown = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+        let effective_sev = |c: &Check| {
+            if self.is_repair_rechecking(&c.label) {
+                Sev::Unknown
+            } else {
+                c.sev
+            }
+        };
+        let ok = self
+            .repair
+            .iter()
+            .filter(|c| effective_sev(c) == Sev::Ok)
+            .count();
+        let fail = self
+            .repair
+            .iter()
+            .filter(|c| effective_sev(c) == Sev::Fail)
+            .count();
+        let warn = self
+            .repair
+            .iter()
+            .filter(|c| effective_sev(c) == Sev::Warn)
+            .count();
+        let unknown = self
+            .repair
+            .iter()
+            .filter(|c| effective_sev(c) == Sev::Unknown)
+            .count();
         let theme = th();
 
         // ---- details column ---------------------------------------------

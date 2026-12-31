@@ -822,12 +822,253 @@ fn reap_after_kill(mut child: std::process::Child) {
     enqueue_background_reap(child);
 }
 
-fn emit_and_record_line(line: &str, to_stderr: bool, captured: &mut String) {
-    if to_stderr {
-        eprintln!("{line}");
-    } else {
-        println!("{line}");
+const MAX_LIVE_FORWARD_QUEUE: usize = 64;
+const MAX_LIVE_FORWARD_BYTES: usize = MAX_STREAMED_OUTPUT;
+const LIVE_FORWARD_FLUSH_WAIT: Duration = Duration::from_millis(50);
+
+struct ForwardEntry {
+    run_id: u64,
+    line: String,
+    seq: u64,
+}
+
+struct ForwardState {
+    queue: VecDeque<ForwardEntry>,
+    queued_bytes: usize,
+    enqueued_seq: u64,
+    completed_seq: u64,
+    closed: bool,
+}
+
+/// Bounded, non-blocking live line forwarder backed by a dedicated writer
+/// thread so a stalled stdout/stderr pipe consumer can never block helper
+/// deadline supervision, kill, or reaping.
+struct StreamForwarder {
+    state: std::sync::Mutex<ForwardState>,
+    wake: std::sync::Condvar,
+    done: std::sync::Condvar,
+    #[cfg(test)]
+    join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl StreamForwarder {
+    fn spawn<F>(thread_name: &str, mut sink: F) -> Option<std::sync::Arc<Self>>
+    where
+        F: FnMut(&str) + Send + 'static,
+    {
+        struct MarkClosedOnExit {
+            forwarder: std::sync::Arc<StreamForwarder>,
+        }
+        impl Drop for MarkClosedOnExit {
+            fn drop(&mut self) {
+                let mut state = self
+                    .forwarder
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.closed = true;
+                self.forwarder.done.notify_all();
+            }
+        }
+
+        let forwarder = std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(ForwardState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                enqueued_seq: 0,
+                completed_seq: 0,
+                closed: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+            #[cfg(test)]
+            join: std::sync::Mutex::new(None),
+        });
+        let worker = std::sync::Arc::clone(&forwarder);
+        let handle = std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let _exit_guard = MarkClosedOnExit {
+                    forwarder: std::sync::Arc::clone(&worker),
+                };
+                loop {
+                    let entry = {
+                        let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while state.queue.is_empty() && !state.closed {
+                            state = worker.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let Some(entry) = state.queue.pop_front() else {
+                            break;
+                        };
+                        state.queued_bytes = state.queued_bytes.saturating_sub(entry.line.len());
+                        entry
+                    };
+                    sink(&entry.line);
+                    let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.completed_seq = entry.seq;
+                    worker.done.notify_all();
+                }
+            })
+            .ok()?;
+        #[cfg(test)]
+        {
+            *forwarder.join.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        #[cfg(not(test))]
+        drop(handle);
+        Some(forwarder)
     }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    fn try_enqueue(&self, run_id: u64, line: &str) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return None;
+        }
+        let next_bytes = state.queued_bytes.saturating_add(line.len());
+        if state.queue.len() >= MAX_LIVE_FORWARD_QUEUE || next_bytes > MAX_LIVE_FORWARD_BYTES {
+            return None;
+        }
+        let seq = state.enqueued_seq.saturating_add(1);
+        state.enqueued_seq = seq;
+        state.queued_bytes = next_bytes;
+        state.queue.push_back(ForwardEntry {
+            run_id,
+            line: line.to_owned(),
+            seq,
+        });
+        self.wake.notify_one();
+        Some(seq)
+    }
+
+    fn flush_until(&self, target_seq: u64, deadline: std::time::Instant) {
+        if target_seq == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.completed_seq < target_seq && !state.closed {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_state, wait_res) = self
+                .done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next_state;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn discard_pending(&self, run_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_bytes = 0usize;
+        state.queue.retain(|entry| {
+            if entry.run_id == run_id {
+                removed_bytes = removed_bytes.saturating_add(entry.line.len());
+                false
+            } else {
+                true
+            }
+        });
+        state.queued_bytes = state.queued_bytes.saturating_sub(removed_bytes);
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            self.wake.notify_all();
+        }
+        if let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn next_forward_run_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn shared_live_forwarder(to_stderr: bool) -> Option<std::sync::Arc<StreamForwarder>> {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    static STDOUT_FORWARDER: Mutex<Option<Arc<StreamForwarder>>> = Mutex::new(None);
+    static STDERR_FORWARDER: Mutex<Option<Arc<StreamForwarder>>> = Mutex::new(None);
+
+    let (slot_lock, thread_name) = if to_stderr {
+        (&STDERR_FORWARDER, "irlume-fprint-stderr")
+    } else {
+        (&STDOUT_FORWARDER, "irlume-fprint-stdout")
+    };
+    let mut slot = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        if !existing.is_closed() {
+            return Some(Arc::clone(existing));
+        }
+    }
+    let forwarder = StreamForwarder::spawn(thread_name, move |line| {
+        if to_stderr {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "{line}");
+        } else {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+        }
+    })?;
+    *slot = Some(Arc::clone(&forwarder));
+    Some(forwarder)
+}
+
+struct LiveSink<'a> {
+    forwarder: Option<&'a StreamForwarder>,
+    run_id: u64,
+    last_seq: u64,
+}
+
+impl<'a> LiveSink<'a> {
+    fn new(forwarder: Option<&'a StreamForwarder>, run_id: u64) -> Self {
+        Self {
+            forwarder,
+            run_id,
+            last_seq: 0,
+        }
+    }
+
+    fn forward(&mut self, line: &str) {
+        if let Some(forwarder) = self.forwarder {
+            if let Some(seq) = forwarder.try_enqueue(self.run_id, line) {
+                self.last_seq = seq;
+            }
+        }
+    }
+
+    fn flush_until(&self, deadline: std::time::Instant) {
+        if let Some(forwarder) = self.forwarder {
+            forwarder.flush_until(self.last_seq, deadline);
+        }
+    }
+}
+
+impl Drop for LiveSink<'_> {
+    fn drop(&mut self) {
+        if let Some(forwarder) = self.forwarder {
+            forwarder.discard_pending(self.run_id);
+        }
+    }
+}
+
+fn emit_and_record_line(line: &str, sink: &mut LiveSink<'_>, captured: &mut String) {
+    sink.forward(line);
     if captured.len() < MAX_STREAMED_OUTPUT {
         let remaining = MAX_STREAMED_OUTPUT.saturating_sub(captured.len());
         if line.len() < remaining {
@@ -849,7 +1090,7 @@ fn drain_nonblocking_stream(
     stream: &mut std::os::unix::net::UnixStream,
     pending: &mut Vec<u8>,
     eof: &mut bool,
-    to_stderr: bool,
+    sink: &mut LiveSink<'_>,
     captured: &mut String,
     deadline_at: Option<std::time::Instant>,
     max_chunks: usize,
@@ -879,13 +1120,13 @@ fn drain_nonblocking_stream(
                         raw.pop();
                     }
                     let line = String::from_utf8_lossy(&raw);
-                    emit_and_record_line(&line, to_stderr, captured);
+                    emit_and_record_line(&line, sink, captured);
                 }
                 // Avoid unbounded memory if a helper emits huge lines with no newline.
                 if pending.len() > MAX_STREAMED_OUTPUT {
                     let raw = std::mem::take(pending);
                     let line = String::from_utf8_lossy(&raw);
-                    emit_and_record_line(&line, to_stderr, captured);
+                    emit_and_record_line(&line, sink, captured);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -903,7 +1144,7 @@ fn drain_nonblocking_stream(
     Ok(progressed)
 }
 
-fn flush_stream_remainder(pending: &mut Vec<u8>, to_stderr: bool, captured: &mut String) {
+fn flush_stream_remainder(pending: &mut Vec<u8>, sink: &mut LiveSink<'_>, captured: &mut String) {
     if pending.is_empty() {
         return;
     }
@@ -911,16 +1152,33 @@ fn flush_stream_remainder(pending: &mut Vec<u8>, to_stderr: bool, captured: &mut
         pending.pop();
     }
     let line = String::from_utf8_lossy(pending);
-    emit_and_record_line(&line, to_stderr, captured);
+    emit_and_record_line(&line, sink, captured);
     pending.clear();
 }
 
 /// Spawn `cmd`, stream its stdout/stderr live (stdout to ours, stderr to ours)
 /// while capturing both, and enforce one shared `deadline` across both child
 /// completion and pipe draining: a child that stops making progress is killed
-/// and reaped, and a descendant that inherits stdout or stderr cannot hold the
-/// caller past `deadline`.
-fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, String> {
+/// and reaped, a descendant that inherits stdout or stderr cannot hold the
+/// caller past `deadline`, and a stalled stdout/stderr consumer cannot block
+/// deadline supervision.
+fn run_streamed(cmd: Command, deadline: Duration) -> Result<StreamedRun, String> {
+    let out_forwarder = shared_live_forwarder(false);
+    let err_forwarder = shared_live_forwarder(true);
+    run_streamed_with_forwarders(
+        cmd,
+        deadline,
+        out_forwarder.as_deref(),
+        err_forwarder.as_deref(),
+    )
+}
+
+fn run_streamed_with_forwarders(
+    mut cmd: Command,
+    deadline: Duration,
+    out_forwarder: Option<&StreamForwarder>,
+    err_forwarder: Option<&StreamForwarder>,
+) -> Result<StreamedRun, String> {
     use std::net::Shutdown;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -950,7 +1208,10 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
     drop(cmd);
 
     let deadline_at = std::time::Instant::now() + deadline;
+    let run_id = next_forward_run_id();
     let mut captured = String::new();
+    let mut out_sink = LiveSink::new(out_forwarder, run_id);
+    let mut err_sink = LiveSink::new(err_forwarder, run_id);
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
     let mut out_eof = false;
@@ -964,7 +1225,7 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
                 &mut out_read,
                 &mut out_buf,
                 &mut out_eof,
-                false,
+                &mut out_sink,
                 &mut captured,
                 Some(deadline_at),
                 MAX_CHUNKS_PER_DRAIN,
@@ -983,7 +1244,7 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
                 &mut err_read,
                 &mut err_buf,
                 &mut err_eof,
-                true,
+                &mut err_sink,
                 &mut captured,
                 Some(deadline_at),
                 MAX_CHUNKS_PER_DRAIN,
@@ -1023,7 +1284,7 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
                     &mut out_read,
                     &mut out_buf,
                     &mut out_eof,
-                    false,
+                    &mut out_sink,
                     &mut captured,
                     None,
                     MAX_CHUNKS_PER_DRAIN,
@@ -1034,7 +1295,7 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
                     &mut err_read,
                     &mut err_buf,
                     &mut err_eof,
-                    true,
+                    &mut err_sink,
                     &mut captured,
                     None,
                     MAX_CHUNKS_PER_DRAIN,
@@ -1047,8 +1308,24 @@ fn run_streamed(mut cmd: Command, deadline: Duration) -> Result<StreamedRun, Str
         }
     }
 
-    flush_stream_remainder(&mut out_buf, false, &mut captured);
-    flush_stream_remainder(&mut err_buf, true, &mut captured);
+    flush_stream_remainder(&mut out_buf, &mut out_sink, &mut captured);
+    flush_stream_remainder(&mut err_buf, &mut err_sink, &mut captured);
+    // Give healthy forwarder threads a brief bounded window inside the shared
+    // deadline to finish writing queued lines before returning, without ever
+    // blocking past the deadline or hanging on a stalled pipe consumer.
+    let per_stream_cap = LIVE_FORWARD_FLUSH_WAIT / 2;
+    let out_remaining = deadline_at
+        .saturating_duration_since(std::time::Instant::now())
+        .min(per_stream_cap);
+    if !out_remaining.is_zero() {
+        out_sink.flush_until(std::time::Instant::now() + out_remaining);
+    }
+    let err_remaining = deadline_at
+        .saturating_duration_since(std::time::Instant::now())
+        .min(per_stream_cap);
+    if !err_remaining.is_zero() {
+        err_sink.flush_until(std::time::Instant::now() + err_remaining);
+    }
     Ok(StreamedRun {
         output: captured,
         status,
@@ -1464,10 +1741,22 @@ mod tests {
         // Continuous output spam from a direct child must still terminate
         // promptly at the shared deadline rather than staying trapped inside
         // the drain loop.
+        let forwarded_spam = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_spam_worker = std::sync::Arc::clone(&forwarded_spam);
+        let spam_fwd = StreamForwarder::spawn("test-spam-fwd", move |_line| {
+            forwarded_spam_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .expect("spawn counting forwarder");
         let mut spam_child = Command::new("/bin/sh");
         spam_child.args(["-c", "while :; do echo spam; done"]);
         let t4 = std::time::Instant::now();
-        let run = run_streamed(spam_child, Duration::from_millis(200)).unwrap();
+        let run = run_streamed_with_forwarders(
+            spam_child,
+            Duration::from_millis(200),
+            Some(&spam_fwd),
+            None,
+        )
+        .unwrap();
         assert!(run.status.is_none(), "spamming child must time out");
         assert!(run.output.contains("spam"), "{:?}", run.output);
         assert!(
@@ -1482,7 +1771,13 @@ mod tests {
         let mut bg_spam = Command::new("/bin/sh");
         bg_spam.args(["-c", "(while :; do echo bg-spam; done) & exit 0"]);
         let t5 = std::time::Instant::now();
-        let run = run_streamed(bg_spam, Duration::from_millis(200)).unwrap();
+        let run = run_streamed_with_forwarders(
+            bg_spam,
+            Duration::from_millis(200),
+            Some(&spam_fwd),
+            None,
+        )
+        .unwrap();
         assert!(run.status.is_some_and(|s| s.success()));
         assert!(
             run.output_incomplete,
@@ -1493,6 +1788,191 @@ mod tests {
             "continuous descendant spam must not bypass deadline: {:?}",
             t5.elapsed()
         );
+        spam_fwd.shutdown();
+        assert!(
+            forwarded_spam.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "live forwarder should have delivered spam lines"
+        );
+    }
+
+    #[test]
+    fn run_streamed_enforces_deadline_and_reaps_helper_when_output_consumer_stalls() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        fn parse_pid(output: &str) -> u32 {
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix("pid="))
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("missing pid= line in output: {output:?}"))
+        }
+
+        fn assert_pid_reaped(pid: u32) {
+            let proc_path = PathBuf::from(format!("/proc/{pid}"));
+            let wait_until = std::time::Instant::now() + Duration::from_millis(500);
+            while proc_path.exists() && std::time::Instant::now() < wait_until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !proc_path.exists(),
+                "helper pid {pid} remained alive or zombie after deadline"
+            );
+        }
+
+        // 1. Deterministic stalled stdout consumer (blocked inside sink on a
+        //    condvar): supervision must still enforce the deadline, kill and
+        //    reap the helper, capture output, and keep forwarding healthy
+        //    stderr lines independently.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let entered_worker = Arc::clone(&entered);
+        let stalled_out = StreamForwarder::spawn("test-stalled-out", move |_line| {
+            {
+                let mut seen = entered_worker.0.lock().unwrap();
+                *seen = true;
+                entered_worker.1.notify_all();
+            }
+            let mut released = gate_worker.0.lock().unwrap();
+            while !*released {
+                released = gate_worker.1.wait(released).unwrap();
+            }
+        })
+        .expect("spawn stalled stdout forwarder");
+
+        let err_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let err_lines_worker = Arc::clone(&err_lines);
+        let healthy_err = StreamForwarder::spawn("test-healthy-err", move |line| {
+            err_lines_worker.lock().unwrap().push(line.to_owned());
+        })
+        .expect("spawn healthy stderr forwarder");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo pid=$$; echo err-live >&2; while :; do echo live-spam; done",
+        ]);
+        let t0 = std::time::Instant::now();
+        let run = run_streamed_with_forwarders(
+            cmd,
+            Duration::from_millis(200),
+            Some(&stalled_out),
+            Some(&healthy_err),
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            run.status.is_none(),
+            "deadline must time out and kill helper"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "stalled stdout sink must not block deadline supervision: {elapsed:?}"
+        );
+        assert!(
+            run.output.contains("live-spam"),
+            "captured output must still be preserved: {:?}",
+            run.output
+        );
+        assert!(
+            run.output.contains("err-live"),
+            "stderr must still be captured: {:?}",
+            run.output
+        );
+        assert_pid_reaped(parse_pid(&run.output));
+
+        // Verify the stdout forwarder really hit the stalled sink, and stderr
+        // still delivered its live line while stdout was wedged.
+        {
+            let seen = entered.0.lock().unwrap();
+            assert!(*seen, "stdout forwarder should have blocked on first line");
+        }
+        healthy_err.shutdown();
+        assert!(
+            err_lines.lock().unwrap().iter().any(|l| l == "err-live"),
+            "healthy stderr forwarder must remain independent of stalled stdout: {:?}",
+            *err_lines.lock().unwrap()
+        );
+
+        // 2. Fast-exiting helper while the stdout consumer is still blocked:
+        //    must return promptly within the bounded flush cap rather than
+        //    hanging or waiting out a multi-second deadline.
+        let mut fast_cmd = Command::new("/bin/sh");
+        fast_cmd.args(["-c", "echo done-early; exit 0"]);
+        let t1 = std::time::Instant::now();
+        let fast_run = run_streamed_with_forwarders(
+            fast_cmd,
+            Duration::from_secs(5),
+            Some(&stalled_out),
+            None,
+        )
+        .unwrap();
+        let fast_elapsed = t1.elapsed();
+        assert!(
+            fast_run.status.is_some_and(|s| s.success()),
+            "fast child should exit cleanly: {:?}",
+            fast_run.status
+        );
+        assert!(!fast_run.output_incomplete);
+        assert!(
+            fast_run.output.contains("done-early"),
+            "{:?}",
+            fast_run.output
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(1000),
+            "stalled sink must not hang final flush: {fast_elapsed:?}"
+        );
+
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        stalled_out.shutdown();
+
+        // 3. Real kernel backpressure: a blocking UnixStream whose read end is
+        //    never drained fills its kernel socket buffer and blocks `writeln!`.
+        let (unread_peer, mut blocking_writer) = UnixStream::pair().unwrap();
+        let pipe_out = StreamForwarder::spawn("test-full-os-stream", move |line| {
+            let _ = writeln!(blocking_writer, "{line}");
+        })
+        .expect("spawn pipe forwarder");
+
+        let mut fill_cmd = Command::new("/bin/sh");
+        fill_cmd.args([
+            "-c",
+            "echo pid=$$; while :; do echo pipe-fill-0123456789abcdef0123456789abcdef0123456789abcdef; done",
+        ]);
+        let t2 = std::time::Instant::now();
+        let fill_run = run_streamed_with_forwarders(
+            fill_cmd,
+            Duration::from_millis(250),
+            Some(&pipe_out),
+            None,
+        )
+        .unwrap();
+        let fill_elapsed = t2.elapsed();
+        assert!(
+            fill_run.status.is_none(),
+            "deadline must fire on full stream"
+        );
+        assert!(
+            fill_elapsed < Duration::from_millis(1500),
+            "filled OS stream must not stall deadline supervision: {fill_elapsed:?}"
+        );
+        assert!(
+            fill_run.output.contains("pipe-fill-"),
+            "{:?}",
+            fill_run.output
+        );
+        assert_pid_reaped(parse_pid(&fill_run.output));
+
+        // Drop the unread peer so the blocked writer unblocks with EPIPE and exits.
+        drop(unread_peer);
+        pipe_out.shutdown();
     }
 
     #[test]

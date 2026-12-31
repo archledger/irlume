@@ -168,6 +168,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Fix `packaging/sysext/build-sysext.sh` SELinux labeling for SELinux-enforcing
+  hosts (such as Fedora CoreOS and Fedora Atomic), where merging an unlabeled
+  `mksquashfs -no-xattrs` sysext turned `/usr/bin` and `/usr/lib64` into
+  `unlabeled_t` and broke `sudo` and confined services: add
+  `--selinux-file-contexts PATH` (forwarding `--file-contexts=<PATH>` to
+  `mkfs.erofs`, rejecting `--format squashfs`, `--dir-only`, and non-regular
+  or unreadable paths), fail closed on known SELinux-enforcing `--os-id`
+  targets unless `--selinux-file-contexts` or explicit
+  `--allow-unlabeled-selinux` is passed, warn when building unlabeled
+  `--os-id _any` images, and add unit coverage in
+  `packaging/sysext/test-build-sysext.py`.
+
 - Harden TUI target safety, pointer/modal physics, Linux console contrast, and
   CLI/TUI parity (`#1759`): scope Cameras context-menu Tune/Qualification
   actions strictly to the verified configured pair and display safe

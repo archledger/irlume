@@ -171,15 +171,29 @@ Until an official openSUSE package repository exists, install either by building
 
 ### Building and activating a `systemd-sysext` image
 
-[packaging/sysext/build-sysext.sh](../../packaging/sysext/build-sysext.sh) packages a staged FHS tree containing `usr/` (and optional `opt/`) into a reproducible `squashfs` (default, needs `mksquashfs`) or `erofs` (needs `mkfs.erofs`) `.raw` image, or a validated directory tree (`--dir-only`):
+[packaging/sysext/build-sysext.sh](../../packaging/sysext/build-sysext.sh) packages a staged FHS tree containing `usr/` (and optional `opt/`) into a reproducible `squashfs` (default, needs `mksquashfs`) or `erofs` (needs `mkfs.erofs`) `.raw` image, or a validated directory tree (`--dir-only`).
+
+> [!IMPORTANT]
+> **SELinux-enforcing hosts require `--format erofs --selinux-file-contexts`:** Unlabeled `squashfs` images (`mksquashfs -no-xattrs`) are for **non-SELinux hosts only** (SteamOS, Debian, Ubuntu, Vanilla OS, Arch). Merging an unlabeled sysext on a SELinux-enforcing host (such as Fedora CoreOS or Fedora Atomic) relabels `/usr/bin` and `/usr/lib64` to `unlabeled_t` and immediately breaks `sudo` and confined services. Use `--format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts` so `mkfs.erofs` embeds target SELinux contexts (`usr_t`, `bin_t`, `lib_t`, `systemd_unit_file_t`) cleanly without root privileges.
 
 ```sh
-# Build a reproducible squashfs extension image from a staged FHS tree
+# Non-SELinux hosts only (SteamOS, Vanilla OS, Debian/Ubuntu, Arch):
 SOURCE_DATE_EPOCH=0 sh packaging/sysext/build-sysext.sh \
   --staging-dir ./staged-root \
   --output ./dist/irlume.raw \
   --name irlume \
   --os-id _any \
+  --strip-host-state
+
+# SELinux-enforcing hosts (Fedora CoreOS, Fedora Atomic, RHEL/CentOS):
+SOURCE_DATE_EPOCH=0 sh packaging/sysext/build-sysext.sh \
+  --staging-dir ./staged-root \
+  --output ./dist/irlume.raw \
+  --name irlume \
+  --os-id fedora \
+  --os-version-id 45 \
+  --format erofs \
+  --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts \
   --strip-host-state
 ```
 
@@ -188,7 +202,9 @@ Useful options in `packaging/sysext/build-sysext.sh`:
 - `--name NAME`: writes `/usr/lib/extension-release.d/extension-release.<NAME>` with `ID`, `ARCHITECTURE=x86-64`, `EXTENSION_RELOAD_MANAGER=1`, and `SYSEXT_SCOPE=system`. The `--output` stem must equal `NAME` or start with `NAME_` (for example `irlume.raw` or `irlume_0.22.0.raw`).
 - `--os-id ID` / `--os-version-id VER` / `--sysext-level LEVEL`: restrict the extension to a specific host `os-release` `ID` (defaults to `--os-id _any`). Any non-`_any` `--os-id` fails closed unless `--os-version-id` or `--sysext-level` (writing `VERSION_ID` / `SYSEXT_LEVEL`) is supplied; passing `--os-version-id` or `--sysext-level` with `--os-id _any` is rejected because `systemd-sysext(8)` ignores both when `ID=_any`.
 - `--version VER`: records optional `IMAGE_VERSION=<VER>` metadata.
-- `--format squashfs|erofs`: selects the filesystem image format (default `squashfs`); emits `<output-dir>/SHA256SUMS` (override with `--checksum-file PATH`).
+- `--format squashfs|erofs`: selects the filesystem image format (default `squashfs`, non-SELinux hosts only); emits `<output-dir>/SHA256SUMS` (override with `--checksum-file PATH`).
+- `--selinux-file-contexts PATH`: passes `--file-contexts=<PATH>` to `mkfs.erofs` (requires `--format erofs` and a readable regular file; rejected with `--format squashfs` or `--dir-only`). Image builds targeting a known SELinux-enforcing `--os-id` (`fedora`, `fedora-coreos`, `rhel`, `centos`, `almalinux`, `rocky`, `bazzite`, `bluefin`, `aurora`) fail closed (exit `2`) unless `--selinux-file-contexts` is provided or `--allow-unlabeled-selinux` is explicitly passed for non-enforcing systems; `--os-id _any` without `--selinux-file-contexts` emits a warning on stderr.
+- `--allow-unlabeled-selinux`: explicit opt-in to build an unlabeled image for a known SELinux-enforcing `--os-id` when targeting a non-enforcing host.
 - `--dir-only`: outputs a validated extension directory instead of a `.raw` image.
 - `--strip-host-state`: excludes top-level `etc/` and `var/` from the staging tree with a reminder instead of failing closed. The builder always rejects `/usr/lib/os-release`, `/usr/lib/initrd-release`, special files, and symlinks escaping `usr/` or `opt/`.
 

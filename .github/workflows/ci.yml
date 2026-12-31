@@ -372,11 +372,13 @@ jobs:
 
       - name: Package service hook and state preservation regressions
         run: |
-          # Ubuntu ships vercmp in makepkg, a recommendation of pacman-package-manager.
-          # Install it explicitly because recommendations are disabled here.
-          sudo apt-get install -y --no-install-recommends pacman-package-manager makepkg
+          # Ubuntu ships vercmp in makepkg (a recommendation of pacman-package-manager)
+          # and bsdtar in libarchive-tools (needed by packaging/arch/test-litert-packages.py).
+          # Install them explicitly because recommendations are disabled here.
+          sudo apt-get install -y --no-install-recommends pacman-package-manager makepkg libarchive-tools
           python3 scripts/test-package-service-hooks.py
           python3 scripts/test-check-upgrade-service-state.py
+          python3 -B packaging/arch/test-litert-packages.py --self-test
 
       - name: PPA native maintainer hook regressions
         env:

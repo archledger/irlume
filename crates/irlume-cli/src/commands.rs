@@ -690,15 +690,21 @@ where
 fn classify_ostree_installed_origin(
     nevra: &str,
     status: &crate::immutable::OstreeStatus,
-    copr_repo: impl FnOnce() -> Option<crate::immutable::CoprChannel>,
+    copr_repo: impl FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
 ) -> InstallOrigin {
+    use crate::immutable::{classify_rpm_nevra_channel, CoprChannel, CoprRepoConfig};
     if status.has_layered_base_irlume() {
         if let Some(local) = status.layered_local_base_irlume() {
             InstallOrigin::OstreeLocalRpm(local.to_owned())
         } else {
             match copr_repo() {
-                Some(crate::immutable::CoprChannel::Stable) => InstallOrigin::OstreeCopr,
-                Some(crate::immutable::CoprChannel::Nightly) => InstallOrigin::OstreeCoprNightly,
+                Some(CoprRepoConfig::Stable) => InstallOrigin::OstreeCopr,
+                Some(CoprRepoConfig::Nightly) => InstallOrigin::OstreeCoprNightly,
+                Some(CoprRepoConfig::Both) => match classify_rpm_nevra_channel(nevra) {
+                    Some(CoprChannel::Stable) => InstallOrigin::OstreeCopr,
+                    Some(CoprChannel::Nightly) => InstallOrigin::OstreeCoprNightly,
+                    None => InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
+                },
                 None => InstallOrigin::OstreeLocalRpm(nevra.trim().to_owned()),
             }
         }
@@ -720,7 +726,7 @@ where
     Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
     S: FnMut(SystemCommand, &[&str]) -> Option<String>,
     O: FnOnce() -> Result<crate::immutable::OstreeStatus, String>,
-    C: FnOnce() -> Option<crate::immutable::CoprChannel>,
+    C: FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
     E: FnOnce() -> Option<String>,
 {
     use irlume_common::platform::{DistroFamily, ImmutableKind};
@@ -974,7 +980,7 @@ where
     Q: FnMut(SystemCommand, &[&str]) -> Result<(Option<i32>, String, String), String>,
     S: FnMut(SystemCommand, &[&str]) -> Result<String, String>,
     O: FnOnce() -> Result<crate::immutable::OstreeStatus, String>,
-    C: FnOnce() -> Option<crate::immutable::CoprChannel>,
+    C: FnOnce() -> Option<crate::immutable::CoprRepoConfig>,
     E: FnOnce() -> Option<String>,
 {
     use irlume_common::platform::{DistroFamily, ImmutableKind};
@@ -7775,7 +7781,7 @@ irlume:
             detect_install_origin_for, observe_install_origin_for, update_check_guidance,
             InstallOrigin, InstallOriginObservation, SystemCommand,
         };
-        use crate::immutable::{CoprChannel, OstreeStatus};
+        use crate::immutable::{CoprRepoConfig, OstreeStatus};
         use irlume_common::platform::{DistroFamily, ImmutableKind};
 
         let no_dnf = |cmd: SystemCommand, _: &[&str]| -> Option<String> {
@@ -7815,7 +7821,7 @@ irlume:
             rpm_installed,
             no_dnf,
             || Ok(layered_status.clone()),
-            || Some(CoprChannel::Stable),
+            || Some(CoprRepoConfig::Stable),
             || None,
         )
         .unwrap();
@@ -7829,12 +7835,93 @@ irlume:
             rpm_installed,
             no_dnf,
             || Ok(layered_status.clone()),
-            || Some(CoprChannel::Nightly),
+            || Some(CoprRepoConfig::Nightly),
             || None,
         )
         .unwrap();
         assert_eq!(origin, InstallOrigin::OstreeCoprNightly);
         assert!(origin.is_nightly());
+
+        // 2b. Architecture-qualified layered base package (`irlume.x86_64`) on
+        // a bootc/ostree host classifies as layered Copr, NOT BootcImage.
+        let arch_layered_status = OstreeStatus {
+            layered_irlume_packages: vec!["irlume.x86_64".into()],
+            container_image: Some(
+                "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable".into(),
+            ),
+            pending_reboot_for_irlume: false,
+            pending_base_image_update: false,
+            staged_deployment_present: false,
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(arch_layered_status),
+            || Some(CoprRepoConfig::Stable),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::OstreeCopr);
+
+        // 2c. Both stable and nightly Copr repos enabled: disambiguate via
+        // installed RPM metadata, and never silently default to OstreeCopr on
+        // unavailable or ambiguous metadata.
+        let rpm_nightly = |cmd: SystemCommand, _: &[&str]| {
+            assert_eq!(cmd, SystemCommand::Rpm);
+            Ok((
+                Some(0),
+                "irlume-0.22.0-1.20261231083012123456.main.42.g3c162b83.fc44.x86_64\n".into(),
+                String::new(),
+            ))
+        };
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_nightly,
+            no_dnf,
+            || Ok(layered_status.clone()),
+            || Some(CoprRepoConfig::Both),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::OstreeCoprNightly);
+        assert!(origin.is_nightly());
+
+        let origin = detect_install_origin_for(
+            DistroFamily::Fedora,
+            Some(ImmutableKind::Ostree),
+            rpm_installed,
+            no_dnf,
+            || Ok(layered_status.clone()),
+            || Some(CoprRepoConfig::Both),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(origin, InstallOrigin::OstreeCopr);
+
+        for raw_ambiguous in ["", "irlume-0.22.0-1.custom.fc44.x86_64\n"] {
+            let rpm_ambiguous = |cmd: SystemCommand, _: &[&str]| {
+                assert_eq!(cmd, SystemCommand::Rpm);
+                Ok((Some(0), raw_ambiguous.to_owned(), String::new()))
+            };
+            let origin = detect_install_origin_for(
+                DistroFamily::Fedora,
+                Some(ImmutableKind::Ostree),
+                rpm_ambiguous,
+                no_dnf,
+                || Ok(layered_status.clone()),
+                || Some(CoprRepoConfig::Both),
+                || None,
+            )
+            .unwrap();
+            assert_eq!(
+                origin,
+                InstallOrigin::OstreeLocalRpm(raw_ambiguous.trim().to_owned()),
+                "ambiguous dual-repo metadata must never silently force OstreeCopr"
+            );
+        }
 
         // 3. Silverblue layered local RPM (requested-local-packages NEVRA).
         let local_rpm_status = OstreeStatus {
@@ -7850,7 +7937,7 @@ irlume:
             rpm_installed,
             no_dnf,
             || Ok(local_rpm_status),
-            || Some(CoprChannel::Stable),
+            || Some(CoprRepoConfig::Stable),
             || None,
         )
         .unwrap();

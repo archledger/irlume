@@ -1004,26 +1004,40 @@ fn remove_install_channel_with(
     Ok(())
 }
 
+/// Remove only the single-section Copr `.repo` file(s) matching the detected
+/// `rpm-ostree` Copr channel under `yum_repos_dir`. Never touches the opposite
+/// channel when both Copr repos are configured (ADR-0037), and leaves both
+/// untouched for `OstreeLocalRpm` (including ambiguous dual-repo detection).
+fn remove_ostree_copr_channel_in(
+    yum_repos_dir: &Path,
+    origin: &InstallOrigin,
+) -> Result<(), String> {
+    match origin {
+        InstallOrigin::OstreeCopr => crate::immutable::remove_copr_repo_files_in(
+            yum_repos_dir,
+            crate::immutable::CoprChannel::Stable,
+        )
+        .map(|_| ()),
+        InstallOrigin::OstreeCoprNightly => crate::immutable::remove_copr_repo_files_in(
+            yum_repos_dir,
+            crate::immutable::CoprChannel::Nightly,
+        )
+        .map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 /// [`remove_install_channel_with`] for the real machine: what apt lists, and
 /// the `.sources` files that mix our PPA with a repository that is not ours,
 /// which no automatic removal may touch.
 fn remove_install_channel(origin: &InstallOrigin) -> Result<(), String> {
-    match origin {
-        InstallOrigin::OstreeCopr => {
-            return crate::immutable::remove_copr_repo_files_in(
-                Path::new("/etc/yum.repos.d"),
-                crate::immutable::CoprChannel::Stable,
-            )
-            .map(|_| ());
-        }
-        InstallOrigin::OstreeCoprNightly => {
-            return crate::immutable::remove_copr_repo_files_in(
-                Path::new("/etc/yum.repos.d"),
-                crate::immutable::CoprChannel::Nightly,
-            )
-            .map(|_| ());
-        }
-        _ => {}
+    if matches!(
+        origin,
+        InstallOrigin::OstreeCopr
+            | InstallOrigin::OstreeCoprNightly
+            | InstallOrigin::OstreeLocalRpm(_)
+    ) {
+        return remove_ostree_copr_channel_in(Path::new("/etc/yum.repos.d"), origin);
     }
     let configured = crate::commands::configured_ppa_lanes();
     let mixed =
@@ -7531,20 +7545,69 @@ mod tests {
         assert!(removal_hint(&InstallOrigin::TransactionalRpm, &[])
             .contains("transactional-update --non-interactive pkg rm irlume"));
 
-        // 5. Layered rpm-ostree uninstall args include all layered irlume* packages.
+        // 5. Layered rpm-ostree uninstall args include all layered irlume* packages
+        // (including arch-qualified requested package names like `irlume.x86_64`).
         assert_eq!(
             ostree_remove_args(&[
-                "irlume".into(),
-                "irlume-kcm".into(),
+                "irlume.x86_64".into(),
+                "irlume-kcm.x86_64".into(),
                 "irlume-bitwarden-polkit".into(),
             ]),
             vec![
                 "uninstall",
-                "irlume",
-                "irlume-kcm",
+                "irlume.x86_64",
+                "irlume-kcm.x86_64",
                 "irlume-bitwarden-polkit",
             ]
         );
         assert_eq!(ostree_remove_args(&[]), vec!["uninstall", "irlume"]);
+
+        // 6. Dual Copr repo cleanup on ostree uninstall removes ONLY the
+        // detected channel, leaves both untouched on OstreeLocalRpm (ambiguous),
+        // and refuses combined multi-section files.
+        let (dir, _guard) = crate::testenv::scratch("ostree-dual-copr-uninstall");
+        let stable_repo = "\
+[copr:copr.fedorainfracloud.org:archledger:irlume]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume/fedora-$releasever-$basearch/
+enabled=1
+";
+        let nightly_repo = "\
+[copr:copr.fedorainfracloud.org:archledger:irlume-nightly]
+baseurl=https://download.copr.fedorainfracloud.org/results/archledger/irlume-nightly/fedora-$releasever-$basearch/
+enabled=1
+";
+        let stable_path = dir.join("_copr:copr.fedorainfracloud.org:archledger:irlume.repo");
+        let nightly_path =
+            dir.join("_copr:copr.fedorainfracloud.org:archledger:irlume-nightly.repo");
+
+        // OstreeLocalRpm (including ambiguous dual-repo fallback) leaves both files intact.
+        std::fs::write(&stable_path, stable_repo).unwrap();
+        std::fs::write(&nightly_path, nightly_repo).unwrap();
+        remove_ostree_copr_channel_in(
+            &dir,
+            &InstallOrigin::OstreeLocalRpm("irlume-0.22.0-1.custom.fc44.x86_64".into()),
+        )
+        .unwrap();
+        assert!(stable_path.exists());
+        assert!(nightly_path.exists());
+
+        // OstreeCoprNightly removes ONLY nightly, leaving stable untouched.
+        remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCoprNightly).unwrap();
+        assert!(stable_path.exists());
+        assert!(!nightly_path.exists());
+
+        // OstreeCopr removes ONLY stable, leaving nightly untouched.
+        std::fs::write(&nightly_path, nightly_repo).unwrap();
+        remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCopr).unwrap();
+        assert!(!stable_path.exists());
+        assert!(nightly_path.exists());
+
+        // Combined multi-section file containing both channels is refused and kept.
+        std::fs::remove_file(&nightly_path).unwrap();
+        let combined = dir.join("both-irlume.repo");
+        std::fs::write(&combined, format!("{stable_repo}\n{nightly_repo}")).unwrap();
+        assert!(remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCopr).is_err());
+        assert!(remove_ostree_copr_channel_in(&dir, &InstallOrigin::OstreeCoprNightly).is_err());
+        assert!(combined.exists());
     }
 }

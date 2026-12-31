@@ -24,6 +24,17 @@ pub(crate) enum CoprChannel {
     Nightly,
 }
 
+/// Enabled `archledger/irlume` Copr channels found under `/etc/yum.repos.d/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoprRepoConfig {
+    /// Only the stable release Copr (`archledger/irlume`) is enabled.
+    Stable,
+    /// Only the nightly Copr (`archledger/irlume-nightly`) is enabled.
+    Nightly,
+    /// Both `archledger/irlume` and `archledger/irlume-nightly` are enabled.
+    Both,
+}
+
 /// Parsed summary of `rpm-ostree status --json` (with optional `bootc status --json`
 /// fallback for pure `bootc` container hosts).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,14 +55,16 @@ pub(crate) struct OstreeStatus {
 }
 
 impl OstreeStatus {
-    /// Whether the base `irlume` package itself (as `"irlume"` or a local RPM
-    /// NEVRA `"irlume-<digit>..."`) is layered in `requested-packages` or
+    /// Whether the base `irlume` package itself (as `"irlume"`,
+    /// architecture-qualified `"irlume.<arch>"`, or a local RPM NEVRA
+    /// `"irlume-<digit>..."`) is layered in `requested-packages` or
     /// `requested-local-packages`. Subpackage-only layering (such as
-    /// `irlume-bitwarden-polkit` on top of an image-baked `irlume`) returns `false`.
+    /// `irlume-bitwarden-polkit` or `irlume-kcm.x86_64` on top of an
+    /// image-baked `irlume`) returns `false`.
     pub(crate) fn has_layered_base_irlume(&self) -> bool {
         self.layered_irlume_packages
             .iter()
-            .any(|pkg| pkg == "irlume" || is_irlume_nevra(pkg))
+            .any(|pkg| pkg == "irlume" || is_irlume_arch_qualified(pkg) || is_irlume_nevra(pkg))
     }
 
     /// Return the local RPM NEVRA entry when base `irlume` was layered via
@@ -62,6 +75,16 @@ impl OstreeStatus {
             .find(|pkg| is_irlume_nevra(pkg))
             .map(String::as_str)
     }
+}
+
+fn is_valid_rpm_arch(arch: &str) -> bool {
+    !arch.is_empty()
+        && arch.as_bytes()[0].is_ascii_alphabetic()
+        && arch.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_irlume_arch_qualified(pkg: &str) -> bool {
+    pkg.strip_prefix("irlume.").is_some_and(is_valid_rpm_arch)
 }
 
 fn is_irlume_nevra(pkg: &str) -> bool {
@@ -91,12 +114,17 @@ pub(crate) fn host_immutable_kind() -> Option<ImmutableKind> {
     detect_immutable_host_in(Path::new("/"), &os, path_is_read_only(Path::new("/usr")))
 }
 
-/// Whether a package name or local RPM NEVRA string belongs to `irlume` and is
-/// safe to pass as a non-flag argument to `rpm-ostree uninstall`.
+/// Whether a package name, architecture-qualified base name (`irlume.<arch>`),
+/// or local RPM NEVRA string belongs to `irlume` and is safe to pass as a
+/// non-flag argument to `rpm-ostree uninstall`.
 fn is_safe_irlume_pkg_token(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with('-')
-        && (raw == "irlume" || raw.starts_with("irlume-"))
+        && (raw == "irlume"
+            || is_irlume_arch_qualified(raw)
+            || raw
+                .strip_prefix("irlume-")
+                .is_some_and(|rest| !rest.is_empty() && rest.as_bytes()[0].is_ascii_alphanumeric()))
         && raw.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'^' | b'~' | b':')
         })
@@ -492,13 +520,13 @@ fn sorted_repo_entries(yum_repos_dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Detect whether an enabled `archledger/irlume` or `archledger/irlume-nightly`
-/// Copr repository is configured under `yum_repos_dir` (normally
-/// `/etc/yum.repos.d`).
+/// Detect which `archledger/irlume` Copr repositories are enabled under
+/// `yum_repos_dir` (normally `/etc/yum.repos.d`), preserving ambiguity as
+/// [`CoprRepoConfig::Both`] when both stable and nightly channels are enabled.
 ///
 /// Disabled sections (`enabled=0`), mixed/multi-source sections, and spoofed
 /// URLs are ignored.
-pub(crate) fn detect_copr_repo_in(yum_repos_dir: &Path) -> Option<CoprChannel> {
+pub(crate) fn detect_copr_repo_in(yum_repos_dir: &Path) -> Option<CoprRepoConfig> {
     let mut found_stable = false;
     let mut found_nightly = false;
     for path in sorted_repo_entries(yum_repos_dir) {
@@ -516,13 +544,118 @@ pub(crate) fn detect_copr_repo_in(yum_repos_dir: &Path) -> Option<CoprChannel> {
             }
         }
     }
-    if found_nightly && !found_stable {
-        Some(CoprChannel::Nightly)
-    } else if found_stable {
-        Some(CoprChannel::Stable)
-    } else {
-        None
+    match (found_stable, found_nightly) {
+        (true, true) => Some(CoprRepoConfig::Both),
+        (true, false) => Some(CoprRepoConfig::Stable),
+        (false, true) => Some(CoprRepoConfig::Nightly),
+        (false, false) => None,
     }
+}
+
+fn is_clean_release_version(version: &str) -> bool {
+    let mut count = 0usize;
+    for seg in version.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn is_nightly_caret_version(version: &str) -> bool {
+    version.split_once('^').is_some_and(|(base, snap)| {
+        is_clean_release_version(base)
+            && !snap.is_empty()
+            && snap.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    })
+}
+
+fn is_git_rev_part(part: &str) -> bool {
+    part.strip_prefix("git")
+        .or_else(|| part.strip_prefix('g'))
+        .is_some_and(|hex| hex.len() >= 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_packit_main_nightly_release(release: &str) -> bool {
+    let parts: Vec<&str> = release.split('.').collect();
+    if parts.len() < 3 || parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    parts.iter().enumerate().skip(1).any(|(idx, &part)| {
+        if part != "main" {
+            return false;
+        }
+        let has_timestamp_before = idx >= 2
+            && parts[idx - 1].len() >= 8
+            && parts[idx - 1].bytes().all(|b| b.is_ascii_digit());
+        let has_git_desc_after = (idx + 2 < parts.len()
+            && !parts[idx + 1].is_empty()
+            && parts[idx + 1].bytes().all(|b| b.is_ascii_digit())
+            && is_git_rev_part(parts[idx + 2]))
+            || (idx + 1 < parts.len() && is_git_rev_part(parts[idx + 1]));
+        has_timestamp_before || has_git_desc_after
+    })
+}
+
+fn is_rpm_dist_tag(part: &str) -> bool {
+    part.strip_prefix("fc")
+        .or_else(|| part.strip_prefix("eln"))
+        .or_else(|| part.strip_prefix("el"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_stable_copr_release(release: &str) -> bool {
+    let parts: Vec<&str> = release.split('.').collect();
+    if parts.is_empty() || parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.as_slice() {
+        [_] => true,
+        [_, dist] => is_rpm_dist_tag(dist),
+        [_, dist, rebuild] => {
+            is_rpm_dist_tag(dist)
+                && !rebuild.is_empty()
+                && rebuild.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Disambiguate whether an installed `irlume` RPM NEVRA (from `rpm -q irlume`)
+/// belongs to the Packit nightly Copr (`archledger/irlume-nightly`, ADR-0037)
+/// or the stable release Copr (`archledger/irlume`), returning `None` when the
+/// metadata is unavailable, malformed, or ambiguous (such as custom or PR RPMs).
+pub(crate) fn classify_rpm_nevra_channel(nevra: &str) -> Option<CoprChannel> {
+    let mut lines = nevra.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let rest = line.strip_prefix("irlume-")?;
+    let (raw_version, rel_arch) = rest.split_once('-')?;
+    if rel_arch.contains('-') {
+        return None;
+    }
+    let (release, arch) = rel_arch.rsplit_once('.')?;
+    if !is_valid_rpm_arch(arch) {
+        return None;
+    }
+    let version = match raw_version.split_once(':') {
+        Some((epoch, after)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            after
+        }
+        _ => raw_version,
+    };
+    if is_nightly_caret_version(version)
+        || (is_clean_release_version(version) && is_packit_main_nightly_release(release))
+    {
+        return Some(CoprChannel::Nightly);
+    }
+    if is_clean_release_version(version) && is_stable_copr_release(release) {
+        return Some(CoprChannel::Stable);
+    }
+    None
 }
 
 /// Scan `yum_repos_dir` for `.repo` files matching `channel`, strictly
@@ -1136,15 +1269,18 @@ enabled=1
         std::fs::write(dir.join("spoofed.repo"), spoofed_body).unwrap();
         assert_eq!(detect_copr_repo_in(&dir), None);
 
-        // 2. Enabled nightly Copr detects Nightly; enabled stable detects Stable.
+        // 2. Enabled nightly Copr detects Nightly; enabled stable detects Stable;
+        // both enabled together preserve ambiguity as Both (never silently Stable).
         let nightly_file =
             dir.join("_copr:copr.fedorainfracloud.org:archledger:irlume-nightly.repo");
         std::fs::write(&nightly_file, nightly_body).unwrap();
-        assert_eq!(detect_copr_repo_in(&dir), Some(CoprChannel::Nightly));
-        std::fs::remove_file(&nightly_file).unwrap();
+        assert_eq!(detect_copr_repo_in(&dir), Some(CoprRepoConfig::Nightly));
 
         std::fs::write(&repo_file, stable_body).unwrap();
-        assert_eq!(detect_copr_repo_in(&dir), Some(CoprChannel::Stable));
+        assert_eq!(detect_copr_repo_in(&dir), Some(CoprRepoConfig::Both));
+
+        std::fs::remove_file(&nightly_file).unwrap();
+        assert_eq!(detect_copr_repo_in(&dir), Some(CoprRepoConfig::Stable));
 
         // 3. Multi-section file and symlinked .repo file MUST NOT be auto-removed.
         let multi = dir.join("combined.repo");
@@ -1352,5 +1488,129 @@ enabled=1
             detect_sysext_in(&root).as_deref(),
             Some("/run/extensions/irlume")
         );
+    }
+
+    #[test]
+    fn arch_qualified_base_pkg_tokens_are_retained_and_malformed_rejected() {
+        // 1. Arch-qualified base package (`irlume.x86_64`) is retained and
+        // recognized as layered base irlume (NOT treated as bootc-baked).
+        let json = r#"{
+            "deployments": [
+                {
+                    "booted": true,
+                    "staged": false,
+                    "checksum": "cccc3333",
+                    "container-image-reference": "ostree-image-signed:docker://ghcr.io/ublue-os/bluefin:stable",
+                    "requested-packages": [
+                        "irlume.x86_64",
+                        "irlume-kcm.x86_64",
+                        "irlume.",
+                        "irlume..x86_64",
+                        "irlume.a.b",
+                        "irlume.123",
+                        "irlume.x86/64",
+                        "irlume-"
+                    ],
+                    "requested-local-packages": []
+                }
+            ]
+        }"#;
+        let parsed = parse_rpm_ostree_status_json(json).unwrap();
+        assert_eq!(
+            parsed.layered_irlume_packages,
+            vec!["irlume.x86_64".to_owned(), "irlume-kcm.x86_64".to_owned()]
+        );
+        assert!(parsed.has_layered_base_irlume());
+        assert_eq!(parsed.layered_local_base_irlume(), None);
+
+        // 2. Arch-qualified subpackage alone does NOT mark base irlume as layered.
+        let subpkg_only = OstreeStatus {
+            layered_irlume_packages: vec!["irlume-kcm.x86_64".to_owned()],
+            ..OstreeStatus::default()
+        };
+        assert!(!subpkg_only.has_layered_base_irlume());
+
+        // 3. Direct token helper checks.
+        for ok in [
+            "irlume",
+            "irlume.x86_64",
+            "irlume.aarch64",
+            "irlume.noarch",
+            "irlume-kcm.x86_64",
+            "irlume-0.22.0-1.fc44.x86_64",
+        ] {
+            assert!(is_safe_irlume_pkg_token(ok), "expected valid token: {ok}");
+        }
+        for bad in [
+            "",
+            "-irlume",
+            "irlume.",
+            "irlume..",
+            "irlume..x86_64",
+            "irlume.foo.bar",
+            "irlume.123",
+            "irlume._x86_64",
+            "irlume.x86/64",
+            "irlume-",
+            "irlume--bad",
+            "irlume-kcm;rm",
+            "other-pkg",
+        ] {
+            assert!(
+                !is_safe_irlume_pkg_token(bad),
+                "expected invalid token rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rpm_nevra_channel_disambiguates_nightly_stable_and_ambiguous() {
+        // Packit main nightly builds (ADR-0037 section 2) and RPM caret snapshots.
+        for nightly in [
+            "irlume-0.22.0-1.20261231083012123456.main.42.g3c162b83.fc44.x86_64\n",
+            "irlume-0.22.0-1.20261231083012.main.0.g3c162b83.fc45.x86_64",
+            "irlume-0.22.0-1.20261231.main.fc44.x86_64",
+            "irlume-0.22.0-1.main.139.g3c162b83.fc44.x86_64",
+            "irlume-0.21.0^20261017git3c162b8-1.fc44.x86_64",
+        ] {
+            assert_eq!(
+                classify_rpm_nevra_channel(nightly),
+                Some(CoprChannel::Nightly),
+                "expected nightly for {nightly:?}"
+            );
+        }
+
+        // Clean Copr release builds.
+        for stable in [
+            "irlume-0.22.0-1.fc44.x86_64\n",
+            "irlume-0.22.0-2.fc45.x86_64",
+            "irlume-0.22.0-1.fc44.1.x86_64",
+            "irlume-0.22.0-1.el10.x86_64",
+            "irlume-0:0.22.0-1.fc44.x86_64",
+        ] {
+            assert_eq!(
+                classify_rpm_nevra_channel(stable),
+                Some(CoprChannel::Stable),
+                "expected stable for {stable:?}"
+            );
+        }
+
+        // Unavailable, malformed, custom, pre-release, PR, or multi-line outputs stay ambiguous.
+        for ambiguous in [
+            "",
+            "   \n",
+            "irlume",
+            "irlume-0.22.0",
+            "irlume-0.22.0-1.custom.fc44.x86_64",
+            "irlume-0.22.0-1.20261231083012.pr1767.4.g3c162b83.fc44.x86_64",
+            "irlume-0.22.0~rc1-1.fc44.x86_64",
+            "irlume-0.22.0-1.fc44.x86_64\nirlume-0.22.0-1.20261231.main.1.g1234abcd.fc44.x86_64\n",
+        ] {
+            assert_eq!(
+                classify_rpm_nevra_channel(ambiguous),
+                None,
+                "expected ambiguous None for {ambiguous:?}"
+            );
+        }
     }
 }

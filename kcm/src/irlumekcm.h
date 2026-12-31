@@ -29,6 +29,10 @@ public:
     /// string when none was found (the UI renders that as a state).
     Q_INVOKABLE [[nodiscard]] QString irlumePath() const;
 
+    /// Whether xdg-terminal-exec is available to deep-link `irlume tui --page`.
+    /// When false, a cold launch falls back to the desktop entry without a deep link.
+    Q_INVOKABLE [[nodiscard]] bool hasTerminalLauncher() const;
+
     /// Run one machine-API command by table name ("version", "status",
     /// "doctor", "census", "login") and report it asynchronously.
     /// Exactly one of documentReady or requestFailed is emitted per call,
@@ -62,6 +66,9 @@ Q_SIGNALS:
     /// A launchTui call that could not open the TUI, for the page named by
     /// its origin.
     void launchFailed(const QString &origin, const QString &reason);
+    /// A launchTui call that opened the desktop entry fallback without a
+    /// `--page` deep link (xdg-terminal-exec was unavailable).
+    void launchFallbackUsed(const QString &origin, const QString &page);
 
 private:
     /// The terminal half of launchTui: xdg-terminal-exec, then the

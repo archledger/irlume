@@ -29,6 +29,8 @@ public:
     ~IrlumeFixtureKcm() override;
 
     Q_INVOKABLE [[nodiscard]] QString irlumePath() const;
+    Q_INVOKABLE [[nodiscard]] bool hasTerminalLauncher() const;
+    Q_INVOKABLE void setHasTerminalLauncher(bool available);
     /// Answers from <fixtures>/<name>.json (documentReady) or
     /// <name>.fail.txt (requestFailed with its first line), after the
     /// delay; an unknown name is refused synchronously, as the bridge does.
@@ -39,6 +41,8 @@ public:
     Q_INVOKABLE void copyToClipboard(const QString &text);
     /// Reports a launch failure to `origin`, as the real module does.
     Q_INVOKABLE void failLaunch(const QString &origin, const QString &reason);
+    /// Reports a desktop-entry fallback launch (no deep link) to `origin`.
+    Q_INVOKABLE void notifyLaunchFallback(const QString &origin, const QString &page);
     /// Emits documentReady/requestFailed directly for race-condition tests.
     Q_INVOKABLE void emitDocumentReady(const QString &name, const QVariantMap &doc);
     Q_INVOKABLE void emitRequestFailed(const QString &name, const QString &reason);
@@ -53,6 +57,7 @@ Q_SIGNALS:
     void documentReady(const QString &name, const QVariantMap &doc);
     void requestFailed(const QString &name, const QString &reason);
     void launchFailed(const QString &origin, const QString &reason);
+    void launchFallbackUsed(const QString &origin, const QString &page);
     void outstandingChanged();
     void requestsChanged();
     void launchesChanged();
@@ -65,4 +70,5 @@ private:
     QStringList m_requests;
     QStringList m_launches;
     QString m_lastCopied;
+    bool m_hasTerminalLauncher = true;
 };

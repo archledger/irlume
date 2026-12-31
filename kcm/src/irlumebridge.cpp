@@ -323,6 +323,11 @@ void IrlumeBridge::showTuiPage(const QString &page, int timeoutMs, std::function
     });
 }
 
+bool IrlumeBridge::hasTerminalLauncher()
+{
+    return !QStandardPaths::findExecutable(QStringLiteral("xdg-terminal-exec")).isEmpty();
+}
+
 bool IrlumeBridge::launchTuiDetached(const QString &page)
 {
     if (m_irlumePath.isEmpty()) {

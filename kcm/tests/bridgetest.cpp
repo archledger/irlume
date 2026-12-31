@@ -378,6 +378,38 @@ int main(int argc, char **argv)
               QStringLiteral("a refused handoff opens one terminal, on the latest page clicked"));
     }
 
+    // Terminal launcher probe reflects whether xdg-terminal-exec is on PATH.
+    {
+        const QByteArray savedPath = qgetenv("PATH");
+        const QString emptyBin = dir.filePath(QStringLiteral("empty-bin"));
+        const QString termBin = dir.filePath(QStringLiteral("term-bin"));
+        QDir().mkpath(emptyBin);
+        QDir().mkpath(termBin);
+        QFile fakeTerm(termBin + QStringLiteral("/xdg-terminal-exec"));
+        if (fakeTerm.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            fakeTerm.write("#!/bin/sh\nexit 0\n");
+            fakeTerm.close();
+            fakeTerm.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        qputenv("PATH", QFile::encodeName(emptyBin));
+        check(!IrlumeBridge::hasTerminalLauncher(),
+              QStringLiteral("hasTerminalLauncher is false when xdg-terminal-exec is absent"));
+        IrlumeBridge noTerm(writeProgram(dir, QStringLiteral("diag-no-term"), "exit 0\n"), 0);
+        check(!noTerm.launchTuiDetached(QStringLiteral("diagnostics")),
+              QStringLiteral("launchTuiDetached returns false without xdg-terminal-exec"));
+
+        qputenv("PATH", QFile::encodeName(termBin));
+        check(IrlumeBridge::hasTerminalLauncher(),
+              QStringLiteral("hasTerminalLauncher is true when xdg-terminal-exec is executable on PATH"));
+
+        if (savedPath.isNull()) {
+            qunsetenv("PATH");
+        } else {
+            qputenv("PATH", savedPath);
+        }
+    }
+
     check(warnings.isEmpty(), QStringLiteral("no warnings (%1 printed)").arg(warnings.size()));
     std::printf("%s\n", failures == 0 ? "bridgetest: PASS" : "bridgetest: FAIL");
     return failures == 0 ? 0 : 1;

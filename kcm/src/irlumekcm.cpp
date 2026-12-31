@@ -30,6 +30,11 @@ QString IrlumeKcm::irlumePath() const
     return m_bridge.irlumePath();
 }
 
+bool IrlumeKcm::hasTerminalLauncher() const
+{
+    return IrlumeBridge::hasTerminalLauncher();
+}
+
 void IrlumeKcm::request(const QString &name)
 {
     m_bridge.request(name);
@@ -79,9 +84,11 @@ void IrlumeKcm::openTerminal(const QString &page, const QString &origin)
         return;
     }
     auto *job = new KIO::ApplicationLauncherJob(service, this);
-    connect(job, &KJob::result, this, [this, origin](KJob *finished) {
+    connect(job, &KJob::result, this, [this, origin, page](KJob *finished) {
         if (finished->error() != 0) {
             Q_EMIT launchFailed(origin, finished->errorString());
+        } else if (!page.isEmpty()) {
+            Q_EMIT launchFallbackUsed(origin, page);
         }
     });
     job->start();

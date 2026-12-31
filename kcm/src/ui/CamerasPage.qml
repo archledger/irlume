@@ -26,6 +26,7 @@ KCMUtils.SimpleKCM {
     property string launchFailure: ""
 
     readonly property bool loaded: root.doc !== null && root.doc.ok === true
+        && root.doc.contract_version === 1
     readonly property bool cliFound: kcm.irlumePath().length > 0
     readonly property real cardMaxWidth: Kirigami.Units.gridUnit * 38
     readonly property real cardWidth: Math.min(root.cardMaxWidth,
@@ -124,7 +125,9 @@ KCMUtils.SimpleKCM {
         function onDocumentReady(name, document) {
             if (name === "census") {
                 root.doc = document;
-                root.failure = "";
+                root.failure = (document && document.ok === true && document.contract_version !== 1)
+                    ? "the camera census document uses an incompatible Machine API contract version"
+                    : "";
                 root.pending = false;
             }
         }

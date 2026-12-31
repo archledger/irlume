@@ -169,9 +169,10 @@ KCMUtils.SimpleKCM {
             position: Kirigami.InlineMessage.Position.Header
             visible: root.shutterNodes.length > 0
             type: Kirigami.MessageType.Warning
-            text: root.shutterNodes.length === 1
-                  ? ("The privacy shutter on " + root.shutterNodes[0] + " is closed; that camera sees nothing until it is opened.")
-                  : ("The privacy shutters on " + root.shutterNodes.join(", ") + " are closed; those cameras see nothing until they are opened.")
+            text: root.shutterNodes.length === 0 ? ""
+                  : L.escapeStyled(root.shutterNodes.length === 1
+                      ? ("The privacy shutter on " + root.shutterNodes[0] + " is closed; that camera sees nothing until it is opened.")
+                      : ("The privacy shutters on " + root.shutterNodes.join(", ") + " are closed; those cameras see nothing until they are opened."))
         }
         Kirigami.InlineMessage {
             objectName: "listingMessage"
@@ -179,8 +180,10 @@ KCMUtils.SimpleKCM {
             position: Kirigami.InlineMessage.Position.Header
             visible: root.listingError.length > 0
             type: Kirigami.MessageType.Warning
-            text: "The list may be incomplete: the devices could not all be listed ("
-                + L.breakable(root.listingError, 160) + ")."
+            text: root.listingError.length > 0
+                  ? L.escapeStyled("The list may be incomplete: the devices could not all be listed ("
+                      + L.breakable(root.listingError, 160) + ").")
+                  : ""
         }
     }
 

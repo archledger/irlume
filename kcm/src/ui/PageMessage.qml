@@ -44,9 +44,9 @@ Kirigami.InlineMessage {
     position: Kirigami.InlineMessage.Position.Header
     visible: message.failure.length > 0 || message.refused
     type: message.failure.length > 0 ? Kirigami.MessageType.Error : Kirigami.MessageType.Warning
-    text: message.failure.length > 0
+    text: L.escapeStyled(message.failure.length > 0
           ? ("Could not " + message.action + ": " + message.failure.replace(/\.+$/, "") + ".")
-          : (message.refused ? L.errorText(message.refusal.error) : "")
+          : (message.refused ? L.errorText(message.refusal.error) : ""))
 
     actions: [
         Kirigami.Action {

@@ -88,12 +88,23 @@ function breakable(value, max) {
         .replace(/([^\s\u200B]{24})(?=[^\s\u200B])/g, "$1\u200B");
 }
 
-// Escape characters Kirigami.InlineMessage interprets as StyledText markup.
+// Neutralize markup for Kirigami.InlineMessage (SelectableLabel with
+// TextEdit.AutoText). Inputs without '<' or '&lt;' never trigger
+// Qt::mightBeRichText(), so returning them unchanged preserves plain-text
+// rendering, ampersands, and clean screen-reader Accessible.name. Inputs
+// containing '<' or '&lt;' are HTML-escaped (preserving line breaks as <br/>)
+// and wrapped in a root <span> so AutoText parses them as rich text and renders
+// tags, links, entities, and ampersands literally.
 function escapeStyled(value) {
-    return text(value)
+    const raw = text(value);
+    if (raw.indexOf("<") < 0 && raw.indexOf("&lt;") < 0) {
+        return raw;
+    }
+    return "<span>" + raw
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/\r\n?|\n/g, "<br/>") + "</span>";
 }
 
 // A list from a document, or an empty one. Document lists arrive as

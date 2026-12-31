@@ -377,6 +377,17 @@ All notable changes to irlume are documented here. This project adheres to
   `packaging/debian/test-litert-backend-package.py`, and
   `docs/security/LITERT_OPT_IN_QUALIFICATION.md`.
 
+- Harden KDE Plasma 6 KCM `Kirigami.InlineMessage` banner escaping and
+  `L.escapeStyled()` across `PageMessage`, `CamerasPage`, `LoginPage`, and
+  `DiagnosticsPage`: keep inputs without `<` or `&lt;` on `TextEdit.AutoText`'s
+  plain-text fast path so ampersands render literally and `SelectableLabel`
+  `Accessible.name` stays free of wrapper tags or HTML entities; HTML-escape
+  inputs containing `<` or `&lt;`, convert CR/LF newlines to `<br/>`, and wrap
+  them in a root `<span>` so tags, entities, and links render literally without
+  formatting or active anchors; and extend `kcm_pagetest` with rendered
+  `QTextDocument` fragment, newline, and `QAccessible` `Accessible.name`
+  regression checks.
+
 ## [0.21.0] - 2026-12-27
 
 ### Added

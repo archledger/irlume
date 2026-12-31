@@ -289,7 +289,7 @@ KCMUtils.SimpleKCM {
                 : root.counts.warn > 0 ? Kirigami.MessageType.Warning
                 : root.needsLook ? Kirigami.MessageType.Information
                 : Kirigami.MessageType.Positive
-            text: root.summary
+            text: root.loaded && checks.count > 0 ? L.escapeStyled(root.summary) : ""
             actions: [
                 Kirigami.Action {
                     text: "Open irlume"

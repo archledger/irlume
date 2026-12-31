@@ -1726,7 +1726,7 @@ if spec_text is not None:
         else:
             ok("fedora main SPDX conjunction", spec_rel)
 
-    for subpkg in ("selinux", "kcm"):
+    for subpkg in ("selinux", "kcm", "bitwarden-polkit"):
         block_m = re.search(
             rf"(?ms)^%package[ \t]+{re.escape(subpkg)}[ \t]*\n(.*?)(?={section_re}|\Z)",
             spec_text,
@@ -1762,6 +1762,113 @@ if spec_text is not None:
                     f"fedora %license {notice_path.split('/')[-1]}",
                     f"{spec_rel}: missing active '%license {notice_path}' in main %files",
                 )
+
+if errors:
+    sys.exit(1)
+PY
+
+echo
+echo "== optional irlume-bitwarden-polkit Fedora subpackage parity =="
+python3 - <<'PY' || fail=1
+from pathlib import Path
+import re
+import sys
+
+errors = 0
+
+
+def ok(label, detail):
+    print(f"  ok    {label:38s} {detail}")
+
+
+def miss(label, detail):
+    global errors
+    print(f"  MISS  {label:38s} {detail}")
+    errors = 1
+
+
+policy_rel = "crates/irlume-cli/resources/com.bitwarden.Bitwarden.policy"
+policy_path = Path(policy_rel)
+if policy_path.is_file() and not policy_path.is_symlink():
+    policy_text = policy_path.read_text(encoding="utf-8")
+    if (
+        '<action id="com.bitwarden.Bitwarden.unlock">' in policy_text
+        and "<allow_active>auth_self</allow_active>" in policy_text
+        and "<allow_any>no</allow_any>" in policy_text
+    ):
+        ok("embedded Bitwarden polkit resource", policy_rel)
+    else:
+        miss("embedded Bitwarden polkit resource", f"{policy_rel}: unexpected action/defaults")
+else:
+    miss("embedded Bitwarden polkit resource", f"{policy_rel}: missing or symlink")
+
+spec_rel = "packaging/fedora/irlume.spec"
+spec_text = Path(spec_rel).read_text(encoding="utf-8")
+section_re = (
+    r"^%(?:package|description|prep|build|install|check|files|"
+    r"pre|post|preun|postun|trigger\w*|changelog)\b"
+)
+
+pkg_m = re.search(
+    rf"(?ms)^%package[ \t]+bitwarden-polkit[ \t]*\n(.*?)(?={section_re}|\Z)",
+    spec_text,
+)
+if not pkg_m:
+    miss("fedora bitwarden-polkit %package", f"{spec_rel}: %package bitwarden-polkit not found")
+else:
+    pkg_body = pkg_m.group(1)
+    if re.search(r"(?m)^BuildArch:[ \t]*noarch[ \t]*$", pkg_body):
+        ok("bitwarden-polkit BuildArch noarch", spec_rel)
+    else:
+        miss("bitwarden-polkit BuildArch noarch", f"{spec_rel}: missing BuildArch: noarch")
+    if re.search(r"(?m)^Requires:[ \t]*polkit[ \t]*$", pkg_body):
+        ok("bitwarden-polkit Requires polkit", spec_rel)
+    else:
+        miss("bitwarden-polkit Requires polkit", f"{spec_rel}: missing Requires: polkit")
+
+install_m = re.search(rf"(?ms)^%install[ \t]*\n(.*?)(?={section_re}|\Z)", spec_text)
+if not install_m:
+    miss("fedora %install section", f"{spec_rel}: %install not found")
+else:
+    install_lines = [
+        line.split("#", 1)[0].strip()
+        for line in install_m.group(1).splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    expected_install = (
+        "install -Dm0644 crates/irlume-cli/resources/com.bitwarden.Bitwarden.policy "
+        "%{buildroot}%{_datadir}/polkit-1/actions/com.bitwarden.Bitwarden.policy"
+    )
+    if expected_install in install_lines:
+        ok("bitwarden-polkit %install resource", spec_rel)
+    else:
+        miss(
+            "bitwarden-polkit %install resource",
+            f"{spec_rel}: missing exact install of {policy_rel} with 0644",
+        )
+
+sub_files_m = re.search(
+    rf"(?ms)^%files[ \t]+bitwarden-polkit[ \t]*\n(.*?)(?={section_re}|\Z)",
+    spec_text,
+)
+if not sub_files_m:
+    miss("bitwarden-polkit %files section", f"{spec_rel}: %files bitwarden-polkit not found")
+else:
+    sub_files = [
+        line.split("#", 1)[0].strip()
+        for line in sub_files_m.group(1).splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    if "%{_datadir}/polkit-1/actions/com.bitwarden.Bitwarden.policy" in sub_files:
+        ok("bitwarden-polkit %files ownership", spec_rel)
+    else:
+        miss("bitwarden-polkit %files ownership", f"{spec_rel}: missing polkit policy path")
+
+main_files_m = re.search(rf"(?ms)^%files[ \t]*\n(.*?)(?={section_re}|\Z)", spec_text)
+if main_files_m and "com.bitwarden.Bitwarden.policy" in main_files_m.group(1):
+    miss("bitwarden-polkit opt-in only", f"{spec_rel}: main %files must not own Bitwarden policy")
+else:
+    ok("bitwarden-polkit opt-in only", spec_rel)
 
 if errors:
     sys.exit(1)

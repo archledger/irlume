@@ -122,6 +122,18 @@ documents over the same versioned contract as external integrations; it
 holds no policy and performs no privileged action. Requires a Plasma 6
 session.
 
+%package bitwarden-polkit
+Summary:        Bitwarden biometric-unlock polkit action for irlume
+License:        GPL-3.0-or-later
+Requires:       polkit
+BuildArch:      noarch
+
+%description bitwarden-polkit
+Optional polkit action definition (com.bitwarden.Bitwarden.unlock) enabling
+Bitwarden's "Unlock with system authentication" prompt on immutable or
+read-only Fedora systems (such as Fedora Atomic Desktops and Universal Blue)
+where /usr/share/polkit-1/actions cannot be written at runtime.
+
 %prep
 %autosetup -n %{name}-%{version}
 # Verify the bundled onnxruntime (Source1) before unpacking: the .so runs in
@@ -169,6 +181,7 @@ cmake --build kcm-build --parallel
 DESTDIR=%{buildroot} %__cmake --install kcm-build
 install -Dm0644 packaging/polkit/org.irlume.enroll.policy %{buildroot}%{_datadir}/polkit-1/actions/org.irlume.enroll.policy
 install -Dm0644 packaging/polkit/org.irlume.recovery-manage.policy %{buildroot}%{_datadir}/polkit-1/actions/org.irlume.recovery-manage.policy
+install -Dm0644 crates/irlume-cli/resources/com.bitwarden.Bitwarden.policy %{buildroot}%{_datadir}/polkit-1/actions/com.bitwarden.Bitwarden.policy
 install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlumed %{buildroot}%{_bindir}/irlumed
 install -Dm0755 target/x86_64-unknown-linux-gnu/release/irlume  %{buildroot}%{_bindir}/irlume
 install -Dm0644 packaging/desktop/io.github.archledger.Irlume.desktop %{buildroot}%{_datadir}/applications/io.github.archledger.Irlume.desktop
@@ -415,6 +428,10 @@ restorecon /run/irlume.sock 2>/dev/null || :
 %files kcm
 %{_qt6_plugindir}/plasma/kcms/systemsettings/kcm_irlume.so
 %{_datadir}/applications/kcm_irlume.desktop
+
+%files bitwarden-polkit
+%license LICENSE
+%{_datadir}/polkit-1/actions/com.bitwarden.Bitwarden.policy
 
 
 %changelog

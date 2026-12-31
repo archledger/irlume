@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright the irlume contributors.
+#
+# Example Containerfile for baking irlume into a Fedora bootc or Universal Blue
+# OCI image (Fedora Atomic, Silverblue/Kinoite bootc, Bazzite, Bluefin, Aurora).
+#
+# Build example:
+#   podman build -f packaging/bootc/Containerfile.example -t localhost/my-irlume-os:latest .
+#
+# Override the base image for Universal Blue or another Fedora release:
+#   podman build --build-arg BASE_IMAGE=ghcr.io/ublue-os/bluefin:stable \
+#     -f packaging/bootc/Containerfile.example -t localhost/my-bluefin-irlume:latest .
+
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:44
+FROM ${BASE_IMAGE}
+
+# 1. Fetch, strictly validate, and install the signed archledger/irlume Copr
+#    repository. Using curl directly works on minimal bootc images that do not
+#    ship dnf5-plugins (`dnf copr enable`). Accepts integer Fedora VERSION_ID
+#    (e.g. 44) and dotted Fedora CoreOS VERSION_ID (e.g. 42.20250401.3.0).
+RUN set -eu; \
+    . /etc/os-release; \
+    case "${VERSION_ID:-}" in \
+      ''|.*|*.|*..*|*[!0-9.]*) echo "ERROR: expected numeric Fedora VERSION_ID, got '${VERSION_ID:-}'" >&2; exit 1 ;; \
+    esac; \
+    major="${VERSION_ID%%.*}"; \
+    repo_url="https://copr.fedorainfracloud.org/coprs/archledger/irlume/repo/fedora-${major}/archledger-irlume-fedora-${major}.repo"; \
+    repo_dest="/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:archledger:irlume.repo"; \
+    tmp_repo="$(mktemp)"; \
+    trap 'rm -f "$tmp_repo"' EXIT; \
+    curl -fsSL "$repo_url" -o "$tmp_repo"; \
+    test "$(grep -Ec '^[[:space:]]*\[.*\][[:space:]]*$' "$tmp_repo")" -eq 1; \
+    grep -Fxq '[copr:copr.fedorainfracloud.org:archledger:irlume]' "$tmp_repo"; \
+    test "$(grep -Ec '^[[:space:]]*gpgcheck[[:space:]]*=' "$tmp_repo")" -eq 1; \
+    grep -Fxq 'gpgcheck=1' "$tmp_repo"; \
+    grep -Eq '^baseurl=https://download\.copr\.fedorainfracloud\.org/results/archledger/irlume/[A-Za-z0-9._/$+-]+$' "$tmp_repo"; \
+    grep -Eq '^gpgkey=https://download\.copr\.fedorainfracloud\.org/results/archledger/irlume/[A-Za-z0-9._/$+-]+\.gpg$' "$tmp_repo"; \
+    ! grep -Eq '^[[:space:]]*(gpgcheck[[:space:]]*=[[:space:]]*0|sslverify[[:space:]]*=|mirrorlist[[:space:]]*=|metalink[[:space:]]*=|include[[:space:]]*=)' "$tmp_repo"; \
+    ! grep -Eq '^[[:space:]]*(baseurl|gpgkey)[[:space:]]*=.*\.\.' "$tmp_repo"; \
+    install -m 0644 -o root -g root "$tmp_repo" "$repo_dest"
+
+# 2. Install irlume (and optional subpackages) and clean caches, logs, and
+#    build-time /run/lock/irlume* tmpfiles artifacts in the same layer so
+#    `bootc container lint` (`nonempty-run-tmp`) passes cleanly.
+#    - irlume-selinux is pulled in automatically via weak dependencies on
+#      SELinux-enabled Fedora bases.
+#    - Add irlume-kcm on KDE Plasma 6 bases (Kinoite, Aurora, Bazzite KDE).
+#    - Add irlume-bitwarden-polkit if you use Bitwarden Flatpak biometric
+#      unlock (polkit reads actions only from read-only /usr/share/polkit-1/actions).
+#    Example with optional subpackages:
+#      "$dnf" -y install irlume irlume-kcm irlume-bitwarden-polkit
+RUN set -eu; \
+    if command -v dnf5 >/dev/null 2>&1; then dnf=dnf5; else dnf=dnf; fi; \
+    "$dnf" -y install irlume; \
+    "$dnf" -y clean all; \
+    rm -rf /var/cache/dnf /var/cache/libdnf5 /var/log/dnf* /var/log/libdnf5* \
+      /run/lock/irlume /run/lock/irlume-pam.lock
+
+# 3. Apply and verify 90-irlume.preset unit enablement inside the image.
+#    systemd PID 1 is not running during image build, so preset enablement
+#    creates the unit symlinks for first boot without starting daemons here.
+#    PAM wiring stays strictly opt-in: never wire /etc/pam.d in a Containerfile;
+#    enroll and run `sudo irlume login enable --apply` after booting.
+RUN set -eu; \
+    test -f /usr/lib/systemd/system-preset/90-irlume.preset; \
+    systemctl --no-reload preset \
+      irlumed.socket \
+      irlumed.service \
+      irlume-reconcile.path \
+      irlume-reconcile.timer \
+      irlume-reconcile.service; \
+    systemctl is-enabled irlumed.socket irlumed.service; \
+    if command -v bootc >/dev/null 2>&1; then \
+      bootc container lint; \
+    fi

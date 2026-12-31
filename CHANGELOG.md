@@ -134,6 +134,31 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden KDE Plasma 6 KCM status, diagnostics, login-wiring parity, and
+  packaging plugin-version validation (`#1757`): gate admin-only diagnostics
+  classification strictly on `reason: "requires_admin"` (and legacy
+  permission-denied emitter details) so non-permission I/O and non-directory
+  failures stay visible locally as actionable unknowns; relabel the share-safe
+  clipboard action to `Copy check IDs and states` (keeping details out of
+  clipboard bytes) and add an explicit `Open Diagnostics to create a support
+  report` TUI handoff with `xdg-terminal-exec` detection and desktop-entry
+  fallback guidance without automatic report creation or camera probes; elevate
+  `camera.capture_blocked` above fingerprint-only mode and missing template-key
+  states while suppressing unusable capture actions; guard KCM deep links
+  against absent hardware or TPM (routing absent required fingerprint readers
+  to Diagnostics, gating Wallet arm on TPM and eligible sensors, and handling
+  IR-only zero-enrollment hosts cleanly); tailor RGB-only onboarding and status
+  copy to eligible live-session lock screens; enforce recovery prerequisite
+  checks consistently for `Change recovery passphrase`; warn when stored
+  profiles report `enrollment.has_compatible_scans: false` while preserving
+  unknown compatibility on older replies; distinguish privileged `sudo`/`polkit`
+  `verify` trigger copy, NixOS declarative PAM ownership (`declarative_pam`),
+  and governed remote-seat exclusions (`blocked_reason: "remote_seat_lightdm"`)
+  on the Login page; enforce Machine API `contract_version === 1` across
+  Diagnostics, Login, and Cameras pages; and add strict `kcm/src/kcm_irlume.json`
+  `KPlugin.Version` parity verification with embedded drift tests to
+  `scripts/check-packaging-parity.sh`.
+
 - Harden CLI diagnostics, `support-report`, `logs`, `setup`, `recovery`,
   `keyring`, PAM wiring reports, `trace`, and Contract 1 machine API parity:
   share kind-aware wallet drift status between `keyring` and human `status`

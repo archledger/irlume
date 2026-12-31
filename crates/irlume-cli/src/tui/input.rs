@@ -252,8 +252,7 @@ impl App {
                         let confirmed_pair_snap = self.configured_pair_confirmation.take();
                         if Self::is_configured_pair_confirm_act(&act)
                             && confirmed_pair_snap.as_ref().is_some_and(|snap| {
-                                self.current_configured_pair_devices()
-                                    != (snap.rgb_dev.clone(), snap.ir_dev.clone())
+                                self.current_configured_pair_identity() != snap.target
                             })
                         {
                             self.camera_confirmation = None;

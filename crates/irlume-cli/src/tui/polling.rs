@@ -18,6 +18,7 @@ impl App {
                             .observation_mut(Source::Live)
                             .record(false, now);
                         self.clear_source(Source::Live);
+                        self.check_configured_pair_confirmation();
                     }
                 }
             }
@@ -89,6 +90,7 @@ impl App {
                         self.log('!', "camera refresh ended without a result; current camera classification is unavailable. Refresh to retry.");
                     }
                 }
+                self.check_configured_pair_confirmation();
                 self.run_checks();
                 self.recompute_visible();
             }

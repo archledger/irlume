@@ -395,28 +395,11 @@ impl Probes {
             method: irlume_core::policy::method().as_str().to_string(),
         };
         let pam_status = crate::pamwire::status_report_with_modes();
-        let pam_facts = crate::pamwire::surface_facts();
-        let pam_row_read_states: Vec<crate::pamwire::SurfaceReadState> = pam_status
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(idx, (label, _, _))| {
-                pam_facts
-                    .get(idx)
-                    .filter(|f| (f.role == "polkit" && label == "polkit (apps)") || f.id == label)
-                    .or_else(|| {
-                        pam_facts.iter().find(|f| {
-                            (f.role == "polkit" && label == "polkit (apps)") || f.id == label
-                        })
-                    })
-                    .map_or(crate::pamwire::SurfaceReadState::Readable, |f| f.read_state)
-            })
-            .collect();
         let apparmor_profile = AppArmorProfilePresence::probe();
         let pam_cache = PamCache {
             rows: pam_status.rows,
             row_modes: pam_status.modes,
-            row_read_states: pam_row_read_states,
+            row_read_states: pam_status.read_states,
             selinux_present: std::path::Path::new("/sys/fs/selinux").exists(),
             selinux: crate::pamwire::selinux_state(),
             apparmor_enabled: std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
@@ -1179,25 +1162,45 @@ impl App {
         }
     }
 
-    pub(super) fn current_configured_pair_devices(&self) -> (Option<String>, Option<String>) {
-        if !self.source_usable(Source::Health) {
-            return (None, None);
-        }
-        let Some(h) = self.health.as_ref() else {
-            return (None, None);
+    pub(super) fn current_configured_pair_identity(&self) -> ConfiguredPairIdentity {
+        let (rgb_dev, ir_dev) = if self.source_usable(Source::Health) {
+            self.health.as_ref().map_or((None, None), |h| {
+                (
+                    h.rgb_dev.clone().filter(|s| !s.is_empty()),
+                    h.ir_dev.clone().filter(|s| !s.is_empty()),
+                )
+            })
+        } else {
+            (None, None)
         };
-        (
-            h.rgb_dev.clone().filter(|s| !s.is_empty()),
-            h.ir_dev.clone().filter(|s| !s.is_empty()),
-        )
+        let camera_choice = match (rgb_dev.as_deref(), ir_dev.as_deref()) {
+            (Some(rgb), Some(ir)) => self.camera_choice(rgb, ir),
+            _ => None,
+        };
+        let matched_pair = match (
+            self.source_usable(Source::Cameras),
+            rgb_dev.as_deref(),
+            ir_dev.as_deref(),
+        ) {
+            (true, Some(rgb), Some(ir)) => self.pairs.iter().find(|p| p.rgb == rgb && p.ir == ir),
+            _ => None,
+        };
+        ConfiguredPairIdentity {
+            rgb_dev,
+            ir_dev,
+            camera_choice,
+            pair_identity: matched_pair.and_then(|p| p.identity.clone()),
+            pair_handle: matched_pair.and_then(|p| p.handle.clone()),
+            pair_descriptor: matched_pair.and_then(|p| p.descriptor_token.clone()),
+            pair_name: matched_pair.map(Self::camera_pair_safe_scope_name),
+        }
     }
 
     pub(super) fn snapshot_configured_pair_confirmation(&mut self) {
-        let (rgb_dev, ir_dev) = self.current_configured_pair_devices();
+        let target = self.current_configured_pair_identity();
         let scope_label = self.configured_pair_scope_label();
         self.configured_pair_confirmation = Some(ConfiguredPairConfirmation {
-            rgb_dev,
-            ir_dev,
+            target,
             scope_label,
         });
     }
@@ -1224,8 +1227,8 @@ impl App {
             self.configured_pair_confirmation = None;
             return;
         }
-        let current = self.current_configured_pair_devices();
-        if current != (snap.rgb_dev.clone(), snap.ir_dev.clone()) {
+        let current = self.current_configured_pair_identity();
+        if current != snap.target {
             self.configured_pair_confirmation = None;
             self.confirm = None;
             self.pending_repair_label = None;
@@ -1628,9 +1631,22 @@ impl App {
     }
 
     pub(super) fn profiles_refresh_due(&self, now: Instant, daemon_idle: bool) -> bool {
+        let pending = self.freshness.cycle(Worker::Profiles).pending();
+        // A post-repair recheck that waits on `Worker::Profiles` (e.g. "Method
+        // wiring") must still launch its queued replacement after an
+        // invalidated in-flight load finishes even when the daemon is
+        // unavailable (`daemon_idle == false`), so the row settles with the
+        // unavailable result instead of staying stuck on "Checking again".
+        let repair_recheck_pending = pending
+            && self.repair_recheck.as_ref().is_some_and(|r| {
+                let (need_light, need_machine, need_profiles) =
+                    Self::repair_recheck_workers(&r.label);
+                need_profiles || (!need_light && !need_machine)
+            });
         self.background_idle()
-            && daemon_idle
-            && (self.freshness.cycle(Worker::Profiles).pending()
+            && self.profiles_load.is_none()
+            && (daemon_idle || repair_recheck_pending)
+            && (pending
                 || (matches!(
                     self.screen,
                     SC_WELCOME | SC_PROFILES | SC_REPAIR | SC_CAMERAS

@@ -1340,7 +1340,7 @@ impl App {
     /// Which refresh workers `(light, machine, profiles)` supply fresh data
     /// for a repaired Diagnostics check label so `"Checking again"` never
     /// clears early while a required post-repair worker is still pending.
-    fn repair_recheck_workers(label: &str) -> (bool, bool, bool) {
+    pub(super) fn repair_recheck_workers(label: &str) -> (bool, bool, bool) {
         match label {
             "Login connection" | "Vendor PAM update" | "SELinux policy" | "Fingerprint reader"
             | "Login keyring" | "Other face auth" | "Secure Boot" | "TPM" => (false, true, false),

@@ -1900,8 +1900,10 @@ fn r2_pr1759_configured_pair_confirm_invalidation_and_suspended_repair_rearm() {
         .configured_pair_confirmation
         .as_ref()
         .expect("CameraTune modal must capture configured pair snapshot");
-    assert_eq!(snap.rgb_dev.as_deref(), Some("/dev/video0"));
-    assert_eq!(snap.ir_dev.as_deref(), Some("/dev/video2"));
+    assert_eq!(snap.target.rgb_dev.as_deref(), Some("/dev/video0"));
+    assert_eq!(snap.target.ir_dev.as_deref(), Some("/dev/video2"));
+    assert_eq!(snap.target.pair_identity.as_deref(), Some("1111:0001:sn1"));
+    assert_eq!(snap.target.pair_name.as_deref(), Some("Built-in IR"));
     assert!(snap.scope_label.contains("Built-in IR"));
 
     let now = cam.now();
@@ -2542,4 +2544,185 @@ fn r2_pr1759_round2_cameraless_refresh_poll_absent_mutation_scope_and_logs_phase
     wait_live_done(&mut rec);
     drain_loads(&mut stopped);
     wait_live_done(&mut stopped);
+}
+
+#[test]
+fn r2_pr1759_round3_pam_read_states_hotplug_identity_and_unavailable_profiles_recheck() {
+    let _sock = dead_socket();
+
+    // #1: `pamwire::status_report_with_modes()` carries `read_states` aligned 1:1 with `rows` and `modes`.
+    let pam_report = crate::pamwire::status_report_with_modes();
+    assert_eq!(
+        pam_report.read_states.len(),
+        pam_report.rows.len(),
+        "read_states must align 1:1 with PAM status rows"
+    );
+    assert_eq!(
+        pam_report.modes.len(),
+        pam_report.rows.len(),
+        "modes must align 1:1 with PAM status rows"
+    );
+
+    // #2a: Hotplug swap reusing identical `/dev/video0` + `/dev/video2` paths invalidates
+    // an open configured-pair confirmation when `LiveStatus` reports a new candidate instance.
+    let mut swap_live = live_test_app();
+    swap_live.advanced = true;
+    swap_live.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("1111:0001".into()),
+        fixed: false,
+        privacy: false,
+        name: Some("USB Cam A".into()),
+        identity: Some("1111:0001:snA".into()),
+        serial_present: true,
+        port_chain: None,
+        descriptor_token: Some("desc-A".into()),
+        handle: Some("h-A".into()),
+    }];
+    swap_live.pairs_known = true;
+    if let Some(h) = swap_live.health.as_mut() {
+        h.rgb_dev = Some("/dev/video0".into());
+        h.ir_dev = Some("/dev/video2".into());
+    }
+    let now = swap_live.now();
+    swap_live.mark_fixture_observations_fresh(now);
+    swap_live.recompute_visible();
+    swap_live.screen = SC_CAMERAS;
+    swap_live.on_key(KeyCode::Char('t'));
+    assert!(matches!(
+        swap_live.confirm,
+        Some((_, _, ConfirmAct::Sus(Suspend::CameraTune)))
+    ));
+    let mut swapped_snap = live_test_snapshot();
+    swapped_snap.cameras.revision += 1;
+    swapped_snap.cameras.candidates[0].instance_id = "usb-cam-B".into();
+    swapped_snap.cameras.candidates[0].generation += 1;
+    swap_live.apply_live_snapshot(swapped_snap, now);
+    assert!(
+        swap_live.confirm.is_none(),
+        "same-path hotplug changing LiveStatus camera candidate identity must cancel CameraTune confirm"
+    );
+    assert!(swap_live
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("configured camera pair changed")));
+
+    // #2b: `ListCameras` returning a different camera identity/name on the same `/dev/video0` +
+    // `/dev/video2` paths also invalidates an open configured-pair confirmation.
+    let mut swap_list = live_test_app();
+    swap_list.advanced = true;
+    swap_list.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("1111:0001".into()),
+        fixed: false,
+        privacy: false,
+        name: Some("USB Cam A".into()),
+        identity: Some("1111:0001:snA".into()),
+        serial_present: true,
+        port_chain: None,
+        descriptor_token: Some("desc-A".into()),
+        handle: Some("h-A".into()),
+    }];
+    swap_list.pairs_known = true;
+    if let Some(h) = swap_list.health.as_mut() {
+        h.rgb_dev = Some("/dev/video0".into());
+        h.ir_dev = Some("/dev/video2".into());
+    }
+    let now2 = swap_list.now();
+    swap_list.mark_fixture_observations_fresh(now2);
+    swap_list.recompute_visible();
+    swap_list.screen = SC_CAMERAS;
+    swap_list.on_key(KeyCode::Char('c'));
+    assert!(matches!(
+        swap_list.confirm,
+        Some((_, _, ConfirmAct::CameraQualification))
+    ));
+    let (cam_tx, cam_rx) = mpsc::channel();
+    swap_list.camera_load = Some(cam_rx);
+    assert!(swap_list.freshness.cycle_mut(Worker::Cameras).begin());
+    let _ = cam_tx.send(CameraListing {
+        pairs: Some(vec![irlume_common::CameraPairInfo {
+            rgb: "/dev/video0".into(),
+            ir: "/dev/video2".into(),
+            id: Some("2222:0002".into()),
+            fixed: false,
+            privacy: false,
+            name: Some("USB Cam B".into()),
+            identity: Some("2222:0002:snB".into()),
+            serial_present: true,
+            port_chain: None,
+            descriptor_token: Some("desc-B".into()),
+            handle: Some("h-B".into()),
+        }]),
+    });
+    swap_list.poll();
+    assert!(
+        swap_list.confirm.is_none(),
+        "same-path ListCameras identity/name swap must cancel CameraQualification confirm"
+    );
+
+    // #3: During a "Method wiring" repair recheck when a stale `Worker::Profiles` load is already
+    // in flight and the daemon becomes unavailable, the invalidated replacement `Profiles` load
+    // must launch once the stale load finishes so `"Checking again"` settles instead of sticking.
+    let mut app = live_test_app();
+    app.advanced = true;
+    app.screen = SC_REPAIR;
+    // Start a pre-repair Profiles load so refresh_after_suspend invalidates it while in flight.
+    let (stale_tx, stale_rx) = mpsc::channel();
+    app.profiles_load = Some(stale_rx);
+    assert!(app.freshness.cycle_mut(Worker::Profiles).begin());
+
+    // Arm Method wiring repair recheck (needs Machine + Profiles) and simulate refresh_after_suspend
+    // while the daemon is now unavailable (live = None -> daemon_idle = false).
+    app.arm_repair_recheck("Method wiring".into());
+    app.live = None;
+    app.daemon_up = false;
+    app.daemon_reach = crate::commands::DaemonReach::Down;
+    app.freshness.observation_mut(Source::Live).invalidate();
+    app.freshness.cycle_mut(Worker::Profiles).invalidate();
+    // Machine settles with a fresh probe cycle while stale Profiles is still finishing.
+    let (mach_tx, mach_rx) = mpsc::channel();
+    app.probes_load = Some(mach_rx);
+    assert!(app.freshness.cycle_mut(Worker::Machine).begin());
+    let _ = mach_tx.send(Probes::default());
+    app.poll();
+    assert!(
+        app.is_repair_rechecking("Method wiring"),
+        "Method wiring must keep Checking again while Profiles has not settled"
+    );
+
+    // Now the stale pre-repair Profiles load finishes and is discarded; pending() stays true.
+    let _ = stale_tx.send(ProfilesOutcome::Transport("stale pre-repair error".into()));
+    app.poll();
+    assert!(app.profiles_load.is_none());
+    assert!(app.freshness.cycle(Worker::Profiles).pending());
+    assert!(app.is_repair_rechecking("Method wiring"));
+
+    // Even with daemon_idle == false (daemon unavailable), profiles_refresh_due MUST return true
+    // and refresh_due MUST launch the replacement Profiles worker.
+    let t = app.now();
+    assert!(
+        app.profiles_refresh_due(t, false),
+        "queued post-repair Profiles replacement must be due even when daemon_idle is false"
+    );
+    app.refresh_due(t);
+    assert!(
+        app.profiles_load.is_some(),
+        "refresh_due must spawn the replacement Profiles worker while daemon is unavailable"
+    );
+
+    // Once the replacement worker finishes against dead_socket(), Checking again clears cleanly.
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+    assert!(
+        !app.is_repair_rechecking("Method wiring"),
+        "settling the replacement Profiles load against an unavailable daemon must clear Checking again"
+    );
+
+    drain_loads(&mut swap_live);
+    wait_live_done(&mut swap_live);
+    drain_loads(&mut swap_list);
+    wait_live_done(&mut swap_list);
 }

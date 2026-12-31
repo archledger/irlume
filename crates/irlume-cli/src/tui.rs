@@ -1128,14 +1128,27 @@ impl GotoFix {
     }
 }
 
-/// Snapshot of the daemon's configured camera pair captured when opening a
-/// configured-pair confirmation modal so background Health refreshes cannot
-/// silently retarget the confirmation.
+/// Device path and camera identity fingerprint for the daemon's configured pair,
+/// so hotplug swaps reusing the same `/dev/video*` paths still invalidate an
+/// open configured-pair confirmation modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ConfiguredPairConfirmation {
-    pub(super) rgb_dev: Option<String>,
-    pub(super) ir_dev: Option<String>,
-    pub(super) scope_label: String,
+struct ConfiguredPairIdentity {
+    rgb_dev: Option<String>,
+    ir_dev: Option<String>,
+    camera_choice: Option<CameraChoice>,
+    pair_identity: Option<String>,
+    pair_handle: Option<String>,
+    pair_descriptor: Option<String>,
+    pair_name: Option<String>,
+}
+
+/// Snapshot of the daemon's configured camera pair captured when opening a
+/// configured-pair confirmation modal so background Health, LiveStatus, or
+/// ListCameras refreshes cannot silently retarget the confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfiguredPairConfirmation {
+    target: ConfiguredPairIdentity,
+    scope_label: String,
 }
 
 /// The root-op fixes `apply_fix` knows how to run. A dedicated enum (not a
@@ -1711,7 +1724,7 @@ struct CameraEpoch {
     revision: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CameraChoice {
     supervisor: String,
     candidate: irlume_common::live_camera::CameraCandidate,

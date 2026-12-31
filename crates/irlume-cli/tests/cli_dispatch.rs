@@ -1081,13 +1081,19 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
     );
     assert!(out.contains("[failed] Keyring unlock"), "{out}");
     assert!(
+        out.contains("irlume keyring arm --user 'tester'")
+            && out.contains("irlume recovery setup --user 'tester'"),
+        "setup follow-up commands must preserve --user: {out}"
+    );
+    assert!(
         !out.contains("setup complete"),
         "failed setup must not print setup complete: {out}"
     );
     assert!(
         err.contains("arm failed: tpm busy")
             && !err.contains("Error(")
-            && err.contains("setup incomplete"),
+            && err.contains("setup incomplete")
+            && err.contains("irlume status --user 'tester'"),
         "the SealPassword error and incomplete verdict must surface cleanly: {err}"
     );
 }
@@ -1196,8 +1202,10 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
         "{err}"
     );
     assert!(
-        out.contains("[failed] Face enrollment") && !out.contains("setup complete"),
-        "failed enrollment must report partial completion, not setup complete: {out}"
+        out.contains("[failed] Face enrollment")
+            && out.contains("irlume enroll --user 'tester'")
+            && !out.contains("setup complete"),
+        "failed enrollment must report partial completion and scoped retry command: {out}"
     );
 }
 
@@ -1288,8 +1296,35 @@ fn setup_handles_starting_daemon_and_unknown_enrollment_truthfully() {
     assert!(
         out.contains("enrollment status is unknown")
             && out.contains("[failed] Face enrollment")
+            && out.contains("irlume profiles list --user 'tester'")
+            && out.contains("irlume enroll --user 'tester'")
             && !out.contains("setup complete"),
         "{out}"
+    );
+
+    // 3. Target usernames containing shell metacharacters are single-quoted in
+    // printed follow-up commands while system-wide commands stay unscoped.
+    let (code, out, err) = run_stdin(
+        &mut sb_unk.cmd_with_fakes(&["setup", "--user", "o'brien"]),
+        "pw\n",
+        "setup",
+    );
+    assert_eq!(
+        code, 1,
+        "unknown enrollment must exit non-zero: {out} {err}"
+    );
+    let expected_flag = "--user 'o'\"'\"'brien'";
+    assert!(
+        out.contains(&format!("irlume profiles list {expected_flag}"))
+            && out.contains(&format!("irlume enroll {expected_flag}"))
+            && out.contains(&format!("irlume recovery setup {expected_flag}"))
+            && out.contains("irlume login status")
+            && !out.contains(&format!("irlume login status {expected_flag}")),
+        "per-user follow-ups must quote --user while system-wide commands stay unscoped: {out}"
+    );
+    assert!(
+        err.contains(&format!("irlume status {expected_flag}")),
+        "incomplete verdict must scope status command: {err}"
     );
 }
 

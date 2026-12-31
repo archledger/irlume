@@ -3021,6 +3021,13 @@ fn setup_login_guidance_lines(
     lines
 }
 
+/// Format a per-user CLI follow-up command inside `irlume setup` with a
+/// shell-single-quoted `--user` argument so copy-pasted recovery and manual
+/// steps target the same account that `setup` is configuring.
+fn setup_scoped_cmd(command: &str, user: &str) -> String {
+    format!("{command} --user {}", crate::shell_single_quote(user))
+}
+
 /// `irlume setup`: guided onboarding that ties the existing pieces together:
 /// preflight, face enrollment, keyring unlock, and manual follow-up steps for
 /// recovery, fingerprint, and PAM login wiring. Interactive prompts default on
@@ -3088,7 +3095,10 @@ pub fn setup(args: &[String]) -> ExitCode {
                     steps.push((
                         "Face enrollment",
                         SetupStepOutcome::Failed,
-                        "re-enrollment failed; retry with `irlume enroll --reset`".into(),
+                        format!(
+                            "re-enrollment failed; retry with `{}`",
+                            setup_scoped_cmd("irlume enroll --reset", &user)
+                        ),
                     ));
                 }
             } else {
@@ -3111,7 +3121,10 @@ pub fn setup(args: &[String]) -> ExitCode {
                     steps.push((
                         "Face enrollment",
                         SetupStepOutcome::Failed,
-                        "enrollment failed; retry with `irlume enroll`".into(),
+                        format!(
+                            "enrollment failed; retry with `{}`",
+                            setup_scoped_cmd("irlume enroll", &user)
+                        ),
                     ));
                 }
             } else {
@@ -3124,14 +3137,16 @@ pub fn setup(args: &[String]) -> ExitCode {
         }
         EnrollmentCheck::Unknown(reason) => {
             eprintln!("  could not check enrollment status: {reason}");
+            let profiles_cmd = setup_scoped_cmd("irlume profiles list", &user);
+            let enroll_cmd = setup_scoped_cmd("irlume enroll", &user);
             println!(
                 "  enrollment status is unknown; skipping automatic enrollment. \
-                 Check `irlume profiles list` and run `irlume enroll` if needed."
+                 Check `{profiles_cmd}` and run `{enroll_cmd}` if needed."
             );
             steps.push((
                 "Face enrollment",
                 SetupStepOutcome::Failed,
-                "could not check enrollment status (unknown); run `irlume profiles list`".into(),
+                format!("could not check enrollment status (unknown); run `{profiles_cmd}`"),
             ));
         }
     }
@@ -3140,6 +3155,8 @@ pub fn setup(args: &[String]) -> ExitCode {
     // Anti-spoof coverage is shipped and default-on since ADR-0013 (ViT RGB
     // PAD + FLIR IR PAD in models-v1), so no opt-in model step exists.
     println!("\n[3/6] Keyring unlock (face login opens your wallet)");
+    let keyring_arm_cmd = setup_scoped_cmd("irlume keyring arm", &user);
+    let keyring_status_cmd = setup_scoped_cmd("irlume keyring status", &user);
     // On NixOS an account that has or would get a kind other than the login
     // password skips this step before anything is asked.
     match crate::nixos::seal_kind(&user) {
@@ -3162,7 +3179,7 @@ pub fn setup(args: &[String]) -> ExitCode {
                         steps.push((
                             "Keyring unlock",
                             SetupStepOutcome::Failed,
-                            "arm failed; retry with `irlume keyring arm`".into(),
+                            format!("arm failed; retry with `{keyring_arm_cmd}`"),
                         ));
                     }
                     Ok((kind, wallet_salt)) => {
@@ -3236,8 +3253,9 @@ pub fn setup(args: &[String]) -> ExitCode {
                                         steps.push((
                                             "Keyring unlock",
                                             SetupStepOutcome::Failed,
-                                            "token arm failed; inspect `irlume keyring status`"
-                                                .into(),
+                                            format!(
+                                                "token arm failed; inspect `{keyring_status_cmd}`"
+                                            ),
                                         ));
                                     }
                                 }
@@ -3249,7 +3267,7 @@ pub fn setup(args: &[String]) -> ExitCode {
                                 steps.push((
                                     "Keyring unlock",
                                     SetupStepOutcome::Failed,
-                                    "arm failed; retry with `irlume keyring arm`".into(),
+                                    format!("arm failed; retry with `{keyring_arm_cmd}`"),
                                 ));
                             }
                             Ok(other) => {
@@ -3257,7 +3275,7 @@ pub fn setup(args: &[String]) -> ExitCode {
                                 steps.push((
                                     "Keyring unlock",
                                     SetupStepOutcome::Failed,
-                                    "arm failed; retry with `irlume keyring arm`".into(),
+                                    format!("arm failed; retry with `{keyring_arm_cmd}`"),
                                 ));
                             }
                         }
@@ -3267,8 +3285,9 @@ pub fn setup(args: &[String]) -> ExitCode {
                 steps.push((
                     "Keyring unlock",
                     SetupStepOutcome::Failed,
-                    "aborted (password entry failed or empty); retry with `irlume keyring arm`"
-                        .into(),
+                    format!(
+                        "aborted (password entry failed or empty); retry with `{keyring_arm_cmd}`"
+                    ),
                 ));
             }
         }
@@ -3284,39 +3303,43 @@ pub fn setup(args: &[String]) -> ExitCode {
                 steps.push((
                     "Keyring unlock",
                     SetupStepOutcome::Failed,
-                    "could not prepare keyring unlock; inspect the error above and retry with \
-                     `irlume keyring arm`"
-                        .into(),
+                    format!(
+                        "could not prepare keyring unlock; inspect the error above and retry with \
+                         `{keyring_arm_cmd}`"
+                    ),
                 ));
             }
         }
     }
 
     // 4. Recovery passphrase (manual follow-up).
+    let recovery_setup_cmd = setup_scoped_cmd("irlume recovery setup", &user);
     println!(
         "\n[4/6] Recovery passphrase (manual step; encrypts templates as a TPM/firmware backstop)"
     );
     println!(
-        "  this command does not set the passphrase directly; run `irlume recovery setup` \
+        "  this command does not set the passphrase directly; run `{recovery_setup_cmd}` \
          after enrollment (prompts for a separate recovery passphrase; requires a TPM)."
     );
     steps.push((
         "Recovery passphrase",
         SetupStepOutcome::Manual,
-        "run `irlume recovery setup`".into(),
+        format!("run `{recovery_setup_cmd}`"),
     ));
 
     // 5. Fingerprint (optional manual companion factor).
     println!("\n[5/6] Fingerprint (optional companion factor; manual step)");
     match irlume_fingerprint::device_name() {
         Some(n) => {
+            let fp_add_cmd = setup_scoped_cmd("irlume fingerprint add", &user);
+            let fp_enable_cmd = setup_scoped_cmd("sudo irlume fingerprint enable", &user);
             println!(
-                "  reader '{n}' present; manage manually with `irlume fingerprint add` / `enable`"
+                "  reader '{n}' present; manage manually with `{fp_add_cmd}` / `{fp_enable_cmd}`"
             );
             steps.push((
                 "Fingerprint",
                 SetupStepOutcome::Manual,
-                "run `irlume fingerprint add` / `enable`".into(),
+                format!("run `{fp_add_cmd}` / `{fp_enable_cmd}`"),
             ));
         }
         None => {
@@ -3378,15 +3401,16 @@ pub fn setup(args: &[String]) -> ExitCode {
         println!("  [{tag}] {name}: {note}");
     }
 
+    let status_cmd = setup_scoped_cmd("irlume status", &user);
     if failed_count > 0 {
         eprintln!(
-            "\n=== setup incomplete: {failed_count} step(s) failed. Follow the recovery notes above and check `irlume status`. ==="
+            "\n=== setup incomplete: {failed_count} step(s) failed. Follow the recovery notes above and check `{status_cmd}`. ==="
         );
         return ExitCode::FAILURE;
     }
 
     println!(
-        "\n=== setup complete (manual follow-up steps listed above). Check `irlume status` and `irlume login status` any time. Troubleshoot with `irlume logs`. ==="
+        "\n=== setup complete (manual follow-up steps listed above). Check `{status_cmd}` and `irlume login status` any time. Troubleshoot with `irlume logs`. ==="
     );
     ExitCode::SUCCESS
 }
@@ -5787,6 +5811,19 @@ irlume:
                 && headless.contains("COSMIC")
                 && headless.contains("irlume login status"),
             "{headless}"
+        );
+    }
+
+    #[test]
+    fn setup_scoped_cmd_preserves_and_quotes_target_user() {
+        use super::setup_scoped_cmd;
+        assert_eq!(
+            setup_scoped_cmd("irlume enroll --reset", "alice"),
+            "irlume enroll --reset --user 'alice'"
+        );
+        assert_eq!(
+            setup_scoped_cmd("irlume recovery setup", "o'brien;id"),
+            "irlume recovery setup --user 'o'\"'\"'brien;id'"
         );
     }
 }

@@ -1148,7 +1148,7 @@ fn page_actions_explicit_rows_cover_other_pages_without_launching_operations() {
         (
             SC_REPAIR,
             vec![
-                ("[f] Fix Selected", 'f'),
+                ("[f] start or restart the daemon", 'f'),
                 ("[r] Re-check", 'r'),
                 ("[d] Doctor", 'd'),
                 ("[w] Watch Logs", 'w'),
@@ -1163,6 +1163,13 @@ fn page_actions_explicit_rows_cover_other_pages_without_launching_operations() {
         app.fp.available = true;
         app.keyring_armed = Some(true);
         app.keyring_policy = Some("Tier 2".into());
+        if screen == SC_REPAIR {
+            app.repair = vec![check_row(
+                "Daemon",
+                Sev::Fail,
+                Fix::Root(RootFix::RestartDaemon),
+            )];
+        }
         let mut term = Terminal::new(TestBackend::new(160, 90)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
         for (label, key) in labels {

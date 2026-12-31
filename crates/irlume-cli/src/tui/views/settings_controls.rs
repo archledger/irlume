@@ -51,6 +51,14 @@ const CONTEXT_MENU_LABELS: [&str; 3] = [
 
 pub(in crate::tui) type ClickLine = (Line<'static>, Vec<(u16, u16, Click)>);
 
+/// Stable row identity on Preferences (`SC_SETTINGS`) and Camera Controls
+/// (`SC_CAMERA_CONTROLS`), preserved across filter edits and sub-tab switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum SettingRowId {
+    Key(SettingKey),
+    Extra(String),
+}
+
 struct SettingRowDraw {
     rect: Rect,
     key: SettingKey,
@@ -401,6 +409,104 @@ impl App {
             .flatten()
     }
 
+    /// Action key table for Preferences (`SC_SETTINGS`), unifying `[o]` as
+    /// `Sensor Policy…` and `[c]` as `Readiness…` across buttons, F6, footer,
+    /// and Help.
+    pub(in crate::tui) fn settings_screen_actions(
+        &self,
+    ) -> &'static [(&'static str, &'static str)] {
+        match (
+            self.consent_override_active(),
+            self.biopolicy_override_active(),
+            self.restart_needed,
+        ) {
+            (true, true, true) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, false, true) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (true, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, true, true) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, true, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, false, true) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("x", "Restart irlumed…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+            (false, false, false) => &[
+                ("o", "Sensor Policy…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("p", "Privileged consent…"),
+                ("b", "Biopolicy…"),
+                ("f", "Filter Category"),
+                ("R", "Reset Defaults…"),
+                ("space", "Toggle Selected…"),
+                ("enter", "Toggle Details"),
+            ],
+        }
+    }
+
     /// Currently selected `SettingKey` on `SC_CAMERA_CONTROLS` or `SC_SETTINGS`.
     /// Uses the same clamped index as rendering so when trailing extra daemon
     /// rows disappear, selection lands on the last remaining key rather than
@@ -427,6 +533,237 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Stable row identity for the currently selected Preferences or Camera
+    /// Controls row (`None` when the current filtered list is empty).
+    pub(in crate::tui) fn selected_setting_row_id(&self) -> Option<SettingRowId> {
+        match self.screen {
+            SC_CAMERA_CONTROLS => {
+                let keys = self.camera_control_keys();
+                let extras = self.extra_camera_observations();
+                if keys.is_empty() && extras.is_empty() {
+                    return None;
+                }
+                let idx =
+                    Self::clamped_setting_selection(self.cam_ctrl_sel, keys.len(), extras.len());
+                if let Some(&key) = keys.get(idx) {
+                    Some(SettingRowId::Key(key))
+                } else {
+                    extras
+                        .get(idx.saturating_sub(keys.len()))
+                        .map(|obs| SettingRowId::Extra(obs.key.clone()))
+                }
+            }
+            SC_SETTINGS => {
+                let keys = self.settings_section_keys();
+                let extras = self.extra_settings_observations();
+                if keys.is_empty() && extras.is_empty() {
+                    return None;
+                }
+                let idx =
+                    Self::clamped_setting_selection(self.settings_sel, keys.len(), extras.len());
+                if let Some(&key) = keys.get(idx) {
+                    Some(SettingRowId::Key(key))
+                } else {
+                    extras
+                        .get(idx.saturating_sub(keys.len()))
+                        .map(|obs| SettingRowId::Extra(obs.key.clone()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Find the index of `target` in the current filtered list on
+    /// `SC_CAMERA_CONTROLS` or `SC_SETTINGS`.
+    fn find_setting_row_index(&self, target: &SettingRowId) -> Option<usize> {
+        match self.screen {
+            SC_CAMERA_CONTROLS => {
+                let keys = self.camera_control_keys();
+                match target {
+                    SettingRowId::Key(k) => keys.iter().position(|other| other == k),
+                    SettingRowId::Extra(name) => self
+                        .extra_camera_observations()
+                        .iter()
+                        .position(|obs| obs.key == *name)
+                        .map(|pos| keys.len() + pos),
+                }
+            }
+            SC_SETTINGS => {
+                let keys = self.settings_section_keys();
+                match target {
+                    SettingRowId::Key(k) => keys.iter().position(|other| other == k),
+                    SettingRowId::Extra(name) => self
+                        .extra_settings_observations()
+                        .iter()
+                        .position(|obs| obs.key == *name)
+                        .map(|pos| keys.len() + pos),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Restore `prev` (or a remembered anchor from before a zero-match filter)
+    /// when it survives a filter or sub-tab change, falling back to row 0 only
+    /// when the previously selected setting is no longer in the result set.
+    pub(in crate::tui) fn restore_setting_selection(
+        &mut self,
+        prev: Option<SettingRowId>,
+        clear_anchor_if_restored: bool,
+    ) {
+        let prev_idx = prev.as_ref().and_then(|id| self.find_setting_row_index(id));
+        let (restored, next_anchor) = if let Some(idx) = prev_idx {
+            let anchor = if clear_anchor_if_restored { None } else { prev };
+            (Some(idx), anchor)
+        } else if let Some(idx) = self
+            .settings_filter_anchor
+            .as_ref()
+            .and_then(|id| self.find_setting_row_index(id))
+        {
+            let anchor = if clear_anchor_if_restored {
+                None
+            } else {
+                self.settings_filter_anchor.clone()
+            };
+            (Some(idx), anchor)
+        } else {
+            let anchor = self.settings_filter_anchor.clone().or(prev);
+            (None, anchor)
+        };
+        match self.screen {
+            SC_CAMERA_CONTROLS => {
+                let new_sel = restored.unwrap_or(0);
+                self.cam_ctrl_sel = new_sel;
+                self.inspector_scroll = 0;
+                if new_sel == 0 {
+                    self.cam_ctrl_scroll.set(0);
+                }
+                self.settings_filter_anchor = next_anchor;
+            }
+            SC_SETTINGS => {
+                let new_sel = restored.unwrap_or(0);
+                self.settings_sel = new_sel;
+                self.inspector_scroll = 0;
+                if new_sel == 0 {
+                    let (sc, bounds, _, max) = self.page_view.get();
+                    if sc == SC_SETTINGS {
+                        self.page_view.set((sc, bounds, 0, max));
+                    }
+                }
+                self.settings_reveal.set(true);
+                self.settings_filter_anchor = next_anchor;
+            }
+            _ => {}
+        }
+    }
+
+    /// True when the Inference backend section on `SC_SETTINGS` is shown for
+    /// the current sub-tab and active filter query.
+    pub(in crate::tui) fn settings_backend_matches_filter(&self) -> bool {
+        let show_perf = matches!(
+            self.settings_tab,
+            SettingsControlsTab::All | SettingsControlsTab::PerformanceCache
+        );
+        show_perf
+            && self
+                .active_filter_query()
+                .is_none_or(|q| Self::filter_matches(q, "inference backend onnx litert hybrid"))
+    }
+
+    /// Formatted match count badge for the inline `/` / `Ctrl+F` filter bar.
+    /// On Preferences, counts a visible Inference backend match alongside
+    /// setting rows so searching `litert` reports `Backend + 0/7 settings`
+    /// instead of a misleading `0/7`.
+    pub(in crate::tui) fn filter_bar_badge(&self) -> String {
+        let (shown, total) = self.filter_match_counts();
+        if self.screen == SC_SETTINGS
+            && self.active_filter_query().is_some()
+            && self.settings_backend_matches_filter()
+        {
+            format!(" Backend + {shown}/{total} settings ")
+        } else {
+            format!(" {shown}/{total} ")
+        }
+    }
+
+    /// Handle `Space` on `SC_SETTINGS`. When Preferences has already been drawn
+    /// and the selected row is scrolled offscreen (with no pending reveal), the
+    /// first `Space` brings that row into view instead of proposing a change
+    /// for an unseen setting.
+    pub(in crate::tui) fn handle_settings_space(&mut self) {
+        if let Some(key) = self.selected_setting_key() {
+            let rendered_settings = self.page_view.get().0 == SC_SETTINGS;
+            let row_visible = self.settings_selected_primary_visible.get();
+            if rendered_settings && !self.settings_reveal.get() && !row_visible {
+                self.settings_reveal.set(true);
+                self.log(
+                    '·',
+                    format!(
+                        "scrolled {} into view; press Space again to change",
+                        setting_label(key)
+                    ),
+                );
+                return;
+            }
+            self.request_setting_toggle(key);
+        } else if let Some(extra) = self.selected_extra_settings_observation() {
+            let msg = format!(
+                "Read-only setting ({}): reported by a newer daemon; edit via CLI",
+                extra.key
+            );
+            self.log('·', msg.clone());
+            self.show_toast_kind(msg, ToastKind::Warn);
+        }
+    }
+
+    /// Shared focus transition when opening a settings row context menu from
+    /// either the keyboard (`Shift+F10` / `Alt+Enter`) or a right-click.
+    /// Ends inline filter editing while retaining any non-empty filter query,
+    /// clears `F6` action focus and reveal, selects `idx` when provided, and
+    /// resets inspector scroll when selection identity changes.
+    pub(in crate::tui) fn prepare_settings_row_context_menu(
+        &mut self,
+        key: SettingKey,
+        row_idx: Option<usize>,
+        anchor_x: u16,
+        anchor_y: u16,
+    ) {
+        self.action_focus = None;
+        self.action_reveal.set(false);
+        if let Some(fb) = self.filter_bar.as_mut() {
+            if fb.input.is_empty() {
+                self.filter_bar = None;
+            } else {
+                fb.editing = false;
+            }
+        }
+        self.page_context_menu = None;
+        if let Some(idx) = row_idx {
+            self.settings_filter_anchor = None;
+            match self.screen {
+                SC_CAMERA_CONTROLS => {
+                    if self.cam_ctrl_sel != idx {
+                        self.cam_ctrl_sel = idx;
+                        self.inspector_scroll = 0;
+                    }
+                }
+                SC_SETTINGS => {
+                    if self.settings_sel != idx {
+                        self.settings_sel = idx;
+                        self.inspector_scroll = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.context_menu = Some(ContextMenuState {
+            key,
+            anchor_x,
+            anchor_y,
+            selected: 0,
+        });
     }
 
     /// True when an observation has no known effective value due to missing,
@@ -1229,7 +1566,13 @@ impl App {
         self.context_menu = None;
         self.action_focus = None;
         self.palette_scroll.set(0);
-        self.palette = Some(CommandPaletteState::default());
+        let first_action = self.palette_matches("").0.first().map(|m| m.item.action);
+        self.palette = Some(CommandPaletteState {
+            query: String::new(),
+            selected: 0,
+            selected_action: first_action,
+            vanished_notice: None,
+        });
     }
 
     /// Build live filtered Command Palette entries for `query` using the Wave 3
@@ -1471,28 +1814,7 @@ impl App {
             self.on_page_right_click(col, row);
             return;
         };
-        self.page_context_menu = None;
-        match self.screen {
-            SC_CAMERA_CONTROLS => {
-                if self.cam_ctrl_sel != idx {
-                    self.cam_ctrl_sel = idx;
-                    self.inspector_scroll = 0;
-                }
-            }
-            SC_SETTINGS => {
-                if self.settings_sel != idx {
-                    self.settings_sel = idx;
-                    self.inspector_scroll = 0;
-                }
-            }
-            _ => {}
-        }
-        self.context_menu = Some(ContextMenuState {
-            key,
-            anchor_x: col,
-            anchor_y: row,
-            selected: 0,
-        });
+        self.prepare_settings_row_context_menu(key, Some(idx), col, row);
     }
 
     /// Render the Camera Controls screen (`SC_CAMERA_CONTROLS`).
@@ -2860,18 +3182,6 @@ impl App {
         } else {
             "State: daemon preferences unavailable"
         };
-        if compact_hdr {
-            lines.push(Line::raw(format!(
-                "  {state_text} · {}",
-                self.source_status(Source::Preferences)
-            )));
-        } else {
-            lines.push(Line::raw(format!("  {state_text}")));
-            lines.push(Line::raw(format!(
-                "  {}",
-                self.source_status(Source::Preferences)
-            )));
-        }
 
         // In wide split mode, `draw_page_paragraph_rects` reserves 2 cols at
         // the right of `main_area` when scrolling (1 blank gap + 1 scrollbar
@@ -2882,6 +3192,22 @@ impl App {
         } else {
             main_area.width
         };
+
+        if compact_hdr {
+            lines.push(clip_line(
+                Line::raw(format!(
+                    "  {state_text} · {}",
+                    self.source_status(Source::Preferences)
+                )),
+                usize::from(row_w),
+            ));
+        } else {
+            lines.push(Line::raw(format!("  {state_text}")));
+            lines.push(Line::raw(format!(
+                "  {}",
+                self.source_status(Source::Preferences)
+            )));
+        }
 
         if let Some((line, hits)) = self.build_readonly_banner_row(row_w) {
             let row = lines.len();
@@ -2921,14 +3247,8 @@ impl App {
             });
         }
 
-        let show_perf = matches!(
-            self.settings_tab,
-            SettingsControlsTab::All | SettingsControlsTab::PerformanceCache
-        );
         let filter_q = self.active_filter_query();
-        let show_backend = show_perf
-            && filter_q
-                .is_none_or(|q| Self::filter_matches(q, "inference backend onnx litert hybrid"));
+        let show_backend = self.settings_backend_matches_filter();
 
         let mut row_key_lines: Vec<(usize, usize, Option<SettingKey>, usize)> = Vec::new();
         let push_narrow_inline_detail =
@@ -2973,11 +3293,14 @@ impl App {
              inline_targets: &mut Vec<PageTarget>,
              row_key_lines: &mut Vec<(usize, usize, Option<SettingKey>, usize)>,
              heading: &str,
-             group_keys: &[(usize, SettingKey)]| {
+             group_keys: &[(usize, SettingKey)],
+             leading_blank: bool| {
                 if group_keys.is_empty() {
                     return;
                 }
-                lines.push(Line::raw(""));
+                if leading_blank {
+                    lines.push(Line::raw(""));
+                }
                 lines.push(section(heading));
                 for &(idx, key) in group_keys {
                     let row = lines.len();
@@ -3010,10 +3333,20 @@ impl App {
                 }
             };
 
-        // Inference backend stays near the top on `All` and `Performance & Cache`
-        // so 80x24 viewports always display Configured/Active/LiteRT without scrolling.
+        // Inference backend stays near the top on `All` and `Performance & Cache`.
+        // On compact viewports (80x24 / 90x24) use a compact 4-line summary so
+        // actionable settings below are immediately visible on screen entry.
+        let compact_backend = compact_hdr && filter_q.is_none();
         if show_backend {
-            self.push_backend_preferences(&mut lines, &mut page_actions);
+            if compact_backend {
+                self.push_backend_preferences_compact(
+                    &mut lines,
+                    &mut page_actions,
+                    usize::from(row_w),
+                );
+            } else {
+                self.push_backend_preferences(&mut lines, &mut page_actions);
+            }
         }
 
         render_unified_group(
@@ -3022,6 +3355,7 @@ impl App {
             &mut row_key_lines,
             "General & Security",
             &general_keys,
+            !compact_backend,
         );
         render_unified_group(
             &mut lines,
@@ -3029,6 +3363,7 @@ impl App {
             &mut row_key_lines,
             "Performance & Cache",
             &perf_keys,
+            !compact_backend || !general_keys.is_empty(),
         );
 
         if !extra_obs.is_empty() {
@@ -3117,8 +3452,8 @@ impl App {
         if filter_q.is_none() {
             lines.push(Line::raw(""));
             let mut pref_buttons = vec![
-                widgets::ActionButton::secondary("c", "IR-only Readiness"),
                 widgets::ActionButton::secondary("o", "Sensor Policy"),
+                widgets::ActionButton::secondary("c", "Readiness"),
             ];
             if !self.consent_override_active() {
                 pref_buttons.push(widgets::ActionButton::secondary("p", "Confirmation"));
@@ -3146,7 +3481,12 @@ impl App {
             )));
         }
 
-        let reveal = if self.settings_reveal.replace(false) {
+        let cur_dims = (main_area.width, main_area.height);
+        let prev_dims = self.settings_last_area.replace(cur_dims);
+        let geometry_changed = prev_dims != (0, 0) && prev_dims != cur_dims;
+        let page_switched = self.page_view.get().0 != SC_SETTINGS;
+        let want_reveal = self.settings_reveal.replace(false) || geometry_changed || page_switched;
+        let reveal = if want_reveal {
             row_key_lines
                 .iter()
                 .find(|(_, _, _, idx)| *idx == selected_idx)
@@ -3182,9 +3522,15 @@ impl App {
         // description line) into exact screen-space `setting_row_hits`
         // (tracking wrapped visual heights and scroll offsets).
         {
+            self.settings_selected_primary_visible.set(false);
             let mut hits_ref = self.setting_row_hits.borrow_mut();
             for (line_idx, end_idx, key_opt, sel_idx) in row_key_lines {
                 if let Some(key) = key_opt {
+                    if selected_key == Some(key)
+                        && rendered_rects.get(line_idx).is_some_and(Option::is_some)
+                    {
+                        self.settings_selected_primary_visible.set(true);
+                    }
                     let row_end = line_idx.saturating_add(2).min(end_idx);
                     for rendered_line in line_idx..row_end {
                         if let Some(Some(rect)) = rendered_rects.get(rendered_line) {
@@ -3430,18 +3776,26 @@ impl App {
         self.click_targets.borrow_mut().clear();
         self.drag_regions.borrow_mut().clear();
         let bounds = self.modal_bounds(f.area());
-        let width: u16 = 30u16.min(bounds.width);
-        let height: u16 = 5u16.min(bounds.height);
+        let max_w = bounds.width.saturating_sub(2).max(1);
+        let max_h = bounds.height.saturating_sub(1).max(3).min(bounds.height);
+        let width: u16 = 30u16.min(max_w);
+        let height: u16 = 5u16.min(max_h);
         if width < 6 || height < 3 {
             // Keep outside-click dismissal functional even in an undersized viewport.
             self.overlay_rect.set(Some(Rect::default()));
             return;
         }
-        let max_x = bounds.right().saturating_sub(width);
-        let max_y = bounds.bottom().saturating_sub(height);
+        let max_x = bounds
+            .right()
+            .saturating_sub(width.saturating_add(2))
+            .max(bounds.x);
+        let max_y = bounds
+            .bottom()
+            .saturating_sub(height.saturating_add(1))
+            .max(bounds.y);
         let rect = Rect::new(
-            menu.anchor_x.clamp(bounds.x, max_x.max(bounds.x)),
-            menu.anchor_y.clamp(bounds.y, max_y.max(bounds.y)),
+            menu.anchor_x.clamp(bounds.x, max_x),
+            menu.anchor_y.clamp(bounds.y, max_y),
             width,
             height,
         );
@@ -3449,20 +3803,31 @@ impl App {
         f.render_widget(Clear, rect);
 
         let theme = th();
-        let title = format!(
-            " {} ",
-            clip_columns(menu.key.as_str(), usize::from(width.saturating_sub(4)))
-        );
+        let close_rect = Self::corner_close_rect(rect);
+        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
+            button_hover_style()
+        } else {
+            theme.muted_style()
+        };
+        let title_budget =
+            usize::from(width.saturating_sub(if close_rect.is_some() { 9 } else { 4 }));
+        let title = format!(" {} ", clip_columns(menu.key.as_str(), title_budget));
         let mut block = Block::bordered()
-            .border_type(BorderType::Rounded)
+            .border_type(theme.border_type())
             .title(title)
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
+        if close_rect.is_some() {
+            block = block.title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned());
+        }
         if theme.uses_surface_elevation() {
             block = block.style(theme.card_surface_style());
         }
         let inner = block.inner(rect);
         f.render_widget(block, rect);
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
 
         for (idx, label) in CONTEXT_MENU_LABELS
             .iter()

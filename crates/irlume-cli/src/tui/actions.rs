@@ -208,7 +208,7 @@ pub(super) static ACTIONS: &[Action] = &[
     Action { label: "Forget recovery setup", description: "Deletes this account's recovery wrap. Stored face profiles are retained. This removes the recovery route.", args: &["recovery", "forget"], root: false, per_user: true, fields: &[] },
     Action { label: "Rename a profile or scan", description: "Renames the selected account's profile, or the named scan within it. No camera required.", args: &["profiles", "rename"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank renames the whole profile)", flag: Some("--scan"), optional: true }, Field { label: "New name", flag: Some("--name"), optional: false }] },
     Action { label: "Delete a profile or scan", description: "Permanently deletes the specified profile or scan for this account. A blank scan field means the WHOLE profile and all its scans.", args: &["profiles", "delete"], root: false, per_user: true, fields: &[PROFILE, Field { label: "Scan name (blank deletes the WHOLE profile)", flag: Some("--scan"), optional: true }] },
-    Action { label: "Delete ALL face profiles and scans", description: "DESTRUCTIVE: permanently removes both primary and added-camera face enrollment stores for this account (requires OS authorization; cannot be undone). Password remains available.", args: &["profiles", "delete", "--all"], root: false, per_user: true, fields: &[] },
+    Action { label: "Delete ALL face profiles and scans", description: "DESTRUCTIVE: permanently deletes all face profiles (primary and added cameras); cannot be undone. Password remains available. Requires OS authorization.", args: &["profiles", "delete", "--all"], root: false, per_user: true, fields: &[] },
 
     SENSOR_PREFLIGHT,
     WALLET_FORGET,

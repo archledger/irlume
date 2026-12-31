@@ -1094,15 +1094,176 @@ impl App {
             && (self.active_filter_query().is_some() || self.repair_tab != DiagnosticsTab::All)
     }
 
-    /// Safe runnable CLI command for the currently selected visible Diagnostics
-    /// check, respecting active inline and category filters.
-    pub(super) fn selected_diagnostic_copy_command(&self) -> Option<String> {
+    /// Currently selected visible Diagnostics check, respecting active inline
+    /// and category filters.
+    pub(super) fn selected_visible_diagnostic(&self) -> Option<&Check> {
         if self.diagnostics_filtered() && !self.filtered_repair_indices().contains(&self.repair_sel)
         {
             return None;
         }
-        self.repair
-            .get(self.repair_sel)
+        self.repair.get(self.repair_sel)
+    }
+
+    /// Button and `screen_actions` label for the `[f]` repair action on the
+    /// currently selected visible Diagnostics check, or `None` when no check is
+    /// selected or the check has `Fix::None`.
+    pub(super) fn selected_diagnostic_fix_action(&self) -> Option<(&'static str, &'static str)> {
+        let check = self.selected_visible_diagnostic()?;
+        match &check.fix {
+            Fix::None => None,
+            Fix::Manual(_) => Some(("View instructions", "View instructions")),
+            Fix::Root(_) | Fix::Goto(_) | Fix::Action(_) => {
+                Some(("Fix Selected", "Fix Selected Issue…"))
+            }
+        }
+    }
+
+    /// Action key table for Diagnostics (`SC_REPAIR`), omitting `[f]` when no
+    /// check is selected or the selected check has `Fix::None`, and labeling
+    /// manual remedies as `View instructions`.
+    pub(super) fn repair_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
+        let fix_kind = match self.selected_visible_diagnostic().map(|c| &c.fix) {
+            None | Some(Fix::None) => 0u8,
+            Some(Fix::Manual(_)) => 1u8,
+            Some(Fix::Root(_) | Fix::Goto(_) | Fix::Action(_)) => 2u8,
+        };
+        let has_copy = self.selected_diagnostic_copy_command().is_some();
+        match (self.advanced, fix_kind, has_copy) {
+            (true, 2, true) => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (true, 2, false) => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (true, 1, true) => &[
+                ("f", "View instructions"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (true, 1, false) => &[
+                ("f", "View instructions"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (true, _, true) => &[
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (true, _, false) => &[
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("d", "Full Diagnostics"),
+                ("D", "Full Diagnostics as Administrator…"),
+                ("a", "TPM Diagnostics"),
+                ("T", "Record Trace (60s)"),
+                ("s", "Create Support Report"),
+                ("l", "Test Infrared Camera"),
+                ("w", "Show Logs"),
+                ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, 2, true) => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, 2, false) => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, 1, true) => &[
+                ("f", "View instructions"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, 1, false) => &[
+                ("f", "View instructions"),
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, _, true) => &[
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("y", "Copy Command"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+            (false, _, false) => &[
+                ("r", "Recheck"),
+                ("c", "Filter Category"),
+                ("s", "Create Support Report"),
+                ("enter", "Show or Hide Details"),
+            ],
+        }
+    }
+
+    /// Safe runnable CLI command for the currently selected visible Diagnostics
+    /// check, respecting active inline and category filters.
+    pub(super) fn selected_diagnostic_copy_command(&self) -> Option<String> {
+        self.selected_visible_diagnostic()
             .and_then(|check| diagnostic_copy_command(check, &self.user))
     }
 

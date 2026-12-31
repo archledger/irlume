@@ -343,6 +343,7 @@ impl TextCursor {
     /// Place the cursor from a mouse click at `rel_col` columns inside the
     /// rendered field, given the `scroll_cols` used to render that frame.
     /// Accounts for the 1-cell `▏` caret rendered at the current cursor column.
+    #[cfg(test)]
     pub(in crate::tui) fn click_to_place(
         &mut self,
         text: &str,
@@ -355,10 +356,23 @@ impl TextCursor {
             .map(|ch| if masked { 1 } else { char_display_width(ch) })
             .sum();
         let caret_view_col = caret_abs_col.saturating_sub(scroll_cols);
-        let adjusted_rel = if rel_col > caret_view_col {
-            rel_col.saturating_sub(1)
-        } else {
-            rel_col
+        self.click_to_place_with_caret(text, masked, scroll_cols, Some(caret_view_col), rel_col);
+    }
+
+    /// Place the cursor from a mouse click at `rel_col` columns inside the
+    /// rendered field, using the exact `painted_caret_col` drawn on that frame
+    /// (`None` when the frame painted no caret, e.g. a committed or idle filter bar).
+    pub(in crate::tui) fn click_to_place_with_caret(
+        &mut self,
+        text: &str,
+        masked: bool,
+        scroll_cols: usize,
+        painted_caret_col: Option<usize>,
+        rel_col: usize,
+    ) {
+        let adjusted_rel = match painted_caret_col {
+            Some(caret_view_col) if rel_col > caret_view_col => rel_col.saturating_sub(1),
+            _ => rel_col,
         };
         let target_col = scroll_cols.saturating_add(adjusted_rel);
         let mut col = 0usize;
@@ -566,9 +580,26 @@ impl TextInput {
     }
 
     /// Place cursor from a mouse click relative to the input field's left edge.
+    #[cfg(test)]
     pub(in crate::tui) fn click_to_place(&mut self, scroll_cols: usize, rel_col: usize) {
         self.cursor
             .click_to_place(&self.value, self.masked, scroll_cols, rel_col);
+    }
+
+    /// Place cursor from a mouse click using whether the frame actually painted a caret.
+    pub(in crate::tui) fn click_to_place_with_caret(
+        &mut self,
+        scroll_cols: usize,
+        painted_caret_col: Option<usize>,
+        rel_col: usize,
+    ) {
+        self.cursor.click_to_place_with_caret(
+            &self.value,
+            self.masked,
+            scroll_cols,
+            painted_caret_col,
+            rel_col,
+        );
     }
 
     /// Render the visible horizontal-scrolling line for `visible_width` columns

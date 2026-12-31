@@ -144,7 +144,29 @@ impl App {
         lines: &mut Vec<Line<'_>>,
         actions: &mut Vec<(usize, KeyCode)>,
     ) {
-        lines.push(Line::raw(""));
+        self.push_backend_preferences_impl(lines, actions, None);
+    }
+
+    /// Compact 4-line Inference backend summary for 80x24 and 90x24 Preferences
+    /// viewports so actionable settings below remain visible on screen entry.
+    pub(in crate::tui) fn push_backend_preferences_compact(
+        &self,
+        lines: &mut Vec<Line<'_>>,
+        actions: &mut Vec<(usize, KeyCode)>,
+        width: usize,
+    ) {
+        self.push_backend_preferences_impl(lines, actions, Some(width));
+    }
+
+    fn push_backend_preferences_impl(
+        &self,
+        lines: &mut Vec<Line<'_>>,
+        actions: &mut Vec<(usize, KeyCode)>,
+        compact_width: Option<usize>,
+    ) {
+        if compact_width.is_none() {
+            lines.push(Line::raw(""));
+        }
         lines.push(section("Inference backend (machine-wide)"));
         let now = self.now();
         let current = self.backend.current(now);
@@ -181,9 +203,7 @@ impl App {
                     }
                     .into()
                 };
-                lines.push(Line::raw(format!("  Configured: {configured}")));
-                lines.push(Line::raw(format!("  Active: {active}")));
-                lines.push(Line::raw(match (snapshot.litert, self.backend.tier(now)) {
+                let litert_line = match (snapshot.litert, self.backend.tier(now)) {
                     (LiteRtEligibility::Unsupported, _) => {
                         "  LiteRT: unsupported install (needs an admitted system and capable base package).".to_owned()
                     }
@@ -219,43 +239,66 @@ impl App {
                     (LiteRtEligibility::NeedsPreflight, _) => {
                         "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
-                }));
-                match (snapshot.litert, self.backend.tier(now)) {
-                    // The notes belong to a drawn tier label: only where the
-                    // selection needs preflight and admission admitted.
-                    (LiteRtEligibility::NeedsPreflight, Some(tier @ TierLine::Tier { .. })) => {
-                        lines.extend(
-                            crate::backend_control::tier_notes(tier)
-                                .into_iter()
-                                .map(Line::raw),
-                        );
+                };
+                if let Some(w) = compact_width {
+                    lines.push(clip_line(
+                        Line::raw(format!("  Configured: {configured}")),
+                        w,
+                    ));
+                    lines.push(clip_line(Line::raw(format!("  Active: {active}")), w));
+                    lines.push(clip_line(Line::raw(litert_line), w));
+                } else {
+                    lines.push(Line::raw(format!("  Configured: {configured}")));
+                    lines.push(Line::raw(format!("  Active: {active}")));
+                    lines.push(Line::raw(litert_line));
+                    match (snapshot.litert, self.backend.tier(now)) {
+                        // The notes belong to a drawn tier label: only where the
+                        // selection needs preflight and admission admitted.
+                        (LiteRtEligibility::NeedsPreflight, Some(tier @ TierLine::Tier { .. })) => {
+                            lines.extend(
+                                crate::backend_control::tier_notes(tier)
+                                    .into_iter()
+                                    .map(Line::raw),
+                            );
+                        }
+                        // Drawn in the line above.
+                        (LiteRtEligibility::NeedsPreflight, _) => {}
+                        // A refusal is a fact about the system whatever the
+                        // install's eligibility, so it follows that line.
+                        (_, Some(TierLine::NotAdmitted { property, detail })) => {
+                            lines.push(Line::raw(format!(
+                                "  LiteRT: not admitted on this system ({}: {}).",
+                                printable(property),
+                                printable(detail)
+                            )));
+                        }
+                        // So is a busy system manager's unconfirmed admission.
+                        (_, Some(TierLine::Unconfirmed { property, detail })) => {
+                            lines.push(Line::raw(format!(
+                                "  LiteRT: admission unconfirmed on this system ({}: {}).",
+                                printable(property),
+                                printable(detail)
+                            )));
+                        }
+                        _ => {}
                     }
-                    // Drawn in the line above.
-                    (LiteRtEligibility::NeedsPreflight, _) => {}
-                    // A refusal is a fact about the system whatever the
-                    // install's eligibility, so it follows that line.
-                    (_, Some(TierLine::NotAdmitted { property, detail })) => {
-                        lines.push(Line::raw(format!(
-                            "  LiteRT: not admitted on this system ({}: {}).",
-                            printable(property),
-                            printable(detail)
-                        )));
-                    }
-                    // So is a busy system manager's unconfirmed admission.
-                    (_, Some(TierLine::Unconfirmed { property, detail })) => {
-                        lines.push(Line::raw(format!(
-                            "  LiteRT: admission unconfirmed on this system ({}: {}).",
-                            printable(property),
-                            printable(detail)
-                        )));
-                    }
-                    _ => {}
                 }
             }
             Err(reason) => {
-                lines.push(Line::raw(format!("  Configured: {reason}")));
-                lines.push(Line::raw("  Active: unconfirmed"));
-                lines.push(Line::raw("  LiteRT: eligibility not confirmed."));
+                if let Some(w) = compact_width {
+                    lines.push(clip_line(
+                        Line::raw(format!("  Configured: {reason} · Active: unconfirmed")),
+                        w,
+                    ));
+                    lines.push(clip_line(
+                        Line::raw("  LiteRT: eligibility not confirmed."),
+                        w,
+                    ));
+                } else {
+                    lines.push(Line::raw(format!("  Configured: {reason}")));
+                    lines.push(Line::raw("  Active: unconfirmed"));
+                    lines.push(Line::raw("  LiteRT: eligibility not confirmed."));
+                }
             }
         }
         let target = self.backend.target(now);
@@ -265,7 +308,7 @@ impl App {
             Err(_) => "Change unavailable (details)",
         };
         push_page_actions(lines, actions, &[("s", label)]);
-        if target.is_err() {
+        if compact_width.is_none() && target.is_err() {
             let help = if current
                 .is_ok_and(|snapshot| snapshot.litert == LiteRtEligibility::Unsupported)
             {
@@ -1305,13 +1348,18 @@ impl App {
             lines.push(Line::from(tab_spans));
         }
 
-        // The line under the tabs is always there, and the refresh note
-        // fits one row beside the details column: the periodic refresh
-        // never moves the rows under the pointer.
+        // The line under the tabs is always there, and is clipped to one
+        // measured row at every split width so periodic refreshes never shift
+        // check rows under a stationary pointer.
         lines.push(if !self.probes_landed {
-            Line::raw("  System checks pending; setup state is not fully established.")
+            let notice = if width < 48 {
+                "  Checks pending…"
+            } else {
+                "  System checks pending; setup state is not fully established."
+            };
+            clip_line(Line::raw(notice), width)
         } else if self.probes_load.is_some() {
-            Line::raw("  Refreshing; showing the last completed checks.")
+            clip_line(Line::raw("  Refreshing checks…"), width)
         } else {
             Line::raw("")
         });
@@ -1439,16 +1487,14 @@ impl App {
 
         // ---- tactile action bar -----------------------------------------
         let fix_shown = check.is_some() && (self.repair_expanded || column_holds_fix);
-        let has_actionable = check.is_some_and(|c| !matches!(c.fix, Fix::None));
+        let fix_action = self.selected_diagnostic_fix_action();
         let mut buttons = Vec::new();
         if !fix_shown {
-            buttons.push(if has_actionable {
-                widgets::ActionButton::primary("f", "Fix Selected")
-            } else {
-                widgets::ActionButton::secondary("f", "Fix Selected")
-            });
+            if let Some((btn_label, _)) = fix_action {
+                buttons.push(widgets::ActionButton::primary("f", btn_label));
+            }
         }
-        buttons.push(if fix_shown {
+        buttons.push(if fix_shown || fix_action.is_none() {
             widgets::ActionButton::primary("r", "Re-check")
         } else {
             widgets::ActionButton::secondary("r", "Re-check")
@@ -1485,6 +1531,246 @@ impl App {
             if let Some(rect) = rects.get(line_idx).and_then(|r| *r) {
                 self.register_page_row_hit(rect, PageRowHit::DiagnosticCheck(check_idx));
             }
+        }
+    }
+
+    /// Action key table for Login & Apps (`SC_PAM`), aligning Simple Mode
+    /// wallet and recovery labels with the inline body rows.
+    pub(in crate::tui) fn pam_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
+        let bw = self.bitwarden_setup_needed();
+        // 0 = hidden, 1 = Connect Wallet, 2 = Manage Wallet
+        let wallet = if !self.simple_pam_wallet_visible() {
+            0u8
+        } else if self.keyring_armed == Some(true) {
+            2u8
+        } else {
+            1u8
+        };
+        // 0 = hidden, 1 = Set passphrase, 2 = Change passphrase, 3 = Restore template key
+        let rec = if !self.simple_pam_recovery_visible() {
+            0u8
+        } else if self.simple_recovery_needs_restore() {
+            3u8
+        } else if self.recovery.is_some_and(|r| r.recovery_set) {
+            2u8
+        } else {
+            1u8
+        };
+        match (bw, wallet, rec) {
+            (true, 1, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Set passphrase…"),
+            ],
+            (true, 1, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Change passphrase…"),
+            ],
+            (true, 1, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Restore template key…"),
+            ],
+            (true, 1, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+            ],
+            (true, 2, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Set passphrase…"),
+            ],
+            (true, 2, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Change passphrase…"),
+            ],
+            (true, 2, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Restore template key…"),
+            ],
+            (true, 2, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+            ],
+            (true, _, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Set passphrase…"),
+            ],
+            (true, _, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Change passphrase…"),
+            ],
+            (true, _, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Restore template key…"),
+            ],
+            (true, _, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("b", "Configure App Unlock…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+            ],
+            (false, 1, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Set passphrase…"),
+            ],
+            (false, 1, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Change passphrase…"),
+            ],
+            (false, 1, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+                ("c", "Restore template key…"),
+            ],
+            (false, 1, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Connect Wallet…"),
+            ],
+            (false, 2, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Set passphrase…"),
+            ],
+            (false, 2, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Change passphrase…"),
+            ],
+            (false, 2, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+                ("c", "Restore template key…"),
+            ],
+            (false, 2, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("a", "Manage Wallet…"),
+            ],
+            (false, _, 1) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Set passphrase…"),
+            ],
+            (false, _, 2) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Change passphrase…"),
+            ],
+            (false, _, 3) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+                ("c", "Restore template key…"),
+            ],
+            (false, _, _) => &[
+                ("w", "Connect Login…"),
+                ("u", "Configure Sudo…"),
+                ("p", "Configure App Prompts…"),
+                ("x", "Disconnect…"),
+                ("s", "Show Status"),
+            ],
         }
     }
 
@@ -1568,16 +1854,28 @@ impl App {
 
         let show_mode = row_w >= 54;
         let show_role = row_w >= 64;
-        let surf_w = if row_w >= 64 { 18 } else { 16 };
-        let stat_w = 16usize;
+        let unwired_badge = "[ ○ not wired ]";
+        let unwired_badge_w = Line::raw(unwired_badge).width();
+        let stat_w = if show_mode { 16usize } else { unwired_badge_w };
+        let surf_w = if row_w >= 64 {
+            18
+        } else if row_w >= 54 {
+            16
+        } else {
+            // Reserve the full `[ ○ not wired ]` badge plus 1-col separation
+            // before spending width on the service name on narrow splits.
+            row_w.saturating_sub(2 + unwired_badge_w + 1).clamp(6, 16)
+        };
+        let badge_gap = usize::from(!show_mode);
         let mode_w = 11usize;
 
         // Crisp column header row for the PAM Integration Matrix.
         let mut hdr_spans = vec![
             Span::styled(
-                format!("  {:<surf_w$}", "Surface"),
+                format!("  {:<surf_w$}", fit_columns("Surface", surf_w)),
                 theme.muted_style().add_modifier(Modifier::BOLD),
             ),
+            Span::raw(" ".repeat(badge_gap)),
             Span::styled(
                 format!("{:<stat_w$}", "Status"),
                 theme.muted_style().add_modifier(Modifier::BOLD),
@@ -1595,7 +1893,7 @@ impl App {
                 theme.muted_style().add_modifier(Modifier::BOLD),
             ));
         }
-        lines.push(Line::from(hdr_spans));
+        lines.push(clip_line(Line::from(hdr_spans), row_w));
 
         let reveal_selected = self.pam_reveal.replace(false);
         let mut reveal = None;
@@ -1636,12 +1934,15 @@ impl App {
                     Style::new()
                 },
             );
+            let badge_start = 2 + surf_w + badge_gap;
+            let badge_end = badge_start + unwired_badge_w;
+            let badge_fits_completely = badge_end <= row_w;
             let status_span = if wired {
                 Span::styled(
                     fit_columns("[ ● wired ]", stat_w),
                     Style::new().fg(theme.ok).add_modifier(Modifier::BOLD),
                 )
-            } else {
+            } else if badge_fits_completely {
                 let lower = label.to_ascii_lowercase();
                 let key = if lower.contains("sudo") {
                     KeyCode::Char('u')
@@ -1650,17 +1951,21 @@ impl App {
                 } else {
                     KeyCode::Char('w')
                 };
-                let badge = "[ ○ not wired ]";
-                let start = (2 + surf_w) as u16;
-                let end = start.saturating_add(Line::raw(badge).width() as u16);
                 targets.push(PageTarget {
                     line: row_line_idx,
-                    columns: Some((start, end)),
+                    columns: Some((badge_start as u16, badge_end as u16)),
                     click: Click::Key(key),
                 });
-                Span::styled(fit_columns(badge, stat_w), theme.muted_style())
+                Span::styled(fit_columns(unwired_badge, stat_w), theme.muted_style())
+            } else {
+                // Ultra-narrow viewport: never expose a truncated inline button.
+                Span::styled("○ not wired", theme.muted_style())
             };
-            let mut spans = vec![lead, surf_span, status_span];
+            let mut spans = vec![lead, surf_span];
+            if badge_gap > 0 {
+                spans.push(Span::raw(" ".repeat(badge_gap)));
+            }
+            spans.push(status_span);
             if show_mode {
                 spans.push(Span::styled(
                     fit_columns(pam_mode(wired, mode), mode_w),
@@ -1925,11 +2230,7 @@ impl App {
                     Some(false) => Span::styled("○ not armed", theme.muted_style()),
                     None => Span::styled("◐ unknown", Style::new().fg(theme.warn)),
                 };
-                let btn_lbl = if self.keyring_armed == Some(true) {
-                    "[a] Manage Wallet"
-                } else {
-                    "[a] Connect Wallet"
-                };
+                let btn_lbl = format!("[a] {}", self.simple_wallet_action_label());
                 let prefix = Span::raw("  Password Wallet  ");
                 let sep = Span::raw("  ");
                 let start = (prefix.width() + wallet_state.width() + sep.width()) as u16;
@@ -1964,13 +2265,7 @@ impl App {
                     Some(_) => Span::styled("○ not set", theme.muted_style()),
                     None => Span::styled("◐ unknown", Style::new().fg(theme.warn)),
                 };
-                let btn_lbl = if self.simple_recovery_needs_restore() {
-                    "[c] Restore template key"
-                } else if self.recovery.is_some_and(|r| r.recovery_set) {
-                    "[c] Change passphrase"
-                } else {
-                    "[c] Set passphrase"
-                };
+                let btn_lbl = format!("[c] {}", self.simple_recovery_action_label());
                 let prefix = Span::raw("  Recovery backup  ");
                 let sep = Span::raw("  ");
                 let start = (prefix.width() + rec_state.width() + sep.width()) as u16;

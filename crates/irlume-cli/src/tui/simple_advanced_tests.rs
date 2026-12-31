@@ -467,7 +467,7 @@ fn simple_login_and_apps_inline_wallet_and_recovery_have_keyboard_f6_and_help_su
     assert!(actions.iter().any(|(k, _)| *k == "c"));
     let help = app.help_body();
     assert!(help.contains("Connect Wallet"), "{help}");
-    assert!(help.contains("Set Recovery"), "{help}");
+    assert!(help.contains("Set passphrase"), "{help}");
 
     // F6 focus walks onto both inline actions and Enter activates 'a' with its prompt.
     app.on_key(KeyCode::F(6));
@@ -729,7 +729,14 @@ fn simple_health_screen_actions_and_handlers_omit_developer_diagnostics_tools() 
     assert!(!app.advanced);
 
     let simple_keys: Vec<&str> = app.screen_actions().iter().map(|(k, _)| *k).collect();
-    assert_eq!(simple_keys, vec!["f", "r", "c", "s", "enter"]);
+    assert_eq!(simple_keys, vec!["r", "c", "s", "enter"]);
+    app.repair = vec![check_row(
+        "Enrollment",
+        Sev::Warn,
+        Fix::Goto(GotoFix::Enroll),
+    )];
+    let simple_fixable_keys: Vec<&str> = app.screen_actions().iter().map(|(k, _)| *k).collect();
+    assert_eq!(simple_fixable_keys, vec!["f", "r", "c", "s", "enter"]);
     for dev_key in ['d', 'D', 'a', 'T', 'l', 'w', 't'] {
         assert!(!simple_keys.contains(&dev_key.to_string().as_str()));
         app.on_key(KeyCode::Char(dev_key));
@@ -752,4 +759,162 @@ fn simple_health_screen_actions_and_handlers_omit_developer_diagnostics_tools() 
 fn app_unique_tag() -> usize {
     static COUNTER: AtomicUsize = AtomicUsize::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+#[test]
+fn pr4_simple_mode_recovery_and_wallet_labels_match_everywhere() {
+    let cases = [
+        (
+            "missing key needs restore",
+            Some(RecoveryInfo {
+                encrypted: true,
+                key_present: false,
+                recovery_set: true,
+                tpm_present: true,
+            }),
+            Some(false),
+            "Restore template key",
+            "Connect Wallet",
+        ),
+        (
+            "new setup without passphrase",
+            Some(RecoveryInfo {
+                encrypted: true,
+                key_present: true,
+                recovery_set: false,
+                tpm_present: true,
+            }),
+            Some(false),
+            "Set passphrase",
+            "Connect Wallet",
+        ),
+        (
+            "existing backup changes passphrase",
+            Some(RecoveryInfo {
+                encrypted: true,
+                key_present: true,
+                recovery_set: true,
+                tpm_present: true,
+            }),
+            Some(false),
+            "Change passphrase",
+            "Connect Wallet",
+        ),
+        (
+            "armed wallet manages wallet",
+            Some(RecoveryInfo {
+                encrypted: true,
+                key_present: true,
+                recovery_set: true,
+                tpm_present: true,
+            }),
+            Some(true),
+            "Change passphrase",
+            "Manage Wallet",
+        ),
+    ];
+
+    for (case_name, recovery, keyring_armed, expected_rec, expected_wallet) in cases {
+        let mut app = live_test_app();
+        app.advanced = false;
+        app.daemon_up = true;
+        app.caps = irlume_camera::Caps {
+            ir_pair: true,
+            rgb: true,
+        };
+        app.reported_caps = app.caps;
+        app.profiles_loaded = true;
+        app.profiles = vec![profile("Alex", &["front"])];
+        app.probes_landed = true;
+        app.probes.login_wired = false;
+        app.recovery = recovery;
+        app.keyring_armed = keyring_armed;
+        app.recompute_visible();
+
+        // Check Login & Apps body, F6 action list, and Help.
+        app.screen = SC_PAM;
+        let pam_text = draw_text_at(&app, 120, 36);
+        assert!(
+            pam_text.contains(expected_rec),
+            "{case_name}: Login & Apps body missing '{expected_rec}':\n{pam_text}"
+        );
+        assert!(
+            pam_text.contains(expected_wallet),
+            "{case_name}: Login & Apps body missing '{expected_wallet}':\n{pam_text}"
+        );
+        let pam_actions = app.screen_actions();
+        let rec_action = pam_actions
+            .iter()
+            .find(|(k, _)| *k == "c")
+            .expect("c recovery action");
+        assert!(
+            rec_action.1.contains(expected_rec),
+            "{case_name}: F6/screen_actions c label {:?} != '{expected_rec}'",
+            rec_action.1
+        );
+        let wallet_action = pam_actions
+            .iter()
+            .find(|(k, _)| *k == "a")
+            .expect("a wallet action");
+        assert!(
+            wallet_action.1.contains(expected_wallet),
+            "{case_name}: F6/screen_actions a label {:?} != '{expected_wallet}'",
+            wallet_action.1
+        );
+        let pam_help = app.help_body();
+        assert!(
+            pam_help.contains(expected_rec) && pam_help.contains(expected_wallet),
+            "{case_name}: Login & Apps help mismatch:\n{pam_help}"
+        );
+
+        // When checklist recovery is visible on Overview, checklist, F6, and Help agree.
+        app.screen = SC_WELCOME;
+        if app.simple_checklist_recovery_visible() {
+            let ov_text = draw_text_at(&app, 120, 36);
+            assert!(
+                ov_text.contains(expected_rec),
+                "{case_name}: Overview checklist missing '{expected_rec}':\n{ov_text}"
+            );
+            let ov_help = app.help_body();
+            assert!(
+                ov_help.contains(expected_rec),
+                "{case_name}: Overview help missing '{expected_rec}':\n{ov_help}"
+            );
+        }
+    }
+
+    // Unencrypted host with recovery_set=true keeps checklist recovery visible and
+    // must say "Change passphrase" consistently across Overview checklist, F6, and Help.
+    let mut unenc = live_test_app();
+    unenc.advanced = false;
+    unenc.daemon_up = true;
+    unenc.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    unenc.reported_caps = unenc.caps;
+    unenc.profiles_loaded = true;
+    unenc.profiles = vec![profile("Alex", &["front"])];
+    unenc.probes_landed = true;
+    unenc.probes.login_wired = false;
+    unenc.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        key_present: false,
+        recovery_set: true,
+        tpm_present: true,
+    });
+    unenc.recompute_visible();
+    unenc.screen = SC_WELCOME;
+    assert!(unenc.simple_checklist_recovery_visible());
+    let ov_text = draw_text_at(&unenc, 120, 36);
+    assert!(ov_text.contains("Change passphrase"), "{ov_text}");
+    assert!(
+        unenc
+            .screen_actions()
+            .iter()
+            .any(|(k, l)| *k == "c" && l.contains("Change passphrase")),
+        "welcome_screen_actions must say Change passphrase: {:?}",
+        unenc.screen_actions()
+    );
+    assert!(unenc.help_body().contains("Change passphrase"));
 }

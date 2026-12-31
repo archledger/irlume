@@ -467,24 +467,41 @@ impl App {
                         KeyCode::Esc | KeyCode::F(2) if !ctrl && !alt => {
                             self.more_actions = None;
                             self.more_actions_scroll.set(0);
+                            self.more_actions_desc_scroll.set(0);
+                            return;
+                        }
+                        KeyCode::Up if alt && !ctrl => {
+                            let cur = self.more_actions_desc_scroll.get();
+                            self.more_actions_desc_scroll.set(cur.saturating_sub(1));
+                            return;
+                        }
+                        KeyCode::Down if alt && !ctrl => {
+                            let cur = self.more_actions_desc_scroll.get();
+                            let max = self.more_actions_desc_max.get();
+                            self.more_actions_desc_scroll
+                                .set(cur.saturating_add(1).min(max));
                             return;
                         }
                         KeyCode::Up if !ctrl && !alt => {
                             *selected = selected.saturating_sub(1);
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::Down if !ctrl && !alt => {
                             *selected = (*selected + 1).min(matches_len.saturating_sub(1));
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::PageUp if !ctrl && !alt => {
                             *selected = selected.saturating_sub(page_step);
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::PageDown if !ctrl && !alt => {
                             *selected = selected
                                 .saturating_add(page_step)
                                 .min(matches_len.saturating_sub(1));
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::Home
@@ -493,6 +510,7 @@ impl App {
                                 && (query.is_empty() || cursor.byte_pos(query) == 0) =>
                         {
                             *selected = 0;
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::End
@@ -501,6 +519,7 @@ impl App {
                                 && (query.is_empty() || cursor.byte_pos(query) == query.len()) =>
                         {
                             *selected = matches_len.saturating_sub(1);
+                            self.more_actions_desc_scroll.set(0);
                             return;
                         }
                         KeyCode::Enter if !ctrl && !alt => {
@@ -508,6 +527,7 @@ impl App {
                             if let Some(action) = chosen {
                                 self.more_actions = None;
                                 self.more_actions_scroll.set(0);
+                                self.more_actions_desc_scroll.set(0);
                                 self.prepare_action(actions::Invocation {
                                     action,
                                     values: Vec::new(),
@@ -521,6 +541,7 @@ impl App {
                             if outcome == widgets::text_input::EditOutcome::Changed {
                                 *selected = 0;
                                 self.more_actions_scroll.set(0);
+                                self.more_actions_desc_scroll.set(0);
                             }
                         }
                     }
@@ -528,63 +549,7 @@ impl App {
                 return;
             }
             TopLayer::Palette => {
-                match code {
-                    KeyCode::Esc if !ctrl && !alt => self.palette = None,
-                    KeyCode::Up if !ctrl && !alt => {
-                        if let Some(pal) = self.palette.as_mut() {
-                            pal.selected = pal.selected.saturating_sub(1);
-                        }
-                    }
-                    KeyCode::Down if !ctrl && !alt => {
-                        let count = self
-                            .palette
-                            .as_ref()
-                            .map_or(0, |p| self.palette_entries(&p.query).len());
-                        if let Some(pal) = self.palette.as_mut() {
-                            pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
-                        }
-                    }
-                    KeyCode::PageUp if !ctrl && !alt => {
-                        let step = self.palette_page_h.get().max(1);
-                        if let Some(pal) = self.palette.as_mut() {
-                            pal.selected = pal.selected.saturating_sub(step);
-                        }
-                    }
-                    KeyCode::PageDown if !ctrl && !alt => {
-                        let step = self.palette_page_h.get().max(1);
-                        let count = self
-                            .palette
-                            .as_ref()
-                            .map_or(0, |p| self.palette_entries(&p.query).len());
-                        if let Some(pal) = self.palette.as_mut() {
-                            pal.selected = pal
-                                .selected
-                                .saturating_add(step)
-                                .min(count.saturating_sub(1));
-                        }
-                    }
-                    KeyCode::Enter if !ctrl && !alt => {
-                        let chosen = self.palette.as_ref().and_then(|p| {
-                            let entries = self.palette_entries(&p.query);
-                            entries
-                                .get(p.selected.min(entries.len().saturating_sub(1)))
-                                .map(|(_, _, action)| *action)
-                        });
-                        if let Some(action) = chosen {
-                            self.execute_palette_action(action);
-                        }
-                    }
-                    _ => {
-                        if let Some(pal) = self.palette.as_mut() {
-                            let mut cursor = self.palette_cursor.get();
-                            let outcome = cursor.handle_key(&mut pal.query, code, modifiers, 128);
-                            self.palette_cursor.set(cursor);
-                            if outcome == widgets::text_input::EditOutcome::Changed {
-                                pal.selected = 0;
-                            }
-                        }
-                    }
-                }
+                self.handle_palette_key(code, modifiers);
                 return;
             }
             TopLayer::ContextMenu => {
@@ -894,6 +859,7 @@ impl App {
                     if let Some(fb) = self.filter_bar.as_mut() {
                         if fb.input.is_empty() {
                             self.filter_bar = None;
+                            self.settings_filter_anchor = None;
                         } else {
                             fb.editing = false;
                         }
@@ -909,6 +875,7 @@ impl App {
                     return;
                 }
                 _ => {
+                    let prev_setting = self.selected_setting_row_id();
                     let changed = if let Some(fb) = self.filter_bar.as_mut() {
                         fb.input.handle_key(code, modifiers)
                             == widgets::text_input::EditOutcome::Changed
@@ -916,7 +883,11 @@ impl App {
                         false
                     };
                     if changed {
-                        self.clamp_selection_to_filter();
+                        if matches!(self.screen, SC_SETTINGS | SC_CAMERA_CONTROLS) {
+                            self.restore_setting_selection(prev_setting, false);
+                        } else {
+                            self.clamp_selection_to_filter();
+                        }
                     }
                     return;
                 }
@@ -1219,6 +1190,7 @@ impl App {
         self.close_active_sheets();
         self.filter_bar = None;
         self.filter_bar_scroll.set(0);
+        self.settings_filter_anchor = None;
         self.cancel_active_drag();
         self.inspector_scroll = 0;
         self.camera_refresh_requested = false;
@@ -1251,6 +1223,7 @@ impl App {
             self.backend.refresh(now, true);
             self.backend.refresh_tier(now, true);
             self.refresh_settings();
+            self.settings_reveal.set(true);
         }
         if self.screen == SC_CAMERA_CONTROLS {
             self.refresh_settings();
@@ -1358,6 +1331,7 @@ impl App {
     /// Clear and dismiss the inline filter bar, restoring selection from an
     /// empty-filter sentinel back to the first row when items exist.
     pub(super) fn clear_filter_bar(&mut self) {
+        let prev_setting = self.selected_setting_row_id();
         if let Some(mut fb) = self.filter_bar.take() {
             fb.input.clear();
         }
@@ -1374,6 +1348,9 @@ impl App {
                 if self.sel >= len && len > 0 {
                     self.sel = 0;
                 }
+            }
+            SC_SETTINGS | SC_CAMERA_CONTROLS => {
+                self.restore_setting_selection(prev_setting, true);
             }
             _ => {}
         }
@@ -1591,6 +1568,9 @@ impl App {
     /// Move the current page's selection; pages without a selectable list
     /// are left alone (the Faces selection is not theirs to move).
     pub(super) fn move_sel(&mut self, d: i32) {
+        if self.scroll_camera_candidates_by(d) {
+            return;
+        }
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
@@ -1659,6 +1639,9 @@ impl App {
         } else {
             (((*cur as i32 + d) % n + n) % n) as usize
         };
+        if matches!(self.screen, SC_CAMERA_CONTROLS | SC_SETTINGS) {
+            self.settings_filter_anchor = None;
+        }
         self.inspector_scroll = 0;
     }
 
@@ -1690,6 +1673,9 @@ impl App {
     /// Pages without a selectable list (wallet, recovery, fingerprint)
     /// are left alone: the Faces selection is not theirs to move.
     pub(super) fn move_sel_to_end(&mut self, last: bool) {
+        if self.scroll_camera_candidates_to_end(last) {
+            return;
+        }
         if self.screen == SC_REPAIR {
             // Bring the newly selected check, and what it has open, into view.
             self.repair_reveal.set(true);
@@ -1743,6 +1729,9 @@ impl App {
             _ => &mut self.sel,
         };
         *cur = if last { len.saturating_sub(1) } else { 0 };
+        if matches!(self.screen, SC_CAMERA_CONTROLS | SC_SETTINGS) {
+            self.settings_filter_anchor = None;
+        }
         self.inspector_scroll = 0;
     }
 
@@ -1880,7 +1869,21 @@ impl App {
                 self.log('·', "current camera availability is unconfirmed; inspect Cameras or Diagnostics before face enrollment/identify");
             }
             (SC_WELCOME, KeyCode::Char('e' | 'i')) => {
-                self.log('·', "current camera availability is unconfirmed; inspect Cameras or Diagnostics before face enrollment/identify");
+                let no_uvc = self
+                    .health
+                    .as_ref()
+                    .is_some_and(|h| h.rgb_dev.is_none() && h.ir_dev.is_none())
+                    && self
+                        .current_inventory()
+                        .is_some_and(|inv| inv.candidates.is_empty());
+                if no_uvc {
+                    self.log(
+                        '·',
+                        "No configured camera; passive inventory found no UVC candidates.",
+                    );
+                } else {
+                    self.log('·', "current camera availability is unconfirmed; inspect Cameras or Diagnostics before face enrollment/identify");
+                }
             }
             // Cameras: switch the active pair; persists to /etc, so it's a root
             // op that suspends to `sudo irlume set-cameras`. Confirmed first:
@@ -2097,10 +2100,9 @@ impl App {
             (SC_CAMERAS, KeyCode::Char('o')) => self.enter_screen(SC_CAMERA_CONTROLS),
             // Camera Controls.
             (SC_CAMERA_CONTROLS, KeyCode::Char('f')) => {
+                let prev = self.selected_setting_row_id();
                 self.cam_ctrl_tab = self.cam_ctrl_tab.next();
-                self.cam_ctrl_sel = 0;
-                self.cam_ctrl_scroll.set(0);
-                self.inspector_scroll = 0;
+                self.restore_setting_selection(prev, true);
             }
             (SC_CAMERA_CONTROLS, KeyCode::Char('p')) => self.open_v4l2_inspect_confirm(),
             (SC_CAMERA_CONTROLS, KeyCode::Char('R')) => self.request_setting_reset(
@@ -2458,10 +2460,9 @@ impl App {
                 }
             }
             (SC_SETTINGS, KeyCode::Char('f')) => {
+                let prev = self.selected_setting_row_id();
                 self.settings_tab = self.settings_tab.next();
-                self.settings_sel = 0;
-                self.settings_reveal.set(true);
-                self.inspector_scroll = 0;
+                self.restore_setting_selection(prev, true);
             }
             (SC_SETTINGS, KeyCode::Char('R')) => self.request_setting_reset(
                 ConfigResetTarget::Section(irlume_common::settings::SettingSection::Settings),
@@ -2470,16 +2471,7 @@ impl App {
                 self.open_restart_daemon_confirm();
             }
             (SC_SETTINGS, KeyCode::Char(' ')) => {
-                if let Some(key) = self.selected_setting_key() {
-                    self.request_setting_toggle(key);
-                } else if let Some(extra) = self.selected_extra_settings_observation() {
-                    let msg = format!(
-                        "Read-only setting ({}): reported by a newer daemon; edit via CLI",
-                        extra.key
-                    );
-                    self.log('·', msg.clone());
-                    self.show_toast_kind(msg, ToastKind::Warn);
-                }
+                self.handle_settings_space();
             }
             (SC_SETTINGS, KeyCode::Enter) => {
                 self.settings_details_expanded = !self.settings_details_expanded;
@@ -3248,12 +3240,7 @@ impl App {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
                     if drawer.filter_active {
                         self.pointer = None;
-                        let mut cur = drawer.filter_cursor.get();
-                        let changed = cur.paste(&mut drawer.filter_query, text, 128);
-                        drawer.filter_cursor.set(cur);
-                        if changed {
-                            drawer.clamp_view();
-                        }
+                        drawer.paste_filter(text);
                     }
                 }
             }
@@ -3261,14 +3248,8 @@ impl App {
                 if self.enroll.is_some() || self.daemon_task_running() {
                     return;
                 }
-                if let Some(pal) = self.palette.as_mut() {
-                    self.pointer = None;
-                    let mut cursor = self.palette_cursor.get();
-                    if cursor.paste(&mut pal.query, text, 128) {
-                        pal.selected = 0;
-                    }
-                    self.palette_cursor.set(cursor);
-                }
+                self.pointer = None;
+                self.paste_palette(text);
             }
             TopLayer::MoreActions => {
                 if self.enroll.is_some() || self.daemon_task_running() {
@@ -3281,6 +3262,7 @@ impl App {
                     if query_changed {
                         *selected = 0;
                         self.more_actions_scroll.set(0);
+                        self.more_actions_desc_scroll.set(0);
                     }
                     self.more_actions_cursor.set(cursor);
                     if query_changed {
@@ -3294,12 +3276,17 @@ impl App {
                 }
                 if self.filter_bar_editing() {
                     self.pointer = None;
+                    let prev_setting = self.selected_setting_row_id();
                     let changed = self
                         .filter_bar
                         .as_mut()
                         .is_some_and(|fb| fb.input.paste(text));
                     if changed {
-                        self.clamp_selection_to_filter();
+                        if matches!(self.screen, SC_SETTINGS | SC_CAMERA_CONTROLS) {
+                            self.restore_setting_selection(prev_setting, false);
+                        } else {
+                            self.clamp_selection_to_filter();
+                        }
                     }
                 }
             }
@@ -3476,6 +3463,14 @@ impl App {
         if pane_screen == self.screen && pane_bounds.contains((col, row).into()) {
             return;
         }
+        let (cand_bounds, cand_max) = self.cam_candidate_view.get();
+        if self.screen == SC_CAMERAS
+            && cand_max > 0
+            && cand_bounds.contains((col, row).into())
+            && self.scroll_camera_candidates_by(direction)
+        {
+            return;
+        }
         let (screen, bounds, scroll, max) = self.page_view.get();
         if screen == self.screen && bounds.contains((col, row).into()) {
             let next = if direction < 0 {
@@ -3485,6 +3480,9 @@ impl App {
             }
             .min(max);
             self.page_view.set((screen, bounds, next, max));
+            return;
+        }
+        if self.screen == SC_CAMERAS && self.scroll_camera_candidates_by(direction) {
             return;
         }
         // Diagnostics' rows are inside its page view, so the wheel reads
@@ -3548,11 +3546,16 @@ impl App {
             ScrollbarKind::MoreActions => self.more_actions_scroll.get(),
             ScrollbarKind::ActivityHistory => self.activity.scroll_metrics().0,
             ScrollbarKind::CameraControls => self.cam_ctrl_scroll.get(),
-            ScrollbarKind::CamerasList => self
-                .filtered_camera_indices()
-                .iter()
-                .position(|&idx| idx == self.cam_sel)
-                .unwrap_or(0),
+            ScrollbarKind::CamerasList => {
+                if !self.has_usable_camera_pairs() && self.cam_candidate_view.get().1 > 0 {
+                    self.cam_candidate_scroll.get()
+                } else {
+                    self.filtered_camera_indices()
+                        .iter()
+                        .position(|&idx| idx == self.cam_sel)
+                        .unwrap_or(0)
+                }
+            }
             ScrollbarKind::FacesList => self
                 .filtered_face_row_indices()
                 .iter()
@@ -3879,7 +3882,11 @@ impl App {
                         let max_off = len.saturating_sub(page_h);
                         let off = pos.min(max_off);
                         self.more_actions_scroll.set(off);
-                        *selected = off.min(len.saturating_sub(1));
+                        let next = off.min(len.saturating_sub(1));
+                        if *selected != next {
+                            *selected = next;
+                            self.more_actions_desc_scroll.set(0);
+                        }
                     }
                 }
             }
@@ -3893,11 +3900,15 @@ impl App {
                     self.cam_ctrl_scroll.set(pos.min(max));
                     if self.cam_ctrl_sel != next {
                         self.cam_ctrl_sel = next;
+                        self.settings_filter_anchor = None;
                         self.inspector_scroll = 0;
                     }
                 }
             }
             ScrollbarKind::CamerasList => {
+                if self.scroll_camera_candidates_to(pos) {
+                    return;
+                }
                 let visible = self.filtered_camera_indices();
                 if let Some(&real) = visible.get(pos.min(visible.len().saturating_sub(1))) {
                     if self.cam_sel != real {
@@ -3927,6 +3938,7 @@ impl App {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
                     let prev = sheet.selected;
                     let next = pos.min(max);
+                    sheet.feedback = None;
                     sheet.scroll.set(next);
                     sheet.selected = next;
                     sheet.clamp_selection();
@@ -3937,6 +3949,7 @@ impl App {
             }
             ScrollbarKind::DoctorDetail => {
                 if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.feedback = None;
                     sheet.detail_scroll = u16::try_from(pos)
                         .unwrap_or(u16::MAX)
                         .min(sheet.detail_max_scroll.get());
@@ -3951,6 +3964,7 @@ impl App {
             }
             ScrollbarKind::SupportReportSheet => {
                 if let Some(sheet) = self.support_report_sheet.as_mut() {
+                    sheet.feedback = None;
                     sheet.scroll = u16::try_from(pos)
                         .unwrap_or(u16::MAX)
                         .min(sheet.max_scroll.get());
@@ -3958,6 +3972,7 @@ impl App {
             }
             ScrollbarKind::LogsDrawer => {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
+                    drawer.feedback = None;
                     drawer.following = pos >= max;
                     drawer.scroll = pos.min(max);
                     drawer.selected = drawer.scroll;
@@ -3976,6 +3991,7 @@ impl App {
         kind: TextFieldKind,
         origin_x: u16,
         scroll_cols: usize,
+        painted_caret_col: Option<usize>,
         col: u16,
     ) {
         let rel_col = usize::from(col.saturating_sub(origin_x));
@@ -3984,35 +4000,61 @@ impl App {
                 if let Some((_, buf, pending)) = &self.input {
                     let masked = pending.masked() && !self.input_reveal;
                     let mut cursor = self.input_cursor.get();
-                    cursor.click_to_place(buf, masked, scroll_cols, rel_col);
+                    cursor.click_to_place_with_caret(
+                        buf,
+                        masked,
+                        scroll_cols,
+                        painted_caret_col,
+                        rel_col,
+                    );
                     self.input_cursor.set(cursor);
                 }
             }
             TextFieldKind::MoreActions => {
                 if let Some((query, _)) = &self.more_actions {
                     let mut cursor = self.more_actions_cursor.get();
-                    cursor.click_to_place(query, false, scroll_cols, rel_col);
+                    cursor.click_to_place_with_caret(
+                        query,
+                        false,
+                        scroll_cols,
+                        painted_caret_col,
+                        rel_col,
+                    );
                     self.more_actions_cursor.set(cursor);
                 }
             }
             TextFieldKind::Palette => {
                 if let Some(pal) = &self.palette {
                     let mut cursor = self.palette_cursor.get();
-                    cursor.click_to_place(&pal.query, false, scroll_cols, rel_col);
+                    cursor.click_to_place_with_caret(
+                        &pal.query,
+                        false,
+                        scroll_cols,
+                        painted_caret_col,
+                        rel_col,
+                    );
                     self.palette_cursor.set(cursor);
                 }
             }
             TextFieldKind::FilterBar => {
                 if let Some(fb) = self.filter_bar.as_mut() {
                     fb.editing = true;
-                    fb.input.click_to_place(scroll_cols, rel_col);
+                    fb.input
+                        .click_to_place_with_caret(scroll_cols, painted_caret_col, rel_col);
                 }
             }
             TextFieldKind::LogsFilter => {
                 if let Some(drawer) = self.logs_drawer.as_mut() {
                     drawer.filter_active = true;
+                    drawer.feedback = None;
                     let mut cur = drawer.filter_cursor.get();
-                    cur.click_to_place(&drawer.filter_query, false, scroll_cols, rel_col);
+                    cur.click_to_place_with_caret(
+                        &drawer.filter_query,
+                        false,
+                        scroll_cols,
+                        painted_caret_col,
+                        rel_col,
+                    );
                     drawer.filter_cursor.set(cur);
                 }
             }
@@ -4040,17 +4082,7 @@ impl App {
         match self.screen {
             SC_CAMERA_CONTROLS | SC_SETTINGS => {
                 if let Some(key) = self.selected_setting_key() {
-                    self.action_focus = None;
-                    if let Some(fb) = self.filter_bar.as_mut() {
-                        fb.editing = false;
-                    }
-                    self.page_context_menu = None;
-                    self.context_menu = Some(ContextMenuState {
-                        key,
-                        anchor_x: anchor.0,
-                        anchor_y: anchor.1,
-                        selected: 0,
-                    });
+                    self.prepare_settings_row_context_menu(key, None, anchor.0, anchor.1);
                 }
             }
             SC_PROFILES => {
@@ -4381,12 +4413,17 @@ impl App {
                     ConfirmAct::TestRecognition,
                 ));
             }
-            PageContextAction::CopyCliCommand(cmd) => self.copy_cli_command_osc52(cmd),
+            PageContextAction::CopyCliCommand(cmd) => {
+                let _ = self.copy_cli_command_osc52(cmd);
+            }
         }
     }
 
     /// Copy a share-safe CLI command via gated OSC 52 with Activity/toast fallback.
-    pub(super) fn copy_cli_command_osc52(&mut self, command: &str) {
+    pub(super) fn copy_cli_command_osc52(
+        &mut self,
+        command: &str,
+    ) -> widgets::context_menu::CopyOutcome {
         let emitted = widgets::context_menu::copy_via_osc52(command);
         #[cfg(test)]
         if let Some(ref seq) = emitted {
@@ -4395,9 +4432,11 @@ impl App {
         if emitted.is_some() {
             self.log('✓', format!("copied CLI command: {command}"));
             self.show_toast("Copied CLI command to clipboard", false);
+            widgets::context_menu::CopyOutcome::SentToClipboard
         } else {
             self.log('·', format!("CLI command: {command}"));
             self.show_toast(format!("CLI: {command}"), false);
+            widgets::context_menu::CopyOutcome::FallbackLogged
         }
     }
 
@@ -4405,7 +4444,12 @@ impl App {
     /// When `echo_on_fallback` is false (used for raw journal log lines), a
     /// clipboard fallback logs a short non-sensitive note rather than echoing
     /// the raw line into Session Activity.
-    pub(super) fn copy_text_osc52(&mut self, label: &str, text: &str, echo_on_fallback: bool) {
+    pub(super) fn copy_text_osc52(
+        &mut self,
+        label: &str,
+        text: &str,
+        echo_on_fallback: bool,
+    ) -> widgets::context_menu::CopyOutcome {
         let emitted = widgets::context_menu::copy_via_osc52(text);
         #[cfg(test)]
         if let Some(ref seq) = emitted {
@@ -4414,9 +4458,11 @@ impl App {
         if emitted.is_some() {
             self.log('✓', format!("copied {label}"));
             self.show_toast(format!("Copied {label} to clipboard"), false);
+            widgets::context_menu::CopyOutcome::SentToClipboard
         } else if echo_on_fallback {
             self.log('·', format!("{label}: {text}"));
             self.show_toast(format!("Clipboard unavailable ({label} logged)"), false);
+            widgets::context_menu::CopyOutcome::FallbackLogged
         } else {
             self.log(
                 '·',
@@ -4428,6 +4474,7 @@ impl App {
                 format!("Clipboard unavailable for {label} (OSC 52 unsupported or > 512 B)"),
                 false,
             );
+            widgets::context_menu::CopyOutcome::Unavailable
         }
     }
 
@@ -4481,12 +4528,14 @@ impl App {
                     kind: TextFieldKind::ModalInput,
                     origin_x,
                     scroll_cols,
+                    painted_caret_col,
                 }) if top == TopLayer::Input => {
                     self.dialog_lock_hint = false;
                     self.handle_text_field_click(
                         TextFieldKind::ModalInput,
                         origin_x,
                         scroll_cols,
+                        painted_caret_col,
                         col,
                     );
                 }
@@ -4533,11 +4582,13 @@ impl App {
                 }
                 Some(Click::DoctorFilter(filter)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.feedback = None;
                         sheet.set_filter(filter);
                     }
                 }
                 Some(Click::DoctorRow(idx)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.feedback = None;
                         if sheet.selected == idx {
                             sheet.toggle_expanded();
                         } else {
@@ -4549,6 +4600,7 @@ impl App {
                 }
                 Some(Click::ScrollDoctorSheet(pos)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.feedback = None;
                         let prev = sheet.selected;
                         sheet.scroll.set(pos);
                         sheet.selected = pos;
@@ -4560,6 +4612,7 @@ impl App {
                 }
                 Some(Click::ScrollDoctorDetail(pos)) if top == TopLayer::DoctorSheet => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
+                        sheet.feedback = None;
                         sheet.detail_scroll = pos.min(sheet.detail_max_scroll.get());
                     }
                 }
@@ -4572,6 +4625,7 @@ impl App {
                     if top == TopLayer::SupportReportSheet =>
                 {
                     if let Some(sheet) = self.support_report_sheet.as_mut() {
+                        sheet.feedback = None;
                         sheet.scroll = pos.min(sheet.max_scroll.get());
                     }
                 }
@@ -4580,11 +4634,13 @@ impl App {
                 }
                 Some(Click::LogsLevel(level)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.feedback = None;
                         drawer.set_level_filter(level);
                     }
                 }
                 Some(Click::LogsRow(idx)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.feedback = None;
                         drawer.following = false;
                         drawer.selected = idx;
                         drawer.clamp_view();
@@ -4592,6 +4648,7 @@ impl App {
                 }
                 Some(Click::LogsToggleFollow) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.feedback = None;
                         drawer.toggle_follow();
                     }
                 }
@@ -4600,6 +4657,7 @@ impl App {
                 }
                 Some(Click::ScrollLogsDrawer(pos)) if top == TopLayer::LogsDrawer => {
                     if let Some(drawer) = self.logs_drawer.as_mut() {
+                        drawer.feedback = None;
                         drawer.following = false;
                         drawer.scroll = pos;
                         drawer.selected = pos;
@@ -4617,9 +4675,16 @@ impl App {
                     kind,
                     origin_x,
                     scroll_cols,
+                    painted_caret_col,
                 }) => {
                     self.dialog_lock_hint = false;
-                    self.handle_text_field_click(kind, origin_x, scroll_cols, col);
+                    self.handle_text_field_click(
+                        kind,
+                        origin_x,
+                        scroll_cols,
+                        painted_caret_col,
+                        col,
+                    );
                 }
                 Some(Click::PaletteRow(index)) if top == TopLayer::Palette => {
                     let chosen = self.palette.as_ref().and_then(|p| {
@@ -4656,7 +4721,11 @@ impl App {
                             let page_h = self.more_actions_page_h.get().max(1);
                             let off = pos.min(len.saturating_sub(page_h));
                             self.more_actions_scroll.set(off);
-                            *selected = off.min(len.saturating_sub(1));
+                            let next = off.min(len.saturating_sub(1));
+                            if *selected != next {
+                                *selected = next;
+                                self.more_actions_desc_scroll.set(0);
+                            }
                         }
                     }
                 }
@@ -4672,6 +4741,9 @@ impl App {
                         .map_or(0, |(query, _)| actions::matching(query).len());
                     if index < matches_len {
                         if let Some((_, selected)) = self.more_actions.as_mut() {
+                            if *selected != index {
+                                self.more_actions_desc_scroll.set(0);
+                            }
                             *selected = index;
                         }
                         if is_double_click {
@@ -4876,6 +4948,7 @@ impl App {
                         self.cam_ctrl_scroll.set(pos);
                         if self.cam_ctrl_sel != next {
                             self.cam_ctrl_sel = next;
+                            self.settings_filter_anchor = None;
                             self.inspector_scroll = 0;
                         }
                     }
@@ -4884,8 +4957,15 @@ impl App {
                     kind,
                     origin_x,
                     scroll_cols,
+                    painted_caret_col,
                 } => {
-                    self.handle_text_field_click(kind, origin_x, scroll_cols, col);
+                    self.handle_text_field_click(
+                        kind,
+                        origin_x,
+                        scroll_cols,
+                        painted_caret_col,
+                        col,
+                    );
                 }
                 Click::ClearFilter => {
                     self.clear_filter_bar();
@@ -4927,55 +5007,58 @@ impl App {
                     }
                 }
                 Click::CameraTab(tab) => {
+                    let prev = self.selected_setting_row_id();
                     self.cam_ctrl_tab = tab;
-                    self.cam_ctrl_sel = 0;
-                    self.cam_ctrl_scroll.set(0);
-                    self.inspector_scroll = 0;
+                    self.restore_setting_selection(prev, true);
                 }
                 Click::SettingsTab(tab) => {
+                    let prev = self.selected_setting_row_id();
                     self.settings_tab = tab;
-                    self.settings_sel = 0;
-                    self.settings_reveal.set(true);
-                    self.inspector_scroll = 0;
+                    self.restore_setting_selection(prev, true);
                 }
-                Click::SettingSelect(idx) => match self.screen {
-                    SC_CAMERA_CONTROLS => {
-                        let len = self.camera_controls_row_count();
-                        if idx < len {
-                            if self.cam_ctrl_sel == idx {
-                                self.cam_ctrl_details_expanded = !self.cam_ctrl_details_expanded;
-                                self.inspector_scroll = if self.cam_ctrl_details_expanded {
-                                    u16::MAX
+                Click::SettingSelect(idx) => {
+                    self.settings_filter_anchor = None;
+                    match self.screen {
+                        SC_CAMERA_CONTROLS => {
+                            let len = self.camera_controls_row_count();
+                            if idx < len {
+                                if self.cam_ctrl_sel == idx {
+                                    self.cam_ctrl_details_expanded =
+                                        !self.cam_ctrl_details_expanded;
+                                    self.inspector_scroll = if self.cam_ctrl_details_expanded {
+                                        u16::MAX
+                                    } else {
+                                        0
+                                    };
                                 } else {
-                                    0
-                                };
-                            } else {
-                                self.cam_ctrl_sel = idx;
-                                self.inspector_scroll = 0;
-                            }
-                        }
-                    }
-                    SC_SETTINGS => {
-                        let len = self.settings_section_row_count();
-                        if idx < len {
-                            if self.settings_sel == idx {
-                                self.settings_details_expanded = !self.settings_details_expanded;
-                                self.inspector_scroll = if self.settings_details_expanded {
-                                    u16::MAX
-                                } else {
-                                    0
-                                };
-                                if self.settings_details_expanded {
-                                    self.settings_reveal.set(true);
+                                    self.cam_ctrl_sel = idx;
+                                    self.inspector_scroll = 0;
                                 }
-                            } else {
-                                self.settings_sel = idx;
-                                self.inspector_scroll = 0;
                             }
                         }
+                        SC_SETTINGS => {
+                            let len = self.settings_section_row_count();
+                            if idx < len {
+                                if self.settings_sel == idx {
+                                    self.settings_details_expanded =
+                                        !self.settings_details_expanded;
+                                    self.inspector_scroll = if self.settings_details_expanded {
+                                        u16::MAX
+                                    } else {
+                                        0
+                                    };
+                                    if self.settings_details_expanded {
+                                        self.settings_reveal.set(true);
+                                    }
+                                } else {
+                                    self.settings_sel = idx;
+                                    self.inspector_scroll = 0;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Click::SettingToggle(key) => self.request_setting_toggle(key),
                 Click::SettingSet(key, val) => self.request_setting_set(key, val),
                 Click::InspectV4l2 => self.open_v4l2_inspect_confirm(),
@@ -5112,151 +5195,9 @@ impl App {
     /// or the user reaches for [?].
     pub(super) fn screen_actions(&self) -> &'static [(&'static str, &'static str)] {
         match self.screen {
-            SC_WELCOME => match (
-                self.overview_primary().0,
-                self.simple_checklist_active(),
-                self.simple_checklist_recovery_visible(),
-            ) {
-                ("d", true, true) => &[
-                    ("d", "Open Diagnostics"),
-                    ("e", "Enroll Face"),
-                    ("w", "Connect Login…"),
-                    ("c", "Set Recovery…"),
-                    ("x", "Dismiss Checklist"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("d", true, false) => &[
-                    ("d", "Open Diagnostics"),
-                    ("e", "Enroll Face"),
-                    ("w", "Connect Login…"),
-                    ("x", "Dismiss Checklist"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("d", false, _) => &[
-                    ("d", "Open Diagnostics"),
-                    ("e", "Enroll Face"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("e", _, _) => &[
-                    ("e", "Enroll Face"),
-                    ("i", "Test Recognition (RGB)"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("w", true, true) => &[
-                    ("w", "Connect Login…"),
-                    ("c", "Set Recovery…"),
-                    ("x", "Dismiss Checklist"),
-                    ("i", "Test Recognition (RGB)"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("w", true, false) => &[
-                    ("w", "Connect Login…"),
-                    ("x", "Dismiss Checklist"),
-                    ("i", "Test Recognition (RGB)"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("w", false, _) => &[
-                    ("w", "Connect Login…"),
-                    ("i", "Test Recognition (RGB)"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                ("i", _, _) => &[
-                    ("i", "Test Recognition (RGB)"),
-                    ("e", "Enroll Face"),
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-                _ => &[
-                    ("u", "Update…"),
-                    ("r", "Refresh Status"),
-                    ("enter", "Open Selected Section"),
-                    ("U", "Uninstall…"),
-                ],
-            },
-            SC_REPAIR => match (
-                self.advanced,
-                self.selected_diagnostic_copy_command().is_some(),
-            ) {
-                (true, true) => &[
-                    ("f", "Fix Selected Issue…"),
-                    ("r", "Recheck"),
-                    ("c", "Filter Category"),
-                    ("y", "Copy Command"),
-                    ("d", "Full Diagnostics"),
-                    ("D", "Full Diagnostics as Administrator…"),
-                    ("a", "TPM Diagnostics"),
-                    ("T", "Record Trace (60s)"),
-                    ("s", "Create Support Report"),
-                    ("l", "Test Infrared Camera"),
-                    ("w", "Show Logs"),
-                    ("t", "Toggle Debug Logs"),
-                    ("enter", "Show or Hide Details"),
-                ],
-                (true, false) => &[
-                    ("f", "Fix Selected Issue…"),
-                    ("r", "Recheck"),
-                    ("c", "Filter Category"),
-                    ("d", "Full Diagnostics"),
-                    ("D", "Full Diagnostics as Administrator…"),
-                    ("a", "TPM Diagnostics"),
-                    ("T", "Record Trace (60s)"),
-                    ("s", "Create Support Report"),
-                    ("l", "Test Infrared Camera"),
-                    ("w", "Show Logs"),
-                    ("t", "Toggle Debug Logs"),
-                    ("enter", "Show or Hide Details"),
-                ],
-                (false, true) => &[
-                    ("f", "Fix Selected Issue…"),
-                    ("r", "Recheck"),
-                    ("c", "Filter Category"),
-                    ("y", "Copy Command"),
-                    ("s", "Create Support Report"),
-                    ("enter", "Show or Hide Details"),
-                ],
-                (false, false) => &[
-                    ("f", "Fix Selected Issue…"),
-                    ("r", "Recheck"),
-                    ("c", "Filter Category"),
-                    ("s", "Create Support Report"),
-                    ("enter", "Show or Hide Details"),
-                ],
-            },
-            SC_CAMERAS => &[
-                ("enter", "Camera Details"),
-                ("u", "Use This Camera…"),
-                ("a", "Add Secondary Camera…"),
-                ("r", "Refresh Cameras"),
-                ("c", "Inspect Qualification"),
-                ("d", "Camera Diagnostics…"),
-                ("s", "Set Up Emitter…"),
-                ("p", "List Units"),
-                ("t", "Tune Capture…"),
-                ("o", "Camera Controls"),
-            ],
+            SC_WELCOME => self.welcome_screen_actions(),
+            SC_REPAIR => self.repair_screen_actions(),
+            SC_CAMERAS => self.cameras_screen_actions(),
             SC_CAMERA_CONTROLS if self.restart_needed => &[
                 ("space", "Toggle Setting…"),
                 ("f", "Filter Category"),
@@ -5322,170 +5263,8 @@ impl App {
                 ("d", "Disable…"),
                 ("x", "Reset…"),
             ],
-            SC_PAM => match (
-                self.bitwarden_setup_needed(),
-                self.simple_pam_wallet_visible(),
-                self.simple_pam_recovery_visible(),
-            ) {
-                (true, true, true) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("b", "Configure App Unlock…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("a", "Connect Wallet…"),
-                    ("c", "Set Recovery…"),
-                ],
-                (true, true, false) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("b", "Configure App Unlock…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("a", "Connect Wallet…"),
-                ],
-                (true, false, true) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("b", "Configure App Unlock…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("c", "Set Recovery…"),
-                ],
-                (true, false, false) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("b", "Configure App Unlock…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                ],
-                (false, true, true) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("a", "Connect Wallet…"),
-                    ("c", "Set Recovery…"),
-                ],
-                (false, true, false) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("a", "Connect Wallet…"),
-                ],
-                (false, false, true) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                    ("c", "Set Recovery…"),
-                ],
-                (false, false, false) => &[
-                    ("w", "Connect Login…"),
-                    ("u", "Configure Sudo…"),
-                    ("p", "Configure App Prompts…"),
-                    ("x", "Disconnect…"),
-                    ("s", "Show Status"),
-                ],
-            },
-            SC_SETTINGS => match (
-                self.consent_override_active(),
-                self.biopolicy_override_active(),
-                self.restart_needed,
-            ) {
-                (true, true, true) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("x", "Restart irlumed…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (true, true, false) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (true, false, true) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("b", "Biopolicy…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("x", "Restart irlumed…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (true, false, false) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("b", "Biopolicy…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (false, true, true) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("p", "Privileged consent…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("x", "Restart irlumed…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (false, true, false) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("p", "Privileged consent…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (false, false, true) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("p", "Privileged consent…"),
-                    ("b", "Biopolicy…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("x", "Restart irlumed…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-                (false, false, false) => &[
-                    ("o", "IR-only…"),
-                    ("c", "Readiness…"),
-                    ("s", "Inference backend…"),
-                    ("p", "Privileged consent…"),
-                    ("b", "Biopolicy…"),
-                    ("f", "Filter Category"),
-                    ("R", "Reset Defaults…"),
-                    ("space", "Toggle Selected…"),
-                    ("enter", "Toggle Details"),
-                ],
-            },
+            SC_PAM => self.pam_screen_actions(),
+            SC_SETTINGS => self.settings_screen_actions(),
             _ => &[("r", "Refresh Status")],
         }
     }

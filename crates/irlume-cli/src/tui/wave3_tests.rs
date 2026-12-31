@@ -4468,8 +4468,8 @@ fn c5_02_sheets_and_context_menus_render_unbroken_top_borders() {
         .find(|line| line.contains("╭ rgb_blc "))
         .expect("settings context menu top row");
     assert!(
-        menu_top.contains("╭ rgb_blc ──") && menu_top.contains("──╮"),
-        "settings context menu top border must be unbroken:\n{menu_top}"
+        menu_top.contains("╭ rgb_blc ──") && menu_top.contains("── [×] ╮"),
+        "settings context menu top border must be unbroken with corner close:\n{menu_top}"
     );
 
     // 3. Page context menu must have unbroken `─` fill after its title.
@@ -4487,8 +4487,8 @@ fn c5_02_sheets_and_context_menus_render_unbroken_top_borders() {
         .find(|line| line.contains("╭ Alice "))
         .expect("page context menu top row");
     assert!(
-        page_top.contains("╭ Alice ──") && page_top.contains("──╮"),
-        "page context menu top border must be unbroken:\n{page_top}"
+        page_top.contains("╭ Alice ──") && page_top.contains("── [×] ╮"),
+        "page context menu top border must be unbroken with corner close:\n{page_top}"
     );
 }
 

@@ -903,6 +903,9 @@ pub(in crate::tui) struct DoctorSheet {
     pub rx: Option<mpsc::Receiver<Vec<DoctorCheckRow>>>,
     pub list_height: Cell<usize>,
     pub user: String,
+    /// Inline status result for sheet-local actions such as `[y]` copy so
+    /// feedback never expires invisibly behind the sheet.
+    pub feedback: Option<(String, bool)>,
 }
 
 impl DoctorSheet {
@@ -955,6 +958,7 @@ impl DoctorSheet {
             rx: None,
             list_height: Cell::new(8),
             user,
+            feedback: None,
         }
     }
 
@@ -976,6 +980,7 @@ impl DoctorSheet {
             rx: Some(rx),
             list_height: Cell::new(8),
             user,
+            feedback: None,
         }
     }
 
@@ -998,6 +1003,7 @@ impl DoctorSheet {
             rx: None,
             list_height: Cell::new(8),
             user: user.into(),
+            feedback: None,
         }
     }
 
@@ -1127,10 +1133,11 @@ impl DoctorSheet {
 
     pub(in crate::tui) fn scroll_by(&mut self, delta: isize) {
         let prev = self.selected;
+        let prev_scroll = self.scroll.get();
         let len = self.filtered_indices().len();
         let h = self.list_height.get().max(1);
         let max_off = len.saturating_sub(h);
-        let cur = self.scroll.get();
+        let cur = prev_scroll;
         let next = if delta < 0 {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
@@ -1142,20 +1149,27 @@ impl DoctorSheet {
         } else if self.selected >= next + h {
             self.selected = (next + h).saturating_sub(1).min(len.saturating_sub(1));
         }
+        if self.selected != prev || next != prev_scroll {
+            self.feedback = None;
+        }
         if self.selected != prev {
             self.detail_scroll = 0;
         }
     }
 
     pub(in crate::tui) fn scroll_detail_by(&mut self, delta: isize) {
+        let prev = self.detail_scroll;
         let max = self.detail_max_scroll.get();
-        let cur = self.detail_scroll.min(max);
+        let cur = prev.min(max);
         if delta < 0 {
             let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
             self.detail_scroll = cur.saturating_sub(step);
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
             self.detail_scroll = cur.saturating_add(step).min(max);
+        }
+        if self.detail_scroll != prev {
+            self.feedback = None;
         }
     }
 
@@ -1225,6 +1239,9 @@ impl App {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         if alt && !ctrl {
+            if let Some(sheet) = self.doctor_sheet.as_mut() {
+                sheet.feedback = None;
+            }
             match code {
                 KeyCode::Up => {
                     if let Some(sheet) = self.doctor_sheet.as_mut() {
@@ -1242,6 +1259,11 @@ impl App {
         }
         if ctrl {
             return;
+        }
+        if !matches!(code, KeyCode::Char('y')) {
+            if let Some(sheet) = self.doctor_sheet.as_mut() {
+                sheet.feedback = None;
+            }
         }
         match code {
             KeyCode::Esc => {
@@ -1349,14 +1371,38 @@ impl App {
                 }
             }
             KeyCode::Char('y') => {
-                let cmd = self
+                let selected = self
                     .doctor_sheet
                     .as_ref()
-                    .and_then(|s| s.selected_check().and_then(|c| s.copyable_fix_command(c)));
-                if let Some(cmd) = cmd {
-                    self.copy_cli_command_osc52(&cmd);
-                } else {
-                    self.show_toast("No remediation command for this check", false);
+                    .and_then(|s| s.selected_check().map(|c| s.copyable_fix_command(c)));
+                let feedback = match selected {
+                    Some(Some(cmd)) => match self.copy_cli_command_osc52(&cmd) {
+                        widgets::context_menu::CopyOutcome::SentToClipboard => {
+                            ("Clipboard request sent (fix command)".to_string(), false)
+                        }
+                        widgets::context_menu::CopyOutcome::FallbackLogged => (
+                            "Clipboard unavailable; fix command logged to Activity".to_string(),
+                            true,
+                        ),
+                        widgets::context_menu::CopyOutcome::Unavailable => (
+                            "Clipboard unavailable (OSC 52 unsupported or > 512 B)".to_string(),
+                            true,
+                        ),
+                    },
+                    Some(None) => {
+                        self.show_toast("No remediation command for this check", false);
+                        ("No remediation command for this check".to_string(), true)
+                    }
+                    None => {
+                        self.show_toast("No remediation command for this check", false);
+                        (
+                            "No check selected; no remediation command to copy".to_string(),
+                            true,
+                        )
+                    }
+                };
+                if let Some(sheet) = self.doctor_sheet.as_mut() {
+                    sheet.feedback = Some(feedback);
                 }
             }
             KeyCode::Char('r') => {
@@ -1402,14 +1448,17 @@ impl App {
         } else {
             0
         };
-        let [chip_row, summary_row, list_area, detail_area, footer_row] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(detail_h),
-            Constraint::Length(1),
-        ])
-        .areas(inner);
+        let feedback_h = u16::from(sheet.feedback.is_some());
+        let [chip_row, summary_row, list_area, detail_area, feedback_row, footer_row] =
+            Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(detail_h),
+                Constraint::Length(feedback_h),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
 
         // Filter chips row (`All` / `Fail` / `Warn` / `Unknown`).
         let mut chip_x = chip_row.x;
@@ -1685,6 +1734,23 @@ impl App {
             }
         } else {
             sheet.detail_max_scroll.set(0);
+        }
+
+        // Inline feedback row (persists until next sheet action).
+        if let Some((msg, is_warn)) = &sheet.feedback {
+            let (glyph, style) = if *is_warn {
+                ("⚠ ", Style::new().fg(theme.warn))
+            } else {
+                ("● ", Style::new().fg(theme.ok))
+            };
+            let fb_line = clip_line(
+                Line::from(vec![
+                    Span::styled(glyph, style.add_modifier(Modifier::BOLD)),
+                    Span::styled(msg.clone(), style),
+                ]),
+                usize::from(feedback_row.width),
+            );
+            f.render_widget(Paragraph::new(fb_line), feedback_row);
         }
 
         // Footer bar.

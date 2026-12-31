@@ -336,7 +336,7 @@ impl App {
             // saying "no profiles" would tell an enrolled user their face is
             // gone every time they open this tab.
             let msg = if self.profiles_load.is_some() {
-                "\nLoading profiles… (decrypting the enrollment under the TPM key)".to_string()
+                "\nLoading profiles…".to_string()
             } else if let Some(err) = &self.enroll_error {
                 // The load FAILED (daemon up, enrollment unreadable). The [e]
                 // prompt here invited overwriting an enrollment that exists;

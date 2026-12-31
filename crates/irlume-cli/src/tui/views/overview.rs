@@ -96,6 +96,259 @@ impl App {
             .collect()
     }
 
+    /// Shared Simple Mode recovery action label used across the Overview
+    /// checklist, Login & Apps body, `F6` focus caption, and Help (`?`).
+    pub(in crate::tui) fn simple_recovery_action_label(&self) -> &'static str {
+        if self.simple_recovery_needs_restore() {
+            "Restore template key"
+        } else if self.recovery.is_some_and(|r| r.recovery_set) {
+            "Change passphrase"
+        } else {
+            "Set passphrase"
+        }
+    }
+
+    /// Shared Simple Mode wallet action label used across Login & Apps, `F6`,
+    /// and Help (`?`).
+    pub(in crate::tui) fn simple_wallet_action_label(&self) -> &'static str {
+        if self.keyring_armed == Some(true) {
+            "Manage Wallet"
+        } else {
+            "Connect Wallet"
+        }
+    }
+
+    /// Action key table for Overview (`SC_WELCOME`), shared by footer, `F6`,
+    /// and Help (`?`). Omits camera-only shortcuts (`e`, `i`) when no RGB
+    /// camera is available, and aligns Simple Mode recovery labels with the
+    /// checklist row.
+    pub(in crate::tui) fn welcome_screen_actions(&self) -> &'static [(&'static str, &'static str)] {
+        let primary = self.overview_primary().0;
+        let has_cam = self.caps.rgb;
+        let checklist = self.simple_checklist_active();
+        // 0 = hidden, 1 = Set passphrase, 2 = Change passphrase, 3 = Restore template key
+        let rec_kind = if !self.simple_checklist_recovery_visible() {
+            0u8
+        } else if self.simple_recovery_needs_restore() {
+            3u8
+        } else if self.recovery.is_some_and(|r| r.recovery_set) {
+            2u8
+        } else {
+            1u8
+        };
+        match (primary, has_cam, checklist, rec_kind) {
+            ("d", true, true, 3) => &[
+                ("d", "Open Diagnostics"),
+                ("e", "Enroll Face"),
+                ("w", "Connect Login…"),
+                ("c", "Restore template key…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", true, true, 2) => &[
+                ("d", "Open Diagnostics"),
+                ("e", "Enroll Face"),
+                ("w", "Connect Login…"),
+                ("c", "Change passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", true, true, 1) => &[
+                ("d", "Open Diagnostics"),
+                ("e", "Enroll Face"),
+                ("w", "Connect Login…"),
+                ("c", "Set passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", true, true, _) => &[
+                ("d", "Open Diagnostics"),
+                ("e", "Enroll Face"),
+                ("w", "Connect Login…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", true, false, _) => &[
+                ("d", "Open Diagnostics"),
+                ("e", "Enroll Face"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", false, true, 3) => &[
+                ("d", "Open Diagnostics"),
+                ("r", "Refresh Status"),
+                ("w", "Connect Login…"),
+                ("c", "Restore template key…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", false, true, 2) => &[
+                ("d", "Open Diagnostics"),
+                ("r", "Refresh Status"),
+                ("w", "Connect Login…"),
+                ("c", "Change passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", false, true, 1) => &[
+                ("d", "Open Diagnostics"),
+                ("r", "Refresh Status"),
+                ("w", "Connect Login…"),
+                ("c", "Set passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", false, true, _) => &[
+                ("d", "Open Diagnostics"),
+                ("r", "Refresh Status"),
+                ("w", "Connect Login…"),
+                ("x", "Dismiss Checklist"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("d", false, false, _) => &[
+                ("d", "Open Diagnostics"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("e", _, _, _) => &[
+                ("e", "Enroll Face"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", true, true, 3) => &[
+                ("w", "Connect Login…"),
+                ("c", "Restore template key…"),
+                ("x", "Dismiss Checklist"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", true, true, 2) => &[
+                ("w", "Connect Login…"),
+                ("c", "Change passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", true, true, 1) => &[
+                ("w", "Connect Login…"),
+                ("c", "Set passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", true, true, _) => &[
+                ("w", "Connect Login…"),
+                ("x", "Dismiss Checklist"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", true, false, _) => &[
+                ("w", "Connect Login…"),
+                ("i", "Test Recognition (RGB)"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", false, true, 3) => &[
+                ("w", "Connect Login…"),
+                ("c", "Restore template key…"),
+                ("x", "Dismiss Checklist"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", false, true, 2) => &[
+                ("w", "Connect Login…"),
+                ("c", "Change passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", false, true, 1) => &[
+                ("w", "Connect Login…"),
+                ("c", "Set passphrase…"),
+                ("x", "Dismiss Checklist"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", false, true, _) => &[
+                ("w", "Connect Login…"),
+                ("x", "Dismiss Checklist"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("w", false, false, _) => &[
+                ("w", "Connect Login…"),
+                ("r", "Refresh Status"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            ("i", _, _, _) => &[
+                ("i", "Test Recognition (RGB)"),
+                ("e", "Enroll Face"),
+                ("u", "Update…"),
+                ("r", "Refresh Status"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+            _ => &[
+                ("r", "Refresh Status"),
+                ("d", "Open Diagnostics"),
+                ("u", "Update…"),
+                ("enter", "Open Selected Section"),
+                ("U", "Uninstall…"),
+            ],
+        }
+    }
+
     pub(in crate::tui) fn overview_primary(&self) -> (&'static str, &'static str) {
         let has_failure = !self.daemon_up || self.repair.iter().any(|c| c.sev == Sev::Fail);
         if self.is_first_run() && !has_failure {
@@ -533,14 +786,21 @@ impl App {
         let rows = self.hub_rows();
         let show_checklist = self.simple_checklist_active() && area.height >= 16;
         let checklist_rows = if show_checklist { 4 } else { 0 };
-        let needed = |block: &Option<Vec<String>>| {
+        let needed = |block: &Option<Vec<(String, bool)>>| {
             block.as_ref().map_or(0, |block| block.len() + 1) + rows.len() + checklist_rows + 8
         };
         // The camera takes a row of its own only when the pane has one to
         // spare at full spacing.
-        let mut block = self.attempt_lines(full_width, false);
+        let mut block = self
+            .attempt_lines(full_width, false)
+            .map(|raw| attempts::fit_banner_lines(raw, full_width));
         if needed(&block) < usize::from(area.height) {
-            block = self.attempt_lines(full_width, true);
+            let expanded = self
+                .attempt_lines(full_width, true)
+                .map(|raw| attempts::fit_banner_lines(raw, full_width));
+            if needed(&expanded) <= usize::from(area.height) {
+                block = expanded;
+            }
         }
         let needed = needed(&block);
         let mut excess = needed.saturating_sub(usize::from(area.height));
@@ -563,9 +823,8 @@ impl App {
         let body_area = if let Some(block) = block {
             let banner_lines: Vec<Line<'static>> = block
                 .into_iter()
-                .enumerate()
-                .map(|(index, text)| {
-                    let style = if index == 0 {
+                .map(|(text, is_primary)| {
+                    let style = if is_primary {
                         Style::new()
                     } else {
                         th().muted_style()
@@ -818,16 +1077,11 @@ impl App {
                     Span::raw("3. Recovery backup set"),
                 ]));
             } else {
-                let (rec_prefix, rec_btn) = if self.simple_recovery_needs_restore() {
-                    (
-                        Span::raw("  ✕ 3. Template key missing  "),
-                        "[c] Restore template key",
-                    )
+                let rec_btn = format!("[c] {}", self.simple_recovery_action_label());
+                let rec_prefix = if self.simple_recovery_needs_restore() {
+                    Span::raw("  ✕ 3. Template key missing  ")
                 } else {
-                    (
-                        Span::raw("  ○ 3. Recovery backup (optional)  "),
-                        "[c] Set passphrase",
-                    )
+                    Span::raw("  ○ 3. Recovery backup (optional)  ")
                 };
                 let rec_x = area.x.saturating_add(rec_prefix.width() as u16);
                 let rec_w = (rec_btn.len() as u16).min(area.right().saturating_sub(rec_x));
@@ -1022,16 +1276,11 @@ impl App {
                 Span::raw("3. Recovery backup set"),
             ]));
         } else {
-            let (rec_prefix, rec_btn) = if self.simple_recovery_needs_restore() {
-                (
-                    Span::raw("  ✕ 3. Template key missing  "),
-                    "[c] Restore template key",
-                )
+            let rec_btn = format!("[c] {}", self.simple_recovery_action_label());
+            let rec_prefix = if self.simple_recovery_needs_restore() {
+                Span::raw("  ✕ 3. Template key missing  ")
             } else {
-                (
-                    Span::raw("  ○ 3. Recovery backup (optional)  "),
-                    "[c] Set passphrase",
-                )
+                Span::raw("  ○ 3. Recovery backup (optional)  ")
             };
             let rec_x = area.x.saturating_add(rec_prefix.width() as u16);
             let rec_rect = Rect::new(

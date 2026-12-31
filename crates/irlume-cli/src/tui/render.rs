@@ -83,11 +83,42 @@ impl App {
         if let Some(cr) = close_rect {
             self.hit(cr, Click::DialogKey(KeyCode::Esc));
         }
-        let desc_rows = if inner.height >= 11 { 4 } else { 2 };
+        let clamped_sel = selected.min(matches.len().saturating_sub(1));
+        let selected_desc = matches.get(clamped_sel).map(|a| a.description);
+        let avail_body = inner.height.saturating_sub(3);
+        let desc_rows = if let Some(desc_text) = selected_desc {
+            let needed = u16::try_from(
+                Paragraph::new(desc_text)
+                    .wrap(Wrap { trim: true })
+                    .line_count(inner.width.max(1)),
+            )
+            .unwrap_or(u16::MAX)
+            .max(1);
+            let min_list = u16::try_from(matches.len())
+                .unwrap_or(3)
+                .clamp(1, 3)
+                .min(avail_body.saturating_sub(1).max(1));
+            let max_desc = avail_body.saturating_sub(min_list);
+            if matches.len() <= 3 {
+                // Lend unused list rows to the description preview so single
+                // or few-match destructive actions display in full.
+                let desired = if inner.height >= 11 && needed.saturating_add(1) <= max_desc {
+                    needed.saturating_add(1)
+                } else {
+                    needed
+                };
+                desired.min(max_desc)
+            } else {
+                let base = if inner.height >= 11 { 4 } else { 2 };
+                needed.max(base).min(max_desc)
+            }
+        } else {
+            0
+        };
         let rows = Layout::vertical([
             Constraint::Length(2.min(inner.height)),
             Constraint::Min(1),
-            Constraint::Length(desc_rows.min(inner.height.saturating_sub(3))),
+            Constraint::Length(desc_rows),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -109,9 +140,12 @@ impl App {
         search_spans.extend(rendered.line.spans);
         let search_lines = vec![
             Line::from(search_spans),
-            Line::styled(
-                "Type to filter; ↑↓/PgUp/Dn/Home/End navigate, double-click or Enter opens",
-                theme.muted_style(),
+            clip_line(
+                Line::styled(
+                    "Type to filter · ↑↓ navigate · Enter open",
+                    theme.muted_style(),
+                ),
+                usize::from(rows[0].width),
             ),
         ];
         f.render_widget(Paragraph::new(search_lines), rows[0]);
@@ -128,6 +162,7 @@ impl App {
                     kind: TextFieldKind::MoreActions,
                     origin_x: field_rect.x,
                     scroll_cols: rendered.scroll_cols,
+                    painted_caret_col: Some(rendered.caret_col),
                 },
             );
         }
@@ -159,13 +194,14 @@ impl App {
         let page_h = usize::from(rows[1].height).max(1);
         self.more_actions_page_h.set(page_h);
         if matches.is_empty() {
+            self.more_actions_desc_max.set(0);
+            self.more_actions_desc_scroll.set(0);
             f.render_widget(
                 Paragraph::new("No matching actions. Backspace to change the search."),
                 rows[1],
             );
             return;
         }
-        let clamped_sel = selected.min(matches.len().saturating_sub(1));
         let max_off = matches.len().saturating_sub(page_h);
         let show_scrollbar = max_off > 0 && rows[1].width > 5 && rows[1].height >= 2;
         let list_area = if show_scrollbar {
@@ -257,12 +293,65 @@ impl App {
             }
         }
         if let Some(action) = matches.get(clamped_sel) {
-            let desc = if desc_rows >= 4 {
-                format!("\n{}", action.description)
-            } else {
-                action.description.to_string()
-            };
-            f.render_widget(Paragraph::new(desc).wrap(Wrap { trim: true }), rows[2]);
+            let desc_area = rows[2];
+            if desc_area.height > 0 && desc_area.width > 0 {
+                let raw_para = Paragraph::new(action.description).wrap(Wrap { trim: true });
+                let raw_lines = u16::try_from(raw_para.line_count(desc_area.width))
+                    .unwrap_or(u16::MAX)
+                    .max(1);
+                let use_leading_gap =
+                    desc_area.height >= 4 && raw_lines.saturating_add(1) <= desc_area.height;
+                if use_leading_gap {
+                    self.more_actions_desc_max.set(0);
+                    self.more_actions_desc_scroll.set(0);
+                    f.render_widget(
+                        Paragraph::new(format!("\n{}", action.description))
+                            .wrap(Wrap { trim: true }),
+                        desc_area,
+                    );
+                } else if raw_lines <= desc_area.height {
+                    self.more_actions_desc_max.set(0);
+                    self.more_actions_desc_scroll.set(0);
+                    f.render_widget(raw_para, desc_area);
+                } else if desc_area.height >= 2 {
+                    let text_h = desc_area.height.saturating_sub(1);
+                    let max_scroll = raw_lines.saturating_sub(text_h);
+                    self.more_actions_desc_max.set(max_scroll);
+                    let dscroll = self.more_actions_desc_scroll.get().min(max_scroll);
+                    self.more_actions_desc_scroll.set(dscroll);
+                    let text_rect = Rect::new(desc_area.x, desc_area.y, desc_area.width, text_h);
+                    let cue_rect = Rect::new(
+                        desc_area.x,
+                        desc_area.y.saturating_add(text_h),
+                        desc_area.width,
+                        1,
+                    );
+                    f.render_widget(raw_para.scroll((dscroll, 0)), text_rect);
+                    let cue = if dscroll < max_scroll {
+                        "… more (Alt+↓ scroll)"
+                    } else {
+                        "▲ end of description (Alt+↑ up)"
+                    };
+                    let cue_style = if dscroll < max_scroll {
+                        Style::new().fg(theme.accent)
+                    } else {
+                        theme.muted_style()
+                    };
+                    f.render_widget(
+                        Paragraph::new(clip_line(
+                            Line::styled(cue, cue_style),
+                            usize::from(cue_rect.width),
+                        )),
+                        cue_rect,
+                    );
+                } else {
+                    let max_scroll = raw_lines.saturating_sub(1);
+                    self.more_actions_desc_max.set(max_scroll);
+                    let dscroll = self.more_actions_desc_scroll.get().min(max_scroll);
+                    self.more_actions_desc_scroll.set(dscroll);
+                    f.render_widget(raw_para.scroll((dscroll, 0)), desc_area);
+                }
+            }
         }
     }
 
@@ -791,6 +880,7 @@ impl App {
                 kind: TextFieldKind::ModalInput,
                 origin_x: input_area.x,
                 scroll_cols: rendered.scroll_cols,
+                painted_caret_col: Some(rendered.caret_col),
             },
         );
         if show_lock_hint && hint_area.height > 0 {
@@ -856,7 +946,7 @@ impl App {
             })
             .max()
             .unwrap_or(24);
-        let title_w = Line::raw(menu.title.as_str()).width() + 4;
+        let title_w = Line::raw(menu.title.as_str()).width() + 9;
         // Reserve Block::shadow extent (2 cols right, 1 row bottom) inside
         // modal_bounds so neither the popover nor its shadow ever crosses into
         // Session activity or the footer bar.
@@ -882,19 +972,30 @@ impl App {
         self.overlay_rect.set(Some(rect));
         f.render_widget(Clear, rect);
         let theme = th();
+        let close_rect = Self::corner_close_rect(rect);
+        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
+            button_hover_style()
+        } else {
+            theme.muted_style()
+        };
+        let title_budget =
+            usize::from(width.saturating_sub(if close_rect.is_some() { 9 } else { 4 }));
         let mut blk = Block::bordered()
             .border_type(theme.border_type())
-            .title(format!(
-                " {} ",
-                clip_columns(&menu.title, usize::from(width.saturating_sub(4)))
-            ))
+            .title(format!(" {} ", clip_columns(&menu.title, title_budget)))
             .border_style(theme.active_border_style())
             .shadow(theme.modal_shadow());
+        if close_rect.is_some() {
+            blk = blk.title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned());
+        }
         if theme.uses_surface_elevation() {
             blk = blk.style(theme.card_surface_style());
         }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
         let inner_w = usize::from(inner.width);
         for (idx, item) in menu
             .items
@@ -1659,9 +1760,8 @@ impl App {
         let [bar_area, rest] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let theme = th();
-        let (shown, total) = self.filter_match_counts();
         let prefix = if fb.editing { "Filter: " } else { "Filtered: " };
-        let badge = format!(" {shown}/{total} ");
+        let badge = self.filter_bar_badge();
         let clear_label = "[×]";
         let prefix_w = u16::try_from(Line::raw(prefix).width()).unwrap_or(8);
         let badge_w = u16::try_from(Line::raw(&badge).width()).unwrap_or(6);
@@ -1675,7 +1775,7 @@ impl App {
             prefix,
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )];
-        let field_scroll = if fb.editing {
+        let (field_scroll, painted_caret_col) = if fb.editing {
             let rendered = fb.input.render_line_with_scroll_cell(
                 &self.filter_bar_scroll,
                 usize::from(field_w),
@@ -1688,7 +1788,7 @@ impl App {
             if pad > 0 {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
-            rendered.scroll_cols
+            (rendered.scroll_cols, Some(rendered.caret_col))
         } else {
             let shown_text = fit_columns(fb.input.value(), usize::from(field_w));
             let used = Line::raw(&shown_text).width();
@@ -1700,7 +1800,7 @@ impl App {
             if pad > 0 {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
-            0
+            (0, None)
         };
         let clear_rect = Rect::new(
             bar_area.right().saturating_sub(clear_w),
@@ -1726,6 +1826,7 @@ impl App {
                 kind: TextFieldKind::FilterBar,
                 origin_x: field_rect.x,
                 scroll_cols: field_scroll,
+                painted_caret_col,
             },
         );
         self.hit(clear_rect, Click::ClearFilter);

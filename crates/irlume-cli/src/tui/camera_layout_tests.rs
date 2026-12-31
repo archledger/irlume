@@ -130,3 +130,48 @@ fn camera_layout_clipping_keeps_selection_and_full_details() {
         .any(|(_, click)| matches!(click, Click::Select(0))));
     assert_eq!(app.cam_sel, 0);
 }
+
+#[test]
+fn pr4_cameras_narrow_35pct_split_protects_status_without_mutating_prefs() {
+    let _guard = dead_socket();
+    let mut app = camera_layout_fixture();
+    app.split_ratio_pct = Some(35);
+
+    // Default theme at 142x40 with 35% saved split.
+    let text = draw_text_at(&app, 142, 40);
+    let row = text
+        .lines()
+        .find(|line| line.contains("● Synthetic"))
+        .expect("camera row rendered");
+    assert!(
+        !row.contains("◐ …") && !row.contains("● …"),
+        "35% split Cameras must preserve short status wording instead of '◐ …':\n{row}"
+    );
+    assert!(
+        row.contains("privacy"),
+        "35% split Cameras must retain readable status word:\n{row}"
+    );
+    assert_eq!(
+        app.split_ratio_pct,
+        Some(35),
+        "protecting left list width must not mutate saved split_ratio_pct"
+    );
+
+    // Also verified under Monochrome theme.
+    let mono = theme::Theme::resolve(
+        theme::ThemePolarity::Dark,
+        theme::ColorDepth::Monochrome,
+        false,
+    );
+    theme::with_test_theme(mono, || {
+        let mono_text = draw_text_at(&app, 142, 40);
+        let mono_row = mono_text
+            .lines()
+            .find(|line| line.contains("● Synthetic"))
+            .expect("monochrome camera row");
+        assert!(
+            !mono_row.contains("◐ …") && mono_row.contains("privacy"),
+            "monochrome 35% split must preserve readable status:\n{mono_row}"
+        );
+    });
+}

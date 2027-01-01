@@ -788,7 +788,7 @@ pub mod home_keyrings {
             return None;
         }
         let len = usize::try_from(len).ok()?;
-        if len >= target_buf.len() || !matches!(&target_buf[..len], b"var/home" | b"/var/home") {
+        if len >= target_buf.len() || !super::is_ostree_var_home_target(&target_buf[..len]) {
             return None;
         }
         let mut cur_raw_dir = root_fd.as_raw_fd();
@@ -1075,6 +1075,21 @@ pub mod home_keyrings {
     }
 }
 
+/// Return `true` only when `target` is literally `var/home` or `/var/home`.
+///
+/// Compares the two path components separately so `.rodata` never contains an
+/// unterminated `/var/home` byte sequence that LLVM string placement can abut
+/// against a `/`-prefixed literal (forming `/home/` and tripping the release
+/// ELF builder-path scanner).
+fn is_ostree_var_home_target(target: &[u8]) -> bool {
+    let rel = target.strip_prefix(b"/").unwrap_or(target);
+    let mut parts = rel.split(|&b| b == b'/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(b"var"), Some(b"home"), None)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +1166,34 @@ mod tests {
             ProcessPrivilege { cap_amb: 4, ..base },
         ] {
             assert!(is_privileged_state(&case));
+        }
+    }
+
+    #[test]
+    fn ostree_var_home_target_matches_only_canonical_spellings() {
+        assert!(is_ostree_var_home_target(b"var/home"));
+        assert!(is_ostree_var_home_target(b"/var/home"));
+        for rejected in [
+            b"".as_slice(),
+            b"/",
+            b"//var/home",
+            b"/var/home/",
+            b"var/home/",
+            b"var//home",
+            b"./var/home",
+            b"../var/home",
+            b"tmp/home",
+            b"/tmp/home",
+            b"/var/home/extra",
+            b"var/home\0",
+            b"var/home\xff",
+            b"var/roothome",
+            b"/home",
+        ] {
+            assert!(
+                !is_ostree_var_home_target(rejected),
+                "unexpected match for {rejected:?}"
+            );
         }
     }
 

@@ -9,6 +9,7 @@
 //! missing, oversized, non-regular, or malformed.
 
 use std::io::{Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,13 +58,31 @@ fn is_clean_absolute_path(path: &Path) -> bool {
     is_abs && has_normal
 }
 
+/// Return `true` only when `target` is literally `<dir>/<leaf>` or
+/// `/<dir>/<leaf>`.
+///
+/// Compares the two components separately so `.rodata` never contains an
+/// unterminated `/var/home` literal that LLVM string placement can abut
+/// against a `/`-prefixed string (forming `/home/` and tripping the release
+/// ELF builder-path scanner).
+fn matches_ostree_two_part_target(target: &[u8], dir: &[u8], leaf: &[u8]) -> bool {
+    debug_assert!(!dir.is_empty() && !leaf.is_empty());
+    let rel = target.strip_prefix(b"/").unwrap_or(target);
+    let mut parts = rel.split(|&b| b == b'/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), None) if a == dir && b == leaf
+    )
+}
+
 /// Return `true` only when `root.join(alias)` is a symlink owned by
-/// `expected_link_uid` whose literal link target matches one of
-/// `allowed_targets` (never calling `canonicalize`).
+/// `expected_link_uid` whose literal link target matches `<target_dir>/<target_leaf>`
+/// or `/<target_dir>/<target_leaf>` (never calling `canonicalize`).
 fn is_verified_ostree_alias_link(
     root: &Path,
     alias: &str,
-    allowed_targets: &[&str],
+    target_dir: &str,
+    target_leaf: &str,
     expected_link_uid: libc::uid_t,
 ) -> bool {
     let link_path = root.join(alias);
@@ -76,9 +95,11 @@ fn is_verified_ostree_alias_link(
     let Ok(target) = std::fs::read_link(&link_path) else {
         return false;
     };
-    allowed_targets
-        .iter()
-        .any(|allowed| target.as_os_str() == std::ffi::OsStr::new(allowed))
+    matches_ostree_two_part_target(
+        target.as_os_str().as_bytes(),
+        target_dir.as_bytes(),
+        target_leaf.as_bytes(),
+    )
 }
 
 /// Rewrite canonical OSTree top-level home symlinks (`/home` -> `var/home` or
@@ -101,27 +122,20 @@ fn resolve_ostree_home_alias_in(
     let Some(Component::Normal(first)) = comps.next() else {
         return path.to_path_buf();
     };
-    let canonical_base = if first == std::ffi::OsStr::new("home")
-        && is_verified_ostree_alias_link(
-            root,
-            "home",
-            &["var/home", "/var/home"],
-            expected_link_uid,
-        ) {
-        "/var/home"
-    } else if first == std::ffi::OsStr::new("root")
-        && is_verified_ostree_alias_link(
-            root,
-            "root",
-            &["var/roothome", "/var/roothome"],
-            expected_link_uid,
-        )
+    let target_leaf = if first == std::ffi::OsStr::new("home")
+        && is_verified_ostree_alias_link(root, "home", "var", "home", expected_link_uid)
     {
-        "/var/roothome"
+        "home"
+    } else if first == std::ffi::OsStr::new("root")
+        && is_verified_ostree_alias_link(root, "root", "var", "roothome", expected_link_uid)
+    {
+        "roothome"
     } else {
         return path.to_path_buf();
     };
-    let mut out = PathBuf::from(canonical_base);
+    let mut out = PathBuf::from("/");
+    out.push("var");
+    out.push(target_leaf);
     for rest in comps {
         out.push(rest.as_os_str());
     }
@@ -161,7 +175,8 @@ fn resolve_path_for_euid_in(
                     && is_verified_ostree_alias_link(
                         root,
                         "root",
-                        &["var/roothome", "/var/roothome"],
+                        "var",
+                        "roothome",
                         expected_link_uid,
                     ) =>
             {
@@ -1178,5 +1193,46 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_ostree_two_part_target_accepts_only_canonical_spellings() {
+        assert!(matches_ostree_two_part_target(b"var/home", b"var", b"home"));
+        assert!(matches_ostree_two_part_target(
+            b"/var/home",
+            b"var",
+            b"home"
+        ));
+        assert!(matches_ostree_two_part_target(
+            b"var/roothome",
+            b"var",
+            b"roothome"
+        ));
+        assert!(matches_ostree_two_part_target(
+            b"/var/roothome",
+            b"var",
+            b"roothome"
+        ));
+        for rejected in [
+            b"".as_slice(),
+            b"/",
+            b"//var/home",
+            b"/var/home/",
+            b"var/home/",
+            b"var//home",
+            b"./var/home",
+            b"../var/home",
+            b"tmp/home",
+            b"/tmp/home",
+            b"/var/home/extra",
+            b"var/home\0",
+            b"var/home\xff",
+            b"var/roothome",
+        ] {
+            assert!(
+                !matches_ostree_two_part_target(rejected, b"var", b"home"),
+                "unexpected match for {rejected:?}"
+            );
+        }
     }
 }

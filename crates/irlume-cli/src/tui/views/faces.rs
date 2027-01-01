@@ -186,12 +186,21 @@ impl App {
             Guide::TextOnly
         };
         const ENROLL_CALIBRATION_HINT_DELAY: Duration = Duration::from_secs(3);
-        let active_pair_matches = |obs: &CaptureObservation| match &self.health {
-            Some(health) => {
-                let argb = health.rgb_dev.as_deref().unwrap_or("");
-                let air = health.ir_dev.as_deref().unwrap_or("");
-                obs.rgb == argb && obs.ir == air
-            }
+        let enroll_pair = self
+            .source_usable(Source::Health)
+            .then(|| {
+                self.health
+                    .as_ref()
+                    .map(|h| (h.rgb_dev.as_deref(), h.ir_dev.as_deref()))
+            })
+            .flatten()
+            .or_else(|| {
+                e.camera_pair_at_start
+                    .as_ref()
+                    .map(|(rgb, ir)| (rgb.as_deref(), ir.as_deref()))
+            });
+        let active_pair_matches = |obs: &CaptureObservation| match enroll_pair {
+            Some((rgb, ir)) => obs.rgb == rgb.unwrap_or("") && obs.ir == ir.unwrap_or(""),
             None => true,
         };
         let observed_calibration = if self.source_usable(Source::Qualification) {
@@ -202,7 +211,7 @@ impl App {
         } else {
             None
         };
-        let has_possible_ir_pair = self.health.as_ref().is_none_or(|h| h.ir_dev.is_some());
+        let has_possible_ir_pair = enroll_pair.is_none_or(|(_, ir)| ir.is_some());
         let waiting_for_calibration = e.phase == EnrollmentPhase::Capturing
             && captured == 0
             && !e.saw_capture_framing

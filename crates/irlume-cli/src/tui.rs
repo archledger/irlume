@@ -1380,6 +1380,11 @@ struct EnrollUi {
     phase: EnrollmentPhase,
     capture_started_at: Option<Instant>,
     saw_capture_framing: bool,
+    /// Active `(rgb_dev, ir_dev)` observed from daemon `Health` when enrollment
+    /// opened (or refreshed while `Source::Health` stayed usable), so RGB-only
+    /// hosts and pair-matched qualification state stay authoritative if `Health`
+    /// expires while light polling is paused during enrollment.
+    camera_pair_at_start: Option<(Option<String>, Option<String>)>,
     capture_framing: Option<(FramingPosition, u64)>,
     count: Option<u8>,
     /// The framing guide stopped answering (timeout or connection error), with

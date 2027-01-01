@@ -2285,6 +2285,7 @@ fn cancelling_an_enrolment_re_reads_the_profiles() {
         phase: EnrollmentPhase::default(),
         capture_started_at: None,
         saw_capture_framing: false,
+        camera_pair_at_start: None,
         capture_framing: None,
         count: None,
         stalled: None,

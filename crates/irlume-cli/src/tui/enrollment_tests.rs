@@ -2419,7 +2419,8 @@ fn enrollment_shows_calibration_hint_before_scan_one_and_clears_on_progress() {
         initial.lines().nth(guide_row)
     );
 
-    // RGB-only host (`ir_dev == None`) suppresses the 3 s calibration hint even under reduce_motion.
+    // RGB-only host (`ir_dev == None`) suppresses the 3 s calibration hint even under
+    // reduce_motion and keeps suppressing it after Source::Health expires (> 20 s).
     let mut rgb_only = test_app();
     rgb_only.screen = SC_PROFILES;
     rgb_only.reduce_motion = true;
@@ -2438,17 +2439,76 @@ fn enrollment_shows_calibration_hint_before_scan_one_and_clears_on_progress() {
         model_cache: None,
         debug_logging_active: Some(false),
     });
-    let (tx_rgb, enroll_rgb) = fake_enroll(0, 10);
+    rgb_only
+        .freshness
+        .observation_mut(Source::Health)
+        .record(true, t0);
+    let (tx_rgb, mut enroll_rgb) = fake_enroll(0, 10);
+    enroll_rgb.camera_pair_at_start = rgb_only.enroll_camera_pair();
     rgb_only.enroll = Some(enroll_rgb);
     tx_rgb.send(WMsg::CaptureStarted).unwrap();
     rgb_only.poll();
     rgb_only.clock_override = Some(t0 + Duration::from_secs(10));
     let rgb_text = draw_text_at(&rgb_only, 128, 48);
     assert!(!rgb_text.contains("Calibrating camera pair"), "{rgb_text}");
+    // Advance past Health's 20 s TTL and poll so Health expires to None while captured == 0.
+    rgb_only.clock_override = Some(t0 + Duration::from_secs(25));
+    rgb_only.poll();
+    assert!(
+        rgb_only.health.is_none(),
+        "premise: Source::Health expires after 20 s while enrollment pauses light refresh"
+    );
+    let rgb_after_expiry = draw_text_at(&rgb_only, 128, 48);
+    assert!(
+        !rgb_after_expiry.contains("Calibrating camera pair"),
+        "RGB-only suppression must survive Health expiry: {rgb_after_expiry}"
+    );
     drain_loads(&mut rgb_only);
     wait_live_done(&mut rgb_only);
 
-    // Fresh pair-matched `needs_calibration: Some(false)` suppresses the 3 s hint even under reduce_motion.
+    // Even when Health expires during pre-capture authorization before CaptureStarted arrives,
+    // the enrollment's opening camera_pair_at_start snapshot still suppresses the hint.
+    let mut rgb_pre_expiry = test_app();
+    rgb_pre_expiry.screen = SC_PROFILES;
+    rgb_pre_expiry.reduce_motion = true;
+    rgb_pre_expiry.clock_override = Some(t0);
+    rgb_pre_expiry.health = Some(HealthInfo {
+        tier: "convenience".into(),
+        rgb_dev: Some("/dev/video0".into()),
+        ir_dev: None,
+        mesh: true,
+        adapter: false,
+        rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+        ir_pad: None,
+        version: env!("CARGO_PKG_VERSION").into(),
+        apparmor: None,
+        split_trust: Some(false),
+        model_cache: None,
+        debug_logging_active: Some(false),
+    });
+    rgb_pre_expiry
+        .freshness
+        .observation_mut(Source::Health)
+        .record(true, t0);
+    let (tx_pre, mut enroll_pre) = fake_enroll(0, 10);
+    enroll_pre.camera_pair_at_start = rgb_pre_expiry.enroll_camera_pair();
+    rgb_pre_expiry.enroll = Some(enroll_pre);
+    rgb_pre_expiry.clock_override = Some(t0 + Duration::from_secs(25));
+    rgb_pre_expiry.poll();
+    assert!(rgb_pre_expiry.health.is_none());
+    tx_pre.send(WMsg::CaptureStarted).unwrap();
+    rgb_pre_expiry.poll();
+    rgb_pre_expiry.clock_override = Some(t0 + Duration::from_secs(30));
+    let pre_text = draw_text_at(&rgb_pre_expiry, 128, 48);
+    assert!(
+        !pre_text.contains("Calibrating camera pair"),
+        "RGB-only suppression must survive Health expiry prior to CaptureStarted: {pre_text}"
+    );
+    drain_loads(&mut rgb_pre_expiry);
+    wait_live_done(&mut rgb_pre_expiry);
+
+    // Fresh pair-matched `needs_calibration: Some(false)` suppresses the 3 s hint even under
+    // reduce_motion and keeps suppressing it after Source::Health expires.
     let mut qualified = test_app();
     qualified.screen = SC_PROFILES;
     qualified.reduce_motion = true;
@@ -2467,6 +2527,10 @@ fn enrollment_shows_calibration_hint_before_scan_one_and_clears_on_progress() {
         model_cache: None,
         debug_logging_active: Some(false),
     });
+    qualified
+        .freshness
+        .observation_mut(Source::Health)
+        .record(true, t0);
     qualified.capture_mode = Some(CaptureObservation {
         rgb: "/dev/video0".into(),
         ir: "/dev/video2".into(),
@@ -2479,13 +2543,43 @@ fn enrollment_shows_calibration_hint_before_scan_one_and_clears_on_progress() {
         .freshness
         .observation_mut(Source::Qualification)
         .record(true, t0);
-    let (tx_q, enroll_q) = fake_enroll(0, 10);
+    let (tx_q, mut enroll_q) = fake_enroll(0, 10);
+    enroll_q.camera_pair_at_start = qualified.enroll_camera_pair();
     qualified.enroll = Some(enroll_q);
     tx_q.send(WMsg::CaptureStarted).unwrap();
     qualified.poll();
     qualified.clock_override = Some(t0 + Duration::from_secs(10));
     let q_text = draw_text_at(&qualified, 128, 48);
     assert!(!q_text.contains("Calibrating camera pair"), "{q_text}");
+    qualified.clock_override = Some(t0 + Duration::from_secs(25));
+    qualified.poll();
+    assert!(qualified.health.is_none());
+    let q_after_expiry = draw_text_at(&qualified, 128, 48);
+    assert!(
+        !q_after_expiry.contains("Calibrating camera pair"),
+        "qualified IR suppression must survive Health expiry: {q_after_expiry}"
+    );
+
+    // Restore fresh Health for the stale and pair-mismatch negative checks.
+    qualified.clock_override = Some(t0);
+    qualified.health = Some(HealthInfo {
+        tier: "secure".into(),
+        rgb_dev: Some("/dev/video0".into()),
+        ir_dev: Some("/dev/video2".into()),
+        mesh: true,
+        adapter: false,
+        rgb_pad: Some(irlume_common::PadModelStatus::Loaded),
+        ir_pad: Some(irlume_common::PadModelStatus::Loaded),
+        version: env!("CARGO_PKG_VERSION").into(),
+        apparmor: None,
+        split_trust: Some(false),
+        model_cache: None,
+        debug_logging_active: Some(false),
+    });
+    qualified
+        .freshness
+        .observation_mut(Source::Health)
+        .record(true, t0);
 
     // Stale or pair-mismatched `needs_calibration: Some(true)` does NOT fire at t=0.
     qualified.capture_mode = Some(CaptureObservation {

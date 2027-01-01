@@ -298,6 +298,7 @@ fn enrollment_frame_keeps_the_daemon_state_visible() {
         phase: EnrollmentPhase::default(),
         capture_started_at: None,
         saw_capture_framing: false,
+        camera_pair_at_start: None,
         capture_framing: None,
         count: None,
         stalled: None,

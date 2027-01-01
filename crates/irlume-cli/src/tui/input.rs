@@ -3674,6 +3674,7 @@ impl App {
             phase: EnrollmentPhase::default(),
             capture_started_at: None,
             saw_capture_framing: false,
+            camera_pair_at_start: self.enroll_camera_pair(),
             capture_framing: None,
             count: None,
             stalled: None,

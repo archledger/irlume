@@ -109,6 +109,7 @@ impl App {
             phase: EnrollmentPhase::default(),
             capture_started_at: None,
             saw_capture_framing: false,
+            camera_pair_at_start: self.enroll_camera_pair(),
             capture_framing: None,
             count: None,
             stalled: None,
@@ -161,6 +162,7 @@ impl App {
             phase: EnrollmentPhase::default(),
             capture_started_at: None,
             saw_capture_framing: false,
+            camera_pair_at_start: self.enroll_camera_pair(),
             capture_framing: None,
             count: None,
             stalled: None,
@@ -781,10 +783,14 @@ impl App {
                     }
                     WMsg::CaptureStarted => {
                         let started_at = self.now();
+                        let camera_pair = self.enroll_camera_pair();
                         if let Some(e) = &mut self.enroll {
                             e.phase = EnrollmentPhase::Capturing;
                             e.capture_started_at = Some(started_at);
                             e.saw_capture_framing = false;
+                            if camera_pair.is_some() {
+                                e.camera_pair_at_start = camera_pair;
+                            }
                             e.count = None;
                             e.capture_framing = None;
                         }

@@ -18,13 +18,17 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/coverage.yml'
 
-# The instrumented lanes the job must run: the workspace lane, ci.yml's five
-# TPM-gated swtpm lanes, its four loopback-camera lanes and the PAM FFI lane.
-# A lane deleted from the workflow must fail here, not vanish quietly.
+# The instrumented lanes the workflow must run across its sharded jobs: the
+# workspace lane, ci.yml's five TPM-gated swtpm lanes, its four loopback-camera
+# lanes and the PAM FFI lane. A lane deleted from the workflow must fail here,
+# not vanish quietly.
 EXPECTED_INSTRUMENTED_LANES = 11
+EXPECTED_SHARD_JOBS = ('coverage-workspace', 'coverage-camera', 'coverage-tpm-pam')
 
 # Independently pin the existing daemon swtpm suite, not the contents of
 # either workflow or libtest's current --list output. Losing a name in both
@@ -60,24 +64,61 @@ def workflow_text(workflow=WORKFLOW):
     return text.replace('\\\n', ' ')
 
 
+def load_workflow(workflow=WORKFLOW):
+    return yaml.safe_load(workflow.read_text())
+
+
+def step_lines(step):
+    run = step.get('run', '')
+    return [line.strip() for line in run.replace('\\\n', ' ').splitlines() if line.strip()]
+
+
 def instrumented_lanes(joined):
     return [line.strip() for line in joined.splitlines()
             if 'llvm-cov --no-report' in line]
 
 
 class HostedCoverageContractTests(unittest.TestCase):
+    def setUp(self):
+        self.data = load_workflow()
+        self.jobs = self.data['jobs']
+        self.report_job = self.jobs['coverage']
+
+    def test_sharded_topology_and_required_report_job_name(self):
+        self.assertEqual(self.report_job['name'], 'coverage (hosted, line floor)')
+        self.assertEqual(self.report_job['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(tuple(self.report_job['needs']), EXPECTED_SHARD_JOBS)
+        self.assertEqual(self.report_job.get('if'), '${{ !cancelled() }}')
+        self.assertNotIn('continue-on-error', self.report_job)
+        self.assertEqual(set(self.jobs), set(EXPECTED_SHARD_JOBS) | {'coverage'})
+        # Every shard must be unconditional and hosted.
+        for shard_id in EXPECTED_SHARD_JOBS:
+            shard = self.jobs[shard_id]
+            with self.subTest(shard=shard_id):
+                self.assertEqual(shard['runs-on'], 'ubuntu-24.04')
+                self.assertNotIn('if', shard)
+                self.assertNotIn('continue-on-error', shard)
+                self.assertNotIn('needs', shard)
+
     def test_clean_precedes_every_instrumented_run(self):
         # `--no-report` keeps earlier build artifacts and the report reads
         # every instrumented binary under the target directory, so a stale
-        # binary double-counts its changed files (#906). The clean must run
-        # after setup and before the first measurement.
-        joined = workflow_text()
-        self.assertEqual(joined.count('llvm-cov clean'), 1)
-        setup = joined.index('bash scripts/ci/setup-coverage-tools.sh rustup')
-        clean = joined.index('"$IRLUME_COVERAGE_BIN" llvm-cov clean --workspace')
-        first_run = joined.index('llvm-cov --no-report')
-        self.assertLess(setup, clean)
-        self.assertLess(clean, first_run)
+        # binary double-counts its changed files (#906). Every shard must run
+        # setup -> clean -> instrumented lane(s) in order.
+        for shard_id in EXPECTED_SHARD_JOBS:
+            steps = self.jobs[shard_id]['steps']
+            with self.subTest(shard=shard_id):
+                setup_idx = [i for i, s in enumerate(steps)
+                             if 'bash scripts/ci/setup-coverage-tools.sh rustup' in s.get('run', '')]
+                clean_idx = [i for i, s in enumerate(steps)
+                             if '"$IRLUME_COVERAGE_BIN" llvm-cov clean --workspace' in s.get('run', '')]
+                run_idx = [i for i, s in enumerate(steps)
+                           if 'llvm-cov --no-report' in s.get('run', '')]
+                self.assertEqual(len(setup_idx), 1)
+                self.assertEqual(len(clean_idx), 1)
+                self.assertGreaterEqual(len(run_idx), 1)
+                self.assertLess(setup_idx[0], clean_idx[0])
+                self.assertLess(clean_idx[0], min(run_idx))
 
     def test_every_instrumented_run_is_guarded(self):
         # `cargo test` (and cargo llvm-cov) exit 0 when a filter matches
@@ -85,10 +126,24 @@ class HostedCoverageContractTests(unittest.TestCase):
         # instrumented invocation must go through run-tests-guarded.sh with a
         # --min floor or a --require name set, with the guard ahead of the
         # invocation on the same command line.
-        lanes = instrumented_lanes(workflow_text())
-        self.assertGreaterEqual(len(lanes), 1)
-        self.assertEqual(len(lanes), EXPECTED_INSTRUMENTED_LANES)
-        for lane in lanes:
+        shard_lanes = []
+        for shard_id in EXPECTED_SHARD_JOBS:
+            for step in self.jobs[shard_id]['steps']:
+                for line in step_lines(step):
+                    if 'llvm-cov --no-report' in line:
+                        shard_lanes.append(line)
+        all_yaml_lanes = [
+            line
+            for job in self.jobs.values()
+            for step in job.get('steps', ())
+            for line in step_lines(step)
+            if 'llvm-cov --no-report' in line
+        ]
+        # No stray instrumented lane outside the required shards.
+        self.assertEqual(shard_lanes, all_yaml_lanes)
+        self.assertEqual(len(instrumented_lanes(workflow_text())), EXPECTED_INSTRUMENTED_LANES)
+        self.assertEqual(len(shard_lanes), EXPECTED_INSTRUMENTED_LANES)
+        for lane in shard_lanes:
             with self.subTest(lane=lane[:70]):
                 self.assertIn('./scripts/run-tests-guarded.sh', lane)
                 self.assertLess(lane.index('./scripts/run-tests-guarded.sh'),
@@ -97,152 +152,125 @@ class HostedCoverageContractTests(unittest.TestCase):
                                 'lane has neither a --min floor nor --require names')
 
     def test_lane_steps_cannot_be_silently_disabled(self):
-        # A text contract over lane lines cannot see step-level switches: a
-        # lane step carrying `if: false` or `continue-on-error: true` would
-        # still satisfy every guard assertion while running zero tests, which
-        # is the 2026-08 failure mode wearing a different flag. Lane steps
-        # and the clean step must carry neither switch, and the job itself
-        # must be unconditional: this workflow has one job whose top-level
-        # keys sit at four spaces of indentation, so a job-level `if:` is
-        # any exactly-four-space `if:` line, which the parser below the
-        # step markers would never collect.
-        joined = workflow_text()
-        self.assertNotRegex(joined, r'(?m)^    if:')
-        steps = []
-        for line in WORKFLOW.read_text().splitlines():
-            trimmed = line.strip()
-            if trimmed.startswith('- name:') or trimmed.startswith('- uses:'):
-                steps.append([])
-            if steps:
-                steps[-1].append(trimmed)
-        lane_steps = [step for step in steps
-                      if any('llvm-cov --no-report' in line
-                             or 'llvm-cov clean' in line for line in step)]
-        self.assertGreaterEqual(len(lane_steps), 2,
-                                'expected the clean step and lane steps')
-        for step in lane_steps:
-            with self.subTest(step=step[0]):
-                for line in step:
-                    self.assertFalse(
-                        line.startswith('if:')
-                        or line.startswith('continue-on-error:'),
-                        f'{step[0]} carries a disabling switch: {line}')
+        # Lane steps and clean steps must carry neither `if:` nor
+        # `continue-on-error:`.
+        lane_steps = []
+        for shard_id in EXPECTED_SHARD_JOBS:
+            for step in self.jobs[shard_id]['steps']:
+                run = step.get('run', '')
+                if 'llvm-cov --no-report' in run or 'llvm-cov clean' in run:
+                    lane_steps.append((shard_id, step))
+        self.assertGreaterEqual(len(lane_steps), len(EXPECTED_SHARD_JOBS) * 2)
+        for shard_id, step in lane_steps:
+            with self.subTest(shard=shard_id, step=step.get('name')):
+                self.assertNotIn('if', step)
+                self.assertNotIn('continue-on-error', step)
 
-    def test_report_exists_after_every_run_and_enforces_a_floor(self):
-        # The report step is the measurement: without it the job runs tests
-        # and enforces nothing (the 2026-08 failure mode). It must run after
-        # every instrumented lane and carry a --fail-under-lines floor of at
-        # least the calibrated minimum, so the flag cannot be dropped or
-        # quietly lowered back to a placeholder again. The first hosted run
-        # measured 88.17% (2026-11-14); the floor was set to 87. A floor
-        # moves only with the change that moves the measurement, and this
-        # minimum moves with it.
-        joined = workflow_text()
-        report = [line.strip() for line in joined.splitlines()
-                  if '--summary-only' in line
-                  and 'llvm-cov report' in line]
-        self.assertEqual(len(report), 1)
-        self.assertIn('--summary-only', report[0])
-        match = re.search(r'--fail-under-lines ([0-9]+)', report[0])
-        self.assertIsNotNone(match, report[0])
+    def test_report_exists_after_merge_and_enforces_a_floor(self):
+        steps = self.report_job['steps']
+        download_idx = [i for i, s in enumerate(steps)
+                        if re.match(r'^actions/download-artifact@[0-9a-f]{40}$', s.get('uses', ''))]
+        merge_idx = [i for i, s in enumerate(steps)
+                     if 'scripts/ci/coverage-shards.py merge' in s.get('run', '')]
+        lcov_idx = [i for i, s in enumerate(steps)
+                    if 'llvm-cov report --lcov --output-path coverage/lcov.info' in s.get('run', '')]
+        report_idx = [i for i, s in enumerate(steps)
+                      if 'llvm-cov report --summary-only' in s.get('run', '')]
+        self.assertEqual(len(download_idx), 1)
+        self.assertEqual(len(merge_idx), 1)
+        self.assertEqual(len(lcov_idx), 1)
+        self.assertEqual(len(report_idx), 1)
+        self.assertLess(download_idx[0], merge_idx[0])
+        self.assertLess(merge_idx[0], lcov_idx[0])
+        self.assertLess(lcov_idx[0], report_idx[0])
+        for idx in (download_idx[0], merge_idx[0]):
+            self.assertNotIn('if', steps[idx], steps[idx].get('name'))
+            self.assertNotIn('continue-on-error', steps[idx], steps[idx].get('name'))
+        self.assertIn('--require-shards workspace,camera,tpm-pam', steps[merge_idx[0]]['run'])
+        report_lines = [line for line in step_lines(steps[report_idx[0]])
+                        if 'llvm-cov report' in line and '--summary-only' in line]
+        self.assertEqual(len(report_lines), 1)
+        match = re.search(r'--fail-under-lines ([0-9]+)', report_lines[0])
+        self.assertIsNotNone(match, report_lines[0])
         self.assertGreaterEqual(int(match.group(1)), 87)
-        self.assertLess(joined.rindex('llvm-cov --no-report'),
-                        joined.index('llvm-cov report'))
 
     def test_export_and_artifact_upload_exist(self):
-        # The lcov trace and the summary are the calibration evidence for the
-        # floor; they must upload even when the floor fails, and the upload
-        # must use the pinned artifact action with modest retention. The
-        # pinned cargo-llvm-cov 0.9.1 has no export subcommand: the trace is
-        # a report-format flag, so the exact invocation is pinned to keep a
-        # future syntax drift from silently skipping the export. The
-        # always-conditions are asserted on the exact steps that need them,
-        # not somewhere in the file: a stray `if: always()` elsewhere must
-        # not cover a step losing its own.
-        joined = workflow_text()
-        self.assertIn(
-            'llvm-cov report --lcov --output-path coverage/lcov.info',
-            joined)
-        self.assertLess(joined.rindex('llvm-cov --no-report'),
-                        joined.index('llvm-cov report --lcov'))
-        self.assertLess(joined.index('llvm-cov report --lcov'),
-                        joined.index('llvm-cov report --summary-only'))
-        self.assertRegex(joined, r'uses: actions/upload-artifact@[0-9a-f]{40}')
-        self.assertRegex(joined, r'retention-days: [0-9]+')
-        steps = []
-        for line in WORKFLOW.read_text().splitlines():
-            trimmed = line.strip()
-            if trimmed.startswith('- name:') or trimmed.startswith('- uses:'):
-                steps.append([])
-            if steps:
-                steps[-1].append(trimmed)
-        # !cancelled(), not always(): the summary and the trace are the
-        # calibration evidence after a lane failure, but a run cancelled by a
-        # newer push should not pay for a full report and an upload. The
-        # condition is asserted on the exact steps that need it, not
-        # somewhere in the file: a stray `if:` elsewhere must not cover a
-        # step losing its own.
+        steps = self.report_job['steps']
+        upload = [s for s in steps if s.get('name') == 'Upload coverage artifacts']
+        self.assertEqual(len(upload), 1)
+        self.assertRegex(upload[0].get('uses', ''), r'^actions/upload-artifact@[0-9a-f]{40}$')
+        self.assertIn('retention-days', upload[0].get('with', {}))
         for name_fragment in ('Report and enforce the line-coverage floor',
-                              'Upload coverage artifacts'):
-            matching = [step for step in steps
-                        if step and name_fragment in step[0]]
+                              'Upload coverage artifacts',
+                              'Verify all coverage shards succeeded'):
+            matching = [s for s in steps if name_fragment in s.get('name', '')]
             self.assertEqual(len(matching), 1, name_fragment)
-            self.assertIn("if: ${{ !cancelled() }}", matching[0],
-                          name_fragment)
+            self.assertEqual(matching[0].get('if'), '${{ !cancelled() }}', name_fragment)
 
     def test_floor_step_enforcement_reaches_the_job(self):
-        # The floor is only a floor if its failure fails the job. The report
-        # step pipes into tee, so without pipefail a nonzero
-        # --fail-under-lines exit is swallowed by the pipe's last command and
-        # the job goes green with the floor "enforced". The step must carry
-        # set -euo pipefail (or drop the pipe), and nothing may add
-        # continue-on-error to it: both are edits this contract exists to
-        # refuse (#325/#409's silent-degradation mode).
-        steps = []
-        for line in WORKFLOW.read_text().splitlines():
-            trimmed = line.strip()
-            if trimmed.startswith('- name:') or trimmed.startswith('- uses:'):
-                steps.append([])
-            if steps:
-                steps[-1].append(trimmed)
-        matching = [step for step in steps
-                    if step and 'Report and enforce' in step[0]]
+        steps = self.report_job['steps']
+        matching = [s for s in steps if 'Report and enforce' in s.get('name', '')]
         self.assertEqual(len(matching), 1)
-        self.assertIn('set -euo pipefail', matching[0])
-        self.assertFalse(
-            any('continue-on-error' in line for line in matching[0]),
-            matching[0])
+        self.assertIn('set -euo pipefail', step_lines(matching[0]))
+        self.assertNotIn('continue-on-error', matching[0])
+
+    def test_report_job_fails_if_any_shard_failed_cancelled_or_skipped(self):
+        steps = self.report_job['steps']
+        matching = [s for s in steps if s.get('name') == 'Verify all coverage shards succeeded']
+        self.assertEqual(len(matching), 1)
+        gate = matching[0]
+        self.assertNotIn('continue-on-error', gate)
+        env_map = gate.get('env', {})
+        for shard_id in EXPECTED_SHARD_JOBS:
+            self.assertIn(f'${{{{ needs.{shard_id}.result }}}}', env_map.values(), shard_id)
+        script = gate['run']
+        all_ok = {key: 'success' for key in env_map}
+        res_ok = subprocess.run(
+            ['bash', '-e', '-c', script],
+            env=dict(os.environ, **all_ok),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        for key in env_map:
+            for bad_status in ('failure', 'cancelled', 'skipped', ''):
+                with self.subTest(key=key, status=bad_status):
+                    env = dict(all_ok, **{key: bad_status})
+                    res = subprocess.run(
+                        ['bash', '-e', '-c', script],
+                        env=dict(os.environ, **env),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
 
     def test_setup_uses_the_rustup_toolchain_path_and_pinned_binary(self):
         joined = workflow_text()
-        self.assertIn('bash scripts/ci/setup-coverage-tools.sh rustup', joined)
-        self.assertIn('components: llvm-tools-preview', joined)
-        # The pinned binary from setup, never a bare cargo subcommand that an
-        # inherited stale tool could satisfy.
         self.assertNotIn('-- cargo llvm-cov', joined)
-        self.assertEqual(joined.count('"$IRLUME_COVERAGE_BIN" llvm-cov clean'),
-                         1)
-        self.assertIn('persist-credentials: false', joined)
+        for job_id, job in self.jobs.items():
+            steps = job['steps']
+            with self.subTest(job=job_id):
+                self.assertTrue(
+                    any('bash scripts/ci/setup-coverage-tools.sh rustup' in s.get('run', '') for s in steps),
+                    'missing setup-coverage-tools.sh rustup',
+                )
+                self.assertTrue(
+                    any(s.get('with', {}).get('components') == 'llvm-tools-preview' for s in steps),
+                    'missing llvm-tools-preview component',
+                )
+                self.assertTrue(
+                    any(s.get('with', {}).get('persist-credentials') is False for s in steps),
+                    'missing persist-credentials: false',
+                )
 
     def test_pam_lane_requires_the_pam_tools(self):
-        # Mirrors the pamwrap test that checks ci.yml's and
-        # hardware-suite.yml's PAM steps: without IRLUME_REQUIRE_PAM_TOOLS a
-        # runner that lost pamtester or pam_wrapper skips every pamwrap test
-        # and the lane still passes.
-        env_line = 'IRLUME_REQUIRE_PAM_TOOLS: "1"'
-        steps = []
-        for line in WORKFLOW.read_text().splitlines():
-            trimmed = line.strip()
-            if trimmed.startswith('- name:') or trimmed.startswith('- uses:'):
-                steps.append([])
-            if steps:
-                steps[-1].append(trimmed)
-        pam_steps = [step for step in steps
-                     if any('-p irlume-pam ' in line and '--include-ignored' in line
-                            for line in step)]
+        pam_steps = []
+        for job in self.jobs.values():
+            for step in job['steps']:
+                run = step.get('run', '')
+                if '-p irlume-pam ' in run and '--include-ignored' in run:
+                    pam_steps.append(step)
         self.assertTrue(pam_steps, 'no step runs the irlume-pam lane')
         for step in pam_steps:
-            self.assertIn(env_line, step, step[0])
+            self.assertEqual(step.get('env', {}).get('IRLUME_REQUIRE_PAM_TOOLS'), '1', step.get('name'))
 
 
 class WorkspaceLaneGuardTests(unittest.TestCase):

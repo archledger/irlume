@@ -505,14 +505,15 @@ ORT_PINNED_BY=(
 )
 
 # How many times each file is expected to name it. Counting DISTINCT values is
-# not enough: ci.yml fetches the runtime in two separate jobs (check and
-# stable), and deleting one of those steps still leaves one distinct version,
-# so a uniqueness check would report ok for a workflow that had silently
-# stopped pinning a lane.
+# not enough: ci.yml fetches the runtime in five separate jobs (the four MSRV
+# jobs under `check` plus `stable`), and coverage.yml fetches it in each of
+# its three sharded jobs. Deleting one of those steps still leaves one distinct
+# version, so a uniqueness check would report ok for a workflow that had
+# silently stopped pinning a lane.
 declare -A ORT_PIN_COUNT=(
-  [.github/workflows/ci.yml]=2
+  [.github/workflows/ci.yml]=5
   [.github/workflows/asan.yml]=1
-  [.github/workflows/coverage.yml]=1
+  [.github/workflows/coverage.yml]=3
   [.github/workflows/install-matrix.yml]=1
   [nix/onnxruntime.nix]=1
   [packaging/fedora/irlume.spec]=1

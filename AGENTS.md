@@ -64,8 +64,8 @@ The main TUI, camera, daemon and auth files run 18k to 31k lines: search, do not
 - `nix develop` pins Rust 1.88.0, libclang, tpm2-tss, linux-pam and ONNX Runtime
   1.32.0 (sets `ORT_DYLIB_PATH`), but has no pamtester, pam_wrapper, swtpm or
   bubblewrap. Distro packages: [docs/architecture/DEVELOPMENT.md](docs/architecture/DEVELOPMENT.md); the
-  base Ubuntu list is the `check` job's "Install system build dependencies"
-  step in `ci.yml` (later steps add swtpm, ffmpeg and more).
+  base Ubuntu list is the `check-unit` job's "Install system build dependencies"
+  step in `ci.yml` (`check-tpm-pam` and `check-camera` add swtpm, ffmpeg and more).
 - The CLI's fixed-path root-probe tests, its tests that bind fixture PAM
   directories at system paths, the daemon's activation-startup,
   token-delivery private-root (build `irlume-cli` first), shared-greeter
@@ -88,10 +88,11 @@ The main TUI, camera, daemon and auth files run 18k to 31k lines: search, do not
 
 ## Gate commands
 
-The required "fmt · clippy · build · test" job (`.github/workflows/ci.yml`) runs
-these in order among other steps, then the swtpm, v4l2loopback, pam_wrapper,
-GNOME keyring, shared-greeter and root-only password-helper lanes. Run all of
-these plus the matching rows below.
+The required "fmt · clippy · build · test" gate (`.github/workflows/ci.yml`,
+aggregated from `check-lint`, `check-unit`, `check-camera` and `check-tpm-pam`)
+runs these alongside the swtpm, v4l2loopback, pam_wrapper, GNOME keyring,
+shared-greeter and root-only password-helper lanes. Run all of these plus the
+matching rows below.
 
 ```sh
 cargo fmt --all --check
@@ -409,7 +410,7 @@ documentation applies; it does not bypass the generation or link checks.
 - A change that makes a line of an `AGENTS.md` wrong (a command, path, CI lane,
   toolchain version or rule it cites) fixes that line in the same PR. CI runs
   `scripts/check-agents-md.py` (needs python3 `yaml`) for cited paths git no
-  longer lists, broken links, and gate commands the `check` job in `ci.yml` no
+  longer lists, broken links, and gate commands the `check` gate in `ci.yml` no
   longer runs; rules, lanes, the table above and versions need a reread.
 - Update by rebasing (`git fetch <upstream> && git rebase <upstream>/main`,
   rerun the gate, `git push --force-with-lease`), not merging: it keeps every

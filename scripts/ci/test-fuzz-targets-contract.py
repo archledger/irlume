@@ -108,11 +108,22 @@ class FuzzTargetContractTests(unittest.TestCase):
 
     def test_this_contract_runs_in_ci(self):
         ci, _ = fuzz_step()
-        self.assertTrue(any(
-            THIS in str(step.get("run", "")) and "if" not in step
-            and "continue-on-error" not in step
-            for step in ci["jobs"]["check"]["steps"]
-        ), "the fuzz target contract must run in the check job")
+        jobs = ci["jobs"]
+        check = jobs["check"]
+        self.assertEqual(check["name"], "fmt · clippy · build · test")
+        required = list(check.get("needs") or [])
+        self.assertTrue(required, "check gate must aggregate its split jobs")
+        matching_jobs = [
+            job_id for job_id in required
+            if "if" not in jobs[job_id]
+            and "continue-on-error" not in jobs[job_id]
+            and any(
+                THIS in str(step.get("run", "")) and "if" not in step
+                and "continue-on-error" not in step
+                for step in jobs[job_id]["steps"]
+            )
+        ]
+        self.assertTrue(matching_jobs, "the fuzz target contract must run in a required check gate job")
 
 
 if __name__ == "__main__":

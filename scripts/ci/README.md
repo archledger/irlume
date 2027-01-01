@@ -186,10 +186,22 @@ any test capture; the default argumentless invocation keeps the system-Rust
 behavior the nightly depends on. `test-setup-coverage-tools.py` covers both
 modes with executable fixtures, including a fake rustup toolchain layout in
 a temporary directory, the exported paths, and every refusal case. The
-hosted lane's own shape (clean before the first `--no-report` run, a guard
-on every instrumented invocation, the report floor, the artifact upload) is
-pinned by `test-hosted-coverage-contract.py`, which runs in ci.yml's
-required `units` job beside the nightly contract.
+hosted lane's own shape (clean before the first `--no-report` run in each
+parallel shard, a guard on every instrumented invocation, shard packing and
+merging via `coverage-shards.py`, the report floor, the artifact upload, and the
+aggregator shard-status check) is pinned by `test-hosted-coverage-contract.py`
+and `test-coverage-shards.py`, which run in ci.yml's required `units` job beside
+the nightly contract.
+
+`coverage-shards.py` packs each hosted shard's raw profiles (merged into a
+per-shard `.profdata`) and workspace executable objects (tarred with zstd to
+preserve Unix execute permissions and deduplicated in favor of `deps/`), and
+later validates and merges the required shards into
+`target/llvm-cov-target/<workspace>.profdata` while extracting each shard's
+unique objects into a shard-scoped subdirectory (`debug/shards/<shard>`) so
+unhashed targets such as `deps/libpam_irlume.so` built with different feature
+sets never overwrite one another for `cargo llvm-cov report` in the final
+`coverage (hosted, line floor)` job.
 
 The nightly uses an empty directory under `RUNNER_TEMP` for both
 `CARGO_LLVM_COV_TARGET_DIR` and `CARGO_LLVM_COV_BUILD_DIR`. All `--no-report`

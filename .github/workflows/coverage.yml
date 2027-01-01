@@ -1,6 +1,7 @@
-# Hosted statement coverage: the guarded test lanes of ci.yml's `check` job,
-# executed under cargo-llvm-cov instrumentation on a GitHub-hosted runner, with
-# a line-coverage floor at the end.
+# Hosted statement coverage: the guarded test lanes of ci.yml, executed under
+# cargo-llvm-cov instrumentation in three parallel GitHub-hosted shards
+# (workspace, camera+shutdown, TPM+PAM) and merged in the final
+# `coverage (hosted, line floor)` job with the line-coverage floor.
 #
 # Why this exists again: the previous hosted "coverage (line-coverage
 # ratchet)" job was removed on 2026-08-10 (#409) because it ran ZERO tests,
@@ -9,10 +10,13 @@
 # had measured no coverage since 2026-08-07. This lane is built so it cannot
 # degrade the same way: every instrumented run goes through
 # scripts/run-tests-guarded.sh with a --min or --require guard (a lane whose
-# filter stops matching tests fails instead of reporting green), the clean
-# step always precedes the first run, and losing the report step, a guard or
-# the floor fails scripts/ci/test-hosted-coverage-contract.py in the required
-# `units` job. The nightly hardware suite (hardware-suite.yml) stays the
+# filter stops matching tests fails instead of reporting green), each shard
+# cleans workspace builds before its first run, packs its merged .profdata and
+# deduplicated workspace objects, and the final `coverage` job fails if any
+# shard failed, was skipped, or was cancelled, or if line coverage drops below
+# the calibrated floor. Losing the report step, a shard, a guard, or the floor
+# fails scripts/ci/test-hosted-coverage-contract.py in the required `units`
+# job. The nightly hardware suite (hardware-suite.yml) stays the
 # hardware-inclusive gate: real TPM silicon and the real IR camera are beyond
 # a hosted runner; this lane covers swtpm, v4l2loopback cameras and the PAM
 # FFI matrix on every pull request, so a coverage drop is caught at the PR
@@ -37,7 +41,7 @@ on:
   pull_request:
 
 # Least privilege for GITHUB_TOKEN: this workflow only reads the repo and
-# uploads artifacts; nothing here publishes or writes.
+# uploads/downloads run artifacts; nothing here publishes or writes.
 permissions:
   contents: read
 
@@ -57,13 +61,10 @@ concurrency:
 # this lane must stay away from the maintainer's machines (the fork-PR rule
 # in hardware-checks.yml and hardware-suite.yml).
 jobs:
-  coverage:
-    name: coverage (hosted, line floor)
+  coverage-workspace:
+    name: coverage shard (workspace)
     runs-on: ubuntu-24.04
-    # Instrumented builds of the whole workspace plus every guarded lane; the
-    # cold v4l2loopback module build alone can cost about 17 minutes (see the
-    # budget note on ci.yml's check job).
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       # Actions are pinned to a commit SHA (the tag in the comment is what it
       # was) so a moved tag cannot change what runs. Dependabot bumps these.
@@ -73,25 +74,19 @@ jobs:
           persist-credentials: false
 
       - name: Prefer the Ubuntu archive for package downloads
-        # Same mirror-timeout reason as ci.yml's check job: the image's Azure
-        # mirror can keep sending data too slowly to trip its read timeout.
+        # Same mirror-timeout reason as ci.yml: the image's Azure mirror can
+        # keep sending data too slowly to trip its read timeout.
         run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
 
-      # Same dependency set as ci.yml's check job: build tools, the PAM FFI
-      # lane's pamtester and libpam-wrapper (IRLUME_REQUIRE_PAM_TOOLS below
-      # turns a missing tool into a failure), tpm2-tss for the swtpm lanes,
-      # bubblewrap and the Python tools for the isolated CLI tests the
-      # workspace lane execs.
       - name: Install system build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
+            build-essential pkg-config clang libclang-dev libpam0g-dev libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
 
       # The ONNX weights (~344 MiB) are fetched from the models-v2 release,
-      # not Git LFS; cache them exactly like ci.yml's check job, keyed on
-      # models/SHA256SUMS (changes exactly when the weights do) so a warm run
-      # skips the download (fetch-models.sh verifies the cached copies).
+      # not Git LFS; cache them keyed on models/SHA256SUMS (changes exactly
+      # when the weights do) so a warm run skips the download.
       - name: Cache model weights
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -104,8 +99,8 @@ jobs:
       - name: Prepare and verify isolated CLI test namespaces
         run: bash scripts/ci-bubblewrap.sh
 
-      # Same pinned rust-toolchain action and MSRV as ci.yml's check job. On
-      # a rustup-managed toolchain the profile readers must come from the
+      # Same pinned rust-toolchain action and MSRV as ci.yml. On a
+      # rustup-managed toolchain the profile readers must come from the
       # toolchain's own llvm-tools-preview component (there is no system
       # llvm-cov paired with it); setup-coverage-tools.sh rustup resolves,
       # version-checks and exports them.
@@ -119,10 +114,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # PRs RESTORE from main's cache but never SAVE their own: per-PR
-          # entries were filling the repo's 10 GB cache quota, and LRU
-          # eviction would eventually knock out the model cache that guards
-          # the (scarcer) LFS bandwidth quota.
+          # One shared instrumented dependency cache for all hosted coverage
+          # shards, saved only by the full-workspace shard on main.
+          shared-key: msrv-1.88-coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
@@ -145,26 +139,224 @@ jobs:
         run: |
           "$IRLUME_COVERAGE_BIN" llvm-cov clean --workspace
 
-      - name: Start swtpm (software TPM)
+      - name: Coverage (workspace)
         run: |
-          command -v swtpm >/dev/null || sudo apt-get install -y --no-install-recommends swtpm libtss2-tcti-swtpm0
-          mkdir -p /tmp/swtpm
-          swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm \
-            --server type=tcp,port=2321,disconnect --ctrl type=tcp,port=2322 \
-            --flags not-need-init,startup-clear --daemon --pid file=/tmp/swtpm/pid
+          ./scripts/run-tests-guarded.sh --min 2720 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report --workspace --locked
+
+      - name: Pack coverage shard (workspace)
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARD_JOB_STATUS" = "success" ]; then
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard workspace \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard
+          else
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard workspace \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard \
+              --allow-empty
+          fi
+
+      - name: Upload coverage shard (workspace)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-shard-workspace-${{ github.run_id }}
+          path: coverage-shard/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: warn
+          retention-days: 1
+
+  coverage-camera:
+    name: coverage shard (camera + shutdown)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prefer the Ubuntu archive for package downloads
+        run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev libpam0g-dev libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: models-${{ hashFiles('models/SHA256SUMS') }}
+
+      - name: Fetch model weights (models-v2 release, sha256-verified)
+        run: bash scripts/fetch-models.sh
+
+      - name: Prepare and verify isolated CLI test namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88 (MSRV) with llvm-tools
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.88-coverage
+          save-if: false
+
+      - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
+        run: |
+          ver=1.32.0
+          bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      - name: Set up pinned coverage tools (rustup toolchain)
+        run: bash scripts/ci/setup-coverage-tools.sh rustup
+
+      - name: Remove earlier coverage builds and profiles
+        run: |
+          "$IRLUME_COVERAGE_BIN" llvm-cov clean --workspace
 
       - name: Start virtual cameras (v4l2loopback + ffmpeg feeders)
         run: source scripts/ci/start-virtual-cameras.sh
 
-      # Each lane is guarded separately, in ci.yml's own order (workspace,
-      # TPM, cameras, PAM). Guarding the job as a whole would let the
-      # workspace run satisfy the minimum for every filtered lane after it,
-      # which is the failure being guarded against. The floors are ci.yml's
-      # own, so this lane drifts if the check job's floors drift, and only
-      # deliberately.
-      - name: Coverage (workspace)
+      - name: Coverage (camera + capture paths, against v4l2loopback)
+        env:
+          IRLUME_TEST_RGB_DEVICE: /dev/video8
+          IRLUME_TEST_IR_DEVICE: /dev/video9
+          IRLUME_TEST_SPARE_DEVICE: /dev/video10
+          # Loopback nodes have no physical bus; the exact-path escape lets
+          # verify_pinned and the lifecycle inventory accept just these three
+          # harness-owned nodes (see THREAT_MODEL.md).
+          IRLUME_TEST_ALLOW_VIRTUAL_CAMERA: /dev/video8,/dev/video9,/dev/video10
         run: |
-          ./scripts/run-tests-guarded.sh --min 2720 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report --workspace --locked
+          ./scripts/run-tests-guarded.sh --min 19 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-camera -p irlume-auth -p irlume-daemon --locked -- --ignored loopback_ --test-threads=1
+          ./scripts/run-tests-guarded.sh --min 6 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-cli --test cli_capture --locked -- --ignored loopback_ --test-threads=1
+          ./scripts/run-tests-guarded.sh --min 5 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-cli --test cli_bench --locked -- --ignored bench_ --test-threads=1
+          ./scripts/run-tests-guarded.sh \
+            --require daemon_exits_promptly_on_sigterm \
+            --require backend_startup::legacy_install_without_a_receipt_runs_the_stock_engine \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory \
+            --require backend_startup::receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine \
+            --require backend_startup::receipt_without_a_selector_refuses_a_group_writable_configuration_directory \
+            --require backend_startup::receipt_on_another_platform_without_a_selector_runs_the_default_engine \
+            --require backend_startup::mismatched_receipt_without_a_selector_runs_the_default_engine \
+            --require backend_startup::development_socket_keeps_the_stock_path \
+            --require backend_startup::hybrid_record_binds_its_generation_without_the_litert_gates \
+            --require backend_startup::invalid_selector_fails_closed \
+            --require backend_startup::untrusted_selector_fails_closed \
+            --require backend_startup::an_exclusive_engine_fence_precedes_the_selector_read \
+            --require backend_startup::litert_record_without_the_base_package_fails_closed \
+            --require backend_startup::hybrid_record_without_the_base_package_fails_closed \
+            --require backend_startup::litert_record_on_a_self_bound_socket_fails_closed \
+            --require backend_startup::litert_record_on_a_build_without_litert_fails_closed \
+            --require backend_startup::litert_record_with_a_pad_switch_off_fails_closed \
+            --require backend_startup::litert_record_with_a_socket_override_is_refused \
+            -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1 --skip backend_startup::guest_child
+
+      - name: Pack coverage shard (camera)
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARD_JOB_STATUS" = "success" ]; then
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard camera \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard
+          else
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard camera \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard \
+              --allow-empty
+          fi
+
+      - name: Upload coverage shard (camera)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-shard-camera-${{ github.run_id }}
+          path: coverage-shard/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: warn
+          retention-days: 1
+
+  coverage-tpm-pam:
+    name: coverage shard (TPM + PAM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prefer the Ubuntu archive for package downloads
+        run: sudo python3 scripts/ci/prefer-ubuntu-archive.py
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev libpam0g-dev libpam-wrapper pamtester libtss2-dev libudev-dev libdbus-1-dev dbus-daemon strace bubblewrap apparmor python3-yaml pax-utils python3-pyelftools python3-jsonschema swtpm libtss2-tcti-swtpm0
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: models-${{ hashFiles('models/SHA256SUMS') }}
+
+      - name: Fetch model weights (models-v2 release, sha256-verified)
+        run: bash scripts/fetch-models.sh
+
+      - name: Prepare and verify isolated CLI test namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88 (MSRV) with llvm-tools
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.88-coverage
+          save-if: false
+
+      - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
+        run: |
+          ver=1.32.0
+          bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+
+      - name: Set up pinned coverage tools (rustup toolchain)
+        run: bash scripts/ci/setup-coverage-tools.sh rustup
+
+      - name: Remove earlier coverage builds and profiles
+        run: |
+          "$IRLUME_COVERAGE_BIN" llvm-cov clean --workspace
+
+      - name: Start swtpm (software TPM)
+        run: |
+          mkdir -p /tmp/swtpm
+          swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm \
+            --server type=tcp,port=2321,disconnect --ctrl type=tcp,port=2322 \
+            --flags not-need-init,startup-clear --daemon --pid file=/tmp/swtpm/pid
 
       # ci.yml's swtpm lanes, under --no-report: the shared-socket lanes ride
       # the swtpm started above through IRLUME_TCTI; the lockout and
@@ -224,41 +416,6 @@ jobs:
             --require tpm_an_arm_on_an_oo7_home_keeps_an_armed_token \
             -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-daemon --locked -- --ignored tpm_ --test-threads=1
 
-      - name: Coverage (camera + capture paths, against v4l2loopback)
-        env:
-          IRLUME_TEST_RGB_DEVICE: /dev/video8
-          IRLUME_TEST_IR_DEVICE: /dev/video9
-          IRLUME_TEST_SPARE_DEVICE: /dev/video10
-          # Loopback nodes have no physical bus; the exact-path escape lets
-          # verify_pinned and the lifecycle inventory accept just these three
-          # harness-owned nodes (see THREAT_MODEL.md).
-          IRLUME_TEST_ALLOW_VIRTUAL_CAMERA: /dev/video8,/dev/video9,/dev/video10
-        run: |
-          ./scripts/run-tests-guarded.sh --min 19 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-camera -p irlume-auth -p irlume-daemon --locked -- --ignored loopback_ --test-threads=1
-          ./scripts/run-tests-guarded.sh --min 6 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-cli --test cli_capture --locked -- --ignored loopback_ --test-threads=1
-          ./scripts/run-tests-guarded.sh --min 5 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-cli --test cli_bench --locked -- --ignored bench_ --test-threads=1
-          ./scripts/run-tests-guarded.sh \
-            --require daemon_exits_promptly_on_sigterm \
-            --require backend_startup::legacy_install_without_a_receipt_runs_the_stock_engine \
-            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory \
-            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory \
-            --require backend_startup::receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine \
-            --require backend_startup::receipt_without_a_selector_refuses_a_group_writable_configuration_directory \
-            --require backend_startup::receipt_on_another_platform_without_a_selector_runs_the_default_engine \
-            --require backend_startup::mismatched_receipt_without_a_selector_runs_the_default_engine \
-            --require backend_startup::development_socket_keeps_the_stock_path \
-            --require backend_startup::hybrid_record_binds_its_generation_without_the_litert_gates \
-            --require backend_startup::invalid_selector_fails_closed \
-            --require backend_startup::untrusted_selector_fails_closed \
-            --require backend_startup::an_exclusive_engine_fence_precedes_the_selector_read \
-            --require backend_startup::litert_record_without_the_base_package_fails_closed \
-            --require backend_startup::hybrid_record_without_the_base_package_fails_closed \
-            --require backend_startup::litert_record_on_a_self_bound_socket_fails_closed \
-            --require backend_startup::litert_record_on_a_build_without_litert_fails_closed \
-            --require backend_startup::litert_record_with_a_pad_switch_off_fails_closed \
-            --require backend_startup::litert_record_with_a_socket_override_is_refused \
-            -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1 --skip backend_startup::guest_child
-
       # IRLUME_REQUIRE_PAM_TOOLS makes a missing pamtester or pam_wrapper fail
       # each pamwrap test instead of skipping it (a pamwrap test checks that
       # ci.yml's and hardware-suite.yml's steps set it; this step's line is
@@ -268,11 +425,88 @@ jobs:
           IRLUME_REQUIRE_PAM_TOOLS: "1"
         run: ./scripts/run-tests-guarded.sh --min 59 -- "$IRLUME_COVERAGE_BIN" llvm-cov --no-report -p irlume-pam --locked -- --include-ignored --test-threads=1
 
+      - name: Pack coverage shard (TPM + PAM)
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARD_JOB_STATUS" = "success" ]; then
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard tpm-pam \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard
+          else
+            python3 -B scripts/ci/coverage-shards.py pack \
+              --shard tpm-pam \
+              --target-dir target/llvm-cov-target \
+              --out-dir coverage-shard \
+              --allow-empty
+          fi
+
+      - name: Upload coverage shard (TPM + PAM)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-shard-tpm-pam-${{ github.run_id }}
+          path: coverage-shard/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: warn
+          retention-days: 1
+
+  coverage:
+    name: coverage (hosted, line floor)
+    needs: [coverage-workspace, coverage-camera, coverage-tpm-pam]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.88 (MSRV) with llvm-tools
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+          components: llvm-tools-preview
+
+      - name: Set up pinned coverage tools (rustup toolchain)
+        run: bash scripts/ci/setup-coverage-tools.sh rustup
+
+      - name: Download coverage shard artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-shard-*-${{ github.run_id }}
+          path: coverage-shards
+          merge-multiple: false
+
+      - name: Merge coverage shard profiles and objects
+        env:
+          RESULT_WORKSPACE: ${{ needs.coverage-workspace.result }}
+          RESULT_CAMERA: ${{ needs.coverage-camera.result }}
+          RESULT_TPM_PAM: ${{ needs.coverage-tpm-pam.result }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT_WORKSPACE" = "success" ] && [ "$RESULT_CAMERA" = "success" ] && [ "$RESULT_TPM_PAM" = "success" ]; then
+            python3 -B scripts/ci/coverage-shards.py merge \
+              --shards-dir coverage-shards \
+              --target-dir target/llvm-cov-target \
+              --require-shards workspace,camera,tpm-pam
+          else
+            python3 -B scripts/ci/coverage-shards.py merge \
+              --shards-dir coverage-shards \
+              --target-dir target/llvm-cov-target \
+              --allow-partial
+          fi
+
       # Export before the report: the lcov trace and the summary are the
       # calibration evidence for the floor, and they upload even when the
       # floor fails. cargo-llvm-cov 0.9.1 has no export subcommand; the
       # lcov trace is a report-format flag there.
       - name: Export lcov trace
+        if: ${{ needs.coverage-workspace.result == 'success' && needs.coverage-camera.result == 'success' && needs.coverage-tpm-pam.result == 'success' }}
         run: |
           mkdir -p coverage
           "$IRLUME_COVERAGE_BIN" llvm-cov report --lcov --output-path coverage/lcov.info
@@ -284,7 +518,7 @@ jobs:
       # measurement, never after. The floor lives in exactly one place;
       # scripts/ci/test-hosted-coverage-contract.py fails if it leaves this
       # step or drops below the calibrated minimum.
-      # Runs even when a lane or the lcov export failed: the summary is the
+      # Runs even when a shard or the lcov export failed: the summary is the
       # calibration evidence for the floor, and a job that is already red
       # loses nothing by keeping it. !cancelled() rather than always(): a run
       # superseded by a newer push (cancel-in-progress) should not pay for a
@@ -293,7 +527,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          # A lane failure skips the export step above, and with it this
+          # A shard failure skips the export step above, and with it this
           # step's only creator of coverage/; without this mkdir the tee
           # below would fail to open its output and the summary (the floor
           # calibration evidence) would be lost exactly when a lane failed.
@@ -312,3 +546,26 @@ jobs:
           # trace is large and only useful for the current run's triage and
           # floor calibration.
           retention-days: 7
+
+      - name: Verify all coverage shards succeeded
+        if: ${{ !cancelled() }}
+        env:
+          RESULT_WORKSPACE: ${{ needs.coverage-workspace.result }}
+          RESULT_CAMERA: ${{ needs.coverage-camera.result }}
+          RESULT_TPM_PAM: ${{ needs.coverage-tpm-pam.result }}
+        run: |
+          set -euo pipefail
+          fail=0
+          for pair in \
+            "coverage-workspace:${RESULT_WORKSPACE}" \
+            "coverage-camera:${RESULT_CAMERA}" \
+            "coverage-tpm-pam:${RESULT_TPM_PAM}"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            echo "${job}: ${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error::Coverage shard '${job}' did not succeed (result: ${result})"
+              fail=1
+            fi
+          done
+          exit "${fail}"

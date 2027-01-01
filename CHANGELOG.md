@@ -90,6 +90,20 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Parallelize hosted CI and coverage workflows across free `ubuntu-24.04`
+  runners while preserving every required GitHub status check name, test floor,
+  named guard, SHA pin, and line-coverage floor: split `ci.yml`'s monolithic
+  MSRV `check` job into four parallel jobs (`check-lint`, `check-unit`,
+  `check-camera`, `check-tpm-pam`) with shared `Swatinem/rust-cache` keys
+  (`msrv-1.88-dev` and `msrv-1.88-release`, saved only on `main`) aggregated by
+  the required `fmt · clippy · build · test` gate (`if: always()`, failing on
+  `failure`, `cancelled`, or `skipped`); and shard `coverage.yml` into three
+  parallel instrumented jobs (`coverage-workspace`, `coverage-camera`,
+  `coverage-tpm-pam`) sharing one `msrv-1.88-coverage` cache key with
+  `scripts/ci/coverage-shards.py` packing and merging `.profdata` and
+  deduplicated workspace objects into the `coverage (hosted, line floor)`
+  report job (`--fail-under-lines 87`).
+
 - Remediate Phase 4A defects and shadow-wiring seams across `irlume-common`,
   `irlume-core`, `irlume-vision`, `irlume-camera`, and `irlume-auth`, add
   shared `secure_env`-backed controls (`phase4_guards_enabled()` for

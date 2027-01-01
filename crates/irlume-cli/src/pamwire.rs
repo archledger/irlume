@@ -2230,45 +2230,61 @@ fn polkit_stanza_stale(etc: &Path) -> bool {
     })
 }
 
-/// A pre-deferral or pre-attempt-reset login must be refreshed even when its
-/// vendor files did not change. Reuse the normal writer's gate/jump checks rather
-/// than appending arguments to a possibly administrator-edited PAM rule.
+/// Whether one login service carries a pre-deferral, pre-attempt-reset, or
+/// pre-`ondemand` `ly` (`facefirst`) recipe that reconcile must refresh even
+/// when its vendor files did not change. Reuse the normal writer's gate/jump
+/// checks rather than editing a possibly administrator-customized PAM rule.
 /// The answer comes from the file alone, as [`polkit_stanza_stale`]'s does: a
 /// stack the writer declines to change stays stale, and each reconcile run
 /// examines it again and says so.
-fn login_recipe_stale() -> bool {
-    GREETERS.iter().chain(FP_GREETERS.iter()).any(|svc| {
-        let Some(path) = service_present(svc) else {
+fn login_service_recipe_stale(svc: &Svc) -> bool {
+    let Some(path) = service_present(svc) else {
+        return false;
+    };
+    let Ok(content) = token::read_stack_file(&path) else {
+        return false;
+    };
+    let service = service_name(svc.etc);
+    let old_face = content.lines().filter_map(irlume_rule).any(|rule| {
+        if rule.phase != "auth" || !rule.args.contains(&"unseal") {
             return false;
-        };
-        let Ok(content) = token::read_stack_file(&path) else {
-            return false;
-        };
-        let old_face = content.lines().filter_map(irlume_rule).any(|rule| {
-            rule.phase == "auth"
-                && rule.args.contains(&"unseal")
-                && !rule.args.contains(&"defer_wallet")
-                && rule
-                    .args
-                    .iter()
-                    .all(|arg| matches!(*arg, "unseal" | "ondemand" | "facefirst" | "kr"))
+        }
+        let pre_defer = !rule.args.contains(&"defer_wallet")
+            && rule
+                .args
+                .iter()
+                .all(|arg| matches!(*arg, "unseal" | "ondemand" | "facefirst" | "kr"));
+        let old_ly_facefirst = service == "ly"
+            && rule.args.contains(&"facefirst")
+            && !rule.args.contains(&"ondemand")
+            && rule
+                .args
+                .iter()
+                .all(|arg| matches!(*arg, "unseal" | "facefirst" | "kr" | "defer_wallet"));
+        pre_defer || old_ly_facefirst
+    });
+    let has_begin = content
+        .lines()
+        .find(|line| is_auth_directive(line) || is_at_include(line))
+        .and_then(irlume_rule)
+        .is_some_and(|rule| {
+            rule.args.contains(&"begin")
+                && rule.args.contains(&"reseal")
+                && rule.args.contains(&format!("service={service}").as_str())
         });
-        let has_begin = content
-            .lines()
-            .find(|line| is_auth_directive(line) || is_at_include(line))
-            .and_then(irlume_rule)
-            .is_some_and(|rule| {
-                rule.args.contains(&"begin")
-                    && rule.args.contains(&"reseal")
-                    && rule
-                        .args
-                        .contains(&format!("service={}", service_name(svc.etc)).as_str())
-            });
-        (old_face || !has_begin)
-            && with_stack_reader(stack_reader(&path.to_string_lossy()), || {
-                session_reaches_reseal(&content, &grammar::read_stack)
-            })
-    })
+    (old_face || !has_begin)
+        && with_stack_reader(stack_reader(&path.to_string_lossy()), || {
+            session_reaches_reseal(&content, &grammar::read_stack)
+        })
+}
+
+/// Whether any installed login greeter carries an earlier irlume recipe that
+/// `irlume login reconcile` should upgrade.
+fn login_recipe_stale() -> bool {
+    GREETERS
+        .iter()
+        .chain(FP_GREETERS.iter())
+        .any(login_service_recipe_stale)
 }
 
 fn wired_surface_regressed(with_login: bool, with_sudo: bool, with_polkit: bool) -> bool {

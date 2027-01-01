@@ -5,12 +5,21 @@
   <subtitle>Tagged Linux releases and hardware-measured security write-ups for irlume, local Rust face authentication for Linux.</subtitle>
   <link href="https://irlume.org/feed.xml" rel="self" type="application/atom+xml"/>
   <link href="https://irlume.org/releases/" rel="alternate" type="text/html"/>
-  <updated>2026-12-27T18:00:00Z</updated>
+  <updated>2027-01-01T18:00:00Z</updated>
   <author>
     <name>irlume contributors</name>
     <uri>https://irlume.org/</uri>
   </author>
   <rights>GPL-3.0-or-later</rights>
+
+  <entry>
+    <id>https://irlume.org/releases/#v0.22.0</id>
+    <title>irlume v0.22.0: immutable Linux support, Q15 matching, 3D-mesh NIR photometry, and camera/TPM/greeter hardening</title>
+    <link href="https://irlume.org/releases/#v0.22.0" rel="alternate" type="text/html"/>
+    <updated>2027-01-01T00:00:00Z</updated>
+    <published>2027-01-01T00:00:00Z</published>
+    <summary>Adds immutable and atomic Linux support (Fedora Atomic/Kinoite, Universal Blue, bootc, NixOS, openSUSE Atomic, SteamOS, Vanilla OS, and SELinux-labeled systemd-sysext), activates constant-time Q15 matching with SO(512) cross-spectral rescue, deny-only near-field 3D-mesh NIR photometry, and algebraic 3-of-5 RGB ViT short-circuiting, unifies TUI overlays and diagnostics, and hardens camera, TPM, keyring, and greeter PAM paths.</summary>
+  </entry>
 
   <entry>
     <id>https://irlume.org/releases/#v0.21.0</id>

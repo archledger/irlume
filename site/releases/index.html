@@ -6,7 +6,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Releases &amp; changelog | irlume</title>
-  <meta name="description" content="irlume Linux face authentication release notes from v0.21.0 to v0.16.0: typed settings, RGB BLC control, upgraded TUI, security hardening, and Atom feed.">
+  <meta name="description" content="irlume Linux face authentication release notes from v0.22.0 to v0.16.0: immutable distros, Q15 matching, 3D-mesh NIR PAD, TUI/camera/TPM hardening, and Atom feed.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e1116">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
@@ -24,7 +24,7 @@
   <meta property="og:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Releases &amp; changelog | irlume">
-  <meta name="twitter:description" content="Release history for irlume (v0.21.0 through v0.16.0), verification links, and Atom feed.">
+  <meta name="twitter:description" content="Release history for irlume (v0.22.0 through v0.16.0), verification links, and Atom feed.">
   <meta name="twitter:image" content="https://irlume.org/assets/og-card.png">
   <meta name="twitter:image:alt" content="irlume: Windows Hello-style local face authentication for Linux in Rust, with default-on RGB + IR anti-spoofing, TPM 2.0 keyring unlock, and TUI preview">
   <link rel="icon" href="../favicon.ico" sizes="48x48">
@@ -39,7 +39,7 @@
       {
         "@type": "CollectionPage",
         "name": "irlume releases and changelog",
-        "description": "Tagged release highlights for irlume from v0.21.0 to v0.16.0 with GPG signatures, SLSA provenance, and Atom feed.",
+        "description": "Tagged release highlights for irlume from v0.22.0 to v0.16.0 with GPG signatures, SLSA provenance, and Atom feed.",
         "url": "https://irlume.org/releases/",
         "isPartOf": { "@id": "https://irlume.org/#website" }
       },
@@ -73,7 +73,7 @@
           </g>
         </svg>
         <span>irlume</span>
-        <span class="version-chip tabular">v0.21.0</span>
+        <span class="version-chip tabular">v0.22.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -119,7 +119,7 @@
           Every tagged release ships GPG-signed <code class="inline-code">SHA256SUMS.asc</code>, SLSA provenance (<code class="inline-code">multiple.intoto.jsonl</code> via GitHub Artifact Attestations on releases after <code class="inline-code">v0.16.0</code>, and <code class="inline-code">slsa-github-generator</code> / <code class="inline-code">slsa-verifier</code> on <code class="inline-code">v0.16.0</code> and earlier; see <a class="inline-link" href="https://github.com/archledger/irlume/blob/main/docs/security/VERIFY.md" target="_blank" rel="noopener noreferrer">VERIFY.md</a>), CycloneDX 1.3 SBOMs, and OpenVEX advisories. Subscribe via <a class="inline-link" href="../feed.xml">Atom feed (/feed.xml)</a> or inspect <a class="inline-link" href="../security/#verify">release verification steps</a>.
         </p>
         <div class="page-meta">
-          <span>Latest: v0.21.0 (2026-12-27)</span>
+          <span>Latest: v0.22.0 (2027-01-01)</span>
           <span>Source: CHANGELOG.md</span>
         </div>
       </div>
@@ -128,9 +128,28 @@
     <section class="article-section">
       <div class="wrap article-layout">
         <div class="article-body">
-          <article id="v0.21.0" class="release-entry release-latest">
+          <article id="v0.22.0" class="release-entry release-latest">
             <div class="release-head">
-              <h2><span class="release-ver mono">v0.21.0</span> <span class="tier-badge is-ok">Latest</span></h2>
+              <h2><span class="release-ver mono">v0.22.0</span> <span class="tier-badge is-ok">Latest</span></h2>
+              <time class="release-date mono" datetime="2027-01-01">2027-01-01</time>
+            </div>
+            <p>
+              Immutable and atomic Linux distribution support, constant-time Q15 matching with SO(512) cross-spectral rescue, deny-only 3D-mesh NIR photometry, unified TUI diagnostics, and deep camera, TPM, keyring, and greeter hardening.
+            </p>
+            <ul>
+              <li><strong>Immutable &amp; atomic Linux support:</strong> Adds <code class="inline-code">ImmutableKind</code> host detection, <code class="inline-code">docs/user/IMMUTABLE.md</code>, <code class="inline-code">packaging/bootc/Containerfile.example</code>, SELinux-labeled <code class="inline-code">packaging/sysext/build-sysext.sh</code>, optional <code class="inline-code">irlume-bitwarden-polkit</code> Fedora subpackage, OSTree <code class="inline-code">/home</code> -&gt; <code class="inline-code">/var/home</code> wallet support, and immutable routing in <code class="inline-code">scripts/install.sh</code> across Fedora Atomic, Universal Blue, NixOS, openSUSE Atomic, SteamOS, and Vanilla OS.</li>
+              <li><strong>Constant-time Q15 matching, SO(512) rescue &amp; 3D-mesh NIR PAD:</strong> Activates Q15/Q30 constant-time face matching and isometric <code class="inline-code">SO(512)</code> IR-to-RGB calibration (<code class="inline-code">ir_calibs_v2</code>), deny-only near-field 3D-mesh NIR photometry (ADR-0050), algebraic 3-of-5 RGB ViT early-spoof short-circuiting (ADR-0051), and bounded <code class="inline-code">SoftLighting</code> coaching (#1672).</li>
+              <li><strong>Unified <code class="inline-code">irlume tui</code>, diagnostics &amp; KCM parity:</strong> Unifies TUI overlay rendering and input dispatch, refines views, contrast, and target safety, expands <code class="inline-code">doctor</code>/<code class="inline-code">trace</code>/<code class="inline-code">support-report</code>/<code class="inline-code">logs debug</code> diagnostics, and hardens KDE Plasma 6 KCM status and escaping.</li>
+              <li><strong>TPM, keyring, camera &amp; greeter hardening:</strong> Lands two rounds of audit fixes covering TPM 2.0 handles/policy/endorsements, GNOME Keyring and KWallet session delivery, V4L2/UVC/emitter locking and camera-seat enforcement, LightDM/GDM/<code class="inline-code">plasmalogin</code>/<code class="inline-code">greetd</code>/<code class="inline-code">ly</code> PAM wiring, NixOS dynamic <code class="inline-code">slotBefore</code> collision checks, and parallelized hosted CI/coverage workflows.</li>
+            </ul>
+            <p class="release-links">
+              <a class="inline-link" href="https://github.com/archledger/irlume/releases/tag/v0.22.0" target="_blank" rel="noopener noreferrer">v0.22.0 assets &amp; checksums on GitHub &rarr;</a>
+            </p>
+          </article>
+
+          <article id="v0.21.0" class="release-entry">
+            <div class="release-head">
+              <h2><span class="release-ver mono">v0.21.0</span></h2>
               <time class="release-date mono" datetime="2026-12-27">2026-12-27</time>
             </div>
             <p>
@@ -270,6 +289,7 @@
         <aside class="toc-rail" aria-label="Releases">
           <div class="toc-title">Tagged releases</div>
           <ul class="toc-list">
+            <li><a href="#v0.22.0">v0.22.0 (2027-01-01)</a></li>
             <li><a href="#v0.21.0">v0.21.0 (2026-12-27)</a></li>
             <li><a href="#v0.20.0">v0.20.0 (2026-12-24)</a></li>
             <li><a href="#v0.19.1">v0.19.1 (2026-12-23)</a></li>

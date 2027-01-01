@@ -28,6 +28,14 @@ Options:
   --sysext-level LEVEL    Target host SYSEXT_LEVEL (only when --os-id != _any).
   --version VER           Extension IMAGE_VERSION metadata (optional, e.g. 0.22.0).
   --format squashfs|erofs Image filesystem format (default: squashfs).
+  --selinux-file-contexts PATH
+                          SELinux file_contexts file for erofs labeling
+                          (requires --format erofs; required for
+                          SELinux-enforcing --os-id targets unless
+                          --allow-unlabeled-selinux is passed).
+  --allow-unlabeled-selinux
+                          Allow building an unlabeled image for a known
+                          SELinux-enforcing --os-id (non-enforcing hosts only).
   --dir-only              Write validated extension tree directory instead of .raw.
   --strip-host-state      Exclude top-level etc/ and var/ instead of failing closed.
   --checksum-file PATH    Path for SHA256SUMS output (default: <output-dir>/SHA256SUMS).
@@ -65,6 +73,15 @@ valid_version_token() {
   case "$1" in
     ''|*[!A-Za-z0-9._+-]*) return 1 ;;
     *) return 0 ;;
+  esac
+}
+
+# Known SELinux-enforcing os-release IDs where merging an unlabeled sysext
+# turns /usr/bin and /usr/lib64 into unlabeled_t and breaks sudo/confined units.
+is_selinux_enforcing_os_id() {
+  case "$1" in
+    fedora|fedora-coreos|rhel|centos|almalinux|rocky|bazzite|bluefin|aurora) return 0 ;;
+    *) return 1 ;;
   esac
 }
 
@@ -159,6 +176,9 @@ main() {
   sysext_level=""
   ext_version=""
   format="squashfs"
+  selinux_file_contexts=""
+  selinux_file_contexts_set=0
+  allow_unlabeled_selinux=0
   dir_only=0
   strip_host_state=0
   checksum_file=""
@@ -204,6 +224,16 @@ main() {
         [ $# -ge 2 ] || usage_die "--format requires an argument."
         format="$2"
         shift 2
+        ;;
+      --selinux-file-contexts)
+        [ $# -ge 2 ] || usage_die "--selinux-file-contexts requires an argument."
+        selinux_file_contexts="$2"
+        selinux_file_contexts_set=1
+        shift 2
+        ;;
+      --allow-unlabeled-selinux)
+        allow_unlabeled_selinux=1
+        shift
         ;;
       --dir-only)
         dir_only=1
@@ -251,6 +281,45 @@ main() {
     squashfs|erofs) ;;
     *) usage_die "unsupported --format '${format}' (expected squashfs or erofs)." ;;
   esac
+
+  if [ "$selinux_file_contexts_set" -eq 1 ]; then
+    if [ "$dir_only" -eq 1 ]; then
+      usage_die "--selinux-file-contexts cannot be combined with --dir-only (use --format erofs --selinux-file-contexts <PATH> to label an image)."
+    fi
+    if [ "$format" != "erofs" ]; then
+      usage_die "--selinux-file-contexts cannot be used with --format ${format} (mksquashfs -no-xattrs strips xattrs; use --format erofs --selinux-file-contexts <PATH> for SELinux-enforcing hosts)."
+    fi
+    fc_nl='
+'
+    case "$selinux_file_contexts" in
+      ''|*"$fc_nl"*)
+        usage_die "--selinux-file-contexts '${selinux_file_contexts}' must be an existing readable regular file."
+        ;;
+    esac
+    [ -f "$selinux_file_contexts" ] && [ -r "$selinux_file_contexts" ] \
+      || usage_die "--selinux-file-contexts '${selinux_file_contexts}' must be an existing readable regular file."
+    fc_dir="$(dirname -- "$selinux_file_contexts")"
+    fc_base="$(basename -- "$selinux_file_contexts")"
+    case "$fc_base" in
+      ''|.|..) usage_die "invalid --selinux-file-contexts filename '${fc_base}'." ;;
+    esac
+    fc_dir="$(cd -- "$fc_dir" && pwd -P)" \
+      || usage_die "could not resolve parent directory for --selinux-file-contexts '${selinux_file_contexts}'."
+    selinux_file_contexts="${fc_dir}/${fc_base}"
+    [ -f "$selinux_file_contexts" ] && [ -r "$selinux_file_contexts" ] \
+      || usage_die "--selinux-file-contexts '${selinux_file_contexts}' must be an existing readable regular file."
+  fi
+
+  if is_selinux_enforcing_os_id "$os_id" && [ -z "$selinux_file_contexts" ] && [ "$allow_unlabeled_selinux" -ne 1 ]; then
+    if [ "$dir_only" -eq 1 ]; then
+      usage_die "refusing to build an unlabeled sysext directory for SELinux-enforcing target --os-id '${os_id}': merging an unlabeled directory turns /usr/bin and /usr/lib64 into unlabeled_t and breaks sudo and confined services. Use --format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts for a labeled image (or pass --allow-unlabeled-selinux if you will label the directory on the target host or are on a non-enforcing system)."
+    else
+      usage_die "refusing to build an unlabeled sysext image for SELinux-enforcing target --os-id '${os_id}': merging an unlabeled image turns /usr/bin and /usr/lib64 into unlabeled_t and breaks sudo and confined services. Use --format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts (or pass --allow-unlabeled-selinux for non-enforcing systems)."
+    fi
+  fi
+  if [ "$os_id" = "_any" ] && [ -z "$selinux_file_contexts" ]; then
+    warn "building an unlabeled sysext image (--os-id _any without --selinux-file-contexts); do not merge unlabeled images on SELinux-enforcing hosts (use --format erofs --selinux-file-contexts <PATH>)."
+  fi
 
   epoch="${SOURCE_DATE_EPOCH:-0}"
   case "$epoch" in
@@ -482,8 +551,15 @@ main() {
     erofs)
       command -v mkfs.erofs >/dev/null 2>&1 \
         || die "mkfs.erofs is required for --format erofs (install erofs-utils, or use --dir-only)."
-      env -u SOURCE_DATE_EPOCH mkfs.erofs -T "$epoch" --all-time --force-uid=0 --force-gid=0 \
-        -U 00000000-0000-0000-0000-000000000000 "$tmp_img" "$build_root" >/dev/null
+      if [ -n "$selinux_file_contexts" ]; then
+        env -u SOURCE_DATE_EPOCH mkfs.erofs -T "$epoch" --all-time --force-uid=0 --force-gid=0 \
+          -U 00000000-0000-0000-0000-000000000000 \
+          --file-contexts="$selinux_file_contexts" \
+          "$tmp_img" "$build_root" >/dev/null
+      else
+        env -u SOURCE_DATE_EPOCH mkfs.erofs -T "$epoch" --all-time --force-uid=0 --force-gid=0 \
+          -U 00000000-0000-0000-0000-000000000000 "$tmp_img" "$build_root" >/dev/null
+      fi
       ;;
   esac
 

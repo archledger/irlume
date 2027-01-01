@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add the immutable and atomic Linux user guide (`docs/user/IMMUTABLE.md`)
+  covering Fedora Atomic Desktops, Universal Blue and custom `bootc` OCI
+  images, NixOS, openSUSE Atomic (`transactional-update` and `/usr/etc/pam.d`
+  overrides), SteamOS, Vanilla OS (`abroot`), and generic read-only `/usr`
+  (`systemd-sysext`, including `--sysext-level` and non-`_any` version rules),
+  with cross-links across `PLATFORMS.md`, `SETUP.md`, `DISABLE.md`,
+  `APP-INTEGRATION.md`, `PACKAGING.md`, `docs/README.md`, `README.md`,
+  `packaging/bootc/README.md`, and `scripts/install.sh`.
+
 - Add bounded low-light / soft-frame coaching (`AttemptSituation::SoftLighting`
   -> `"soft lighting"` on failed RGB+IR and RGB-only frames with
   `rgb_sharpness < 50.0` after operational, framing, `IR source`,
@@ -158,6 +167,18 @@ All notable changes to irlume are documented here. This project adheres to
   ADR-0004 amendment 2026-12-27).
 
 ### Fixed
+
+- Fix `packaging/sysext/build-sysext.sh` SELinux labeling for SELinux-enforcing
+  hosts (such as Fedora CoreOS and Fedora Atomic), where merging an unlabeled
+  `mksquashfs -no-xattrs` sysext turned `/usr/bin` and `/usr/lib64` into
+  `unlabeled_t` and broke `sudo` and confined services: add
+  `--selinux-file-contexts PATH` (forwarding `--file-contexts=<PATH>` to
+  `mkfs.erofs`, rejecting `--format squashfs`, `--dir-only`, and non-regular
+  or unreadable paths), fail closed on known SELinux-enforcing `--os-id`
+  targets unless `--selinux-file-contexts` or explicit
+  `--allow-unlabeled-selinux` is passed, warn when building unlabeled
+  `--os-id _any` images, and add unit coverage in
+  `packaging/sysext/test-build-sysext.py`.
 
 - Harden TUI target safety, pointer/modal physics, Linux console contrast, and
   CLI/TUI parity (`#1759`): scope Cameras context-menu Tune/Qualification

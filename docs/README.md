@@ -27,6 +27,7 @@ Use this index to find quickstart steps, task guides, troubleshooting, technical
 | [Application prompts](user/APP-INTEGRATION.md) | Set up Bitwarden and other polkit prompts |
 | [Desktop authentication](user/DESKTOP-AUTH.md) | What login, unlock, and privileged prompts do on each desktop |
 | [Disable or uninstall](user/DISABLE.md) | Turn off face authentication on selected surfaces or remove irlume |
+| [Immutable and atomic Linux](user/IMMUTABLE.md) | Fedora Atomic, Universal Blue, `bootc`, NixOS, openSUSE Atomic, SteamOS, Vanilla OS, and `systemd-sysext` |
 | [NixOS](user/NIXOS.md) | Configure the NixOS module |
 | [KDE System Settings](user/KCM.md) | Install and use the Plasma 6 settings module |
 | [FAQ](user/FAQ.md) | Answers to common questions |

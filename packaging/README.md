@@ -79,10 +79,13 @@ These checks do not launch the TUI or prove desktop-session compatibility.
   (see `bootc/README.md`) shows how to bake `irlume` (and optional
   `irlume-kcm` / `irlume-bitwarden-polkit`) into a custom Fedora Atomic or
   Universal Blue OCI image with `bootc container lint` cleanup.
-  `sysext/build-sysext.sh` (unit-tested only; experimental) builds a
-  reproducible `systemd-sysext` extension image or staging directory with
-  `extension-release.<NAME>` metadata while rejecting `/etc` and `/var`
-  leakage.
+  `sysext/build-sysext.sh` (experimental; see `../docs/user/IMMUTABLE.md`)
+  builds a reproducible `systemd-sysext` extension image or staging directory
+  with `extension-release.<NAME>` metadata while rejecting `/etc` and `/var`
+  leakage. Use `--format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts`
+  for SELinux-enforcing hosts (unlabeled `squashfs` images are for non-SELinux
+  hosts only; known SELinux-enforcing `--os-id` targets fail closed without
+  `--selinux-file-contexts` unless `--allow-unlabeled-selinux` is passed).
 - **Arch**: primary channel is the **AUR**
   ([aur.archlinux.org/packages/irlume](https://aur.archlinux.org/packages/irlume),
   builds the signed release tag); `arch/PKGBUILD` here is its source of truth

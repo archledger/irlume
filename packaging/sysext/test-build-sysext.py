@@ -88,6 +88,26 @@ class BuildSysextTests(unittest.TestCase):
         stub.chmod(0o755)
         return stub
 
+    def make_stub_mkfs_erofs(self, fake_bin: Path, expected_meta_name: str) -> Path:
+        stub = fake_bin / "mkfs.erofs"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "if [ -n \"${SOURCE_DATE_EPOCH+x}\" ]; then\n"
+            "  printf 'ERROR: SOURCE_DATE_EPOCH leaked into mkfs.erofs env (%s)\\n' \"$SOURCE_DATE_EPOCH\" >&2\n"
+            "  exit 91\n"
+            "fi\n"
+            "printf '%s\\n' \"$*\" > \"$TOOL_LOG\"\n"
+            "eval \"img=\\${$(($# - 1))}; src=\\${$#}\"\n"
+            "[ ! -e \"$src/etc\" ] && [ ! -e \"$src/var\" ]\n"
+            "[ ! -e \"$src/usr/lib/os-release\" ] && [ ! -e \"$src/usr/lib/initrd-release\" ]\n"
+            f"test -f \"$src/usr/lib/extension-release.d/{expected_meta_name}\"\n"
+            "printf 'stub-erofs-image\\n' > \"$img\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return stub
+
     def test_script_is_executable(self):
         mode = stat.S_IMODE(BUILDER.stat().st_mode)
         self.assertEqual(mode & 0o111, 0o111, f"{BUILDER} must be executable (mode {oct(mode)})")
@@ -284,7 +304,7 @@ class BuildSysextTests(unittest.TestCase):
             self.assertIn("requires --os-version-id or --sysext-level", res3.stderr)
             self.assertFalse(out3.exists())
 
-            # 4. --os-id fedora --os-version-id 44 succeeds
+            # 4. --os-id fedora --os-version-id 44 --dir-only --allow-unlabeled-selinux succeeds
             out4 = base / "out/irlume-fedora"
             res4 = self.run_builder([
                 "--staging-dir", str(staging),
@@ -292,6 +312,7 @@ class BuildSysextTests(unittest.TestCase):
                 "--os-id", "fedora",
                 "--os-version-id", "44",
                 "--dir-only",
+                "--allow-unlabeled-selinux",
             ])
             self.assertEqual(res4.returncode, 0, res4.stderr)
             kv4 = parse_kv(
@@ -559,23 +580,7 @@ class BuildSysextTests(unittest.TestCase):
                     if fmt == "squashfs":
                         self.make_stub_mksquashfs(fake_bin, "extension-release.irlume")
                     else:
-                        stub = fake_bin / tool_name
-                        stub.write_text(
-                            "#!/bin/sh\n"
-                            "set -eu\n"
-                            "if [ -n \"${SOURCE_DATE_EPOCH+x}\" ]; then\n"
-                            "  printf 'ERROR: SOURCE_DATE_EPOCH leaked into mkfs.erofs env (%s)\\n' \"$SOURCE_DATE_EPOCH\" >&2\n"
-                            "  exit 91\n"
-                            "fi\n"
-                            "printf '%s\\n' \"$*\" > \"$TOOL_LOG\"\n"
-                            "eval \"img=\\${$(($# - 1))}; src=\\${$#}\"\n"
-                            "[ ! -e \"$src/etc\" ] && [ ! -e \"$src/var\" ]\n"
-                            "[ ! -e \"$src/usr/lib/os-release\" ] && [ ! -e \"$src/usr/lib/initrd-release\" ]\n"
-                            "test -f \"$src/usr/lib/extension-release.d/extension-release.irlume\"\n"
-                            "printf 'stub-erofs-image\\n' > \"$img\"\n",
-                            encoding="utf-8",
-                        )
-                        stub.chmod(0o755)
+                        self.make_stub_mkfs_erofs(fake_bin, "extension-release.irlume")
                     out_img = base / "dist/irlume.raw"
                     res = self.run_builder(
                         [
@@ -592,6 +597,7 @@ class BuildSysextTests(unittest.TestCase):
                         },
                     )
                     self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("do not merge unlabeled images on SELinux-enforcing hosts", res.stderr)
                     self.assertTrue(out_img.is_file())
                     self.assertEqual(stat.S_IMODE(out_img.stat().st_mode), 0o644)
                     sums_path = out_img.parent / "SHA256SUMS"
@@ -618,6 +624,163 @@ class BuildSysextTests(unittest.TestCase):
                         self.assertIn("-T 1700000000", logged)
                         self.assertIn("--force-uid=0", logged)
                         self.assertIn("--force-gid=0", logged)
+                        self.assertNotIn("--file-contexts=", logged)
+
+    def test_selinux_file_contexts_enforcement_and_erofs_forwarding(self):
+        with tempfile.TemporaryDirectory(prefix="irlume-sysext-selinux-") as tmp:
+            base = Path(tmp)
+            staging = make_staging(base)
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            tool_log = base / "tool.log"
+            self.make_stub_mksquashfs(fake_bin, "extension-release.irlume")
+            self.make_stub_mkfs_erofs(fake_bin, "extension-release.irlume")
+            fc = base / "file_contexts"
+            fc.write_text("/usr(/.*)? system_u:object_r:usr_t:s0\n", encoding="utf-8")
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "SOURCE_DATE_EPOCH": "1700000000",
+                "TOOL_LOG": str(tool_log),
+            }
+
+            # 1. Known SELinux-enforcing --os-id image build fails closed without --selinux-file-contexts
+            for os_id, fmt in (("fedora", "squashfs"), ("fedora", "erofs"), ("fedora-coreos", "erofs"), ("bazzite", "squashfs")):
+                with self.subTest(case="fail-closed", os_id=os_id, fmt=fmt):
+                    out_img = base / f"blocked-{os_id}-{fmt}/irlume.raw"
+                    res = self.run_builder(
+                        [
+                            "--staging-dir", str(staging),
+                            "--output", str(out_img),
+                            "--os-id", os_id,
+                            "--os-version-id", "44",
+                            "--format", fmt,
+                        ],
+                        env=env,
+                    )
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn("unlabeled_t", res.stderr)
+                    self.assertIn("--selinux-file-contexts", res.stderr)
+                    self.assertIn("--allow-unlabeled-selinux", res.stderr)
+                    self.assertFalse(out_img.exists())
+                    self.assertFalse(out_img.parent.exists())
+                    self.assertFalse(tool_log.exists())
+
+            # 2. --os-id fedora --os-version-id 44 --format erofs --selinux-file-contexts succeeds and forwards flag
+            out_labeled = base / "labeled/irlume.raw"
+            res_ok = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_labeled),
+                    "--os-id", "fedora",
+                    "--os-version-id", "44",
+                    "--format", "erofs",
+                    "--selinux-file-contexts", str(fc),
+                ],
+                env=env,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertTrue(out_labeled.is_file())
+            self.assertTrue((out_labeled.parent / "SHA256SUMS").is_file())
+            self.assertNotIn("do not merge unlabeled images", res_ok.stderr)
+            logged = tool_log.read_text(encoding="utf-8")
+            self.assertIn(f"--file-contexts={fc.resolve()}", logged)
+
+            # 3. --os-id fedora --os-version-id 44 --dir-only fails closed without --allow-unlabeled-selinux,
+            #    and succeeds when --allow-unlabeled-selinux is explicitly provided.
+            out_dir = base / "dir-only/irlume"
+            res_dir_refused = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_dir),
+                    "--os-id", "fedora",
+                    "--os-version-id", "44",
+                    "--dir-only",
+                ],
+                env=env,
+            )
+            self.assertEqual(res_dir_refused.returncode, 2, res_dir_refused.stderr)
+            self.assertIn("refusing to build an unlabeled sysext directory", res_dir_refused.stderr)
+            self.assertIn("--allow-unlabeled-selinux", res_dir_refused.stderr)
+            self.assertFalse(out_dir.exists())
+
+            res_dir_ok = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_dir),
+                    "--os-id", "fedora",
+                    "--os-version-id", "44",
+                    "--dir-only",
+                    "--allow-unlabeled-selinux",
+                ],
+                env=env,
+            )
+            self.assertEqual(res_dir_ok.returncode, 0, res_dir_ok.stderr)
+            self.assertTrue((out_dir / "usr/lib/extension-release.d/extension-release.irlume").is_file())
+
+            # 4. --selinux-file-contexts rejected with --format squashfs, --dir-only, missing, directory, or FIFO
+            fc_dir = base / "fc-dir"
+            fc_dir.mkdir()
+            fc_fifo = base / "fc-fifo"
+            os.mkfifo(fc_fifo)
+            bad_fc_cases = (
+                ("squashfs", ["--format", "squashfs", "--selinux-file-contexts", str(fc)], "mksquashfs -no-xattrs"),
+                ("dir-only", ["--dir-only", "--format", "erofs", "--selinux-file-contexts", str(fc)], "cannot be combined with --dir-only"),
+                ("missing", ["--format", "erofs", "--selinux-file-contexts", str(base / "no-such-fc")], "must be an existing readable regular file"),
+                ("directory", ["--format", "erofs", "--selinux-file-contexts", str(fc_dir)], "must be an existing readable regular file"),
+                ("fifo", ["--format", "erofs", "--selinux-file-contexts", str(fc_fifo)], "must be an existing readable regular file"),
+                ("empty", ["--format", "erofs", "--selinux-file-contexts", ""], "must be an existing readable regular file"),
+            )
+            for label, extra_args, needle in bad_fc_cases:
+                with self.subTest(case="bad-fc", label=label):
+                    out_bad = base / f"bad-{label}/irlume.raw"
+                    if label == "dir-only":
+                        out_bad = base / f"bad-{label}/irlume"
+                    res_bad = self.run_builder(
+                        ["--staging-dir", str(staging), "--output", str(out_bad), *extra_args],
+                        env=env,
+                    )
+                    self.assertEqual(res_bad.returncode, 2, res_bad.stderr)
+                    self.assertIn(needle, res_bad.stderr)
+                    self.assertFalse(out_bad.exists())
+
+            # 5. Explicit --allow-unlabeled-selinux permits unlabeled build on --os-id fedora
+            tool_log.unlink()
+            out_opt_in = base / "opt-in/irlume.raw"
+            res_opt = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_opt_in),
+                    "--os-id", "fedora",
+                    "--os-version-id", "44",
+                    "--allow-unlabeled-selinux",
+                ],
+                env=env,
+            )
+            self.assertEqual(res_opt.returncode, 0, res_opt.stderr)
+            self.assertTrue(out_opt_in.is_file())
+
+            # 6. --os-id _any without --selinux-file-contexts warns; with --format erofs --selinux-file-contexts does not warn
+            out_any_unlabeled = base / "any-unlabeled/irlume.raw"
+            res_any_warn = self.run_builder(
+                ["--staging-dir", str(staging), "--output", str(out_any_unlabeled)],
+                env=env,
+            )
+            self.assertEqual(res_any_warn.returncode, 0, res_any_warn.stderr)
+            self.assertIn("do not merge unlabeled images on SELinux-enforcing hosts", res_any_warn.stderr)
+
+            out_any_labeled = base / "any-labeled/irlume.raw"
+            res_any_ok = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_any_labeled),
+                    "--format", "erofs",
+                    "--selinux-file-contexts", str(fc),
+                ],
+                env=env,
+            )
+            self.assertEqual(res_any_ok.returncode, 0, res_any_ok.stderr)
+            self.assertNotIn("do not merge unlabeled images", res_any_ok.stderr)
+            self.assertIn(f"--file-contexts={fc.resolve()}", tool_log.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("mksquashfs"), "mksquashfs not installed on host")
     def test_real_mksquashfs_reproducible_build_and_checksums(self):

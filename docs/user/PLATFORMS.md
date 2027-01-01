@@ -37,11 +37,15 @@ All packaged lanes are `x86_64` only today (the arm64 blocker is ONNX Runtime + 
 
 | Distro | Package lane | Notes |
 |---|---|---|
-| Fedora (current stable + Rawhide) | Copr `archledger/irlume` (`dnf copr enable` + `dnf install irlume`) | SELinux policy ships as `irlume-selinux`. |
+| Fedora (current stable + Rawhide) | Copr `archledger/irlume` (`dnf copr enable` + `dnf install irlume`) | SELinux policy ships as `irlume-selinux`; optional `irlume-kcm` and `irlume-bitwarden-polkit`. |
+| Fedora Atomic Desktops (Silverblue, Kinoite, Sway/Budgie/COSMIC Atomic) | Copr `archledger/irlume` via `scripts/install.sh` or `rpm-ostree install --idempotent irlume` | Layered RPM + reboot; optional `irlume-kcm` and `irlume-bitwarden-polkit` ([IMMUTABLE.md](IMMUTABLE.md)). |
+| Universal Blue (Bazzite, Bluefin, Aurora) and Fedora `bootc` | `rpm-ostree` layering or custom OCI image ([Containerfile.example](../../packaging/bootc/Containerfile.example)) | Distinguishes layered vs image-baked (`bootc OCI image`) updates and removal ([IMMUTABLE.md](IMMUTABLE.md)). |
 | Ubuntu (current LTS: 26.04) | PPA `ppa:archledger/irlume` | Current LTS only. |
 | Debian 12+, Ubuntu 22.04/24.04, Mint, Pop!_OS, Zorin, elementary | Universal `.deb` from [Releases](https://github.com/archledger/irlume/releases) | Requires glibc 2.35+. |
 | Arch | AUR [`irlume`](https://aur.archlinux.org/packages/irlume) | Builds from the signed release tag; weights come from `models-v2`. |
-| NixOS | `nixosModules.irlume` flake module | Declarative daemon and PAM wiring (`login enable`/`disable` refuse); login-password keyring unlock only ([NIXOS.md](NIXOS.md)). |
+| NixOS | `nixosModules.irlume` flake module | Declarative daemon and PAM wiring (`login enable`/`disable` and `uninstall` refuse; `install.sh` prints the flake snippet); login-password keyring unlock only ([NIXOS.md](NIXOS.md), [IMMUTABLE.md](IMMUTABLE.md)). |
+| openSUSE Atomic (MicroOS, Aeon, Kalpa) | No hosted openSUSE package yet | Hermetic `/usr/etc/pam.d` PAM materialization and `transactional-update` CLI lifecycle supported; build/install via `transactional-update` or experimental `systemd-sysext` ([IMMUTABLE.md](IMMUTABLE.md)). |
+| SteamOS, Vanilla OS (`abroot`), generic read-only `/usr` | Experimental `systemd-sysext` ([build-sysext.sh](../../packaging/sysext/build-sysext.sh)) | `scripts/install.sh` refuses mutable package managers to protect A/B and read-only `/usr` hosts ([IMMUTABLE.md](IMMUTABLE.md)). |
 | Other Linux | From source | Rust 1.88+ and ONNX Runtime 1.24+ ([DEVELOPMENT.md](../architecture/DEVELOPMENT.md)). |
 
 If an older `install.sh` run left the Ubuntu PPA configured on an unsupported Ubuntu release (such as 22.04), `apt update` fails with `does not have a Release file`. Remove it with `sudo add-apt-repository --remove ppa:archledger/irlume` (`irlume update` flags this and `irlume uninstall` cleans it up).
@@ -56,7 +60,7 @@ Nightly packages track `main` so you can test fixes before the next release ([AD
 | Arch | `yay -S irlume-git` (optional `irlume-kcm-git`) | `yay -Syu --devel` or `paru -Syu --devel` | `yay -S irlume` (include `irlume-kcm` if installed) |
 | Ubuntu 26.04 | `sudo add-apt-repository ppa:archledger/irlume-nightly && sudo apt install irlume` | `sudo apt update && sudo apt install --only-upgrade irlume` (at most daily) | `sudo add-apt-repository --remove ppa:archledger/irlume-nightly && sudo add-apt-repository ppa:archledger/irlume && sudo apt install --allow-downgrades irlume/resolute` (include `irlume-kcm/resolute` if installed) |
 
-Enable only the nightly lane if you want nightly updates. Nightly versions sort after the latest tag and before the next release (`0.15.0.r139.g3c162b83` on AUR, `0.15.0+git139.g3c162b83-0ppa1~resolute1` on PPA). `irlume doctor` (`install-origin`) and `irlume update` detect and follow the active nightly lane automatically.
+Enable only the nightly lane if you want nightly updates. Nightly versions sort after the latest tag and before the next release (`0.15.0.r139.g3c162b83` on AUR, `0.15.0+git139.g3c162b83-0ppa1~resolute1` on PPA). `irlume doctor` (`install-origin`) and `irlume update` detect and follow the active nightly lane automatically, including Fedora Atomic and Universal Blue hosts layered from `archledger/irlume-nightly` via `rpm-ostree` ([IMMUTABLE.md](IMMUTABLE.md#fedora-atomic-desktops)).
 
 ## Release upgrade validation
 
@@ -112,8 +116,9 @@ Measured August 6–7, 2026 (USB2 `#187` session and USB3 dark room):
 
 ## Limited qualification and untested configurations
 
-- **openSUSE (Tumbleweed/Leap):** No package yet; from-source build is unconfirmed.
-- **Fedora Silverblue 44:** [August 25 VM validation](../research/2026-08-25-item5-cosmic-silverblue.md) covered layered install, SELinux enforcing, `/etc/pam.d` wiring, password fallback, disable, and removal (no live face grants). Kinoite and current-release Atomic upgrades remain unqualified.
+- **openSUSE (Tumbleweed/Leap and Atomic MicroOS/Aeon/Kalpa):** No hosted openSUSE package yet; from-source builds and live openSUSE Atomic VM/hardware qualification are unconfirmed. Hermetic `/usr/etc/pam.d` override handling and `transactional-update` CLI lifecycle commands are unit-tested ([IMMUTABLE.md](IMMUTABLE.md)).
+- **Fedora Atomic Desktops, Universal Blue, and `bootc`:** [August 25, 2026 Silverblue 44 VM validation](../research/2026-08-25-item5-cosmic-silverblue.md) covered layered install, SELinux enforcing, `/etc/pam.d` wiring, password fallback, disable, and removal (no live face grants). Kinoite, Universal Blue (Bazzite, Bluefin, Aurora), custom `bootc` images, current-release Atomic upgrades and uninstall, and live bare-metal face grants on Atomic desktops remain unqualified ([IMMUTABLE.md](IMMUTABLE.md)).
+- **SteamOS, Vanilla OS (`abroot`), and generic read-only `/usr` (`systemd-sysext`):** Immutable installer guards and `packaging/sysext/build-sysext.sh` layout checks are unit-tested only; live deployments on SteamOS, Vanilla OS, and other read-only `/usr` distros are experimental and unqualified ([IMMUTABLE.md](IMMUTABLE.md)).
 - **Ubuntu derivatives:** Pop!_OS 24.04 COSMIC `.deb` install and Cinnamon/Mint prompt wiring have separate records (not an all-derivative qualification); Zorin and elementary remain unconfirmed.
 - **Arch derivatives:** Manjaro and EndeavourOS via AUR are community-tested only.
 - **NixOS:** Login-password keyring unlock only; VM greeter matrix from initial module landing has not been re-run against current nixpkgs, and physical-hardware face login is unreported ([NIXOS.md](NIXOS.md)).

@@ -545,6 +545,7 @@ mod cumulative {
             reply.response = crate::Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(b"synthetic early reply".to_vec()),
                 kind: irlume_common::KeyringSecretKind::LoginPassword,
+                uid: None,
             };
         }
         reply
@@ -1536,4 +1537,81 @@ fn authentication_budget_expired_before_commit_preserves_retry_history() {
     );
     assert!(result.is_err(), "expired success must not commit");
     assert_eq!(fixture.saved().strikes, 1);
+}
+
+#[test]
+fn release_reservation_undoes_only_pending_reservation_and_preserves_history() {
+    let f = Fixture::new();
+    let store = || Store {
+        parent: f.store.parent.clone(),
+        owner: f.store.owner,
+    };
+
+    // 1. Clean start: reserving then releasing returns count to 0 with
+    //    `pending = false` and leaves no abandoned strike for the next call.
+    let first = FaceAttempt::begin(store(), account_one(), POLICY, now, write_atomic_reporting)
+        .unwrap()
+        .expect("clean account reserves");
+    let during = f.saved();
+    assert_eq!(during.budget.as_ref().unwrap().unsuccessful_requests, 1);
+    assert!(during.budget.as_ref().unwrap().pending);
+    first.release_reservation().unwrap();
+    let after_clean = f.saved();
+    assert_eq!(
+        after_clean.budget.as_ref().unwrap().unsuccessful_requests,
+        0
+    );
+    assert!(!after_clean.budget.as_ref().unwrap().pending);
+    assert_eq!(after_clean.strikes, 0);
+    assert!(after_clean.cooldown.is_none());
+
+    // 2. Prior history: two real failures (2 strikes, 2 unsuccessful requests)
+    //    plus one NoFace (still 2 strikes, 3 unsuccessful requests) must all
+    //    survive intact when a later reservation is released.
+    for kind in [Kind::Spoof, Kind::BelowThreshold, Kind::NoFace] {
+        let attempt =
+            FaceAttempt::begin(store(), account_one(), POLICY, now, write_atomic_reporting)
+                .unwrap()
+                .expect("under limit");
+        attempt.denied(&outcome(kind)).unwrap();
+    }
+    let before_release = f.saved();
+    assert_eq!(
+        before_release
+            .budget
+            .as_ref()
+            .unwrap()
+            .unsuccessful_requests,
+        3
+    );
+    assert!(!before_release.budget.as_ref().unwrap().pending);
+    assert_eq!(before_release.strikes, 2);
+    assert!(before_release.cooldown.is_none());
+
+    // Reserve and release repeatedly past POLICY.limit to verify no counts,
+    // strikes, or cooldown accumulate.
+    for _ in 0..6 {
+        let attempt =
+            FaceAttempt::begin(store(), account_one(), POLICY, now, write_atomic_reporting)
+                .unwrap()
+                .expect("releasing reservation keeps account under limit");
+        assert_eq!(f.saved().budget.as_ref().unwrap().unsuccessful_requests, 4);
+        assert!(f.saved().budget.as_ref().unwrap().pending);
+        attempt.release_reservation().unwrap();
+        let after = f.saved();
+        assert_eq!(after.budget.as_ref().unwrap().unsuccessful_requests, 3);
+        assert!(!after.budget.as_ref().unwrap().pending);
+        assert_eq!(after.strikes, 2);
+        assert!(after.cooldown.is_none());
+    }
+
+    // 3. Tampered / non-pending record fails closed.
+    let attempt = FaceAttempt::begin(store(), account_one(), POLICY, now, write_atomic_reporting)
+        .unwrap()
+        .expect("still under limit");
+    let cleared = String::from_utf8(f.bytes())
+        .unwrap()
+        .replace("\"pending\":true", "\"pending\":false");
+    f.plant(cleared.as_bytes());
+    assert_eq!(attempt.release_reservation(), Err(UNAVAILABLE));
 }

@@ -155,6 +155,8 @@ mod credentials {
                             engine,
                             outcome,
                             &user,
+                            None,
+                            false,
                             window,
                             retry_attempt,
                             started,
@@ -287,7 +289,7 @@ mod credentials {
     }
 
     pub(super) fn assert_credential(response: &Response, expected: &irlume_common::SecretBytes) {
-        let Response::PasswordUnsealed { kind, secret } = response else {
+        let Response::PasswordUnsealed { kind, secret, .. } = response else {
             panic!("expected one actually unsealed credential response");
         };
         assert_eq!(*kind, irlume_common::KeyringSecretKind::LoginPassword);

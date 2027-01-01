@@ -343,10 +343,11 @@ fn can_preempt(active: ActiveWork, requester_uid: u32) -> bool {
     if requester_uid == 0 {
         return !matches!(active, ActiveWork::Idle);
     }
-    matches!(
-        active,
-        ActiveWork::Job { class, uid } if uid == requester_uid && class != Class::Auth
-    )
+    matches!(active, ActiveWork::Background)
+        || matches!(
+            active,
+            ActiveWork::Job { class, uid } if uid == requester_uid && class != Class::Auth
+        )
 }
 
 struct Inner<T> {
@@ -460,10 +461,11 @@ impl<T> Arbiter<T> {
                 if uid != 0 {
                     inner.auth_slots.push(uid);
                 }
-                // Only root may preempt another uid's or the daemon's active
-                // work; a non-root peer may only ask its own non-auth job to
-                // yield (e.g. a user's lock-screen auth yielding their own
-                // framing session).
+                // Any admitted authentication (including non-root lock screens)
+                // may preempt daemon background camera classification. Only
+                // root may preempt another uid's active work; a non-root peer
+                // may also ask its own non-auth job to yield (e.g. a user's
+                // lock-screen auth yielding their own framing session).
                 if can_preempt(inner.active, uid) {
                     self.cancel.request_stop();
                 }
@@ -1184,6 +1186,63 @@ mod tests {
         a.finish(third.class, third.uid);
         // Once uid 1000's Plain job finishes, its slot is free again.
         assert_eq!(a.submit(Class::Plain, 1000, "u1000-p3"), Ok(()));
+    }
+
+    #[test]
+    fn non_root_auth_preempts_background_work_while_non_auth_does_not() {
+        let a = arb();
+        a.submit_background(Box::new(|_| {})).unwrap();
+        let Some(Work::Background(task)) = a.take_work() else {
+            panic!("background work was not taken");
+        };
+        let token = a.cancel_token();
+        assert!(!token.stop_requested());
+
+        // Non-auth work (Camera, Plain) must NOT preempt running background work.
+        a.submit(Class::Camera, 1000, "preview").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "non-root Class::Camera must not preempt background classification"
+        );
+        a.submit(Class::Plain, 1000, "settings").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "non-root Class::Plain must not preempt background classification"
+        );
+        a.submit(Class::Camera, 0, "root-preview").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "root Class::Camera must not preempt background classification"
+        );
+
+        // Non-root Class::Auth (e.g. kde/hyprlock/swaylock) MUST preempt
+        // running daemon background work with a cooperative yield.
+        a.submit(Class::Auth, 1000, "screen-unlock").unwrap();
+        assert!(
+            token.stop_requested(),
+            "non-root Class::Auth must preempt daemon ActiveWork::Background"
+        );
+        assert!(
+            !token.cancel_requested(),
+            "preemption must use cooperative stop_requested, not cancel_requested"
+        );
+        task(&token);
+        a.finish(Class::Camera, 0);
+
+        // And the queued non-root Auth runs ahead of the queued Camera/Plain jobs.
+        let Some(Work::Job(next)) = a.take_work() else {
+            panic!("expected queued auth job next");
+        };
+        assert_eq!(next.payload, "screen-unlock");
+        assert_eq!(next.class, Class::Auth);
+        assert_eq!(next.uid, 1000);
+        // Non-root Class::Auth still cannot preempt another user's active Auth.
+        a.submit(Class::Auth, 1001, "other-user-auth").unwrap();
+        assert!(
+            !token.stop_requested(),
+            "non-root Class::Auth must not preempt another user's active Auth"
+        );
+        a.finish(next.class, next.uid);
     }
 
     #[test]

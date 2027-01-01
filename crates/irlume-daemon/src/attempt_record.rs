@@ -198,48 +198,7 @@ fn sessions_root() -> std::path::PathBuf {
 }
 
 fn local_graphical_session_in(sessions_root: &Path, uid: u32) -> Option<bool> {
-    scan_logind_dir(sessions_root, |facts| {
-        local_graphical_session_of(facts, uid)
-    })
-}
-
-/// Whether any file in one of logind's state directories (`sessions`,
-/// `seats`) satisfies `matches`. `None` when the directory, or a file in it,
-/// cannot be read and none matched; a match found anywhere is conclusive. A
-/// file that disappears while it is read belongs to a session or seat that
-/// just went away and does not count.
-fn scan_logind_dir(root: &Path, matches: impl Fn(&str) -> bool) -> Option<bool> {
-    let entries = std::fs::read_dir(root).ok()?;
-    let (mut found, mut unknown) = (false, false);
-    for entry in entries {
-        let Ok(entry) = entry else {
-            unknown = true;
-            continue;
-        };
-        // Regular files only: logind keeps a FIFO per session (`<id>.ref`)
-        // in the same directory, and reading one blocks.
-        match entry.file_type() {
-            Ok(kind) if kind.is_file() => {}
-            Ok(_) => continue,
-            Err(_) => {
-                unknown = true;
-                continue;
-            }
-        }
-        match std::fs::read_to_string(entry.path()) {
-            Ok(facts) => found |= matches(&facts),
-            // The session or seat ended while the directory was read.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => unknown = true,
-        }
-    }
-    if found {
-        Some(true)
-    } else if unknown {
-        None
-    } else {
-        Some(false)
-    }
+    irlume_common::platform::local_graphical_session_in(sessions_root, uid)
 }
 
 /// Whether `uid` holds the active session on a seat: logind's `ACTIVE_UID`
@@ -273,7 +232,7 @@ pub(crate) static SEATS_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> =
     std::sync::Mutex::new(None);
 
 fn holds_an_active_seat_in(seats_root: &Path, uid: u32) -> Option<bool> {
-    scan_logind_dir(seats_root, |facts| seat_is_held_by(facts, uid))
+    irlume_common::platform::scan_logind_dir(seats_root, |facts| seat_is_held_by(facts, uid))
 }
 
 /// Whether one logind seat file names `uid` as the seat's active user.
@@ -285,20 +244,9 @@ fn seat_is_held_by(facts: &str, uid: u32) -> bool {
         == Some(uid)
 }
 
-/// Whether one logind session file describes a live local graphical session
-/// of `uid` (see [`local_graphical_session`]).
+#[cfg(test)]
 fn local_graphical_session_of(facts: &str, uid: u32) -> bool {
-    let val = |key: &str| {
-        facts
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .map_or("", str::trim)
-    };
-    val("UID=").parse::<u32>().ok() == Some(uid)
-        && val("CLASS=") == "user"
-        && matches!(val("STATE="), "active" | "online")
-        && matches!(val("TYPE="), "x11" | "wayland" | "mir")
-        && val("REMOTE=") == "0"
+    irlume_common::platform::local_graphical_session_of(facts, uid)
 }
 
 pub(crate) fn unix_now() -> u64 {

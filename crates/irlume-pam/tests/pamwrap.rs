@@ -921,6 +921,7 @@ fn unsealed(pw: &str) -> Response {
     Response::PasswordUnsealed {
         kind: irlume_common::KeyringSecretKind::LoginPassword,
         secret: irlume_common::SecretBytes::new(pw.as_bytes().to_vec()),
+        uid: None,
     }
 }
 
@@ -1543,6 +1544,108 @@ fn pamwrap_elevation_from_a_remote_or_unknown_session_makes_no_request() {
             assert!(matches!(
                 &log.lock().unwrap()[before..],
                 [Request::Health, Request::Authenticate { .. }]
+            ));
+        }
+    }
+}
+
+/// A screen locker (`kde`, `swaylock`, `hyprlock`) running inside a remote
+/// graphical session (`REMOTE=1`, such as xrdp / TigerVNC / WayVNC / headless
+/// RDP where `PAM_RHOST` is unset, `SSH_*` is absent, and `PAM_XDISPLAY` is
+/// local-shaped like `:10`) or an unresolvable session must NOT contact the
+/// daemon, while local lockers in either `session-<id>.scope` or
+/// `user@<uid>.service` keep authenticating normally.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_screen_unlock_from_a_remote_or_unknown_session_makes_no_request() {
+    let Some(h) = Harness::try_new("screen-unlock-origin") else {
+        return;
+    };
+    let log = serve(&h.socket, |req| match req {
+        Request::Authenticate { .. } => grant(),
+        _ => Response::Error("unexpected request".into()),
+    });
+    let checker = h.token_checker("screen-unlock-origin", FIXED_TEST_TOKEN);
+    let services = ["kde", "swaylock", "hyprlock"];
+    for service in services {
+        h.write_service(
+            service,
+            &[
+                format!("auth required {}", h.set_items.display()),
+                h.auth_line("sufficient", ""),
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
+            ],
+        );
+    }
+    let password = format!("{FIXED_TEST_TOKEN}\n");
+    let scope = "0::/user.slice/user-1000.slice/session-8.scope\n";
+    let user_mgr =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/kscreenlocker.scope\n";
+    let local = "UID=1000\nREMOTE=0\nTYPE=wayland\n";
+    let remote = "UID=1000\nREMOTE=1\nTYPE=x11\n";
+    let display = "NAME=tester\nSTATE=active\nDISPLAY=8\n";
+
+    for (why, cgroup, session, user) in [
+        (
+            "a remote graphical session (xrdp/VNC)",
+            scope,
+            Some(remote),
+            None,
+        ),
+        ("a session logind does not know", scope, None, None),
+        (
+            "a locker under user manager with a remote display session",
+            user_mgr,
+            Some(remote),
+            Some(display),
+        ),
+        (
+            "no login session at all",
+            "0::/system.slice/headless.service\n",
+            Some(local),
+            Some(display),
+        ),
+    ] {
+        caller_session(&h.root, cgroup, session);
+        logind_user(&h.root, user);
+        for service in services {
+            let (ok, out) = h.run_with_env(
+                service,
+                &["authenticate"],
+                &password,
+                None,
+                &[("PAM_XDISPLAY", ":10")],
+            );
+            assert!(
+                ok,
+                "{service} from {why}: password fallback must still authenticate: {out}"
+            );
+        }
+        let reqs = log.lock().unwrap();
+        assert!(
+            reqs.is_empty(),
+            "{why} must keep screen-unlock requests from the daemon: {reqs:?}"
+        );
+    }
+
+    // Controls: local session-<id>.scope and local user@<uid>.service lockers
+    // reach the daemon and grant normally.
+    for (why, cgroup, user) in [
+        ("a local session", scope, None),
+        ("a local user-manager locker", user_mgr, Some(display)),
+    ] {
+        caller_session(&h.root, cgroup, Some(local));
+        logind_user(&h.root, user);
+        for service in services {
+            let before = log.lock().unwrap().len();
+            let (ok, out) = h.run(service, &["authenticate"], "", None);
+            assert!(ok, "{service} from {why}: local locker must grant: {out}");
+            assert!(matches!(
+                &log.lock().unwrap()[before..],
+                [Request::Authenticate { .. }]
             ));
         }
     }
@@ -2219,9 +2322,14 @@ fn pamwrap_unseal_face_login_releases_sealed_password() {
     let reqs = log.lock().unwrap();
     assert_eq!(reqs.len(), 1, "{reqs:?}");
     match &reqs[0] {
-        Request::UnsealPassword { user, service } => {
+        Request::UnsealPassword {
+            user,
+            service,
+            structured_errors,
+        } => {
             assert_eq!(user, "tester");
             assert_eq!(service.as_deref(), Some("irlume-login"));
+            assert!(*structured_errors);
         }
         other => panic!("expected UnsealPassword, daemon saw {other:?}"),
     }
@@ -2807,6 +2915,7 @@ fn pamwrap_nul_poisoned_secret_is_ignore_fail_closed() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             kind: irlume_common::KeyringSecretKind::LoginPassword,
             secret: irlume_common::SecretBytes::new(b"hun\0ter".to_vec()),
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -3462,6 +3571,62 @@ fn pamwrap_kr_cold_login_continues_instead_of_short_circuiting() {
     assert!(ok, "without kr a sufficient grant short-circuits: {out}");
 }
 
+/// When the daemon supplies the resolved account `uid` on `PasswordUnsealed`,
+/// `kr` checks logind session files directly by UID with zero NSS lookup in
+/// the PAM thread. Synthetic PAM user `"tester"` does not exist in NSS, so a
+/// live local graphical session for `UID=4242` short-circuits (`PAM_SUCCESS`),
+/// while a remote (`REMOTE=1`) or absent session stays cold (`PAM_IGNORE`).
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_kr_warm_session_uses_daemon_uid_without_nss_lookup() {
+    let Some(h) = Harness::try_new("kr-warm-uid") else {
+        return;
+    };
+    let _server = serve(&h.socket, |req| match req {
+        Request::UnsealPassword { .. } => Response::PasswordUnsealed {
+            kind: irlume_common::KeyringSecretKind::LoginPassword,
+            secret: irlume_common::SecretBytes::new(b"hunter2".to_vec()),
+            uid: Some(4242),
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    h.write_service(
+        "irlume-kr-uid",
+        &[
+            h.auth_line("sufficient", "unseal kr"),
+            "auth required pam_deny.so".into(),
+        ],
+    );
+
+    let sessions = h.root.join("logind/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    // Active local graphical session for UID 4242 -> warm -> PAM_SUCCESS
+    // short-circuits before pam_deny even though "tester" is absent from NSS.
+    std::fs::write(
+        sessions.join("c1"),
+        "UID=4242\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=0\n",
+    )
+    .unwrap();
+    let (ok, out) = h.run("irlume-kr-uid", &["authenticate"], "\n", None);
+    assert!(
+        ok,
+        "kr with daemon-supplied uid and active local graphical session must short-circuit: {out}"
+    );
+
+    // Remote graphical session (REMOTE=1) -> cold -> PAM_IGNORE -> pam_deny.
+    std::fs::write(
+        sessions.join("c1"),
+        "UID=4242\nCLASS=user\nSTATE=active\nTYPE=wayland\nREMOTE=1\n",
+    )
+    .unwrap();
+    let (ok, out) = h.run("irlume-kr-uid", &["authenticate"], "\n", None);
+    assert!(
+        !ok,
+        "kr with REMOTE=1 session must continue as cold login: {out}"
+    );
+}
+
 /// The `reseal` self-heal, whole transaction: the AUTH line only STASHES the
 /// (pam_set_items-provided, i.e. verified-by-the-stack) password and must not
 /// contact the daemon; the SESSION line, which PAM only reaches after auth
@@ -3675,6 +3840,7 @@ fn gnome_token() -> Response {
     Response::PasswordUnsealed {
         kind: irlume_common::KeyringSecretKind::GnomeKeyringToken,
         secret: irlume_common::SecretBytes::new(FAKE_GKR_TOKEN.as_bytes().to_vec()),
+        uid: None,
     }
 }
 
@@ -3970,6 +4136,7 @@ fn pamwrap_other_keyring_replies_never_run_the_gnome_helper() {
                     0x42;
                     irlume_common::kwallet_wire::KEY_LEN
                 ]),
+                uid: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -4322,6 +4489,7 @@ fn kde_wallet_service(
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5272,6 +5440,7 @@ fn pamwrap_deferred_wallet_survives_session_data_failure_without_requery() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected second request".into()),
     });
@@ -5341,6 +5510,7 @@ fn pamwrap_kde_wallet_face_cold_login_delivers_in_session() {
                     irlume_common::kwallet_wire::KEY_LEN
                 ]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected second request".into()),
         });
@@ -5469,6 +5639,7 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
             Request::UnsealPassword { .. } => Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected second request".into()),
         });
@@ -5513,6 +5684,7 @@ fn pamwrap_kde_wallet_deferred_key_is_bound_to_pam_identity() {
     let reqs = serve(&h.socket, |_| Response::PasswordUnsealed {
         secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
         kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+        uid: None,
     });
     let log = h.root.join("deliveries.log");
     let counter = h.root.join("deliveries.count");
@@ -5569,6 +5741,7 @@ fn pamwrap_kde_wallet_deferred_key_is_cleared_on_reauthentication() {
         Request::UnsealPassword { .. } if first.replace(false) => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("no release on second attempt".into()),
     });
@@ -5615,6 +5788,7 @@ fn pamwrap_kde_wallet_deferred_key_stands_down_for_vendor_wallet() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected second request".into()),
     });
@@ -5658,6 +5832,7 @@ fn pamwrap_kde_wallet_deferred_key_is_not_delivered_after_account_denial() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5697,6 +5872,7 @@ fn pamwrap_legacy_wallet_helper_cannot_authorize_strict_deferral() {
         Request::UnsealPassword { .. } => Response::PasswordUnsealed {
             secret: irlume_common::SecretBytes::new(vec![0x42; 56]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5735,6 +5911,7 @@ fn pamwrap_kde_wallet_defer_option_does_not_accept_delivery_failure() {
             Request::UnsealPassword { .. } => Response::PasswordUnsealed {
                 secret: irlume_common::SecretBytes::new(vec![0x42; length]),
                 kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+                uid: None,
             },
             _ => Response::Error("unexpected request".into()),
         });
@@ -5777,6 +5954,7 @@ fn pamwrap_kde_wallet_face_unseal_is_not_deferred() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -5849,6 +6027,7 @@ fn pamwrap_kde_wallet_face_then_keyring_starts_one_daemon() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         // The session query arrives flagged with the running-wallet
         // evidence; a real daemon skips the release for it.
@@ -5861,6 +6040,7 @@ fn pamwrap_kde_wallet_face_then_keyring_starts_one_daemon() {
                 irlume_common::kwallet_wire::KEY_LEN
             ]),
             kind: irlume_common::KeyringSecretKind::KdeWalletKey,
+            uid: None,
         },
         _ => Response::Error("unexpected request".into()),
     });
@@ -6650,6 +6830,227 @@ fn pamwrap_wait_mode_stops_early_on_terminal_outcomes_and_retries_camera_in_use(
         2,
         "wait mode must retry after a generic setup failure: {reqs:?}"
     );
+}
+
+/// Armed greeters (`unseal` / `unseal ondemand` / `unseal wait`):
+/// (a) `Response::UnsealDenied` with a usability situation emits the exact
+/// numbers-free `irlume:` prompt via `pamh.info`, while attack-shaped
+/// situations and `LidClosed` stay silent, and no `UnsealDenied` triggers an
+/// `Authenticate` fallback;
+/// (b) `unseal wait` stops immediately on terminal causes (`LidClosed`,
+/// `PrivacyShutter`, `StartupTimedOut`) and terminal `OperationError` codes,
+/// while retrying on non-terminal causes (`NoFace`, `CameraBusy`) and legacy
+/// `Response::Error`.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_unseal_denial_emits_situation_prompt_and_stops_wait_on_terminal_causes() {
+    use irlume_common::{OperationErrorCode, OutcomeCause};
+
+    // (a) Usability prompt emitted; attack-shaped and LidClosed stay silent;
+    // never falls back to Authenticate on `unseal ondemand`.
+    let prompt_cases: &[(&str, Response, Option<&str>)] = &[
+        (
+            "too-dark",
+            Response::UnsealDenied {
+                reason: "face not granted: too dark".into(),
+                situation: "too dark".into(),
+                cause: Some(OutcomeCause::NoFace),
+            },
+            Some("irlume: it is too dark to see your face; add light"),
+        ),
+        (
+            "spoof-silent",
+            Response::UnsealDenied {
+                reason: "face not granted: liveness refused".into(),
+                situation: "spoof".into(),
+                cause: Some(OutcomeCause::LivenessRefused),
+            },
+            None,
+        ),
+        (
+            "lid-closed-silent",
+            Response::UnsealDenied {
+                reason: "face not granted: laptop lid is closed".into(),
+                situation: "unavailable".into(),
+                cause: Some(OutcomeCause::LidClosed),
+            },
+            None,
+        ),
+        (
+            "legacy-error",
+            Response::Error("face not granted: legacy daemon".into()),
+            None,
+        ),
+    ];
+    for (tag, reply, expected_info) in prompt_cases {
+        let Some(h) = Harness::try_new(&format!("unseal-prompt-{tag}")) else {
+            return;
+        };
+        h.write_service(
+            "plasmalogin",
+            &[
+                h.auth_line("sufficient", "unseal ondemand"),
+                "auth required pam_deny.so".into(),
+            ],
+        );
+        let reply = reply.clone();
+        let log = serve(&h.socket, move |req| match req {
+            Request::UnsealPassword { .. } => reply.clone(),
+            Request::Authenticate { .. } => grant(),
+            _ => Response::Error("unexpected request".into()),
+        });
+        let (ok, out) = h.run("plasmalogin", &["authenticate"], "\n", None);
+        assert!(!ok, "{tag}: denied unseal must cascade to password: {out}");
+        match expected_info {
+            Some(line) => assert!(out.contains(line), "{tag}: expected {line:?} in {out}"),
+            None => assert!(
+                !out.contains("irlume:"),
+                "{tag}: must not emit irlume info line: {out}"
+            ),
+        }
+        let reqs = log.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "{tag}: unseal denial must not trigger Authenticate fallback: {reqs:?}"
+        );
+        assert!(matches!(
+            reqs[0],
+            Request::UnsealPassword {
+                structured_errors: true,
+                ..
+            }
+        ));
+    }
+
+    // (b) `unseal wait` stops immediately on terminal causes and terminal
+    // OperationError codes without waiting out WAIT_BUDGET.
+    let terminal_cases: &[(&str, Response, bool)] = &[
+        (
+            "lid-closed",
+            Response::UnsealDenied {
+                reason: "face not granted: laptop lid is closed".into(),
+                situation: "unavailable".into(),
+                cause: Some(OutcomeCause::LidClosed),
+            },
+            true,
+        ),
+        (
+            "privacy-shutter",
+            Response::UnsealDenied {
+                reason: "face not granted: privacy shutter closed".into(),
+                situation: "unavailable".into(),
+                cause: Some(OutcomeCause::PrivacyShutter),
+            },
+            false,
+        ),
+        (
+            "startup-timed-out-denied",
+            Response::UnsealDenied {
+                reason: "face not granted: camera startup timed out".into(),
+                situation: "timed out".into(),
+                cause: Some(OutcomeCause::StartupTimedOut),
+            },
+            false,
+        ),
+        (
+            "startup-timed-out-error",
+            Response::OperationError {
+                code: OperationErrorCode::StartupTimedOut,
+                retryable: false,
+                cause: Some(OutcomeCause::StartupTimedOut),
+            },
+            false,
+        ),
+    ];
+    for (tag, reply, check_silent) in terminal_cases {
+        let Some(h) = Harness::try_new(&format!("unseal-wait-term-{tag}")) else {
+            return;
+        };
+        let checker = h.write_token_checker(&format!("uw-term-{tag}"), FIXED_TEST_TOKEN, true);
+        let checked = checker.with_extension("passed");
+        h.write_service(
+            "irlume-unseal-wait",
+            &[
+                h.auth_line("sufficient", "unseal wait"),
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
+            ],
+        );
+        let reply = reply.clone();
+        let log = serve(&h.socket, move |_| reply.clone());
+        let started = Instant::now();
+        let (ok, out) = h.run(
+            "irlume-unseal-wait",
+            &["authenticate"],
+            &format!("{FIXED_TEST_TOKEN}\n"),
+            None,
+        );
+        let took = started.elapsed();
+        assert!(ok, "{tag}: must fall back to password: {out}");
+        assert!(checked.try_exists().unwrap(), "{tag}: password checker ran");
+        assert!(
+            took < Duration::from_secs(5),
+            "{tag}: terminal cause must stop unseal wait early, took {took:?}"
+        );
+        if *check_silent {
+            assert!(
+                !out.contains("irlume:"),
+                "{tag}: LidClosed must stay silent: {out}"
+            );
+        }
+        let reqs = log.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "{tag}: terminal cause must not retry in unseal wait: {reqs:?}"
+        );
+    }
+
+    // Non-terminal UnsealDenied (NoFace) and legacy Response::Error keep
+    // retrying in `unseal wait` until a later scan succeeds.
+    for (tag, first_reply) in [
+        (
+            "no-face",
+            Response::UnsealDenied {
+                reason: "face not granted: no face".into(),
+                situation: "no face".into(),
+                cause: Some(OutcomeCause::NoFace),
+            },
+        ),
+        ("legacy-error", Response::Error("face not granted".into())),
+    ] {
+        let Some(h) = Harness::try_new(&format!("unseal-wait-retry-{tag}")) else {
+            return;
+        };
+        h.write_service(
+            "irlume-unseal-retry",
+            &[
+                h.auth_line("sufficient", "unseal wait"),
+                "auth required pam_deny.so".into(),
+            ],
+        );
+        let count = AtomicUsize::new(0);
+        let log = serve(&h.socket, move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                first_reply.clone()
+            } else {
+                unsealed("hunter2")
+            }
+        });
+        let (ok, out) = h.run("irlume-unseal-retry", &["authenticate"], "", None);
+        assert!(
+            ok,
+            "{tag}: non-terminal failure must retry and grant: {out}"
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            2,
+            "{tag}: expected initial failure plus successful retry"
+        );
+    }
 }
 
 // ------------------------------------------------- the bounded run's own proof

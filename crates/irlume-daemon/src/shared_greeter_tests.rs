@@ -193,6 +193,21 @@ pub(super) mod shared_greeter {
             // SAFETY: getuid only reads this process's real UID.
             let uid = unsafe { libc::getuid() };
             let user = users::name_for_uid(uid).unwrap();
+            // Provide a local logind session fixture for ScreenUnlock services
+            // (`kde`) so PAM locality checks do not read the test runner's SSH
+            // or bubblewrap cgroup.
+            std::fs::create_dir_all(root.join("proc/self")).unwrap();
+            std::fs::write(
+                root.join("proc/self/cgroup"),
+                format!("0::/user.slice/user-{uid}.slice/session-8.scope\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("logind/sessions")).unwrap();
+            std::fs::write(
+                root.join("logind/sessions/8"),
+                format!("UID={uid}\nREMOTE=0\nTYPE=wayland\n"),
+            )
+            .unwrap();
             Self {
                 root: root.to_owned(),
                 driver,
@@ -246,6 +261,8 @@ pub(super) mod shared_greeter {
                 .env("PAM_WRAPPER", "1")
                 .env("PAM_WRAPPER_SERVICE_DIR", self.root.join("services"))
                 .env("IRLUME_SOCKET", &socket)
+                .env("IRLUME_PROC_DIR", self.root.join("proc"))
+                .env("IRLUME_LOGIND_DIR", self.root.join("logind"))
                 .env_remove("SSH_CONNECTION")
                 .env_remove("SSH_TTY")
                 .stdout(Stdio::null())

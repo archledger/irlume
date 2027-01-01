@@ -46,12 +46,14 @@ login or locks a person out. It is critical-tier
   IR-only policy returns IGNORE before prompting or consuming input; unknown
   health keeps the existing consent and daemon authorization.
   Three other bounded paths send more than one request, and all stay: `wait` retries
-  `try_verify` or `try_unseal` until a match, until `try_verify` returns a
-  terminal `VerifyOutcome` (`stop_wait: true`), or until no further retry can
-  begin before `WAIT_BUDGET` (20 s); `try_verify` sends `structured_errors: true` so it can
-  read typed `Response::OperationError` replies (falling back to `PAM_IGNORE`
-  with `stop_wait: false` on legacy `Response::Error`), suppresses `pamh.info`
-  on `OutcomeCause::LidClosed`, adds no `PAM_ABORT` path, and sets
+  `try_verify` or `try_unseal` until a match, until either returns a
+  terminal outcome (`stop_wait: true`), or until no further retry can
+  begin before `WAIT_BUDGET` (20 s); `try_verify` and `try_unseal` send
+  `structured_errors: true` so they can read typed `Response::OperationError`
+  (and `Response::UnsealDenied` on unseal) replies (falling back to `PAM_IGNORE`
+  with `stop_wait: false` on legacy `Response::Error`), emit the same
+  numbers-free `situation_prompt` while suppressing `pamh.info` on
+  `OutcomeCause::LidClosed`, add no `PAM_ABORT` path, and set
   `stop_wait: true` only on terminal operational outcomes (`LidClosed`,
   `PrivacyShutter`, `StartupTimedOut`, `OperationErrorCode::StartupTimedOut`,
   `OperationErrorCode::DeadlineExpired`,
@@ -92,7 +94,9 @@ login or locks a person out. It is critical-tier
   at hostile scripts: the `keyring` auth line may never run an account probe
   again, and a re-introduced one that reads the fixture overrides fails the
   inert-line test on time. `kr`'s cold-login check on a face line
-  (`user_has_live_session`, after a released password) is separate.
+  (`user_has_live_session_for_uid` from the daemon-supplied
+  `PasswordUnsealed.uid`, falling back to `user_has_live_session` only for
+  older daemons, after a released password) is separate.
 - It runs in setuid stacks with the caller's environment: read socket and
   helper paths only through `irlume_common::client::secure_env` (`socket_path`,
   `secure_helper_path`). Anything else that environment can change, such as
@@ -102,7 +106,8 @@ login or locks a person out. It is critical-tier
   `PAM_TTY` (`names_remote_x_display`), the names in
   `is_remote_desktop_service`, a consent prompt whose requesting agent is in a
   remote or unresolvable logind session (`consent_requester_is_local`), an
-  elevation service whose own process is (`elevation_caller_is_local`), and
+  elevation or screen-unlock service whose own process is
+  (`elevation_caller_is_local`, `process_session_is_local`), and
   `SSH_CONNECTION` or `SSH_TTY` in the calling process's environment. Known
   blind spots include remote control of the genuine local seat and a GNOME
   Remote Desktop headless login through `gdm-password` without `PAM_RHOST`

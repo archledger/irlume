@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::Weak;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::CameraSupervisor;
 use crate::contracts::{BackendKind, CameraCapabilities, PhysicalCameraId};
@@ -412,24 +412,72 @@ fn classify_kernel_event(
     Some(DeviceEventKind::ContinuityLost)
 }
 
+fn duration_to_poll_timeout_ms(duration: Duration) -> i32 {
+    if duration.is_zero() {
+        return 0;
+    }
+    let millis = duration.as_millis();
+    let rounded = if millis == 0 { 1 } else { millis };
+    rounded.min(i32::MAX as u128) as i32
+}
+
+fn poll_with_eintr_retry(
+    timeout: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut poll_once: impl FnMut(i32) -> Result<(i32, libc::c_short), i32>,
+) -> Result<(i32, libc::c_short), LifecycleError> {
+    let deadline = now().checked_add(timeout);
+    let mut first = true;
+    loop {
+        let remaining = if first {
+            first = false;
+            timeout
+        } else {
+            match deadline {
+                Some(deadline) => {
+                    let current = now();
+                    if current >= deadline {
+                        return Ok((0, 0));
+                    }
+                    deadline.saturating_duration_since(current)
+                }
+                None => timeout,
+            }
+        };
+        let timeout_ms = duration_to_poll_timeout_ms(remaining);
+        match poll_once(timeout_ms) {
+            Ok(result) => return Ok(result),
+            Err(libc::EINTR) => continue,
+            Err(errno) => {
+                return Err(LifecycleError::Monitor(
+                    std::io::Error::from_raw_os_error(errno).to_string(),
+                ));
+            }
+        }
+    }
+}
+
 impl DeviceEventSource for UdevEventSource {
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DeviceEventHint>, LifecycleError> {
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        let mut descriptor = libc::pollfd {
-            fd: self.socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: descriptor points to one initialized pollfd for the duration
-        // of the call; poll does not retain it.
-        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
-        if ready < 0 {
-            return Err(LifecycleError::Monitor(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        ensure_monitor_healthy(descriptor.revents)?;
-        if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
+        let (ready, revents) = poll_with_eintr_retry(timeout, Instant::now, |timeout_ms| {
+            let mut descriptor = libc::pollfd {
+                fd: self.socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: descriptor points to one initialized pollfd for the duration
+            // of the call; poll does not retain it.
+            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+            if ready < 0 {
+                Err(std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO))
+            } else {
+                Ok((ready, descriptor.revents))
+            }
+        })?;
+        ensure_monitor_healthy(revents)?;
+        if ready == 0 || revents & libc::POLLIN == 0 {
             return Ok(Vec::new());
         }
 
@@ -477,14 +525,32 @@ fn set_errno(errno: i32) {
     unsafe { *libc::__errno_location() = errno };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveTail {
+    Drained,
+    Retry,
+}
+
+fn classify_receive_tail(errno: Option<i32>) -> Result<ReceiveTail, LifecycleError> {
+    if errno == Some(libc::EINTR) {
+        return Ok(ReceiveTail::Retry);
+    }
+    ensure_receive_drained(errno)?;
+    Ok(ReceiveTail::Drained)
+}
+
 fn next_monitor_event<I: Iterator>(iterator: &mut I) -> Result<Option<I::Item>, LifecycleError> {
-    set_errno(0);
-    match iterator.next() {
-        Some(event) => Ok(Some(event)),
-        None => {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            ensure_receive_drained(errno)?;
-            Ok(None)
+    loop {
+        set_errno(0);
+        match iterator.next() {
+            Some(event) => return Ok(Some(event)),
+            None => {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                match classify_receive_tail(errno)? {
+                    ReceiveTail::Retry => continue,
+                    ReceiveTail::Drained => return Ok(None),
+                }
+            }
         }
     }
 }
@@ -1940,5 +2006,95 @@ mod tests {
         // A node the media graph could not place is not a metadata node.
         assert_eq!(observations[0].metadata_endpoints(), ["/dev/video1"]);
         assert_eq!(observations[0].usb_device(), Some(&facts));
+    }
+
+    #[test]
+    fn poll_retries_eintr_with_remaining_monotonic_budget() {
+        let base = Instant::now();
+        let mut clock_steps = std::collections::VecDeque::from([
+            base,
+            base + Duration::from_millis(30),
+            base + Duration::from_millis(80),
+        ]);
+        let mut seen_timeouts = Vec::new();
+        let mut poll_results = std::collections::VecDeque::from([
+            Err(libc::EINTR),
+            Err(libc::EINTR),
+            Ok((1, libc::POLLIN)),
+        ]);
+        let outcome = poll_with_eintr_retry(
+            Duration::from_millis(100),
+            || {
+                clock_steps
+                    .pop_front()
+                    .unwrap_or(base + Duration::from_millis(100))
+            },
+            |timeout_ms| {
+                seen_timeouts.push(timeout_ms);
+                poll_results.pop_front().unwrap()
+            },
+        );
+        assert_eq!(outcome, Ok((1, libc::POLLIN)));
+        assert_eq!(seen_timeouts, vec![100, 70, 20]);
+
+        // An EINTR after the monotonic deadline expires returns timeout (0)
+        // instead of triggering fail-closed monitor loss.
+        let mut expired_clock =
+            std::collections::VecDeque::from([base, base + Duration::from_millis(120)]);
+        let expired = poll_with_eintr_retry(
+            Duration::from_millis(100),
+            || {
+                expired_clock
+                    .pop_front()
+                    .unwrap_or(base + Duration::from_millis(120))
+            },
+            |_| Err(libc::EINTR),
+        );
+        assert_eq!(expired, Ok((0, 0)));
+
+        // Non-EINTR poll errors still fail closed.
+        let err = poll_with_eintr_retry(Duration::from_millis(100), || base, |_| Err(libc::EBADF));
+        assert!(matches!(err, Err(LifecycleError::Monitor(_))));
+    }
+
+    #[test]
+    fn next_monitor_event_retries_eintr_without_failing_closed() {
+        enum Step {
+            Event(&'static str),
+            Errno(i32),
+        }
+        struct ScriptedIter(std::collections::VecDeque<Step>);
+        impl Iterator for ScriptedIter {
+            type Item = &'static str;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self.0.pop_front()? {
+                    Step::Event(ev) => Some(ev),
+                    Step::Errno(code) => {
+                        set_errno(code);
+                        None
+                    }
+                }
+            }
+        }
+
+        let mut iter = ScriptedIter(std::collections::VecDeque::from([
+            Step::Errno(libc::EINTR),
+            Step::Errno(libc::EINTR),
+            Step::Event("uvc-event"),
+            Step::Errno(libc::EINTR),
+            Step::Errno(libc::EAGAIN),
+        ]));
+        assert_eq!(next_monitor_event(&mut iter), Ok(Some("uvc-event")));
+        assert_eq!(next_monitor_event(&mut iter), Ok(None));
+
+        let mut overflow = ScriptedIter(std::collections::VecDeque::from([Step::Errno(
+            libc::ENOBUFS,
+        )]));
+        assert_eq!(
+            next_monitor_event(&mut overflow),
+            Err(LifecycleError::Monitor(
+                "udev monitor receive buffer overflow".into()
+            ))
+        );
     }
 }

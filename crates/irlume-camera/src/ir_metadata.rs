@@ -1552,20 +1552,23 @@ impl IlluminationLog {
         node: &str,
         control: Option<&crate::CaptureControl>,
     ) -> Result<Self, String> {
-        crate::hostfs::check_probe(node);
-        // SAFETY: a NUL-terminated path built directly below.
-        let path = std::ffi::CString::new(node.as_bytes())
-            .map_err(|_| "metadata node path contains NUL".to_string())?;
-        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
-            irlume_common::dlog!(
-                "{}: metadata node {} would not open; using brightness",
-                crate::camera_text(ir_device),
-                crate::camera_text(node)
-            );
-            return Err(format!("metadata node {node} would not open"));
-        }
+        let fd = match open_metadata_node_fd(node) {
+            Ok(fd) => fd,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidInput
+                    && err.raw_os_error().is_none() =>
+            {
+                return Err("metadata node path contains NUL".to_string());
+            }
+            Err(_) => {
+                irlume_common::dlog!(
+                    "{}: metadata node {} would not open; using brightness",
+                    crate::camera_text(ir_device),
+                    crate::camera_text(node)
+                );
+                return Err(format!("metadata node {node} would not open"));
+            }
+        };
         let mut log = Self::from_fd(fd, node);
         match log.start_with_control(control) {
             Ok(()) => Ok(log),
@@ -2326,19 +2329,23 @@ impl UvchTelemetryLog {
         clock_frequency_hz: u32,
         control: &crate::CaptureControl,
     ) -> Result<Self, String> {
-        crate::hostfs::check_probe(node);
-        let path = std::ffi::CString::new(node.as_bytes())
-            .map_err(|_| "metadata node path contains NUL".to_string())?;
-        // SAFETY: `path` is a valid NUL-terminated C string built directly above.
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
-            let safe_node = crate::camera_text(node);
-            irlume_common::dlog!(
-                "{}: UVCH telemetry metadata node {safe_node} would not open",
-                crate::camera_text(image_device),
-            );
-            return Err(format!("metadata node {safe_node} would not open"));
-        }
+        let fd = match open_metadata_node_fd(node) {
+            Ok(fd) => fd,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidInput
+                    && err.raw_os_error().is_none() =>
+            {
+                return Err("metadata node path contains NUL".to_string());
+            }
+            Err(_) => {
+                let safe_node = crate::camera_text(node);
+                irlume_common::dlog!(
+                    "{}: UVCH telemetry metadata node {safe_node} would not open",
+                    crate::camera_text(image_device),
+                );
+                return Err(format!("metadata node {safe_node} would not open"));
+            }
+        };
         let mut log = Self::from_fd(fd, node, clock_frequency_hz);
         match log.inner.start_with_control(Some(control)) {
             Ok(()) => Ok(log),
@@ -2596,16 +2603,34 @@ fn uvch_metadata_node_for(image_device: &str) -> Option<String> {
 /// also answer, but the set is what actually matters and the driver coerces a
 /// format it does not support instead of refusing it, so the only reliable
 /// question is whether the value sticks.
-fn offers_metadata_format(node: &str, dataformat: u32) -> bool {
+/// Open a resolved V4L2 metadata node without inheriting the descriptor
+/// across exec (`O_CLOEXEC`) or following a leaf symlink (`O_NOFOLLOW`).
+fn open_metadata_node_fd(node: &str) -> std::io::Result<c_int> {
     crate::hostfs::check_probe(node);
-    let Ok(path) = std::ffi::CString::new(node.as_bytes()) else {
+    let path = std::ffi::CString::new(node.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata node path contains NUL",
+        )
+    })?;
+    // SAFETY: `path` is a valid NUL-terminated C string built directly above.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+fn offers_metadata_format(node: &str, dataformat: u32) -> bool {
+    let Ok(fd) = open_metadata_node_fd(node) else {
         return false;
     };
-    // SAFETY: path is a valid NUL-terminated C string.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-    if fd < 0 {
-        return false;
-    }
     let mut f = zeroed_format();
     f.kind = META_CAPTURE;
     f.dataformat = dataformat;
@@ -4318,5 +4343,32 @@ mod tests {
             &[Some(Lit), Some(Lit), Some(Dark), Some(Dark)],
             Some(&[0.0, 0.0, 0.80, 0.90]),
         ));
+    }
+
+    #[test]
+    fn metadata_node_open_sets_cloexec_and_refuses_symlinks() {
+        let fixture = crate::hostfs::test::fixture_with(|dev, _| {
+            std::fs::write(dev.join("video3"), b"").expect("create fixture node");
+            std::os::unix::fs::symlink(dev.join("video3"), dev.join("video3-link"))
+                .expect("create fixture symlink");
+        });
+        let node = fixture.dev().join("video3");
+        let fd = super::open_metadata_node_fd(node.to_str().unwrap())
+            .expect("resolved metadata fixture node must open");
+        // SAFETY: `fd` is owned by this test until closed below.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        // SAFETY: `fd` is closed exactly once.
+        unsafe { libc::close(fd) };
+        assert!(flags >= 0);
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "metadata node open must set FD_CLOEXEC"
+        );
+
+        let link = fixture.dev().join("video3-link");
+        let err = super::open_metadata_node_fd(link.to_str().unwrap())
+            .expect_err("O_NOFOLLOW must refuse symlink metadata node");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
     }
 }

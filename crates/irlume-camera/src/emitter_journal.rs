@@ -1198,8 +1198,18 @@ fn mirror_device_access(
     Ok(())
 }
 
+/// Whether an xattr error means no POSIX access ACL exists or the filesystem
+/// does not support POSIX ACLs (`ENODATA` or `ENOTSUP`).
+fn access_acl_absent_or_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENODATA) | Some(libc::ENOTSUP)
+    )
+}
+
 /// Read a file descriptor's extended POSIX ACL without parsing its kernel wire
-/// format. `None` means the file has only its ordinary mode entries.
+/// format. `None` means the file has only its ordinary mode entries (or its
+/// filesystem does not support POSIX ACLs).
 fn read_access_acl(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
     const NAME: &[u8] = b"system.posix_acl_access\0";
     // SAFETY: the name is a null-terminated literal; a null buffer with size 0
@@ -1207,7 +1217,7 @@ fn read_access_acl(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
     let size = unsafe { libc::fgetxattr(fd, NAME.as_ptr().cast(), std::ptr::null_mut(), 0) };
     if size < 0 {
         let error = std::io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ENODATA) {
+        return if access_acl_absent_or_unsupported(&error) {
             Ok(None)
         } else {
             Err(error)
@@ -1218,10 +1228,30 @@ fn read_access_acl(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
     let got =
         unsafe { libc::fgetxattr(fd, NAME.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
     if got < 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        return if access_acl_absent_or_unsupported(&error) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
     }
     buf.truncate(got as usize);
     Ok(Some(buf))
+}
+
+fn classify_access_acl_replace_error(
+    wanted: Option<&[u8]>,
+    path: &std::path::Path,
+    error: std::io::Error,
+) -> Result<(), String> {
+    if wanted.is_none() && access_acl_absent_or_unsupported(&error) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} emitter lock {} access ACL: {error}",
+        if wanted.is_some() { "set" } else { "remove" },
+        path.display(),
+    ))
 }
 
 /// Make `fd` carry exactly `wanted`, including removing a stale named-user ACL
@@ -1251,12 +1281,7 @@ fn replace_access_acl(
         }
     };
     if rc != 0 {
-        return Err(format!(
-            "{} emitter lock {} access ACL: {}",
-            if wanted.is_some() { "set" } else { "remove" },
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+        return classify_access_acl_replace_error(wanted, path, std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -3504,5 +3529,66 @@ mod tests {
         assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
         drop(held);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn access_acl_tolerates_enotsup_on_read_and_absent_remove() {
+        // Real kernel ENOTSUP path: anonymous pipe fds do not support xattrs.
+        let mut fds = [-1 as c_int; 2];
+        // SAFETY: `fds` is a valid 2-element c_int array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_res = read_access_acl(fds[0]);
+        let replace_none_res =
+            replace_access_acl(fds[0], None, std::path::Path::new("/run/lock/test.lock"));
+        // SAFETY: both pipe endpoints are owned by this test and closed once.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert_eq!(
+            read_res.expect("ENOTSUP on fgetxattr must map to Ok(None)"),
+            None
+        );
+        assert_eq!(
+            replace_none_res,
+            Ok(()),
+            "removing an absent ACL on a non-ACL fd must succeed"
+        );
+
+        let path = std::path::Path::new("/run/lock/test.lock");
+        assert_eq!(
+            classify_access_acl_replace_error(
+                None,
+                path,
+                std::io::Error::from_raw_os_error(libc::ENOTSUP),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_access_acl_replace_error(
+                None,
+                path,
+                std::io::Error::from_raw_os_error(libc::ENODATA),
+            ),
+            Ok(())
+        );
+        assert!(
+            classify_access_acl_replace_error(
+                None,
+                path,
+                std::io::Error::from_raw_os_error(libc::EPERM),
+            )
+            .is_err(),
+            "EPERM when removing a stale ACL must still error"
+        );
+        assert!(
+            classify_access_acl_replace_error(
+                Some(&[1, 2, 3, 4]),
+                path,
+                std::io::Error::from_raw_os_error(libc::ENOTSUP),
+            )
+            .is_err(),
+            "ENOTSUP when setting a required device ACL must still error"
+        );
     }
 }

@@ -13579,7 +13579,10 @@ fn dispatch_after_authorization(
                 // longer guesses payloads (#159), and any write to camera
                 // firmware stays root-only: the table declares that from the
                 // same `dry_run` field this branch reads.
-                match irlume_auth::setup_ir_emitter(engine.ir_device()) {
+                match irlume_auth::setup_ir_emitter_with_control(
+                    engine.ir_device(),
+                    &engine.qualification_control(),
+                ) {
                     Ok(msg) => {
                         jout_info!("irlumed: {msg}");
                         Response::Ok(msg)

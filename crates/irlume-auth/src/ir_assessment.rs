@@ -2912,13 +2912,6 @@ impl Engine {
         self.join_request_enrollment_load(&mut loader, window)
     }
 
-    /// Check experimental IR prerequisites without opening video nodes or
-    /// changing enrollment. Template-key unseal may be needed for protected data.
-    /// Readiness does not establish capture latency, identity or qualification.
-    pub fn ir_only_preflight(&self, user: &str) -> irlume_common::IrOnlyReadiness {
-        self.ir_only_preflight_details(user).readiness
-    }
-
     /// Preserve the closed target-refusal cause without repeating resolution or
     /// exposing driver/path error strings, and name the scope the configured
     /// pair resolved to (ADR-0028 §3). This never discovers or opens a camera.

@@ -41,9 +41,6 @@ pub const PROFILE_SCHEMA_VERSION_V2: u32 = 2;
 /// backlight-compensation policy preference (ADR-0023).
 pub const PROFILE_SCHEMA_VERSION_V3: u32 = 3;
 
-/// Legacy alias for schema version 1 kept for callers that predate schema v2.
-pub const PROFILE_SCHEMA_VERSION: u32 = PROFILE_SCHEMA_VERSION_V1;
-
 /// Default installed directory for read-only shipped camera profiles.
 pub const DEFAULT_PROFILES_DIR: &str = "/usr/share/irlume/cameras.d";
 
@@ -56,6 +53,12 @@ pub const PROFILE_RGB_FORMAT_ENV: &str = "IRLUME_PROFILE_RGB_FORMAT";
 /// `[capture].preferred_rgb_blc` preferences when set to `"0"` or `"ignore"`.
 pub const PROFILE_RGB_BLC_ENV: &str = "IRLUME_PROFILE_RGB_BLC";
 
+fn profile_toggle_enabled_from_env(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("ignore"))
+}
+
 /// Pure predicate deciding whether schema v2 `[capture].preferred_rgb_format`
 /// is enabled given an optional environment variable value.
 ///
@@ -63,9 +66,7 @@ pub const PROFILE_RGB_BLC_ENV: &str = "IRLUME_PROFILE_RGB_BLC";
 /// ASCII case-insensitive `"ignore"` after trimming whitespace).
 #[must_use]
 pub fn profile_rgb_format_enabled_from_env(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("ignore"))
+    profile_toggle_enabled_from_env(value)
 }
 
 /// Whether schema v2 `[capture].preferred_rgb_format` is enabled
@@ -82,9 +83,7 @@ pub fn profile_rgb_format_enabled() -> bool {
 /// ASCII case-insensitive `"ignore"` after trimming whitespace).
 #[must_use]
 pub fn profile_rgb_blc_enabled_from_env(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("ignore"))
+    profile_toggle_enabled_from_env(value)
 }
 
 /// Whether schema v3 `[capture].preferred_rgb_blc` is enabled
@@ -460,6 +459,9 @@ fn load_dir_with_refusals(dir: &Path) -> Result<LoadedDirWithRefusals, LoadError
                 profiles: Vec::new(),
                 ignored: Vec::new(),
             });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return Err(LoadError::NotADirectory(dir.to_path_buf()));
         }
         Err(error) => return Err(LoadError::Io(error)),
     };
@@ -2368,6 +2370,21 @@ mod tests {
             summary.load_error
         );
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_dir_returns_not_a_directory_for_regular_file_path() {
+        let d = dir();
+        let file = d.join("profiles.toml");
+        std::fs::write(&file, b"schema_version = 1\n").unwrap();
+        let err = load_dir(&file).expect_err("regular file must fail with NotADirectory");
+        assert!(
+            matches!(&err, LoadError::NotADirectory(path) if path == &file),
+            "expected LoadError::NotADirectory({}), got {err:?}",
+            file.display()
+        );
+        assert!(err.to_string().contains("is not a directory"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

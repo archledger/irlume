@@ -30,7 +30,6 @@
 
 use crate::{crypto, storage::FaceScan};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -100,7 +99,7 @@ impl GroupPresence<'_> {
 /// Only whole valid split keys can establish a split connection. Selection,
 /// activation and profile reporting follow the same policy as the legacy API.
 #[must_use]
-pub fn group_summaries_with_presence(
+fn group_summaries_with_presence(
     store: &SecondaryStore,
     primary: Option<&[u8]>,
     live: &GroupPair,
@@ -169,11 +168,11 @@ pub fn secondary_store_path(user: &str) -> PathBuf {
     crate::backend_enrollment::EnrollmentStore::HYBRID.secondary_path(user)
 }
 
-/// The staging tag of [`save_secondary`]'s writes.
+/// The staging tag of direct secondary store writes.
 const SAVE_STAGING_TAG: &str = "tmp";
 
 /// The staging tag of the commit protocol's writes, of the store and of its
-/// journal ([`commit::publish_with_intent`]).
+/// journal ([`commit::prepare_in`]).
 const COMMIT_STAGING_TAG: &str = "commit-tmp";
 
 /// Per-process monotonic counter so each staging attempt uses a fresh name.
@@ -1035,52 +1034,17 @@ pub(crate) fn parse_store_bytes_decrypting(
     Ok((store, decrypted))
 }
 
-/// [`save_secondary`] with a key resolver (production passes
-/// [`production_key_for`]; tests inject fakes).
-/// # Errors
-///
-/// Returns [`SecondaryStoreError`] when the resolver fails or any durable
-/// write step fails.
-pub fn save_secondary_resolved(
-    path: &Path,
-    store: &SecondaryStore,
-    key_for: impl Fn(&str) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError>,
-) -> Result<(), SecondaryStoreError> {
-    let key = key_for(&store_user(path)?)?;
-    save_secondary_with_key(path, store, key.as_ref().map(|v| v.as_slice()))
-}
-
-/// Durably saves the secondary store: write to a sibling temporary, fsync
-/// the FILE, rename over the target, then fsync the DIRECTORY (a file's
-/// fsync does not guarantee its directory entry; ADR-0024 §4.1's
-/// durability note). The store is validated before writing; invalid data
-/// is never persisted.
-///
-/// # Errors
-///
-/// Returns [`SecondaryStoreError::Io`] when any step fails, or
-/// [`SecondaryStoreError::Invalid`] when the store fails validation.
-pub fn save_secondary(path: &Path, store: &SecondaryStore) -> Result<(), SecondaryStoreError> {
-    save_secondary_resolved(path, store, production_key_for)
-}
-
-/// [`save_secondary`] with an explicit key: `Some` writes the encrypted
-/// envelope (owner-only mode, ADR-0024 s1.2 confidentiality); `None` writes
-/// the legacy plaintext format (no-TPM degraded hosts, documented).
-///
-/// # Errors
-///
-/// Returns [`SecondaryStoreError`] when validation, encryption or any
-/// durable step fails; invalid data is never persisted.
-pub(crate) fn save_secondary_with_key(
-    path: &Path,
+/// Validate, serialize, optionally encrypt, and size-check a secondary store
+/// payload for publication.
+pub(crate) fn encode_secondary_store(
     store: &SecondaryStore,
     key: Option<&[u8]>,
-) -> Result<(), SecondaryStoreError> {
+) -> Result<Zeroizing<Vec<u8>>, SecondaryStoreError> {
     store.validate()?;
-    let json =
-        serde_json::to_vec(store).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    let bytes = match key {
+    let json = Zeroizing::new(
+        serde_json::to_vec(store).map_err(|error| SecondaryStoreError::Io(error.to_string()))?,
+    );
+    let bytes = Zeroizing::new(match key {
         Some(key) => {
             let blob = crate::crypto::encrypt(key, &json)
                 .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
@@ -1093,42 +1057,64 @@ pub(crate) fn save_secondary_with_key(
             serde_json::to_vec(&envelope)
                 .map_err(|error| SecondaryStoreError::Io(error.to_string()))?
         }
-        None => json,
-    };
+        None => json.to_vec(),
+    });
     if bytes.len() > MAX_STORE_BYTES {
         return Err(SecondaryStoreError::Invalid(
             "serialized store exceeds the size bound".into(),
         ));
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    // Writers create the store's directory before publication (the fixed
-    // location sits in a `cameras/` subdirectory legacy code never made).
-    irlume_common::create_dir_all_durable(dir)
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    let temp = staging_path(path, SAVE_STAGING_TAG);
-    use std::io::Write;
-    // Owner-only regardless of umask (ADR-0024 s1.2 permission clause).
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    let mut guard = StagingFileGuard::new(temp);
-    file.write_all(&bytes)
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    file.sync_all()
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    drop(file);
-    std::fs::rename(guard.path(), path)
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    guard.disarm();
-    let dir_file =
-        std::fs::File::open(dir).map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    dir_file
-        .sync_all()
-        .map_err(|error| SecondaryStoreError::Io(error.to_string()))?;
-    Ok(())
+    Ok(bytes)
+}
+
+/// Test-only helper: [`save_secondary`] with a key resolver. Production writes
+/// go through [`commit::prepare_in`] and [`commit::PreparedSecondaryCommit::publish`].
+///
+/// # Errors
+///
+/// Returns [`SecondaryStoreError`] when the resolver fails or any durable
+/// write step fails.
+#[cfg(any(test, feature = "test-support"))]
+pub fn save_secondary_resolved(
+    path: &Path,
+    store: &SecondaryStore,
+    key_for: impl Fn(&str) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError>,
+) -> Result<(), SecondaryStoreError> {
+    let key = key_for(&store_user(path)?)?;
+    save_secondary_with_key(path, store, key.as_ref().map(|v| v.as_slice()))
+}
+
+/// Test-only helper that writes a secondary store directly without the commit
+/// journal. Production writes go through [`commit::prepare_in`].
+///
+/// # Errors
+///
+/// Returns [`SecondaryStoreError::Io`] when any step fails, or
+/// [`SecondaryStoreError::Invalid`] when the store fails validation.
+#[cfg(any(test, feature = "test-support"))]
+pub fn save_secondary(path: &Path, store: &SecondaryStore) -> Result<(), SecondaryStoreError> {
+    save_secondary_resolved(path, store, production_key_for)
+}
+
+/// Test-only helper writing a secondary store with an explicit key (`Some`
+/// encrypted envelope, `None` plaintext) using the shared encoding and atomic
+/// durable write path.
+///
+/// # Errors
+///
+/// Returns [`SecondaryStoreError`] when validation, encryption or any
+/// durable step fails; invalid data is never persisted.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn save_secondary_with_key(
+    path: &Path,
+    store: &SecondaryStore,
+    key: Option<&[u8]>,
+) -> Result<(), SecondaryStoreError> {
+    let bytes = encode_secondary_store(store, key)?;
+    commit::durable_write_with_tag(path, &bytes, SAVE_STAGING_TAG).map_err(|error| match error {
+        commit::CommitError::Store(store_err) => store_err,
+        commit::CommitError::Io(msg) => SecondaryStoreError::Io(msg),
+    })
 }
 
 pub mod authz;

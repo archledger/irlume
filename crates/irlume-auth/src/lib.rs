@@ -267,6 +267,8 @@ pub struct Engine {
     #[cfg(test)]
     standing_built_in_override: Option<bool>,
     #[cfg(test)]
+    built_in_devices_override: Vec<String>,
+    #[cfg(test)]
     test_enrollment_loader: Option<TestEnrollmentLoader>,
 }
 
@@ -4029,25 +4031,6 @@ fn ir_preflight_subject_lit(face_mean: Option<f32>) -> irlume_common::Result<boo
             "no face in the IR preflight frame; the emitter check is inconclusive".into(),
         )),
     }
-}
-
-/// Apply the KNOWN emitter control, capture one IR frame, and measure the
-/// SUBJECT: the mean inside the detected face's region (#613). An emitter
-/// lights the person, not the frame: on a camera whose working emitter
-/// lights only the face centre, the whole-frame mean reads ~20 while the
-/// face reads 137-158, which is what made the preflight call a working
-/// camera dark and store dead RGB-only profiles (#618).
-///
-/// This never searches for an unknown control: capture applies only the
-/// env override, persisted conf, or built-in table (#159's rule). A face
-/// the emitter does not light is the honest dark verdict; no face at all
-/// is inconclusive (`ir_preflight_subject_lit`).
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn apply_known_ir_emitter_subject_region(
-    device: &str,
-    det: &mut irlume_vision::Detector,
-) -> irlume_common::Result<bool> {
-    ir_preflight_frame(irlume_camera::capture_ir(device)?, det)
 }
 
 fn ir_preflight_frame(
@@ -9179,6 +9162,8 @@ impl Engine {
             #[cfg(test)]
             standing_built_in_override: None,
             #[cfg(test)]
+            built_in_devices_override: Vec::new(),
+            #[cfg(test)]
             test_enrollment_loader: None,
             last_attempt_facts: AttemptFacts::default(),
             last_sample_brightness: None,
@@ -9265,6 +9250,13 @@ impl Engine {
     /// `IRLUME_IR_DEVICE` overrides are classified by their own endpoints
     /// rather than stale built-in standing engine state.
     pub(crate) fn pair_nodes_are_built_in(&self, rgb_dev: &str, ir_dev: Option<&str>) -> bool {
+        #[cfg(test)]
+        if !self.built_in_devices_override.is_empty() {
+            return self
+                .built_in_devices_override
+                .iter()
+                .any(|dev| dev == rgb_dev || ir_dev.is_some_and(|ir| dev == ir));
+        }
         #[cfg(test)]
         if let Some(override_val) = self.standing_built_in_override {
             let standing_ir = self.ir_available.then_some(self.ir_dev.as_str());
@@ -14181,23 +14173,6 @@ impl Engine {
         )
     }
 
-    /// [`Self::authenticate`] while publishing bounded, structurally
-    /// share-safe capture decisions to the caller-owned operation scope.
-    #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-    pub fn authenticate_with_diagnostics(
-        &mut self,
-        user: &str,
-        service: Option<&str>,
-        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-    ) -> irlume_common::Result<Outcome> {
-        self.authenticate_for_with_diagnostics(
-            user,
-            service,
-            AuthenticationPurpose::for_service(service),
-            diagnostics,
-        )
-    }
-
     /// [`Self::authenticate`] with the purpose stated explicitly, for callers that
     /// know something the service name does not say: the daemon's `UnsealPassword`
     /// arm passes [`AuthenticationPurpose::CredentialRelease`] so grouped
@@ -17155,18 +17130,18 @@ impl Engine {
                 cause: Some(OutcomeCause::MethodNotAvailable),
             });
         }
-        if self.lid_state == LidState::Closed && self.standing_camera_is_built_in() {
-            return Ok(IdentifyOutcome {
-                user: None,
-                profile: None,
-                score: 0.0,
-                live: false,
-                reason: account_selection::CLOSED_LID_REFUSAL.into(),
-                cause: Some(OutcomeCause::LidClosed),
-            });
-        }
         let (a, preloaded_single) = {
             let mut request = self.prepare_camera_request()?;
+            if request.lid_state == LidState::Closed && request.standing_camera_is_built_in() {
+                return Ok(IdentifyOutcome {
+                    user: None,
+                    profile: None,
+                    score: 0.0,
+                    live: false,
+                    reason: account_selection::CLOSED_LID_REFUSAL.into(),
+                    cause: Some(OutcomeCause::LidClosed),
+                });
+            }
             let preloaded_single = match restrict {
                 Some(u) => {
                     // Preparation can take a while and the load can start a
@@ -18772,14 +18747,25 @@ impl Engine {
             .is_none_or(|bind| bind.matches_binding(&live_binding));
         if !primary_matches {
             let secondary_path = self.enrollment_store.secondary_path(user);
-            let pinned =
-                irlume_core::multi_camera::coordinator::SecondaryAuthContext::pin_with_source(
-                    &secondary_path,
-                    &primary_path,
-                    live.0.as_deref(),
-                    live.1.as_deref(),
-                    &mut *self.request_key(),
-                );
+            let pinned = std::fs::read(&primary_path)
+                .map_err(|error| {
+                    irlume_core::multi_camera::coordinator::PinError::Secondary(format!(
+                        "primary unreadable: {error}"
+                    ))
+                })
+                .and_then(|primary_bytes| {
+                    irlume_core::multi_camera::coordinator::SecondaryAuthContext::pin_with_primary_snapshot(
+                        irlume_core::multi_camera::coordinator::StrictPinStores {
+                            user,
+                            secondary_path: &secondary_path,
+                            primary_path: &primary_path,
+                        },
+                        &enr,
+                        &primary_bytes,
+                        &live_binding,
+                        &mut *self.request_key(),
+                    )
+                });
             match pinned {
                 Ok(context) => {
                     let scoped = context.group_view().matching_enrollment(user);

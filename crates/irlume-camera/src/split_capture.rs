@@ -310,7 +310,7 @@ pub(crate) fn capture_split_batch_with(
     let checkpoint = || -> Result<()> {
         control.check()?;
         if Instant::now() >= request.deadline {
-            Err(Error::Hardware("split batch deadline expired".into()))
+            Err(Error::DeadlineExpired)
         } else {
             Ok(())
         }

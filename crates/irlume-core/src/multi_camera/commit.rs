@@ -26,7 +26,7 @@
 //!
 //! ## Grant boundary (§4.2)
 //!
-//! [`grant_boundary_check`] is the final, serialized decision input for a
+//! [`grant_boundary_check_bound`] is the final, serialized decision input for a
 //! secondary authentication: it re-validates the pinned generation AND the
 //! CURRENT primary bytes (the caller must read them AT the boundary - an
 //! fd retained from the attempt's start does not establish the currently
@@ -148,10 +148,18 @@ fn optional_file_digest(path: &Path) -> Result<Option<String>, CommitError> {
 }
 
 fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), CommitError> {
+    durable_write_with_tag(path, bytes, super::COMMIT_STAGING_TAG)
+}
+
+pub(super) fn durable_write_with_tag(
+    path: &Path,
+    bytes: &[u8],
+    staging_tag: &str,
+) -> Result<(), CommitError> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     irlume_common::create_dir_all_durable(dir).map_err(|e| CommitError::Io(e.to_string()))?;
-    let temp = super::staging_path(path, super::COMMIT_STAGING_TAG);
+    let temp = super::staging_path(path, staging_tag);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -182,41 +190,6 @@ fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), CommitError> {
     std::fs::rename(guard.path(), path).map_err(|e| CommitError::Io(e.to_string()))?;
     guard.disarm();
     fsync_dir(dir)
-}
-
-/// Publishes a new secondary store under the protocol: journal first
-/// (durable), then the store (durable rename), then journal removal.
-/// `new_store` must be valid and bound to `primary_snapshot_sha256`.
-///
-/// # Errors
-///
-/// Returns [`CommitError`] when validation or any durable step fails. A
-/// failure before the commit point leaves the previous store authoritative
-/// and the journal for [`resolve_commit`] to finish or discard.
-pub fn publish_with_intent(
-    secondary_path: &Path,
-    new_store: &SecondaryStore,
-    primary_snapshot_sha256: &str,
-) -> Result<(), CommitError> {
-    prepare_with_intent(secondary_path, new_store, primary_snapshot_sha256)?.publish()
-}
-
-/// Prepare a one-shot encrypted publication without authorizing recover-forward.
-/// Key resolution and validation finish before the caller's admission boundary.
-///
-/// # Errors
-/// Returns key, validation, encryption or serialization errors; writes no intent/store.
-pub fn prepare_with_intent(
-    secondary_path: &Path,
-    new_store: &SecondaryStore,
-    primary_snapshot_sha256: &str,
-) -> Result<PreparedSecondaryCommit, CommitError> {
-    prepare_in(
-        crate::backend_enrollment::EnrollmentStore::HYBRID,
-        secondary_path,
-        new_store,
-        primary_snapshot_sha256,
-    )
 }
 
 /// Prepare a secondary transaction for an explicit enrollment namespace.
@@ -275,7 +248,7 @@ pub fn prepare_in(
     })
 }
 
-/// [`publish_with_intent`] with an explicit key: `Some` journals and writes
+/// Journaled publication with an explicit key: `Some` journals and writes
 /// the encrypted envelope; `None` writes the legacy plaintext format
 /// (no-TPM degraded hosts, documented).
 ///
@@ -300,29 +273,12 @@ fn prepare_with_intent_key(
     primary_snapshot_sha256: &str,
     key: Option<&[u8]>,
 ) -> Result<PreparedSecondaryCommit, CommitError> {
-    new_store.validate()?;
     if new_store.primary_snapshot_sha256 != primary_snapshot_sha256 {
         return Err(CommitError::Store(SecondaryStoreError::Invalid(
             "store binding disagrees with the transaction's primary digest".into(),
         )));
     }
-    let plaintext = zeroize::Zeroizing::new(
-        serde_json::to_vec(new_store).map_err(|e| CommitError::Io(e.to_string()))?,
-    );
-    let bytes = zeroize::Zeroizing::new(match key {
-        Some(key) => {
-            let blob = crate::crypto::encrypt(key, &plaintext)
-                .map_err(|e| CommitError::Io(e.to_string()))?;
-            use base64::Engine as _;
-            let envelope = serde_json::json!({
-                "format_version": super::SECONDARY_ENC_ENVELOPE_VERSION,
-                "key_id": irlume_common::sha256_hex(key),
-                "enc": base64::engine::general_purpose::STANDARD.encode(&blob),
-            });
-            serde_json::to_vec(&envelope).map_err(|e| CommitError::Io(e.to_string()))?
-        }
-        None => plaintext.to_vec(),
-    });
+    let bytes = super::encode_secondary_store(new_store, key)?;
     // Writers create the store's directory before publication (the fixed
     // location sits in a `cameras/` subdirectory legacy code never made).
     if let Some(parent) = secondary_path.parent() {
@@ -687,17 +643,11 @@ pub enum GrantDecision {
     Refuse(&'static str),
 }
 
-/// The final grant-boundary check. `current_primary_bytes` MUST be read at
-/// this boundary (not retained from the attempt's start: `rename(2)`
-/// replaces the pathname while old descriptors keep the old bytes).
-/// `current_secondary` is the freshly loaded store; absence refuses.
-///
-/// This function is pure over its inputs so the serialized boundary can be
-/// tested exhaustively without a daemon.
-/// This metadata-only compatibility path admits ordinary groups only. A
-/// split group requires [`grant_boundary_check_bound`] with the retained pair.
+/// Metadata-only compatibility grant-boundary check (test-only; production
+/// uses [`grant_boundary_check_bound`] with the retained pair).
+#[cfg(test)]
 #[must_use]
-pub fn grant_boundary_check(
+fn grant_boundary_check(
     pinned: &GrantContext,
     current_primary_bytes: Option<&[u8]>,
     current_secondary: Option<&SecondaryStore>,
@@ -705,10 +655,13 @@ pub fn grant_boundary_check(
     grant_boundary_check_impl(pinned, None, current_primary_bytes, current_secondary)
 }
 
-/// The grant-boundary check with the exact pair retained at pinning. Every
-/// metadata check of [`grant_boundary_check`] still applies, and the group's
-/// whole binding must equal `pair`, even if generation and group id are unchanged.
-/// Ordinary partial bindings are compared exactly, without completing them.
+/// The final grant-boundary check with the exact pair retained at pinning.
+/// `current_primary_bytes` MUST be read at this boundary (not retained from
+/// the attempt's start: `rename(2)` replaces the pathname while old
+/// descriptors keep the old bytes). `current_secondary` is the freshly loaded
+/// store; absence refuses. The group's whole binding must equal `pair`, even
+/// if generation and group id are unchanged. Ordinary partial bindings are
+/// compared exactly, without completing them.
 #[must_use]
 pub fn grant_boundary_check_bound(
     pinned: &GrantContext,
@@ -768,15 +721,8 @@ fn grant_boundary_check_impl(
     GrantDecision::Grant
 }
 
-/// Convenience: loads the current secondary (journal resolved first) and
-/// reads the primary bytes, then runs [`grant_boundary_check`]. Reading
-/// both AT the boundary is the caller-visible contract.
-///
-/// # Errors
-///
-/// Returns [`CommitError`] when resolution or loading fails; the caller
-/// refuses the attempt (never guesses).
-pub fn grant_boundary_now(
+#[cfg(test)]
+fn grant_boundary_now(
     pinned: &GrantContext,
     secondary_path: &Path,
     primary_path: &Path,
@@ -789,14 +735,8 @@ pub fn grant_boundary_now(
     )
 }
 
-/// [`grant_boundary_now`] lending the request's template key to the
-/// secondary re-read (ADR-0025). Every read and check is unchanged; only the
-/// key resolution is.
-///
-/// # Errors
-///
-/// As [`grant_boundary_now`].
-pub fn grant_boundary_now_with(
+#[cfg(test)]
+fn grant_boundary_now_with(
     pinned: &GrantContext,
     secondary_path: &Path,
     primary_path: &Path,

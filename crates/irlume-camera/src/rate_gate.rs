@@ -143,10 +143,16 @@ impl RateWindow {
         Self::with_capacity(RATE_WINDOW_CAPACITY)
     }
 
-    /// A window that is "ready" after `capacity` positive deltas (<=
-    /// [`RATE_WINDOW_CAPACITY`]). Production uses the full 30; tests use a small
-    /// capacity so continuity fixtures need not supply a full-rate warm-up.
+    /// A window that is "ready" after `capacity` positive deltas (clamped to
+    /// [`RATE_WINDOW_CAPACITY`]). Production uses the full 30; tests use a
+    /// small capacity so continuity fixtures need not supply a full-rate
+    /// warm-up.
     pub(crate) const fn with_capacity(capacity: usize) -> Self {
+        let capacity = if capacity > RATE_WINDOW_CAPACITY {
+            RATE_WINDOW_CAPACITY
+        } else {
+            capacity
+        };
         Self {
             deltas: [0; RATE_WINDOW_CAPACITY],
             capacity,
@@ -269,6 +275,8 @@ impl RateWindow {
 
     /// Exact floor comparison using checked `u128` arithmetic only:
     /// `count * 1_000_000 * floor_den * 100 >= span_us * floor_num * tolerance`.
+    ///
+    /// An empty window (zero measured deltas) fails closed and returns `false`.
     #[must_use]
     pub(crate) fn meets_floor(
         &self,
@@ -276,6 +284,14 @@ impl RateWindow {
         floor_den: u32,
         tolerance_percent: u32,
     ) -> bool {
+        #[cfg(test)]
+        if self.capacity == 0 {
+            // Test-only zero-capacity "no gate" mode (see `push`).
+            return true;
+        }
+        if self.len == 0 {
+            return false;
+        }
         let count = self.len as u128;
         let span = self.span_us() as u128;
         let lhs = count * 1_000_000 * u128::from(floor_den) * 100;
@@ -698,5 +714,37 @@ mod tests {
         // RGB: every measured fleet node needs no flush at all (windows
         // seeded at dequeue 0 deliver 2x-4x the 7.5 fps floor).
         assert_eq!(startup_flush(StreamRole::Rgb), 0);
+    }
+
+    #[test]
+    fn empty_and_seed_only_windows_never_meet_floor() {
+        let mut window = RateWindow::new();
+        assert!(!window.meets_floor(IR_FLOOR_NUM, IR_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
+        assert!(!window.meets_floor(RGB_FLOOR_NUM, RGB_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
+
+        window.observe_success(1_000_000).expect("seed");
+        assert_eq!(window.count(), 0);
+        assert!(!window.meets_floor(IR_FLOOR_NUM, IR_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
+
+        window.observe_success(1_066_666).expect("first delta");
+        assert_eq!(window.count(), 1);
+        assert!(window.meets_floor(IR_FLOOR_NUM, IR_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
+
+        window.reset();
+        assert!(!window.meets_floor(IR_FLOOR_NUM, IR_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
+    }
+
+    #[test]
+    fn with_capacity_clamps_to_rate_window_capacity() {
+        let mut window = RateWindow::with_capacity(RATE_WINDOW_CAPACITY + 16);
+        let mut t = 0_i64;
+        window.observe_success(t).expect("seed");
+        for _ in 0..(RATE_WINDOW_CAPACITY + 10) {
+            t += 66_666;
+            window.observe_success(t).expect("monotonic");
+        }
+        assert_eq!(window.count(), RATE_WINDOW_CAPACITY);
+        assert!(window.ready());
+        assert!(window.meets_floor(IR_FLOOR_NUM, IR_FLOOR_DEN, DEFAULT_TOLERANCE_PERCENT));
     }
 }

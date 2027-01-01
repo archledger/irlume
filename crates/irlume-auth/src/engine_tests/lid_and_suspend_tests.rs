@@ -130,6 +130,7 @@ impl Drop for StandingRestore<'_> {
         self.engine.ir_dev = self.prev_ir.clone();
         self.engine.ir_available = self.prev_ir_available;
         self.engine.standing_built_in_override = None;
+        self.engine.built_in_devices_override.clear();
     }
 }
 
@@ -1059,5 +1060,113 @@ fn open_pair_and_rgb_resume_backoff_schedule_drop_before_sleep_cap_and_rollback(
     assert!(
         t.elapsed() < Duration::from_millis(100),
         "pre-cancelled sleep_cancellable must return immediately"
+    );
+}
+
+#[test]
+fn identify_checks_lid_state_after_prepare_camera_request_device_overrides() {
+    use irlume_camera::test_support::Call;
+    use irlume_common::split_schema::{AuthorizationRecord, SideFields};
+
+    struct ClearDeviceEnv;
+    impl Drop for ClearDeviceEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("IRLUME_RGB_DEVICE");
+            std::env::remove_var("IRLUME_IR_DEVICE");
+        }
+    }
+
+    let _env = env_guard();
+    let mut shared = shared();
+    let _sandbox = Sandbox::new("identify-lid-overrides");
+    let _clear_env = ClearDeviceEnv;
+
+    // Publish a saved split selection so `prepare_camera_request()` resolves
+    // explicit `IRLUME_RGB_DEVICE`/`IRLUME_IR_DEVICE` ordinary overrides via
+    // `set_devices()` instead of retaining standing engine devices unchanged.
+    let side = |identity: &str, path: &str, port| SideFields {
+        identity: identity.into(),
+        path: path.into(),
+        controller: "0000:00:14.0".into(),
+        domain: SplitDomain::Usb2,
+        ports: vec![port],
+    };
+    let split_record = AuthorizationRecord {
+        rgb: side("1234:0001:rgb", "/dev/irlume-lid-split-rgb", 8),
+        ir: side("1234:0002:ir", "/dev/irlume-lid-split-ir", 5),
+    };
+    let split_key = irlume_common::split_key::SplitPairKey::parse_canonical(
+        "split1;1234:0001:rgb|0000:00:14.0|usb2|8;1234:0002:ir|0000:00:14.0|usb2|5",
+    )
+    .unwrap();
+    irlume_common::split_publish::publish_split(&[split_record], Some(&split_key)).unwrap();
+
+    let recorder = Guard::install(&[
+        ordinary_camera(
+            "/devices/lid/builtin",
+            BUILT_IN_ID,
+            true,
+            BUILT_IN_RGB,
+            BUILT_IN_IR,
+            1,
+        ),
+        ordinary_camera(
+            "/devices/lid/external",
+            EXTERNAL_ID,
+            false,
+            EXTERNAL_RGB,
+            EXTERNAL_IR,
+            2,
+        ),
+    ])
+    .unwrap();
+
+    // 1. Standing external + env override to built-in: direct `identify()`
+    //    must apply the override via `prepare_camera_request()` BEFORE checking
+    //    `LidState::Closed` and refuse with `OutcomeCause::LidClosed`.
+    std::env::set_var("IRLUME_RGB_DEVICE", BUILT_IN_RGB);
+    std::env::set_var("IRLUME_IR_DEVICE", BUILT_IN_IR);
+    {
+        let restore = StandingRestore::new(&mut shared.engine);
+        restore.engine.set_devices(EXTERNAL_RGB, EXTERNAL_IR);
+        restore.engine.standing_built_in_override = None;
+        restore.engine.built_in_devices_override = vec![BUILT_IN_RGB.into(), BUILT_IN_IR.into()];
+        let mut scoped = restore.engine.with_lid_state(LidState::Closed);
+        let outcome = scoped.identify().expect("closed-lid refusal is Ok");
+        assert!(!outcome.live);
+        assert_eq!(outcome.cause, Some(OutcomeCause::LidClosed));
+        assert_eq!(outcome.reason, CLOSED_LID_REFUSAL);
+    }
+    assert!(
+        recorder.calls().is_empty(),
+        "built-in override under closed lid must not open any camera"
+    );
+
+    // 2. Standing built-in + env override to external: direct `identify()`
+    //    must apply the override via `prepare_camera_request()` BEFORE checking
+    //    `LidState::Closed`, so it does NOT falsely refuse with `LidClosed`
+    //    and instead reaches the external camera open path.
+    std::env::set_var("IRLUME_RGB_DEVICE", EXTERNAL_RGB);
+    std::env::set_var("IRLUME_IR_DEVICE", EXTERNAL_IR);
+    {
+        let restore = StandingRestore::new(&mut shared.engine);
+        restore.engine.set_devices(BUILT_IN_RGB, BUILT_IN_IR);
+        restore.engine.standing_built_in_override = None;
+        restore.engine.built_in_devices_override = vec![BUILT_IN_RGB.into(), BUILT_IN_IR.into()];
+        let mut scoped = restore.engine.with_lid_state(LidState::Closed);
+        match scoped.identify() {
+            Ok(outcome) => {
+                assert_ne!(outcome.cause, Some(OutcomeCause::LidClosed));
+                assert_ne!(outcome.reason, CLOSED_LID_REFUSAL);
+            }
+            Err(error) => assert!(!error.to_string().contains(CLOSED_LID_REFUSAL)),
+        }
+    }
+    assert!(
+        recorder
+            .calls()
+            .contains(&Call::OpenRgb(EXTERNAL_RGB.into())),
+        "external override under closed lid must reach external RGB open: {:?}",
+        recorder.calls()
     );
 }

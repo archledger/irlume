@@ -379,6 +379,11 @@ impl MeasurementRecord {
             if &rebuilt != evidence {
                 return Err(Error::InvalidRecord("inconsistent rate evidence"));
             }
+            if evidence.rounds_failed > self.arm_failed_rounds {
+                return Err(Error::InvalidRecord(
+                    "role failed rounds exceed arm failed rounds",
+                ));
+            }
         }
         Ok(())
     }
@@ -386,6 +391,12 @@ impl MeasurementRecord {
     /// Re-evaluates acceptance against the record's OWN recorded policy.
     /// The policy travels with the evidence so thresholds cannot be swapped
     /// after the fact.
+    ///
+    /// Empty `rates` is allowed structurally by [`Self::validate`] for refused
+    /// pair records where neither role completed a round, but can never pass
+    /// acceptance: `accepted` is `false` (with `failures` empty unless arm
+    /// failed rounds also exceeded `policy.max_failed_rounds`; pair producers
+    /// append per-role `TooFewCompletedRounds` reasons).
     ///
     /// # Errors
     ///
@@ -432,14 +443,21 @@ impl MeasurementRecord {
                 }
             }
         }
-        if self.arm_failed_rounds > policy.max_failed_rounds {
+        let effective_failed_rounds = self
+            .rates
+            .iter()
+            .map(|(_, evidence)| evidence.rounds_failed)
+            .fold(self.arm_failed_rounds, u32::max);
+        if effective_failed_rounds > policy.max_failed_rounds {
             failures.push(AcceptanceFailure::TooManyFailedRounds {
-                failed: self.arm_failed_rounds,
+                failed: effective_failed_rounds,
                 tolerated: policy.max_failed_rounds,
             });
         }
+        // Empty `rates` may exist structurally on refused pair records where
+        // neither role completed a round, but can never pass acceptance.
         Ok(Acceptance {
-            accepted: failures.is_empty(),
+            accepted: !self.rates.is_empty() && failures.is_empty(),
             failures,
         })
     }
@@ -726,5 +744,54 @@ mod tests {
             record.validate(),
             Err(Error::InvalidRecord("duplicate role"))
         );
+    }
+
+    #[test]
+    fn empty_rates_never_pass_acceptance() {
+        let rounds = vec![round(30, 1_000_000, 80_000, true)];
+        let mut record = record_with(
+            AcceptancePolicy {
+                policy_version: 1,
+                min_completed_rounds: 30,
+                max_failed_rounds: 0,
+                max_inter_frame_gap_us: None,
+                require_all_rounds_meet_floor: true,
+            },
+            &rounds,
+        );
+        record.rates.clear();
+        assert!(record.validate().is_ok());
+        let verdict = record.evaluate_acceptance().unwrap();
+        assert!(!verdict.accepted);
+    }
+
+    #[test]
+    fn per_role_failed_rounds_cannot_bypass_arm_failure_budget() {
+        let rounds = vec![round(30, 1_000_000, 80_000, true)];
+        let mut record = record_with(lenient_policy(), &rounds);
+        record.rates[0].1 = RateEvidence::from_rounds(&rounds, 25).unwrap();
+        record.arm_failed_rounds = 0;
+        assert_eq!(
+            record.validate(),
+            Err(Error::InvalidRecord(
+                "role failed rounds exceed arm failed rounds"
+            ))
+        );
+        assert_eq!(
+            record.evaluate_acceptance(),
+            Err(Error::InvalidRecord(
+                "role failed rounds exceed arm failed rounds"
+            ))
+        );
+
+        record.arm_failed_rounds = 25;
+        let verdict = record.evaluate_acceptance().unwrap();
+        assert!(!verdict.accepted);
+        assert!(verdict
+            .failures
+            .contains(&AcceptanceFailure::TooManyFailedRounds {
+                failed: 25,
+                tolerated: 0,
+            }));
     }
 }

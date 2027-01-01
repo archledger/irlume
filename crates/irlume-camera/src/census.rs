@@ -578,18 +578,27 @@ fn privacy_from_state(observed: std::io::Result<Option<bool>>) -> Option<bool> {
     }
 }
 
-// Unlike the capture path's best-effort boolean, a census observation must
-// distinguish a failed read from a confirmed released/absent privacy control.
-fn privacy_observed(device: &str) -> Option<bool> {
-    let _permit = crate::lease::permit_for_endpoint(
+// Query formats and privacy shutter from a single V4L2 device open so census
+// does not open each real video node twice. Unlike the capture path's
+// best-effort privacy boolean, a census observation distinguishes a failed
+// read from a confirmed released/absent privacy control.
+fn probe_formats_and_privacy(device: &str) -> (Option<Vec<[u8; 4]>>, Option<bool>) {
+    crate::hostfs::check_probe(device);
+    let Ok(_permit) = crate::lease::permit_for_endpoint(
         device,
         crate::lease::CameraOperationKind::Diagnostics,
         std::time::Duration::from_secs(2),
-    )
-    .ok()?;
-    crate::hostfs::check_probe(device);
-    let dev = crate::hostfs::open_video(device).ok()?;
-    privacy_from_state(crate::privacy_state(&dev))
+    ) else {
+        return (None, None);
+    };
+    let Ok(dev) = crate::hostfs::open_video(device) else {
+        return (None, None);
+    };
+    let fourccs = v4l::video::Capture::enum_formats(&dev)
+        .ok()
+        .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect());
+    let privacy = privacy_from_state(crate::privacy_state(&dev));
+    (fourccs, privacy)
 }
 
 /// Gather one node's classification facts from the live device and sysfs.
@@ -598,6 +607,22 @@ fn facts_for(
     path: &str,
     role: crate::Role,
     paired: &std::collections::HashSet<String>,
+) -> NodeFacts {
+    facts_for_with_probe(
+        path,
+        role,
+        paired,
+        crate::media_graph::node_is_capture,
+        probe_formats_and_privacy,
+    )
+}
+
+fn facts_for_with_probe(
+    path: &str,
+    role: crate::Role,
+    paired: &std::collections::HashSet<String>,
+    media_graph_is_capture: impl FnOnce(&str) -> Option<bool>,
+    probe: impl FnOnce(&str) -> (Option<Vec<[u8; 4]>>, Option<bool>),
 ) -> NodeFacts {
     let (driver, on_usb) = crate::node_backend(path).unwrap_or_else(|error| {
         // node_backend resolves the PHYSICAL device, which virtual nodes
@@ -636,7 +661,18 @@ fn facts_for(
         (format!("unknown driver ({error})"), false)
     });
     let usb_id = crate::physical_device_id(path).and_then(|dir| crate::read_vidpid(&dir));
-    let fourccs = crate::node_capture_formats_probed(path);
+    // Virtual drivers never feed camera evidence and their formats are
+    // discarded in `node_entry_from_facts`. UVC metadata companion nodes
+    // classified by `/dev/media*` must not be opened either, because opening a
+    // UVC metadata node on kernels before 6.16 powers up the camera and blinks
+    // the privacy LED (see `media_graph.rs`).
+    let (fourccs, privacy) = if DUMMY_DRIVERS.contains(&driver.as_str()) {
+        (None, None)
+    } else if role == Role::Other && media_graph_is_capture(path) == Some(false) {
+        (Some(Vec::new()), None)
+    } else {
+        probe(path)
+    };
     // sysfs only, and only for the one format shape the rule covers: the
     // census never streams a frame to decide a role (ADR-0031 §1).
     let luma_ir_check = fourccs
@@ -673,7 +709,7 @@ fn facts_for(
             "removable" => Some(true),
             _ => None,
         },
-        privacy: privacy_observed(path),
+        privacy,
         paired: paired.contains(path),
         luma_ir_check,
         mjpg_ir_check,
@@ -3383,5 +3419,93 @@ mod tests {
             split_pair_candidate_hint(&[paired_rgb, paired_ir, unpaired_internal_rgb]),
             None
         );
+    }
+
+    #[test]
+    fn facts_for_skips_device_probes_for_dummy_and_media_graph_metadata_nodes() {
+        let _env = crate::testenv::env_lock();
+        let fixture = crate::hostfs::test::fixture_with(|dev, sys| {
+            // Virtual driver node (v4l2loopback).
+            let v_dir = sys.join("class/video4linux/video10");
+            std::fs::create_dir_all(&v_dir).unwrap();
+            std::fs::create_dir_all(sys.join("module/v4l2loopback")).unwrap();
+            std::os::unix::fs::symlink(sys.join("module/v4l2loopback"), v_dir.join("driver"))
+                .unwrap();
+            std::fs::write(dev.join("video10"), b"").unwrap();
+
+            // Physical UVC video + metadata nodes under USB.
+            let usb = sys.join("devices/pci0000:00/usb1/1-2");
+            let iface = usb.join("1-2:1.0");
+            std::fs::create_dir_all(&iface).unwrap();
+            std::fs::create_dir_all(sys.join("bus/usb/drivers/uvcvideo")).unwrap();
+            std::os::unix::fs::symlink(sys.join("bus/usb/drivers/uvcvideo"), iface.join("driver"))
+                .unwrap();
+            std::fs::write(usb.join("idVendor"), "046d").unwrap();
+            std::fs::write(usb.join("idProduct"), "085e").unwrap();
+            for name in ["video0", "video1"] {
+                let class = sys.join("class/video4linux").join(name);
+                std::fs::create_dir_all(&class).unwrap();
+                std::os::unix::fs::symlink(&iface, class.join("device")).unwrap();
+                std::fs::write(dev.join(name), b"").unwrap();
+            }
+        });
+
+        let dummy_path = fixture.dev().join("video10").to_string_lossy().into_owned();
+        let mut dummy_probes = 0usize;
+        let dummy_facts = facts_for_with_probe(
+            &dummy_path,
+            Role::Rgb,
+            &Default::default(),
+            |_| panic!("dummy node must not query media graph"),
+            |_| {
+                dummy_probes += 1;
+                (Some(vec![*b"YUYV"]), Some(false))
+            },
+        );
+        assert_eq!(dummy_probes, 0);
+        assert_eq!(dummy_facts.fourccs, None);
+        assert_eq!(dummy_facts.privacy, None);
+        assert_eq!(
+            node_entry_from_facts(&dummy_facts).class,
+            CensusClass::DummyNode
+        );
+
+        let meta_path = fixture.dev().join("video1").to_string_lossy().into_owned();
+        let mut meta_probes = 0usize;
+        let meta_facts = facts_for_with_probe(
+            &meta_path,
+            Role::Other,
+            &Default::default(),
+            |_| Some(false),
+            |_| {
+                meta_probes += 1;
+                (Some(Vec::new()), Some(false))
+            },
+        );
+        assert_eq!(meta_probes, 0);
+        assert_eq!(meta_facts.fourccs, Some(Vec::new()));
+        assert_eq!(meta_facts.privacy, None);
+        let meta_entry = node_entry_from_facts(&meta_facts);
+        assert_eq!(meta_entry.class, CensusClass::MetadataOnly);
+        assert!(meta_entry
+            .evidence
+            .iter()
+            .any(|line| line.contains("no capture format advertised")));
+
+        let rgb_path = fixture.dev().join("video0").to_string_lossy().into_owned();
+        let mut rgb_probes = 0usize;
+        let rgb_facts = facts_for_with_probe(
+            &rgb_path,
+            Role::Rgb,
+            &Default::default(),
+            |_| Some(true),
+            |_| {
+                rgb_probes += 1;
+                (Some(vec![*b"YUYV"]), Some(false))
+            },
+        );
+        assert_eq!(rgb_probes, 1);
+        assert_eq!(rgb_facts.fourccs, Some(vec![*b"YUYV"]));
+        assert_eq!(rgb_facts.privacy, Some(false));
     }
 }

@@ -470,7 +470,7 @@ fn batch_rejects_unbounded_count_before_open() {
 fn batch_deadline_equality_prevents_open() {
     let mut fixture = BatchFixture::new(5);
     fixture.now.set(fixture.request.deadline);
-    assert!(fixture.run("").is_err());
+    assert!(matches!(fixture.run(""), Err(Error::DeadlineExpired)));
     assert!(fixture.events.borrow().is_empty());
 }
 
@@ -525,7 +525,10 @@ fn batch_checks_deadline_after_open_capture_close_validation_and_lease() {
         "lease deadline",
     ] {
         let mut fixture = BatchFixture::new(5);
-        assert!(fixture.run(fault).is_err(), "{fault}");
+        assert!(
+            matches!(fixture.run(fault), Err(Error::DeadlineExpired)),
+            "{fault}"
+        );
         let events = fixture.events.borrow();
         for role in ["rgb", "ir"] {
             if events.contains(&format!("{role} open")) {
@@ -815,7 +818,7 @@ fn rgb_batch_rejects_unbounded_count_before_open() {
 fn rgb_batch_deadline_equality_prevents_open() {
     let mut fixture = RgbBatchFixture::new(5);
     fixture.now.set(fixture.request.deadline);
-    assert!(fixture.run("").is_err());
+    assert!(matches!(fixture.run(""), Err(Error::DeadlineExpired)));
     assert!(fixture.events.borrow().is_empty());
 }
 
@@ -848,7 +851,10 @@ fn rgb_batch_checks_deadline_after_open_capture_close_and_lease() {
         "lease deadline",
     ] {
         let mut fixture = RgbBatchFixture::new(5);
-        assert!(fixture.run(fault).is_err(), "{fault}");
+        assert!(
+            matches!(fixture.run(fault), Err(Error::DeadlineExpired)),
+            "{fault}"
+        );
         let events = fixture.events.borrow();
         if events.contains(&"rgb open".to_string()) {
             assert!(events.contains(&"rgb close".to_string()), "{fault}");
@@ -1353,7 +1359,7 @@ fn rgb_batch_overlapped_post_join_deadline_cancel_and_lease_error_reject_batch()
                 panic!("expired batch must not spawn worker")
             }),
         );
-        assert!(matches!(result, Err(Error::Hardware(_))));
+        assert!(matches!(result, Err(Error::DeadlineExpired)));
     }
 
     // 2. Deadline expiring DURING handle.join() rejects the batch without
@@ -1411,7 +1417,7 @@ fn rgb_batch_overlapped_post_join_deadline_cancel_and_lease_error_reject_batch()
                 Some(())
             }),
         );
-        assert!(matches!(result, Err(Error::Hardware(_))));
+        assert!(matches!(result, Err(Error::DeadlineExpired)));
         assert_eq!(*events.borrow(), ["rgb open", "rgb close"]);
     }
 
@@ -1725,6 +1731,8 @@ fn deferred_overlapped_batch_releases_ir_immediately_on_error_validation_lease_a
             assert!(outcome.is_err(), "worker panic must resume");
         } else if case == "cancelled" {
             assert!(matches!(outcome.unwrap(), Err(Error::Preempted(_))));
+        } else if case == "post-capture deadline" {
+            assert!(matches!(outcome.unwrap(), Err(Error::DeadlineExpired)));
         } else {
             assert!(outcome.unwrap().is_err(), "{case} must fail");
         }

@@ -1070,10 +1070,7 @@ impl Engine {
                     engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
                 });
                 self.clear_pad_vote_state();
-                if Instant::now() >= deadline {
-                    return Ok(expired());
-                }
-                outcome
+                finish_grouped_outcome(outcome, deadline, Instant::now())
             }
         }
     }
@@ -1409,22 +1406,68 @@ impl Engine {
         let enr = resolved_enr
             .as_ref()
             .expect("enrollment resolved before grouped RGB-only decision");
-        match prepared {
-            PreparedGroup::Refused(outcome) => Ok(outcome),
-            PreparedGroup::Ready(a) => {
-                if Instant::now() >= deadline {
-                    self.clear_pad_vote_state();
-                    return Ok(expired());
-                }
-                let outcome = self.with_grouped_deadline_active(|engine| {
-                    engine.authenticate_qualified_assessment(enr, purpose, service, *a, diagnostics)
-                });
-                self.clear_pad_vote_state();
-                if Instant::now() >= deadline {
-                    return Ok(expired());
-                }
-                outcome
-            }
+        self.finish_grouped(enr, purpose, service, prepared, deadline, diagnostics)
+    }
+}
+
+/// Finalize a completed grouped-attempt assessment outcome against `deadline`.
+///
+/// Cancellation, lease/hardware, and storage errors propagate as `Err` even
+/// when `now >= deadline`, matching `authenticate_grouped_once`; only an `Ok`
+/// outcome past the deadline converts into `Ok(DeadlineExpired)`.
+fn finish_grouped_outcome(
+    outcome: irlume_common::Result<Outcome>,
+    deadline: Instant,
+    now: Instant,
+) -> irlume_common::Result<Outcome> {
+    match outcome {
+        Err(error) => Err(error),
+        Ok(_) if now >= deadline => Ok(expired()),
+        Ok(outcome) => Ok(outcome),
+    }
+}
+
+#[cfg(test)]
+mod finish_grouped_tests {
+    use super::*;
+
+    fn sample_grant() -> Outcome {
+        Outcome {
+            granted: true,
+            score: 0.9,
+            live: true,
+            reason: "matched".into(),
+            kind: OutcomeKind::Granted,
+            cause: None,
         }
+    }
+
+    #[test]
+    fn finish_grouped_outcome_preserves_errors_past_deadline() {
+        let now = Instant::now();
+        let past_deadline = now;
+        for error in [
+            irlume_common::Error::Preempted("cancelled".into()),
+            irlume_common::Error::CameraUnavailable("lost camera".into()),
+            irlume_common::Error::Hardware("v4l2 fault".into()),
+            irlume_common::Error::Enrollment("corrupt enrollment".into()),
+            irlume_common::Error::DeadlineExpired,
+        ] {
+            let expected = std::mem::discriminant(&error);
+            let actual = finish_grouped_outcome(Err(error), past_deadline, now)
+                .expect_err("errors past deadline must not turn into Ok(DeadlineExpired)");
+            assert_eq!(std::mem::discriminant(&actual), expected);
+        }
+
+        let expired_ok = finish_grouped_outcome(Ok(sample_grant()), past_deadline, now)
+            .expect("Ok past deadline maps to DeadlineExpired");
+        assert!(!expired_ok.granted);
+        assert_eq!(expired_ok.kind, OutcomeKind::DeadlineExpired);
+
+        let future_deadline = now + std::time::Duration::from_secs(5);
+        let timely = finish_grouped_outcome(Ok(sample_grant()), future_deadline, now)
+            .expect("Ok before deadline passes through");
+        assert!(timely.granted);
+        assert_eq!(timely.kind, OutcomeKind::Granted);
     }
 }

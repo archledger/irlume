@@ -249,11 +249,8 @@ mod rate_gate;
 mod sequential_batch;
 mod split_capture;
 pub use sequential_batch::{
-    capture_rgb_denoised_batch_from_session, capture_rgb_denoised_batch_from_session_overlapped,
-    capture_rgb_denoised_batch_overlapped, capture_rgb_denoised_batch_with_control,
-    capture_sequential_batch_observed, capture_sequential_batch_overlapped,
-    capture_sequential_batch_overlapped_deferred, capture_sequential_batch_with_control,
-    capture_sequential_batch_with_progress, DeferredSequentialBatch, OverlapStop, OverlappedBatch,
+    capture_rgb_denoised_batch_from_session_overlapped,
+    capture_sequential_batch_overlapped_deferred, DeferredSequentialBatch, OverlapStop,
     RgbBatchRequest, SequentialBatchPhase, SequentialBatchRequest,
 };
 pub use split_capture::{
@@ -6919,8 +6916,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 // early-delivery slope) that a 5-delta point sample cannot
                 // carry, while a genuinely slow stream still misses,
                 // invalidates, and re-establishes from scratch.
-                while self.rate_window.count()
-                    < rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS
+                while self.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
+                    && self.rate_window.count()
+                        < rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS
                     && attempts < MAX_RATE_FILL_ATTEMPTS
                     && !self.rate_window.meets_floor(
                         policy.floor_num(),
@@ -6932,10 +6930,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
                     attempts += 1;
                 }
                 // Admission consumes at least `CONTINUITY_PROBE_DELTAS`
-                // sound deltas: error-marked dequeues contribute nothing and
-                // an empty window meets the floor vacuously, so the delta
-                // count is the floor of the evidence a probe may admit on
-                // (#1034).
+                // sound deltas: error-marked dequeues contribute nothing, and
+                // 1..`CONTINUITY_PROBE_DELTAS` deltas must not admit a probe,
+                // so the delta count is the minimum evidence floor (#1034).
                 if self.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
                     && self.rate_window.meets_floor(
                         policy.floor_num(),
@@ -8597,6 +8594,7 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
         // 15-delta window and both miss a 5-delta point sample; a genuinely
         // slow stream escalates to a miss here and takes the full path.
         while !pair_parked_now()
+            && stream.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
             && stream.rate_window.count() < rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS
             && attempts < MAX_RATE_FILL_ATTEMPTS
             && !stream.rate_window.meets_floor(
@@ -8630,9 +8628,9 @@ fn drain_until_both_ready_with_obs_hook<S: ValidatedStream>(
             attempts += 1;
         }
         // Same delta-count floor as the single-stream admission: a window
-        // below `CONTINUITY_PROBE_DELTAS` carries no continuity evidence (an
-        // empty window meets the floor vacuously when every dequeue was
-        // driver-marked error), so it must never admit (#1034).
+        // below `CONTINUITY_PROBE_DELTAS` (0..4 sound deltas, e.g. when
+        // dequeues were driver-marked errors) lacks sufficient continuity
+        // evidence and must never admit (#1034).
         if !pair_parked_now() {
             if *parked_startup == 0
                 && stream.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
@@ -15047,6 +15045,7 @@ pub fn rgb_node_formats(device: &str) -> Vec<[u8; 4]> {
 /// refused or open failed), `Some(list)` means it answered, and an EMPTY list
 /// is a real answer (a metadata node advertises no capture format). Callers
 /// that only need best-effort formats keep [`rgb_node_formats`].
+#[cfg(test)]
 pub(crate) fn node_capture_formats_probed(device: &str) -> Option<Vec<[u8; 4]>> {
     hostfs::check_probe(device);
     let _permit = lease::permit_for_endpoint(

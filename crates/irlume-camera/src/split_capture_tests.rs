@@ -2298,7 +2298,10 @@ fn split_batch_refuses_counts_outside_one_through_five_and_expired_deadlines() {
         },
         |_| Ok(Vec::new()),
     );
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(Error::DeadlineExpired)),
+        "expected Error::DeadlineExpired"
+    );
     assert!(
         !opened.get(),
         "an expired deadline refuses before any capture"

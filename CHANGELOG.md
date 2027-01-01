@@ -5,6 +5,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Pin `packaging/debian/build-deb.sh` `--offline` and `--litert-capable`
+  builds to the signed `0.22.0` Debian donor
+  (`e70706a99b5beed68a6e62c3d01c890b1b31470ca9931e4e7793726c857cbcb4`),
+  updating `scripts/test-deb-container-build.sh`,
+  `packaging/debian/test-litert-backend-package.py`, and
+  `docs/security/LITERT_OPT_IN_QUALIFICATION.md`.
+
 ## [0.22.0] - 2027-01-01
 
 ### Added

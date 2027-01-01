@@ -3097,6 +3097,68 @@ mod tests {
     }
 
     #[test]
+    fn padded_fourcc_stream_contract_is_omitted_for_legacy_trace_subscribers() {
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, ExactFraction, ExactStreamContract, FourCc,
+        };
+
+        let make_contract = |fourcc: &[u8; 4]| ExactStreamContract {
+            width: 640,
+            height: 480,
+            fourcc: FourCc::new(*fourcc).unwrap(),
+            interval: ExactFraction::new(1, 30).unwrap(),
+        };
+        let padded_ev = TraceEventKind::StreamContract {
+            role: CameraRoleLabel::Ir,
+            requested: make_contract(b"Y8  "),
+            accepted: make_contract(b"Y16 "),
+        };
+        let graphic_ev = TraceEventKind::StreamContract {
+            role: CameraRoleLabel::Rgb,
+            requested: make_contract(b"YUYV"),
+            accepted: make_contract(b"MJPG"),
+        };
+
+        // Schema 9 delivers both contracts in monotonic sequence order.
+        let state9 = DiagnosticState::default();
+        let sub9 = state9
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op9 = state9.begin(OperationClass::Authentication);
+        op9.emit_trace(padded_ev.clone());
+        op9.emit_trace(graphic_ev.clone());
+        let mut records9: Vec<_> = sub9.receiver.try_iter().collect();
+        records9.extend(sub9.finish(CategoricalOutcome::Completed));
+        assert_eq!(records9.len(), 4);
+        assert_eq!(records9[1].event, padded_ev);
+        assert_eq!(records9[2].event, graphic_ev);
+        assert_eq!(records9[3].sequence, 3);
+
+        // Legacy subscribers (schemas 1..=8) omit the padded StreamContract
+        // before queue accounting while still receiving graphic-only contracts.
+        for older in [LEGACY_TRACE_SCHEMA_VERSION, V8_TRACE_SCHEMA_VERSION] {
+            let state = DiagnosticState::default();
+            let sub = state
+                .subscribe_trace_with_capacity(0, 60_000, Some(older), 2)
+                .unwrap();
+            let op = state.begin(OperationClass::Authentication);
+            op.emit_trace(padded_ev.clone());
+            op.emit_trace(graphic_ev.clone());
+            let mut records: Vec<_> = sub.receiver.try_iter().collect();
+            records.extend(sub.finish(CategoricalOutcome::Completed));
+            assert!(records.iter().all(|r| r.trace_schema == older));
+            assert!(!records
+                .iter()
+                .any(|r| matches!(r.event, TraceEventKind::EventsDropped { .. })));
+            assert_eq!(records.len(), 3, "schema {older}: {records:?}");
+            assert_eq!(records[0].sequence, 0);
+            assert_eq!(records[1].event, graphic_ev);
+            assert_eq!(records[1].sequence, 1);
+            assert_eq!(records[2].sequence, 2);
+        }
+    }
+
+    #[test]
     fn speculative_identity_inference_does_not_split_active_capture_round() {
         use irlume_common::diagnostics::{SpeculativeIdentityOutcome, TraceStage};
 

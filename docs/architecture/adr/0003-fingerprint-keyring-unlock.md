@@ -701,11 +701,12 @@ to re-login, or inside sessions carrying dynamic non-root supplementary groups).
    ambient capabilities.
 2. **`EnterUserAction::AlreadyTarget` keeps all UID/GID/capability checks and
    blocks unexpected `gid 0`.**
-   When already running as the target account, `enter_user` (and direct
-   `verify_credentials` self-checks) still clears capabilities and verifies
-   exact real, effective, saved, and filesystem UID/GID equality plus zero
-   effective, permitted, inheritable, and ambient capabilities, while tolerating
-   drifted or extra non-root supplementary groups and rejecting any `gid 0`
+   When already running as the target account, `enter_user` clears capabilities
+   before credential verification, and both `enter_user` and direct
+   `verify_credentials` self-checks verify exact real, effective, saved, and
+   filesystem UID/GID equality against the target account plus zero effective,
+   permitted, inheritable, and ambient capabilities, while tolerating drifted
+   or extra non-root supplementary groups and rejecting any `gid 0`
    supplementary group not present in the target account's NSS group list
    (`GroupCheck::NoUnexpectedRootGroup`, failing closed if `getgroups(2)` or
    `getgrouplist(3)` fails when `gid 0` is held).
@@ -716,8 +717,10 @@ to re-login, or inside sessions carrying dynamic non-root supplementary groups).
   supplementary groups can arm and reseal keyrings without re-logging in.
 - The privilege boundary holds: every root-to-user privilege drop continues to
   enforce exact NSS supplementary-group normalization after `initgroups(3)`, and
-  an already-unprivileged helper cannot retain `uid 0`, `gid 0`, saved root IDs,
-  any Linux capability, or an unexpected `gid 0` supplementary group.
+  an already-unprivileged helper cannot retain `uid 0`, any UID/GID mismatched
+  against the target account (including an unexpected `gid 0` primary or
+  supplementary group not configured for that account), saved root IDs, or any
+  Linux capability.
 
 ### Acceptance tests
 

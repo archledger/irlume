@@ -555,24 +555,41 @@ in
 
       # A lock screen grants outright (`sufficient`, no `kr`, no landing).
       # Compute an unoccupied slot dynamically via `slotBefore` ahead of the
-      # first password verifier or delegation rule (preferring a known
-      # password stack when a policy delegation sits above it, and falling
-      # back to the first enabled rule or 11000 on an empty chain). This
-      # avoids order collisions with rules at order 11000 (such as
-      # `pam_ussh`) and ensures `useDefaultRules = false` lock stacks
-      # delegating `substack login` at order 10100 run face auth before the
-      # substack rather than after it.
+      # earliest known password delegation, `pam_unix.so`, or non-required
+      # `pam_fprintd.so` (`sufficient`/`optional`, never `required`/`requisite`)
+      # rule, falling back to the first delegation, first enabled rule, or
+      # 11000 on an empty chain. This avoids order collisions with rules at
+      # order 11000 (such as `pam_ussh`), keeps `pam_irlume.so` ahead of
+      # blocking `fprintAuth` (`pam_fprintd.so` at order 11400) and `pam_unix`,
+      # and ensures `useDefaultRules = false` lock stacks delegating
+      # `substack login` at order 10100 run face auth before the substack.
       lockAnchor =
         let
           firstNamed = if named == [ ] then null else lib.head named;
           firstDeleg = if delegating == [ ] then null else lib.head delegating;
+          firstFprint =
+            let
+              fprintRules = lib.filter (
+                r:
+                moduleName r.modulePath == "pam_fprintd.so"
+                && (
+                  let c = norm r.control;
+                  in c == "sufficient" || c == "optional"
+                )
+              ) rendered;
+            in
+            if fprintRules == [ ] then null else lib.head fprintRules;
+          preferred = lib.filter (r: r != null) [
+            firstNamed
+            firstUnix
+            firstFprint
+          ];
+          earliestPreferred = lib.foldl' (
+            acc: r: if acc == null || r.order < acc.order then r else acc
+          ) null preferred;
         in
-        if firstNamed != null && firstUnix != null then
-          if firstNamed.order <= firstUnix.order then firstNamed else firstUnix
-        else if firstNamed != null then
-          firstNamed
-        else if firstUnix != null then
-          firstUnix
+        if earliestPreferred != null then
+          earliestPreferred
         else if firstDeleg != null then
           firstDeleg
         else if rendered != [ ] then

@@ -2550,4 +2550,52 @@ fn active_display_manager_handles_nixos_masked_dangling_and_preset_units() {
             Some("display-manager")
         );
     }
+
+    // (f) A live literal instance (`ly@tty2.service` in `/etc` or `/usr/lib`)
+    //     takes precedence over a masked template (`ly@.service -> /dev/null`),
+    //     while a `.wants` link backed only by the masked template is skipped.
+    {
+        let dir = TestDir::new("dm-literal-instance-beats-template-mask");
+        let etc_systemd = dir.0.join("etc/systemd/system");
+        let wants = etc_systemd.join("multi-user.target.wants");
+        let usr_systemd = dir.0.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&usr_systemd).unwrap();
+
+        // Template is masked in /etc, while /usr/lib ships a literal instance
+        // `ly@tty2.service` that `.wants/ly@tty2.service` links to.
+        std::fs::write(
+            usr_systemd.join("ly@.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("ly@.service")).unwrap();
+        std::fs::write(
+            usr_systemd.join("ly@tty2.service"),
+            "[Service]\nExecStart=/usr/bin/ly-dm\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@tty2.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0).as_deref(), Some("ly"));
+
+        // Masking the literal instance itself in /etc still masks it.
+        std::os::unix::fs::symlink("/dev/null", etc_systemd.join("ly@tty2.service")).unwrap();
+        assert_eq!(active_display_manager_in(&dir.0), None);
+        std::fs::remove_file(etc_systemd.join("ly@tty2.service")).unwrap();
+
+        // Removing the literal instance so `.wants/ly@tty2.service` falls back
+        // to the masked template `ly@.service` skips `ly`.
+        std::fs::remove_file(usr_systemd.join("ly@tty2.service")).unwrap();
+        std::fs::remove_file(wants.join("ly@tty2.service")).unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/ly@.service",
+            wants.join("ly@tty2.service"),
+        )
+        .unwrap();
+        assert_eq!(active_display_manager_in(&dir.0), None);
+    }
 }

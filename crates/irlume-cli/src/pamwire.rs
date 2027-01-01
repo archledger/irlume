@@ -2947,15 +2947,32 @@ fn dm_from_unit_file(root: &Path, unit_path: &Path) -> Option<String> {
     None
 }
 
-/// Whether `unit_name` is masked in `/etc/systemd/system` or
-/// `/run/systemd/system` (checked in systemd priority order, stopping at the
-/// first non-absent entry so a live `/etc` override beats a `/run` mask).
-fn unit_is_masked_in(root: &Path, unit_name: &str) -> bool {
-    for dir in ["etc/systemd/system", "run/systemd/system"] {
-        match resolve_unit_under_root(root, &root.join(dir).join(unit_name)) {
+/// Whether a unit named in a `.wants` directory is masked in systemd priority
+/// order.
+///
+/// Systemd resolves a literal instance (`ly@tty2.service`) across `/etc`,
+/// `/run`, and `/usr/lib` before falling back to its template (`ly@.service`).
+/// A live literal instance therefore takes precedence over a masked template.
+fn wants_unit_is_masked_in(root: &Path, name: &str, base: &str) -> bool {
+    for dir in [
+        "etc/systemd/system",
+        "run/systemd/system",
+        "usr/lib/systemd/system",
+    ] {
+        match resolve_unit_under_root(root, &root.join(dir).join(name)) {
             UnitTarget::Absent => continue,
             UnitTarget::Masked => return true,
             UnitTarget::File(_) => return false,
+        }
+    }
+    if name.contains('@') {
+        let template = format!("{base}@.service");
+        for dir in ["etc/systemd/system", "run/systemd/system"] {
+            match resolve_unit_under_root(root, &root.join(dir).join(&template)) {
+                UnitTarget::Absent => continue,
+                UnitTarget::Masked => return true,
+                UnitTarget::File(_) => return false,
+            }
         }
     }
     false
@@ -2996,10 +3013,7 @@ fn display_manager_from_wants_in(root: &Path) -> Option<String> {
             if !matches!(resolve_unit_under_root(root, &path), UnitTarget::File(_)) {
                 continue;
             }
-            if unit_is_masked_in(root, &name) {
-                continue;
-            }
-            if name.contains('@') && unit_is_masked_in(root, &format!("{base}@.service")) {
+            if wants_unit_is_masked_in(root, &name, base) {
                 continue;
             }
             return Some(base.to_string());

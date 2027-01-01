@@ -81,7 +81,7 @@ sudo irlume keyring arm
 The module classifies named PAM services automatically:
 
 - **Login greeters (`sddm`, `gdm-password`, `greetd`, `ly`, `login`):** Receive the `kr` keyring-continue argument so cold face login lets `pam_kwallet` or `pam_gnome_keyring` and `pam_unix` run with the unsealed login password when one is armed, and grants outright when none is armed. `substack` greeters (such as current nixpkgs SDDM) use `[success=1 default=ignore]` with a `pam_permit.so` landing; flat chains and `include` stacks use `sufficient` with no landing.
-- **Lock screens (`kde`, `kscreensaver`, `xscreensaver`, `gnome-screensaver`, `swaylock`, `i3lock`, `hyprlock`, `gtklock`, `waylock`, `cinnamon-screensaver`):** Receive `sufficient` without `kr`, because the wallet is already open and verify-only unlock stacks grant outright. The rule is placed dynamically right before the first password verifier or delegation rule so it neither collides with modules at order `11000` (such as `pam_ussh`) nor lands after a `useDefaultRules = false` `substack login` rule.
+- **Lock screens (`kde`, `kscreensaver`, `xscreensaver`, `gnome-screensaver`, `swaylock`, `i3lock`, `hyprlock`, `gtklock`, `waylock`, `cinnamon-screensaver`):** Receive `sufficient` without `kr`, because the wallet is already open and verify-only unlock stacks grant outright. The rule is placed dynamically right before the earliest password verifier, non-required fingerprint verifier (`pam_fprintd.so`), or delegation rule so it neither collides with modules at order `11000` (such as `pam_ussh`), lands behind blocking `fprintAuth`, nor lands after a `useDefaultRules = false` `substack login` rule.
 
 Unrecognized service names default to `"login"`. Override explicitly when needed:
 

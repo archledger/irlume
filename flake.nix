@@ -244,10 +244,13 @@
                   services.displayManager.sddm.enable = true;
                   security.pam.services.login.fprintAuth = true;
                   security.pam.services.login.oo7.enable = true;
-                  security.pam.services.kde.rules.auth.ussh-slot = {
-                    control = "sufficient";
-                    modulePath = "/lib/security/pam_ussh.so";
-                    order = 11000;
+                  security.pam.services.kde = {
+                    fprintAuth = true;
+                    rules.auth.ussh-slot = {
+                      control = "sufficient";
+                      modulePath = "/lib/security/pam_ussh.so";
+                      order = 11000;
+                    };
                   };
                   security.pam.services.swaylock = {
                     useDefaultRules = false;
@@ -599,6 +602,16 @@
             lockWithUssh = [
               (plain "ussh" "sufficient" "/lib/security/pam_ussh.so" 11000)
             ] ++ flatShape;
+            lockWithFprint = [
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
+            lockWithUsshAndFprint = [
+              (plain "ussh" "sufficient" "/lib/security/pam_ussh.so" 11000)
+              (plain "fprintd" "sufficient" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
+            lockWithRequiredFprint = [
+              (plain "fprintd" "required" "/lib/security/pam_fprintd.so" 11400)
+            ] ++ flatShape;
             genText = ''
               # Authentication management.
               auth optional /lib/security/pam_env.so # policy-env (order 10100)
@@ -663,9 +676,11 @@
           assert (lineIndexOf sddmFprintOo7Text "substack login") + 1 == (lineIndexOf sddmFprintOo7Text "pam_permit.so");
           assert (lineIndexOf kdeUsshText "pam_ussh.so") != -1;
           assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") != -1;
+          assert (lineIndexOf kdeUsshText "pam_fprintd.so") != -1;
           assert (lineIndexOf kdeUsshText "pam_unix.so likeauth") != -1;
           assert (lineIndexOf kdeUsshText "pam_ussh.so") < (lineIndexOf kdeUsshText "pam_irlume.so unseal");
-          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") < (lineIndexOf kdeUsshText "pam_unix.so likeauth");
+          assert (lineIndexOf kdeUsshText "pam_irlume.so unseal") + 1 == (lineIndexOf kdeUsshText "pam_fprintd.so");
+          assert (lineIndexOf kdeUsshText "pam_fprintd.so") < (lineIndexOf kdeUsshText "pam_unix.so likeauth");
           assert sysLockAndModules.config.security.pam.services.kde.rules.auth.irlume.order != 11000;
           assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") != -1;
           assert (lineIndexOf swaylockSubText "pam_irlume.so unseal") + 1 == (lineIndexOf swaylockSubText "substack login");
@@ -711,8 +726,13 @@
           assert (r "login" flatShape).ok && (r "login" flatShape).unsealOrder == 11650 && !(r "login" flatShape).landingEnable;
           assert (r "lock" flatShape).ok && (r "lock" flatShape).unsealOrder == 11650 && !(r "lock" flatShape).landingEnable;
           # Lock-screen placement avoids colliding with order 11000 (`pam_ussh`
-          # or `lockSubStack`) and precedes `substack login` at order 10100.
+          # or `lockSubStack`), precedes non-required `pam_fprintd.so` (11400)
+          # while staying after `required` `pam_fprintd.so`, and precedes
+          # `substack login` at order 10100.
           assert (r "lock" lockWithUssh).ok && (r "lock" lockWithUssh).unsealOrder == 11699 && !(r "lock" lockWithUssh).landingEnable;
+          assert (r "lock" lockWithFprint).ok && (r "lock" lockWithFprint).unsealOrder == 11350 && !(r "lock" lockWithFprint).landingEnable;
+          assert (r "lock" lockWithUsshAndFprint).ok && (r "lock" lockWithUsshAndFprint).unsealOrder == 11399 && !(r "lock" lockWithUsshAndFprint).landingEnable;
+          assert (r "lock" lockWithRequiredFprint).ok && (r "lock" lockWithRequiredFprint).unsealOrder == 11699 && !(r "lock" lockWithRequiredFprint).landingEnable;
           assert (r "lock" sddmShape).ok && (r "lock" sddmShape).unsealOrder == 10050 && !(r "lock" sddmShape).landingEnable;
           # `pam_fprintd.so` (sufficient) and `pam_oo7.so` (optional) in a
           # skipped login stack succeed, while `required` still refuses via gate.

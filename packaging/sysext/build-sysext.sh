@@ -310,13 +310,15 @@ main() {
       || usage_die "--selinux-file-contexts '${selinux_file_contexts}' must be an existing readable regular file."
   fi
 
-  if [ "$dir_only" -eq 0 ]; then
-    if is_selinux_enforcing_os_id "$os_id" && [ -z "$selinux_file_contexts" ] && [ "$allow_unlabeled_selinux" -ne 1 ]; then
+  if is_selinux_enforcing_os_id "$os_id" && [ -z "$selinux_file_contexts" ] && [ "$allow_unlabeled_selinux" -ne 1 ]; then
+    if [ "$dir_only" -eq 1 ]; then
+      usage_die "refusing to build an unlabeled sysext directory for SELinux-enforcing target --os-id '${os_id}': merging an unlabeled directory turns /usr/bin and /usr/lib64 into unlabeled_t and breaks sudo and confined services. Use --format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts for a labeled image (or pass --allow-unlabeled-selinux if you will label the directory on the target host or are on a non-enforcing system)."
+    else
       usage_die "refusing to build an unlabeled sysext image for SELinux-enforcing target --os-id '${os_id}': merging an unlabeled image turns /usr/bin and /usr/lib64 into unlabeled_t and breaks sudo and confined services. Use --format erofs --selinux-file-contexts /etc/selinux/targeted/contexts/files/file_contexts (or pass --allow-unlabeled-selinux for non-enforcing systems)."
     fi
-    if [ "$os_id" = "_any" ] && [ -z "$selinux_file_contexts" ]; then
-      warn "building an unlabeled sysext image (--os-id _any without --selinux-file-contexts); do not merge unlabeled images on SELinux-enforcing hosts (use --format erofs --selinux-file-contexts <PATH>)."
-    fi
+  fi
+  if [ "$os_id" = "_any" ] && [ -z "$selinux_file_contexts" ]; then
+    warn "building an unlabeled sysext image (--os-id _any without --selinux-file-contexts); do not merge unlabeled images on SELinux-enforcing hosts (use --format erofs --selinux-file-contexts <PATH>)."
   fi
 
   epoch="${SOURCE_DATE_EPOCH:-0}"

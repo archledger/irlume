@@ -304,7 +304,7 @@ class BuildSysextTests(unittest.TestCase):
             self.assertIn("requires --os-version-id or --sysext-level", res3.stderr)
             self.assertFalse(out3.exists())
 
-            # 4. --os-id fedora --os-version-id 44 succeeds
+            # 4. --os-id fedora --os-version-id 44 --dir-only --allow-unlabeled-selinux succeeds
             out4 = base / "out/irlume-fedora"
             res4 = self.run_builder([
                 "--staging-dir", str(staging),
@@ -312,6 +312,7 @@ class BuildSysextTests(unittest.TestCase):
                 "--os-id", "fedora",
                 "--os-version-id", "44",
                 "--dir-only",
+                "--allow-unlabeled-selinux",
             ])
             self.assertEqual(res4.returncode, 0, res4.stderr)
             kv4 = parse_kv(
@@ -684,9 +685,10 @@ class BuildSysextTests(unittest.TestCase):
             logged = tool_log.read_text(encoding="utf-8")
             self.assertIn(f"--file-contexts={fc.resolve()}", logged)
 
-            # 3. --os-id fedora --os-version-id 44 --dir-only still works without --selinux-file-contexts
+            # 3. --os-id fedora --os-version-id 44 --dir-only fails closed without --allow-unlabeled-selinux,
+            #    and succeeds when --allow-unlabeled-selinux is explicitly provided.
             out_dir = base / "dir-only/irlume"
-            res_dir = self.run_builder(
+            res_dir_refused = self.run_builder(
                 [
                     "--staging-dir", str(staging),
                     "--output", str(out_dir),
@@ -696,7 +698,23 @@ class BuildSysextTests(unittest.TestCase):
                 ],
                 env=env,
             )
-            self.assertEqual(res_dir.returncode, 0, res_dir.stderr)
+            self.assertEqual(res_dir_refused.returncode, 2, res_dir_refused.stderr)
+            self.assertIn("refusing to build an unlabeled sysext directory", res_dir_refused.stderr)
+            self.assertIn("--allow-unlabeled-selinux", res_dir_refused.stderr)
+            self.assertFalse(out_dir.exists())
+
+            res_dir_ok = self.run_builder(
+                [
+                    "--staging-dir", str(staging),
+                    "--output", str(out_dir),
+                    "--os-id", "fedora",
+                    "--os-version-id", "44",
+                    "--dir-only",
+                    "--allow-unlabeled-selinux",
+                ],
+                env=env,
+            )
+            self.assertEqual(res_dir_ok.returncode, 0, res_dir_ok.stderr)
             self.assertTrue((out_dir / "usr/lib/extension-release.d/extension-release.irlume").is_file())
 
             # 4. --selinux-file-contexts rejected with --format squashfs, --dir-only, missing, directory, or FIFO

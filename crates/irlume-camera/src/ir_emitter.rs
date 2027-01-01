@@ -3503,41 +3503,70 @@ impl UvcMode {
             },
             None => None,
         };
-        let written = if let Some(lease) = self
-            .handle
-            .as_ref()
-            .and_then(|handle| handle.lease.as_ref())
-        {
-            if lease.is_split_pair() {
-                let endpoint = std::fs::read_link(format!("/proc/self/fd/{}", self.fd()))
-                    .map_err(|_| XuError::Unresponsive(libc::ESTALE));
-                match endpoint {
-                    Ok(endpoint) => match endpoint.to_str() {
-                        Some(endpoint) => lease
-                            .require_restore_fd(endpoint, self.fd())
-                            .map_err(|_| XuError::Unresponsive(libc::ESTALE))
-                            .and_then(|()| {
-                                set_cur_admitted(self.fd(), self.unit, self.selector, &self.restore)
-                            }),
-                        None => Err(XuError::Unresponsive(libc::ESTALE)),
-                    },
-                    Err(error) => Err(error),
+        // Recheck the control AFTER retiring the record so a value set by
+        // another camera client during filesystem retirement is never
+        // overwritten by `SET_CUR`.
+        let post_retire_changed = if record.is_some() {
+            match get_cur(self.fd(), self.unit, self.selector, self.applied.len()) {
+                Ok(now) if now != self.applied => {
+                    eprintln!(
+                        "irlume: leaving unit{}/sel{} at {:02x?}: it no longer holds what irlume \
+                         applied ({:02x?}), so the change to undo is not there",
+                        self.unit, self.selector, now, self.applied
+                    );
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(false)
+        };
+        let outcome = post_retire_changed.and_then(|changed| {
+            if changed {
+                return Ok(());
+            }
+            let written = if let Some(lease) = self
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.lease.as_ref())
+            {
+                if lease.is_split_pair() {
+                    let endpoint = std::fs::read_link(format!("/proc/self/fd/{}", self.fd()))
+                        .map_err(|_| XuError::Unresponsive(libc::ESTALE));
+                    match endpoint {
+                        Ok(endpoint) => match endpoint.to_str() {
+                            Some(endpoint) => lease
+                                .require_restore_fd(endpoint, self.fd())
+                                .map_err(|_| XuError::Unresponsive(libc::ESTALE))
+                                .and_then(|()| {
+                                    set_cur_admitted(
+                                        self.fd(),
+                                        self.unit,
+                                        self.selector,
+                                        &self.restore,
+                                    )
+                                }),
+                            None => Err(XuError::Unresponsive(libc::ESTALE)),
+                        },
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    set_cur(self.fd(), self.unit, self.selector, &self.restore)
                 }
             } else {
                 set_cur(self.fd(), self.unit, self.selector, &self.restore)
-            }
-        } else {
-            set_cur(self.fd(), self.unit, self.selector, &self.restore)
-        };
-        // An acknowledged SET_CUR can be ignored or clamped. Only a matching
-        // readback allows the restoration record to resolve.
-        let outcome = written.and_then(|()| {
-            let restored = get_cur(self.fd(), self.unit, self.selector, self.restore.len())?;
-            if restored == self.restore {
-                Ok(())
-            } else {
-                Err(XuError::Unresponsive(libc::EIO))
-            }
+            };
+            // An acknowledged SET_CUR can be ignored or clamped. Only a matching
+            // readback allows the restoration record to resolve.
+            written.and_then(|()| {
+                let restored = get_cur(self.fd(), self.unit, self.selector, self.restore.len())?;
+                if restored == self.restore {
+                    Ok(())
+                } else {
+                    Err(XuError::Unresponsive(libc::EIO))
+                }
+            })
         });
         match outcome {
             // Nothing is outstanding any more: the control is back, or the
@@ -18833,6 +18862,56 @@ mod tests {
         assert_eq!(fake_camera::current(), vec![1, 3, 1]);
         let (count, _) = stream_store_state(&dir);
         assert_eq!(count, 0, "resolved record must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uvc_mode_rechecks_control_after_record_retire_before_writing() {
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-uvcmode-post-retire-recheck-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let asus = identity(0x3277, 0x0059);
+
+        let lock = crate::stream_record::acquire(&asus).expect("lock is free");
+        let record = crate::stream_record::save(lock, &asus, 14, 6, &[1, 3, 2], &[1, 3, 1])
+            .expect("save stream record")
+            .mark_applied()
+            .expect("mark applied");
+
+        // Preliminary GET_CUR sees `applied` ([1, 3, 2]), then another client
+        // moves the control to [1, 3, 3] while `record.retire()` publishes.
+        // The post-retire recheck must detect the change and leave it untouched.
+        let _fake = fake_camera::install(fake_camera::Camera {
+            current: vec![1, 3, 2],
+            change_after_gets: Some((1, vec![1, 3, 3])),
+            ..a_working_camera()
+        });
+        let mut mode = UvcMode {
+            handle: None,
+            record: Some(record),
+            _lock: None,
+            unit: 14,
+            selector: 6,
+            restore: vec![1, 3, 1],
+            applied: vec![1, 3, 2],
+            armed: true,
+            active: true,
+        };
+        mode.restore()
+            .expect("control changed during retire resolves without writing");
+        assert!(
+            !fake_camera::log()
+                .iter()
+                .any(|r| matches!(r, fake_camera::Request::Set(_))),
+            "post-retire control change must not be overwritten by SET_CUR"
+        );
+        assert_eq!(fake_camera::current(), vec![1, 3, 3]);
+        let (count, _) = stream_store_state(&dir);
+        assert_eq!(count, 0, "retired record must be resolved and removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

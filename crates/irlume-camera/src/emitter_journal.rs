@@ -662,7 +662,7 @@ pub(crate) fn create_safe_lock_dir(dir: &std::path::Path) {
 /// that model this is. Keep the historical raw-blob hash: changing active
 /// configuration or upgrading must not create a second lock for a live writer.
 /// This is exclusion, not permission to restore a configuration-bound record.
-fn synchronization_key(id: &CameraIdentity) -> String {
+pub(crate) fn synchronization_key(id: &CameraIdentity) -> String {
     irlume_common::sha256_hex(
         format!(
             "descriptors:{}|devpath:{}:{}",
@@ -930,14 +930,24 @@ pub(crate) fn lock_camera(
         &format!("emitter lock {}", path.display()),
     )?;
     validate_lock_file_meta(&path, &lock_st, euid)?;
-
-    // Mirror the device's access control (group, mode, extended ACL) onto the
-    // lock, so the lock opens to exactly the callers the device opens to, not
-    // to a hardcoded video group (#487). Tests that exercise only exclusion
-    // pass `None`; production always supplies the already-open device fd.
-    if let Some(fd) = device_fd {
-        mirror_device_access(fd, &file, &path)?;
+    let current_mode = lock_st.st_mode & 0o777;
+    if current_mode & 0o007 != 0 {
+        let fix_mode = device_fd
+            .and_then(|fd| fstat_fd(fd, "camera device").ok())
+            .map(|st| st.st_mode & 0o770)
+            .filter(|&mode| mode != 0)
+            .unwrap_or(0o600);
+        return Err(format!(
+            "emitter lock {} has mode {current_mode:o}, which any local user can \
+             flock; refusing to trust the lock. Fix it as root: chmod {fix_mode:o} {}",
+            path.display(),
+            path.display()
+        ));
     }
+
+    // Acquire the exclusive flock before mirroring permissions or ACLs so a
+    // contending caller returns Busy instead of mutating lock metadata while
+    // another holder owns or mirrors the lock.
     // SAFETY: `fd` is owned by `file`, which outlives the call and the guard.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -945,6 +955,14 @@ pub(crate) fn lock_camera(
             std::io::ErrorKind::WouldBlock => Ok(None),
             _ => Err(format!("lock {}: {err}", path.display())),
         };
+    }
+
+    // Mirror the device's access control (group, mode, extended ACL) onto the
+    // lock, so the lock opens to exactly the callers the device opens to, not
+    // to a hardcoded video group (#487). Tests that exercise only exclusion
+    // pass `None`; production always supplies the already-open device fd.
+    if let Some(fd) = device_fd {
+        mirror_device_access(fd, &file, &path)?;
     }
     Ok(Some(CameraLock { _file: file }))
 }
@@ -1073,7 +1091,7 @@ fn mirror_device_access(
         }
         None
     } else {
-        let acl = read_access_acl(fd)
+        let acl = crate::node_access::read_posix_access_acl_fd(fd)
             .map_err(|e| format!("read camera device fd {fd} access ACL: {e}"))?;
         if let Err(e) = replace_access_acl(lock_fd, acl.as_deref(), path) {
             if !secure_fallback {
@@ -1162,7 +1180,7 @@ fn mirror_device_access(
             path.display()
         ));
     }
-    let final_acl = read_access_acl(lock_fd)
+    let final_acl = crate::node_access::read_posix_access_acl_fd(lock_fd)
         .map_err(|e| format!("verify emitter lock {} access ACL: {e}", path.display()))?;
     if !degraded.contains(&"ACL") && final_acl != device_acl {
         return Err(format!(
@@ -1198,53 +1216,12 @@ fn mirror_device_access(
     Ok(())
 }
 
-/// Whether an xattr error means no POSIX access ACL exists or the filesystem
-/// does not support POSIX ACLs (`ENODATA` or `ENOTSUP`).
-fn access_acl_absent_or_unsupported(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::ENODATA) | Some(libc::ENOTSUP)
-    )
-}
-
-/// Read a file descriptor's extended POSIX ACL without parsing its kernel wire
-/// format. `None` means the file has only its ordinary mode entries (or its
-/// filesystem does not support POSIX ACLs).
-fn read_access_acl(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
-    const NAME: &[u8] = b"system.posix_acl_access\0";
-    // SAFETY: the name is a null-terminated literal; a null buffer with size 0
-    // asks the kernel for the required size.
-    let size = unsafe { libc::fgetxattr(fd, NAME.as_ptr().cast(), std::ptr::null_mut(), 0) };
-    if size < 0 {
-        let error = std::io::Error::last_os_error();
-        return if access_acl_absent_or_unsupported(&error) {
-            Ok(None)
-        } else {
-            Err(error)
-        };
-    }
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: buf is size bytes; the name is null-terminated.
-    let got =
-        unsafe { libc::fgetxattr(fd, NAME.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
-    if got < 0 {
-        let error = std::io::Error::last_os_error();
-        return if access_acl_absent_or_unsupported(&error) {
-            Ok(None)
-        } else {
-            Err(error)
-        };
-    }
-    buf.truncate(got as usize);
-    Ok(Some(buf))
-}
-
 fn classify_access_acl_replace_error(
     wanted: Option<&[u8]>,
     path: &std::path::Path,
     error: std::io::Error,
 ) -> Result<(), String> {
-    if wanted.is_none() && access_acl_absent_or_unsupported(&error) {
+    if wanted.is_none() && crate::node_access::access_acl_absent_or_unsupported(&error) {
         return Ok(());
     }
     Err(format!(
@@ -1262,8 +1239,8 @@ fn replace_access_acl(
     wanted: Option<&[u8]>,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    const NAME: &[u8] = b"system.posix_acl_access\0";
-    let current = read_access_acl(fd)
+    let name = crate::node_access::POSIX_ACCESS_ACL_XATTR;
+    let current = crate::node_access::read_posix_access_acl_fd(fd)
         .map_err(|e| format!("read emitter lock {} access ACL: {e}", path.display()))?;
     if current.as_deref() == wanted {
         return Ok(());
@@ -1271,13 +1248,13 @@ fn replace_access_acl(
 
     let rc = match wanted {
         Some(acl) => {
-            // SAFETY: the name is null-terminated and `acl` points to exactly
+            // SAFETY: `name` is null-terminated and `acl` points to exactly
             // acl.len() initialized bytes copied from the device.
-            unsafe { libc::fsetxattr(fd, NAME.as_ptr().cast(), acl.as_ptr().cast(), acl.len(), 0) }
+            unsafe { libc::fsetxattr(fd, name.as_ptr().cast(), acl.as_ptr().cast(), acl.len(), 0) }
         }
         None => {
-            // SAFETY: the name is a valid null-terminated xattr name.
-            unsafe { libc::fremovexattr(fd, NAME.as_ptr().cast()) }
+            // SAFETY: `name` is a valid null-terminated xattr name.
+            unsafe { libc::fremovexattr(fd, name.as_ptr().cast()) }
         }
     };
     if rc != 0 {
@@ -3537,7 +3514,7 @@ mod tests {
         let mut fds = [-1 as c_int; 2];
         // SAFETY: `fds` is a valid 2-element c_int array for `pipe`.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let read_res = read_access_acl(fds[0]);
+        let read_res = crate::node_access::read_posix_access_acl_fd(fds[0]);
         let replace_none_res =
             replace_access_acl(fds[0], None, std::path::Path::new("/run/lock/test.lock"));
         // SAFETY: both pipe endpoints are owned by this test and closed once.
@@ -3590,5 +3567,134 @@ mod tests {
             .is_err(),
             "ENOTSUP when setting a required device ACL must still error"
         );
+    }
+
+    #[test]
+    fn contending_lock_returns_busy_without_mutating_held_lock_mode_or_acl() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-contend-no-mutate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_safe_lock_dir(&dir);
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let dev1_path = dir.join("dev1");
+        let dev1 = std::fs::File::create(&dev1_path).expect("create dev1");
+        dev1.set_permissions(std::fs::Permissions::from_mode(0o640))
+            .expect("chmod dev1");
+        // SAFETY: geteuid reads this process's own credentials and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let acl = named_user_acl(me, 0o6);
+        // SAFETY: xattr name is NUL-terminated and `acl` is initialized bytes.
+        let acl_supported = unsafe {
+            libc::fsetxattr(
+                dev1.as_raw_fd(),
+                crate::node_access::POSIX_ACCESS_ACL_XATTR.as_ptr().cast(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            ) == 0
+        };
+
+        let dev2_path = dir.join("dev2");
+        let dev2 = std::fs::File::create(&dev2_path).expect("create dev2");
+        dev2.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .expect("chmod dev2");
+
+        let id = identity();
+        let held = lock_camera(Some(dev1.as_raw_fd()), &id)
+            .expect("first lock succeeds")
+            .expect("first lock acquired");
+        let lock_file_path = lock_path(&id);
+        let before_mode = std::fs::metadata(&lock_file_path)
+            .expect("stat held lock")
+            .permissions()
+            .mode()
+            & 0o777;
+        let dev1_mode = std::fs::metadata(&dev1_path)
+            .expect("stat dev1")
+            .permissions()
+            .mode()
+            & 0o777;
+        let before_acl = crate::node_access::read_posix_access_acl_path(&lock_file_path)
+            .expect("read held lock ACL");
+        assert_eq!(before_mode, dev1_mode);
+        assert_ne!(before_mode, 0o600, "dev1 mode must differ from dev2 0600");
+        if acl_supported {
+            assert!(before_acl.is_some(), "held lock mirrored ACL");
+        }
+
+        // Contending caller passes a different device mode (0600, no ACL): it
+        // must return Ok(None) (Busy) without touching mode or ACL on disk.
+        let second = lock_camera(Some(dev2.as_raw_fd()), &id)
+            .expect("contending lock must return Busy, not an error");
+        assert!(
+            second.is_none(),
+            "second lock must report Busy while first is held"
+        );
+
+        let after_mode = std::fs::metadata(&lock_file_path)
+            .expect("re-stat held lock")
+            .permissions()
+            .mode()
+            & 0o777;
+        let after_acl = crate::node_access::read_posix_access_acl_path(&lock_file_path)
+            .expect("re-read held lock ACL");
+        assert_eq!(
+            after_mode, before_mode,
+            "contending open must not mutate lock mode"
+        );
+        assert_eq!(
+            after_acl, before_acl,
+            "contending open must not mutate lock ACL"
+        );
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_accessible_lock_refuses_before_flock_even_when_contended() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _lock = env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-journal-lock-world-pre-flock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_safe_lock_dir(&dir);
+        let _env = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity();
+        let path = lock_path(&id);
+        let planted = std::fs::File::create(&path).expect("create world lock");
+        planted
+            .set_permissions(std::fs::Permissions::from_mode(0o666))
+            .expect("chmod 0666");
+        // SAFETY: `planted` is an open lock file descriptor valid for this call.
+        let flock_rc = unsafe { libc::flock(planted.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(flock_rc, 0);
+
+        let dev_path = dir.join("dev");
+        let dev = std::fs::File::create(&dev_path).expect("create dev");
+        dev.set_permissions(std::fs::Permissions::from_mode(0o660))
+            .expect("chmod dev 0660");
+
+        let err = lock_camera(Some(dev.as_raw_fd()), &id)
+            .expect_err("world-accessible lock must refuse before flock even if locked");
+        assert!(
+            err.contains("any local user can") && err.contains("chmod 660"),
+            "unexpected refusal: {err}"
+        );
+
+        drop(planted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

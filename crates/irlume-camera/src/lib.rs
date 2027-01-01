@@ -6249,13 +6249,15 @@ fn close_ir_stream<S: ValidatedStream>(
     stopped
 }
 
-/// Stack owner for the public streaming/sequence paths, including early return.
+/// Stack owner for shutdown ordering tests in `mmap_capture::tests`.
+#[cfg(test)]
 struct IrCaptureResources<S: ValidatedStream> {
     stream: TrackedStream<S>,
     meta: Option<ir_metadata::IlluminationLog>,
     _mode: ir_emitter::StreamMode,
 }
 
+#[cfg(test)]
 impl<S: ValidatedStream> Drop for IrCaptureResources<S> {
     fn drop(&mut self) {
         if let Err(error) = close_ir_stream(&mut self.stream, &mut self.meta, &mut None) {
@@ -20617,32 +20619,6 @@ pub mod startup_probe {
     }
 }
 
-/// Mean IR value at/above which a decoded frame is treated as an exposure
-/// blow-out: a saturated frame carries no detectable face, so a streaming
-/// consumer skips it rather than spend a window slot on it.
-const IR_BLOWN_MEAN: f64 = 245.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IrFrameDisposition {
-    Deliver,
-    SkipBlown,
-}
-
-/// Classify only the optical usability of one delivered IR frame.
-///
-/// Transport health is established by the validated dequeue, sequence,
-/// timestamp, and delivered-rate boundaries before this function is called.
-/// Pixel equality is intentionally not an input: privacy firmware may deliver
-/// an advancing constant placeholder, and content can never license a stream
-/// restart or another emitter write.
-fn ir_frame_disposition(mean: f64) -> IrFrameDisposition {
-    if mean >= IR_BLOWN_MEAN {
-        IrFrameDisposition::SkipBlown
-    } else {
-        IrFrameDisposition::Deliver
-    }
-}
-
 /// Whether a qualified burst's alternation may stand in for missing
 /// illumination records (ADR-0031 §4, Amendment 2026-10-14): only on a
 /// split pair while the machine owner's experimental split opt-in is latched
@@ -20759,429 +20735,6 @@ fn contain_inverted_illumination(
     } else {
         (false, flags.to_vec(), provenance_flags)
     }
-}
-
-/// One usable IR frame delivered to a [`capture_ir_streaming`] consumer, with
-/// the decoded mean the caller would otherwise recompute (the strobe phase and
-/// framing cues both key off it).
-pub struct IrStreamFrame {
-    pub frame: Frame,
-    /// Decoded 8-bit mean of `frame.data`.
-    pub mean: f64,
-}
-
-/// Drive a single held-open IR stream, invoking `on_frame` for each usable frame
-/// (non-blown) until the consumer returns [`std::ops::ControlFlow::Break`] or
-/// the `max_frames` attempt budget is spent. Returns the break value, or `None`
-/// if the budget ran out first.
-///
-/// This is the rolling-capture core the burst helpers historically shared
-/// with live consumers: it owns the device, the V4L2 mmap stream, and the
-/// emitter guard, so a consumer only decides what to do with each frame
-/// and when to stop (a preview can pull frames continuously; both get the
-/// same blown-frame filtering). The gesture consent watch that motivated it
-/// was removed in 0.12.0; no in-repo caller remains today, it is kept as the
-/// public rolling-capture API.
-///
-/// Usable = the same set [`capture_ir_sequence`] historically kept: emitter-off
-/// (dark) frames ARE delivered, because a consumer classifying the strobe needs
-/// them; only blown frames are dropped.
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn capture_ir_streaming<B>(
-    device: &str,
-    max_frames: usize,
-    mut on_frame: impl FnMut(IrStreamFrame) -> std::ops::ControlFlow<B>,
-) -> irlume_common::Result<Option<B>> {
-    verify_pinned(device)?;
-    let permit = lease::permit_for_endpoint(
-        device,
-        lease::CameraOperationKind::Preview,
-        std::time::Duration::from_secs(2),
-    )
-    .map_err(|error| Error::Hardware(error.to_string()))?;
-    let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
-    verify_pinned_fd(device, dev.handle().fd())?;
-    require_ir_privacy_released(device, &dev, "before IR negotiation")?;
-    let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
-    let mut dec = IrDecoder::new(pix, fmt.quantization);
-    let (raw_w, raw_h) = (fmt.width, fmt.height);
-    let binding = permit
-        .frame_binding(device, contracts::StreamRole::Ir)
-        .map_err(|error| Error::Hardware(error.to_string()))?;
-    let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
-    let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
-    let (w, h) = metadata_crop
-        .cropped_dims_for(Spectrum::Ir, &format)
-        .ok_or_else(|| {
-            Error::Hardware(format!(
-                "{}: IR metadata crop disagrees with negotiated format {raw_w}x{raw_h}",
-                camera_text(device)
-            ))
-        })?;
-    let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
-    let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
-    // Declare before image allocation for setup-error cleanup. Before the
-    // first dequeue, IrCaptureResources takes all three owners and explicitly
-    // stops image production, closes metadata, then releases the image ring.
-    // The bound emitter restores afterward, or is retained on unconfirmed stop.
-    //
-    // The assignment waits for the open because writing first would touch
-    // the camera for a stream that may never exist: an open that fails on
-    // EBUSY, with another process already streaming, would leave this one
-    // having applied the mode and then restored the default underneath the
-    // other process's live stream. `SafeStream::open` only allocates
-    // buffers; STREAMON happens on the first dequeue, so the set still
-    // lands before streaming starts.
-    let _mode;
-    let stream = SafeStream::open(
-        V4l2CameraState::with_ir_interval(device, permit.clone(), interval.accepted, None),
-        device,
-        &dev,
-        &fmt,
-    )?;
-    let stream = TrackedStream::new(
-        stream,
-        rate_gate::StreamRateConfig::new(
-            contracts::StreamRole::Ir,
-            interval.requested,
-            interval.accepted,
-        ),
-    )
-    .with_stream_rate_amortization(
-        device,
-        rate_amortization::StreamContract::from_negotiated(&fmt, interval.accepted),
-    );
-    // Metadata must STREAMON before the image queue's first dequeue.
-    let producer = stream.producer();
-    let clock_hz = clock_frequency_hz_from_fd(dev.handle().fd());
-    let meta = ir_metadata::IlluminationLog::open(device).map(|log| {
-        log.with_clock_frequency_hz(clock_hz)
-            .with_producer(producer.clone())
-    });
-    _mode = enable_ir_emitter_privacy_bounded(
-        device,
-        &dev,
-        &card,
-        permit.clone(),
-        false,
-        "before Face Authentication D1",
-        None,
-    )?
-    .with_producer(producer);
-    let mut resources = IrCaptureResources {
-        stream,
-        meta,
-        _mode,
-    };
-    let IrCaptureResources { stream, meta, .. } = &mut resources;
-    if max_frames > 0 {
-        fill_rate_then_drain_metadata(
-            || stream.fill_rate_evidence(),
-            || {
-                if let Some(log) = meta.as_mut() {
-                    log.drain();
-                }
-            },
-        )
-        .map_err(|error| map_io(device, error))?;
-    }
-    // Set once per stream, before it starts, and not per frame.
-    //
-    // This used to re-apply the control every eighth frame on the theory that
-    // "some controls self-clear". At the default consent budget that is ten more
-    // writes to camera firmware per watch, and `enable` is not a bare ioctl: each
-    // call re-reads the USB descriptors from sysfs and takes a lock to scan the
-    // undo journal on disk. Ten of those sit in the authentication path for a
-    // hypothesis the project did not actually measure in-stream on the ASUS.
-    // Repeating a hardware write without that evidence remains unjustified;
-    // timestamp-correlated metadata below observes the frame result instead.
-    //
-    // The metadata queue classifies each timestamp-correlated frame where the
-    // camera reports illumination. Missing records remain Unknown; host control
-    // readback is never promoted to optical provenance.
-    //
-    // Content equality is deliberately absent. The ASUS privacy shutter emits
-    // advancing, byte-identical 0x90 frames; those are live deliveries with
-    // substituted pixels, not a stalled transport. Dequeue timeout, corrupt
-    // metadata, or sequence/timestamp discontinuity already fails through the
-    // validated stream boundary without issuing another hardware write.
-    for _ in 0..max_frames {
-        let (buf, facts, sequence, timestamp, rate_evidence) =
-            stream.next().map_err(|error| map_delivery(device, error))?;
-        let taken = std::time::Instant::now();
-        let illumination = match meta.as_mut() {
-            Some(log) => {
-                log.drain();
-                log.illumination_at(facts.timestamp_micros())
-            }
-            None => None,
-        };
-        let data = finish_mjpg_decode(device, dec.decode(buf, raw_w, raw_h), &stream.control)?;
-        let data =
-            metadata_crop.crop_decoded_luma(data, raw_w, raw_h, pix, format.fourcc(), device)?;
-        let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
-        if ir_frame_disposition(mean) == IrFrameDisposition::SkipBlown {
-            continue;
-        }
-        let provenance = checked_single_provenance(
-            binding.clone(),
-            format.clone(),
-            facts,
-            sequence,
-            timestamp,
-            taken,
-            illumination_provenance(illumination),
-            rate_evidence,
-        )?;
-        let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
-            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
-        })?;
-        let frame = Frame::from_provenance_transformed(
-            out_w,
-            out_h,
-            Spectrum::Ir,
-            data,
-            provenance,
-            rotation,
-            metadata_crop,
-        )?;
-        if let std::ops::ControlFlow::Break(b) = on_frame(IrStreamFrame { frame, mean }) {
-            return Ok(Some(b));
-        }
-    }
-    Ok(None)
-}
-
-/// Capture a time-ordered sequence of IR frames in a single stream session.
-/// Unlike [`capture_ir`], frame-to-frame change across the window must
-/// survive, so this returns every sample rather than only the brightest.
-/// Each of `samples` frames is the brightest of a `burst`-frame
-/// mini-burst: `burst=1` yields raw frames (to reveal whether the emitter
-/// strobes); `burst>=2` de-strobes locally while retaining temporal resolution.
-///
-/// This keeps its own burst/de-strobe loop rather than delegating to
-/// [`capture_ir_streaming`], which delivers raw single frames. The temporal
-/// head-pose consumers it was built for were removed in 0.12.0; today this is
-/// the `burst>=2` diagnostic/research sequence path.
-#[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-pub fn capture_ir_sequence(
-    device: &str,
-    samples: usize,
-    burst: usize,
-) -> irlume_common::Result<Vec<Frame>> {
-    let burst = burst.max(1);
-    if burst > 64 {
-        return Err(Error::Hardware(
-            "IR mini-burst exceeds the 64-contributor provenance cap".into(),
-        ));
-    }
-    verify_pinned(device)?;
-    let permit = lease::permit_for_endpoint(
-        device,
-        lease::CameraOperationKind::Diagnostics,
-        std::time::Duration::from_secs(2),
-    )
-    .map_err(|error| Error::Hardware(error.to_string()))?;
-    let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
-    verify_pinned_fd(device, dev.handle().fd())?;
-    require_ir_privacy_released(device, &dev, "before IR negotiation")?;
-    let (fmt, pix, interval) = negotiate_ir_format_and_interval(device, &dev, &permit)?;
-    let mut dec = IrDecoder::new(pix, fmt.quantization);
-    let (raw_w, raw_h) = (fmt.width, fmt.height);
-    let binding = permit
-        .frame_binding(device, contracts::StreamRole::Ir)
-        .map_err(|error| Error::Hardware(error.to_string()))?;
-    let format = frame_provenance::ValidatedFormatIdentity::from_stable_format(&fmt);
-    let metadata_crop = resolve_ir_metadata_crop_for_fd(&dev, device, &fmt);
-    let (w, h) = metadata_crop
-        .cropped_dims_for(Spectrum::Ir, &format)
-        .ok_or_else(|| {
-            Error::Hardware(format!(
-                "{}: IR metadata crop disagrees with negotiated format {raw_w}x{raw_h}",
-                camera_text(device)
-            ))
-        })?;
-    let card = dev.query_caps().map(|c| c.card).unwrap_or_default();
-    let rotation = sensor_mount::probe_sensor_mount(&dev, device).effective_rotation();
-    // Declare before image allocation for setup-error cleanup. Before the
-    // first dequeue, IrCaptureResources takes all three owners and explicitly
-    // stops image production, closes metadata, then releases the image ring.
-    // The bound emitter restores afterward, or is retained on unconfirmed stop.
-    //
-    // The assignment waits for the open because writing first would touch
-    // the camera for a stream that may never exist: an open that fails on
-    // EBUSY, with another process already streaming, would leave this one
-    // having applied the mode and then restored the default underneath the
-    // other process's live stream. `SafeStream::open` only allocates
-    // buffers; STREAMON happens on the first dequeue, so the set still
-    // lands before streaming starts.
-    let _mode;
-    let stream = SafeStream::open(
-        V4l2CameraState::with_ir_interval(device, permit.clone(), interval.accepted, None),
-        device,
-        &dev,
-        &fmt,
-    )?;
-    let stream = TrackedStream::new(
-        stream,
-        rate_gate::StreamRateConfig::new(
-            contracts::StreamRole::Ir,
-            interval.requested,
-            interval.accepted,
-        ),
-    )
-    .with_stream_rate_amortization(
-        device,
-        rate_amortization::StreamContract::from_negotiated(&fmt, interval.accepted),
-    );
-    // Metadata must STREAMON before the image queue's first dequeue.
-    let producer = stream.producer();
-    let clock_hz = clock_frequency_hz_from_fd(dev.handle().fd());
-    let meta = ir_metadata::IlluminationLog::open(device).map(|log| {
-        log.with_clock_frequency_hz(clock_hz)
-            .with_producer(producer.clone())
-    });
-    _mode = enable_ir_emitter_privacy_bounded(
-        device,
-        &dev,
-        &card,
-        permit.clone(),
-        false,
-        "before Face Authentication D1",
-        None,
-    )?
-    .with_producer(producer);
-    let mut resources = IrCaptureResources {
-        stream,
-        meta,
-        _mode,
-    };
-    let IrCaptureResources { stream, meta, .. } = &mut resources;
-    if samples > 0 {
-        fill_rate_then_drain_metadata(
-            || stream.fill_rate_evidence(),
-            || {
-                if let Some(log) = meta.as_mut() {
-                    log.drain();
-                }
-            },
-        )
-        .map_err(|error| map_io(device, error))?;
-    }
-    // Set once per stream, before it starts, and not per frame. This path also
-    // carried an every-eighth-frame re-fire; it went for the same reason, and
-    // with the same caveat: one host-side readback does not prove optical
-    // output. The metadata queue above now supplies per-frame provenance where
-    // the camera reports it; absence remains Unknown.
-    let mut frames = Vec::with_capacity(samples);
-    let max_attempts = samples * 2 + 30;
-    for _ in 0..max_attempts {
-        if frames.len() >= samples {
-            break;
-        }
-        let mut best: Option<Vec<u8>> = None;
-        let mut best_mean = -1.0f64;
-        let mut best_index = 0;
-        let mut observations = Vec::with_capacity(burst);
-        let mut stamps = Vec::with_capacity(burst);
-        if let Some(log) = meta.as_mut() {
-            log.begin_burst();
-        }
-        for _ in 0..burst {
-            let (buf, facts, sequence, timestamp, rate_evidence) =
-                stream.next().map_err(|error| map_delivery(device, error))?;
-            let at = std::time::Instant::now();
-            stamps.push(facts.timestamp_micros());
-            observations.push((facts, sequence, timestamp, at, rate_evidence));
-            if let Some(log) = meta.as_mut() {
-                log.drain();
-            }
-            let data = finish_mjpg_decode(device, dec.decode(buf, raw_w, raw_h), &stream.control)?;
-            let data = metadata_crop.crop_decoded_luma(
-                data,
-                raw_w,
-                raw_h,
-                pix,
-                format.fourcc(),
-                device,
-            )?;
-            let mean = data.iter().map(|&p| p as f64).sum::<f64>() / data.len().max(1) as f64;
-            if mean > best_mean {
-                best_mean = mean;
-                best = Some(data);
-                best_index = observations.len() - 1;
-            }
-        }
-        let flags = match meta.as_mut() {
-            Some(log) => {
-                log.drain();
-                stamps
-                    .iter()
-                    .map(|timestamp| log.illumination_at(*timestamp))
-                    .collect::<Vec<_>>()
-            }
-            None => vec![None; observations.len()],
-        };
-        let contributors = observations
-            .into_iter()
-            .zip(flags)
-            .map(
-                |((facts, sequence, timestamp, at, rate_evidence), illumination)| {
-                    checked_single_evidence(
-                        binding.clone(),
-                        format.clone(),
-                        facts,
-                        sequence,
-                        timestamp,
-                        at,
-                        illumination_provenance(illumination),
-                        rate_evidence,
-                    )
-                },
-            )
-            .collect::<irlume_common::Result<Vec<_>>>()?;
-        let Some(data) = best else { continue };
-        if ir_frame_disposition(best_mean) == IrFrameDisposition::SkipBlown {
-            continue;
-        }
-        let provenance = if contributors.len() == 1 {
-            frame_provenance::RuntimeFrameProvenance::Single(
-                contributors.into_iter().next().ok_or_else(|| {
-                    Error::Hardware("mini-burst produced no provenance contributor".into())
-                })?,
-            )
-        } else {
-            checked_aggregate_provenance(
-                contributors,
-                frame_provenance::ContributorSelection::Selected { index: best_index },
-            )?
-        };
-        let (out_w, out_h, data) = rotation.rotate_pixels(data, w, h, 1).ok_or_else(|| {
-            Error::Hardware(format!("{device}: IR frame length disagrees with {w}x{h}"))
-        })?;
-        frames.push(Frame::from_provenance_transformed(
-            out_w,
-            out_h,
-            Spectrum::Ir,
-            data,
-            provenance,
-            rotation,
-            metadata_crop,
-        )?);
-    }
-    // A short return is a CAPTURE fault, not a quiet fact about the scene: the
-    // attempt budget ran out because frames arrived blown out or too
-    // slowly. Callers read this sequence as ordered temporal evidence, so a
-    // silent shortfall leaves the downstream window incomplete. Say
-    // so; the caller decides whether a partial window is still worth judging.
-    if frames.len() < samples {
-        irlume_common::dlog!(
-            "{device}: IR sequence delivered {}/{samples} frames in {max_attempts} attempts; \
-             the temporal sequence is incomplete",
-            frames.len()
-        );
-    }
-    Ok(frames)
 }
 
 // ---- capture-mode tuning (per-camera concurrency policy) --------------------
@@ -27383,8 +26936,6 @@ mod tests {
         assert_eq!(
             evidence,
             [
-                "None",
-                "None",
                 "None",
                 "None",
                 "cam.format_evidence",
@@ -34919,15 +34470,6 @@ mod tests {
     }
 
     #[test]
-    fn oversized_ir_sequence_burst_fails_before_device_access() {
-        let error = match capture_ir_sequence("/definitely/missing/video", 1, 65) {
-            Ok(_) => panic!("oversized provenance aggregate must be refused"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("64-contributor"), "{error}");
-    }
-
-    #[test]
     fn frame_storage_is_mandatory_runtime_provenance() {
         let frame = frame(&[1]);
         let _: &frame_provenance::RuntimeFrameProvenance = &frame.provenance;
@@ -37371,18 +36913,6 @@ mod tests {
     }
 
     #[test]
-    fn constant_content_is_deliverable_not_a_recovery_signal() {
-        // Repeated calls model a byte-identical advancing feed. Content is not
-        // part of this decision, so the exact ASUS privacy placeholder remains
-        // a delivered frame and can never authorize another emitter write.
-        assert_eq!(ir_frame_disposition(144.0), IrFrameDisposition::Deliver);
-        assert_eq!(ir_frame_disposition(144.0), IrFrameDisposition::Deliver);
-        assert_eq!(ir_frame_disposition(10.0), IrFrameDisposition::Deliver);
-        assert_eq!(ir_frame_disposition(244.9), IrFrameDisposition::Deliver);
-        assert_eq!(ir_frame_disposition(245.0), IrFrameDisposition::SkipBlown);
-    }
-
-    #[test]
     fn camera_busy_type_preserves_self_contention_and_real_errno() {
         for holder in [
             Holders::Other("fixture app".into()),
@@ -38668,16 +38198,6 @@ mod tests {
                 "super::verify_pinned_fd(device, dev.handle().fd())?;",
             ),
             (
-                "capture_ir_streaming",
-                source_body(lib, "\npub fn capture_ir_streaming<"),
-                "verify_pinned_fd(device, dev.handle().fd())?;",
-            ),
-            (
-                "capture_ir_sequence",
-                source_body(lib, "\npub fn capture_ir_sequence("),
-                "verify_pinned_fd(device, dev.handle().fd())?;",
-            ),
-            (
                 "negotiated_stream",
                 source_body(lib, "\npub fn negotiated_stream("),
                 "verify_pinned_fd(device, dev.handle().fd())?;",
@@ -38722,9 +38242,6 @@ mod tests {
                 .err()
                 .map(|e| e.to_string()),
             capture_ir("/dev/irlume-test-missing")
-                .err()
-                .map(|e| e.to_string()),
-            capture_ir_sequence("/dev/irlume-test-missing", 1, 1)
                 .err()
                 .map(|e| e.to_string()),
             ir_probe::capture_raw_burst("/dev/irlume-test-missing", 1)
@@ -46350,9 +45867,10 @@ mod tests {
             stats.lit_mean
         );
 
-        let seq = capture_ir_sequence(&ir, 3, 2).expect("ir sequence");
-        assert_eq!(seq.len(), 3);
-        for f in &seq {
+        let camera = IrCamera::open(&ir).expect("open ir camera");
+        let mut session = camera.session().expect("open ir session");
+        for _ in 0..3 {
+            let (f, _) = session.capture_with_stats().expect("ir session capture");
             assert!(f.data.len() >= (IR_W * IR_H) as usize);
         }
     }
@@ -46877,7 +46395,7 @@ mod tests {
             "harness: the static gray feed must be usable, got mean {mean:.1}"
         );
 
-        let seq = capture_ir_sequence(&spare, 6, 1).expect("sequence returns Ok, not Err");
+        let seq = ir_probe::capture_raw_burst(&spare, 6).expect("raw burst returns Ok, not Err");
         assert_eq!(seq.len(), 6, "advancing static frames fill the window");
         for f in &seq {
             assert_eq!((f.width, f.height), (IR_W, IR_H));
@@ -51693,31 +51211,20 @@ mod tests {
             source_body(lib, "\npub mod ir_probe {"),
             "\n    pub fn capture_raw_burst_with_startup(",
         );
-        for (name, body) in [
-            ("ir_probe::capture_raw_burst_with_startup", ir_probe_capture),
-            (
-                "capture_ir_streaming",
-                source_body(lib, "\npub fn capture_ir_streaming<B>("),
-            ),
-            (
-                "capture_ir_sequence",
-                source_body(lib, "\npub fn capture_ir_sequence("),
-            ),
-        ] {
-            let resolve_pos = body
-                .find("resolve_ir_metadata_crop_for_fd(&dev, device, &fmt)")
-                .unwrap_or_else(|| panic!("{name} missing unified crop resolution"));
-            let crop_pos = body
-                .find("metadata_crop.crop_decoded_luma(")
-                .unwrap_or_else(|| panic!("{name} missing crop_decoded_luma"));
-            let rot_pos = body
-                .find("rotation.rotate_pixels(")
-                .unwrap_or_else(|| panic!("{name} missing rotate_pixels"));
-            assert!(
-                resolve_pos < crop_pos && crop_pos < rot_pos,
-                "{name} must resolve crop, apply crop_decoded_luma, then rotate"
-            );
-        }
+        let (name, body) = ("ir_probe::capture_raw_burst_with_startup", ir_probe_capture);
+        let resolve_pos = body
+            .find("resolve_ir_metadata_crop_for_fd(&dev, device, &fmt)")
+            .unwrap_or_else(|| panic!("{name} missing unified crop resolution"));
+        let crop_pos = body
+            .find("metadata_crop.crop_decoded_luma(")
+            .unwrap_or_else(|| panic!("{name} missing crop_decoded_luma"));
+        let rot_pos = body
+            .find("rotation.rotate_pixels(")
+            .unwrap_or_else(|| panic!("{name} missing rotate_pixels"));
+        assert!(
+            resolve_pos < crop_pos && crop_pos < rot_pos,
+            "{name} must resolve crop, apply crop_decoded_luma, then rotate"
+        );
     }
 
     #[test]

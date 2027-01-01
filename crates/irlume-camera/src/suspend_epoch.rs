@@ -126,9 +126,6 @@ pub fn mark_suspend_resumed() {
 /// privacy-shutter, lease, policy, or cancellation refusal.
 #[must_use]
 pub fn is_transient_resume_open_error(error: &irlume_common::Error) -> bool {
-    let irlume_common::Error::CameraUnavailable(msg) = error else {
-        return false;
-    };
     const TRANSIENT_ERRNOS: [i32; 8] = [
         libc::ENODEV,
         libc::ENOENT,
@@ -139,10 +136,7 @@ pub fn is_transient_resume_open_error(error: &irlume_common::Error) -> bool {
         libc::EPIPE,
         libc::EPROTO,
     ];
-    msg.split("(os error ")
-        .skip(1)
-        .filter_map(|rest| rest.split_once(')')?.0.parse::<i32>().ok())
-        .any(|code| TRANSIENT_ERRNOS.contains(&code))
+    crate::lease::camera_unavailable_has_os_errno(error, &TRANSIENT_ERRNOS)
 }
 
 /// Detect a host suspend-resume gap (`CLOCK_BOOTTIME - CLOCK_MONOTONIC`

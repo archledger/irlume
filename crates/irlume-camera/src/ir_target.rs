@@ -373,12 +373,10 @@ fn identity(interface: &Path) -> Result<String, IrTargetError> {
             let product = read("idProduct").ok_or_else(|| {
                 IrTargetError::BindingUnavailable("USB product is unreadable".into())
             })?;
-            let mut value = format!("{vendor}:{product}");
-            if let Some(serial) = read("serial") {
-                value.push(':');
-                value.push_str(&serial);
-            }
-            return Ok(value.to_lowercase());
+            return Ok(crate::binding_identity(
+                &format!("{vendor}:{product}"),
+                read("serial").as_deref(),
+            ));
         }
         cursor = path.parent();
     }
@@ -1267,6 +1265,38 @@ mod tests {
             assert!(crate::lease::active_permit(MISSING_IR).unwrap().is_none());
             operation.lease().validate().unwrap();
         });
+    }
+
+    #[test]
+    fn identity_delegates_formatting_to_crate_binding_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-ir-target-identity-delegates-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let usb = dir.join("usb1/1-2");
+        let iface = usb.join("1-2:1.2");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::write(usb.join("idVendor"), " 046D \n").unwrap();
+        std::fs::write(usb.join("idProduct"), " 085E \n").unwrap();
+        assert_eq!(
+            identity(&iface).unwrap(),
+            crate::binding_identity("046D:085E", None)
+        );
+
+        std::fs::write(usb.join("serial"), "   \n").unwrap();
+        assert_eq!(
+            identity(&iface).unwrap(),
+            crate::binding_identity("046D:085E", Some("   "))
+        );
+
+        std::fs::write(usb.join("serial"), " AbC123 \n").unwrap();
+        assert_eq!(
+            identity(&iface).unwrap(),
+            crate::binding_identity("046D:085E", Some(" AbC123 "))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "capture-timing")]

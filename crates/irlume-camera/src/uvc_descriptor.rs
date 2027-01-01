@@ -2333,10 +2333,9 @@ fn ancestor_with(start: &Path, marker: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn interface_dir(video_device: &str) -> std::io::Result<PathBuf> {
-    let node = Path::new(video_device)
-        .file_name()
+    let entry = crate::video_class_entry_for_device(video_device)
         .ok_or_else(|| bad(format!("{video_device} is not a device node path")))?;
-    std::fs::canonicalize(crate::hostfs::video_class_root().join(node).join("device"))
+    std::fs::canonicalize(entry.join("device"))
 }
 
 /// Walk up to the USB device directory, the one carrying `descriptors`.
@@ -6821,5 +6820,51 @@ mod tests {
             usb_devpath_from_fd(fd).expect("parent usb_devpath fallback"),
             "/devices/pci0000:00/0000:00:14.0/usb4/4-2"
         );
+    }
+
+    #[test]
+    fn interface_dir_resolves_by_id_and_by_path_symlinks() {
+        let fixture = crate::hostfs::test::fixture_with(|dev, sys| {
+            let iface = sys.join("devices/pci0000:00/0000:00:14.0/usb3/3-5/3-5:1.2");
+            std::fs::create_dir_all(&iface).unwrap();
+            let class = sys.join("class/video4linux/video2");
+            std::fs::create_dir_all(&class).unwrap();
+            std::os::unix::fs::symlink(&iface, class.join("device")).unwrap();
+
+            std::fs::write(dev.join("video2"), b"").unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-id")).unwrap();
+            std::fs::create_dir_all(dev.join("v4l/by-path")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-id/usb-ASUS_IR-video-index0"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../video2",
+                dev.join("v4l/by-path/pci-0000:00:14.0-usb-0:5:1.2-video-index0"),
+            )
+            .unwrap();
+        });
+
+        let direct = interface_dir(fixture.dev().join("video2").to_str().unwrap())
+            .expect("direct video2 interface_dir");
+        let by_id = interface_dir(
+            fixture
+                .dev()
+                .join("v4l/by-id/usb-ASUS_IR-video-index0")
+                .to_str()
+                .unwrap(),
+        )
+        .expect("by-id alias must resolve interface_dir");
+        let by_path = interface_dir(
+            fixture
+                .dev()
+                .join("v4l/by-path/pci-0000:00:14.0-usb-0:5:1.2-video-index0")
+                .to_str()
+                .unwrap(),
+        )
+        .expect("by-path alias must resolve interface_dir");
+        assert_eq!(by_id, direct);
+        assert_eq!(by_path, direct);
     }
 }

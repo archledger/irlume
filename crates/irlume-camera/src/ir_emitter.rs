@@ -1087,6 +1087,10 @@ fn xu_query_device(fd: c_int, unit: u8, selector: u8, query: u8, data: &mut [u8]
     // Four mutants that each reintroduced a hardware-destructive defect survived
     // the entire suite before this existed, because nothing without a camera
     // could reach the code at all.
+    let size = u16::try_from(data.len())
+        .ok()
+        .filter(|&len| len > 0)
+        .ok_or(XuError::Unsupported)?;
     #[cfg(test)]
     if let Some(result) = fake_camera::intercept(unit, selector, query, data) {
         return result;
@@ -1095,7 +1099,7 @@ fn xu_query_device(fd: c_int, unit: u8, selector: u8, query: u8, data: &mut [u8]
         unit,
         selector,
         query,
-        size: data.len() as u16,
+        size,
         data: data.as_mut_ptr(),
     };
     // SAFETY: fd is a valid open UVC fd owned by the caller; data outlives the call.
@@ -1517,10 +1521,13 @@ pub(crate) mod fake_camera {
     }
 }
 
+/// Maximum payload length accepted for emitter XU control reads and writes.
+const MAX_XU_LEN: usize = 64;
+
 /// GET_LEN bounds check: a plausible XU control reports 1..=64 payload bytes;
 /// anything else (0 from a phantom control, or an absurd length) is rejected.
 fn valid_ctrl_len(len: usize) -> Option<usize> {
-    (1..=64).contains(&len).then_some(len)
+    (1..=MAX_XU_LEN).contains(&len).then_some(len)
 }
 
 /// GET_LEN bounds check for read-only [`microsoft_xu_report`], allowing
@@ -1723,12 +1730,23 @@ pub mod raw {
         super::get_len(fd, unit, selector).map_err(|e| e.to_string())
     }
 
+    fn validate_raw_len(len: usize) -> Result<(), String> {
+        super::valid_ctrl_len(len).map(|_| ()).ok_or_else(|| {
+            format!(
+                "XU payload length {len} outside supported 1..={} range",
+                super::MAX_XU_LEN
+            )
+        })
+    }
+
     /// One sized read of `GET_CUR`.
     ///
     /// # Errors
-    /// Returns an error if the open device's USB descriptors cannot be read,
-    /// if the device is a denylisted USB DFU bootloader, or if the UVC query fails.
+    /// Returns an error if `len` is outside `1..=64`, if the open device's USB
+    /// descriptors cannot be read, if the device is a denylisted USB DFU
+    /// bootloader, or if the UVC query fails.
     pub fn get_cur(fd: c_int, unit: u8, selector: u8, len: usize) -> Result<Vec<u8>, String> {
+        validate_raw_len(len)?;
         super::validate_read_dfu_safety(fd)?;
         super::get_cur(fd, unit, selector, len).map_err(|e| e.to_string())
     }
@@ -1736,9 +1754,11 @@ pub mod raw {
     /// One sized read of `GET_DEF`: the device's own parking value.
     ///
     /// # Errors
-    /// Returns an error if the open device's USB descriptors cannot be read,
-    /// if the device is a denylisted USB DFU bootloader, or if the UVC query fails.
+    /// Returns an error if `len` is outside `1..=64`, if the open device's USB
+    /// descriptors cannot be read, if the device is a denylisted USB DFU
+    /// bootloader, or if the UVC query fails.
     pub fn get_def(fd: c_int, unit: u8, selector: u8, len: usize) -> Result<Vec<u8>, String> {
+        validate_raw_len(len)?;
         super::validate_read_dfu_safety(fd)?;
         super::get_of(fd, unit, selector, super::UVC_GET_DEF, len).map_err(|e| e.to_string())
     }
@@ -1749,10 +1769,11 @@ pub mod raw {
     /// # Errors
     ///
     /// Returns an error when the operation is stale or does not cover the open
-    /// endpoint, when the open descriptor's USB identity cannot be read, when
-    /// the open device or target extension unit is blocked by the `#159`
-    /// safety denylist (`crate::xu_safety`), or when the camera refuses or
-    /// does not answer the write.
+    /// endpoint, when `payload.len()` is outside `1..=64`, when the open
+    /// descriptor's USB identity cannot be read, when the open device or target
+    /// extension unit is blocked by the `#159` safety denylist
+    /// (`crate::xu_safety`), or when the camera refuses or does not answer the
+    /// write.
     pub fn set_cur(
         operation: &CameraOperationSession,
         fd: c_int,
@@ -1761,6 +1782,7 @@ pub mod raw {
         payload: &[u8],
     ) -> Result<(), String> {
         operation.lease().run_active(|| {
+            validate_raw_len(payload.len())?;
             super::validate_write_lease(fd).map_err(|error| error.to_string())?;
             super::set_cur_admitted_checked(fd, unit, selector, payload).map_err(|(_, why)| why)
         })
@@ -6995,6 +7017,19 @@ pub(crate) fn discover_with_measurements_and_abort<
         Ok(None) => return Err(DiscoveryError::CameraBusy),
         Err(why) => return Err(DiscoveryError::JournalUnwritable(why)),
     };
+    // Also acquire the per-camera stream lock so discovery cannot race with a
+    // live stream's `UvcMode` teardown restore after `SafeStream` releases the
+    // V4L2 queue.
+    let stream_lock = match crate::stream_record::acquire(id) {
+        Ok(stream_lock) => Some(stream_lock),
+        Err(crate::stream_record::AcquireError::Busy) => {
+            return Err(DiscoveryError::CameraBusy);
+        }
+        Err(crate::stream_record::AcquireError::Protected(why))
+        | Err(crate::stream_record::AcquireError::Unavailable(why)) => {
+            return Err(DiscoveryError::JournalUnwritable(why));
+        }
+    };
 
     // Before the first GET_CUR, not after. Discovery reads the control and calls
     // the answer the original; against a control still holding an earlier run's
@@ -7048,6 +7083,7 @@ pub(crate) fn discover_with_measurements_and_abort<
                         kind,
                         pending,
                         _lock: lock,
+                        _stream_lock: stream_lock,
                     }))
                 }
                 Ok(Attempt::ActiveByDeviceDefault(control)) => {
@@ -7122,6 +7158,7 @@ pub(crate) fn discover_with_measurements_and_abort<
                     kind: *kind,
                     pending,
                     _lock: lock,
+                    _stream_lock: stream_lock,
                 }))
             }
             Ok(Attempt::ActiveByDeviceDefault(control)) => {
@@ -7211,6 +7248,10 @@ pub struct Discovered {
     control: EmitterControl,
     kind: DocumentedEmitterKind,
     pending: ExploratoryWrite,
+    /// Held alongside `_lock` until discovery commits or drops so stream capture
+    /// cannot concurrently mutate the camera's emitter control. Declared before
+    /// `_lock` so drop releases the stream lock before the emitter lock (LIFO).
+    _stream_lock: Option<crate::stream_record::StreamLock>,
     /// Held until this value is dropped or committed, so no other process files
     /// a record for this camera while its record is still open.
     _lock: crate::emitter_journal::CameraLock,
@@ -7664,6 +7705,15 @@ fn try_documented_control_with_abort<
         return Err(TryFailure::Guard(why));
     }
     pending.apply_exploratory(&wanted)?;
+    let reapplied = pending.read_applied()?;
+    if reapplied != wanted {
+        pending.restore_once().map_err(TryFailure::Restore)?;
+        pending.confirm_restored().map_err(TryFailure::Journal)?;
+        return Ok(Attempt::NotUsable(format!(
+            "the camera accepted the final re-apply of {wanted:02x?} but immediately read back \
+             {reapplied:02x?}; the exact original value was restored and verified"
+        )));
+    }
     Ok(Attempt::Lit(
         EmitterControl {
             unit,
@@ -8365,7 +8415,15 @@ mod tests {
         std::fs::create_dir_all(&stream_dir).unwrap();
         let stream_lock = stream_dir.join(format!("{}.lock", legacy.filing_key()));
         let files = [journal_lock, stream_lock].map(|path| {
-            let file = std::fs::File::create(path).unwrap();
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
             assert_eq!(
                 // SAFETY: the file owns the descriptor and is kept alive below.
                 unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
@@ -9808,8 +9866,8 @@ mod tests {
             production
                 .matches("enable_ir_emitter_privacy_bounded(")
                 .count(),
-            7,
-            "the helper and its six callers"
+            5,
+            "the helper and its four callers"
         );
         assert!(production.contains(
             "let emitter_before = self.cam.format_evidence.is_some() && self._mode.still_active();"
@@ -10295,6 +10353,7 @@ mod tests {
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
                 .expect("not busy"),
+            _stream_lock: None,
         };
 
         // The camera quietly holds something else.
@@ -10354,6 +10413,7 @@ mod tests {
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
                 .expect("not busy"),
+            _stream_lock: None,
         };
         found.finish(&id).expect("the camera took the write");
 
@@ -10560,6 +10620,7 @@ mod tests {
             _lock: crate::emitter_journal::lock_camera(None, &id)
                 .expect("lock")
                 .expect("not busy"),
+            _stream_lock: None,
         };
         let err = found.finish(&id).expect_err("the save must fail");
         assert!(err.contains("save the emitter config"), "{err}");
@@ -19092,5 +19153,232 @@ mod tests {
             free_during_ioctl,
             "override_memo lock must be dropped before USB ioctls on Reuse::Answer(true)"
         );
+    }
+
+    #[test]
+    fn discovery_returns_camera_busy_while_stream_lock_is_held_and_holds_it_in_discovered() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-discover-stream-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity(0x3277, 0x0059);
+        let _fake = fake_camera::install(a_face_auth_camera());
+
+        // Hold the stream capture lock as `UvcMode` does during capture/teardown.
+        let held_stream = crate::stream_record::acquire(&id).expect("acquire stream lock");
+        let writes_before = writes_attempted().load(SeqCst);
+        let err = discover_with_measurements(
+            -1,
+            &id,
+            &mut || Some(SetupMeasurement::optical(10.0)),
+            &mut || Ok(()),
+        )
+        .expect_err("discovery must return CameraBusy while stream lock is held");
+        assert!(
+            matches!(err, DiscoveryError::CameraBusy),
+            "expected CameraBusy, got {err:?}"
+        );
+        assert_eq!(
+            writes_attempted().load(SeqCst),
+            writes_before,
+            "busy discovery must issue zero XU writes"
+        );
+        drop(held_stream);
+
+        let d0 = D1MetadataEvidence::from_lit_flags(&[
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+        ]);
+        let d1 = D1MetadataEvidence::from_lit_flags(&[
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+        ]);
+        let mut measurements = [
+            SetupMeasurement::with_d1_metadata(10.0, d0),
+            SetupMeasurement::with_d1_metadata(90.0, d1),
+            SetupMeasurement::with_d1_metadata(12.0, d0),
+        ]
+        .into_iter();
+
+        let outcome =
+            discover_with_measurements(-1, &id, &mut || measurements.next(), &mut || Ok(()))
+                .expect("discovery must succeed once stream lock is released");
+        let DiscoveryOutcome::Applied(discovered) = outcome else {
+            panic!("expected DiscoveryOutcome::Applied, got {outcome:?}");
+        };
+        assert!(
+            matches!(
+                crate::stream_record::acquire(&id),
+                Err(crate::stream_record::AcquireError::Busy)
+            ),
+            "Discovered must keep holding the stream lock until committed or dropped"
+        );
+        drop(discovered);
+        assert!(
+            crate::stream_record::acquire(&id).is_ok(),
+            "dropping Discovered must release the stream lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xu_query_device_and_raw_api_reject_empty_and_oversized_lengths() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _g = env_guard();
+        let _fake = fake_camera::install(a_working_camera());
+        let before = writes_attempted().load(SeqCst);
+
+        // Direct xu_query_device refuses 0 and > u16::MAX without truncating to u16.
+        assert_eq!(
+            xu_query_device(-1, 14, 6, UVC_GET_CUR, &mut []),
+            Err(XuError::Unsupported)
+        );
+        let mut oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        assert_eq!(
+            xu_query_device(-1, 14, 6, UVC_GET_CUR, &mut oversized),
+            Err(XuError::Unsupported)
+        );
+        let mut wrapped_one = vec![0u8; usize::from(u16::MAX) + 2];
+        assert_eq!(
+            xu_query_device(-1, 14, 6, UVC_GET_CUR, &mut wrapped_one),
+            Err(XuError::Unsupported)
+        );
+
+        // Public raw::get_cur and raw::get_def enforce 1..=MAX_XU_LEN (64).
+        for bad_len in [
+            0usize,
+            MAX_XU_LEN + 1,
+            usize::from(u16::MAX) + 1,
+            usize::MAX,
+        ] {
+            assert!(
+                raw::get_cur(-1, 14, 6, bad_len)
+                    .expect_err("bad get_cur len must fail")
+                    .contains("outside supported"),
+                "len={bad_len}"
+            );
+            assert!(
+                raw::get_def(-1, 14, 6, bad_len)
+                    .expect_err("bad get_def len must fail")
+                    .contains("outside supported"),
+                "len={bad_len}"
+            );
+        }
+
+        // Public raw::set_cur rejects empty and > 64-byte payloads inside an active lease.
+        let op = crate::lease::CameraOperationSession::new(crate::lease::test_lease_for_endpoint(
+            "/dev/video9",
+        ));
+        assert!(raw::set_cur(&op, -1, 14, 6, &[])
+            .expect_err("empty raw::set_cur must fail")
+            .contains("outside supported"));
+        let too_long = vec![0u8; MAX_XU_LEN + 1];
+        assert!(raw::set_cur(&op, -1, 14, 6, &too_long)
+            .expect_err("oversized raw::set_cur must fail")
+            .contains("outside supported"));
+        assert!(
+            fake_camera::log().is_empty(),
+            "rejected XU length checks must return before reaching the device/ioctl layer"
+        );
+        assert_eq!(
+            writes_attempted().load(SeqCst),
+            before,
+            "rejected raw::set_cur calls must issue zero XU writes"
+        );
+    }
+
+    #[test]
+    fn try_documented_control_verifies_readback_on_final_reapply_and_restores_on_mismatch() {
+        let _lock = crate::testenv::env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-final-reapply-readback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::emitter_journal::create_safe_lock_dir(&dir);
+        let _env = EnvGuard::set("IRLUME_STATE_DIR", &dir);
+        let _lockdir = EnvGuard::set("IRLUME_EMITTER_LOCK_DIR", &dir);
+
+        let id = identity(0x3277, 0x0059);
+        let ms = id.microsoft_xu().expect("fixture has a Microsoft XU");
+        let selector = crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION;
+        assert!(ms.advertises(selector));
+
+        // SET_CUR #1 applies wanted, SET_CUR #2 restores original, SET_CUR #3
+        // (final re-apply) is silently ignored by firmware so GET_CUR reads
+        // back original instead of wanted.
+        let mut cam = a_face_auth_camera();
+        cam.ignore_set_at = Some(3);
+        let _fake = fake_camera::install(cam);
+
+        let d0 = D1MetadataEvidence::from_lit_flags(&[
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+        ]);
+        let d1 = D1MetadataEvidence::from_lit_flags(&[
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(true),
+        ]);
+        let mut measurements = [
+            SetupMeasurement::with_d1_metadata(10.0, d0),
+            SetupMeasurement::with_d1_metadata(90.0, d1),
+            SetupMeasurement::with_d1_metadata(12.0, d0),
+        ]
+        .into_iter();
+
+        let attempt = try_documented_control(
+            -1,
+            &id,
+            ms.unit_id,
+            selector,
+            DocumentedEmitterKind::MsFaceAuth,
+            &mut || measurements.next(),
+            &mut || Ok(()),
+        )
+        .expect("clamped final re-apply returns NotUsable, not TryFailure");
+
+        match attempt {
+            Attempt::NotUsable(reason) => {
+                assert!(
+                    reason.contains("final re-apply"),
+                    "unexpected NotUsable reason: {reason}"
+                );
+            }
+            other => {
+                panic!("expected Attempt::NotUsable on final re-apply mismatch, got {other:?}")
+            }
+        }
+        let store = dir.join("ir-emitter-journal");
+        assert_eq!(
+            std::fs::read_dir(&store).map(|d| d.count()).unwrap_or(0),
+            0,
+            "verified restore after final re-apply mismatch must clear the journal record"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

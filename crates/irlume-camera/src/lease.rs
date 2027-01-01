@@ -1239,10 +1239,22 @@ impl Drop for CameraOperationSession {
     }
 }
 
-pub(crate) fn is_recoverable_pair_open_contention(error: &irlume_common::Error) -> bool {
+/// Whether `error` is [`irlume_common::Error::CameraUnavailable`] carrying one
+/// of `errnos` in Rust's closed `(os error N)` formatting.
+pub(crate) fn camera_unavailable_has_os_errno(
+    error: &irlume_common::Error,
+    errnos: &[i32],
+) -> bool {
     let irlume_common::Error::CameraUnavailable(msg) = error else {
         return false;
     };
+    msg.split("(os error ")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')')?.0.parse::<i32>().ok())
+        .any(|code| errnos.contains(&code))
+}
+
+pub(crate) fn is_recoverable_pair_open_contention(error: &irlume_common::Error) -> bool {
     const RECOVERABLE_ERRNOS: [i32; 6] = [
         libc::EIO,
         libc::EAGAIN,
@@ -1251,10 +1263,7 @@ pub(crate) fn is_recoverable_pair_open_contention(error: &irlume_common::Error) 
         libc::EPROTO,
         libc::ETIMEDOUT,
     ];
-    msg.split("(os error ")
-        .skip(1)
-        .filter_map(|rest| rest.split(')').next()?.parse::<i32>().ok())
-        .any(|code| RECOVERABLE_ERRNOS.contains(&code))
+    camera_unavailable_has_os_errno(error, &RECOVERABLE_ERRNOS)
 }
 
 pub(crate) fn should_retry_pair_open_sequentially<R, I>(
@@ -2349,6 +2358,29 @@ mod tests {
         let runtime = lease.inner.runtime.lock().unwrap();
         assert_eq!(runtime.streams, 0);
         assert_eq!(runtime.state, CameraSessionState::Stopping);
+    }
+
+    #[test]
+    fn camera_unavailable_has_os_errno_matches_strict_formatted_errnos() {
+        let eio = irlume_common::Error::CameraUnavailable(format!(
+            "/dev/video0: open failed (os error {})",
+            libc::EIO
+        ));
+        assert!(camera_unavailable_has_os_errno(&eio, &[libc::EIO]));
+        assert!(is_recoverable_pair_open_contention(&eio));
+
+        let unclosed = irlume_common::Error::CameraUnavailable(format!(
+            "/dev/video0: truncated (os error {}",
+            libc::EIO
+        ));
+        assert!(!camera_unavailable_has_os_errno(&unclosed, &[libc::EIO]));
+        assert!(!is_recoverable_pair_open_contention(&unclosed));
+
+        let prefix = irlume_common::Error::CameraUnavailable("/dev/video0: (os error 50)".into());
+        assert!(!camera_unavailable_has_os_errno(&prefix, &[5]));
+
+        let busy = irlume_common::Error::CameraBusy(format!("(os error {})", libc::EIO));
+        assert!(!camera_unavailable_has_os_errno(&busy, &[libc::EIO]));
     }
 }
 

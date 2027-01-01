@@ -182,6 +182,25 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Harden TUI startup theme probing, enrollment calibration feedback, and
+  boot-time PAM reconciliation observed during live Fedora Kinoite 44 testing:
+  raise the DA1-fenced OSC 11 probe ceiling in `crates/irlume-cli/src/tui/theme.rs`
+  from 100 ms to 350 ms with a 150 ms in-flight escape completion grace (and
+  `EINTR`-safe remaining-budget recomputation) so slow cold-starting terminals
+  (such as freshly opened Konsole) finish draining without leaking late OSC
+  replies into crossterm as stray keystrokes; show a calibration detail line
+  during TUI enrollment while waiting before scan 1 for the one-time
+  capture-qualification check (immediately when fresh pair-matched
+  `capture_mode` is unmeasured or inconclusive, or after 3 s on IR-capable
+  hosts when no live capture-framing event has arrived yet, suppressing the
+  hint on RGB-only or already-qualified pairs and latching it off once live
+  capture framing begins); extend `pamwire::wait_for_daemon_start` to tolerate
+  up to 10 s of consecutive transient socket timeouts while `irlumed.socket`
+  waits for `irlumed` to enter its accept loop and wait up to 60 s while
+  `irlumed` reports starting, preventing boot-time `irlume-reconcile.service`
+  races; and document waking the idle clock screen on KDE `plasmalogin` and
+  `kscreenlocker` before pressing empty Enter in `docs/user/DESKTOP-AUTH.md`.
+
 - Harden `pamwire` vendor/DM detection, PAM include scanning, Arch `ly`
   diagnostics, and NixOS greeter/lock-screen wiring: follow symlinked vendor
   PAM files in `vendor_digest_now`; resolve NixOS/openSUSE generic

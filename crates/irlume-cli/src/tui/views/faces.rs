@@ -185,10 +185,57 @@ impl App {
         } else {
             Guide::TextOnly
         };
+        const ENROLL_CALIBRATION_HINT_DELAY: Duration = Duration::from_secs(3);
+        let enroll_pair = self
+            .source_usable(Source::Health)
+            .then(|| {
+                self.health
+                    .as_ref()
+                    .map(|h| (h.rgb_dev.as_deref(), h.ir_dev.as_deref()))
+            })
+            .flatten()
+            .or_else(|| {
+                e.camera_pair_at_start
+                    .as_ref()
+                    .map(|(rgb, ir)| (rgb.as_deref(), ir.as_deref()))
+            });
+        let active_pair_matches = |obs: &CaptureObservation| match enroll_pair {
+            Some((rgb, ir)) => obs.rgb == rgb.unwrap_or("") && obs.ir == ir.unwrap_or(""),
+            None => true,
+        };
+        let observed_calibration = if self.source_usable(Source::Qualification) {
+            self.capture_mode
+                .as_ref()
+                .filter(|obs| active_pair_matches(obs))
+                .and_then(|obs| obs.needs_calibration)
+        } else {
+            None
+        };
+        let has_possible_ir_pair = enroll_pair.is_none_or(|(_, ir)| ir.is_some());
+        let waiting_for_calibration = e.phase == EnrollmentPhase::Capturing
+            && captured == 0
+            && !e.saw_capture_framing
+            && e.session_merge.is_none()
+            && !e.improve
+            && match observed_calibration {
+                Some(true) => true,
+                Some(false) => false,
+                None => {
+                    has_possible_ir_pair
+                        && e.capture_started_at.is_some_and(|started| {
+                            now.saturating_duration_since(started) >= ENROLL_CALIBRATION_HINT_DELAY
+                        })
+                }
+            };
         let detail = if let Some(error) = &e.stalled {
             format!("Check: journalctl -u irlumed -n 50 ({error})")
         } else if e.phase == EnrollmentPhase::LegacyScan {
             "Approve the system dialog if prompted".into()
+        } else if waiting_for_calibration {
+            clip_columns(
+                "Calibrating camera pair before scan 1 (one-time check, up to a minute)…",
+                usize::from(area.width),
+            )
         } else if e.improve {
             self.profiles
                 .iter()

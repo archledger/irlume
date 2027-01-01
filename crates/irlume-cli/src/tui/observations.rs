@@ -654,6 +654,17 @@ impl App {
         self.freshness.usable(source, self.now())
     }
 
+    /// Active `(rgb_dev, ir_dev)` from a currently usable `Health` observation.
+    pub(super) fn enroll_camera_pair(&self) -> Option<(Option<String>, Option<String>)> {
+        self.source_usable(Source::Health)
+            .then(|| {
+                self.health
+                    .as_ref()
+                    .map(|h| (h.rgb_dev.clone(), h.ir_dev.clone()))
+            })
+            .flatten()
+    }
+
     pub(super) fn source_loading(&self, source: Source) -> bool {
         match source {
             Source::Live => self.live_load.is_some(),
@@ -1938,6 +1949,11 @@ impl App {
         // The daemon is the authority on cameras while it is reachable.
         if let Some(h) = self.health.as_ref() {
             self.reported_caps = Self::caps_from_health(h);
+        }
+        if let Some(pair) = self.enroll_camera_pair() {
+            if let Some(e) = self.enroll.as_mut() {
+                e.camera_pair_at_start = Some(pair);
+            }
         }
         if l.daemon_up {
             self.keyring_armed = l.keyring_armed;
